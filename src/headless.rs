@@ -1346,7 +1346,7 @@ pub fn serve_stdio<D: Driver, R: Read + Send + 'static, W: Write + Send>(
                     let tag = driver.signing_broker_sign(rev, message.as_bytes())?;
                     let mut hex = [0u8; 64];
                     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-                    for (byte, pair) in tag.iter().zip(hex.chunks_exact_mut(2)) {
+                    for (byte, pair) in tag.iter().zip(hex.as_chunks_mut::<2>().0) {
                         pair[0] = DIGITS[(byte >> 4) as usize];
                         pair[1] = DIGITS[(byte & 15) as usize];
                     }

@@ -268,7 +268,7 @@ impl<'a> StatusTail<'a> {
         runtime: &'a JobRuntime,
         ctx: &'a ToolContext,
         host: &Arc<JobHost>,
-        id: &str,
+        id: &'a str,
         node: Option<usize>,
         kind: FiniteJobKind,
         requested: Option<usize>,
@@ -286,7 +286,10 @@ impl<'a> StatusTail<'a> {
                 Ok(Self::None)
             };
         };
-        match runtime.payload_read(ctx, host, id) {
+        match runtime
+            .read_grant(ctx, host)
+            .and_then(|grant| grant.into_finite(id))
+        {
             Ok(read) => Ok(Self::Read {
                 read,
                 coordinate,

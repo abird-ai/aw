@@ -42,10 +42,10 @@ impl ShellJobs {
         tools.bash = bash_executable();
         tools.process_input = interactive;
         tools.selected_tools = ["bash", "batch"].map(String::from).into();
+        tools.agent_jobs.replace(router.clone()).unwrap();
         let mut target = JournalAgent::publish_bound(
             &store,
             &caller,
-            router.clone(),
             Script::with_calls(vec![]),
             tools,
             binding,

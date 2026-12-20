@@ -15,7 +15,7 @@ impl MixedRootReader for Router {
         request: AgentJobListRequest,
         writer: Option<u64>,
     ) -> Result<Box<dyn MixedRootDraft>> {
-        let caller = self.children_owner(ctx)?;
+        let caller = self.execution_owner(ctx)?;
         let plan = self.root_pages.prepare_root_page(
             &self.store,
             &ctx.actor,
@@ -58,7 +58,7 @@ impl MixedRootDraft for Draft {
         hosts: &[AgentListHost],
     ) -> Result<()> {
         let Self { router, plan } = *self;
-        let caller = router.children_owner(ctx)?;
+        let caller = router.execution_owner(ctx)?;
         let mut writers = Vec::with_capacity(hosts.len());
         for h in hosts {
             if ctx.cancellation.is_cancelled() {

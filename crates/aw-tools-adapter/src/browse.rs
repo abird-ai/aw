@@ -57,14 +57,14 @@ impl WorkspaceFiles {
     }
 
     pub fn read(&self, path: &str) -> Result<String> {
-        crate::model_path(path)?;
+        crate::platform_fs(aw_platform::scoped_fs::validate_path(path))?;
         let _guard = crate::platform_fs(self.root.lock())?;
         crate::platform_fs(self.root.read(path))
     }
 
     pub fn list(&self, path: &str) -> Result<Listing> {
         if !path.is_empty() {
-            crate::model_path(path)?;
+            crate::platform_fs(aw_platform::scoped_fs::validate_path(path))?;
         }
         let _guard = crate::platform_fs(self.root.lock())?;
         let mut result = crate::platform_fs(self.root.list(path)).map(listing)?;

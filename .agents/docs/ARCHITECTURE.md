@@ -211,7 +211,7 @@ Foreground children share parent cancellation and return bounded child answer da
 
 ## Phase 42 — isolated subagent execution roots
 
-Phase 42 keeps Phase-41 child Sessions/identity/lifecycle unchanged and adds a host-owned execution-binding layer for optional child file tools. `--subagent-tools` is resolved by the native owner, never by model arguments. `off` preserves the Phase-41 model-only child. `read-only` and `workspace` first create a detached managed Git worktree at the parent's exact clean committed HEAD, then atomically bind the child Session working directory/tool root into that worktree before child inference. `trusted`/bash is rejected because the current shell tool is not a sandbox.
+The native owner selects `--subagent-tools`, never the model. `off` leaves child file tools disabled. `read-only` and `rw` first create a detached managed Git worktree at the parent's exact clean committed HEAD, then atomically bind the child Session working directory and tool root before child inference. `full` is rejected; child file grants never include a shell. The persisted writable child mode remains `workspace`.
 
 The new v26 `subagent_execution_bindings` state machine separates external Git resource effects from conversation state. `planned` is durable before `git worktree add`; verified allocation moves to `ready`; child creation consumes `ready -> bound`; explicit human cleanup records `cleanup_planned` before Git removal; uncertain creation/removal becomes `unknown` and is never automatically replayed. Child Session/history survives worktree cleanup.
 

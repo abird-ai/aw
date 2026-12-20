@@ -58,7 +58,7 @@ impl ShellRegistry {
             .iter()
             .find(|shell| {
                 shell.tool_name == name
-                    && (!shell.reviewed
+                    && (shell.graph_eligible()
                         || kind == aw_tools::filesystem::job_manager::FiniteJobKind::Process)
             })
             .map(|shell| shell.node_tool())
@@ -70,7 +70,7 @@ impl ShellRegistry {
             .map(|shells| {
                 shells
                     .iter()
-                    .filter(|shell| !shell.reviewed)
+                    .filter(|shell| shell.graph_eligible())
                     .map(|shell| shell.node_tool())
                     .collect()
             })
@@ -248,6 +248,10 @@ impl NativeShell {
             runtime_binding: self.runtime_binding()?,
             sandboxed,
         })
+    }
+
+    pub(crate) fn graph_eligible(&self) -> bool {
+        !self.reviewed
     }
 
     pub(crate) fn source_backed(&self) -> bool {

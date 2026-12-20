@@ -1,10 +1,12 @@
-//! Behavioral compatibility tests for the local dotlink-aligned tool surface.
+//! Behavioral tests for the installed AW filesystem adapter and host tools.
 //! No running model, credentials or MCP transport is needed.
 use super::*;
+use crate::native_filesystem::FilesystemTool;
 use aw_agent_core::{
     AccountOwner, BillingOwner, CancellationToken, CredentialCustody, InvocationIdentity, Tool,
     ToolContext, ToolOutput,
 };
+use aw_tools::filesystem::schema::Tool as FsTool;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::{
@@ -126,6 +128,10 @@ fn context() -> ToolContext {
         live_step_gate: None,
     }
 }
+fn native(root: Arc<aw_platform::scoped_fs::Root>, tool: FsTool) -> FilesystemTool {
+    FilesystemTool::local(root.into(), tool, LocalToolLimits::default())
+}
+
 async fn call<T: Tool>(tool: &T, arguments: Value) -> ToolOutput {
     tool.execute(context(), &arguments)
         .await
@@ -178,16 +184,24 @@ async fn text_window_and_atomic_replacement_preserve_raw_bytes() {
     let dir = Tree::new();
     fs::write(dir.path("read.txt"), "alpha\r\nbeta\r\n").unwrap();
     let root = dir.root();
-    let read = text::Text::new(root.clone(), text::Operation::Read);
+    let read = native(root.clone(), FsTool::Read);
+    assert!(read
+        .validate(&json!({"path":"read.txt","offset":1,"limit":1}))
+        .is_err());
+    read.validate(&json!({"path":"read.txt","parallel":true}))
+        .unwrap();
+    assert!(read
+        .validate(&json!({"path":"read.txt","parallel":1}))
+        .is_err());
     let exact = call(
         &read,
-        json!({"path":"read.txt","offset":2,"limit":1,"numbered":false}),
+        json!({"path":"read.txt","line":2,"lines":1,"numbered":false}),
     )
     .await;
     assert_eq!(exact.content, "beta\r\n");
-    let numbered = call(&read, json!({"path":"read.txt","offset":2,"limit":1})).await;
-    assert_eq!(numbered.content, "2\tbeta\n");
-    let writer = text::Text::new(root, text::Operation::Write);
+    let numbered = call(&read, json!({"path":"read.txt","line":2,"lines":1})).await;
+    assert_eq!(numbered.content, "2\tbeta\r\n");
+    let writer = native(root, FsTool::Write);
     let receipt = call(&writer, json!({"path":"read.txt","content":"replaced\n"})).await;
     assert!(!receipt.is_error, "{}", receipt.content);
     assert_eq!(
@@ -218,7 +232,7 @@ async fn find_and_grep_have_orthogonal_discovery_and_content_modes() {
     fs::write(dir.path("src/deep/other.txt"), "TEST\n").unwrap();
     fs::write(dir.path(".hidden"), "TEST\n").unwrap();
     let root = dir.root();
-    let find = search::Search::new(root.clone(), search::Operation::Find);
+    let find = native(root.clone(), FsTool::Find);
     let result = call(&find, json!({"glob":"**/*.rs","kind":"file"})).await;
     assert!(!result.is_error);
     assert!(
@@ -226,7 +240,7 @@ async fn find_and_grep_have_orthogonal_discovery_and_content_modes() {
         "{}",
         result.content
     );
-    let grep = search::Search::new(root, search::Operation::Grep);
+    let grep = native(root, FsTool::Grep);
     let counted = call(
         &grep,
         json!({"pattern":"TEST","glob":"**/*.rs","mode":"count"}),
@@ -244,33 +258,25 @@ async fn find_and_grep_have_orthogonal_discovery_and_content_modes() {
     assert!(text.truncated);
 }
 #[tokio::test]
-async fn exact_multi_edit_and_codex_patch_share_atomic_backend() {
+async fn exact_edit_and_codex_patch_share_atomic_backend() {
     let dir = Tree::new();
     fs::write(dir.path("a.txt"), "one\ntwo\n").unwrap();
-    fs::write(dir.path("b.txt"), "three\n").unwrap();
     let root = dir.root();
-    let edit = edit::Edit::new(root.clone());
+    let edit = native(root.clone(), FsTool::Edit);
     let receipt = call(
         &edit,
-        json!({"edits":[
-        {"path":"a.txt","old_text":"one","new_text":"ONE"},
-        {"path":"a.txt","old_text":"two","new_text":"TWO"},
-        {"path":"b.txt","old_text":"three","new_text":"THREE"}]}),
+        json!({"path":"a.txt","edits":[["one","ONE"],["two","TWO"]]}),
     )
     .await;
     assert!(!receipt.is_error, "{}", receipt.content);
-    assert_eq!(fs::read_to_string(dir.path("a.txt")).unwrap(), "ONE\nTWO\n");
-    assert_eq!(fs::read_to_string(dir.path("b.txt")).unwrap(), "THREE\n");
     let bad = call(
         &edit,
-        json!({"edits":[
-        {"path":"a.txt","old_text":"ONE","new_text":"oops"},
-        {"path":"b.txt","old_text":"absent","new_text":"oops"}]}),
+        json!({"path":"a.txt","edits":[["ONE","oops"],["absent","oops"]]}),
     )
     .await;
     assert!(bad.is_error);
     assert_eq!(fs::read_to_string(dir.path("a.txt")).unwrap(), "ONE\nTWO\n");
-    let patch = patch::Patch::new(root);
+    let patch = native(root, FsTool::Patch);
     let receipt=call(&patch,json!({"patch":
         "*** Begin Patch\n*** Update File: a.txt\n@@\n-ONE\n+new first line\n TWO\n*** Add File: new.txt\n+hello\n*** End Patch\n"})).await;
     assert!(!receipt.is_error, "{}", receipt.content);
@@ -282,26 +288,13 @@ async fn exact_multi_edit_and_codex_patch_share_atomic_backend() {
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn edit_and_patch_reject_distinct_symlink_aliases_of_one_target_before_mutation() {
+async fn patch_rejects_distinct_symlink_aliases_of_one_target_before_mutation() {
     use std::os::unix::fs::symlink;
     let dir = Tree::new();
     fs::write(dir.path("a.txt"), "one\ntwo\n").unwrap();
     symlink("a.txt", dir.path("alias.txt")).unwrap();
     let root = dir.root();
-
-    let edit = edit::Edit::new(root.clone());
-    let rejected = call(
-        &edit,
-        json!({"edits":[
-            {"path":"a.txt","old_text":"one","new_text":"ONE"},
-            {"path":"alias.txt","old_text":"two","new_text":"TWO"}
-        ]}),
-    )
-    .await;
-    assert!(rejected.is_error, "{}", rejected.content);
-    assert_eq!(fs::read_to_string(dir.path("a.txt")).unwrap(), "one\ntwo\n");
-
-    let patch = patch::Patch::new(root);
+    let patch = native(root, FsTool::Patch);
     let rejected = call(
         &patch,
         json!({"patch":"*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Update File: alias.txt\n@@\n-two\n+TWO\n*** End Patch\n"}),
@@ -315,10 +308,10 @@ async fn edit_and_patch_reject_distinct_symlink_aliases_of_one_target_before_mut
 async fn binary_window_and_multi_range_edits_have_preimage_checks() {
     let dir = Tree::new();
     let root = dir.root();
-    let write = binary::Binary::new(root.clone(), binary::Operation::Write);
+    let write = native(root.clone(), FsTool::Bwrite);
     let receipt = call(&write, json!({"path":"blob.bin","data":"AAECAwQ="})).await;
     assert!(!receipt.is_error, "{}", receipt.content);
-    let read = binary::Binary::new(root.clone(), binary::Operation::Read);
+    let read = native(root.clone(), FsTool::Bread);
     let result = call(
         &read,
         json!({"path":"blob.bin","offset":1,"limit":2,"format":"hex"}),
@@ -328,7 +321,7 @@ async fn binary_window_and_multi_range_edits_have_preimage_checks() {
     assert_eq!(data["data"], "0102");
     assert_eq!(data["total_bytes"], 5);
     assert_eq!(data["truncated"], true);
-    let edit = binary::Binary::new(root, binary::Operation::Edit);
+    let edit = native(root, FsTool::Bedit);
     let bad=call(&edit,json!({"path":"blob.bin","sha256":"0000000000000000000000000000000000000000000000000000000000000000",
         "edits":[{"offset":2,"length":1,"data":"Wg=="}]})).await;
     assert!(bad.is_error);
@@ -366,7 +359,7 @@ async fn scoped_globs_are_relative_to_requested_directory() {
     fs::write(dir.path("src/nested/deep/file.rs"), "HELLO\n").unwrap();
     fs::write(dir.path("src/nested/deep/other.py"), "HELLO\n").unwrap();
     let root = dir.root();
-    let ls = search::Search::new(root.clone(), search::Operation::Find);
+    let ls = native(root.clone(), FsTool::Find);
     let listed = call(
         &ls,
         json!({"path":"src","glob":"nested/**/*.rs","kind":"file"}),
@@ -374,7 +367,7 @@ async fn scoped_globs_are_relative_to_requested_directory() {
     .await;
     assert_eq!(listed.content, "f  src/nested/deep/file.rs\n");
 
-    let grep = search::Search::new(root, search::Operation::Grep);
+    let grep = native(root, FsTool::Grep);
     let matches = call(
         &grep,
         json!({"path":"src","glob":"nested/**/*.rs","pattern":"HELLO","mode":"files"}),
@@ -386,7 +379,7 @@ async fn scoped_globs_are_relative_to_requested_directory() {
 async fn duplicate_patch_and_failed_preflight_publish_nothing() {
     let dir = Tree::new();
     fs::write(dir.path("other.txt"), "unchanged\n").unwrap();
-    let patch = patch::Patch::new(dir.root());
+    let patch = native(dir.root(), FsTool::Patch);
     let duplicate=call(&patch,json!({"patch":
         "*** Begin Patch\n*** Add File: z.txt\n+first\n*** Add File: z.txt\n+second\n*** End Patch\n"})).await;
     assert!(duplicate.is_error);
@@ -401,30 +394,11 @@ async fn duplicate_patch_and_failed_preflight_publish_nothing() {
     );
 }
 #[tokio::test]
-async fn best_effort_receipts_exclude_failed_sections_and_preserve_crlf() {
-    let dir = Tree::new();
-    fs::write(dir.path("crlf.txt"), "old\r\nkeep\r\n").unwrap();
-    let patch = patch::Patch::new(dir.root());
-    let result=call(&patch,json!({"best_effort":true,"patch":
-        "*** Begin Patch\n*** Update File: crlf.txt\n@@\n-old\n+new\n keep\n*** Update File: absent.txt\n@@\n-nothing\n+something\n*** Add File: new.txt\n+hello\n*** End Patch\n"})).await;
-    assert!(result.is_error);
-    assert!(
-        result.content.starts_with("mixed ok=2 fail=1"),
-        "{}",
-        result.content
-    );
-    assert_eq!(
-        fs::read_to_string(dir.path("crlf.txt")).unwrap(),
-        "new\r\nkeep\r\n"
-    );
-    assert_eq!(fs::read_to_string(dir.path("new.txt")).unwrap(), "hello\n");
-}
-#[tokio::test]
 async fn canonical_read_pages_unicode_inside_long_lines() {
     let tree = Tree::new();
     let source = format!("{}\nlast\n", "🙂é".repeat(20_000));
     fs::write(tree.path("long.txt"), &source).unwrap();
-    let read = text::Text::new(tree.root(), text::Operation::Read);
+    let read = native(tree.root(), FsTool::Read);
     let mut cursor = aw_tools::read::Cursor { line: 1, byte: 0 };
     let mut output = String::new();
     for attempt in 0..50 {
@@ -462,7 +436,7 @@ async fn canonical_read_pages_unicode_inside_long_lines() {
 async fn canonical_read_cursor_is_continuous_between_lines() {
     let tree = Tree::new();
     fs::write(tree.path("three.txt"), "α\nβ\nγ\n").unwrap();
-    let read = text::Text::new(tree.root(), text::Operation::Read);
+    let read = native(tree.root(), FsTool::Read);
     let first = call(&read, json!({"path":"three.txt","lines":2})).await;
     assert!(first.truncated);
     assert!(
@@ -492,10 +466,10 @@ async fn line_window_skips_large_preceding_line_in_constant_space() {
     bytes.extend_from_slice(b"\nselected\r\n");
     fs::write(dir.path("giant.txt"), bytes).unwrap();
     let root = dir.root();
-    let read = text::Text::new(root, text::Operation::Read);
+    let read = native(root, FsTool::Read);
     let result = call(
         &read,
-        json!({"path":"giant.txt","offset":2,"limit":1,"numbered":false}),
+        json!({"path":"giant.txt","line":2,"lines":1,"numbered":false}),
     )
     .await;
     assert!(!result.is_error, "{}", result.content);
@@ -539,7 +513,7 @@ async fn scoped_writes_keep_existing_mode_and_follow_final_symlink_target() {
         0o700
     );
     symlink(dir.path("private.sh"), dir.path("link.txt")).unwrap();
-    let writer = text::Text::new(root, text::Operation::Write);
+    let writer = native(root, FsTool::Write);
     let result = call(&writer, json!({"path":"link.txt","content":"through-link"})).await;
     assert_eq!(result.content, "ok");
     assert!(fs::symlink_metadata(dir.path("link.txt"))
@@ -569,11 +543,11 @@ async fn final_content_symlink_matrix_preserves_link_and_lifecycle_targets_link(
     symlink("real.txt", tree.path("alias.txt")).unwrap();
     let root = tree.durable_root();
 
-    let read = text::Text::new(root.clone(), text::Operation::Read);
+    let read = native(root.clone(), FsTool::Read);
     let observed = call(&read, json!({"path":"alias.txt","numbered":false})).await;
     assert_eq!(observed.content, "old\n");
 
-    let write = text::Text::new(root.clone(), text::Operation::Write);
+    let write = native(root.clone(), FsTool::Write);
     let written = call(&write, json!({"path":"alias.txt","content":"write\n"})).await;
     assert_eq!(written.content, "ok");
     assert!(fs::symlink_metadata(tree.path("alias.txt"))
@@ -585,7 +559,7 @@ async fn final_content_symlink_matrix_preserves_link_and_lifecycle_targets_link(
         "write\n"
     );
 
-    let edit = edit::Edit::new(root.clone());
+    let edit = native(root.clone(), FsTool::Edit);
     let edited = call(
         &edit,
         json!({"path":"alias.txt","edits":[["write","edit"]]}),
@@ -598,7 +572,7 @@ async fn final_content_symlink_matrix_preserves_link_and_lifecycle_targets_link(
         .file_type()
         .is_symlink());
 
-    let patch = patch::Patch::new(root.clone());
+    let patch = native(root.clone(), FsTool::Patch);
     let patched = call(
         &patch,
         json!({"patch":"*** Begin Patch\n*** Update File: alias.txt\n@@\n-edit\n+patch\n*** End Patch\n"}),
@@ -616,7 +590,7 @@ async fn final_content_symlink_matrix_preserves_link_and_lifecycle_targets_link(
 
     fs::write(tree.path("real.bin"), b"abc").unwrap();
     symlink("real.bin", tree.path("alias.bin")).unwrap();
-    let bread = binary::Binary::new(root.clone(), binary::Operation::Read);
+    let bread = native(root.clone(), FsTool::Bread);
     let binary_read = call(
         &bread,
         json!({"path":"alias.bin","offset":0,"limit":3,"format":"hex"}),
@@ -625,7 +599,7 @@ async fn final_content_symlink_matrix_preserves_link_and_lifecycle_targets_link(
     assert!(!binary_read.is_error, "{}", binary_read.content);
     assert!(binary_read.content.contains("616263"));
 
-    let bwrite = binary::Binary::new(root.clone(), binary::Operation::Write);
+    let bwrite = native(root.clone(), FsTool::Bwrite);
     let binary_write = call(
         &bwrite,
         json!({"path":"alias.bin","data":"eHl6","encoding":"base64"}),
@@ -638,7 +612,7 @@ async fn final_content_symlink_matrix_preserves_link_and_lifecycle_targets_link(
         .file_type()
         .is_symlink());
 
-    let bedit = binary::Binary::new(root.clone(), binary::Operation::Edit);
+    let bedit = native(root.clone(), FsTool::Bedit);
     let binary_edit = call(
         &bedit,
         json!({"path":"alias.bin","edits":[{"offset":1,"length":1,"data":"UQ=="}]}),
@@ -651,7 +625,7 @@ async fn final_content_symlink_matrix_preserves_link_and_lifecycle_targets_link(
         .file_type()
         .is_symlink());
 
-    let rm = lifecycle::Lifecycle::new(root, lifecycle::Operation::Remove);
+    let rm = native(root, FsTool::Remove);
     let removed = call(&rm, json!({"paths":["alias.txt"]})).await;
     assert_eq!(removed.content, "ok");
     assert!(!tree.path("alias.txt").exists());
@@ -675,7 +649,7 @@ async fn symlinked_discovery_root_keeps_lexical_model_namespace() {
     symlink(&outside.0, tree.path("outside-dir")).unwrap();
     let root = tree.root();
 
-    let find = search::Search::new(root.clone(), search::Operation::Find);
+    let find = native(root.clone(), FsTool::Find);
     let page = call(
         &find,
         json!({"path":"alias","glob":"*.rs","kind":"file","limit":20}),
@@ -697,7 +671,7 @@ async fn symlinked_discovery_root_keeps_lexical_model_namespace() {
     assert!(!hidden.is_error, "{}", hidden.content);
     assert!(hidden.content.contains("f  .hidden-root/sub/code.rs\n"));
 
-    let grep = search::Search::new(root.clone(), search::Operation::Grep);
+    let grep = native(root.clone(), FsTool::Grep);
     let hit = call(
         &grep,
         json!({"path":"alias","pattern":"needle","mode":"content"}),
@@ -747,7 +721,7 @@ async fn final_content_symlink_dangling_outside_and_intermediate_fail_closed() {
     symlink("real-dir", tree.path("dir-link")).unwrap();
 
     let root = tree.root();
-    let write = text::Text::new(root.clone(), text::Operation::Write);
+    let write = native(root.clone(), FsTool::Write);
     let dangling = call(
         &write,
         json!({"path":"dangling.txt","content":"must-not-create"}),
@@ -771,7 +745,7 @@ async fn final_content_symlink_dangling_outside_and_intermediate_fail_closed() {
         "outside\n"
     );
 
-    let read = text::Text::new(root, text::Operation::Read);
+    let read = native(root, FsTool::Read);
     let intermediate = call(
         &read,
         json!({"path":"dir-link/inside.txt","numbered":false}),
@@ -825,10 +799,12 @@ fn job_runtime_config_rejects_spool_that_cannot_retain_one_maximum_graph() {
     }
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
-        Arc::new(ProviderFixture),
-        AgentOptions::new("fixture", "model"),
-    );
+    let builder = || {
+        Agent::builder(
+            Arc::new(ProviderFixture),
+            AgentOptions::new("fixture", "model"),
+        )
+    };
     let mut options = crate::LocalToolOptions::new(&tree.0, crate::ToolMode::ReadOnly);
     options.selected_tools = vec!["read".into(), "batch".into()];
     options.limits.result_bytes = 8192;
@@ -836,19 +812,25 @@ fn job_runtime_config_rejects_spool_that_cannot_retain_one_maximum_graph() {
     // node results. A fresh valid Graph must never self-starve into `skip`.
     options.limits.jobs.max_spool_bytes = 8192;
     assert!(matches!(
-        crate::configure(builder, actor, &options),
+        crate::configure(builder(), actor.clone(), &options),
         Err(Error::Config(message)) if message.contains("maximum constructible Graph")
     ));
 
     // The same tiny Job quota is irrelevant to a direct-only selection: no
     // Job runtime is advertised or constructed, so direct read remains valid.
-    let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
-        Arc::new(ProviderFixture),
-        AgentOptions::new("fixture", "model"),
-    );
     options.selected_tools = vec!["read".into()];
-    assert!(crate::configure(builder, actor, &options).is_ok());
+    assert!(crate::configure(builder(), actor.clone(), &options).is_ok());
+
+    // Only grep fits this spool. Adding an Agent node restores the larger reservation.
+    options.selected_tools = vec!["grep".into(), "batch".into()];
+    options.limits.grep_work.output_bytes = 512;
+    options.limits.jobs.max_spool_bytes = 512 * aw_tools::filesystem::batch::MAX_OPS as u64;
+    assert!(crate::configure(builder(), actor.clone(), &options).is_ok());
+    options.allow_agent_graph = true;
+    assert!(matches!(
+        crate::configure(builder(), actor, &options),
+        Err(Error::Config(message)) if message.contains("maximum constructible Graph")
+    ));
 }
 
 #[cfg(unix)]
@@ -880,19 +862,24 @@ fn shell_only_selection_reserves_one_node_not_an_unexposed_max_graph() {
 
     for (spool, should_pass) in [(shell_per_node - 1, false), (shell_per_node, true)] {
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
-            Arc::new(ProviderFixture),
-            AgentOptions::new("fixture", "model"),
-        );
+        let builder = || {
+            Agent::builder(
+                Arc::new(ProviderFixture),
+                AgentOptions::new("fixture", "model"),
+            )
+        };
         let mut options = crate::LocalToolOptions::new(&tree.0, crate::ToolMode::Trusted);
         options.bash = Some(shell.clone());
         options.selected_tools = vec!["bash".into()];
         options.limits.jobs.max_spool_bytes = spool;
-        assert_eq!(
-            crate::configure(builder, actor, &options).is_ok(),
-            should_pass,
-            "shell-only Job capacity must reflect one constructible node"
-        );
+        for reviewed in [false, true] {
+            options.require_bash_approval = reviewed;
+            assert_eq!(
+                crate::configure(builder(), actor.clone(), &options).is_ok(),
+                should_pass,
+                "shell-only Job capacity must reflect one constructible node"
+            );
+        }
     }
 }
 
@@ -998,17 +985,34 @@ fn direct_only_configuration_ignores_uninstantiated_job_capacity() {
 
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
-        Arc::new(ProviderFixture),
-        AgentOptions::new("fixture", "model"),
-    );
+    let builder = || {
+        Agent::builder(
+            Arc::new(ProviderFixture),
+            AgentOptions::new("fixture", "model"),
+        )
+    };
     let mut options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
     options.selected_tools = vec!["read".into()];
     options.limits.jobs.max_active_nodes = 0;
     options.limits.jobs.max_spool_bytes = 0;
-    // No batch/job_start/shell is selected, so even an otherwise-invalid Job
-    // configuration is inert and cannot constrain direct read.
-    assert!(configure(builder, actor, &options).is_ok());
+    assert!(configure(builder(), actor.clone(), &options).is_ok());
+
+    // The default selection can also be direct-only. No producer, no controls.
+    options.selected_tools.clear();
+    let catalog = aw_tools::toolset::Toolset::builder()
+        .only([FsTool::Bread])
+        .build()
+        .unwrap();
+    let agent = configure_with_toolset(builder(), actor.clone(), &options, &catalog)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(agent.registered_tool_names(), ["bread"]);
+    options.selected_tools = vec!["bread".into(), "batch".into()];
+    assert!(matches!(
+        configure_with_toolset(builder(), actor, &options, &catalog),
+        Err(Error::Denied(_))
+    ));
 }
 
 #[test]
@@ -1038,13 +1042,14 @@ fn selected_tool_limits_ignore_dormant_capabilities_but_validate_when_enabled() 
     options.limits.shell_stream_bytes = 0;
     options.limits.jobs.max_active_nodes = 0;
     options.limits.jobs.max_spool_bytes = 0;
+    options.limits.grep_work.scan_bytes = 0;
     let builder = Agent::builder(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
     assert!(configure(builder, actor.clone(), &options).is_ok());
 
-    for enabled in ["patch", "bwrite", "edit"] {
+    for enabled in ["patch", "bwrite", "edit", "grep"] {
         let mut enabled_options = options.clone();
         enabled_options.selected_tools = vec![enabled.into()];
         let builder = Agent::builder(
@@ -1076,6 +1081,7 @@ fn selected_graph_native_limits_ignore_unregistered_node_capabilities() {
     let actor = PrincipalId::new("local").unwrap();
     let mut options = LocalToolOptions::new(&tree.0, ToolMode::Workspace);
     options.selected_tools = vec!["read".into(), "batch".into()];
+    options.limits.grep_work.scan_bytes = 0;
     options.limits.schema.patch_bytes = 0;
     options.limits.schema.binary_data_bytes = 0;
     options.limits.shell_stream_bytes = 0;
@@ -1145,7 +1151,7 @@ fn configured_limits_narrow_advertised_schema_and_direct_validation() {
     limits.edit_text_bytes = 8;
     limits = limits.validate().unwrap();
 
-    let write = text::Text::with_limits(tree.root(), text::Operation::Write, limits);
+    let write = FilesystemTool::local(tree.root().into(), FsTool::Write, limits);
     assert_eq!(
         write.spec().parameters["properties"]["content"]["maxLength"],
         4
@@ -1154,13 +1160,13 @@ fn configured_limits_narrow_advertised_schema_and_direct_validation() {
         .validate(&serde_json::json!({"path":"a.txt","content":"12345"}))
         .is_err());
 
-    let read = text::Text::with_limits(tree.root(), text::Operation::Read, limits);
+    let read = FilesystemTool::local(tree.root().into(), FsTool::Read, limits);
     assert_eq!(read.spec().parameters["properties"]["lines"]["maximum"], 2);
     assert!(read
         .validate(&serde_json::json!({"path":"a.txt","lines":3}))
         .is_err());
 
-    let patch = patch::Patch::with_limits(tree.root(), limits);
+    let patch = FilesystemTool::local(tree.root().into(), FsTool::Patch, limits);
     assert_eq!(
         patch.spec().parameters["properties"]["patch"]["maxLength"],
         aw_tools::filesystem::schema::MIN_PATCH_BYTES
@@ -1169,7 +1175,7 @@ fn configured_limits_narrow_advertised_schema_and_direct_validation() {
         .validate(&serde_json::json!({"patch":"x".repeat(aw_tools::filesystem::schema::MIN_PATCH_BYTES + 1)}))
         .is_err());
 
-    let binary = binary::Binary::with_limits(tree.root(), binary::Operation::Write, limits);
+    let binary = FilesystemTool::local(tree.root().into(), FsTool::Bwrite, limits);
     assert_eq!(
         binary.spec().parameters["properties"]["data"]["maxLength"],
         8
@@ -1178,7 +1184,7 @@ fn configured_limits_narrow_advertised_schema_and_direct_validation() {
         .validate(&serde_json::json!({"path":"a.bin","data":"AAAAAAAAAAAA","encoding":"base64"}))
         .is_err());
 
-    let edit = edit::Edit::with_limits(tree.root(), limits);
+    let edit = FilesystemTool::local(tree.root().into(), FsTool::Edit, limits);
     assert!(edit
         .validate(&serde_json::json!({
             "path":"a.txt",
@@ -1322,7 +1328,7 @@ async fn mcp_binary_read_is_complete_object_only_under_tight_result_budget() {
     }
     .validate()
     .unwrap();
-    let output = binary::Binary::with_limits(tree.root(), binary::Operation::Read, limits)
+    let output = FilesystemTool::local(tree.root().into(), FsTool::Bread, limits)
         .execute(
             context(),
             &serde_json::json!({
@@ -1343,7 +1349,7 @@ async fn encoded_and_decoded_binary_limits_are_independently_narrowable() {
     limits.schema.binary_data_bytes = 32;
     limits.binary_decoded_bytes = 4;
     let limits = limits.validate().unwrap();
-    let tool = binary::Binary::with_limits(tree.root(), binary::Operation::Write, limits);
+    let tool = FilesystemTool::local(tree.root().into(), FsTool::Bwrite, limits);
 
     let accepted = tool
         .execute(
@@ -1372,7 +1378,7 @@ async fn encoded_and_decoded_binary_limits_are_independently_narrowable() {
     encoded.schema.binary_data_bytes = 4;
     encoded.binary_decoded_bytes = 16;
     let encoded = encoded.validate().unwrap();
-    let tool = binary::Binary::with_limits(tree.root(), binary::Operation::Write, encoded);
+    let tool = FilesystemTool::local(tree.root().into(), FsTool::Bwrite, encoded);
     assert!(tool
         .execute(
             context(),
@@ -1392,11 +1398,12 @@ async fn narrowed_read_defaults_remain_valid_and_use_host_ceilings() {
     fs::write(tree.path("blob.bin"), b"0123456789abcdef").unwrap();
     let mut limits = crate::LocalToolLimits::default();
     limits.schema.read_line_limit = 2;
+    limits.schema.binary_read_bytes = 12;
     limits.schema.binary_encoded_read_bytes = 8;
     limits.result_bytes = 8192;
     let limits = limits.validate().unwrap();
 
-    let read = text::Text::with_limits(tree.root(), text::Operation::Read, limits)
+    let read = FilesystemTool::local(tree.root().into(), FsTool::Read, limits)
         .execute(
             context(),
             &serde_json::json!({"path":"lines.txt","numbered":false}),
@@ -1412,7 +1419,7 @@ async fn narrowed_read_defaults_remain_valid_and_use_host_ceilings() {
     assert_eq!(read_page["status"], "more");
     assert_eq!(read_page["next"]["line"], 3);
 
-    let bread = binary::Binary::with_limits(tree.root(), binary::Operation::Read, limits)
+    let bread = FilesystemTool::local(tree.root().into(), FsTool::Bread, limits)
         .execute(
             context(),
             &serde_json::json!({"path":"blob.bin","format":"base64"}),
@@ -1441,7 +1448,7 @@ async fn configured_result_ceiling_bounds_read_search_and_binary_results() {
     .validate()
     .unwrap();
 
-    let read = text::Text::with_limits(tree.root(), text::Operation::Read, limits)
+    let read = FilesystemTool::local(tree.root().into(), FsTool::Read, limits)
         .execute(
             context(),
             &serde_json::json!({"path":"long.txt","numbered":false}),
@@ -1455,14 +1462,14 @@ async fn configured_result_ceiling_bounds_read_search_and_binary_results() {
     );
     assert!(read.truncated);
 
-    let listing = search::Search::with_limits(tree.root(), search::Operation::Ls, limits)
+    let listing = FilesystemTool::local(tree.root().into(), FsTool::Ls, limits)
         .execute(context(), &serde_json::json!({"path":".","limit":4096}))
         .await
         .unwrap();
     assert!(listing.content.len() <= limits.result_bytes);
     assert!(listing.truncated);
 
-    let binary_tool = binary::Binary::with_limits(tree.root(), binary::Operation::Read, limits);
+    let binary_tool = FilesystemTool::local(tree.root().into(), FsTool::Bread, limits);
     let mut offset = 0u64;
     let mut reconstructed = Vec::new();
     let mut pages = 0usize;
@@ -1510,7 +1517,7 @@ async fn live_invocation_result_budget_preserves_direct_paging_cursors() {
     let mut ctx = context();
     ctx.result_budget_bytes = 1024;
 
-    let read = text::Text::with_limits(tree.root(), text::Operation::Read, limits)
+    let read = FilesystemTool::local(tree.root().into(), FsTool::Read, limits)
         .execute(
             ctx.clone(),
             &serde_json::json!({"path":"long.txt","numbered":false}),
@@ -1525,7 +1532,7 @@ async fn live_invocation_result_budget_preserves_direct_paging_cursors() {
         .as_u64()
         .is_some_and(|line| line > 1));
 
-    let listing = search::Search::with_limits(tree.root(), search::Operation::Ls, limits)
+    let listing = FilesystemTool::local(tree.root().into(), FsTool::Ls, limits)
         .execute(ctx.clone(), &serde_json::json!({"path":".","limit":4096}))
         .await
         .unwrap();
@@ -1536,7 +1543,7 @@ async fn live_invocation_result_budget_preserves_direct_paging_cursors() {
         .lines()
         .any(|line| line.starts_with("more offset=")));
 
-    let binary = binary::Binary::with_limits(tree.root(), binary::Operation::Read, limits)
+    let binary = FilesystemTool::local(tree.root().into(), FsTool::Bread, limits)
         .execute(
             ctx,
             &serde_json::json!({
@@ -1628,7 +1635,7 @@ async fn find_global_topn_sort_and_unreadable_candidate() {
     fs::create_dir_all(dir.path("a")).unwrap();
     fs::write(dir.path("a/first.rs"), "FIRST").unwrap();
     fs::write(dir.path("z.rs"), "SECOND").unwrap();
-    let ls = search::Search::new(dir.root(), search::Operation::Find);
+    let ls = native(dir.root(), FsTool::Find);
     let res = call(&ls, json!({"glob":"**/*.rs","limit":1,"sort":"path"})).await;
     assert!(
         res.content.starts_with("f  a/first.rs\n"),
@@ -1668,7 +1675,7 @@ async fn find_can_ignore_git_and_hidden_files() {
     fs::write(dir.path("target/generated.rs"), "ignored\n").unwrap();
     fs::write(dir.path("src/lib.rs"), "useful\n").unwrap();
     fs::write(dir.path(".hidden.rs"), "hidden\n").unwrap();
-    let ls = search::Search::new(dir.root(), search::Operation::Find);
+    let ls = native(dir.root(), FsTool::Find);
     let result = call(
         &ls,
         json!({"glob":"**/*.rs","gitignore":true,
@@ -1684,7 +1691,7 @@ async fn grep_filters_exact_file_and_classifies_binary_consistently() {
     fs::write(dir.path("binary.txt"), b"NEEDLE\0ALSO\x1b[31m\n").unwrap();
     fs::write(dir.path(".gitignore"), "code.rs\n").unwrap();
     let root = dir.root();
-    let grep = search::Search::new(root.clone(), search::Operation::Grep);
+    let grep = native(root.clone(), FsTool::Grep);
     let wrong_glob = call(
         &grep,
         json!({"path":"code.rs","pattern":"NEEDLE",
@@ -1701,7 +1708,7 @@ async fn grep_filters_exact_file_and_classifies_binary_consistently() {
     assert_eq!(ignored.content, "");
     let all = call(&grep, json!({"pattern":"NEEDLE","mode":"files"})).await;
     assert_eq!(all.content, "code.rs\n");
-    let reader = text::Text::new(root, text::Operation::Read);
+    let reader = native(root, FsTool::Read);
     let invalid = call(&reader, json!({"path":"binary.txt"})).await;
     assert!(invalid.is_error);
 }
@@ -1716,7 +1723,7 @@ async fn canonical_write_does_not_require_read_permission_on_existing_file() {
         fs::Permissions::from_mode(0o200),
     )
     .unwrap();
-    let write = text::Text::new(tree.root(), text::Operation::Write);
+    let write = native(tree.root(), FsTool::Write);
     let result = write
         .execute(
             context(),
@@ -1741,17 +1748,34 @@ async fn canonical_write_does_not_require_read_permission_on_existing_file() {
     .unwrap();
     assert_eq!(fs::read(tree.path("write_only.txt")).unwrap(), b"published");
 }
+#[test]
+fn queued_direct_writes_observe_parent_cancellation() {
+    let tree = Tree::new();
+    let write = native(tree.root(), FsTool::Write);
+    let mut ctx = context();
+    let parent = CancellationToken::new();
+    ctx.execution_scope = Some(
+        ExecutionOwnershipScope::from_trusted_host("/d:0/i:0/p:0/a:0/t:1/j:g/n:1", parent.clone())
+            .unwrap(),
+    );
+    // The first worker starts after the write is queued. Only its parent stops.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || parent.cancel())
+        .build()
+        .unwrap();
+    let args = json!({"path":"file.txt","content":"new"});
+    let result = runtime.block_on(write.execute(ctx.clone(), &args));
+    assert!(!ctx.cancellation.is_cancelled());
+    assert!(!tree.path("file.txt").exists());
+    assert!(matches!(result, Err(Error::Cancelled)));
+}
+
 #[tokio::test]
-async fn conditional_text_binary_writes_and_idempotent_receipts() {
-    use sha2::Digest;
+async fn canonical_writes_never_treat_unknown_preconditions_as_unconditional() {
     let dir = Tree::new();
     let root = dir.root();
-    let text = text::Text::new(root.clone(), text::Operation::Write);
-    let first = call(
-        &text,
-        json!({"path":"file.txt","content":"same","create_only":true}),
-    )
-    .await;
+    let text = native(root.clone(), FsTool::Write);
+    let first = call(&text, json!({"path":"file.txt","content":"same"})).await;
     assert!(!first.is_error);
     #[cfg(unix)]
     let before = fs::metadata(dir.path("file.txt")).unwrap();
@@ -1769,30 +1793,16 @@ async fn conditional_text_binary_writes_and_idempotent_receipts() {
             "write-only canonical publication must not be an equality oracle"
         );
     }
-    let refused = call(
-        &text,
-        json!({"path":"file.txt","content":"other",
-        "create_only":true}),
-    )
-    .await;
-    assert!(refused.is_error);
-    let sha = format!("{:x}", sha2::Sha256::digest(b"same"));
-    let wrong = call(
-        &text,
-        json!({"path":"file.txt","content":"bad",
-        "expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}),
-    )
-    .await;
-    assert!(wrong.is_error);
-    let expected = call(
-        &text,
-        json!({"path":"file.txt","content":"updated",
-        "expected_sha256":sha}),
-    )
-    .await;
-    assert!(!expected.is_error, "{}", expected.content);
-    assert_eq!(fs::read_to_string(dir.path("file.txt")).unwrap(), "updated");
-    let binary = binary::Binary::new(root, binary::Operation::Write);
+    for args in [
+        json!(["file.txt", "other"]),
+        json!({"path":"file.txt","content":"other","create_only":true}),
+        json!({"path":"file.txt","content":"other","expected_sha256":"0".repeat(64)}),
+    ] {
+        assert!(text.validate(&args).is_err());
+        assert!(text.execute(context(), &args).await.is_err());
+    }
+    assert_eq!(fs::read(dir.path("file.txt")).unwrap(), b"same");
+    let binary = native(root, FsTool::Bwrite);
     let first = call(&binary, json!({"path":"file.bin","data":"AQID"})).await;
     assert!(!first.is_error);
     let noop = call(&binary, json!({"path":"file.bin","data":"AQID"})).await;
@@ -1802,7 +1812,7 @@ async fn conditional_text_binary_writes_and_idempotent_receipts() {
 async fn mcp_format_accepts_complete_file_only_and_preserves_mime() {
     let dir = Tree::new();
     fs::write(dir.path("small.png"), b"\x89PNG\r\n\x1a\nbinary-payload").unwrap();
-    let read = binary::Binary::new(dir.root(), binary::Operation::Read);
+    let read = native(dir.root(), FsTool::Bread);
     let result = call(&read, json!({"path":"small.png","format":"mcp"})).await;
     assert!(!result.is_error);
     let value: Value = serde_json::from_str(&result.content).unwrap();
@@ -1821,7 +1831,7 @@ async fn mcp_format_accepts_complete_file_only_and_preserves_mime() {
 async fn encoded_media_never_trusts_filename_extension() {
     let tree = Tree::new();
     fs::write(tree.path("spoof.png"), b"not a valid PNG signature").unwrap();
-    let read = binary::Binary::new(tree.root(), binary::Operation::Read);
+    let read = native(tree.root(), FsTool::Bread);
     let out = call(&read, json!({"path":"spoof.png","format":"mcp"})).await;
     assert!(!out.is_error, "{}", out.content);
     let result: Value = serde_json::from_str(&out.content).unwrap();
@@ -1834,7 +1844,7 @@ async fn encoded_media_never_trusts_filename_extension() {
 async fn strict_patch_failure_cleans_staged_files_and_empty_parent_directories() {
     let dir = Tree::new();
     fs::write(dir.path("exists.txt"), "old\n").unwrap();
-    let patch = patch::Patch::new(dir.root());
+    let patch = native(dir.root(), FsTool::Patch);
     let failed=call(&patch,json!({"patch":
         "*** Begin Patch\n*** Add File: nested/deep/new.txt\n+hello\n*** Add File: exists.txt\n+overwrite\n*** End Patch\n"})).await;
     assert!(failed.is_error);
@@ -1846,14 +1856,14 @@ async fn strict_patch_failure_cleans_staged_files_and_empty_parent_directories()
     assert_eq!(fs::read_to_string(dir.path("exists.txt")).unwrap(), "old\n");
 }
 #[tokio::test]
-async fn skipped_text_offset_has_finite_32mib_budget() {
+async fn skipped_text_prefix_has_finite_32mib_budget() {
     let dir = Tree::new();
     // The selected line is tiny, but an unrestricted seek would scan many GiB.
     let mut bytes = vec![b'X'; 32 * 1024 * 1024 + 64];
     bytes.extend_from_slice(b"\nfound\n");
     fs::write(dir.path("huge.txt"), bytes).unwrap();
-    let reader = text::Text::new(dir.root(), text::Operation::Read);
-    let result = call(&reader, json!({"path":"huge.txt","offset":2,"limit":1})).await;
+    let reader = native(dir.root(), FsTool::Read);
+    let result = call(&reader, json!({"path":"huge.txt","line":2,"lines":1})).await;
     assert!(result.is_error);
     assert!(result.content.contains("32 MiB"), "{}", result.content);
 }
@@ -1868,7 +1878,7 @@ async fn grep_total_scan_budget_is_reported_and_not_silent() {
         )
         .unwrap();
     }
-    let grep = search::Search::new(dir.root(), search::Operation::Grep);
+    let grep = native(dir.root(), FsTool::Grep);
     let response = call(&grep, json!({"pattern":"missing","mode":"files"})).await;
     assert!(response.truncated);
     assert!(
@@ -1915,6 +1925,7 @@ fn selected_job_surface_without_explicit_producer_fails_closed() {
     let agent = configured.builder.build().unwrap();
     assert_eq!(agent.tool_specs().len(), 1);
     assert_eq!(agent.tool_specs()[0].name, "jobs_get");
+    assert_eq!(agent.registered_tool_names(), ["jobs_get"]);
     assert!(!controls.root.exists());
 
     let builder = Agent::builder(provider, AgentOptions::new("test", "model"));
@@ -1959,14 +1970,8 @@ fn selecting_shell_implicitly_includes_only_required_job_controls() {
         .map(|spec| spec.name)
         .collect::<std::collections::BTreeSet<_>>();
     assert!(names.contains("bash"));
-    for name in [
-        "jobs_list",
-        "jobs_get",
-        "jobs_read",
-        "jobs_ack",
-        "jobs_send",
-        "jobs_cancel",
-    ] {
+    assert_eq!(names.len(), 1 + crate::JOB_CONTROL_NAMES.len());
+    for &name in crate::JOB_CONTROL_NAMES {
         assert!(names.contains(name), "missing required Job control {name}");
     }
     assert!(!names.contains("batch"));
@@ -2021,16 +2026,36 @@ fn trusted_batch_schema_includes_only_prepared_bash_shellnode() {
     assert!(!names.contains("powershell"));
 
     options.require_bash_approval = true;
-    options.selected_tools = ["bash", "batch", "read"].map(String::from).into();
-    let builder = aw_agent_core::Agent::builder(
-        Arc::new(ProviderFixture),
-        aw_agent_core::AgentOptions::new("fixture", "model"),
-    );
-    let reviewed =
-        configure_with_runtime(builder, PrincipalId::new("local").unwrap(), &options).unwrap();
+    // A reviewed Process must fit once, not once for every Graph node.
+    options.limits.jobs.max_spool_bytes =
+        (options.limits.result_bytes * aw_tools::filesystem::batch::MAX_OPS) as u64;
+    options.selected_tools = ["bash", "batch"].map(String::from).into();
+    let builder = || {
+        aw_agent_core::Agent::builder(
+            Arc::new(ProviderFixture),
+            aw_agent_core::AgentOptions::new("fixture", "model"),
+        )
+    };
+    let actor = PrincipalId::new("local").unwrap();
+    assert!(matches!(
+        configure(builder(), actor.clone(), &options),
+        Err(Error::Denied(_))
+    ));
+    options.selected_tools.push("read".into());
+    let reviewed = configure_with_runtime(builder(), actor, &options).unwrap();
     let runtime = reviewed.job_runtime.unwrap();
     let agent = reviewed.builder.build().unwrap();
     assert!(agent.requires_native_approval("bash"));
+    let bash = agent
+        .tool_specs()
+        .into_iter()
+        .find(|spec| spec.name == "bash")
+        .unwrap();
+    assert_eq!(
+        bash.parameters["properties"]["interactive"],
+        json!({"const":false})
+    );
+    assert!(bash.description.contains("requires owner approval"));
     let batch = agent
         .tool_specs()
         .into_iter()
@@ -2284,15 +2309,19 @@ fn canonical_job_surface_uses_flat_jobs_without_start_or_restart() {
         .into_iter()
         .map(|spec| spec.name)
         .collect::<std::collections::BTreeSet<_>>();
-    for name in [
-        "batch",
-        "jobs_list",
-        "jobs_get",
-        "jobs_read",
-        "jobs_ack",
-        "jobs_send",
-        "jobs_cancel",
-    ] {
+    assert_eq!(
+        crate::JOB_CONTROL_NAMES,
+        [
+            "jobs_list",
+            "jobs_get",
+            "jobs_read",
+            "jobs_ack",
+            "jobs_send",
+            "jobs_cancel",
+        ]
+    );
+    assert!(names.contains("batch"));
+    for &name in crate::JOB_CONTROL_NAMES {
         assert!(names.contains(name), "missing canonical Job tool {name}");
     }
     for legacy in [
@@ -2324,11 +2353,9 @@ fn canonical_job_surface_uses_flat_jobs_without_start_or_restart() {
 
 #[test]
 fn tool_schemas_cover_dl150_ai_native_surface() {
-    let tree = Tree::new();
-    let root = tree.root();
-    let surface: Vec<(ToolSpecVec, &[&str])> = vec![
+    let surface: &[(FsTool, &[&str])] = &[
         (
-            ToolSpecVec::new(search::Search::new(root.clone(), search::Operation::Ls)),
+            FsTool::Ls,
             &[
                 "path",
                 "sort",
@@ -2341,7 +2368,7 @@ fn tool_schemas_cover_dl150_ai_native_surface() {
             ],
         ),
         (
-            ToolSpecVec::new(search::Search::new(root.clone(), search::Operation::Find)),
+            FsTool::Find,
             &[
                 "path",
                 "glob",
@@ -2361,7 +2388,7 @@ fn tool_schemas_cover_dl150_ai_native_surface() {
             ],
         ),
         (
-            ToolSpecVec::new(search::Search::new(root.clone(), search::Operation::Grep)),
+            FsTool::Grep,
             &[
                 "pattern",
                 "path",
@@ -2381,35 +2408,21 @@ fn tool_schemas_cover_dl150_ai_native_surface() {
             ],
         ),
         (
-            ToolSpecVec::new(text::Text::new(root.clone(), text::Operation::Read)),
+            FsTool::Read,
             &["path", "line", "lines", "byte", "numbered", "parallel"],
         ),
+        (FsTool::Write, &["path", "content"]),
+        (FsTool::Edit, &["path", "edits"]),
+        (FsTool::Patch, &["patch"]),
         (
-            ToolSpecVec::new(text::Text::new(root.clone(), text::Operation::Write)),
-            &["path", "content"],
-        ),
-        (
-            ToolSpecVec::new(edit::Edit::new(root.clone())),
-            &["path", "edits"],
-        ),
-        (
-            ToolSpecVec::new(patch::Patch::new(root.clone())),
-            &["patch"],
-        ),
-        (
-            ToolSpecVec::new(binary::Binary::new(root.clone(), binary::Operation::Read)),
+            FsTool::Bread,
             &["path", "offset", "limit", "format", "parallel"],
         ),
-        (
-            ToolSpecVec::new(binary::Binary::new(root.clone(), binary::Operation::Write)),
-            &["path", "data", "encoding"],
-        ),
-        (
-            ToolSpecVec::new(binary::Binary::new(root, binary::Operation::Edit)),
-            &["path", "edits", "sha256"],
-        ),
+        (FsTool::Bwrite, &["path", "data", "encoding"]),
+        (FsTool::Bedit, &["path", "edits", "sha256"]),
     ];
-    for (tool, expected) in surface {
+    for &(tool, expected) in surface {
+        let tool = FilesystemTool::routed(tool, LocalToolLimits::default()).spec();
         for key in expected {
             assert!(
                 tool.parameters["properties"].get(key).is_some(),
@@ -2432,27 +2445,13 @@ fn tool_schemas_cover_dl150_ai_native_surface() {
         }
     }
 }
-struct ToolSpecVec {
-    name: String,
-    parameters: Value,
-}
-impl ToolSpecVec {
-    fn new(tool: impl aw_agent_core::Tool) -> Self {
-        let spec = tool.spec();
-        Self {
-            name: spec.name,
-            parameters: spec.parameters,
-        }
-    }
-}
-
 #[tokio::test]
 async fn gitignore_budgets_reject_oversized_files_and_cumulative_work() {
     let dir = Tree::new();
     fs::write(dir.path("matching.txt"), "hello\n").unwrap();
     fs::write(dir.path(".gitignore"), "matching.txt\n").unwrap();
     let root = dir.root();
-    let grep = search::Search::new(root.clone(), search::Operation::Grep);
+    let grep = native(root.clone(), FsTool::Grep);
     let filtered = call(
         &grep,
         json!({"pattern":"hello","gitignore":true,"mode":"files"}),
@@ -2493,8 +2492,8 @@ async fn gitignore_budgets_reject_oversized_files_and_cumulative_work() {
 async fn text_read_refuses_binary_skipped_prefix() {
     let dir = Tree::new();
     fs::write(dir.path("bad.txt"), b"BAD\0\nGOOD\n").unwrap();
-    let reader = text::Text::new(dir.root(), text::Operation::Read);
-    let result = call(&reader, json!({"path":"bad.txt","offset":2,"limit":1})).await;
+    let reader = native(dir.root(), FsTool::Read);
+    let result = call(&reader, json!({"path":"bad.txt","line":2,"lines":1})).await;
     assert!(result.is_error, "{}", result.content);
 }
 #[test]
@@ -2518,23 +2517,6 @@ fn native_shell_schema_retains_all_arguments() {
     }
 }
 
-#[tokio::test]
-async fn patch_best_effort_skips_invalid_path_and_unchanged_update() {
-    let dir = Tree::new();
-    fs::write(dir.path("same.txt"), "same\n").unwrap();
-    let patch = patch::Patch::new(dir.root());
-    let output=call(&patch,json!({"best_effort":true,"patch":
-        "*** Begin Patch\n*** Add File: ../escape.txt\n+wrong\n*** Update File: same.txt\n@@\n-same\n+same\n*** Add File: good.txt\n+right\n*** End Patch\n"})).await;
-    assert!(output.is_error, "{}", output.content);
-    assert!(
-        output.content.starts_with("mixed ok=1 fail=1"),
-        "{}",
-        output.content
-    );
-    assert_eq!(fs::read_to_string(dir.path("same.txt")).unwrap(), "same\n");
-    assert_eq!(fs::read_to_string(dir.path("good.txt")).unwrap(), "right\n");
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn unreadable_subtrees_and_files_are_reported_as_incomplete() {
@@ -2547,10 +2529,10 @@ async fn unreadable_subtrees_and_files_are_reported_as_incomplete() {
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
     let blocked = fs::read_dir(&hidden).is_err();
     let root = dir.root();
-    let ls = search::Search::new(root.clone(), search::Operation::Find);
+    let ls = native(root.clone(), FsTool::Find);
     let listing = call(&ls, json!({"depth":3,"glob":"**/*.txt"})).await;
 
-    let grep = search::Search::new(root.clone(), search::Operation::Grep);
+    let grep = native(root.clone(), FsTool::Grep);
     let found = call(&grep, json!({"pattern":"needle","mode":"files"})).await;
 
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2593,7 +2575,7 @@ async fn missing_versus_inaccessible_gitignore_are_distinguished() {
     let ignore = dir.path(".gitignore");
     fs::write(&ignore, "hit.txt\n").unwrap();
     let root = dir.root();
-    let grep = search::Search::new(root, search::Operation::Grep);
+    let grep = native(root, FsTool::Grep);
     let filtered = call(
         &grep,
         json!({"pattern":"needle","gitignore":true,"mode":"files"}),
@@ -2637,7 +2619,7 @@ async fn grep_preserves_long_matching_line_location_and_pages_beyond_fifty() {
     fs::write(tree.path("long.txt"), long).unwrap();
     fs::write(tree.path("many.txt"), "needle\n".repeat(60)).unwrap();
     fs::write(tree.path("other.txt"), "needle\n".repeat(3)).unwrap();
-    let grep = search::Search::new(tree.root(), search::Operation::Grep);
+    let grep = native(tree.root(), FsTool::Grep);
     let one = call(
         &grep,
         json!({"path":"long.txt","pattern":"needle","limit":200}),
@@ -2682,7 +2664,7 @@ async fn native_discovery_does_not_hide_unowned_private_looking_names() {
     .unwrap();
     fs::write(tree.path("ordinary.txt"), "STAGING_SECRET").unwrap();
     let root = tree.root();
-    let ls = search::Search::new(root.clone(), search::Operation::Find);
+    let ls = native(root.clone(), FsTool::Find);
     let listed = call(&ls, json!({"glob":"**/*","kind":"file","hidden":true})).await;
     assert!(listed.content.lines().any(|line| line == "f  ordinary.txt"));
     assert!(listed
@@ -2697,27 +2679,9 @@ async fn native_discovery_does_not_hide_unowned_private_looking_names() {
         .content
         .lines()
         .any(|line| line == "f  .aw-stage-321-0123456789abcdef.tmp"));
-    let grep = search::Search::new(root, search::Operation::Grep);
+    let grep = native(root, FsTool::Grep);
     let result = call(&grep, json!({"pattern":"STAGING_SECRET","mode":"files"})).await;
     assert_eq!(result.content, "ordinary.txt\n");
-}
-
-#[tokio::test]
-async fn read_truncation_marker_reports_last_returned_line() {
-    let tree = Tree::new();
-    fs::write(tree.path("lines.txt"), "one\ntwo\n").unwrap();
-    let read = text::Text::new(tree.root(), text::Operation::Read);
-    let result = call(&read, json!({"path":"lines.txt","offset":1,"limit":1})).await;
-    assert!(
-        result.content.contains("truncated after line 1"),
-        "{}",
-        result.content
-    );
-    assert!(
-        !result.content.contains("truncated after line 2"),
-        "{}",
-        result.content
-    );
 }
 
 #[tokio::test]
@@ -2725,7 +2689,7 @@ async fn grep_abbreviated_hit_and_page_limit_both_remain_visible() {
     let tree = Tree::new();
     let long = format!("needle{}\n", "x".repeat(70_000));
     fs::write(tree.path("hits.txt"), format!("{long}needle second\n")).unwrap();
-    let grep = search::Search::new(tree.root(), search::Operation::Grep);
+    let grep = native(tree.root(), FsTool::Grep);
     let out = call(
         &grep,
         json!({"path":"hits.txt","pattern":"needle",
@@ -2795,11 +2759,11 @@ async fn private_mutation_protection_uses_exact_identity_not_filename_shape() {
     fs::write(tree.path("target.txt"), "old\n").unwrap();
     let root = tree.root();
 
-    let read = text::Text::new(root.clone(), text::Operation::Read);
+    let read = native(root.clone(), FsTool::Read);
     let ordinary = call(&read, json!({"path":lookalike,"numbered":false})).await;
     assert_eq!(ordinary.content, "ordinary\n");
 
-    let find = search::Search::new(root.clone(), search::Operation::Find);
+    let find = native(root.clone(), FsTool::Find);
     let listed = call(
         &find,
         json!({"path":".","kind":"file","hidden":true,"limit":100}),
@@ -2846,7 +2810,7 @@ async fn private_mutation_protection_uses_exact_identity_not_filename_shape() {
 #[tokio::test]
 async fn canonical_text_write_rejects_binary_controls_without_creating_file() {
     let tree = Tree::new();
-    let tool = text::Text::new(tree.root(), text::Operation::Write);
+    let tool = native(tree.root(), FsTool::Write);
     let arguments = json!({"path":"fresh/a.txt",
         "content":"hello\u{0000}world"});
     match tool.execute(context(), &arguments).await {
@@ -2860,7 +2824,7 @@ async fn canonical_text_write_rejects_binary_controls_without_creating_file() {
 async fn sealed_snapshot_edit_noop_range_may_overlap_real_change() {
     let tree = Tree::new();
     fs::write(tree.path("sample.txt"), "abc").unwrap();
-    let edit = edit::Edit::new(tree.root());
+    let edit = native(tree.root(), FsTool::Edit);
     let applied = call(
         &edit,
         json!({"path":"sample.txt","edits":[
@@ -2876,7 +2840,7 @@ async fn sealed_snapshot_edit_noop_range_may_overlap_real_change() {
 async fn snapshot_edit_tuples_are_independent_order_free_and_one_file() {
     let tree = Tree::new();
     fs::write(tree.path("f.txt"), "alpha beta gamma").unwrap();
-    let tool = edit::Edit::new(tree.root());
+    let tool = native(tree.root(), FsTool::Edit);
     let result = call(
         &tool,
         json!({"path":"f.txt","edits":[
@@ -2902,91 +2866,21 @@ async fn snapshot_edit_tuples_are_independent_order_free_and_one_file() {
     assert!(unknown.is_error);
 }
 #[tokio::test]
-async fn singular_edit_is_canonical_and_exact() {
+async fn edit_requires_one_snapshot_and_explicit_all_for_repeated_matches() {
     let tree = Tree::new();
     fs::write(tree.path("file.txt"), "a a a").unwrap();
-    let edit = edit::Edit::new(tree.root());
-    let ambiguous = call(&edit, json!({"path":"file.txt","old":"a","new":"b"})).await;
+    let edit = native(tree.root(), FsTool::Edit);
+    let ambiguous = call(&edit, json!({"path":"file.txt","edits":[["a","b"]]})).await;
     assert!(ambiguous.is_error);
-    assert!(
-        ambiguous.content.contains("3 matches"),
-        "{}",
-        ambiguous.content
-    );
     assert_eq!(fs::read_to_string(tree.path("file.txt")).unwrap(), "a a a");
-    let applied = call(
-        &edit,
-        json!({"path":"file.txt","old":"a","new":"b",
-        "all":true}),
-    )
-    .await;
+    let applied = call(&edit, json!({"path":"file.txt","edits":[["a","b",true]]})).await;
     assert_eq!(applied.content, "ok");
     assert_eq!(fs::read_to_string(tree.path("file.txt")).unwrap(), "b b b");
-    let noop = call(
-        &edit,
-        json!({"path":"file.txt","old":"b","new":"b",
-        "all":true}),
-    )
-    .await;
-    assert_eq!(noop.content, "unchanged");
     assert!(edit
-        .validate(&json!({"path":"file.txt","old":"","new":"x"}))
+        .validate(&json!({"path":"file.txt","old":"b","new":"c"}))
         .is_err());
-}
-#[tokio::test]
-async fn canonical_edit_schema_and_legacy_input_aliases_both_work() {
-    let tree = Tree::new();
-    fs::write(tree.path("a.txt"), "one two").unwrap();
-    let tool = edit::Edit::new(tree.root());
-    let new = call(
-        &tool,
-        json!({"edits":[{"path":"a.txt","old":"one",
-        "new":"ONE","all":false}]}),
-    )
-    .await;
-    assert_eq!(new.content, "ok 1 edits 1 files");
-    let old = call(
-        &tool,
-        json!({"edits":[{"path":"a.txt","old_text":"two",
-        "new_text":"TWO","replace_all":false}]}),
-    )
-    .await;
-    assert_eq!(old.content, "ok 1 edits 1 files");
-    assert_eq!(fs::read_to_string(tree.path("a.txt")).unwrap(), "ONE TWO");
-}
-#[tokio::test]
-async fn shared_edit_limits_and_bounded_multi_file_receipts() {
-    let tree = Tree::new();
-    let mut edits = Vec::new();
-    for file in 0..64 {
-        let path = format!("file{file:03}.txt");
-        let old = (0..8)
-            .map(|i| format!("a{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        fs::write(tree.path(&path), old).unwrap();
-        for index in 0..8 {
-            edits.push(json!({"path":path,"old_text":format!("a{index}"),
-                "new_text":format!("b{index}")}));
-        }
-    }
-    assert_eq!(edits.len(), 512);
-    let tool = edit::Edit::new(tree.root());
-    let reply = call(&tool, json!({"edits":edits})).await;
-    assert!(!reply.is_error, "{}", reply.content);
-    assert_eq!(reply.content, "ok 512 edits 64 files");
-    assert_eq!(
-        fs::read_to_string(tree.path("file000.txt")).unwrap(),
-        (0..8)
-            .map(|i| format!("b{i}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let too_many = (0..513)
-        .map(|_| json!({"old_text":"a","new_text":"b"}))
-        .collect::<Vec<_>>();
-    assert!(tool
-        .validate(&json!({"path":"file000.txt","edits":too_many}))
+    assert!(edit
+        .validate(&json!({"edits":[{"path":"file.txt","old_text":"b","new_text":"c"}]}))
         .is_err());
 }
 
@@ -2995,7 +2889,7 @@ async fn codex_patch_eof_and_mixed_line_endings_adapt_from_dotlink() {
     let tree = Tree::new();
     fs::write(tree.path("mixed.txt"), b"head\r\nold\ntail\r\n").unwrap();
     fs::write(tree.path("repeat.txt"), b"same\nsame\n").unwrap();
-    let patch = patch::Patch::new(tree.root());
+    let patch = native(tree.root(), FsTool::Patch);
     let crlf=call(&patch,json!({"patch":
         "*** Begin Patch\n*** Update File: mixed.txt\n@@\n head\n-old\n+new\n tail\n*** End Patch\n"
     })).await;
@@ -3031,7 +2925,7 @@ async fn binary_streamed_multi_range_handles_insert_delete_and_sha_precondition(
     original[10..14].copy_from_slice(b"WXYZ");
     fs::write(tree.path("blob.bin"), &original).unwrap();
     let sha = format!("{:x}", sha2::Sha256::digest(&original));
-    let tool = binary::Binary::new(tree.root(), binary::Operation::Edit);
+    let tool = native(tree.root(), FsTool::Bedit);
     let out = call(
         &tool,
         json!({"path":"blob.bin","sha256":sha,
@@ -3063,7 +2957,7 @@ async fn binary_streamed_multi_range_handles_insert_delete_and_sha_precondition(
 async fn search_incomplete_reasons_and_ambiguous_path_labels_are_explicit() {
     let tree = Tree::new();
     fs::write(tree.path("foo:bar.txt"), "REVIEW\n").unwrap();
-    let grep = search::Search::new(tree.root(), search::Operation::Grep);
+    let grep = native(tree.root(), FsTool::Grep);
     let page = call(
         &grep,
         json!({"path":".","pattern":"REVIEW","mode":"content"}),
@@ -3090,7 +2984,7 @@ REVIEW_NEEDLE
 ",
     );
     fs::write(tree.path("oversize.txt"), source).unwrap();
-    let grep = search::Search::new(tree.root(), search::Operation::Grep);
+    let grep = native(tree.root(), FsTool::Grep);
     let result = call(
         &grep,
         json!({"path":".","pattern":"REVIEW_NEEDLE",
@@ -3130,7 +3024,7 @@ async fn grep_retains_hit_when_long_path_context_exceeds_output_budget() {
         })
         .collect::<String>();
     fs::write(tree.path(&path), text).unwrap();
-    let grep = search::Search::new(tree.root(), search::Operation::Grep);
+    let grep = native(tree.root(), FsTool::Grep);
     let result = call(
         &grep,
         json!({"path":path,"pattern":"NEEDLE",
@@ -3153,7 +3047,7 @@ async fn lifecycle_copy_exact_files_directories_and_symlinks_without_overwrite()
     fs::create_dir_all(tree.path("src/nested")).unwrap();
     fs::write(tree.path("src/nested/code.rs"), b"canonical").unwrap();
     let root = tree.root();
-    let cp = lifecycle::Lifecycle::new(root.clone(), lifecycle::Operation::Copy);
+    let cp = native(root.clone(), FsTool::Copy);
     let copied = call(
         &cp,
         json!({"from":"src/nested/code.rs",
@@ -3177,13 +3071,13 @@ async fn lifecycle_copy_exact_files_directories_and_symlinks_without_overwrite()
         b"canonical"
     );
     assert!(
-        cp.validate(&json!({"from":"src","to":"src/copy","recursive":true}))
-            .is_err(),
+        cp.validate(&json!({"from":"src","to":"src/copy"})).is_err(),
         "cannot copy source directory inside itself"
     );
-    let denied = call(&cp, json!({"from":"src","to":"src_copy","recursive":false})).await;
-    assert!(denied.is_error, "directory copy needs explicit recursive");
-    let copied = call(&cp, json!({"from":"src","to":"src_copy","recursive":true})).await;
+    assert!(cp
+        .validate(&json!({"from":"src","to":"src_copy","recursive":false}))
+        .is_err());
+    let copied = call(&cp, json!({"from":"src","to":"src_copy"})).await;
     assert_eq!(copied.content, "ok");
     assert_eq!(
         fs::read(tree.path("src_copy/nested/code.rs")).unwrap(),
@@ -3219,7 +3113,7 @@ async fn lifecycle_move_is_exact_atomic_rename_never_copy_delete() {
     fs::create_dir_all(tree.path("src/deep")).unwrap();
     fs::write(tree.path("src/deep/old.txt"), "payload").unwrap();
     fs::create_dir_all(tree.path("new")).unwrap();
-    let mv = lifecycle::Lifecycle::new(tree.root(), lifecycle::Operation::Move);
+    let mv = native(tree.root(), FsTool::Move);
     let result = call(
         &mv,
         json!({"from":"src/deep/old.txt",
@@ -3326,12 +3220,12 @@ async fn lifecycle_hardlinks_are_regular_files_but_alias_roots_fail_preflight() 
     fs::hard_link(tree.path("original"), tree.path("alias")).unwrap();
     let root = tree.durable_root();
 
-    let read = text::Text::new(root.clone(), text::Operation::Read);
+    let read = native(root.clone(), FsTool::Read);
     let observed = call(&read, json!({"path":"original","numbered":false})).await;
     assert!(!observed.is_error, "{}", observed.content);
     assert_eq!(observed.content, "safe");
 
-    let tool = lifecycle::Lifecycle::new(root.clone(), lifecycle::Operation::Remove);
+    let tool = native(root.clone(), FsTool::Remove);
     let aliases = call(&tool, json!({"paths":["original","alias"]})).await;
     assert!(aliases.is_error);
     assert_eq!(fs::read(tree.path("original")).unwrap(), b"safe");
@@ -3349,7 +3243,7 @@ async fn atomic_replace_of_hardlink_breaks_only_named_link() {
     let tree = Tree::new();
     fs::write(tree.path("original"), b"old").unwrap();
     fs::hard_link(tree.path("original"), tree.path("alias")).unwrap();
-    let write = text::Text::new(tree.root(), text::Operation::Write);
+    let write = native(tree.root(), FsTool::Write);
     let result = call(&write, json!({"path":"original","content":"new"})).await;
     assert_eq!(result.content, "ok");
     assert_eq!(fs::read(tree.path("original")).unwrap(), b"new");
@@ -3364,7 +3258,7 @@ async fn lifecycle_delete_preflights_all_roots_and_does_not_follow_links() {
     fs::write(tree.path("other.txt"), b"other").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("../keep.txt", tree.path("nested/linked")).unwrap();
-    let rm = lifecycle::Lifecycle::new(tree.durable_root(), lifecycle::Operation::Remove);
+    let rm = native(tree.durable_root(), FsTool::Remove);
     let rejected = call(&rm, json!({"paths":["other.txt","nested"]})).await;
     assert!(rejected.is_error, "nonempty directory requires recursive");
     assert!(
@@ -3395,6 +3289,79 @@ async fn lifecycle_delete_preflights_all_roots_and_does_not_follow_links() {
     assert!(!left.iter().any(|name| name.starts_with(".aw-trash-")));
 }
 
+struct RegistrationProvider;
+impl Provider for RegistrationProvider {
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async { Err(Error::Protocol("provider unused")) })
+    }
+}
+
+#[test]
+fn admission_and_catalog_share_one_original_spec() {
+    use aw_tools::{
+        toolset::{ToolText, Toolset},
+        OperationId,
+    };
+
+    struct CountedRead(FilesystemTool, AtomicU64);
+    impl Tool for CountedRead {
+        fn spec(&self) -> ToolSpec {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.spec()
+        }
+        fn validate(&self, arguments: &Value) -> Result<()> {
+            self.0.validate(arguments)
+        }
+        fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+            self.0.execute(ctx, arguments)
+        }
+    }
+
+    let tree = Tree::new();
+    let actor = PrincipalId::new("local").unwrap();
+    let tool = Arc::new(CountedRead(
+        native(tree.root(), FsTool::Read),
+        AtomicU64::new(0),
+    ));
+    let set = Toolset::builder()
+        .tool_text(
+            OperationId::Fs(FsTool::Read),
+            ToolText::new().description("Read once."),
+        )
+        .build()
+        .unwrap();
+    let builder = Agent::builder(
+        Arc::new(RegistrationProvider),
+        AgentOptions::new("fixture", "model"),
+    );
+    let mut policy = builder.tool_policy_snapshot();
+    let mut offers = OfferContext {
+        all: false,
+        remaining: BTreeSet::from(["read"]),
+        policy: &mut policy,
+        actor: &actor,
+        router: &Default::default(),
+        catalog: Some(ConfiguredCatalog {
+            set: &set,
+            limits: &LocalToolLimits::default(),
+        }),
+    };
+    let builder = offer_shared(builder, tool.clone(), &mut offers).unwrap();
+    assert!(offers.remaining.is_empty());
+    let agent = builder.tool_policy(policy).build().unwrap();
+    assert_eq!(agent.tool_specs()[0].description, "Read once.");
+    assert_eq!(
+        agent.permitted_tool_binding(&actor, "read").unwrap().effect,
+        ToolEffect::Read
+    );
+    assert_eq!(tool.1.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn toolset_description_hooks_flow_into_registered_aw_catalog_without_grants() {
     use aw_tools::filesystem::schema::Tool as FsTool;
@@ -3402,22 +3369,11 @@ fn toolset_description_hooks_flow_into_registered_aw_catalog_without_grants() {
         toolset::{GrepProfile, ToolText, Toolset},
         OperationId,
     };
-
-    struct ProviderFixture;
-    impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("provider unused")) })
-        }
-    }
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
     let toolset = Toolset::builder()
         .grep(GrepProfile {
+            default_context: 5,
             max_context: 8,
             ..Default::default()
         })
@@ -3437,10 +3393,13 @@ fn toolset_description_hooks_flow_into_registered_aw_catalog_without_grants() {
         .unwrap();
 
     let builder = Agent::builder(
-        Arc::new(ProviderFixture),
+        Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
     let mut options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
+    options.limits.schema.grep_context_max = 3;
+    options.limits.pages.grep.max = 7;
+    options.limits.schema.read_line_limit = 4;
     options.selected_tools = vec!["grep".into(), "read".into()];
     let agent = configure_with_toolset(builder, actor, &options, &toolset)
         .unwrap()
@@ -3450,19 +3409,31 @@ fn toolset_description_hooks_flow_into_registered_aw_catalog_without_grants() {
     assert_eq!(specs.len(), 2);
     let grep = specs.iter().find(|s| s.name == "grep").unwrap();
     assert_eq!(grep.effect, ToolEffect::Read);
-    assert!(grep.description.contains("Custom search limit: 8."));
+    assert!(grep.description.contains("Custom search limit: 3."));
+    assert!(toolset
+        .filesystem_descriptor(FsTool::Grep)
+        .unwrap()
+        .description
+        .contains("Custom search limit: 8."));
     assert_eq!(
         grep.parameters["properties"]["pattern"]["description"],
         "A custom pattern to match."
     );
-    assert_eq!(grep.parameters["properties"]["context"]["maximum"], 8);
+    let props = &grep.parameters["properties"];
+    assert_eq!(props["context"]["maximum"], 3);
+    assert_eq!(props["context"]["default"], 3);
+    assert_eq!(props["limit"]["maximum"], 7);
+    assert_eq!(props["limit"]["default"], 7);
+    let read = specs.iter().find(|s| s.name == "read").unwrap();
+    assert_eq!(read.parameters["properties"]["lines"]["maximum"], 4);
     assert!(specs.iter().all(|s| s.name != "write"));
     // A toolset's .only() narrows AW native availability as well as the Graph.
     let builder = Agent::builder(
-        Arc::new(ProviderFixture),
+        Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
     let mut excluded = options.clone();
+    excluded.mode = ToolMode::Workspace;
     excluded.selected_tools = vec!["write".into()];
     assert!(configure_with_toolset(
         builder,
@@ -3479,21 +3450,10 @@ fn toolset_host_jobs_and_batch_metadata_hooks_share_original_authority() {
         toolset::{ToolText, Toolset},
         OperationId,
     };
-    struct ProviderFixture;
-    impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("provider unused")) })
-        }
-    }
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
     let builder = Agent::builder(
-        Arc::new(ProviderFixture),
+        Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
     let toolset = Toolset::builder()
@@ -3505,17 +3465,57 @@ fn toolset_host_jobs_and_batch_metadata_hooks_share_original_authority() {
             OperationId::JobsGet,
             ToolText::new()
                 .description_suffix("Custom status guidance.")
-                .argument("tail", "Model-facing combined tail budget."),
+                .argument(
+                    "tail",
+                    "Combined tail ${jobs.get_tail_default}/${jobs.get_tail_max}.",
+                ),
+        )
+        .tool_text(
+            OperationId::JobsList,
+            ToolText::new().description_suffix("Page cap: ${jobs.list_page_max}."),
         )
         .build()
         .unwrap();
     let mut options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
+    options.limits.job_profile.get_tail_default = 0;
+    options.limits.job_profile.get_tail_max = 32;
+    options.limits.jobs.max_exposed_jobs = 4;
     options.selected_tools = vec!["read".into(), "batch".into()];
-    let agent = configure_with_toolset(builder, actor, &options, &toolset)
+    let agent = configure_with_toolset(builder, actor.clone(), &options, &toolset)
         .unwrap()
         .build()
         .unwrap();
     let specs = agent.tool_specs();
+    let authority = agent.tool_binding_authority();
+    let controls = authority.select_tools(crate::JOB_CONTROL_NAMES).unwrap();
+    for &name in crate::JOB_CONTROL_NAMES {
+        let expected = match name {
+            "jobs_list" | "jobs_get" | "jobs_read" => ToolEffect::Read,
+            "jobs_ack" | "jobs_send" | "jobs_cancel" => ToolEffect::Control,
+            _ => panic!("unexpected Job control {name}"),
+        };
+        let (_, version) = controls.pinned_tool(name).unwrap();
+        let pin = if name == "jobs_send" {
+            ("aw-jobs-v2", 2)
+        } else {
+            ("aw-jobs-v1", 1)
+        };
+        assert_eq!(
+            (
+                version.implementation_revision(),
+                version.contract_version()
+            ),
+            pin,
+            "{name}"
+        );
+        let spec = specs.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(spec.effect, expected, "{name}");
+        assert_eq!(
+            authority.permitted_binding(&actor, name).unwrap().effect,
+            expected,
+            "{name}"
+        );
+    }
     let batch = specs.iter().find(|s| s.name == "batch").unwrap();
     assert_eq!(batch.effect, ToolEffect::Control);
     assert!(batch
@@ -3523,12 +3523,16 @@ fn toolset_host_jobs_and_batch_metadata_hooks_share_original_authority() {
         .contains("One Job coordinates all leaf edits."));
     assert_eq!(batch.parameters["properties"]["ops"]["type"], "array");
     let get = specs.iter().find(|s| s.name == "jobs_get").unwrap();
-    assert_eq!(get.effect, ToolEffect::Read);
     assert!(get.description.contains("Custom status guidance."));
     assert_eq!(
         get.parameters["properties"]["tail"]["description"],
-        "Model-facing combined tail budget."
+        "Combined tail 0/32."
     );
+    assert_eq!(get.parameters["properties"]["tail"]["default"], 0);
+    assert_eq!(get.parameters["properties"]["tail"]["maximum"], 32);
+    let list = specs.iter().find(|s| s.name == "jobs_list").unwrap();
+    assert!(list.description.contains("Page cap: 4."));
+    assert_eq!(list.parameters["properties"]["limit"]["maximum"], 4);
     assert!(
         specs.iter().all(|s| s.name != "write"),
         "Tool metadata must not widen the read-only mode"
@@ -3543,7 +3547,7 @@ fn toolset_host_jobs_and_batch_metadata_hooks_share_original_authority() {
         .build()
         .unwrap();
     let builder = Agent::builder(
-        Arc::new(ProviderFixture),
+        Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
     assert!(configure_with_toolset(
@@ -3564,7 +3568,10 @@ async fn toolset_builder_narrows_direct_grep_schema_and_execution_together() {
         .grep(GrepProfile {
             default_context: 1,
             max_context: 2,
-            ..Default::default()
+            limits: aw_tools::search::GrepLimits {
+                output_bytes: 1024,
+                ..Default::default()
+            },
         })
         .jobs(JobProfile {
             get_tail_default: 256,
@@ -3573,12 +3580,14 @@ async fn toolset_builder_narrows_direct_grep_schema_and_execution_together() {
         })
         .build()
         .unwrap();
-    let options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly).with_toolset(&factory);
+    let mut options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
+    options.limits.grep_work.output_bytes = 768;
+    let options = options.with_toolset(&factory);
     let limits = options
         .limits
         .validate_for_names(&["grep"], false, false)
         .unwrap();
-    let grep = search::Search::with_limits(tree.root(), search::Operation::Grep, limits);
+    let grep = FilesystemTool::local(tree.root().into(), FsTool::Grep, limits);
     assert_eq!(
         grep.spec().parameters["properties"]["context"]["maximum"],
         2
@@ -3587,6 +3596,12 @@ async fn toolset_builder_narrows_direct_grep_schema_and_execution_together() {
         grep.spec().parameters["properties"]["context"]["default"],
         1
     );
+    assert!(grep.spec().parameters["properties"]
+        .get("parallel")
+        .is_none());
+    assert!(grep
+        .validate(&json!({"pattern":"hit","parallel":true}))
+        .is_err());
     let found = call(&grep, json!({"pattern":"hit","path":"sample.txt"})).await;
     assert!(!found.is_error, "{}", found.content);
     assert!(found.content.contains("before"), "{}", found.content);
@@ -3595,6 +3610,17 @@ async fn toolset_builder_narrows_direct_grep_schema_and_execution_together() {
         .validate(&json!({"pattern":"hit","context":3,"before":0,"after":0}))
         .is_err());
     assert!(grep.validate(&json!({"pattern":"hit","before":3})).is_err());
+
+    fs::write(tree.path("many.txt"), "hit\n".repeat(120)).unwrap();
+    let request = json!({"pattern":"hit","path":"many.txt","context":0});
+    let page = call(&grep, request.clone()).await;
+    assert!(page.truncated && page.content.len() <= 768);
+    assert!(page.content.contains("more offset="));
+    let mut ctx = context();
+    ctx.result_budget_bytes = 512;
+    let smaller = grep.execute(ctx, &request).await.unwrap();
+    assert!(smaller.truncated && smaller.content.len() <= 512);
+    assert!(smaller.content.len() < page.content.len());
 }
 
 #[tokio::test]
@@ -3602,7 +3628,7 @@ async fn sealed_grep_context_and_copy_recursive_default() {
     let tree = Tree::new();
     fs::create_dir_all(tree.path("source/sub")).unwrap();
     fs::write(tree.path("source/sub/f.rs"), "before\nmatch\nafter\n").unwrap();
-    let find = search::Search::new(tree.root(), search::Operation::Grep);
+    let find = native(tree.root(), FsTool::Grep);
     let searched = call(
         &find,
         json!({"path":"source","pattern":"match",
@@ -3612,7 +3638,7 @@ async fn sealed_grep_context_and_copy_recursive_default() {
     assert!(!searched.is_error, "{}", searched.content);
     assert!(searched.content.contains("before"), "{}", searched.content);
     assert!(searched.content.contains("after"), "{}", searched.content);
-    let cp = lifecycle::Lifecycle::new(tree.root(), lifecycle::Operation::Copy);
+    let cp = native(tree.root(), FsTool::Copy);
     let copied = call(&cp, json!({"from":"source","to":"copied"})).await;
     assert_eq!(copied.content, "ok");
     assert_eq!(
@@ -3638,7 +3664,7 @@ async fn sealed_grep_context_and_copy_recursive_default() {
     assert!(!exact.is_error, "{}", exact.content);
     assert!(exact.content.contains("before"), "{}", exact.content);
     assert!(!exact.content.contains("after"), "{}", exact.content);
-    let patch = patch::Patch::new(tree.root());
+    let patch = native(tree.root(), FsTool::Patch);
     assert!(patch.spec().parameters["properties"]
         .get("best_effort")
         .is_none());
@@ -3694,28 +3720,12 @@ fn final_unix_local_catalog_schema_footprint_is_measured() {
     );
     assert_eq!(specs.len(), 21, "unexpected Unix local catalog: {names:?}");
     for expected in [
-        "ls",
-        "find",
-        "grep",
-        "read",
-        "write",
-        "edit",
-        "patch",
-        "cp",
-        "mv",
-        "rm",
-        "bread",
-        "bwrite",
-        "bedit",
-        "bash",
-        "batch",
-        "jobs_list",
-        "jobs_get",
-        "jobs_read",
-        "jobs_ack",
-        "jobs_send",
-        "jobs_cancel",
-    ] {
+        "ls", "find", "grep", "read", "write", "edit", "patch", "cp", "mv", "rm", "bread",
+        "bwrite", "bedit", "bash", "batch",
+    ]
+    .into_iter()
+    .chain(crate::JOB_CONTROL_NAMES.iter().copied())
+    {
         assert!(names.contains(&expected), "missing {expected}: {names:?}");
     }
     for removed in [
@@ -3733,35 +3743,9 @@ fn final_unix_local_catalog_schema_footprint_is_measured() {
 
 #[test]
 fn dl150_schema_and_compact_rendering_budgets_are_measured() {
-    let tree = Tree::new();
-    let root = tree.root();
-    let tools: Vec<Box<dyn Tool>> = vec![
-        Box::new(search::Search::new(root.clone(), search::Operation::Ls)),
-        Box::new(search::Search::new(root.clone(), search::Operation::Find)),
-        Box::new(search::Search::new(root.clone(), search::Operation::Grep)),
-        Box::new(text::Text::new(root.clone(), text::Operation::Read)),
-        Box::new(text::Text::new(root.clone(), text::Operation::Write)),
-        Box::new(edit::Edit::new(root.clone())),
-        Box::new(patch::Patch::new(root.clone())),
-        Box::new(lifecycle::Lifecycle::new(
-            root.clone(),
-            lifecycle::Operation::Copy,
-        )),
-        Box::new(lifecycle::Lifecycle::new(
-            root.clone(),
-            lifecycle::Operation::Move,
-        )),
-        Box::new(lifecycle::Lifecycle::new(
-            root.clone(),
-            lifecycle::Operation::Remove,
-        )),
-        Box::new(binary::Binary::new(root.clone(), binary::Operation::Read)),
-        Box::new(binary::Binary::new(root.clone(), binary::Operation::Write)),
-        Box::new(binary::Binary::new(root, binary::Operation::Edit)),
-    ];
     let mut total = 0usize;
-    for tool in tools {
-        let spec = tool.spec();
+    for tool in FsTool::ALL {
+        let spec = FilesystemTool::routed(tool, LocalToolLimits::default()).spec();
         let bytes = serde_json::to_vec(&spec).unwrap().len();
         println!("schema {} {}", spec.name, bytes);
         total += bytes;
@@ -3870,19 +3854,21 @@ fn durable_private_state_enables_rm_for_direct_and_graph_surfaces() {
 }
 
 #[test]
-fn read_write_full_modes_are_backwards_compatible_but_never_widen() {
+fn current_tool_modes_do_not_reinterpret_stored_labels_as_cli_grants() {
     use aw_tools::filesystem::access::{Access, Action};
-    assert_eq!("rw".parse::<ToolMode>().unwrap(), ToolMode::Workspace);
-    assert_eq!(
-        "workspace".parse::<ToolMode>().unwrap(),
-        ToolMode::Workspace
-    );
-    assert_eq!("full".parse::<ToolMode>().unwrap(), ToolMode::Trusted);
-    assert_eq!("trusted".parse::<ToolMode>().unwrap(), ToolMode::Trusted);
-    assert_eq!(ToolMode::Workspace.to_string(), "rw");
-    assert_eq!(ToolMode::Trusted.to_string(), "full");
-    assert_eq!(ToolMode::Workspace.storage_label(), "workspace");
-    assert_eq!(ToolMode::Trusted.storage_label(), "trusted");
+    for (mode, cli, stored) in [
+        (ToolMode::Workspace, "rw", "workspace"),
+        (ToolMode::Trusted, "full", "trusted"),
+    ] {
+        assert_eq!(cli.parse::<ToolMode>().unwrap(), mode);
+        assert_eq!(mode.to_string(), cli);
+        assert!(stored.parse::<ToolMode>().is_err());
+        assert_eq!(mode.storage_label(), stored);
+        assert_eq!(
+            serde_json::from_value::<ToolMode>(json!(stored)).unwrap(),
+            mode
+        );
+    }
     assert!(!Access::ReadOnly.permits(Action::Remove));
     assert!(Access::ReadWrite.permits(Action::Copy));
     assert!(!Access::ReadWrite.permits(Action::Shell));
@@ -3910,8 +3896,23 @@ async fn canonical_discovery_and_grep_page_offsets_resume_without_repeating() {
 ",
     )
     .unwrap();
-    let find = search::Search::new(tree.root(), search::Operation::Find);
-    let first = call(&find, json!({"glob":"*.txt","limit":1})).await;
+    let mut pages = aw_tools::filesystem::schema::PageLimits::default();
+    pages.find.max = 1;
+    pages.grep.default = 1;
+    let catalog = aw_tools::toolset::Toolset::builder()
+        .pages(pages)
+        .build()
+        .unwrap();
+    let limits = crate::LocalToolLimits::default()
+        .with_toolset(&catalog)
+        .validate()
+        .unwrap();
+    let find = FilesystemTool::local(tree.root().into(), FsTool::Find, limits);
+    let schema = find.spec().parameters;
+    assert_eq!(schema["properties"]["limit"]["default"], 1);
+    assert_eq!(schema["properties"]["limit"]["maximum"], 1);
+    assert!(find.validate(&json!({"limit":2})).is_err());
+    let first = call(&find, json!({"glob":"*.txt"})).await;
     assert_eq!(
         first.content,
         "f  a.txt
@@ -3931,13 +3932,8 @@ more offset=2
         "f  c.txt
 "
     );
-    let grep = search::Search::new(tree.root(), search::Operation::Grep);
-    let a = call(
-        &grep,
-        json!({"pattern":"needle","mode":"content",
-        "limit":1}),
-    )
-    .await;
+    let grep = FilesystemTool::local(tree.root().into(), FsTool::Grep, limits);
+    let a = call(&grep, json!({"pattern":"needle","mode":"content"})).await;
     assert!(a.content.contains("a.txt:1:"), "{}", a.content);
     assert!(
         a.content.ends_with(
@@ -3980,7 +3976,7 @@ async fn grep_has_independent_paging_and_incomplete_coverage() {
 ",
     )
     .unwrap();
-    let grep = search::Search::new(tree.root(), search::Operation::Grep);
+    let grep = native(tree.root(), FsTool::Grep);
     let first = call(
         &grep,
         json!({"pattern":"needle","mode":"files",
@@ -4003,11 +3999,11 @@ async fn sealed_atomic_parent_suffix_for_write_and_copy() {
     fs::create_dir_all(tree.path("source/sub")).unwrap();
     fs::write(tree.path("source/sub/f.txt"), "data").unwrap();
     let root = tree.root();
-    let write = text::Text::new(root.clone(), text::Operation::Write);
+    let write = native(root.clone(), FsTool::Write);
     let written = call(&write, json!({"path":"fresh/deep/a.txt","content":"ok"})).await;
     assert_eq!(written.content, "ok");
     assert_eq!(fs::read(tree.path("fresh/deep/a.txt")).unwrap(), b"ok");
-    let cp = lifecycle::Lifecycle::new(root.clone(), lifecycle::Operation::Copy);
+    let cp = native(root.clone(), FsTool::Copy);
     let result = call(&cp, json!({"from":"source","to":"copy/new/deep"})).await;
     assert_eq!(result.content, "ok");
     assert_eq!(
@@ -4044,7 +4040,7 @@ async fn unix_utf8_control_names_are_reversible_model_paths() {
     fs::write(tree.path(tabbed), "tabbed\n").unwrap();
     let root = tree.durable_root();
 
-    let find = search::Search::new(root.clone(), search::Operation::Find);
+    let find = native(root.clone(), FsTool::Find);
     let listed = call(&find, json!({"kind":"file","limit":20})).await;
     assert!(!listed.is_error, "{}", listed.content);
     assert!(
@@ -4058,11 +4054,11 @@ async fn unix_utf8_control_names_are_reversible_model_paths() {
         listed.content
     );
 
-    let read = text::Text::new(root.clone(), text::Operation::Read);
+    let read = native(root.clone(), FsTool::Read);
     let exact = call(&read, json!({"path":newline,"numbered":false})).await;
     assert_eq!(exact.content, "newline\n");
 
-    let grep = search::Search::new(root.clone(), search::Operation::Grep);
+    let grep = native(root.clone(), FsTool::Grep);
     let hit = call(
         &grep,
         json!({"pattern":"newline","path":".","mode":"content"}),
@@ -4074,7 +4070,7 @@ async fn unix_utf8_control_names_are_reversible_model_paths() {
         hit.content
     );
 
-    let rm = lifecycle::Lifecycle::new(root, lifecycle::Operation::Remove);
+    let rm = native(root, FsTool::Remove);
     let removed = call(&rm, json!({"paths":[newline]})).await;
     assert_eq!(removed.content, "ok");
     assert!(!tree.path(newline).exists());
@@ -4099,7 +4095,7 @@ async fn unix_non_utf8_filenames_are_omitted_with_exact_path_encoding_warning() 
     )
     .unwrap();
     let root = tree.root();
-    let find = search::Search::new(root.clone(), search::Operation::Find);
+    let find = native(root.clone(), FsTool::Find);
     let entries = call(&find, json!({"path":"."})).await;
     assert!(!entries.is_error, "{}", entries.content);
     assert!(entries.content.contains(
@@ -4115,7 +4111,7 @@ async fn unix_non_utf8_filenames_are_omitted_with_exact_path_encoding_warning() 
         !entries.content.contains("\u{fffd}"),
         "lossy replacement characters must not become reusable paths"
     );
-    let grep = search::Search::new(root, search::Operation::Grep);
+    let grep = native(root, FsTool::Grep);
     let result = call(&grep, json!({"pattern":"needle","mode":"files"})).await;
     assert!(!result.is_error, "{}", result.content);
     assert!(result.content.contains(

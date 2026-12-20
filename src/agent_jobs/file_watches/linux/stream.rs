@@ -18,34 +18,40 @@ pub(super) async fn drive(
     let Ok(caller) = PrincipalId::new(&job.created_by) else {
         return;
     };
-    let (Some(binding), SourceCondition::Changes(ref watch)) = (job.source_binding, &job.condition)
+    let (Some(binding), SourceCondition::Changes(watch)) = (job.source_binding, job.condition)
     else {
         return;
     };
-    let origin = host.binding().canonical_ref();
+    let source = Arc::new(DirectorySource {
+        store,
+        host,
+        caller,
+        reference: job.job_ref,
+        binding,
+        watch,
+    });
     loop {
-        let result = run(
-            &store,
-            &host,
-            &caller,
-            &job.job_ref,
-            (&binding, watch),
-            &layout,
-            initial.take(),
-        )
-        .await;
-        match result {
+        match run(&source, &layout, initial.take()).await {
             Ok(()) => return,
             // A detached worker must leave recovery to the next owner.
-            Err(_) if matches!(host.with_file_owner(|| Ok(())), Err(Error::Denied(_))) => return,
+            Err(_)
+                if matches!(
+                    source.host.with_file_owner(|| Ok(())),
+                    Err(Error::Denied(_))
+                ) =>
+            {
+                return
+            }
             Err(err) if permanent(&err) => {
-                if host
-                    .with_file_owner(|| {
-                        store.fail_file_source_job(&caller, origin, &job.job_ref, &binding)
-                    })
-                    .is_ok()
-                {
-                    let _ = host.notify_file_events().await;
+                let DirectorySource {
+                    store,
+                    host,
+                    caller,
+                    reference,
+                    binding,
+                    ..
+                } = source.as_ref();
+                if retire_failed(store, host, caller, reference, binding).await {
                     return;
                 }
             }
@@ -64,35 +70,58 @@ struct WatchedDirectory {
     layout: Arc<SandboxLayoutUse>,
 }
 
-async fn open(
-    grant: Arc<FileWatchGrant>,
-    watch: Arc<FileChanges>,
-    layout: Arc<SandboxLayoutUse>,
-) -> Result<WatchedDirectory> {
-    tokio::task::spawn_blocking(move || {
-        let native = grant.arm_changes(&watch)?;
-        Ok(WatchedDirectory { native, layout })
-    })
-    .await
-    .map_err(|_| Error::Storage("file watcher did not finish arming"))?
+struct DirectorySource {
+    store: SessionStore,
+    host: AgentListHost,
+    caller: PrincipalId,
+    reference: String,
+    binding: [u8; 32],
+    watch: FileChanges,
+}
+
+impl DirectorySource {
+    fn waiting(&self) -> Result<bool> {
+        self.store.file_source_waiting(
+            &self.caller,
+            self.host.binding().canonical_ref(),
+            &self.reference,
+            &self.binding,
+        )
+    }
+
+    // Check the original registration after the blocking pool wait, not
+    // before it. The Store lock is gone before touching the kernel queue.
+    async fn while_waiting<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&FileChanges) -> Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if !source.waiting()? {
+                return Ok(None);
+            }
+            operation(&source.watch).map(Some)
+        })
+        .await
+        .map_err(|_| Error::Storage("directory watch worker did not finish"))?
+    }
 }
 
 async fn run(
-    store: &SessionStore,
-    host: &AgentListHost,
-    caller: &PrincipalId,
-    reference: &str,
-    (binding, watch): (&[u8; 32], &FileChanges),
+    source: &Arc<DirectorySource>,
     layout: &Arc<SandboxLayoutUse>,
     initial: Option<WatchedDirectory>,
 ) -> Result<()> {
+    let DirectorySource {
+        store,
+        host,
+        caller,
+        reference,
+        binding,
+        ..
+    } = source.as_ref();
     let origin = host.binding().canonical_ref();
-    let waiting = || -> Result<bool> {
-        Ok(store
-            .source_job_get(caller, origin, reference)?
-            .is_some_and(|job| job.state == aw_store::SourceJobState::Waiting))
-    };
-    if !waiting()? {
+    if !source.waiting()? {
         return Ok(());
     }
     let grant = Arc::new(current_grant(store, host, caller)?);
@@ -104,11 +133,19 @@ async fn run(
             store.append_file_changes_with_delivery(caller, origin, reference, binding, changes)
         })
     };
-    let watch = Arc::new(watch.clone());
+    let open = |layout| {
+        let reader = grant.clone();
+        source.while_waiting(move |watch| {
+            let native = reader.arm_changes(watch)?;
+            Ok(WatchedDirectory { native, layout })
+        })
+    };
     let mut native = if let Some(native) = initial {
         native
     } else {
-        let restored = open(grant.clone(), watch.clone(), layout.clone()).await?;
+        let Some(restored) = open(layout.clone()).await? else {
+            return Ok(());
+        };
         publish(&[FileChange::RescanRequired {}])?;
         let _ = host.notify_file_events().await;
         restored
@@ -130,7 +167,7 @@ async fn run(
         let mut ready = tokio::select! {
             biased;
             _ = maintenance.tick() => {
-                if !waiting()? {
+                if !source.waiting()? {
                     return Ok(());
                 }
                 if current_grant(store, host, caller)?.digest() != binding {
@@ -147,13 +184,15 @@ async fn run(
         };
         reconcile = more;
         let reader = grant.clone();
-        let filter = watch.clone();
-        let (returned, batch) = tokio::task::spawn_blocking(move || {
-            let batch = reader.read_changes(&filter, &mut native.native);
-            (native, batch)
-        })
-        .await
-        .map_err(|_| Error::Storage("file watcher failed reading its queue"))?;
+        let Some((returned, batch)) = source
+            .while_waiting(move |watch| {
+                let batch = reader.read_changes(watch, &mut native.native);
+                Ok((native, batch))
+            })
+            .await?
+        else {
+            return Ok(());
+        };
         native = returned;
         let (changes, rearm) = match batch {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -163,11 +202,11 @@ async fn run(
             other => other?,
         };
         drop(ready);
-        if !waiting()? {
-            return Ok(());
-        }
         if rearm {
-            native = open(grant.clone(), watch.clone(), native.layout.clone()).await?;
+            let Some(reopened) = open(native.layout.clone()).await? else {
+                return Ok(());
+            };
+            native = reopened;
             io = AsyncFd::new(native.native.as_fd().try_clone_to_owned()?)?;
         }
         if !changes.is_empty() {

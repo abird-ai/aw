@@ -42,7 +42,7 @@ pub(super) fn bound_owner(
     store: &aw_store::SessionStore,
     context: aw_host::service::CallContext<'_>,
 ) -> Result<TimelineOwner> {
-    if !router.supports_host_finite_jobs(store, context.caller()) {
+    if !router.matches_owner(store, context.caller()) {
         return Err(UNAVAILABLE);
     }
     let origin = registered_owner(router, context.current_agent_ref())?;
@@ -148,7 +148,7 @@ fn authority<'a>(
     if ctx.scope.is_none() {
         return Err(Error::Denied("Turn timeline requires a journaled caller"));
     }
-    let caller = router.children_owner(ctx)?;
+    let caller = router.execution_owner(ctx)?;
     let route = target
         .map(|h| {
             router

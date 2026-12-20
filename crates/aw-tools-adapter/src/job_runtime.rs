@@ -315,43 +315,57 @@ impl JobStatusRead<'_> {
         };
         self.0
             .ctx
-            .with_peer_tool_commits(&[&self.0.binding, &payload.scope.binding], || Ok(()))?;
+            .with_peer_tool_commits(&[&self.0.binding, &payload.grant.0.binding], || Ok(()))?;
         // The Actor guard has returned. No runtime lock is held under it, and
         // these final checks cannot invoke another authority-changing callback.
         self.check_current()?;
-        payload.check_current()
+        payload.grant.check_current()
     }
 }
 
-/// One finite payload read, borrowing its original invocation and namespace.
-/// Retains exact peer authority; later grants never reopen an in-flight read.
+/// Capture jobs_read before routing. A later grant cannot reopen this read.
+pub(crate) struct JobReadGrant<'a>(JobScope<'a>);
+
+impl<'a> JobReadGrant<'a> {
+    fn check_peer(&self) -> Result<()> {
+        self.0.check_scope("Job payload scope is no longer live")?;
+        self.0.check_peer("Job payload authority is not live")
+    }
+
+    fn check_current(&self) -> Result<()> {
+        self.0.check_current(
+            "Job payload scope is no longer live",
+            "Job payload authority is not live",
+        )
+    }
+
+    pub(crate) fn check_route(&self) -> Result<()> {
+        self.check_peer()?;
+        self.check_current()
+    }
+
+    pub(crate) fn into_finite(self, id: &'a str) -> Result<JobPayloadRead<'a>> {
+        let read = JobPayloadRead { grant: self, id };
+        read.check()?;
+        Ok(read)
+    }
+}
+
+/// Finite output also requires the original producer grants.
 pub(crate) struct JobPayloadRead<'a> {
-    scope: JobScope<'a>,
-    id: String,
+    grant: JobReadGrant<'a>,
+    id: &'a str,
 }
 
 impl JobPayloadRead<'_> {
     pub(crate) fn check(&self) -> Result<()> {
-        self.scope
-            .check_scope("Job payload scope is no longer live")?;
-        self.scope.check_peer("Job payload authority is not live")?;
-        // Gate and producer availability callbacks can change authority or
-        // the namespace. Recheck afterward; retain no guard between checks.
-        if !self
-            .scope
-            .host
-            .payload_authorized(&self.scope.ctx.actor, &self.id)
-        {
+        self.grant.check_peer()?;
+        let scope = &self.grant.0;
+        if !scope.host.payload_authorized(&scope.ctx.actor, self.id) {
             return Err(Error::Denied("Job payload authority is not live"));
         }
-        self.check_current()
-    }
-
-    pub(crate) fn check_current(&self) -> Result<()> {
-        self.scope.check_current(
-            "Job payload scope is no longer live",
-            "Job payload authority is not live",
-        )
+        // Recheck after Actor and producer availability callbacks.
+        self.grant.check_current()
     }
 }
 
@@ -871,8 +885,9 @@ impl JobRuntime {
         tool_limits.validate_job_runtime_capacity(
             concurrency.graph_width,
             max_graph_nodes,
-            !native_tools.is_empty(),
-            false,
+            &native_tools,
+            allow_agent_graph,
+            None,
         )?;
         let parallelism = Arc::new(GraphParallelism::new(concurrency)?);
         let exposure = Arc::new(ExposureIndex::new(tool_limits.jobs.max_retained_jobs)?);
@@ -1122,27 +1137,20 @@ impl JobRuntime {
         })
     }
 
-    /// Status access never grants retained-output access. Bind one read to the
-    /// original namespace and exact jobs_read grant before any payload wait.
-    pub(crate) fn payload_read<'a>(
+    pub(crate) fn read_grant<'a>(
         &'a self,
         ctx: &'a ToolContext,
         host: &Arc<JobHost>,
-        id: &str,
-    ) -> Result<JobPayloadRead<'a>> {
-        let read = JobPayloadRead {
-            scope: self.operation_scope(
-                ctx,
-                host,
-                "jobs_read",
-                aw_agent_core::ToolEffect::Read,
-                "Job payload scope is no longer live",
-                "Job payload authority is not live",
-            )?,
-            id: id.to_owned(),
-        };
-        read.check()?;
-        Ok(read)
+    ) -> Result<JobReadGrant<'a>> {
+        self.operation_scope(
+            ctx,
+            host,
+            "jobs_read",
+            aw_agent_core::ToolEffect::Read,
+            "Job payload scope is no longer live",
+            "Job payload authority is not live",
+        )
+        .map(JobReadGrant)
     }
 
     fn operation_scope<'a>(
@@ -1456,8 +1464,9 @@ impl JobRuntime {
         self.tool_limits.validate_job_runtime_capacity(
             self.parallelism.max_width().min(self.max_graph_nodes),
             self.max_graph_nodes,
-            !self.native_tools.is_empty(),
-            true,
+            &self.native_tools,
+            self.allow_agent_graph,
+            Some(&shell),
         )?;
         self.shells.register(shell)
     }
@@ -1527,15 +1536,11 @@ impl JobRuntime {
     }
 
     pub(crate) fn job_profile(&self) -> aw_tools::toolset::JobProfile {
-        self.tool_limits.job_profile
+        self.tool_limits.effective_job_profile()
     }
 
     pub(crate) fn job_list_limit(&self) -> usize {
-        self.tool_limits
-            .jobs
-            .max_exposed_jobs
-            .min(self.tool_limits.job_profile.list_page_max)
-            .min(aw_tools::filesystem::job_manager::MAX_JOB_LIST_PAGE)
+        self.job_profile().list_page_max
     }
     pub(crate) fn result_limit(&self) -> usize {
         self.tool_limits.result_bytes
@@ -2340,6 +2345,7 @@ mod tests {
 
     #[derive(Default)]
     struct ReplayRouter {
+        on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         kind_probe: Option<Arc<aw_tools::filesystem::job_manager::JobManager>>,
         published_kinds: Mutex<HashMap<String, FiniteJobKind>>,
         settled_refs: Mutex<Vec<String>>,
@@ -2366,6 +2372,17 @@ mod tests {
             _: &std::path::Path,
         ) -> Result<Box<dyn Send>> {
             Ok(Box::new(()))
+        }
+
+        fn prepare_finite_process_launch(
+            &self,
+            _: &crate::agent_jobs::FiniteExposureOwner,
+            _: &str,
+        ) -> Result<crate::agent_jobs::FiniteProcessLaunch> {
+            Ok(Box::new(|launch| {
+                launch();
+                Ok(())
+            }))
         }
 
         fn settle_finite(
@@ -2449,9 +2466,15 @@ mod tests {
         fn read<'a>(
             &'a self,
             _ctx: &'a ToolContext,
-            _request: crate::agent_jobs::AgentJobRead,
+            request: crate::agent_jobs::AgentJobRead,
         ) -> crate::agent_jobs::AgentJobFuture<'a> {
-            Box::pin(async { Ok(None) })
+            Box::pin(async move {
+                let change = self.on_read.lock().unwrap().take();
+                if let Some(change) = change {
+                    change();
+                }
+                Ok((request.reference == ".").then(|| ToolOutput::text("history")))
+            })
         }
         fn send<'a>(
             &'a self,
@@ -2543,6 +2566,39 @@ mod tests {
             execution_scope: None,
             live_step_gate: None,
         };
+        let direct = crate::native_filesystem::ambient::AmbientRoot::new(
+            root_handle.clone(),
+            Some(root.clone()),
+            runtime.agent_jobs.clone(),
+        )
+        .for_tool(
+            &agent.tool_binding_authority(),
+            aw_tools::filesystem::schema::Tool::Read,
+        );
+        let refused = |worker: crate::native_filesystem::ambient::DirectWorker| {
+            worker.run_blocking(ctx.clone(), |_, _| -> Result<()> {
+                panic!("a replacement cannot admit an earlier worker")
+            })
+        };
+        let queued = direct.worker(&ctx).unwrap();
+        runtime.agent_jobs.replace(router.clone()).unwrap();
+        assert!(matches!(
+            refused(queued).await.unwrap(),
+            Err(Error::Denied("Agent Job router registration changed"))
+        ));
+        let queued = direct.worker(&ctx).unwrap();
+        let mut sibling = agent.fresh_execution_identity().unwrap();
+        sibling
+            .revoke_registered_source_tool(&actor, "read", &ToolSource::trusted_host())
+            .unwrap();
+        sibling
+            .permit_registered_host_tool(actor.clone(), "read")
+            .unwrap();
+        assert!(matches!(
+            refused(queued).await.unwrap(),
+            Err(Error::Denied(_))
+        ));
+
         let pathless = crate::native_filesystem::ambient::AmbientRoot::new(
             root_handle,
             None,
@@ -3145,6 +3201,67 @@ mod tests {
             assert!(!fresh.is_error, "{}", fresh.content);
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jobs_read_keeps_original_router_and_grant_through_finite_fallback() {
+        use crate::jobs_tools::{JobsKind, JobsTool};
+        use aw_agent_core::Tool as _;
+        use aw_tools::filesystem::job_manager::OutputStream;
+        use serde_json::json;
+
+        let (root, mut agent, runtime, mut ctx) = shell_runtime_fixture();
+        let host = runtime.host_for(&ctx).unwrap();
+        let router = Arc::new(ReplayRouter::default());
+        runtime.agent_jobs.replace(router.clone()).unwrap();
+        let job = runtime
+            .start_graph(
+                &ctx,
+                &json!({"ops":[["read",{"path":"a.txt","numbered":false}]]}),
+                true,
+            )
+            .unwrap();
+        job.task.await.unwrap().unwrap();
+        let read = JobsTool::new(runtime.clone(), JobsKind::Read);
+        ctx.effect = ToolEffect::Read;
+
+        // Reinstalling even the same router invalidates its history result.
+        let slot = runtime.agent_jobs.clone();
+        *router.on_read.lock().unwrap() = Some(Box::new(move || {
+            let original = slot.current().unwrap().unwrap();
+            slot.replace(original).unwrap();
+        }));
+        assert!(matches!(
+            read.execute(ctx.clone(), &json!({})).await,
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(
+            read.execute(ctx.clone(), &json!({})).await.unwrap().content,
+            "history"
+        );
+
+        let actor = ctx.actor.clone();
+        *router.on_read.lock().unwrap() = Some(Box::new(move || {
+            agent
+                .revoke_registered_source_tool(&actor, "jobs_read", &ToolSource::trusted_host())
+                .unwrap();
+            agent
+                .permit_registered_host_tool(actor, "jobs_read")
+                .unwrap();
+        }));
+        let args = json!({"ref":host.job_ref(&job.id, Some(1)).unwrap().to_string()});
+        assert!(matches!(
+            read.execute(ctx.clone(), &args).await,
+            Err(Error::Denied(_))
+        ));
+        let (summary, _) = host
+            .manager()
+            .output_summary(&job.id, 1, OutputStream::Result)
+            .unwrap();
+        assert_eq!(summary.delivered_high_water, 0);
+        assert_eq!(read.execute(ctx, &args).await.unwrap().content, "native\n");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

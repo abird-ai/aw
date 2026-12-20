@@ -13,13 +13,16 @@ use crate::{
     jobs_list::{JobsList, ListAnchor},
     Error, Result,
 };
-use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
+use aw_agent_core::{Tool, ToolContext, ToolFuture, ToolOutput, ToolSpec};
+pub(crate) use aw_control::job_contracts::JobMethod as JobsKind;
 use aw_control::job_contracts::{
-    Encoding, JobInput, JobLimits, JobMethod, JobParams, JobView, ListScope, Offset,
+    Encoding, JobInput, JobLimits, JobParams, JobView, ListScope, Offset,
 };
 use aw_tools::{
     filesystem::job_manager::{OutputPosition, OutputStream},
     job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode},
+    toolset::JobProfile,
+    OperationId,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -66,16 +69,6 @@ pub(crate) fn parse_event_rules(value: &Value) -> Result<EventRuleSet> {
     EventRuleSet::new(rules).map_err(Error::Denied)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JobsKind {
-    List,
-    Get,
-    Read,
-    Ack,
-    Send,
-    Cancel,
-}
-
 #[derive(Clone)]
 pub(crate) struct JobsTool {
     runtime: Arc<JobRuntime>,
@@ -116,10 +109,9 @@ impl JobsTool {
         job_control::fingerprint(operation, &semantic)
     }
 
-    fn limits(&self) -> JobLimits {
-        let profile = self.runtime.job_profile();
+    fn limits(profile: JobProfile) -> JobLimits {
         JobLimits {
-            list_items: self.runtime.job_list_limit(),
+            list_items: profile.list_page_max,
             tail_bytes: profile.get_tail_max,
             get_wait_ms: profile.get_wait_max_ms,
             read_bytes: profile.read_page_max_bytes,
@@ -128,99 +120,86 @@ impl JobsTool {
     }
 
     fn parse<'a>(&self, args: &'a Value) -> Result<JobParams<'a>> {
-        let method = match self.kind {
-            JobsKind::List => JobMethod::List,
-            JobsKind::Get => JobMethod::Get,
-            JobsKind::Read => JobMethod::Read,
-            JobsKind::Ack => JobMethod::Ack,
-            JobsKind::Send => JobMethod::Send,
-            JobsKind::Cancel => JobMethod::Cancel,
-        };
-        method.parse(args, self.limits()).map_err(Error::Denied)
+        self.kind
+            .parse(args, Self::limits(self.runtime.job_profile()))
+            .map_err(Error::Denied)
     }
+}
 
-    fn spec_for(&self) -> ToolSpec {
-        let mut profile = self.runtime.job_profile();
-        let limits = self.limits();
-        profile.list_page_max = limits.list_items;
-        let schema =
-            |method: JobMethod| method.params_schema(limits).expect("validated Jobs limits");
-        let spec = match self.kind {
-            JobsKind::List => ToolSpec {
-                name: "jobs_list".into(),
-                description: "Without ref or scope, list recent exposed Jobs. An Agent's work children are its visible delegated Agents and published finite Jobs, newest publication first. A Turn lists its published finite Jobs; an inherited Turn has none. A Graph lists Nodes in canonical ref order; a Process has none. Use . for the current Agent, or the full canonical ref for another Agent's Turn or finite Job. Foreign finite work is observed on its original live host. Status only; never reads or acknowledges output.".into(),
-                parameters: schema(JobMethod::List),
-                effect: ToolEffect::Read,
-            },
-            JobsKind::Get => ToolSpec {
-                name: "jobs_get".into(),
-                description: "Read Job status. With rev, wait_ms waits for the Agent (including Turn), Process or Graph revision to change. Without rev, Process and Graph wait for settlement; optional tail requires output authority. Agent, Turn and durable clock/file snapshots use after to wait for visible changes. Reads never acknowledge output.".into(),
-                parameters: schema(JobMethod::Get),
-                effect: ToolEffect::Read,
-            },
-            JobsKind::Read => ToolSpec {
-                name: "jobs_read".into(),
-                description: "Read the natural result or one supported view. Agent history can return messages or redacted Tool calls; requesting trace or Tool output does not grant disclosure. Only finite Job output accepts byte offsets or Base64. Reading never ACKs.".into(),
-                parameters: schema(JobMethod::Read),
-                effect: ToolEffect::Read,
-            },
-            JobsKind::Ack => ToolSpec {
-                name: "jobs_ack".into(),
-                description: "Finish this caller's terminal Job output with ref alone, including unread bytes; offset explicitly ACKs only an already-delivered contiguous raw prefix. Never ACKs another owner.".into(),
-                parameters: schema(JobMethod::Ack),
-                effect: ToolEffect::Control,
-            },
-            JobsKind::Send => ToolSpec {
-                name: "jobs_send".into(),
-                description: "Send new text to an Agent or stdin text/EOF to an interactive Process root with process.input authority. Turns, Graphs and Nodes do not accept model input.".into(),
-                parameters: schema(JobMethod::Send),
-                effect: ToolEffect::Control,
-            },
-            JobsKind::Cancel => ToolSpec {
-                name: "jobs_cancel".into(),
-                description: "Idempotently request cancellation of one Job. rev is an optional compare-and-act precondition; no restart capability exists.".into(),
-                parameters: schema(JobMethod::Cancel),
-                effect: ToolEffect::Control,
-            },
-        };
-        // The model descriptor comes from the same validated tool profile
-        // as dispatch limits. AW alone supplies Agent-history specialization.
-        let factory = aw_tools::toolset::Toolset::builder()
-            .jobs(profile)
-            .only([])
-            .build()
-            .expect("validated AW Jobs profile");
-        let operation = match self.kind {
-            JobsKind::List => aw_tools::OperationId::JobsList,
-            JobsKind::Get => aw_tools::OperationId::JobsGet,
-            JobsKind::Read => aw_tools::OperationId::JobsRead,
-            JobsKind::Ack => aw_tools::OperationId::JobsAck,
-            JobsKind::Send => aw_tools::OperationId::JobsSend,
-            JobsKind::Cancel => aw_tools::OperationId::JobsCancel,
-        };
-        let descriptor = factory
-            .describe_operation(operation, spec.parameters, &spec.description)
-            .expect("AW Jobs schema is a configured object");
-        ToolSpec {
-            name: descriptor.name.into(),
-            description: descriptor.description,
-            parameters: descriptor.parameters,
-            effect: spec.effect,
-        }
+// Native registration order. A new wire method is not implicitly offered.
+pub(super) const CONTROLS: [JobsKind; 6] = [
+    JobsKind::List,
+    JobsKind::Get,
+    JobsKind::Read,
+    JobsKind::Ack,
+    JobsKind::Send,
+    JobsKind::Cancel,
+];
+
+/// Job controls selectable independently when a durable Agent owner is attached.
+pub const JOB_CONTROL_NAMES: &[&str] = &{
+    let mut names = [""; CONTROLS.len()];
+    let mut i = 0;
+    while i < CONTROLS.len() {
+        names[i] = metadata(CONTROLS[i]).0.model_name();
+        i += 1;
+    }
+    names
+};
+
+pub(super) const fn metadata(kind: JobsKind) -> (OperationId, &'static str) {
+    match kind {
+        JobsKind::List => (
+            OperationId::JobsList,
+            "Without ref or scope, list recent exposed Jobs. An Agent's work children are its visible delegated Agents and published finite Jobs, newest publication first. A Turn lists its published finite Jobs; an inherited Turn has none. A Graph lists Nodes in canonical ref order; a Process has none. Use . for the current Agent, or the full canonical ref for another Agent's Turn or finite Job. Foreign finite work is observed on its original live host. Status only; never reads or acknowledges output.",
+        ),
+        JobsKind::Get => (
+            OperationId::JobsGet,
+            "Read Job status. With rev, wait_ms waits for the Agent (including Turn), Process or Graph revision to change. Without rev, Process and Graph wait for settlement; optional tail requires output authority. Agent, Turn and durable clock/file snapshots use after to wait for visible changes. Reads never acknowledge output.",
+        ),
+        JobsKind::Read => (
+            OperationId::JobsRead,
+            "Read the natural result or one supported view. Agent history can return messages or redacted Tool calls; requesting trace or Tool output does not grant disclosure. Only finite Job output accepts byte offsets or Base64. Reading never ACKs.",
+        ),
+        JobsKind::Ack => (
+            OperationId::JobsAck,
+            "Finish this caller's terminal Job output with ref alone, including unread bytes; offset explicitly ACKs only an already-delivered contiguous raw prefix. Never ACKs another owner.",
+        ),
+        JobsKind::Send => (
+            OperationId::JobsSend,
+            "Send new text to an Agent or stdin text/EOF to an interactive Process root with process.input authority. Turns, Graphs and Nodes do not accept model input.",
+        ),
+        JobsKind::Cancel => (
+            OperationId::JobsCancel,
+            "Idempotently request cancellation of one Job. rev is an optional compare-and-act precondition; no restart capability exists.",
+        ),
     }
 }
 
 impl Tool for JobsTool {
     fn spec(&self) -> ToolSpec {
-        self.spec_for()
+        let (operation, description) = metadata(self.kind);
+        let profile = self.runtime.job_profile();
+        let mut parameters = self
+            .kind
+            .params_schema(Self::limits(profile))
+            .expect("validated Jobs limits");
+        let profile = profile.apply_to_schema(operation, &mut parameters);
+        ToolSpec {
+            name: operation.model_name().into(),
+            description: profile.description(operation, description),
+            parameters,
+            effect: crate::agent_effect(operation.effect()),
+        }
     }
 
     fn result_ceiling_bytes(&self) -> usize {
         if self.kind == JobsKind::Read {
-            self.runtime
-                .job_profile()
-                .read_page_max_bytes
-                .min(aw_agent_core::tool::MAX_AGENT_TOOL_RESULT_BYTES)
+            // Even a one-byte raw page needs room for its response envelope.
+            self.runtime.job_profile().read_page_max_bytes.clamp(
+                aw_agent_core::tool::MIN_TOOL_RESULT_BYTES,
+                aw_agent_core::tool::MAX_AGENT_TOOL_RESULT_BYTES,
+            )
         } else {
             aw_agent_core::tool::MAX_TOOL_RESULT_BYTES
         }
@@ -236,11 +215,12 @@ impl Tool for JobsTool {
         Ok(())
     }
 
-    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+    fn execute<'a>(&'a self, mut ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             let request = self.parse(arguments)?;
             if self.kind == JobsKind::Read {
-                ctx.extended_result_budget(aw_agent_core::tool::MAX_AGENT_TOOL_RESULT_BYTES)?;
+                ctx.result_budget_bytes =
+                    ctx.extended_result_budget(self.result_ceiling_bytes())?;
             } else {
                 ctx.result_budget(self.runtime.result_limit())?;
             }
@@ -353,8 +333,12 @@ impl Tool for JobsTool {
                         .resolve_read_page(requested_limit)
                         .map_err(|_| Error::Denied("invalid jobs_read raw page size"))?
                         .get();
-                    if let Some(router) = self.runtime.agent_jobs_router()? {
-                        if let Some(output) = router
+                    let slot = self.runtime.list_router_slot();
+                    let (epoch, router) = slot.capture()?;
+                    let grant = self.runtime.read_grant(&ctx, &host)?;
+                    if let Some(router) = router {
+                        grant.check_route()?;
+                        let output = router
                             .read(
                                 &ctx,
                                 AgentJobRead {
@@ -366,13 +350,18 @@ impl Tool for JobsTool {
                                     wait_ms,
                                 },
                             )
-                            .await?
-                        {
+                            .await?;
+                        grant.check_route()?;
+                        if !slot.matches(epoch, &router)? {
+                            return Err(Error::Denied("Agent Job router registration changed"));
+                        }
+                        if let Some(output) = output {
                             if offset.is_some() || encoding == JobReadEncoding::Base64 {
                                 return Err(Error::Denied(
                                     "byte offsets and Base64 require finite Job output",
                                 ));
                             }
+                            output.validate_with_limit(ctx.result_budget_bytes)?;
                             return Ok(output);
                         }
                     }
@@ -398,6 +387,7 @@ impl Tool for JobsTool {
                         .read_finite_with_host(
                             &ctx,
                             &host,
+                            grant,
                             FiniteJobRead {
                                 reference,
                                 view,

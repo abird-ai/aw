@@ -9,7 +9,8 @@ use aw_agent_core::{Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolS
 use aw_tools::{
     filesystem::{
         batch,
-        job_manager::{FiniteJobKind, OutputStream},
+        job_manager::{FiniteJobKind, OutputPage, OutputStream},
+        runner::ProcessExit,
         status::Primary,
     },
     job_event::EventRuleSet,
@@ -189,11 +190,11 @@ impl JobShell {
             .ok_or(Error::Denied("original Process Job runtime is gone"))
     }
 
-    fn retained_text(
+    fn retained_page(
         host: &crate::job_host::JobHost,
         id: &str,
         stream: OutputStream,
-    ) -> Result<(String, bool)> {
+    ) -> Result<OutputPage> {
         let page = host
             .manager()
             .output_page(id, 1, stream, 0, aw_tools::task_ops::MAX_TASK_OUTPUT_PAGE)
@@ -203,10 +204,7 @@ impl JobShell {
                 "completed shell Job output exceeds direct compatibility page",
             ));
         }
-        Ok((
-            String::from_utf8_lossy(&page.bytes).into_owned(),
-            page.truncated,
-        ))
+        Ok(page)
     }
 }
 impl Tool for JobShell {
@@ -362,56 +360,45 @@ impl Tool for JobShell {
                 handoff.expose()?;
                 return handoff_receipt(&started.host, &started.id, &snapshot, direct_budget);
             }
-            let (result, _) =
-                Self::retained_text(&started.host, &started.id, OutputStream::Result)?;
-            let (stdout, stdout_truncated) =
-                Self::retained_text(&started.host, &started.id, OutputStream::Stdout)?;
-            let (stderr, stderr_truncated) =
-                Self::retained_text(&started.host, &started.id, OutputStream::Stderr)?;
-            let exit = result
-                .split_whitespace()
-                .find_map(|field| field.strip_prefix("exit="))
-                .unwrap_or("unknown");
             let primary = snapshot
                 .summary
                 .map_or(Primary::Unknown, |summary| summary.0);
-            let content = if primary == Primary::Fail
-                && started
-                    .host
-                    .manager()
-                    .process_terminal(&started.id, 1)
-                    .map_err(|_| Error::Protocol("shell Process terminal facts unavailable"))?
-                    .is_none()
-            {
-                // A known no-launch failure has no exit status. Keep its
-                // actual retained diagnostic instead of projecting an exit.
-                result.clone()
+            if primary == Primary::Unknown {
+                return Err(Error::Transport("process outcome uncertain"));
+            }
+            let terminal = started
+                .host
+                .manager()
+                .process_terminal(&started.id, 1)
+                .map_err(|_| Error::Protocol("shell Process terminal facts unavailable"))?;
+            let page = |stream| Self::retained_page(&started.host, &started.id, stream);
+            let direct = if primary == Primary::Fail && terminal.is_none() {
+                // A refused launch has a diagnostic, not a Process exit.
+                let result = page(OutputStream::Result)?;
+                ToolOutput::error(String::from_utf8_lossy(&result.bytes))
             } else {
-                format!("exit: {exit}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+                let exit = terminal.map_or(ProcessExit::Unknown, |fact| fact.exit);
+                let stdout = page(OutputStream::Stdout)?;
+                let stderr = page(OutputStream::Stderr)?;
+                ToolOutput {
+                    content: format!(
+                        "exit: {exit}\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&stdout.bytes),
+                        String::from_utf8_lossy(&stderr.bytes),
+                    ),
+                    is_error: primary != Primary::Ok,
+                    truncated: stdout.truncated || stderr.truncated,
+                }
             };
-            let direct = ToolOutput {
-                content,
-                is_error: primary != Primary::Ok,
-                truncated: stdout_truncated || stderr_truncated,
-            };
-            match exit {
-                "deadline" => Err(Error::Timeout),
-                "cancelled" => Err(Error::Cancelled),
-                _ if primary == Primary::Unknown => {
-                    Err(Error::Transport("process outcome uncertain"))
-                }
-                _ if direct.content.len() > direct_budget => {
-                    handoff.expose()?;
-                    let output =
-                        handoff_receipt(&started.host, &started.id, &snapshot, direct_budget)?;
-                    output.validate()?;
-                    Ok(output)
-                }
-                _ => {
-                    direct.validate()?;
-                    handoff.retire_inline()?;
-                    Ok(direct)
-                }
+            if direct.content.len() > direct_budget {
+                handoff.expose()?;
+                let output = handoff_receipt(&started.host, &started.id, &snapshot, direct_budget)?;
+                output.validate()?;
+                Ok(output)
+            } else {
+                direct.validate()?;
+                handoff.retire_inline()?;
+                Ok(direct)
             }
         })
     }
@@ -5101,6 +5088,7 @@ mod tests {
         let host = runtime.host_for(&ctx).unwrap();
         let reference = host.execution_ref(&id, Some(1)).unwrap().canonical();
         let read = crate::jobs_tools::JobsTool::new(runtime, crate::jobs_tools::JobsKind::Read);
+        ctx.result_budget_bytes = read.result_ceiling_bytes();
         let page = read
             .execute(
                 ctx,
@@ -6201,6 +6189,17 @@ mod tests {
             _: &std::path::Path,
         ) -> Result<Box<dyn Send>> {
             self.hold_fixture_layout(LayoutStage::Worker)
+        }
+
+        fn prepare_finite_process_launch(
+            &self,
+            _: &crate::agent_jobs::FiniteExposureOwner,
+            _: &str,
+        ) -> Result<crate::agent_jobs::FiniteProcessLaunch> {
+            Ok(Box::new(|launch| {
+                launch();
+                Ok(())
+            }))
         }
 
         fn mixed_root_reader(&self) -> Option<&dyn crate::agent_jobs::MixedRootReader> {
@@ -7532,7 +7531,7 @@ mod tests {
         assert!(!receipt.is_error, "{}", receipt.content);
         let id = handoff_job_id(&receipt.content);
         let status = wait_terminal(&producer, &target_ctx, &format!("j:{id}")).await;
-        assert!(status.contains("outcome=ok exit=0"));
+        assert!(status.contains("outcome=ok exit=0"), "{status}");
         let host = target.host().unwrap();
         let (root, _caller, runtime, ctx) = journal_list_fixture(LIST_CALLER, "list-caller");
         check_foreign_finite_list_proofs(&runtime, &ctx, &target, id, "").await;
@@ -9592,6 +9591,10 @@ mod tests {
         use aw_tools::toolset::{JobProfile, Toolset};
         let (root, agent, _, _) = fixture();
         let factory = Toolset::builder()
+            .tool_text(
+                aw_tools::OperationId::JobsRead,
+                aw_tools::toolset::ToolText::new().description_suffix("Custom paging."),
+            )
             .jobs(JobProfile {
                 get_tail_default: 256,
                 get_tail_max: 384,
@@ -9603,10 +9606,10 @@ mod tests {
             })
             .build()
             .unwrap();
-        let limits = crate::LocalToolLimits::default()
-            .with_toolset(&factory)
-            .validate()
-            .unwrap();
+        let mut host = crate::LocalToolLimits::default();
+        host.job_profile.read_page_default_bytes = 256;
+        host.job_profile.read_page_max_bytes = 1024;
+        let limits = host.with_toolset(&factory).validate().unwrap();
         let runtime = JobRuntime::new_with_native_tools(
             Arc::new(aw_platform::scoped_fs::Root::open(&root).unwrap()),
             agent.tool_binding_authority(),
@@ -9619,6 +9622,12 @@ mod tests {
             crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Get);
         let read =
             crate::jobs_tools::JobsTool::new(runtime.clone(), crate::jobs_tools::JobsKind::Read);
+        let catalog = crate::ConfiguredCatalog {
+            set: &factory,
+            limits: &limits,
+        };
+        let read = crate::routed_tool(Arc::new(read), &Default::default(), Some(catalog)).unwrap();
+        assert!(read.spec().description.contains("Custom paging."));
         let list = crate::jobs_tools::JobsTool::new(runtime, crate::jobs_tools::JobsKind::List);
         assert_eq!(get.spec().parameters["properties"]["tail"]["default"], 256);
         assert_eq!(get.spec().parameters["properties"]["tail"]["maximum"], 384);
@@ -9632,13 +9641,13 @@ mod tests {
         );
         assert_eq!(
             read.spec().parameters["properties"]["limit"]["default"],
-            512
+            256
         );
         assert_eq!(
             read.spec().parameters["properties"]["limit"]["maximum"],
-            2048
+            1024
         );
-        assert_eq!(read.result_ceiling_bytes(), 2048);
+        assert_eq!(read.result_ceiling_bytes(), 1024);
         assert_eq!(list.spec().parameters["properties"]["limit"]["maximum"], 10);
         assert!(get.spec().description.contains("256 raw bytes combined"));
         get.validate(&json!({"ref":"j:1","tail":384,"wait_ms":1200}))
@@ -9646,8 +9655,8 @@ mod tests {
         assert!(get.validate(&json!({"ref":"j:1","tail":385})).is_err());
         assert!(get.validate(&json!({"ref":"j:1","wait_ms":1201})).is_err());
         assert!(read.validate(&json!({"wait_ms":1})).is_err());
-        read.validate(&json!({"limit":2048})).unwrap();
-        assert!(read.validate(&json!({"limit":2049})).is_err());
+        read.validate(&json!({"limit":1024})).unwrap();
+        assert!(read.validate(&json!({"limit":1025})).is_err());
     }
 
     #[test]

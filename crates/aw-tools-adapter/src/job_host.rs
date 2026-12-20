@@ -3,16 +3,16 @@
 //! this host runs. Node lifecycle/results stay in the shared live manager; AW
 //! creates no second workflow database and never resurrects Jobs after restart.
 use crate::{
-    agent_jobs::{AgentJobRouter, FiniteExposureOwner, FiniteProcessLayout},
+    agent_jobs::{AgentJobRouter, FiniteExposureOwner, FiniteProcessLayout, RoutedHandoff},
     exposure::{
         AgentTreeCursors, ExposureCursor, ExposureCursors, ExposureIndex, ExposureItem,
-        ExposureOwner, FiniteOrigin, TurnTreeCursors,
+        FiniteOrigin, TurnTreeCursors,
     },
-    native_filesystem::ambient::AmbientRoot,
+    native_filesystem::{
+        ambient::AmbientRoot, direct_error, direct_limits, graph_output, parse_request,
+    },
     process, shell, Error, Result,
 };
-#[cfg(all(test, feature = "conformance"))]
-use crate::{binary, edit, lifecycle, patch, search, text};
 use aw_agent_core::tool::{ToolBindingAuthority, ToolBindingSnapshot, ToolCapabilitySnapshot};
 #[cfg(test)]
 use aw_agent_core::Tool as AgentTool;
@@ -77,18 +77,63 @@ pub(crate) fn require_graph_constructor(ctx: &ToolContext) -> Result<()> {
     Ok(())
 }
 
+/// Only a closed policy shares custody between the lane and the runner.
+/// Taking the claim for settlement bars a late launch.
+struct ProcessClaim(Mutex<Option<Box<dyn FiniteProcessLayout>>>);
+
+impl ProcessClaim {
+    fn claim(&self) -> Result<std::sync::MutexGuard<'_, Option<Box<dyn FiniteProcessLayout>>>> {
+        self.0
+            .lock()
+            .map_err(|_| Error::Protocol("Process layout handoff poisoned"))
+    }
+}
+
+enum ProcessAdmission {
+    Local(crate::agent_jobs::FiniteProcessLaunch),
+    Closed(Arc<ProcessClaim>),
+}
+
+type ProcessHandoff = RoutedHandoff<ProcessAdmission>;
+
+impl ProcessHandoff {
+    fn launch(self, launch: &mut dyn FnMut()) -> Result<()> {
+        let _route = self.slot.try_registration_guard(self.epoch, &self.router)?;
+        match self.admission {
+            ProcessAdmission::Local(admit) => admit(launch),
+            ProcessAdmission::Closed(claim) => {
+                let mut guard = claim.claim()?;
+                guard
+                    .as_mut()
+                    .ok_or(Error::Conflict("Process layout already settled"))?
+                    .arm_with(launch)
+            }
+        }
+    }
+}
+
 fn spawn_with_tool_binding(
     spawn: process::SpawnOnce<'_>,
     authority: &ToolBindingAuthority,
     actor: &PrincipalId,
     binding: &ToolBindingSnapshot,
     mut layout: Option<Box<dyn Send>>,
+    handoff: Option<ProcessHandoff>,
 ) {
     // Refusal leaves the token unconsumed. Drop any untransferred pin outside
     // the Tool authority lock; its destructor takes the Store connection.
     let _ = authority.with_revalidated_binding(actor, binding, || {
-        spawn.spawn_retaining(&mut layout);
-        Ok(())
+        if let Some(handoff) = handoff {
+            let mut token = Some(spawn);
+            handoff.launch(&mut || {
+                if let Some(spawn) = token.take() {
+                    spawn.spawn_retaining(&mut layout);
+                }
+            })
+        } else {
+            spawn.spawn_retaining(&mut layout);
+            Ok(())
+        }
     });
 }
 
@@ -108,10 +153,17 @@ async fn write_shell_input_until(
 }
 
 fn settle_process_layout(
-    claim: Option<Box<dyn FiniteProcessLayout>>,
+    handoff: Option<Arc<ProcessClaim>>,
     evidence: Option<ProcessReleaseEvidence>,
 ) -> Result<()> {
-    claim.map_or(Ok(()), |claim| claim.settle(evidence))
+    if let Some(handoff) = handoff {
+        let claim = handoff
+            .claim()?
+            .take()
+            .ok_or(Error::Conflict("Process layout already settled"))?;
+        claim.settle(evidence)?;
+    }
+    Ok(())
 }
 
 struct ShellNodeResult {
@@ -690,94 +742,6 @@ fn new_job_id() -> Result<String> {
     ))
 }
 
-#[cfg(all(test, feature = "conformance"))]
-fn canonical_tool(
-    root: Arc<aw_platform::scoped_fs::Root>,
-    tool: CoreTool,
-    limits: crate::LocalToolLimits,
-) -> Arc<dyn AgentTool> {
-    match tool {
-        CoreTool::Ls => Arc::new(search::Search::with_limits(
-            root,
-            search::Operation::Ls,
-            limits,
-        )),
-        CoreTool::Find => Arc::new(search::Search::with_limits(
-            root,
-            search::Operation::Find,
-            limits,
-        )),
-        CoreTool::Grep => Arc::new(search::Search::with_limits(
-            root,
-            search::Operation::Grep,
-            limits,
-        )),
-        CoreTool::Read => Arc::new(text::Text::with_limits(root, text::Operation::Read, limits)),
-        CoreTool::Write => Arc::new(text::Text::with_limits(
-            root,
-            text::Operation::Write,
-            limits,
-        )),
-        CoreTool::Edit => Arc::new(edit::Edit::with_limits(root, limits)),
-        CoreTool::Patch => Arc::new(patch::Patch::with_limits(root, limits)),
-        CoreTool::Bread => Arc::new(binary::Binary::with_limits(
-            root,
-            binary::Operation::Read,
-            limits,
-        )),
-        CoreTool::Bwrite => Arc::new(binary::Binary::with_limits(
-            root,
-            binary::Operation::Write,
-            limits,
-        )),
-        CoreTool::Bedit => Arc::new(binary::Binary::with_limits(
-            root,
-            binary::Operation::Edit,
-            limits,
-        )),
-        CoreTool::Copy => Arc::new(lifecycle::Lifecycle::with_limits(
-            root,
-            lifecycle::Operation::Copy,
-            limits,
-        )),
-        CoreTool::Move => Arc::new(lifecycle::Lifecycle::with_limits(
-            root,
-            lifecycle::Operation::Move,
-            limits,
-        )),
-        CoreTool::Remove => Arc::new(lifecycle::Lifecycle::with_limits(
-            root,
-            lifecycle::Operation::Remove,
-            limits,
-        )),
-    }
-}
-
-fn canonical_request(
-    native: CoreTool,
-    arguments: &Value,
-    limits: crate::LocalToolLimits,
-) -> Option<aw_tools::filesystem::request::Request> {
-    // `parallel` is AW scheduler metadata on read tools, not canonical
-    // filesystem semantics. Strip only that explicitly advertised adapter
-    // addition; every other field must pass the shared canonical parser.
-    let mut semantic = arguments.clone();
-    if native.action() == aw_tools::filesystem::access::Action::Read {
-        if let Some(object) = semantic.as_object_mut() {
-            object.remove("parallel");
-        }
-    }
-    aw_tools::filesystem::request::parse(native, &semantic, limits.request_limits()).ok()
-}
-
-fn canonical_arguments(
-    native: CoreTool,
-    arguments: &Value,
-    limits: crate::LocalToolLimits,
-) -> bool {
-    canonical_request(native, arguments, limits).is_some()
-}
-
 fn graph_arguments_are_semantic(arguments: &Value) -> bool {
     // `parallel` is an AW top-level scheduler hint. Graph dependency syntax
     // already owns concurrency, so accepting it here would create ignored
@@ -811,8 +775,7 @@ fn direct_error_result(
     error: aw_tools::filesystem::direct::Error<aw_platform::scoped_fs::ScopedError>,
 ) -> (ToolOutput, Status) {
     let status = aw_tools::filesystem::direct::graph_error_status(&error);
-    let detail =
-        aw_tools::task::bounded_task_error(crate::canonical_direct_error(error).to_string());
+    let detail = aw_tools::task::bounded_task_error(direct_error(error).to_string());
     (
         ToolOutput::error(format!("{} {detail}", status.primary.as_str())),
         status,
@@ -1077,7 +1040,7 @@ impl JobHost {
     /// Exposure and settlement may arrive in either order (foreground timeout
     /// promotion can race a fast exit). Check the original host on both paths.
     fn publish_settled_if_exposed(&self, id: &str) -> Result<()> {
-        let (epoch, router) = self.agent_jobs.capture()?;
+        let (epoch, router) = self.agent_jobs.capture_finite()?;
         let Some(router) = router else { return Ok(()) };
         let snapshot = self
             .manager
@@ -1219,9 +1182,9 @@ impl JobHost {
     fn with_finite_layout_owner<T>(
         &self,
         id: &str,
-        apply: impl FnOnce(&dyn AgentJobRouter, &FiniteExposureOwner, &str) -> Result<T>,
+        apply: impl FnOnce(u64, &Arc<dyn AgentJobRouter>, &FiniteExposureOwner, &str) -> Result<T>,
     ) -> Result<Option<T>> {
-        let (epoch, router) = self.agent_jobs.capture()?;
+        let (epoch, router) = self.agent_jobs.capture_finite()?;
         if epoch == 0 {
             return Ok(None);
         }
@@ -1229,7 +1192,7 @@ impl JobHost {
         self.check_finite_origin(id, &reference, router.as_ref().map(|_| epoch))?;
         match router {
             Some(router) => self.agent_jobs.with_registration(epoch, &router, || {
-                apply(router.as_ref(), &owner, &reference).map(Some)
+                apply(epoch, &router, &owner, &reference).map(Some)
             }),
             None => Ok(None),
         }
@@ -1241,7 +1204,7 @@ impl JobHost {
         task: &TaskIdentity,
     ) -> Result<(crate::agent_jobs::FiniteExposureOwner, String)> {
         let identity = self.finite_exposure_identity(id, task)?;
-        let (epoch, router) = self.agent_jobs.capture()?;
+        let (epoch, router) = self.agent_jobs.capture_finite()?;
         let origin = self.finite_origin(&identity.1, router.as_ref().map(|_| epoch));
         self.exposure.reserve_finite(id, origin)?;
         if let Some(router) = router {
@@ -1259,7 +1222,7 @@ impl JobHost {
 
     fn publish_finite_exposure(&self, id: &str) -> Result<()> {
         let (owner, reference) = self.finite_exposure_for_id(id)?;
-        let (epoch, router) = self.agent_jobs.capture()?;
+        let (epoch, router) = self.agent_jobs.capture_finite()?;
         let origin = self.finite_origin(&reference, router.as_ref().map(|_| epoch));
         // Never send a reservation to a different Store (including slot ABA).
         self.exposure.check_reservation(id, origin)?;
@@ -1282,7 +1245,7 @@ impl JobHost {
         else {
             return Ok(());
         };
-        let (epoch, router) = self.agent_jobs.capture()?;
+        let (epoch, router) = self.agent_jobs.capture_finite()?;
         let router = router
             .filter(|_| epoch == original_epoch)
             .ok_or(Error::Denied("finite Job reservation router changed"))?;
@@ -1613,15 +1576,6 @@ impl JobHost {
         result
     }
 
-    fn exposed_snapshot(&self, owner: ExposureOwner) -> Result<Option<Snapshot>> {
-        let ExposureOwner::Finite(id) = owner else {
-            return Err(Error::Protocol(
-                "Agent exposure reached finite Job projection before Agent routing was installed",
-            ));
-        };
-        listed_owner(self.manager.get(&id))
-    }
-
     pub fn list_jobs(
         &self,
         actor: &PrincipalId,
@@ -1631,8 +1585,7 @@ impl JobHost {
         self.with_list_page(actor, cursor, limit, |scope, items, next| {
             let mut jobs = Vec::with_capacity(items.len());
             for item in items {
-                let snapshot = self
-                    .exposed_snapshot(item.owner)?
+                let snapshot = listed_owner(self.manager.get(&item.id))?
                     .ok_or(Error::Protocol("published finite Job owner is unavailable"))?;
                 jobs.push(snapshot);
             }
@@ -1652,7 +1605,7 @@ impl JobHost {
             let mut items = Vec::with_capacity(exposures.len());
             for exposure in exposures {
                 items.push(FiniteJobListItem {
-                    snapshot: self.exposed_snapshot(exposure.owner)?,
+                    snapshot: listed_owner(self.manager.get(&exposure.id))?,
                     after_cursor: scope.encode(exposure.cursor),
                 });
             }
@@ -1775,7 +1728,7 @@ impl JobHost {
             return false;
         }
         if let Some(native) = node.native() {
-            return canonical_arguments(native, arguments, self.tool_limits);
+            return parse_request(native, arguments, self.tool_limits).is_ok();
         }
         if node.is_shell() {
             return self
@@ -1864,17 +1817,13 @@ impl JobHost {
         }
         // Footprints can read filesystem topology. Pin once for the plan,
         // then recheck under the original finite owner before each worker.
-        let root = self
-            .root
-            .as_ref()
-            .filter(|_| {
-                graph
-                    .steps()
-                    .iter()
-                    .any(|step| step.tool.native().is_some())
-            })
-            .map(|root| root.worker(ctx))
-            .transpose()?;
+        let root = self.root.as_ref().filter(|_| {
+            graph
+                .steps()
+                .iter()
+                .any(|step| step.tool.native().is_some())
+        });
+        let _layout = root.map(|root| root.hold_layout(ctx)).transpose()?;
         const PREPARATION_FAILED: Error = Error::Denied("Job node preparation failed");
         plan_graph(graph, |coordinate, step| {
             if !graph_arguments_are_semantic(&step.arguments) {
@@ -1886,8 +1835,8 @@ impl JobHost {
                 .map_err(|_| PREPARATION_FAILED)?;
             let (footprint, runtime_binding, task_result_eligible, result_bytes) =
                 if let Some(native) = step.tool.native() {
-                    let request = canonical_request(native, &step.arguments, self.tool_limits)
-                        .ok_or(PREPARATION_FAILED)?;
+                    let request = parse_request(native, &step.arguments, self.tool_limits)
+                        .map_err(|_| PREPARATION_FAILED)?;
                     let footprint = if self.source_graph.is_some() {
                         if native == CoreTool::Remove
                             || binding.claim_route
@@ -1900,14 +1849,14 @@ impl JobHost {
                         aw_tools::filesystem::footprint::Footprint::unknown(true, true)
                     } else {
                         request
-                            .footprint(root.as_deref().ok_or(PREPARATION_FAILED)?)
+                            .footprint(root.ok_or(PREPARATION_FAILED)?.as_ref())
                             .map_err(|_| PREPARATION_FAILED)?
                     };
                     (
                         footprint,
                         self.root_binding,
                         one,
-                        self.tool_limits.result_bytes,
+                        self.tool_limits.native_result_bytes(native),
                     )
                 } else if step.tool.is_shell() {
                     let shell = self.shells.get(step.tool).ok_or(PREPARATION_FAILED)?;
@@ -2541,13 +2490,25 @@ impl JobHost {
             .then_some(binding)
     }
 
-    fn node_live(&self, actor: &PrincipalId, id: &str, coordinate: usize) -> bool {
+    fn execution_plans(&self, id: &str) -> Result<Arc<[NodePlan]>> {
         self.manager
-            .plans(id)
-            .ok()
-            .and_then(|plans| plans.get(coordinate.saturating_sub(1)).cloned())
-            .and_then(|plan| self.current_binding(actor, id, &plan))
-            .is_some()
+            .shared_plans(id)
+            .map_err(|_| Error::Denied("Job plan is unavailable"))
+    }
+
+    fn node_plan(plans: &[NodePlan], coordinate: usize) -> Result<&NodePlan> {
+        coordinate
+            .checked_sub(1)
+            .and_then(|index| plans.get(index))
+            .ok_or(Error::Denied("Job coordinate is invalid"))
+    }
+
+    fn node_live(&self, actor: &PrincipalId, id: &str, coordinate: usize) -> bool {
+        let Ok(plans) = self.execution_plans(id) else {
+            return false;
+        };
+        Self::node_plan(&plans, coordinate)
+            .is_ok_and(|plan| self.current_binding(actor, id, plan).is_some())
     }
 
     /// Revalidate a node after Claim but before Start. Any authority/runtime
@@ -2998,20 +2959,10 @@ impl JobHost {
         &self,
         ctx: &ToolContext,
         id: &str,
-        coordinate: usize,
+        plan: &NodePlan,
         cancellation: CancellationToken,
     ) -> Result<Status> {
-        use aw_tools::filesystem::runner::{ProcessExit, ProcessTerminal};
-        let plan = self
-            .manager
-            .plans(id)
-            .map_err(|_| Error::Denied("Job plan is unavailable"))?
-            .get(coordinate.saturating_sub(1))
-            .cloned()
-            .ok_or(Error::Denied("Job coordinate is invalid"))?;
-        if !plan.tool().is_shell() {
-            return Err(Error::Denied("Job node is not a ShellNode"));
-        }
+        let coordinate = plan.coordinate();
         let shell = self
             .shells
             .get(plan.tool())
@@ -3022,7 +2973,7 @@ impl JobHost {
             return Err(Error::Cancelled);
         }
         let preparation_layout = if let Some(root) = shell.ambient_layout_root() {
-            match self.with_finite_layout_owner(id, |router, owner, reference| {
+            match self.with_finite_layout_owner(id, |_, router, owner, reference| {
                 router.hold_native_finite_layout(owner, reference, root)
             }) {
                 Ok(layout) => layout,
@@ -3034,7 +2985,7 @@ impl JobHost {
         } else {
             None
         };
-        let binding = self.claimed_binding(&ctx.actor, id, coordinate, claimed_sequence, &plan)?;
+        let binding = self.claimed_binding(&ctx.actor, id, coordinate, claimed_sequence, plan)?;
         let constructor = if shell.source_backed()
             && self.source_graph.is_some()
             && ctx.effect == aw_agent_core::ToolEffect::Control
@@ -3162,59 +3113,79 @@ impl JobHost {
         };
         // Best-effort ambient shells cannot certify layout release. Only the
         // separately selected closed policy participates in this durable path.
-        let layout = if launch.containment() == process::ContainmentRequirement::ClosedDescendants {
-            let claim = self.with_finite_layout_owner(id, |router, owner, reference| {
+        let closed = launch.containment() == process::ContainmentRequirement::ClosedDescendants;
+        let launch = launch.require_supported();
+        let handoff = self.with_finite_layout_owner(id, |epoch, router, owner, reference| {
+            let admission = if closed {
                 let coordinate = u32::try_from(coordinate)
                     .map_err(|_| Error::Protocol("Process node coordinate overflow"))?;
-                let mut claim = router.claim_finite_process_layout(
+                let claim = router.claim_finite_process_layout(
                     owner,
                     reference,
                     coordinate,
                     shell.root(),
                 )?;
-                if let Err(error) = claim.arm() {
-                    // No launch capability was handed off. Release only this
-                    // claim; if settlement fails its custody remains held.
-                    claim.settle(Some(ProcessReleaseEvidence::NotStarted))?;
-                    return Err(error);
-                }
-                Ok(claim)
-            });
-            match claim {
-                Ok(claim) => claim,
-                Err(error) => {
-                    self.settle_proven_unlaunched(
-                        id,
-                        coordinate,
-                        NodeState::Running {
-                            sequence: running_sequence,
-                        },
-                    )?;
-                    return Err(error);
-                }
+                ProcessAdmission::Closed(Arc::new(ProcessClaim(Mutex::new(Some(claim)))))
+            } else {
+                ProcessAdmission::Local(router.prepare_finite_process_launch(owner, reference)?)
+            };
+            Ok(ProcessHandoff {
+                slot: self.agent_jobs.clone(),
+                epoch,
+                router: router.clone(),
+                admission,
+            })
+        });
+        let handoff = match handoff {
+            Ok(handoff) => handoff,
+            Err(error) => {
+                self.settle_proven_unlaunched(
+                    id,
+                    coordinate,
+                    NodeState::Running {
+                        sequence: running_sequence,
+                    },
+                )?;
+                return Err(error);
             }
-        } else {
-            None
         };
-        // The original Process takes the local pin at handoff. Only a
-        // closed-policy claim fences unproven physical release after teardown.
-        let spawn_cancel = cancellation.clone();
-        let spawn_cancel_signal = cancellation.clone();
-        let spawn_authority = self.authority.clone();
-        let spawn_actor = ctx.actor.clone();
-        let spawn_binding = binding.clone();
-        let mut process = match process::PipeProcess::spawn_prepared_owned_fenced_until(
-            launch.with_custody(preparation_layout),
-            Some((stdout, stderr)),
-            execution_deadline,
-            move || spawn_cancel.is_cancelled(),
-            async move { spawn_cancel_signal.cancelled().await },
-            move |spawn, ((), pin)| {
-                spawn_with_tool_binding(spawn, &spawn_authority, &spawn_actor, &spawn_binding, pin);
-            },
-        )
-        .await
-        {
+        let layout = match handoff.as_ref().map(|h| &h.admission) {
+            Some(ProcessAdmission::Closed(claim)) => Some(claim.clone()),
+            _ => None,
+        };
+        let started = match launch {
+            Ok(launch) => {
+                // Transfer the local pin only at the original Process handoff.
+                let spawn_cancel = cancellation.clone();
+                let spawn_cancel_signal = cancellation.clone();
+                let spawn_authority = self.authority.clone();
+                let spawn_actor = ctx.actor.clone();
+                let spawn_binding = binding.clone();
+                process::PipeProcess::spawn_prepared_owned_fenced_until(
+                    launch.with_custody(preparation_layout),
+                    Some((stdout, stderr)),
+                    execution_deadline,
+                    move || spawn_cancel.is_cancelled(),
+                    async move { spawn_cancel_signal.cancelled().await },
+                    move |spawn, ((), pin)| {
+                        spawn_with_tool_binding(
+                            spawn,
+                            &spawn_authority,
+                            &spawn_actor,
+                            &spawn_binding,
+                            pin,
+                            handoff,
+                        );
+                    },
+                )
+                .await
+            }
+            Err(failure) => {
+                drop((stdout, stderr, preparation_layout));
+                Err(failure)
+            }
+        };
+        let mut process = match started {
             Ok(process) => process,
             Err(process::PipeLaunchFailure::NotStarted(Error::Cancelled)) => {
                 let released =
@@ -3281,74 +3252,7 @@ impl JobHost {
         } else {
             ControlFlow::Continue(Ok(()))
         };
-        if let ControlFlow::Continue(Err(write_error)) = input {
-            let stop = process.terminate().await;
-            let released = settle_process_layout(
-                layout,
-                stop.as_ref()
-                    .is_ok_and(process::ProcessReceipt::closed_scope_quiescent)
-                    .then_some(ProcessReleaseEvidence::ClosedScopeEmpty),
-            );
-            let (terminal, primary) = match stop {
-                Ok(receipt) => {
-                    let primary = receipt.runner_status().primary;
-                    let observed = receipt.runner_terminal();
-                    let terminal = self.retained_process_terminal(id, coordinate, observed)?;
-                    (terminal, primary)
-                }
-                Err(_) => (
-                    self.retained_process_terminal(
-                        id,
-                        coordinate,
-                        ProcessTerminal {
-                            exit: ProcessExit::Unknown,
-                            stop: None,
-                            occupancy: aw_tools::filesystem::runner::Occupancy::Unknown,
-                            output: Default::default(),
-                        },
-                    )
-                    .unwrap_or(ProcessTerminal {
-                        exit: ProcessExit::Unknown,
-                        stop: None,
-                        occupancy: aw_tools::filesystem::runner::Occupancy::Unknown,
-                        output: Default::default(),
-                    }),
-                    Primary::Unknown,
-                ),
-            };
-            let detail = aw_tools::task::bounded_task_error(write_error.to_string());
-            return self
-                .settle_shell_result(
-                    id,
-                    coordinate,
-                    running_sequence,
-                    format!(
-                        "{} stdin={} {}",
-                        primary.as_str(),
-                        detail,
-                        terminal.compact_result()
-                    ),
-                    Some(terminal),
-                    Status {
-                        primary,
-                        more: false,
-                        incomplete: false,
-                    },
-                )
-                .and_then(|status| released.map(|()| status));
-        }
-        let input_ready = input.is_continue();
-        if input_ready && !prepared.interactive {
-            process.close_stdin();
-        }
-        let stop_signal = async move {
-            // Cancellation was already observed if the initial write was interrupted
-            // by this signal. Do not poll the completed future again.
-            if !matches!(input, ControlFlow::Break(StopReason::Cancelled)) {
-                stop_signal.await;
-            }
-        };
-        let receipt = if input_ready && prepared.interactive {
+        let receipt = if prepared.interactive && matches!(input, ControlFlow::Continue(Ok(()))) {
             let (input, receiver) = process::process_input_channel();
             let key = (id.to_owned(), coordinate);
             let replaced = self
@@ -3368,7 +3272,19 @@ impl JobHost {
                 .remove(&key);
             receipt
         } else {
-            process.wait(stop_signal, prepared.timeout).await
+            process.close_stdin();
+            // Never poll a completed stop signal or replay a partial write.
+            let stop = async {
+                match &input {
+                    ControlFlow::Break(reason) => *reason,
+                    ControlFlow::Continue(Err(_)) => StopReason::RuntimeError,
+                    ControlFlow::Continue(Ok(())) => {
+                        stop_signal.await;
+                        StopReason::Cancelled
+                    }
+                }
+            };
+            process.wait_with_stop(stop, prepared.timeout).await
         };
         let released = settle_process_layout(
             layout,
@@ -3376,14 +3292,28 @@ impl JobHost {
                 .closed_scope_quiescent()
                 .then_some(ProcessReleaseEvidence::ClosedScopeEmpty),
         );
-        let status = receipt.runner_status();
-        let observed = receipt.runner_terminal();
-        let terminal = self.retained_process_terminal(id, coordinate, observed)?;
+        let mut status = receipt.runner_status();
+        let terminal = self.retained_process_terminal(id, coordinate, receipt.runner_terminal())?;
+        let content = if let ControlFlow::Continue(Err(error)) = input {
+            // The Job failed to deliver stdin even if the command exited zero.
+            if status.primary == Primary::Ok {
+                status.primary = Primary::Fail;
+            }
+            let detail = aw_tools::task::bounded_task_error(error.to_string());
+            format!(
+                "{} stdin={} {}",
+                status.primary.as_str(),
+                detail,
+                terminal.compact_result()
+            )
+        } else {
+            terminal.compact_result()
+        };
         self.settle_shell_result(
             id,
             coordinate,
             running_sequence,
-            terminal.compact_result(),
+            content,
             Some(terminal),
             status,
         )
@@ -3499,7 +3429,7 @@ impl JobHost {
             .map_err(|_| Error::Denied("Graph policy cannot read sealed Graph"))?;
         let plans = self
             .manager
-            .plans(id)
+            .shared_plans(id)
             .map_err(|_| Error::Denied("Graph policy cannot read sealed NodePlans"))?;
         if plans.len() != graph.steps().len() {
             return Err(Error::Protocol("Graph policy plan/topology length changed"));
@@ -3550,14 +3480,17 @@ impl JobHost {
             .map_err(|_| Error::Denied("Graph activation cannot read sealed Graph"))?;
         let plans = self
             .manager
-            .plans(id)
+            .shared_plans(id)
             .map_err(|_| Error::Denied("Graph activation cannot read NodePlans"))?;
+        let index = coordinate
+            .checked_sub(1)
+            .ok_or(Error::Denied("Graph activation coordinate is invalid"))?;
         let step = graph
             .steps()
-            .get(coordinate.saturating_sub(1))
+            .get(index)
             .ok_or(Error::Denied("Graph activation coordinate is invalid"))?;
         let plan = plans
-            .get(coordinate.saturating_sub(1))
+            .get(index)
             .ok_or(Error::Denied("Graph activation NodePlan is unavailable"))?;
         let node_coordinate = NodeCoordinate::new(
             u32::try_from(coordinate)
@@ -3638,21 +3571,17 @@ impl JobHost {
         coordinate: usize,
         cancellation: CancellationToken,
     ) -> Result<Status> {
-        let tool = self
-            .manager
-            .plans(id)
-            .map_err(|_| Error::Denied("Job plan is unavailable"))?
-            .get(coordinate.saturating_sub(1))
-            .map(NodePlan::tool)
-            .ok_or(Error::Denied("Job coordinate is invalid"))?;
-        if tool.is_shell() {
-            self.execute_shell_node(ctx, id, coordinate, cancellation)
-                .await
-        } else if tool.is_agent() {
-            self.execute_host_tool_node(ctx, id, coordinate, cancellation)
+        let plans = self.execution_plans(id)?;
+        let plan = Self::node_plan(&plans, coordinate)?;
+        if plan.tool().is_shell() {
+            self.execute_shell_node(ctx, id, plan, cancellation).await
+        } else if cancellation.is_cancelled() {
+            Err(Error::Cancelled)
+        } else if plan.tool().is_agent() {
+            self.execute_host_tool_node(ctx, id, plan, cancellation)
                 .await
         } else {
-            self.execute_native_node(ctx, id, coordinate, cancellation)
+            self.execute_native_plan(ctx, id, &plans, coordinate, cancellation)
                 .await
         }
     }
@@ -3661,61 +3590,51 @@ impl JobHost {
         &self,
         ctx: &ToolContext,
         id: &str,
-        coordinate: usize,
+        plan: &NodePlan,
         cancellation: CancellationToken,
     ) -> Result<Status> {
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let plan = self
-            .manager
-            .plans(id)
-            .map_err(|_| Error::Denied("Job plan is unavailable"))?
-            .get(coordinate.saturating_sub(1))
-            .cloned()
-            .ok_or(Error::Denied("Job coordinate is invalid"))?;
-        if !plan.tool().is_agent() {
-            return Err(Error::Denied("Job node is not a host Agent node"));
-        }
-
+        let coordinate = plan.coordinate();
         let (_node_key, claimed_sequence) = self.claim_exact(&ctx.actor, id, coordinate)?;
         if cancellation.is_cancelled() {
             self.settle_unlaunched(id, coordinate, claimed_sequence)?;
             return Err(Error::Cancelled);
         }
-        let binding = self.claimed_binding(&ctx.actor, id, coordinate, claimed_sequence, &plan)?;
-        let host = self
-            .graph_host_tools
-            .binding(aw_tools::OperationId::Agent)?
-            .ok_or(Error::Denied(
-                "prepared Agent Graph executor is unavailable",
-            ))?;
-        if host.runtime_binding() != plan.runtime_binding() {
-            self.settle_unlaunched(id, coordinate, claimed_sequence)?;
-            return Err(Error::Denied(
-                "prepared Agent Graph executor generation changed before execution",
-            ));
-        }
-        let tool = host.tool();
-        if !tool.is_available() || tool.validate(plan.arguments()).is_err() {
-            self.settle_unlaunched(id, coordinate, claimed_sequence)?;
-            return Err(Error::Denied(
-                "prepared Agent Graph arguments/executor are no longer valid",
-            ));
-        }
-        if let Err(error) = self.attach_exact_result(id, coordinate, plan.budget().result_bytes) {
-            self.settle_unlaunched(id, coordinate, claimed_sequence)?;
-            return Err(error);
-        }
-
-        let running_sequence =
-            match self.start_exact(&ctx.actor, id, coordinate, claimed_sequence, true) {
-                Ok(sequence) => sequence,
-                Err(error) => {
-                    self.settle_unlaunched(id, coordinate, claimed_sequence)?;
-                    return Err(error);
-                }
-            };
+        let binding = self.claimed_binding(&ctx.actor, id, coordinate, claimed_sequence, plan)?;
+        // Keep all fallible preparation on the Claimed side of Start.
+        // The executor slot can disappear after the live binding check.
+        let start = || {
+            let host = self
+                .graph_host_tools
+                .binding(aw_tools::OperationId::Agent)?
+                .ok_or(Error::Denied(
+                    "prepared Agent Graph executor is unavailable",
+                ))?;
+            if host.runtime_binding() != plan.runtime_binding() {
+                return Err(Error::Denied(
+                    "prepared Agent Graph executor generation changed before execution",
+                ));
+            }
+            let tool = host.tool();
+            if !tool.is_available() || tool.validate(plan.arguments()).is_err() {
+                return Err(Error::Denied(
+                    "prepared Agent Graph arguments/executor are no longer valid",
+                ));
+            }
+            let ownership = ExecutionOwnershipScope::from_trusted_host(
+                self.execution_ref(id, Some(coordinate))?.canonical(),
+                cancellation.clone(),
+            )?;
+            self.attach_exact_result(id, coordinate, plan.budget().result_bytes)?;
+            let sequence = self.start_exact(&ctx.actor, id, coordinate, claimed_sequence, true)?;
+            Ok((tool, ownership, sequence))
+        };
+        let (tool, ownership, running_sequence) = match start() {
+            Ok(started) => started,
+            Err(error) => {
+                self.settle_unlaunched(id, coordinate, claimed_sequence)?;
+                return Err(error);
+            }
+        };
 
         let mut hash = Sha256::new();
         hash.update(b"aw-graph-host-node-call-v1\0");
@@ -3726,10 +3645,6 @@ impl JobHost {
         hash.update((coordinate as u64).to_be_bytes());
         hash.update(plan.replay_identity());
         let call_id = format!("gn_{:x}", hash.finalize());
-        let ownership = ExecutionOwnershipScope::from_trusted_host(
-            self.execution_ref(id, Some(coordinate))?.canonical(),
-            cancellation.clone(),
-        )?;
         let node_ctx = ToolContext {
             actor: ctx.actor.clone(),
             turn_id: ctx.turn_id,
@@ -3864,13 +3779,20 @@ impl JobHost {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let plan = self
-            .manager
-            .plans(id)
-            .map_err(|_| Error::Denied("Job plan is unavailable"))?
-            .get(coordinate.saturating_sub(1))
-            .cloned()
-            .ok_or(Error::Denied("Job coordinate is invalid"))?;
+        let plans = self.execution_plans(id)?;
+        self.execute_native_plan(ctx, id, &plans, coordinate, cancellation)
+            .await
+    }
+
+    async fn execute_native_plan(
+        &self,
+        ctx: &ToolContext,
+        id: &str,
+        plans: &Arc<[NodePlan]>,
+        coordinate: usize,
+        cancellation: CancellationToken,
+    ) -> Result<Status> {
+        let plan = Self::node_plan(plans, coordinate)?;
         let native = plan
             .tool()
             .native()
@@ -3880,7 +3802,7 @@ impl JobHost {
             self.settle_unlaunched(id, coordinate, claimed_sequence)?;
             return Err(Error::Cancelled);
         }
-        let binding = self.claimed_binding(&ctx.actor, id, coordinate, claimed_sequence, &plan)?;
+        let binding = self.claimed_binding(&ctx.actor, id, coordinate, claimed_sequence, plan)?;
         if let Err(error) = self.attach_exact_result(id, coordinate, plan.budget().result_bytes) {
             self.settle_unlaunched(id, coordinate, claimed_sequence)?;
             return Err(error);
@@ -3892,7 +3814,7 @@ impl JobHost {
             self.settle_unlaunched(id, coordinate, claimed_sequence)?;
             return Err(Error::Protocol("Job Task binding unavailable"));
         }
-        let request = match crate::canonical_request(native, plan.arguments(), self.tool_limits) {
+        let request = match parse_request(native, plan.arguments(), self.tool_limits) {
             Ok(request) => request,
             Err(error) => {
                 self.settle_unlaunched(id, coordinate, claimed_sequence)?;
@@ -3960,7 +3882,7 @@ impl JobHost {
             };
             return self.settle_native_result(
                 id,
-                &plan,
+                plan,
                 running_sequence,
                 output,
                 status,
@@ -3975,12 +3897,17 @@ impl JobHost {
             self.settle_unlaunched(id, coordinate, claimed_sequence)?;
             return Err(Error::Denied("Job has no native filesystem authority"));
         };
-        let root = match root.finite_worker(|path| {
-            self.with_finite_layout_owner(id, |router, owner, reference| {
+        let mut root = match root.finite_worker(|path| {
+            self.with_finite_layout_owner(id, |epoch, router, owner, reference| {
                 let path = path.ok_or(Error::Denied(
                     "routed finite Job requires a configured root",
                 ))?;
-                router.hold_native_finite_layout(owner, reference, path)
+                Ok(RoutedHandoff {
+                    slot: self.agent_jobs.clone(),
+                    epoch,
+                    router: router.clone(),
+                    admission: router.prepare_finite_native_worker(owner, reference, path)?,
+                })
             })
         }) {
             Ok(root) => root,
@@ -3989,27 +3916,7 @@ impl JobHost {
                 return Err(error);
             }
         };
-        let current_footprint = match request.footprint(root.as_ref()) {
-            Ok(footprint) => footprint,
-            Err(_) => {
-                self.settle_unlaunched(id, coordinate, claimed_sequence)?;
-                return Err(Error::Denied(
-                    "filesystem topology changed after Job preflight; restart the Graph",
-                ));
-            }
-        };
-        let current_within_sealed = plan
-            .footprint()
-            .union(&current_footprint)
-            .is_ok_and(|union| union == *plan.footprint());
-        if !current_within_sealed {
-            self.settle_unlaunched(id, coordinate, claimed_sequence)?;
-            return Err(Error::Denied(
-                "filesystem topology changed after Job preflight; restart the Graph",
-            ));
-        }
-        let direct_limits =
-            crate::canonical_direct_limits(self.tool_limits, plan.budget().result_bytes, &request);
+        let direct_limits = direct_limits(self.tool_limits, plan.budget().result_bytes, &request);
         let running_sequence =
             match self.start_exact(&ctx.actor, id, coordinate, claimed_sequence, true) {
                 Ok(sequence) => sequence,
@@ -4018,32 +3925,53 @@ impl JobHost {
                     return Err(error);
                 }
             };
-        let token = cancellation.clone();
+        // Start can precede a wait for the blocking pool. Check the original
+        // grant and the sealed paths on the worker, before entering the engine.
+        let plans = Arc::clone(plans);
+        let authority = self.authority.clone();
+        let actor = ctx.actor.clone();
         let executed = aw_tools::asynchronous::run_blocking(move || {
-            aw_tools::filesystem::direct::execute(root.as_ref(), request, direct_limits, &|| {
-                token.is_cancelled()
-            })
+            if cancellation.is_cancelled() {
+                return ControlFlow::Break(Error::Cancelled);
+            }
+            if let Err(error) =
+                authority.with_revalidated_binding(&actor, &binding, || root.recheck())
+            {
+                return ControlFlow::Break(error);
+            }
+            let sealed = plans[coordinate - 1].footprint();
+            if !request
+                .footprint(root.as_ref())
+                .is_ok_and(|current| current.is_subset_of(sealed))
+            {
+                return ControlFlow::Break(Error::Denied(
+                    "filesystem topology changed after Job preflight; restart the Graph",
+                ));
+            }
+            ControlFlow::Continue(aw_tools::filesystem::direct::execute(
+                root.as_ref(),
+                request,
+                direct_limits,
+                &|| cancellation.is_cancelled(),
+            ))
         })
         .await;
         let (output, status) = match executed {
-            Ok(Ok(output)) => {
-                let status = aw_tools::filesystem::direct::graph_status(native, &output);
-                let content = aw_tools::filesystem::direct::graph_text(&output).ok_or(
-                    Error::Protocol("direct-only media result reached native Job execution"),
-                );
-                match content {
-                    Ok(content) => (
-                        ToolOutput {
-                            content,
-                            is_error: output.is_error,
-                            truncated: output.truncated,
-                        },
-                        status,
-                    ),
-                    Err(error) => error_result(native, error),
-                }
+            Ok(ControlFlow::Break(error)) => {
+                self.settle_proven_unlaunched(
+                    id,
+                    coordinate,
+                    NodeState::Running {
+                        sequence: running_sequence,
+                    },
+                )?;
+                return Err(error);
             }
-            Ok(Err(error)) => direct_error_result(error),
+            Ok(ControlFlow::Continue(Ok(output))) => match graph_output(native, output) {
+                Ok(result) => (result.output, result.status),
+                Err(error) => error_result(native, error),
+            },
+            Ok(ControlFlow::Continue(Err(error))) => direct_error_result(error),
             Err(_) => error_result(
                 native,
                 Error::Protocol(
@@ -4051,7 +3979,7 @@ impl JobHost {
                 ),
             ),
         };
-        self.settle_native_result(id, &plan, running_sequence, output, status, |_, _| Ok(()))
+        self.settle_native_result(id, plan, running_sequence, output, status, |_, _| Ok(()))
     }
 
     fn settle_native_result(
@@ -4234,23 +4162,25 @@ impl JobHost {
             {
                 self.skip(id, coordinate)?;
             }
-            let snapshot = self
-                .manager
-                .runtime_snapshot(id)
-                .map_err(|_| Error::Denied("Job is unavailable"))?;
-            if snapshot.lifecycle == aw_tools::filesystem::job::Lifecycle::Terminal {
-                return Ok(snapshot);
-            }
-
             let runnable = self
                 .manager
                 .runnable(id)
                 .map_err(|_| Error::Protocol("Job runnable projection failed"))?;
             if runnable.is_empty() {
-                // Another Job may have consumed a global permit between the
-                // projection and this scheduler turn. Yield rather than invent
-                // a failure; a structurally dead Graph cannot pass compilation.
-                tokio::task::yield_now().await;
+                // Use the pre-skip revision: a skipped node may unblock more
+                // skips, which must not wait for another Job's permit.
+                match self
+                    .manager
+                    .runner_wait(id, snapshot.sequence)
+                    .map_err(|_| Error::Protocol("Job runner state is unavailable"))?
+                {
+                    Some(mut wait) => tokio::select! {
+                        _ = cancellation.cancelled() => {},
+                        _ = wait.job.changed() => {},
+                        _ = wait.capacity => {},
+                    },
+                    None => tokio::task::yield_now().await,
+                }
                 continue;
             }
 
@@ -5233,16 +5163,8 @@ mod tests {
                 host.list_jobs(&actor, None, 3),
                 Err(Error::Protocol("published finite Job owner is unavailable"))
             ),
-            "legacy status projection behavior remains unchanged"
+            "strict listing still refuses an unavailable published Job"
         );
-
-        host.exposure.publish_agent("/d:0/i:0/p:0/a:other").unwrap();
-        assert!(matches!(
-            host.list_jobs_page(&actor, None, 1),
-            Err(Error::Protocol(
-                "Agent exposure reached finite Job projection before Agent routing was installed"
-            ))
-        ));
     }
 
     #[tokio::test]
@@ -5272,6 +5194,27 @@ mod tests {
 
     #[tokio::test]
     async fn finite_process_handoff_refuses_revoked_original_tool_binding() {
+        struct Unarmed;
+        impl FiniteProcessLayout for Unarmed {
+            fn arm(&mut self) -> Result<()> {
+                panic!("revoked Tool must not arm Process custody")
+            }
+            fn settle(self: Box<Self>, evidence: Option<ProcessReleaseEvidence>) -> Result<()> {
+                assert_eq!(evidence, Some(ProcessReleaseEvidence::NotStarted));
+                Ok(())
+            }
+        }
+
+        let slot = Arc::new(crate::agent_jobs::AgentJobRouterSlot::default());
+        slot.replace(Arc::new(PublicationProbe::default())).unwrap();
+        let (epoch, router) = slot.capture().unwrap();
+        let layout = Arc::new(ProcessClaim(Mutex::new(Some(Box::new(Unarmed)))));
+        let handoff = ProcessHandoff {
+            slot,
+            epoch,
+            router: router.unwrap(),
+            admission: ProcessAdmission::Closed(layout.clone()),
+        };
         let temp = Temp::new();
         let actor = PrincipalId::new("local").unwrap();
         let mut agent = agent(&temp.workspace, actor.clone(), ToolMode::ReadOnly);
@@ -5287,7 +5230,9 @@ mod tests {
             tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             || false,
             std::future::pending(),
-            move |spawn, _| spawn_with_tool_binding(spawn, &authority, &actor, &original, None),
+            move |spawn, _| {
+                spawn_with_tool_binding(spawn, &authority, &actor, &original, None, Some(handoff))
+            },
         )
         .await;
         // An attempted spawn would produce an ambiguous OS I/O error.
@@ -5295,6 +5240,7 @@ mod tests {
             result,
             Err(process::PipeLaunchFailure::NotStarted(Error::Denied(_)))
         ));
+        settle_process_layout(Some(layout), Some(ProcessReleaseEvidence::NotStarted)).unwrap();
     }
 
     fn pending_cancel_fixture(temp: &Temp) -> (Arc<JobHost>, String) {
@@ -5433,14 +5379,9 @@ mod tests {
             .install(aw_tools::OperationId::Agent, tool)
             .unwrap();
         let host = host_with_graph_agent(&temp, &agent, graph_tools);
-        let ctx = context(&agent, actor, "agent-graph-success");
-        let prepared = host
-            .prepare(
-                &ctx,
-                &serde_json::json!({"ops":[["agent",{"task":"child task"}]]}),
-            )
-            .unwrap();
-        let id = host.admit(prepared).unwrap();
+        let mut ctx = context(&agent, actor, "agent-graph-success");
+        let graph = serde_json::json!({"ops":[["agent",{"task":"child task"}]]});
+        let id = host.admit(host.prepare(&ctx, &graph).unwrap()).unwrap();
         let snapshot = host
             .run_graph(&ctx, &id, CancellationToken::new())
             .await
@@ -5454,6 +5395,19 @@ mod tests {
             String::from_utf8(page.bytes).unwrap(),
             "/d:0/i:0/p:0/a:child agent idle rev=7 turn=t:1 outcome=ok"
         );
+
+        // Losing the owner after admission must not strand a Running node.
+        ctx.call_id = "agent-graph-missing-owner".into();
+        let id = host.admit(host.prepare(&ctx, &graph).unwrap()).unwrap();
+        *host.agent_ref.lock().unwrap() = None;
+        assert!(host
+            .execute_node_local(&ctx, &id, 1, CancellationToken::new())
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(host.manager().runner_load(&id).unwrap().global_active, 0);
+        let state = host.manager().node_state(&id, 1).unwrap();
+        assert_eq!(state.result().unwrap().primary, Primary::Skip);
     }
 
     #[tokio::test]
@@ -5736,11 +5690,15 @@ mod tests {
             let native = CoreTool::from_name(&vector.tool)
                 .unwrap_or_else(|| panic!("unknown shared tool {}", vector.tool));
             assert!(
-                canonical_arguments(native, &vector.arguments, limits),
+                parse_request(native, &vector.arguments, limits).is_ok(),
                 "shared parser rejected {}",
                 vector.id
             );
-            let adapter = canonical_tool(root.clone(), native, limits);
+            let adapter = crate::native_filesystem::FilesystemTool::local(
+                root.clone().into(),
+                native,
+                limits,
+            );
             assert!(
                 adapter.validate(&vector.arguments).is_ok(),
                 "AW adapter rejected canonical request {} ({})",
@@ -5896,8 +5854,8 @@ mod tests {
         assert!(matches!(result, Err(Error::Config(message)) if message.contains("direct-only")));
     }
 
-    #[test]
-    fn graph_validation_uses_same_narrowed_native_tool_limits_as_direct_calls() {
+    #[tokio::test]
+    async fn graph_validation_uses_same_narrowed_native_tool_limits_as_direct_calls() {
         let temp = Temp::new();
         let actor = PrincipalId::new("local").unwrap();
         let agent = agent(&temp.workspace, actor.clone(), ToolMode::Workspace);
@@ -5905,11 +5863,13 @@ mod tests {
             text_write_bytes: 4,
             ..crate::LocalToolLimits::default().schema
         };
-        let limits = crate::LocalToolLimits {
+        let mut limits = crate::LocalToolLimits {
             schema,
             result_bytes: 8192,
             ..Default::default()
         };
+        limits.pages.find.max = 1;
+        limits.grep_work.output_bytes = 512;
         let host = JobHost::new_with_config(
             Arc::new(aw_platform::scoped_fs::Root::open(&temp.workspace).unwrap()),
             agent.tool_binding_authority(),
@@ -5935,6 +5895,12 @@ mod tests {
         .unwrap();
         let ctx = context(&agent, actor, "narrow-write");
         assert!(host
+            .prepare(&ctx, &serde_json::json!({"ops":[["find",{"limit":2}]]}))
+            .is_err());
+        assert!(host
+            .prepare(&ctx, &serde_json::json!({"ops":[["find",{}]]}))
+            .is_ok());
+        assert!(host
             .prepare(
                 &ctx,
                 &serde_json::json!({"ops":[["write",{"path":"a.txt","content":"12345"}]]}),
@@ -5946,12 +5912,7 @@ mod tests {
                 &serde_json::json!({"ops":[["write",{"path":"a.txt","content":"1234"}]]}),
             )
             .is_ok());
-        fs::write(
-            temp.workspace.join("a.txt"),
-            "fixture
-",
-        )
-        .unwrap();
+        fs::write(temp.workspace.join("a.txt"), "fixture\n".repeat(80)).unwrap();
         let read = host
             .prepare(
                 &ctx,
@@ -5962,6 +5923,27 @@ mod tests {
             read.plans[0].budget().result_bytes,
             aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES
         );
+
+        let grep = host
+            .prepare(
+                &ctx,
+                &serde_json::json!({
+                    "ops":[["grep",{"pattern":"fixture","path":"a.txt"}]]
+                }),
+            )
+            .unwrap();
+        assert_eq!(grep.plans[0].budget().result_bytes, 512);
+        let id = host.admit_exposed(grep).unwrap();
+        let status = host
+            .execute_native_node(&ctx, &id, 1, aw_agent_core::CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(status.more);
+        let page = host.result_page(&id, 1, 0, 8192).unwrap();
+        assert!(page.writer_finished && !page.truncated && page.bytes.len() <= 512);
+        assert!(std::str::from_utf8(&page.bytes)
+            .unwrap()
+            .contains("more offset="));
     }
 
     #[test]
@@ -6462,8 +6444,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn native_graph_rejects_final_symlink_retarget_before_effect() {
+    #[test]
+    fn native_graph_rejects_final_symlink_retarget_before_effect() {
         use std::os::unix::fs::symlink;
 
         let temp = Temp::new();
@@ -6489,13 +6471,22 @@ mod tests {
         let id = host.admit(prepared).unwrap();
         host.expose(&id).unwrap();
 
-        fs::remove_file(&alias).unwrap();
-        symlink("second.txt", &alias).unwrap();
-
-        assert!(host
-            .execute_native_node(&ctx, &id, 1, aw_agent_core::CancellationToken::new(),)
-            .await
-            .is_err());
+        // The current-thread runtime starts its first blocking worker only
+        // after the node has queued its write. Retarget before that worker runs.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || {
+                fs::remove_file(&alias).unwrap();
+                symlink("second.txt", &alias).unwrap();
+            })
+            .build()
+            .unwrap();
+        let result =
+            runtime.block_on(host.execute_native_node(&ctx, &id, 1, CancellationToken::new()));
+        assert_eq!(
+            fs::read_link(temp.workspace.join("alias.txt")).unwrap(),
+            std::path::Path::new("second.txt")
+        );
+        assert!(result.is_err());
         assert_eq!(fs::read_to_string(&first).unwrap(), "first");
         assert_eq!(fs::read_to_string(&second).unwrap(), "second");
         assert!(matches!(
@@ -6626,7 +6617,19 @@ mod tests {
         fs::write(temp.workspace.join("b.txt"), "old-b").unwrap();
         let actor = PrincipalId::new("local").unwrap();
         let agent = agent(&temp.workspace, actor.clone(), ToolMode::Workspace);
-        let host = host(&temp, &agent, Limits::default());
+        let host = host(
+            &temp,
+            &agent,
+            Limits {
+                max_active_nodes: 1,
+                ..Limits::default()
+            },
+        );
+        let read = serde_json::json!({"ops":[["read",{"path":"a.txt","numbered":false}]]});
+        let holder = context(&agent, actor.clone(), "graph-holder");
+        let occupied = host.admit(host.prepare(&holder, &read).unwrap()).unwrap();
+        let (_, claim) = host.claim_exact(&actor, &occupied, 1).unwrap();
+
         let ctx = context(&agent, actor.clone(), "graph-cancel");
         let prepared = host
             .prepare(
@@ -6639,9 +6642,18 @@ mod tests {
             .unwrap();
         let id = host.admit(prepared).unwrap();
         host.expose(&id).unwrap();
-        let token = aw_agent_core::CancellationToken::new();
+        let token = CancellationToken::new();
+        let mut writes = std::pin::pin!(host.run_graph(&ctx, &id, token.clone()));
+        let reader = context(&agent, actor, "graph-reader");
+        let next = host.admit(host.prepare(&reader, &read).unwrap()).unwrap();
+        let mut reads = std::pin::pin!(host.run_graph(&reader, &next, CancellationToken::new()));
+        assert!(futures_util::poll!(&mut writes).is_pending());
+        assert!(futures_util::poll!(&mut reads).is_pending());
+
+        // Cancellation must settle even while the only permit is held.
+        let bound = std::time::Duration::from_secs(2);
         token.cancel();
-        let terminal = host.run_graph(&ctx, &id, token).await.unwrap();
+        let terminal = tokio::time::timeout(bound, writes).await.unwrap().unwrap();
         assert_eq!(terminal.finished, 2);
         assert_eq!(terminal.summary, Some((Primary::Skip, false, false)));
         assert_eq!(
@@ -6653,5 +6665,10 @@ mod tests {
             "old-b"
         );
         assert_eq!(host.manager().spool_usage().unwrap().0, 0);
+
+        host.settle_unlaunched(&occupied, 1, claim).unwrap();
+        let terminal = tokio::time::timeout(bound, reads).await.unwrap().unwrap();
+        assert_eq!(terminal.summary, Some((Primary::Ok, false, false)));
+        assert_eq!(host.manager().runner_load(&next).unwrap().global_active, 0);
     }
 }

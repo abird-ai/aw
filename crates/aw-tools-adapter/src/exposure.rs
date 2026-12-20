@@ -1,5 +1,5 @@
-//! Project-scoped root ordering. Reservations own order and capacity;
-//! publication makes an owner visible. Neither stores lifecycle or output.
+//! Finite Job exposure order. Reservations own order and capacity;
+//! publication makes a Job visible. Neither stores lifecycle or output.
 
 use crate::{Error, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -8,13 +8,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::Mutex,
 };
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ExposureOwner {
-    Finite(String),
-    #[allow(dead_code)]
-    Agent(String),
-}
 
 // Random handles keep both the cutoff and scan position private on the wire.
 type Handle = [u8; 16];
@@ -275,7 +268,7 @@ impl<const MAX_INNER: usize> TreeCursors<MAX_INNER> {
 }
 
 pub(crate) struct ExposureItem {
-    pub owner: ExposureOwner,
+    pub id: String,
     pub cursor: ExposureCursor,
 }
 
@@ -300,10 +293,10 @@ impl FiniteOrigin {
 }
 
 struct Entry {
-    owner: ExposureOwner,
+    id: String,
     position: u64,
-    published_at: usize,          // zero while reserved
-    origin: Option<FiniteOrigin>, // immutable through retirement
+    published_at: usize,  // zero while reserved
+    origin: FiniteOrigin, // immutable through retirement
     older: Option<Handle>,
     // Only out-of-order publication revises a previously published row's link.
     // At most one appended link across the entire index per publication.
@@ -313,7 +306,7 @@ struct Entry {
 #[derive(Default)]
 struct State {
     last_position: u64,
-    owners: HashMap<ExposureOwner, Handle>,
+    by_id: HashMap<String, Handle>,
     entries: HashMap<Handle, Entry>,
     order: BTreeMap<u64, Handle>,
     latest: Option<Handle>,
@@ -321,24 +314,16 @@ struct State {
 
 impl State {
     fn finite(&self, id: &str, origin: FiniteOrigin) -> Result<Handle> {
-        self.owners
-            .get(&ExposureOwner::Finite(id.to_owned()))
+        self.by_id
+            .get(id)
             .copied()
-            .filter(|h| self.entries[h].origin == Some(origin))
+            .filter(|h| self.entries[h].origin == origin)
             .ok_or(Error::Denied("finite Job publication origin unavailable"))
     }
 
-    fn reserve(
-        &mut self,
-        owner: ExposureOwner,
-        capacity: usize,
-        origin: Option<FiniteOrigin>,
-    ) -> Result<Handle> {
-        if let Some(&handle) = self.owners.get(&owner) {
-            if origin.is_some() {
-                return Err(Error::Conflict("duplicate finite Job reservation"));
-            }
-            return Ok(handle);
+    fn reserve(&mut self, id: &str, capacity: usize, origin: FiniteOrigin) -> Result<()> {
+        if self.by_id.contains_key(id) {
+            return Err(Error::Conflict("duplicate finite Job reservation"));
         }
         if self.entries.len() >= capacity {
             return Err(Error::Limit(
@@ -356,11 +341,11 @@ impl State {
             .last_position
             .checked_add(1)
             .ok_or(Error::Limit("Job exposure sequence exhausted"))?;
-        self.owners.insert(owner.clone(), handle);
+        self.by_id.insert(id.to_owned(), handle);
         self.entries.insert(
             handle,
             Entry {
-                owner,
+                id: id.to_owned(),
                 position: self.last_position,
                 published_at: 0,
                 origin,
@@ -368,7 +353,7 @@ impl State {
                 splices: Vec::new(),
             },
         );
-        Ok(handle)
+        Ok(())
     }
 }
 
@@ -405,12 +390,7 @@ impl ExposureIndex {
     }
 
     pub(crate) fn reserve_finite(&self, id: &str, origin: FiniteOrigin) -> Result<()> {
-        self.state()?.reserve(
-            ExposureOwner::Finite(id.to_owned()),
-            self.max_entries,
-            Some(origin),
-        )?;
-        Ok(())
+        self.state()?.reserve(id, self.max_entries, origin)
     }
 
     pub(crate) fn check_reservation(&self, id: &str, origin: FiniteOrigin) -> Result<()> {
@@ -422,15 +402,15 @@ impl ExposureIndex {
     pub(crate) fn is_list_publication(&self, id: &str, origin: FiniteOrigin) -> Result<bool> {
         let state = self.state()?;
         let entry = state
-            .owners
-            .get(&ExposureOwner::Finite(id.to_owned()))
+            .by_id
+            .get(id)
             .map(|h| &state.entries[h])
             .filter(|e| {
-                e.origin.is_some_and(|o| {
-                    o.route.is_some()
-                        && o.producer == origin.producer
-                        && origin.route.is_none_or(|epoch| o.route == Some(epoch))
-                })
+                e.origin.route.is_some()
+                    && e.origin.producer == origin.producer
+                    && origin
+                        .route
+                        .is_none_or(|epoch| e.origin.route == Some(epoch))
             })
             .ok_or(Error::Denied("finite Job publication origin unavailable"))?;
         Ok(entry.published_at != 0)
@@ -439,13 +419,12 @@ impl ExposureIndex {
     pub(crate) fn finite_publication(&self, id: &str, routed: bool) -> Result<Handle> {
         let state = self.state()?;
         state
-            .owners
-            .get(&ExposureOwner::Finite(id.to_owned()))
+            .by_id
+            .get(id)
             .copied()
             .filter(|handle| {
                 let entry = &state.entries[handle];
-                entry.published_at != 0
-                    && (routed || entry.origin.is_some_and(|o| o.route.is_none()))
+                entry.published_at != 0 && (routed || entry.origin.route.is_none())
             })
             .ok_or(Error::Denied("finite child anchor unavailable"))
     }
@@ -453,18 +432,6 @@ impl ExposureIndex {
     pub(crate) fn publish_finite(&self, id: &str, origin: FiniteOrigin) -> Result<u64> {
         let mut state = self.state()?;
         let handle = state.finite(id, origin)?;
-        Ok(Self::publish(&mut state, handle))
-    }
-
-    /// Phase-3 hook; Agent creation remains with its authoritative owner.
-    #[allow(dead_code)]
-    pub(crate) fn publish_agent(&self, canonical_ref: &str) -> Result<u64> {
-        let mut state = self.state()?;
-        let handle = state.reserve(
-            ExposureOwner::Agent(canonical_ref.to_owned()),
-            self.max_entries,
-            None,
-        )?;
         Ok(Self::publish(&mut state, handle))
     }
 
@@ -499,16 +466,13 @@ impl ExposureIndex {
         id: &str,
         origin: FiniteOrigin,
     ) -> Result<Option<u64>> {
-        let owner = ExposureOwner::Finite(id.to_owned());
         let mut state = self.state()?;
         let handle = *state
-            .owners
-            .get(&owner)
+            .by_id
+            .get(id)
             .ok_or(Error::Denied("finite Job reservation unavailable"))?;
         let entry = &state.entries[&handle];
-        let reserved = entry
-            .origin
-            .ok_or(Error::Protocol("missing finite reservation origin"))?;
+        let reserved = entry.origin;
         if reserved.producer != origin.producer {
             return Err(Error::Denied(
                 "finite Job reservation belongs to another host",
@@ -520,7 +484,7 @@ impl ExposureIndex {
             ));
         }
         state.entries.remove(&handle);
-        state.owners.remove(&owner);
+        state.by_id.remove(id);
         Ok(reserved.route)
     }
 
@@ -557,7 +521,7 @@ impl ExposureIndex {
             let entry = &state.entries[&after];
             let cursor = ExposureCursor { through, after };
             items.push(ExposureItem {
-                owner: entry.owner.clone(),
+                id: entry.id.clone(),
                 cursor,
             });
             next = entry.older_at(cut);
@@ -728,28 +692,27 @@ mod tests {
     }
 
     #[test]
-    fn reserve_before_publish_and_mixed_owners_share_one_order() {
+    fn reserve_before_publish_and_page_in_order() {
         let index = ExposureIndex::new(8).unwrap();
         index.reserve_finite("j1", LOCAL).unwrap();
         assert!(index.list(None, 8).unwrap().0.is_empty());
         assert_eq!(index.publish_finite("j1", LOCAL).unwrap(), 1);
-        assert_eq!(index.publish_agent("/d:d/i:i/p:p/a:1").unwrap(), 2);
-        index.reserve_finite("j2", LOCAL).unwrap();
-        assert_eq!(index.publish_finite("j2", LOCAL).unwrap(), 3);
+        for (id, position) in [("j2", 2), ("j3", 3)] {
+            index.reserve_finite(id, LOCAL).unwrap();
+            assert_eq!(index.publish_finite(id, LOCAL).unwrap(), position);
+        }
 
         let (first, cursor) = index.list(None, 2).unwrap();
         assert_eq!(
-            first.iter().map(|item| &item.owner).collect::<Vec<_>>(),
-            [
-                &ExposureOwner::Finite("j2".into()),
-                &ExposureOwner::Agent("/d:d/i:i/p:p/a:1".into())
-            ]
+            first
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["j3", "j2"]
         );
         let (second, _) = index.list(cursor.as_ref(), 2).unwrap();
-        assert_eq!(
-            second.iter().map(|item| &item.owner).collect::<Vec<_>>(),
-            [&ExposureOwner::Finite("j1".into())]
-        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "j1");
     }
 
     #[test]
@@ -812,11 +775,8 @@ mod tests {
             let (page, more) = index.list(Some(&cut), 64).unwrap();
             assert!(more.is_none());
             assert_eq!(
-                page.into_iter().map(|row| row.owner).collect::<Vec<_>>(),
-                (0..=n)
-                    .rev()
-                    .map(|i| ExposureOwner::Finite(i.to_string()))
-                    .collect::<Vec<_>>()
+                page.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                (0..=n).rev().map(|i| i.to_string()).collect::<Vec<_>>()
             );
         }
     }
@@ -826,10 +786,11 @@ mod tests {
         let index = ExposureIndex::new(4).unwrap();
         index.reserve_finite("j1", LOCAL).unwrap();
         let first = index.publish_finite("j1", LOCAL).unwrap();
+        index.reserve_finite("j2", LOCAL).unwrap();
+        index.publish_finite("j2", LOCAL).unwrap();
         let again = index.publish_finite("j1", LOCAL).unwrap();
         assert_eq!(first, again);
-        index.publish_agent("/d:d/i:i/p:p/a:1").unwrap();
         let (items, _) = index.list(None, 4).unwrap();
-        assert_eq!(items[1].owner, ExposureOwner::Finite("j1".into()));
+        assert_eq!(items[1].id, "j1");
     }
 }

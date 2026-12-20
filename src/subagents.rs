@@ -1430,7 +1430,7 @@ impl Service {
         } = config;
         if child_tool_mode == ToolMode::Trusted {
             return Err(Error::Denied(
-                "Phase 42 child Agents do not support trusted/bash tools",
+                "child Agents do not support full mode or shell tools",
             ));
         }
         if let Some(actors) = child_actors.as_ref() {
@@ -3077,6 +3077,16 @@ impl Tool for AgentConstructor {
                 return Ok(replay);
             }
 
+            // A fresh child needs its original live owner before allocation or Git work.
+            if !self
+                .service
+                .agent_jobs_router()?
+                .matches_owner(&self.service.inner.store, &ctx.actor)
+            {
+                return Err(Error::Denied(
+                    "child router belongs to another Store or Actor",
+                ));
+            }
             self.service.exact_selection(&ctx)?;
             let canonical_from = args
                 .from
@@ -4782,7 +4792,7 @@ mod tests {
                         tool_calls: vec![ToolCall {
                             id: "child-read".into(),
                             name: "read".into(),
-                            arguments: json!({"path":"base.txt","offset":1,"limit":20}),
+                            arguments: json!({"path":"base.txt","line":1,"lines":20}),
                         }],
                         provider_context: None,
                     })
@@ -6544,7 +6554,6 @@ mod tests {
             )
             .unwrap(),
         );
-        service.bind_agent_jobs_router(router.clone()).unwrap();
         let constructor = service.agent_tool();
 
         let constructor_ctx = ToolContext {
@@ -6565,15 +6574,20 @@ mod tests {
             execution_scope: None,
             live_step_gate: None,
         };
+        let args = json!({"task":"research task","title":"Stable child","background":false});
+        assert!(matches!(
+            constructor.execute(constructor_ctx.clone(), &args).await,
+            Err(Error::Denied(
+                "stable agent constructor requires the live Agent jobs router"
+            ))
+        ));
+        assert!(store
+            .subagents_for_parent(&actor, &parent.id)
+            .unwrap()
+            .is_empty());
+        service.bind_agent_jobs_router(router.clone()).unwrap();
         let output = constructor
-            .execute(
-                constructor_ctx.clone(),
-                &json!({
-                    "task":"research task",
-                    "title":"Stable child",
-                    "background":false
-                }),
-            )
+            .execute(constructor_ctx.clone(), &args)
             .await
             .unwrap();
         assert!(!output.is_error, "{}", output.content);

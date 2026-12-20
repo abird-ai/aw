@@ -6,12 +6,19 @@ no filesystem library may grant its own model/tool authority.
 
 The transport-neutral filesystem engine is in
 crates/aw-tools. AW selects rw+async+durable; the shared default
-is synchronous read-only for future dotlink reuse. Durable replay authority still belongs to AW's original Session/Turn journal;
+is synchronous read-only. Durable replay authority belongs to AW's Session/Turn journal;
 `aw-tools::JobManager` is bounded live-session state, not a second durable
 database. Direct filesystem tools remain synchronous/foreground. Use
 `background: true` with `batch` or a prepared shell to expose the live Job.
 Use its `ref` with `jobs_list`, `jobs_get`, `jobs_read`, `jobs_ack`, `jobs_send`
 or `jobs_cancel`. There is no model restart operation.
+
+Selecting `batch` or a shell installs all six controls. `batch` requires
+at least one eligible node. A default catalog with only direct tools such
+as `bread` installs neither `batch` nor Jobs controls unless a durable
+owner supplies the controls. With `durable_jobs`, `selected_tools` can name
+individual controls from `JOB_CONTROL_NAMES` in `ToolMode::Off` without a
+producer or filesystem root.
 
 With `rev`, native `jobs_get` compares the Agent (including its Turns), Process
 or Graph revision and returns compact status. Use `wait_ms` to bound the wait.
@@ -35,14 +42,29 @@ live Job still depends on the previous policy. Session replacement stays on
 `ToolPolicyLifecycle`, so neither hook becomes a second authority source. These are
 runtime/SDK authority inputs, not values restored from persisted application config.
 
-## DL-150 AI-native filesystem surface (2026-10-31)
+## Shared catalogs
 
-The canonical shared crate is `aw-tools`; this crate is the AW-specific adapter to
-AW Agent/ToolRegistry/ToolPolicy/TurnJournal and the AW platform backend.
-Rooted filesystem operations are synchronous and feature-selected; the
-AW adapter offloads bounded work with its existing Tokio runtime.
-Dotlink adoption comes only after AW validation and will use the same
-shared engine, not duplicate selector, copy, or mutation rules.
+- `LocalToolOptions::with_toolset` applies limits only. The smaller host or
+  catalog ceiling wins, as does the smaller page or tail default (including
+  a zero-byte status-only tail). Grep uses the catalog's preferred context
+  up to the effective maximum.
+- `configure_with_toolset` also intersects filesystem availability with
+  `ToolsetBuilder::only` and applies custom text. Variables such as
+  `${grep.max_context}` resolve at registration against the effective limits,
+  without changing the reusable catalog or granting tools.
+- Routed and approval-required tools build their declaration once. Catalog
+  text changes the registered declaration, not the executor passed to an
+  operation router. Availability, approval and routing checks stay live.
+- Jobs use the same `aw-control` argument contract for parsing and schema
+  generation. The runtime's `JobProfile` supplies defaults and help text.
+  List, get and read are Read operations; ACK, send and cancel are Control.
+
+## Native filesystem tools
+
+`native_filesystem` binds the shared `aw-tools` parser, limits and executor
+to the existing ToolPolicy and TurnJournal. Local tools lease the configured
+root for the blocking worker. Routed declarations have no local root and
+cannot fall back if a source host rejects or loses a route.
 
 | Tool | Purpose |
 | --- | --- |
@@ -50,7 +72,7 @@ shared engine, not duplicate selector, copy, or mutation rules.
 | find | Recursive pathname and metadata discovery; glob, regex, kind, depth, time filters |
 | grep | Content regex/literal with a path glob prefilter and bounded context |
 | read | line/lines/byte UTF-8 cursor paging; numbered=false is exact on complete reads |
-| write | Create or replace complete UTF-8 text; model receives ok/unchanged |
+| write | Create or replace complete UTF-8 text; returns ok |
 | edit | Independent exact substitutions in one file: path + compact [old,new,all?] tuples, all from one snapshot |
 | patch | Strict Codex Update/Add hunk grammar; partial publication failures explicit |
 | cp | Exact source to new exact destination; complete bounded directory trees by default |
@@ -81,22 +103,19 @@ content blocks. Complete numbered=false reads remain byte-exact; partial
 reads return JSON with exact data and line/byte continuation. A read that
 obtains useful bytes before an I/O error reports an error-marked prefix.
 
-Canonical edit uses `path` plus `edits=[[old,new,all?],...]` against one
-original snapshot. Legacy multi-file edit objects and the temporary singular
-old/new/all shorthand are accepted only in AW's compatibility deserializer.
-The sealed Graph compiler is provided by `aw-tools`; this adapter registers it
-through one shared `JobRuntime`, with current native-tool eligibility and prepared
-shell interpreters resolved by the host. Old AW CLI mode spellings
-workspace/trusted remain accepted but the canonical user-facing modes are
-rw/full. Old recursive ls fields are no longer model-visible.
+[Filesystem requests](../../.agents/docs/TOOLS.md#filesystem-conventions)
+have one grammar. A direct read may carry a boolean `parallel` hint only
+when the schema advertises it. Graph nodes may not. `JobRuntime` runs the
+shared Graph with the host's prepared tools and shell interpreters. Only
+stored data retains the `workspace` and `trusted` mode spellings.
 
 ## Authorization and scheduling
 
 - off (default): no tools.
 - read-only: ls, find, grep, read, bread.
-- rw (workspace accepted for compatibility): read-only plus write, edit,
+- rw: read-only plus write, edit,
   patch, cp, mv, rm, bwrite, bedit.
-- full (trusted accepted for compatibility): rw plus an explicitly selected
+- full: rw plus an explicitly selected
   UNSANDBOXED host native bash or PowerShell.
 - `--tools-allow` intersects, never widens, those tool sets. Jobs operations
   do not grant node execution or `process.input`. Child agents retain their
@@ -111,13 +130,18 @@ rw/full. Old recursive ls fields are no longer model-visible.
 - `LocalToolLimits` owns AW's product defaults and may only narrow them. Shared
   `aw-tools` exposes larger engine-safety maxima so other hosts such as dotlink
   can choose their own bounded transfer/result policy without forking semantics.
-  AW currently defaults to 48 KiB text/patch/encoded-binary input, 64 KiB binary
-  read windows, 96 KiB semantic native results, 48 KiB per shell stream, and a
-  512 MiB aggregate live-Job spool budget. Job-producing configurations must be
-  large enough to retain one maximum-size Graph's exact result reservations; this
-  is checked by normal configuration, public JobRuntime construction and shell
-  registration before the capability is published rather than surfacing later as
-  `skip`.
+  `pages` sets the [page defaults and maxima](../aw-tools/README.md#page-sizes)
+  for direct and Graph calls. AW caps `ls` at 4,096 rows and `find`/`grep`
+  at 200. `binary_default_window` starts at 24 KiB; `bread` allows up to
+  64 KiB for complete media or 24 KiB for base64/hex. Other defaults:
+  48 KiB text/patch/encoded-binary input, 96 KiB semantic native results,
+  48 KiB per shell stream and a 512 MiB aggregate live-Job spool budget.
+  `grep_work.output_bytes` (512 B–96 KiB) can tighten the general result
+  ceiling. Direct calls also respect the invocation budget. Graphs reserve
+  the configured node budget independently of the outer batch response.
+  Spool preflight uses the largest eligible node reservation across a full
+  Graph. Bash requiring approval is direct-only: its output must fit once,
+  not once per Graph node.
 
 With `--tools-mode read-only --tools-allow ask_user`, the Agent can ask a free-text question and offer suggested answers. An optional question returns its pending call ID immediately. When the caller supplies `wait_for`, it names the next decision that requires an answer. The original call waits while previously started Jobs continue. The host delivers `question_call_id` and `answer` once via a same-Turn input.
 
@@ -138,8 +162,9 @@ SDK hosts can scope a `question::QuestionResponder` to the original drive with `
   actual file bytes and scan time, and the 4,096-file candidate set avoids
   retaining a vector of every match. Opt-in Gitignore/hidden filtering is
   bounded by both per-file and aggregate work ceilings.
-- Snapshot verification, sibling staging, per-file atomic install, no-op
-  detection, optional exact SHA-256 write preconditions. Existing Unix file
+- Snapshot checks for edits, optional SHA-256 on `bedit`, sibling staging
+  and per-file atomic install. `write` and `bwrite` never require an
+  equality read or accept conditional-write arguments. Existing Unix file
   owner/mode and supported ACLs/xattrs are preserved; setuid/setgid files and
   Linux `security.capability` require separate privileged host operations.
   Linux create-only publication uses atomic no-replace rename, never a
@@ -179,18 +204,16 @@ SDK hosts can scope a `question::QuestionResponder` to the original drive with `
 - The Agent's shared output-budget projection and final model-visible tool
   message preserve parseable JSON, including for structured errors and
   truncated output. Human notices are appended only to plain-text results.
-- `grep` preserves the location of oversized matching lines via explicit
-  abbreviated-line markers, honors the requested hit limit across files
-  (without an undocumented 50-hit/file cap), and distinguishes line
-  abbreviation from result-page truncation. `read` reports the last returned
-  line in its truncation marker.
+- `grep` returns complete rows or context groups. If the first cannot fit,
+  narrow the query or use `read`; otherwise resume at `more offset=N`.
+  `read` returns the next line and byte cursor, not the last line shown.
 - Shared walker excludes exact AW and dotlink staging/tombstone names, not
   ordinary user files with similar names. Shell argument validators enforce
   the same limits advertised in their JSON schemas; Windows advertises the
   canonical prepared executable as exactly `pwsh` or `powershell`, never `bash`
   and never a silent alias/fallback.
 
-## Deliberate compatibility boundaries
+## Transport and platform boundaries
 
 Dotlink's `bread(format=mcp)` returns true MCP typed image/audio/blob
 `ContentBlock`. AW's native `ToolOutput` is presently **text-only**, so
@@ -221,10 +244,10 @@ See [current tool contract](../../.agents/docs/TOOLS.md) and
 
 ### Process and search correctness (2026-10-31)
 
-The opt-in durable Process pipeline runs one bounded blocking writer
-per stdout/stderr stream. It batches 64KiB chunks through a four-item
-queue instead of spawning a worker per 4KiB read. Foreground Process
-without spooling allocates no additional batch or queue.
+At spawn each retained pipe gets one sink: a host spool with a reader
+lease, or a Job writer with its own generation. Each bounded blocking
+writer batches 64 KiB chunks through a four-item queue. A foreground
+Process without spooling allocates no additional batch or queue.
 
 Host-supplied spool files are checked for readable/writable access,
 single-link identity and distinct stream identity on Unix and Windows.
@@ -246,25 +269,7 @@ non-journaled production transition shortcuts were removed. Liveness
 callbacks are invoked outside task-fence mutexes to avoid reentrancy
 deadlocks, while every actual output/ACK is generation-fenced.
 
-
-### Current sealed-regression checkpoint
-
-AW's original Agent/ToolPolicy/TurnJournal and host filesystem roots
-remain authoritative. Core/adapter tests pass (41 read-only, 64 rw,
-119 full-core, 96 AW tools). AW CLI binary (383 passed, 1 ignored)
-and library (226 passed, 2 ignored) also pass. Windows GNU builds
-cross-compile; native Windows/macOS and successful Bubblewrap runtime
-testing remain separate acceptance gates. Model-visible batch is NOT
-registered until per-node durable replay is implemented by the
-existing host journal. Dotlink has not been modified.
-
-
-On Windows the model-facing shell tool is pwsh under sealed DL-150.
-The previous powershell selected-tool spelling remains input-only
-compatibility; the trusted executable CLI flag remains --tools-powershell.
-No PowerShell binary is auto-installed or implicitly granted.
-
-## Shared operation consolidation — 2026-10-31
+## Shared operations and Jobs
 
 Canonical AW write/edit/copy/mv use aw-tools operations under
 the original Root's pinned filesystem locks and staged publication. `rm` uses the
@@ -274,8 +279,7 @@ custody simply do not advertise `rm` rather than weakening crash recovery. Volat
 roots can still stage ordinary mutations safely during the live process, but cannot
 promise restart cleanup of an in-flight Stage/Backup after process death; callers
 requiring crash-clean mutation artifacts must provide durable private state.
-AW handles original Agent/ToolPolicy/TurnJournal, tool invocation,
-compatibility and provider-oriented error rendering.
+AW handles grants, journaled invocation and provider-facing errors.
 
 The canonical `JobManager` is now bound to AW through one live `JobRuntime`.
 Model-facing `batch`, the six `jobs_*` tools and

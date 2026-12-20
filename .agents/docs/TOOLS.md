@@ -1,49 +1,37 @@
-# Current AI-native filesystem tool surface — DL-150 (2026-10-31)
+# Native tools
 
-Source of truth: dotlink's DL-150 approved specification, applied to AW
-with `aw-tools` as the shared canonical engine and `aw-tools-adapter` as
-the Agent ToolPolicy/TurnJournal/Process adapter. Dotlink itself is unchanged.
+Use the [current catalog](#current-native-tool-surface--shared-awdotlink-semantics)
+for local selection and [SDK migration](SDK.md#migrating-older-model-tools)
+for Agent, Jobs and Event controls. Dated phase notes below describe earlier
+interfaces, not additional grants.
 
-- Off (default): no model tools.
-- Read-only: ls, find, grep, read, bread.
-- RW: all read tools plus write, edit, patch, cp, mv, rm, bwrite, bedit.
-- Full: RW plus explicit unsandboxed bash or pwsh (Windows) grant.
-- Old workspace/trusted CLI mode spellings remain accepted.
-- All tool visibility intersects selected-tool limits, source/actor grants
-  and the original bound Agent Envelope; no feature enables authority.
+## Filesystem conventions
 
-ls inspects one directory; find locates names/types/metadata recursively;
-grep scans contents with a filename glob. Meta columns are opt-in.
-Time names mtime, ctime, btime are precise, with unavailable reported
-as -; hidden and gitignore default false. Results are compact lines,
-more offset and incomplete coverage markers are independent and
-explicit, and writes return ok/unchanged.
-Edit uses path and compact edits=[[old,new,all?],...] tuples against one
-original snapshot; overlaps are denied before the single publication.
-Legacy multi-file and singular edit shapes remain AW input-only adapters. Read uses canonical line/lines/byte UTF-8 continuation; old
-offset/limit is input-only compatibility. AW currently represents
-partial numbered=false reads as JSON data/status rather than native
-multiple MCP content blocks. The persistent child-session SQLite mode
-continues to store workspace even when the CLI displays rw.
-Patch advertises strict Codex Update/Add only; legacy best_effort is
-input-only. Cp copies bounded directory trees by default without an advertised
-recursive flag. Exact cp/mv/rm avoid
-shell-style globs, destination inference, overwrite or fallback. Native
-Unix/Windows lifecycle adapters reuse pinned root, mutation guards and
-private staged publication; macOS uses no-replace exclusive rename when
-supported. Runtime Windows/macOS and native sandbox isolation are
-separate acceptance gates.
+Direct calls and Graph nodes use the same filesystem argument objects.
+Unknown fields and positional argument arrays fail before execution.
+Only direct filesystem reads accept the boolean hint `parallel`; Graph
+dependencies determine node concurrency.
 
-Build presets: `aw-tools` read-only, rw, full; the sealed Graph compiler,
-shared JobManager and advisory shell write-scope validation are present. AW
-registers `batch`, `jobs_*` and direct trusted shells through one
-live `JobRuntime` bound to its original outer journal and `PipeProcess` owner.
-Specialized read/write/
-binary/lifecycle/async/durable/sandbox. Feature selection never mints
-a model grant. DOTLINK ADOPTION IS A LATER SEPARATE PHASE.
+- `ls` lists one directory; `find` searches names and metadata; `grep`
+  searches contents. Use `mode`, not `output_mode`. `before` and `after`
+  override the corresponding sides of `context`.
+- Text `read` takes `line` (one-based), `lines` and a `byte` continuation.
+  `offset` and `limit` still apply to binary windows and discovery pages.
+  Partial unnumbered text uses JSON to separate data from status.
+- `edit` takes one `path` and `edits:[[old,new,all?],...]`. All matches refer
+  to the same original snapshot. Use separate Graph nodes for distinct
+  files; they do not form a cross-file transaction.
+- `write` and `bwrite` create or replace. They reject `create_only` and
+  `expected_sha256`. Do not drop a required precondition to retry a write.
+  `bedit` still supports `sha256`.
+- `patch` accepts strict Codex Update/Add only, not `best_effort` or `dir`.
+  `cp` copies bounded directory trees without a `recursive` argument.
+  `cp` and `mv` require exact new destinations; `rm` requires exact paths
+  and explicit recursion for nonempty directories.
 
-Detailed AW source/verification:
-.agents/plans/dotlink-tool-port/AI-NATIVE-FS-IMPLEMENTATION-2026-10-31.md
+The [shared engine](../../crates/aw-tools/README.md) owns filesystem,
+Graph and Job semantics. See the [live checklist](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
+for AW verification and the separate downstream gate.
 
 ## Inline questions
 
@@ -114,29 +102,29 @@ fully/adapted/partial/skipped inventory and validation gates.
 AW retains its original Agent/TurnMachine/ToolRegistry/ToolPolicy, exact
 actor/source/site/epoch grants and durable intent-before-effect journal. The
 filesystem/Graph/Job semantics live in reusable `aw-tools`; AW-specific
-projection, compatibility, Process custody and host policy live in
+projection, Process custody and host policy live in
 `aw-tools-adapter`. There is no second Agent, journal, authority source or
 process supervisor.
 
-| `--tools-mode` | Host-granted built-ins |
+| `--tools-mode` | Local filesystem and shell ceiling |
 | --- | --- |
 | `off` (default) | none |
 | `read-only` | `ls`, `find`, `grep`, `read`, `bread` |
-| `rw` (`workspace` accepted as input compatibility) | read-only + `write`, `edit`, `patch`, `cp`, `mv`, `rm`, `bwrite`, `bedit` |
-| `full` (`trusted` accepted as input compatibility) | rw + explicitly prepared trusted `bash` (Unix) or `pwsh`/Windows PowerShell identity (Windows) |
+| `rw` | read-only + `write`, `edit`, `patch`, `cp`, `mv`, `rm`, `bwrite`, `bedit` |
+| `full` | rw + explicitly prepared trusted `bash` (Unix) or `pwsh`/Windows PowerShell identity (Windows) |
 
-`--tools-allow` only narrows that set. Jobs operations do not grant a producer,
-Process input authority or model restart. Native subagents retain their existing
-narrower host-selected subsets; no saved Session can widen current host tool
-policy. Canonical filesystem arguments are the shared schemas below; AW may
-accept explicitly documented legacy fields only at its adapter/deserialization
-boundary.
+`--tools-allow` narrows local file and shell access. Selecting `batch` or a
+shell also installs the six Jobs controls. These do not grant a producer,
+Process input or restart. A local durable CLI can instead select controls
+without a constructor, e.g. `--tools-mode off --tools-allow jobs_get,jobs_cancel`.
+Agent, Event and source tools have separate host requirements. A saved
+Session cannot widen the current grants. See [model and client operations](SDK.md#use-the-same-operation-from-rust-mcp-or-a-model).
 
 | Tool | Canonical argument contract |
 | --- | --- |
 | `ls` | `path?,sort?,meta?,hidden?,gitignore?,offset?,limit?,parallel?` |
 | `find` | `path?,glob?,regex?,depth?,kind?,hidden?,gitignore?,mtime?,ctime?,btime?,sort?,meta?,offset?,limit?,parallel?` |
-| `grep` | `pattern,path?,glob?,depth?,literal?,ignore_case?,mode?,context?,hidden?,gitignore?,offset?,limit?,parallel?` |
+| `grep` | `pattern,path?,glob?,depth?,literal?,ignore_case?,mode?,context?,before?,after?,hidden?,gitignore?,offset?,limit?,parallel?` |
 | `read` | `path,line?,lines?,byte?,numbered?,parallel?` |
 | `write` | `path,content` |
 | `edit` | `path,edits:[[old,new,all?],...]` |
@@ -147,8 +135,10 @@ boundary.
 | `bwrite` | `path,data,encoding=base64|hex?` |
 | `bedit` | `path,edits:[{offset,length?,data?,encoding?}],sha256?` |
 | `batch` | `ops:[[tool,args,when?],...],background?` |
-| `jobs_list`, `jobs_get`, `jobs_read`, `jobs_ack` | Use the returned `ref`; select an exact Graph Node for stream reads and byte ACKs. |
-| `jobs_send`, `jobs_cancel` | For a Process root, send `input:{text}` or `input:{eof:true}`, or request cancellation. Optional `rev` fences the request. No OS signals. |
+| `jobs_list`, `jobs_get` | List or observe work. A status read is not an ACK. |
+| `jobs_read`, `jobs_ack` | Read authorized history or output. For Graph stream offsets select a Node. Through requires contiguous delivery; Finish can discard unread terminal output. |
+| `jobs_send` | `input:{text}` submits to an Agent or writes to an interactive Process root. Only a Process takes `input:{eof:true}`. No model `mode` or Node writes. |
+| `jobs_cancel` | Request cancellation of an exact target. Acceptance does not prove the Process or its descendants stopped. |
 | `bash` / `pwsh` | `command,dir?,stdin?,interactive?,background?,timeout_secs?,max_output_bytes?,parallel?,writes?` |
 
 `LocalToolConcurrency` is the single AW host snapshot for both top-level Agent
@@ -163,10 +153,14 @@ renderer/spool/Graph implementation without semantic narrowing. Session scope
 replacement and tool resource policy are separate lifecycle interfaces:
 `InvocationScopeLifecycle` never becomes a generic policy hook, while
 `ToolPolicyLifecycle` validates/applies dynamic scheduler narrowing. A configured
-Job producer is admitted only when the aggregate spool can retain all exact
-result reservations for one maximum-size Graph. The same preflight is applied by
-public JobRuntime construction and again before a shell interpreter is published,
-so no valid Graph later degrades into quota-driven `skip` outcomes.
+Job producer is admitted only when the spool can retain the largest Graph
+it can construct or one standalone Process, whichever requires more space.
+`JobRuntime` checks capacity at construction and before registering a shell.
+Bash requiring approval can run as a Process but never as a Graph node.
+
+A [shared catalog](../../crates/aw-tools-adapter/README.md#shared-catalogs)
+cannot raise the host's filesystem, search or Jobs ceilings. Registered schemas
+and limit variables in custom tool descriptions use the same effective bounds.
 
 Filesystem semantics:
 
@@ -179,6 +173,13 @@ Filesystem semantics:
 - Ordinary user regular-file hardlinks are supported. Single-link integrity is
   retained only for private control/spool artifacts where identity ownership
   requires it.
+- AW pages: up to 4,096 entries for `ls`, 200 results for `find` or `grep`.
+  `read` defaults to 4,096 lines and `bread` to 24 KiB. The host can
+  [narrow these sizes](../../crates/aw-tools/README.md#page-sizes). A byte
+  budget can end a page early; use the returned continuation.
+  For `grep`, `LocalToolLimits::grep_work.output_bytes` bounds the whole
+  page including status. Offsets count matching files in `files`/`count`
+  mode or primary lines in `content` mode, never context lines.
 - Discovery/search use canonical reusable `/` model paths, reversible quoting
   for ambiguous UTF-8 labels, deterministic ordering and atomic rendered result
   units. Invalid-UTF8 Unix names are omitted with `incomplete path_encoding`
@@ -193,8 +194,7 @@ Filesystem semantics:
   pagination.
 - Canonical `write`/`bwrite` are write-authority operations: after atomic
   publication they return `ok` and do not perform an unauthorized equality read
-  merely to claim `unchanged`. AW-only legacy conditional/SHA adapters retain
-  their explicitly granted preimage behavior at the compatibility boundary.
+  merely to claim `unchanged`.
 - Edit/patch/binary/lifecycle mutation plans are bounded and staged before
   publication. Existing access protection is preserved; new parent suffixes are
   staged with the publication unit; known partial multi-root/multi-file commits
@@ -224,15 +224,10 @@ Filesystem semantics:
 currently transports a MIME-labeled base64 JSON envelope
 (`transport:"encoded_json"`), **not** dotlink's typed MCP image/audio/blob.
 The Agent's text-only `ToolOutput` must be deliberately extended before
-claiming true typed-media parity. Trusted Bash/PowerShell is explicitly
-**unsandboxed** and remains a Process effect; dotlink's Bubblewrap isolation
-would require a separately granted execution mode. Windows GNU cross-target `aw-platform-win` and `aw-tools`
-compilation (including tests) passes; Windows/macOS **runtime** validation
-remains outstanding. The full Windows CLI cross-build additionally needs a
-MinGW C compiler for the bundled SQLite dependency.
-
-See `crates/aw-tools/README.md` and
-`.agents/plans/dotlink-tool-port/` for implementation/validation.
+claiming true typed-media parity. The default trusted shell is not a sandbox.
+Linux hosts can explicitly select [sandboxed Bash](#local-shell-containment).
+Neither isolation nor Process termination proves physical cleanup after owner
+loss. See [build status](BUILD-STATUS.md) for platform qualification.
 
 ---
 
@@ -248,7 +243,7 @@ The shared R11 admission layer is only enabled for explicit local single-user Ag
 
 The standard full and JSONL-minimal Agent default to *model-directed* scheduling. The model sets optional parallel:true on independent calls to read, ls, find, grep and already-granted trusted Bash; false/omitted means execute in original order. aw never infers independence from a tool name, command text, or provider readOnlyHint. Exact actor/site/source/epoch grants, rooted filesystem policy and full-schema validation still apply. Only canonical --tools-* CLI settings determine host restrictions.
 
-Host ceilings are resources, **not scheduling instructions**. --tools-parallel model (default) allows explicit model-selected waves, --tools-parallel off forces serial; --tools-parallel-limit 16 is the default shared ceiling and can be adjusted 1..128. Optional --tools-parallel-read-limit and --tools-parallel-bash-limit further constrain a specific class but inherit the shared ceiling when omitted. Tool mode remains OFF by default. Trusted Bash is available only after --tools-mode trusted/explicit grants and an absolute --tools-bash executable; parallel Bash remains Process, can modify shared files concurrently, and uncertain effects always require inspection/no replay. Writes and other Process/Unknown effects are barriers.
+Host ceilings are resources, **not scheduling instructions**. --tools-parallel model (default) allows explicit model-selected waves, --tools-parallel off forces serial; --tools-parallel-limit 16 is the default shared ceiling and can be adjusted 1..128. Optional --tools-parallel-read-limit and --tools-parallel-bash-limit further constrain a specific class but inherit the shared ceiling when omitted. Tool mode remains OFF by default. Trusted Bash is available only after --tools-mode full, explicit grants and an absolute --tools-bash executable; parallel Bash remains Process, can modify shared files concurrently, and uncertain effects always require inspection/no replay. Writes and other Process/Unknown effects are barriers.
 
 The existing shared no_std+alloc TurnMachine handles exact, bounded Read and Bash waves; standard Agent uses no detached wave tasks. Every effect requires journaled intent before dispatch and durable factual original-order receipts before post-tool hooks and provider disclosure; cancellation/failure drops in-flight future work and blocks partial replay. Model batches now permit up to 128 distinct calls under the existing hard 1MiB context/trace budget, with fair bounded per-call output truncation explicitly visible and journaled. Read [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
@@ -292,7 +287,8 @@ R1 does **not** implement MCP transport, runtime plugin loading or new filesyste
 
 The std aw-tools backend now supplies three additional **read-only** model tools under explicit tool grants: ls (alphabetically sorted directory entries), find (globbed file/path walk) and grep (regex/literal file content search with optional case folding, glob filtering and line context). The implementation reuses regex, globset and ignore from the ripgrep/fd Rust ecosystem, **not** a new regex/Gitignore parser or an ambient subprocess walker. Every listing and file read still goes through the descriptor-rooted aw-platform scoped filesystem. Scans are on demand, bounded, cancellable and unindexed; .gitignore patterns are loaded through scoped Root::read and include ancestor rules. Binary/non-UTF8 and unsupported/symlink/hardlink entries are not opened as search content.
 
-The explicit optional CLI --tool-allow grep,find selects a **subset** of tools already authorized by --tools read-only|workspace|trusted. It cannot widen a read-only grant or activate Off. Previously approved child-Agent tool grants remain read or read/write/edit only; no automatic subagent expansion. External rg/fd processes and Windows trusted shells are **not** implemented here: the std in-process libraries are the default, and acceleration would need a separate justified trust/benchmark review. A future no_std host will supply file enumeration and bytes while portable regex-automata evaluates patterns; the current R2a aw-tools code remains std-based. Details: [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
+Use `--tools-mode read-only --tools-allow grep,find` to narrow the available
+tools. This does not grant any tools to child Agents.
 
 ## R5a MCP external tool boundaries (2026-10-09)
 
@@ -304,16 +300,7 @@ Model/Agent process does not choose MCP command, HTTP endpoint, bearer env, CA t
 
 The explicit --mcp-sse SERVER=URL selects deprecated MCP 2024-11-05 two-endpoint GET SSE + POST, unlike modern --mcp-http. The same official rmcp protocol and the R1 exact SourceKind::Mcp source/actor/site/epoch grant predicates authorize tools, not remote readOnlyHint. Untrusted endpoint announcements are checked for exact origin before sending a bearer or POST; a legacy session query is opaque same-origin routing, not a transferable credential. Each external effect remains journaled and never automatically replayed after uncertain failure. No automatic fallback from Streamable HTTP, default server startup or old transport dependency in the no_std kernel. R6 MCP prompts/resources/notifications remain separate. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
-## Tool modes
-
-| Flag | Advertised capabilities | Important boundary |
-|---|---|---|
-| `--tools off` | None | Existing conversation-only path. No file root opened or shell spawned. |
-| `--tools read-only` | `read` | Reads bounded UTF-8 regular files under the configured root. |
-| `--tools workspace` | `read`, `write`, `edit` | New-file creation and exact-match replacement, no implicit shell. |
-| `--tools trusted` | All four including `bash` | Shell has the launching OS user's authority. **Not a sandbox.** |
-
-The root defaults to `-C` or an explicit `--tool-root`. Tool execution occurs on the owner hosting `aw-tools`, not automatically on the viewing browser's device or the model's endpoint. Web tools additionally require `--allow-web-tools`. A future remote runner must supply its own grants/auth; changing the UI's current worktree or account cannot rebind a running call.
+See the [current tool modes and grants](#current-native-tool-surface--shared-awdotlink-semantics).
 
 ## Complete proposals, then execute
 
@@ -327,21 +314,15 @@ Defaults: 8 model rounds, 32 tool executions total, 16 calls in one batch, 64 Ki
 
 ## File operations
 
-`read`: `{ "path": "src/main.rs", "start_line": 1, "max_lines": 200 }`. It returns numbered lines; max 1000 lines, bounded output, only files up to 1 MiB and valid UTF-8. Larger/binary content is rejected or explicitly truncated. Unknown fields are rejected.
-
-`write`: `{ "path": "new.txt", "content": "text\n" }`. Creates **new files only**, at most 64 KiB content. Existing targets are never overwritten. Parent directories must exist. Failed writes can leave a partial new file; uncertainty is preserved, not automatically retried.
-
-`edit`: `{ "path": "src/main.rs", "old_text": "one exact old span", "new_text": "replacement" }`. Requires exactly one nonempty old match. Replacement data is bounded; zero/multiple matches are errors. Writes through a unique temporary file, checks the observed source again, and atomically replaces it. No fuzzy patching. Does not promise full ACL/xattr preservation or safe coordination with malicious/noncooperating writers.
-
-On Linux, directory traversal uses held directory descriptors and no-follow component/leaf opens. Clean relative paths only; symlinks, absolute paths, parent traversal, empty path components, special files and multiply-linked targets are refused. This hardens ordinary scoped operations but is **not tenant isolation** against malicious same-UID code, root, mount changes, or an external race after a preimage check. Multiple aw processes do not share an OS-wide workspace lock. Use an isolated worktree/runner and external coordination for concurrent writers.
+Use the [current filesystem conventions](#filesystem-conventions), not the
+old Phase 3 request shapes.
 
 ## Trusted shell
 
-`bash`: `{ "command": "cargo test" }`. Requires `trusted`, an absolute configured shell executable, and the actor's grant. Nix package builds provide their store bash path; Cargo users can set `AW_BASH` or `--bash /absolute/path/to/bash`. The model cannot choose the shell, environment or cwd through arguments.
-
-The process uses `--noprofile --norc`, closed stdin, cleared environment with a small configured PATH/HOME/LANG set, stdout/stderr pipes, bounded capture and a new Unix process group. Cancellation/timeout uses best-effort process-group cleanup and kill-on-drop. Descendants that escape their process group or act externally cannot be guaranteed stopped; completed effects are not rolled back. This is a **noninteractive process tool**, not a human PTY terminal tab.
-
-Normal nonzero exit is a ToolOutput error and can be explained. Timeout, dropped future, mutation I/O errors and failed post-tool gates may leave effects. Environment cleanup is not credential/file/network confinement; do not enable this for an untrusted browser participant or model task merely because a key is absent from the child's environment.
+Use `--tools-mode full` and an explicitly prepared executable. See
+[local shell containment](#local-shell-containment) for the distinction
+between a trusted shell and a sandbox. A timeout or cancellation does
+not roll back effects.
 
 ## Unknown effects and continuation
 
@@ -368,7 +349,9 @@ The optional native workspace uses the same current account/tool grants and pers
 
 ## Phase 42 child file-tool isolation
 
-`--subagents` grants the model the canonical bounded `agent` constructor; it does not grant local file tools. `--subagent-tools off|read-only|workspace` is a separate host choice. `off` preserves model-only children. `read-only` advertises only `read`; `workspace` advertises `read`, `write`, `edit`. `trusted` is rejected for child Agents. The model cannot choose this mode.
+`--subagent-enabled` permits delegation, not file access. The host chooses
+`--subagent-tools off|read-only|rw`: no files, `read` only, or `read`, `write`
+and `edit`. Child Agents cannot select their own mode or use `full`.
 
 For a non-off child, aw requires a clean non-bare Git parent checkout, creates a detached managed worktree under the private aw state directory at the exact committed HEAD, and roots child file tools inside that isolated binding. The child never receives `bash` or Git-management tools. Recursive children may receive only the same bounded canonical `agent` constructor when depth allows. The existing file-tool no-follow/path bounds remain unchanged. Worktree isolation separates cooperating aw file effects; it is not an OS sandbox against malicious same-UID code. See [accepted history](../history/plan-archive/phases-0-68-source-checkpoint-2026-10-18.md).
 

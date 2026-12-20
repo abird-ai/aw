@@ -103,14 +103,25 @@ pub(crate) enum EventToolKind {
     Subscribe,
 }
 
+impl EventToolKind {
+    pub(super) const ALL: [Self; 2] = [Self::Publish, Self::Subscribe];
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Publish => EVENTS_PUBLISH,
+            Self::Subscribe => EVENTS_SUBSCRIBE,
+        }
+    }
+}
+
 #[derive(Clone)]
-struct EventTool {
+pub(super) struct EventTool {
     router: Arc<EventRouterSlot>,
     kind: EventToolKind,
 }
 
 impl EventTool {
-    fn new(router: Arc<EventRouterSlot>, kind: EventToolKind) -> Self {
+    pub(super) fn new(router: Arc<EventRouterSlot>, kind: EventToolKind) -> Self {
         Self { router, kind }
     }
 
@@ -196,17 +207,14 @@ impl EventTool {
 }
 
 pub fn model_tools(router: Arc<EventRouterSlot>) -> [Arc<dyn Tool>; 2] {
-    [
-        Arc::new(EventTool::new(router.clone(), EventToolKind::Publish)),
-        Arc::new(EventTool::new(router, EventToolKind::Subscribe)),
-    ]
+    EventToolKind::ALL.map(|kind| Arc::new(EventTool::new(router.clone(), kind)) as Arc<dyn Tool>)
 }
 
 impl Tool for EventTool {
     fn spec(&self) -> ToolSpec {
         match self.kind {
             EventToolKind::Publish => ToolSpec {
-                name: EVENTS_PUBLISH.into(),
+                name: self.kind.name().into(),
                 description:
                     "Publish one bounded custom #event from the current Agent. Source/actor/Turn are host-derived."
                         .into(),
@@ -223,7 +231,7 @@ impl Tool for EventTool {
                 effect: ToolEffect::Control,
             },
             EventToolKind::Subscribe => ToolSpec {
-                name: EVENTS_SUBSCRIBE.into(),
+                name: self.kind.name().into(),
                 description:
                     "Enable or disable one durable Event subscription for the current Agent."
                         .into(),

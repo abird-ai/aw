@@ -25,7 +25,8 @@ use aw_tools::{
 use aw_tools_adapter::agent_jobs::{
     AgentChildrenPage, AgentEventFuture, AgentJobCancel, AgentJobFuture, AgentJobGet,
     AgentJobListRequest, AgentJobRead, AgentJobRouter, AgentJobSend, AgentWakeRecipient,
-    FiniteExposureOwner, FiniteProcessLayout, HistoryCursors, CONSTRUCTOR_WAKE_CAPABILITY,
+    FiniteExposureOwner, FiniteProcessLayout, HistoryCursors, NativeWorkerAdmission,
+    CONSTRUCTOR_WAKE_CAPABILITY,
 };
 use aw_tools_adapter::job_host::FiniteJobProvenance;
 use aw_tools_adapter::job_runtime::{AgentListHost, JobRuntime};
@@ -1373,27 +1374,32 @@ impl Router {
         }
     }
 
-    fn children_owner<'a>(
-        &self,
-        ctx: &'a ToolContext,
-    ) -> Result<&'a aw_agent_core::AgentExecutionBinding> {
+    fn execution_owner<'a>(&self, ctx: &'a ToolContext) -> Result<&'a AgentExecutionBinding> {
         if ctx.actor != self.actor || ctx.identity.actor != self.actor {
-            return Err(Error::Denied(
-                "children caller differs from router principal",
-            ));
+            return Err(Error::Denied("caller differs from router principal"));
         }
         let owner = ctx
             .execution_owner
             .as_ref()
-            .ok_or(Error::Denied("children require an execution owner"))?;
+            .ok_or(Error::Denied("invocation requires an execution owner"))?;
         if ctx.scope.as_ref().is_some_and(|scope| {
             scope.session_id != owner.session_id() || scope.branch_id != owner.branch_id()
         }) {
             return Err(Error::Denied(
-                "children invocation scope differs from execution owner",
+                "invocation scope differs from execution owner",
             ));
         }
         Ok(owner)
+    }
+
+    fn native_tool_owner<'a>(&self, ctx: &'a ToolContext) -> Result<&'a AgentExecutionBinding> {
+        ctx.check_cancellation()?;
+        if ctx.source != ToolSource::trusted_host() {
+            return Err(Error::Denied(
+                "native Tool differs from its trusted binding",
+            ));
+        }
+        self.execution_owner(ctx)
     }
 
     fn foreign_children_owner<'a>(
@@ -1401,18 +1407,15 @@ impl Router {
         ctx: &'a ToolContext,
         target: &str,
     ) -> Result<&'a AgentExecutionBinding> {
-        let owner = self.children_owner(ctx)?;
+        let owner = self.execution_owner(ctx)?;
         if ctx.scope.is_none() || owner.canonical_ref() == target {
             return Err(FOREIGN_UNAVAILABLE);
         }
         Ok(owner)
     }
 
-    pub(crate) fn supports_host_finite_jobs(
-        &self,
-        store: &SessionStore,
-        caller: &PrincipalId,
-    ) -> bool {
+    /// Exact Store owner and Actor facade. This check grants no operation.
+    pub fn matches_owner(&self, store: &SessionStore, caller: &PrincipalId) -> bool {
         self.store.shares_owner(store) && caller == &self.actor
     }
 
@@ -1422,7 +1425,7 @@ impl Router {
         caller: &PrincipalId,
         target_agent: &str,
     ) -> Result<(AgentListHost, actor_owner::Service, ToolBindingAuthority)> {
-        if !self.supports_host_finite_jobs(store, caller) {
+        if !self.matches_owner(store, caller) {
             return Err(FOREIGN_UNAVAILABLE);
         }
         let (host, owner, authority) = self
@@ -1594,7 +1597,7 @@ impl Router {
                 read(caller, Some((target.binding(), target.id(), writer)))
             });
         }
-        read(self.children_owner(ctx)?, None)
+        read(self.execution_owner(ctx)?, None)
     }
 
     fn check_finite_parent(
@@ -2154,7 +2157,7 @@ impl aw_host::service::execution::FiniteJobsRuntime for Router {
         let caller = context.caller();
         let origin = context.current_agent_ref();
         let view = aw_store::SessionParticipationAction::View;
-        if !self.supports_host_finite_jobs(store, caller)
+        if !self.matches_owner(store, caller)
             || store
                 .authorize_agent_access_ref(caller, origin, view)
                 .is_err()
@@ -2615,6 +2618,10 @@ impl FiniteProcessLayout for RoutedProcessLayout {
         self.0.arm()
     }
 
+    fn arm_with(&mut self, launch: &mut dyn FnMut()) -> Result<()> {
+        self.0.arm_with(launch)
+    }
+
     fn settle(
         self: Box<Self>,
         evidence: Option<aw_tools::filesystem::runner::ProcessReleaseEvidence>,
@@ -2652,23 +2659,27 @@ impl AgentJobRouter for Router {
         ctx: &ToolContext,
         tool_root: &std::path::Path,
     ) -> Result<Box<dyn Send>> {
-        ctx.check_cancellation()?;
-        let binding = ctx.execution_owner.as_ref().ok_or(Error::Denied(
-            "native Tool requires a bound execution owner",
-        ))?;
-        if ctx.actor != ctx.identity.actor
-            || ctx.source != ToolSource::trusted_host()
-            || ctx.scope.as_ref().is_some_and(|scope| {
-                scope.session_id != binding.session_id() || scope.branch_id != binding.branch_id()
-            })
-        {
-            return Err(Error::Denied(
-                "native Tool differs from its trusted binding",
-            ));
-        }
-        Ok(Box::new(
-            self.store.hold_native_sandbox_layout(binding, tool_root)?,
-        ))
+        let binding = self.native_tool_owner(ctx)?;
+        Ok(Box::new(self.store.hold_native_tool_layout(
+            &self.actor,
+            binding,
+            tool_root,
+        )?))
+    }
+
+    fn prepare_native_tool_worker(
+        &self,
+        ctx: &ToolContext,
+        tool_root: &std::path::Path,
+    ) -> Result<NativeWorkerAdmission> {
+        let binding = self.native_tool_owner(ctx)?;
+        let (pin, recheck) =
+            self.store
+                .prepare_native_tool_worker(&self.actor, binding, tool_root)?;
+        Ok(NativeWorkerAdmission {
+            layout: Box::new(pin),
+            recheck: Some(Box::new(recheck)),
+        })
     }
 
     fn hold_native_finite_layout(
@@ -2686,6 +2697,41 @@ impl AgentJobRouter for Router {
             tool_root,
         )?;
         Ok(Box::new(pin))
+    }
+
+    fn prepare_finite_native_worker(
+        &self,
+        owner: &FiniteExposureOwner,
+        job: &str,
+        tool_root: &std::path::Path,
+    ) -> Result<NativeWorkerAdmission> {
+        let binding = self.finite_binding(owner)?;
+        let (pin, recheck) = self.store.prepare_finite_native_worker(
+            &self.actor,
+            &binding,
+            self.root_pages.generation(),
+            job,
+            tool_root,
+        )?;
+        Ok(NativeWorkerAdmission {
+            layout: Box::new(pin),
+            recheck: Some(Box::new(recheck)),
+        })
+    }
+
+    fn prepare_finite_process_launch(
+        &self,
+        owner: &FiniteExposureOwner,
+        job: &str,
+    ) -> Result<aw_tools_adapter::agent_jobs::FiniteProcessLaunch> {
+        let binding = self.finite_binding(owner)?;
+        let admission = self.store.prepare_finite_process_launch(
+            &self.actor,
+            &binding,
+            self.root_pages.generation(),
+            job,
+        )?;
+        Ok(Box::new(move |launch| admission.with_admission(launch)))
     }
 
     fn claim_finite_process_layout(
@@ -3049,7 +3095,7 @@ impl AgentJobRouter for Router {
         self.root_pages.observed_turn_children_page(
             &self.store,
             &ctx.actor,
-            self.children_owner(ctx)?,
+            self.execution_owner(ctx)?,
             turn,
             request,
             writer,
@@ -3067,7 +3113,7 @@ impl AgentJobRouter for Router {
         self.root_pages.observed_turn_children_scope(
             &self.store,
             &ctx.actor,
-            self.children_owner(ctx)?,
+            self.execution_owner(ctx)?,
             turn,
             grant,
             writer,
@@ -3084,7 +3130,7 @@ impl AgentJobRouter for Router {
     ) -> Result<[u8; 32]> {
         self.finite_scope_for(
             ctx,
-            self.children_owner(ctx)?,
+            self.execution_owner(ctx)?,
             provenance,
             grant,
             caller_writer_epoch,
@@ -4262,6 +4308,9 @@ mod tests {
         // The versioned reader and the native revision reader both depend
         // on Bob's group. Neither may borrow Alice's Queue disclosure.
         let reader = router.for_actor(bob.clone());
+        let root = binding().tool_root;
+        let preflight = || reader.hold_native_tool_layout(&read_ctx, &root);
+        drop(preflight().unwrap());
         let status = reader
             .get_snapshot(&read_ctx, ".", None, 0)
             .await
@@ -4303,6 +4352,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(removed.rev, group.rev + 1);
+        assert!(matches!(preflight(), Err(Error::Denied(_))));
         for pending in [visible, revision] {
             let observed = tokio::time::timeout(Duration::from_secs(1), pending)
                 .await
@@ -4723,6 +4773,21 @@ mod tests {
         );
         attach();
         finished(removed);
+        // The issuing Turn must exist before the predicate inspects a directory.
+        assert!(matches!(
+            router.register_file_watch(
+                &actor,
+                &origin,
+                "missing-turn",
+                &format!("{origin}/t:2"),
+                &FileWatch {
+                    path: "nested".into(),
+                    until: FileCondition::Present
+                },
+                None,
+            ),
+            Err(Error::Denied("source parent Turn is unavailable"))
+        ));
         let rejected = FileWatch {
             path: "../outside".into(),
             until: FileCondition::Present,
@@ -5130,6 +5195,27 @@ mod tests {
         assert!(matches!(check(&ctx), Err(Error::Denied(_))));
         ctx = context(&other, &binding, ToolEffect::Read);
         assert!(matches!(check(&ctx), Err(Error::Denied(_))));
+        let path = std::path::Path::new("/tmp");
+        assert!(matches!(
+            router.hold_native_tool_layout(&ctx, path),
+            Err(Error::Denied(_))
+        ));
+
+        let ctx = context(&actor, &binding, ToolEffect::Read);
+        let queued = router.prepare_native_tool_worker(&ctx, path).unwrap();
+        router
+            .store
+            .agent_admission(
+                &actor,
+                &owner.canonical_agent_ref,
+                aw_store::AgentAdmission::Held,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            queued.recheck.unwrap()(),
+            Err(Error::Denied("Agent admission is held"))
+        ));
     }
 
     #[test]

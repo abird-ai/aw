@@ -946,7 +946,8 @@ impl JournalAgent {
         options: LocalToolOptions,
         binding: AgentBindingInfo,
     ) -> Self {
-        let mut fixture = Self::publish_bound(store, actor, router, script, options, binding).await;
+        options.agent_jobs.replace(router).unwrap();
+        let mut fixture = Self::publish_bound(store, actor, script, options, binding).await;
         // Exercise listing after all producer and payload grants are gone.
         let revoke = fixture
             .agent
@@ -963,12 +964,10 @@ impl JournalAgent {
     async fn publish_bound(
         store: &SessionStore,
         actor: &PrincipalId,
-        router: Arc<agent_jobs::Router>,
         script: Arc<Script>,
         options: LocalToolOptions,
         binding: AgentBindingInfo,
     ) -> Self {
-        options.agent_jobs.replace(router).unwrap();
         let configured = configure_with_runtime(
             Agent::builder(script.clone(), AgentOptions::new("fixture", "model")).account(
                 AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
@@ -2185,6 +2184,17 @@ async fn jobs_status_attributes_queued_inputs_to_their_branch_and_turn() {
     let detail = store.agent_get_with_summaries(&actor, &main_ref).unwrap();
     assert_eq!(json!(detail.work), status["activity"]);
     assert_eq!(detail.inputs.staged, 0);
+
+    store
+        .actor_queue_delete(&actor, &s.id, "matching-exact", epoch)
+        .unwrap();
+    absent(&mut caller).await;
+    store
+        .actor_queue_inspect(&actor, &s.id, "sibling-auto", epoch, "no dispatch")
+        .unwrap();
+    let status = caller.job_snapshot(&main_ref).await;
+    assert_eq!(status["activity"]["state"], "idle");
+    assert_eq!(status["activity"]["queued"], "1");
 }
 
 #[tokio::test]
@@ -2880,10 +2890,10 @@ async fn attached_stream_pages_replay_without_credit_and_recheck_producer_access
     tools.selected_tools = ["read", "batch", "jobs_list", "jobs_read"]
         .map(String::from)
         .to_vec();
+    tools.agent_jobs.replace(router.clone()).unwrap();
     let mut target = JournalAgent::publish_bound(
         &store,
         &actor,
-        router.clone(),
         Script::new(1, "payload.txt"),
         tools,
         binding,
@@ -3602,10 +3612,11 @@ async fn routed_direct_and_graph_reads_require_the_bound_native_layout() {
         let mut options = LocalToolOptions::new(&dir.0, ToolMode::ReadOnly);
         options.selected_tools = vec!["read".into(), "batch".into()];
         let graph = json!({"background":true, "ops":[["read", {"path":"note", "numbered":false}]]});
+        options.agent_jobs =
+            Arc::new(aw_tools_adapter::agent_jobs::AgentJobRouterSlot::finite_only(router.clone()));
         let mut fixture = JournalAgent::publish_bound(
             &store,
             &actor,
-            router.clone(),
             Script::with_calls(if matches {
                 vec![("batch", graph.clone())]
             } else {
@@ -3617,7 +3628,7 @@ async fn routed_direct_and_graph_reads_require_the_bound_native_layout() {
         .await;
         for arguments in [
             json!({"path":"note", "numbered":false}),
-            json!({"path":"note", "offset":1, "limit":1, "numbered":false}),
+            json!({"path":"note", "line":1, "lines":1, "numbered":false, "parallel":true}),
         ] {
             if matches {
                 let output = fixture.observe("read", arguments).await;
@@ -3642,6 +3653,10 @@ async fn routed_direct_and_graph_reads_require_the_bound_native_layout() {
                 snapshot.summary.unwrap().0,
                 aw_tools::filesystem::status::Primary::Ok
             );
+            let job = fixture.flat_job(0);
+            let tree = fixture.tree(&job, None).await;
+            fixture.assert_node(&tree.content, &job, 0, 1);
+            assert!(fixture.children(".", None).await.is_error);
         } else {
             fixture
                 .expect_denied(
@@ -3652,6 +3667,55 @@ async fn routed_direct_and_graph_reads_require_the_bound_native_layout() {
                 .await;
         }
     }
+}
+
+#[cfg(feature = "workspace")]
+#[test]
+fn offline_layout_override_requires_an_exact_abandoned_node() {
+    let root = Temp::empty();
+    let state = root.0.canonicalize().unwrap().join("state");
+    let actor = PrincipalId::new(aw_platform::local_principal().unwrap()).unwrap();
+    let store = aw::sessions::open_sqlite_owner(&state).unwrap();
+    let (session, branch) = store.create(&actor, "layout", root.binding()).unwrap();
+    let owner = store
+        .agent_binding(&actor, &session.id, &branch.id)
+        .unwrap();
+    let job = format!("{}/t:1/j:abandoned", agent_ref(&owner));
+    store
+        .finite_job_exposure_reserve_new(&actor, &owner, "original", &job, 8)
+        .unwrap();
+    let mut claim = store
+        .claim_finite_process_layout(&actor, &owner, "original", &job, 1, &root.0)
+        .unwrap();
+    claim.arm().unwrap();
+    drop(claim);
+    drop(store);
+
+    let release = |node: &str, flags: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["process-layout-release", "--state-dir"])
+            .arg(&state)
+            .args([job.as_str(), node])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    assert!(!release("1", &[]).status.success());
+    let confirmation = ["--agent-confirm-quiescent"];
+    assert!(!release("2", &confirmation).status.success());
+    let output = release("1", &confirmation);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["scope"], "finite_process_layout_only");
+    assert_eq!(result["operator_confirmed"], true);
+    assert!(
+        !release("1", &[]).status.success(),
+        "never reinterpret manual release as no-start"
+    );
 }
 
 #[cfg(unix)]
@@ -3705,6 +3769,8 @@ async fn routed_closed_process_no_start_releases_exact_finite_layout() {
         binding.clone(),
     )
     .await;
+    let generation = router.list_namespace().unwrap().to_owned();
+    let mut refused = Vec::new();
     for (id, nodes) in fixture.jobs.iter().zip([1, 2]) {
         let job = fixture
             .host
@@ -3716,8 +3782,7 @@ async fn routed_closed_process_no_start_releases_exact_finite_layout() {
         assert_eq!(snapshot.finished, nodes);
         assert!(!snapshot.journal_unknown);
         for coordinate in 1..=nodes {
-            // The runner refused containment after routed claim/arm, not
-            // because layout admission failed before handoff.
+            // The backend refused containment, not layout admission.
             let page = fixture
                 .host
                 .manager()
@@ -3731,7 +3796,7 @@ async fn routed_closed_process_no_start_releases_exact_finite_layout() {
             store.claim_finite_process_layout(
                 &actor,
                 &fixture.binding,
-                router.list_namespace().unwrap(),
+                &generation,
                 &job,
                 1,
                 &root.0,
@@ -3740,20 +3805,22 @@ async fn routed_closed_process_no_start_releases_exact_finite_layout() {
                 "finite Job layout reservation is no longer runnable"
             ))
         ));
+        refused.push((job, nodes));
     }
     assert!(!root.0.join("marker").exists());
+    fixture.slot.clear().unwrap();
     drop(fixture);
 
     let other = Temp::empty();
     let mut mismatched_options = options(&other);
     mismatched_options.local_process_containment = ContainmentRequirement::BestAvailable;
+    mismatched_options.agent_jobs.replace(router).unwrap();
     let mut mismatched = JournalAgent::publish_bound(
         &store,
         &actor,
-        router,
         Script::with_calls(vec![]),
         mismatched_options,
-        binding,
+        binding.clone(),
     )
     .await;
     // Even a best-effort shell-only Graph rejects the configured root
@@ -3769,6 +3836,25 @@ async fn routed_closed_process_no_start_releases_exact_finite_layout() {
         .acquire_local_maintenance_lease("maintenance", Duration::from_secs(5))
         .unwrap();
     store.release_local_maintenance_lease(&lease).unwrap();
+
+    // A missing claim or a released *armed* claim cannot pass this check.
+    mismatched.slot.clear().unwrap();
+    drop(mismatched);
+    drop(store);
+    let reopened = SessionStore::open(&state.0.join("state")).unwrap();
+    for (job, nodes) in refused {
+        for coordinate in 1..=nodes {
+            reopened
+                .release_unarmed_finite_process_layout(
+                    &actor,
+                    &binding,
+                    &generation,
+                    &job,
+                    coordinate as u32,
+                )
+                .unwrap();
+        }
+    }
 }
 
 #[cfg(unix)]

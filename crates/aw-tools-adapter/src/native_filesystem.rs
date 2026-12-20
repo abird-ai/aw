@@ -1,10 +1,7 @@
-//! The original canonical native executor over a host-prepared capability.
+//! Native filesystem tools over an explicit ambient or source capability.
 //! No ambient-root fallback, policy decisions or additional tool registry.
-use super::{
-    canonical_direct_error, canonical_direct_limits, canonical_direct_output, canonical_request,
-    legacy_filesystem_request, tool_failure, LocalToolLimits,
-};
-use aw_agent_core::{Error, Result, ToolContext, ToolOutput};
+use super::{platform_error, LocalToolLimits};
+use aw_agent_core::{Error, Result, ToolContext, ToolFuture, ToolOutput, ToolSpec};
 use aw_platform::scoped_fs::ScopedError;
 use aw_tools::filesystem::{
     access::Action,
@@ -16,6 +13,219 @@ use aw_tools::filesystem::{
 use serde_json::Value;
 
 pub(crate) mod ambient;
+
+/// Transport-neutral canonical DL-150 schemas come from aw-tools;
+/// AW maps their access requirement into the original Agent effect type.
+fn core_spec(tool: Tool, limits: LocalToolLimits) -> ToolSpec {
+    let core = aw_tools::toolset::Toolset::describe_filesystem_with_pages(
+        tool,
+        limits.schema,
+        limits.pages,
+    );
+    ToolSpec {
+        name: core.name.into(),
+        description: core.description,
+        parameters: core.parameters,
+        effect: crate::agent_effect(core.effect),
+    }
+}
+
+pub(crate) fn parse_request(tool: Tool, value: &Value, limits: LocalToolLimits) -> Result<Request> {
+    use aw_tools::filesystem::request::Error as RequestError;
+    aw_tools::filesystem::request::parse_with_pages(
+        tool,
+        value,
+        limits.request_limits(),
+        limits.pages,
+    )
+    .map_err(|error| match error {
+        RequestError::Shape(reason) | RequestError::Invalid(reason) => Error::Denied(reason),
+        RequestError::Detail(_) => Error::Denied("invalid canonical filesystem request"),
+    })
+}
+
+// Only direct reads carry an AW scheduler hint. Graph arguments go straight
+// to the shared parser; no metadata is stripped from a sealed node.
+fn direct_request(tool: Tool, value: &Value, limits: LocalToolLimits) -> Result<Request> {
+    if let (true, Value::Object(args)) = (limits.schema.allows_parallel_hint(tool), value) {
+        if let Some(hint) = args.get("parallel") {
+            if !hint.is_boolean() {
+                return Err(Error::Denied("parallel must be a boolean"));
+            }
+            let mut args = args.clone();
+            args.remove("parallel");
+            return parse_request(tool, &Value::Object(args), limits);
+        }
+    }
+    parse_request(tool, value, limits)
+}
+
+pub(crate) fn direct_limits(
+    limits: LocalToolLimits,
+    result_bytes: usize,
+    request: &Request,
+) -> direct::Limits {
+    let read_data_bytes = match request.kind() {
+        aw_tools::filesystem::request::RequestKind::Read(read) if read.numbered => {
+            result_bytes.saturating_sub(256)
+        }
+        aw_tools::filesystem::request::RequestKind::Read(_) => result_bytes / 2,
+        _ => result_bytes,
+    };
+    direct::Limits {
+        request: limits.request_limits(),
+        result_bytes,
+        read_data_bytes,
+        binary_result_bytes: result_bytes,
+        text_read_bytes: 1024 * 1024,
+        text_write_bytes: 1024 * 1024,
+        binary_file_bytes: aw_tools::MAX_READ_WINDOW_BYTES,
+        binary_default_window: limits.binary_default_window,
+        grep: limits.grep_work,
+    }
+}
+
+fn media_resource_uri(path: &str) -> Result<String> {
+    let mut uri = url::Url::parse("abird://file/")
+        .map_err(|_| Error::Protocol("invalid binary resource URI base"))?;
+    uri.path_segments_mut()
+        .map_err(|_| Error::Protocol("invalid binary resource URI path"))?
+        .pop_if_empty()
+        .extend(path.split('/'));
+    Ok(uri.into())
+}
+
+fn text_output(output: direct::Output) -> Result<ToolOutput> {
+    Ok(ToolOutput {
+        content: output.body.into_text().ok_or(Error::Protocol(
+            "direct-only media result reached native Graph",
+        ))?,
+        is_error: output.is_error,
+        truncated: output.truncated,
+    })
+}
+
+fn direct_output(output: direct::Output, result_bytes: usize) -> Result<ToolOutput> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    let direct::Body::Media { path, packet } = output.body else {
+        let result = text_output(output)?;
+        if result.content.len() > result_bytes {
+            return Err(Error::Limit(
+                "canonical direct result exceeds configured result ceiling",
+            ));
+        }
+        return Ok(result);
+    };
+    let descriptor = packet.descriptor();
+    let kind = descriptor.kind.as_str();
+    let content = serde_json::json!({
+        "type": kind,
+        "mime_type": descriptor.mime,
+        "format": "mcp",
+        "path": path,
+        "data": BASE64.encode(packet.bytes()),
+        "uri": if kind == "resource" { Some(media_resource_uri(&path)?) } else { None },
+        "bytes": packet.bytes().len(),
+        "sha256": descriptor.sha256_hex(),
+        "mime_source": if descriptor.signature_identified { "signature" } else { "fallback" },
+        "transport": "encoded_json"
+    })
+    .to_string();
+    if content.len() > result_bytes {
+        return Err(Error::Limit("format=mcp complete object exceeds configured result ceiling; use base64/hex byte windows"));
+    }
+    Ok(ToolOutput {
+        content,
+        is_error: output.is_error,
+        truncated: output.truncated,
+    })
+}
+
+pub(crate) fn direct_error(error: direct::Error<ScopedError>) -> Error {
+    use direct::Error as E;
+    match error {
+        E::Invalid(_) => Error::Denied("invalid canonical filesystem operation"),
+        E::Limit(reason) => Error::Limit(reason),
+        E::Cancelled => Error::Cancelled,
+        E::Backend(error) => platform_error(error),
+        E::UnknownCommit(_) => {
+            Error::Protocol("unknown filesystem commit; do not retry; inspect workspace")
+        }
+        E::PartialCommit(_) => Error::Protocol(
+            "filesystem mutation partially/uncertainly committed; inspect workspace before retrying",
+        ),
+    }
+}
+
+/// Translate a bounded, known user error to an ordinary tool result. An
+/// interrupted/uncertain mutator remains a journal-visible execution failure.
+fn tool_failure(outcome: Result<ToolOutput>, mutating: bool) -> Result<ToolOutput> {
+    match outcome {
+        Err(Error::Denied(reason)) | Err(Error::Limit(reason)) => {
+            Ok(ToolOutput::error(format!("fail {reason}")))
+        }
+        Err(Error::Io(_)) if mutating => Err(Error::Protocol(
+            "unknown commit; do not retry; inspect workspace",
+        )),
+        Err(Error::Io(_)) => Ok(ToolOutput::error(
+            "fail file unavailable under the granted root",
+        )),
+        other => other,
+    }
+}
+
+/// A routed declaration has no ambient capability. Only its OperationRouter
+/// can execute it; missing routes never fall back to a local filesystem.
+pub(crate) struct FilesystemTool {
+    root: Option<ambient::AmbientRoot>,
+    tool: Tool,
+    limits: LocalToolLimits,
+}
+
+impl FilesystemTool {
+    pub(crate) fn local(root: ambient::AmbientRoot, tool: Tool, limits: LocalToolLimits) -> Self {
+        Self {
+            root: Some(root),
+            tool,
+            limits,
+        }
+    }
+
+    pub(crate) fn routed(tool: Tool, limits: LocalToolLimits) -> Self {
+        Self {
+            root: None,
+            tool,
+            limits,
+        }
+    }
+}
+
+impl aw_agent_core::Tool for FilesystemTool {
+    fn spec(&self) -> ToolSpec {
+        core_spec(self.tool, self.limits)
+    }
+
+    fn validate(&self, arguments: &Value) -> Result<()> {
+        direct_request(self.tool, arguments, self.limits).map(drop)
+    }
+
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let root = self.root.as_ref().ok_or(Error::Denied(
+                "native tool requires its installed host route",
+            ))?;
+            let prepared = PreparedNativeRequest::new(self.tool, arguments, self.limits, &ctx)?;
+            root.worker(&ctx)?
+                .run_blocking(ctx, move |root, cancelled| {
+                    prepared.execute(root.as_ref(), cancelled)
+                })
+                .await
+                .map_err(|_| {
+                    Error::Protocol("canonical filesystem worker failed; inspect workspace")
+                })?
+        })
+    }
+}
 
 pub use crate::private_artifacts::{
     open_source_artifacts, reopen_source_artifacts, validate_source_artifact_state,
@@ -39,6 +249,15 @@ pub struct NativeNodeResult {
     pub output: ToolOutput,
     pub status: aw_tools::filesystem::batch::Status,
 }
+
+pub(crate) fn graph_output(tool: Tool, output: direct::Output) -> Result<NativeNodeResult> {
+    let status = direct::graph_status(tool, &output);
+    Ok(NativeNodeResult {
+        output: text_output(output)?,
+        status,
+    })
+}
+
 pub type SourceGraphNodeFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<NativeNodeResult>> + Send + 'a>>;
 
@@ -60,7 +279,6 @@ pub trait SourceGraphExecutor: crate::operation_router::OperationRouter {
 pub struct PreparedNativeRequest {
     request: Request,
     limits: direct::Limits,
-    result_bytes: usize,
 }
 
 impl PreparedNativeRequest {
@@ -70,28 +288,10 @@ impl PreparedNativeRequest {
         limits: LocalToolLimits,
         ctx: &ToolContext,
     ) -> Result<Self> {
-        if legacy_filesystem_request(tool, arguments) {
-            return Err(Error::Denied(
-                "source-aware native execution requires canonical arguments",
-            ));
-        }
-        Self::from_canonical(tool, arguments, limits, ctx)
-    }
-
-    pub(crate) fn from_canonical(
-        tool: Tool,
-        arguments: &Value,
-        limits: LocalToolLimits,
-        ctx: &ToolContext,
-    ) -> Result<Self> {
-        let request = canonical_request(tool, arguments, limits)?;
-        let result_bytes = ctx.result_budget(limits.result_bytes)?;
-        let limits = canonical_direct_limits(limits, result_bytes, &request);
-        Ok(Self {
-            request,
-            limits,
-            result_bytes,
-        })
+        let request = direct_request(tool, arguments, limits)?;
+        let result_bytes = ctx.result_budget(limits.native_result_bytes(tool))?;
+        let limits = direct_limits(limits, result_bytes, &request);
+        Ok(Self { request, limits })
     }
 
     /// The original Job's sealed semantic result budget, not its outer
@@ -104,19 +304,14 @@ impl PreparedNativeRequest {
     ) -> Result<Self> {
         if !tool.graph_eligible()
             || tool == Tool::Remove
-            || legacy_filesystem_request(tool, arguments)
             || result_bytes == 0
-            || result_bytes > limits.result_bytes
+            || result_bytes > limits.native_result_bytes(tool)
         {
             return Err(Error::Denied("invalid source Graph native request"));
         }
-        let request = canonical_request(tool, arguments, limits)?;
-        let limits = canonical_direct_limits(limits, result_bytes, &request);
-        Ok(Self {
-            request,
-            limits,
-            result_bytes,
-        })
+        let request = parse_request(tool, arguments, limits)?;
+        let limits = direct_limits(limits, result_bytes, &request);
+        Ok(Self { request, limits })
     }
 
     /// Same native engine and canonical Graph result projection as the
@@ -136,25 +331,11 @@ impl PreparedNativeRequest {
                 // Only known Tool failures can return a settled node. Propagate
                 // cancellation and uncertain publication to the custody owner.
                 let status = direct::graph_error_status(&error);
-                let output = tool_failure(
-                    Err(canonical_direct_error(error)),
-                    tool.action() != Action::Read,
-                )?;
+                let output = tool_failure(Err(direct_error(error)), tool.action() != Action::Read)?;
                 return Ok(NativeNodeResult { output, status });
             }
         };
-        let status = direct::graph_status(tool, &output);
-        let content = direct::graph_text(&output).ok_or(Error::Protocol(
-            "direct-only media result reached source Graph",
-        ))?;
-        Ok(NativeNodeResult {
-            output: ToolOutput {
-                content,
-                is_error: output.is_error,
-                truncated: output.truncated,
-            },
-            status,
-        })
+        graph_output(tool, output)
     }
 
     /// Blocking, no detached work. The original caller owns the worker and
@@ -166,8 +347,8 @@ impl PreparedNativeRequest {
         let mutating = self.request.tool().action() != Action::Read;
         let result = direct::execute(backend, self.request, self.limits, cancelled);
         let projected = match result {
-            Ok(output) => canonical_direct_output(output, self.result_bytes),
-            Err(error) => Err(canonical_direct_error(error)),
+            Ok(output) => direct_output(output, self.limits.result_bytes),
+            Err(error) => Err(direct_error(error)),
         };
         tool_failure(projected, mutating)
     }

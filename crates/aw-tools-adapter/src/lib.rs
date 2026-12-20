@@ -1,6 +1,7 @@
 //! Explicit native host tools. AW owns authorization, journal, execution and
 //! model-directed scheduling. This crate supplies only bounded tool adapters.
 use aw_agent_core::*;
+use aw_tools::filesystem::schema::Tool as FsTool;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -10,8 +11,6 @@ use std::{
 
 pub mod agent_jobs;
 pub mod approval;
-mod binary;
-mod edit;
 pub mod events;
 mod exposure;
 pub mod finite_job_ack;
@@ -27,14 +26,9 @@ pub mod job_runtime;
 pub mod job_tools;
 pub mod jobs_list;
 mod jobs_tools;
-mod lifecycle;
-mod mutate;
+pub use jobs_tools::JOB_CONTROL_NAMES;
 pub mod operation_router;
-mod patch;
 mod private_artifacts;
-mod search;
-mod text;
-mod text_class;
 
 pub mod browse;
 pub mod media_port;
@@ -45,431 +39,30 @@ mod shell;
 #[cfg(target_os = "linux")]
 pub use shell::BashSandbox;
 
-/// Transport-neutral canonical DL-150 schemas come from aw-tools;
-/// AW maps their access requirement into the original Agent effect type.
-fn core_spec(
-    tool: aw_tools::filesystem::schema::Tool,
-    caps: aw_tools::filesystem::schema::SchemaCaps,
-) -> ToolSpec {
-    // Registered tools were already validated at host admission. Describe
-    // dormant tools without forcing their intentionally disabled caps valid.
-    let core = aw_tools::toolset::Toolset::describe_filesystem(tool, caps);
-    let effect = match core.effect {
+fn agent_effect(effect: aw_tools::ToolEffect) -> ToolEffect {
+    match effect {
         aw_tools::ToolEffect::Read => ToolEffect::Read,
+        aw_tools::ToolEffect::Write => ToolEffect::Write,
         aw_tools::ToolEffect::Process => ToolEffect::Process,
-        _ => ToolEffect::Write,
-    };
-    ToolSpec {
-        name: core.name.into(),
-        description: core.description,
-        parameters: core.parameters,
-        effect,
-    }
-}
-fn canonical_semantic_value(
-    tool: aw_tools::filesystem::schema::Tool,
-    value: &serde_json::Value,
-) -> serde_json::Value {
-    let mut semantic = value.clone();
-    if tool.action() == aw_tools::filesystem::access::Action::Read {
-        if let Some(object) = semantic.as_object_mut() {
-            object.remove("parallel");
-        }
-    }
-    semantic
-}
-
-fn canonical_request(
-    tool: aw_tools::filesystem::schema::Tool,
-    value: &serde_json::Value,
-    limits: LocalToolLimits,
-) -> Result<aw_tools::filesystem::request::Request> {
-    aw_tools::filesystem::request::parse(
-        tool,
-        &canonical_semantic_value(tool, value),
-        limits.request_limits(),
-    )
-    .map_err(|_| Error::Denied("invalid canonical filesystem request"))
-}
-
-fn canonical_direct_limits(
-    limits: LocalToolLimits,
-    result_bytes: usize,
-    request: &aw_tools::filesystem::request::Request,
-) -> aw_tools::filesystem::direct::Limits {
-    let read_data_bytes = match request.kind() {
-        aw_tools::filesystem::request::RequestKind::Read(read) if read.numbered => {
-            result_bytes.saturating_sub(256)
-        }
-        aw_tools::filesystem::request::RequestKind::Read(_) => result_bytes / 2,
-        _ => result_bytes,
-    };
-    aw_tools::filesystem::direct::Limits {
-        request: limits.request_limits(),
-        result_bytes,
-        read_data_bytes,
-        binary_result_bytes: result_bytes,
-        text_read_bytes: 1024 * 1024,
-        text_write_bytes: 1024 * 1024,
-        binary_file_bytes: aw_tools::MAX_READ_WINDOW_BYTES,
-        binary_default_window: 24 * 1024,
-        grep: limits.grep_work,
+        aw_tools::ToolEffect::Control => ToolEffect::Control,
+        aw_tools::ToolEffect::Unknown => ToolEffect::Unknown,
     }
 }
 
-fn media_resource_uri(path: &str) -> Result<String> {
-    let mut uri = url::Url::parse("abird://file/")
-        .map_err(|_| Error::Protocol("invalid binary resource URI base"))?;
-    uri.path_segments_mut()
-        .map_err(|_| Error::Protocol("invalid binary resource URI path"))?
-        .pop_if_empty()
-        .extend(path.split('/'));
-    Ok(uri.into())
-}
-
-fn canonical_direct_output(
-    output: aw_tools::filesystem::direct::Output,
-    result_bytes: usize,
-) -> Result<ToolOutput> {
-    use aw_tools::filesystem::direct::Body;
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-    let mut projected = match output.body {
-        Body::Text(content) => ToolOutput {
-            content,
-            is_error: output.is_error,
-            truncated: output.truncated,
-        },
-        Body::Read {
-            data,
-            status,
-            next,
-            numbered,
-        } => ToolOutput {
-            content: aw_tools::filesystem::direct::project_read_text(
-                data,
-                status.as_deref(),
-                next,
-                numbered,
-            ),
-            is_error: output.is_error,
-            truncated: output.truncated,
-        },
-        Body::Media { path, packet } => {
-            let descriptor = packet.descriptor();
-            let kind = descriptor.kind.as_str();
-            ToolOutput::text(
-                serde_json::json!({
-                    "type":kind,
-                    "mime_type":descriptor.mime,
-                    "format":"mcp",
-                    "path":path,
-                    "data":BASE64.encode(packet.bytes()),
-                    "uri":if kind=="resource"{Some(media_resource_uri(&path)?)}else{None},
-                    "bytes":packet.bytes().len(),
-                    "sha256":descriptor.sha256_hex(),
-                    "mime_source":if descriptor.signature_identified{"signature"}else{"fallback"},
-                    "transport":"encoded_json"
-                })
-                .to_string(),
-            )
-        }
-    };
-    if projected.content.len() > result_bytes {
-        return Err(Error::Limit(
-            "canonical direct result exceeds configured result ceiling",
-        ));
-    }
-    projected.truncated |= output.truncated;
-    Ok(projected)
-}
-
-fn canonical_direct_error(
-    error: aw_tools::filesystem::direct::Error<aw_platform::scoped_fs::ScopedError>,
-) -> Error {
-    use aw_tools::filesystem::direct::Error as E;
-    match error {
-        E::Invalid(_) => Error::Denied("invalid canonical filesystem operation"),
-        E::Limit(reason) => Error::Limit(reason),
-        E::Cancelled => Error::Cancelled,
-        E::Backend(error) => platform_fs::<()>(Err(error)).unwrap_err(),
-        E::UnknownCommit(_) => {
-            Error::Protocol("unknown filesystem commit; do not retry; inspect workspace")
-        }
-        E::PartialCommit(_) => Error::Protocol(
-            "filesystem mutation partially/uncertainly committed; inspect workspace before retrying",
-        ),
-    }
-}
-
-fn legacy_filesystem_request(
-    tool: aw_tools::filesystem::schema::Tool,
-    value: &serde_json::Value,
-) -> bool {
-    use aw_tools::filesystem::schema::Tool as T;
-    let has = |key: &str| value.get(key).is_some();
-    match tool {
-        T::Read => has("offset") || has("limit"),
-        T::Write | T::Bwrite => has("create_only") || has("expected_sha256"),
-        T::Edit => {
-            let canonical = value
-                .get("edits")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|edits| edits.first())
-                .is_some_and(serde_json::Value::is_array);
-            !canonical
-                && (has("edits")
-                    || has("old")
-                    || has("new")
-                    || has("all")
-                    || has("old_text")
-                    || has("new_text")
-                    || has("replace_all"))
-        }
-        T::Patch => has("dir") || has("best_effort"),
-        T::Grep => has("before") || has("after") || has("output_mode"),
-        T::Copy => has("recursive"),
-        T::Ls | T::Find | T::Move | T::Remove | T::Bread | T::Bedit => false,
-    }
-}
-
-fn compatibility_filesystem_tool(
-    root: native_filesystem::ambient::AmbientRoot,
-    tool: aw_tools::filesystem::schema::Tool,
-    limits: LocalToolLimits,
-) -> Arc<dyn Tool> {
-    use aw_tools::filesystem::schema::Tool as T;
-    match tool {
-        T::Ls => Arc::new(search::Search::with_limits(
-            root,
-            search::Operation::Ls,
-            limits,
-        )),
-        T::Find => Arc::new(search::Search::with_limits(
-            root,
-            search::Operation::Find,
-            limits,
-        )),
-        T::Grep => Arc::new(search::Search::with_limits(
-            root,
-            search::Operation::Grep,
-            limits,
-        )),
-        T::Read => Arc::new(text::Text::with_limits(root, text::Operation::Read, limits)),
-        T::Write => Arc::new(text::Text::with_limits(
-            root,
-            text::Operation::Write,
-            limits,
-        )),
-        T::Edit => Arc::new(edit::Edit::with_limits(root, limits)),
-        T::Patch => Arc::new(patch::Patch::with_limits(root, limits)),
-        T::Copy => Arc::new(lifecycle::Lifecycle::with_limits(
-            root,
-            lifecycle::Operation::Copy,
-            limits,
-        )),
-        T::Move => Arc::new(lifecycle::Lifecycle::with_limits(
-            root,
-            lifecycle::Operation::Move,
-            limits,
-        )),
-        T::Remove => Arc::new(lifecycle::Lifecycle::with_limits(
-            root,
-            lifecycle::Operation::Remove,
-            limits,
-        )),
-        T::Bread => Arc::new(binary::Binary::with_limits(
-            root,
-            binary::Operation::Read,
-            limits,
-        )),
-        T::Bwrite => Arc::new(binary::Binary::with_limits(
-            root,
-            binary::Operation::Write,
-            limits,
-        )),
-        T::Bedit => Arc::new(binary::Binary::with_limits(
-            root,
-            binary::Operation::Edit,
-            limits,
-        )),
-    }
-}
-
-/// Schema/validation only. The original OperationRouter owns execution;
-/// an absent route cannot fall back to an ambient filesystem backend.
-struct RoutedNativeTool {
-    tool: aw_tools::filesystem::schema::Tool,
-    limits: LocalToolLimits,
-}
-
-impl Tool for RoutedNativeTool {
-    fn spec(&self) -> ToolSpec {
-        core_spec(self.tool, self.limits.schema)
-    }
-
-    fn validate(&self, arguments: &serde_json::Value) -> Result<()> {
-        if legacy_filesystem_request(self.tool, arguments) {
-            return Err(Error::Denied(
-                "source-aware native execution requires canonical arguments",
-            ));
-        }
-        canonical_request(self.tool, arguments, self.limits).map(|_| ())
-    }
-
-    fn execute<'a>(&'a self, _: ToolContext, _: &'a serde_json::Value) -> ToolFuture<'a> {
-        Box::pin(async {
-            Err(Error::Denied(
-                "native tool requires its installed host route",
-            ))
-        })
-    }
-}
-
-struct CanonicalFilesystemTool {
-    root: native_filesystem::ambient::AmbientRoot,
-    tool: aw_tools::filesystem::schema::Tool,
-    limits: LocalToolLimits,
-    compatibility: Arc<dyn Tool>,
-}
-impl CanonicalFilesystemTool {
-    fn new(
-        root: native_filesystem::ambient::AmbientRoot,
-        tool: aw_tools::filesystem::schema::Tool,
-        limits: LocalToolLimits,
-    ) -> Self {
-        let compatibility = compatibility_filesystem_tool(root.clone(), tool, limits);
-        Self {
-            root,
-            tool,
-            limits,
-            compatibility,
-        }
-    }
-}
-impl Tool for CanonicalFilesystemTool {
-    fn spec(&self) -> ToolSpec {
-        core_spec(self.tool, self.limits.schema)
-    }
-
-    fn validate(&self, arguments: &serde_json::Value) -> Result<()> {
-        if legacy_filesystem_request(self.tool, arguments) {
-            self.compatibility.validate(arguments)
-        } else {
-            canonical_request(self.tool, arguments, self.limits).map(|_| ())
-        }
-    }
-
-    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a serde_json::Value) -> ToolFuture<'a> {
-        if legacy_filesystem_request(self.tool, arguments) {
-            return self.compatibility.execute(ctx, arguments);
-        }
-        Box::pin(async move {
-            let prepared = native_filesystem::PreparedNativeRequest::from_canonical(
-                self.tool,
-                arguments,
-                self.limits,
-                &ctx,
-            )?;
-            let root = self.root.worker(&ctx)?;
-            let cancellation = ctx.cancellation;
-            aw_tools::asynchronous::run_blocking(move || {
-                prepared.execute(root.as_ref(), &|| cancellation.is_cancelled())
-            })
-            .await
-            .map_err(|_| Error::Protocol("canonical filesystem worker failed; inspect workspace"))?
-        })
-    }
-}
-
-/// Map shared-operation failures without creating a second tool-policy path.
-fn file_operation_error(
-    error: aw_tools::filesystem::operations::Error<aw_platform::scoped_fs::ScopedError>,
-) -> Error {
-    use aw_tools::filesystem::operations::Error as E;
-    match error {
-        E::InvalidPath(_) => Error::Denied("expected exact clean relative path"),
-        E::TooLarge => Error::Limit("file exceeds bounded write size"),
-        E::InvalidText => Error::Denied("binary or control-containing content; use binary tools"),
-        E::Edit(_) => Error::Denied("invalid or ambiguous exact replacement"),
-        E::BinaryPlan(_) => Error::Denied("invalid binary edit plan"),
-        E::BinaryPrecondition => Error::Denied("binary precondition mismatch"),
-        E::BinarySourceChanged => {
-            Error::Denied("binary source changed during edit; re-read before retrying")
-        }
-        E::Patch(_) => Error::Denied("invalid canonical patch"),
-        E::DestinationExists => Error::Denied("destination already exists"),
-        E::Cancelled => Error::Cancelled,
-        E::PartialCancelled { .. } => Error::Protocol(
-            "filesystem mutation partially committed before cancellation; inspect workspace",
-        ),
-        E::PatchCommitUnknown { .. } => {
-            Error::Protocol("patch publication outcome unknown; inspect workspace before retrying")
-        }
-        E::PartialCommit { .. } => Error::Protocol(
-            "filesystem mutation partially committed; inspect workspace before retrying",
-        ),
-        E::Backend(error) => platform_fs::<()>(Err(error)).unwrap_err(),
-        E::UnknownCommit(_) => {
-            Error::Protocol("unknown filesystem commit; do not retry; inspect workspace")
-        }
-    }
-}
-/// One model-path admission rule for every filesystem adapter, including
-/// read/binary/edit/patch (not only the exact lifecycle tools).
-fn model_path(path: &str) -> Result<()> {
-    platform_fs(aw_platform::scoped_fs::validate_path(path))
-}
-
-fn exact_model_path(root: &aw_platform::scoped_fs::Root, path: &str) -> Result<()> {
-    model_path(path)?;
-    if platform_fs(root.is_private_path(path))? {
-        return Err(Error::Denied(
-            "private mutation artifact is not model-addressable",
-        ));
-    }
-    Ok(())
-}
-fn content_path(
-    root: &aw_platform::scoped_fs::Root,
-    path: &str,
-    allow_missing: bool,
-) -> Result<String> {
-    exact_model_path(root, path)?;
-    let resolved = platform_fs(root.resolve_content_path(path, allow_missing))?;
-    exact_model_path(root, &resolved)?;
-    Ok(resolved)
-}
-fn directory_path(root: &aw_platform::scoped_fs::Root, path: &str) -> Result<String> {
-    exact_model_path(root, path)?;
-    let resolved = platform_fs(root.resolve_directory_path(path))?;
-    exact_model_path(root, &resolved)?;
-    Ok(resolved)
-}
 fn platform_fs<T>(result: aw_platform::scoped_fs::Result<T>) -> Result<T> {
-    result.map_err(|error| match error {
-        aw_platform::scoped_fs::ScopedError::Io(error) => Error::Io(error),
-        aw_platform::scoped_fs::ScopedError::Denied(reason) => Error::Denied(reason),
-        aw_platform::scoped_fs::ScopedError::Limit(reason) => Error::Limit(reason),
-        aw_platform::scoped_fs::ScopedError::Cancelled => Error::Cancelled,
-    })
+    result.map_err(platform_error)
 }
 
-/// Translate a bounded, known user error to an ordinary tool result. An
-/// interrupted/uncertain mutator remains a journal-visible execution failure.
-fn tool_failure(outcome: Result<ToolOutput>, mutating: bool) -> Result<ToolOutput> {
-    match outcome {
-        Err(Error::Denied(reason)) | Err(Error::Limit(reason)) => {
-            Ok(ToolOutput::error(format!("fail {reason}")))
-        }
-        Err(Error::Io(_)) if mutating => Err(Error::Protocol(
-            "unknown commit; do not retry; inspect workspace",
-        )),
-        Err(Error::Io(_)) => Ok(ToolOutput::error(
-            "fail file unavailable under the granted root",
-        )),
-        other => other,
+fn platform_error(error: aw_platform::scoped_fs::ScopedError) -> Error {
+    use aw_platform::scoped_fs::ScopedError;
+    match error {
+        ScopedError::Io(error) => Error::Io(error),
+        ScopedError::Denied(reason) => Error::Denied(reason),
+        ScopedError::Limit(reason) => Error::Limit(reason),
+        ScopedError::Cancelled => Error::Cancelled,
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolMode {
@@ -507,8 +100,8 @@ impl std::str::FromStr for ToolMode {
         match s {
             "off" => Ok(Self::Off),
             "read-only" => Ok(Self::ReadOnly),
-            "rw" | "workspace" => Ok(Self::Workspace),
-            "full" | "trusted" => Ok(Self::Trusted),
+            "rw" => Ok(Self::Workspace),
+            "full" => Ok(Self::Trusted),
             _ => Err("use off, read-only, rw or full".into()),
         }
     }
@@ -530,7 +123,10 @@ const DEFAULT_LOCAL_RESULT_BYTES: usize = 96 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalToolLimits {
     pub schema: aw_tools::filesystem::schema::SchemaCaps,
-    /// Shared configured grep work budget, consistent with schema context.
+    pub pages: aw_tools::filesystem::schema::PageLimits,
+    /// Preferred omitted `bread` window. Each format's byte cap still applies.
+    pub binary_default_window: usize,
+    /// Grep work and page bytes. The general result budget can further narrow the page.
     pub grep_work: aw_tools::search::GrepLimits,
     /// Shared model-facing Job defaults and ceilings, independent of JobManager quota.
     pub job_profile: aw_tools::toolset::JobProfile,
@@ -556,6 +152,9 @@ impl Default for LocalToolLimits {
                 parallel_reads: true,
                 ..Default::default()
             },
+            pages: aw_tools::filesystem::schema::PageLimits::default(),
+            binary_default_window: aw_tools::filesystem::direct::Limits::default()
+                .binary_default_window,
             grep_work: aw_tools::search::GrepLimits::default(),
             job_profile: aw_tools::toolset::JobProfile::default(),
             result_bytes: DEFAULT_LOCAL_RESULT_BYTES,
@@ -571,18 +170,39 @@ impl LocalToolLimits {
     /// This never issues ToolPolicy/Envelope authority and cannot widen AW's
     /// built-in safety defaults; normal host validation still runs at configure.
     pub fn with_toolset(mut self, set: &aw_tools::toolset::Toolset) -> Self {
-        self.schema = set.schema_caps();
-        self.grep_work = set.grep_limits();
-        self.job_profile = set.jobs_profile();
+        self.grep_work = set.grep_limits().constrained_by(self.grep_work);
+        self.schema.grep_context_max = self.schema.grep_context_max.min(self.grep_work.context_max);
+        self.schema = set.schema_caps().constrained_by(self.schema);
+        self.grep_work.context_max = self.schema.grep_context_max;
+        self.pages = set.page_limits().constrained_by(self.pages);
+        self.job_profile = set.jobs_profile().constrained_by(self.job_profile);
         self
+    }
+
+    fn effective_job_profile(&self) -> aw_tools::toolset::JobProfile {
+        let mut profile = self.job_profile;
+        profile.list_page_max = profile
+            .list_page_max
+            .min(self.jobs.max_exposed_jobs)
+            .min(aw_tools::filesystem::job_manager::MAX_JOB_LIST_PAGE);
+        profile
+    }
+
+    // The same semantic ceiling drives admission, retained Graph output and direct paging.
+    fn native_result_bytes(&self, tool: FsTool) -> usize {
+        match tool {
+            FsTool::Grep => self.result_bytes.min(self.grep_work.output_bytes),
+            _ => self.result_bytes,
+        }
     }
 
     pub(crate) fn validate_job_runtime_capacity(
         self,
         graph_width: usize,
         max_graph_nodes: usize,
-        native_nodes: bool,
-        shell_nodes: bool,
+        native_tools: &[FsTool],
+        agent_nodes: bool,
+        shell: Option<&shell::NativeShell>,
     ) -> Result<()> {
         if graph_width == 0 || graph_width > self.jobs.max_active_nodes {
             return Err(Error::Config(
@@ -600,23 +220,32 @@ impl LocalToolLimits {
                 "Job Graph node ceiling exceeds the shared safety maximum".into(),
             ));
         }
-        let native_reservation = if native_nodes {
-            self.result_bytes as u64
+        let result_reservation = if agent_nodes {
+            self.result_bytes
         } else {
-            0
+            native_tools
+                .iter()
+                .map(|&tool| self.native_result_bytes(tool))
+                .max()
+                .unwrap_or(0)
         };
-        let shell_reservation = if shell_nodes {
-            (job_host::SHELL_RESULT_BYTES as u64)
-                .checked_add(2 * self.shell_stream_bytes as u64)
-                .ok_or_else(|| Error::Config("ShellNode spool reservation overflow".into()))?
-        } else {
-            0
-        };
-        let per_node = native_reservation.max(shell_reservation);
-        let minimum_graph_spool = per_node
+        let mut minimum_spool = (result_reservation as u64)
             .checked_mul(max_graph_nodes as u64)
             .ok_or_else(|| Error::Config("Job Graph spool reservation overflow".into()))?;
-        if minimum_graph_spool > 0 && self.jobs.max_spool_bytes < minimum_graph_spool {
+        if let Some(shell) = shell {
+            // Reviewed Bash can produce a single Process, never a Graph node.
+            let nodes = if shell.graph_eligible() {
+                max_graph_nodes
+            } else {
+                1
+            };
+            let shell_spool = (job_host::SHELL_RESULT_BYTES as u64)
+                .checked_add(2 * self.shell_stream_bytes as u64)
+                .and_then(|bytes| bytes.checked_mul(nodes as u64))
+                .ok_or_else(|| Error::Config("ShellNode spool reservation overflow".into()))?;
+            minimum_spool = minimum_spool.max(shell_spool);
+        }
+        if self.jobs.max_spool_bytes < minimum_spool {
             return Err(Error::Config(
                 "Job spool ceiling cannot retain one maximum constructible Graph's exact node results"
                     .into(),
@@ -633,35 +262,39 @@ impl LocalToolLimits {
         }
     }
 
-    fn validate_for_core_tools(
-        self,
-        tools: &[aw_tools::filesystem::schema::Tool],
-        shell: bool,
-        jobs: bool,
-    ) -> Result<Self> {
-        use aw_tools::filesystem::schema::Tool as T;
+    fn validate_for_core_tools(self, tools: &[FsTool], shell: bool, jobs: bool) -> Result<Self> {
         let defaults = Self::default();
         let request_limits = self.request_limits();
         for tool in tools {
             request_limits
                 .validate_for(*tool)
                 .map_err(|error| Error::Config(error.to_string()))?;
+            self.pages
+                .validate_for(*tool)
+                .map_err(|reason| Error::Config(reason.into()))?;
             let widened = match tool {
-                T::Read => self.schema.read_line_limit > defaults.schema.read_line_limit,
-                T::Write => self.schema.text_write_bytes > defaults.schema.text_write_bytes,
-                T::Patch => self.schema.patch_bytes > defaults.schema.patch_bytes,
-                T::Bread => {
-                    self.schema.binary_read_bytes > defaults.schema.binary_read_bytes
+                FsTool::Ls => self.pages.ls.max > defaults.pages.ls.max,
+                FsTool::Find => self.pages.find.max > defaults.pages.find.max,
+                FsTool::Grep => self.pages.grep.max > defaults.pages.grep.max,
+                FsTool::Read => {
+                    self.schema.read_line_limit > defaults.schema.read_line_limit
+                        || self.pages.read_lines > defaults.pages.read_lines
+                }
+                FsTool::Write => self.schema.text_write_bytes > defaults.schema.text_write_bytes,
+                FsTool::Patch => self.schema.patch_bytes > defaults.schema.patch_bytes,
+                FsTool::Bread => {
+                    !(1..=defaults.binary_default_window).contains(&self.binary_default_window)
+                        || self.schema.binary_read_bytes > defaults.schema.binary_read_bytes
                         || self.schema.binary_encoded_read_bytes
                             > defaults.schema.binary_encoded_read_bytes
                         || self.schema.typed_media
                 }
-                T::Bwrite => self.schema.binary_data_bytes > defaults.schema.binary_data_bytes,
-                T::Bedit => {
+                FsTool::Bwrite => self.schema.binary_data_bytes > defaults.schema.binary_data_bytes,
+                FsTool::Bedit => {
                     self.schema.binary_data_bytes > defaults.schema.binary_data_bytes
                         || self.schema.binary_edit_ranges > defaults.schema.binary_edit_ranges
                 }
-                T::Ls | T::Find | T::Grep | T::Edit | T::Copy | T::Move | T::Remove => false,
+                FsTool::Edit | FsTool::Copy | FsTool::Move | FsTool::Remove => false,
             };
             if widened {
                 return Err(Error::Config(
@@ -683,7 +316,7 @@ impl LocalToolLimits {
                 "enabled shell stream limit must stay within AW built-in bounds".into(),
             ));
         }
-        if tools.contains(&T::Edit)
+        if tools.contains(&FsTool::Edit)
             && !(1..=defaults.edit_text_bytes).contains(&self.edit_text_bytes)
         {
             return Err(Error::Config(
@@ -692,41 +325,37 @@ impl LocalToolLimits {
         }
         if tools
             .iter()
-            .any(|tool| matches!(tool, T::Bwrite | T::Bedit))
+            .any(|tool| matches!(tool, FsTool::Bwrite | FsTool::Bedit))
             && !(1..=defaults.binary_decoded_bytes).contains(&self.binary_decoded_bytes)
         {
             return Err(Error::Config(
                 "enabled decoded binary limit must stay within AW built-in bounds".into(),
             ));
         }
-        if tools.contains(&T::Grep)
-            && (self.grep_work.context_max != self.schema.grep_context_max
-                || self.grep_work.scan_bytes > aw_tools::search::GrepLimits::default().scan_bytes
-                || self.grep_work.scan_files > aw_tools::search::GrepLimits::default().scan_files
-                || self.grep_work.candidates > aw_tools::search::GrepLimits::default().candidates
-                || self.grep_work.text_file_bytes
-                    > aw_tools::search::GrepLimits::default().text_file_bytes
-                || self.grep_work.duration > aw_tools::search::GrepLimits::default().duration
-                || self.grep_work.output_bytes
-                    > aw_tools::search::GrepLimits::default().output_bytes)
-        {
-            return Err(Error::Config(
-                "grep host limits must narrow shared defaults".into(),
-            ));
+        if tools.contains(&FsTool::Grep) {
+            if self.grep_work.output_bytes < MIN_LOCAL_RESULT_BYTES {
+                return Err(Error::Config(format!(
+                    "grep output ceiling must be at least {MIN_LOCAL_RESULT_BYTES} bytes"
+                )));
+            }
+            if !self.grep_work.has_work_budget()
+                || self.grep_work.context_max != self.schema.grep_context_max
+                || self.grep_work.scan_bytes > defaults.grep_work.scan_bytes
+                || self.grep_work.scan_files > defaults.grep_work.scan_files
+                || self.grep_work.candidates > defaults.grep_work.candidates
+                || self.grep_work.text_file_bytes > defaults.grep_work.text_file_bytes
+                || self.grep_work.duration > defaults.grep_work.duration
+                || self.grep_work.output_bytes > defaults.grep_work.output_bytes
+            {
+                return Err(Error::Config(
+                    "grep host limits must be positive and within shared defaults".into(),
+                ));
+            }
         }
         if jobs {
-            let factory = aw_tools::toolset::Toolset::builder()
-                .filesystem(self.schema)
-                .grep(aw_tools::toolset::GrepProfile {
-                    max_context: self.schema.grep_context_max,
-                    default_context: self.schema.grep_context_default,
-                    limits: self.grep_work,
-                })
-                .jobs(self.job_profile)
-                .only(tools.iter().copied())
-                .build()
+            self.job_profile
+                .validate()
                 .map_err(|error| Error::Config(error.to_string()))?;
-            let _ = factory;
             if self.job_profile.get_tail_max > defaults.job_profile.get_tail_max
                 || self.job_profile.get_wait_max_ms > defaults.job_profile.get_wait_max_ms
                 || self.job_profile.read_wait_max_ms > defaults.job_profile.read_wait_max_ms
@@ -759,7 +388,7 @@ impl LocalToolLimits {
     pub fn validate_for_names(self, names: &[&str], shell: bool, jobs: bool) -> Result<Self> {
         let mut tools = Vec::with_capacity(names.len());
         for name in names {
-            let tool = aw_tools::filesystem::schema::Tool::from_name(name).ok_or_else(|| {
+            let tool = FsTool::from_name(name).ok_or_else(|| {
                 Error::Config("unknown local filesystem tool in limits profile".into())
             })?;
             if !tools.contains(&tool) {
@@ -772,12 +401,12 @@ impl LocalToolLimits {
     /// Validate the complete direct local surface, including shell but excluding
     /// JobManager quotas.
     pub fn validate_direct(self) -> Result<Self> {
-        self.validate_for_core_tools(&aw_tools::filesystem::schema::Tool::ALL, true, false)
+        self.validate_for_core_tools(&FsTool::ALL, true, false)
     }
 
     /// Validate the complete built-in local surface including Jobs.
     pub fn validate(self) -> Result<Self> {
-        self.validate_for_core_tools(&aw_tools::filesystem::schema::Tool::ALL, true, true)
+        self.validate_for_core_tools(&FsTool::ALL, true, true)
     }
 }
 
@@ -805,6 +434,21 @@ impl LocalToolConcurrency {
         self.parallelism.validate()?;
         Ok(self)
     }
+
+    // An adapter can tighten but never widen the embedding host's policy.
+    fn constrain(self, policy: &mut ToolPolicy) -> Self {
+        policy.max_parallel_reads = policy
+            .max_parallel_reads
+            .min(self.parallelism.max_parallel_reads);
+        policy.allow_parallel_bash &= self.parallelism.allow_parallel_shell;
+        policy.max_parallel_bash = policy
+            .max_parallel_bash
+            .min(self.parallelism.max_parallel_shell);
+        Self {
+            parallelism: policy.parallelism(),
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -824,8 +468,8 @@ pub struct LocalToolOptions {
     /// including finite and Graph execution. Not filesystem isolation, a
     /// backend selector, or authority over externally routed tools.
     pub local_process_containment: process::ContainmentRequirement,
-    /// Host-injected Agent/Turn jobs_* router. The slot itself is not authority
-    /// and finite-only/standalone hosts leave it empty.
+    /// Host-injected jobs_* router. Use AgentJobRouterSlot::finite_only for
+    /// Store-backed local custody without Agent/Turn routing. Not a grant.
     pub agent_jobs: Arc<agent_jobs::AgentJobRouterSlot>,
     /// Host-injected DL-200 Events router. The slot itself grants nothing;
     /// model visibility still comes only from exact ToolPolicy registration.
@@ -905,136 +549,111 @@ impl ToolPolicyLifecycle for ParallelismCeiling {
     }
 }
 
-/// Adapter-only metadata projection. The original Tool retains all
-/// authority checks, argument validation, scheduling and execution.
-struct DescribedTool {
-    tool: Arc<dyn Tool>,
-    spec: ToolSpec,
+#[derive(Clone, Copy)]
+struct ConfiguredCatalog<'a> {
+    set: &'a aw_tools::toolset::Toolset,
+    limits: &'a LocalToolLimits,
 }
-impl Tool for DescribedTool {
-    fn spec(&self) -> ToolSpec {
-        self.spec.clone()
-    }
-    fn is_available(&self) -> bool {
-        self.tool.is_available()
-    }
-    fn validate(&self, arguments: &serde_json::Value) -> Result<()> {
-        self.tool.validate(arguments)
-    }
-    fn can_run_parallel(&self, first: &serde_json::Value, second: &serde_json::Value) -> bool {
-        self.tool.can_run_parallel(first, second)
-    }
-    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a serde_json::Value) -> ToolFuture<'a> {
-        self.tool.execute(ctx, arguments)
+
+impl ConfiguredCatalog<'_> {
+    fn apply(self, operation: aw_tools::OperationId, spec: &mut ToolSpec) -> Result<()> {
+        // ToolSpec has no title. The overlay already handles absent overrides.
+        self.set
+            .override_descriptions_with_limits(
+                operation,
+                &mut String::new(),
+                &mut spec.description,
+                &mut spec.parameters,
+                self.limits.schema,
+                self.limits.effective_job_profile(),
+            )
+            .map_err(|err| Error::Config(err.to_string()))
     }
 }
 
 fn routed_tool(
     tool: Arc<dyn Tool>,
     router: &Arc<operation_router::OperationRouterSlot>,
-    catalog: Option<&aw_tools::toolset::Toolset>,
-) -> Result<Arc<dyn Tool>> {
-    let tool = described_tool(tool, catalog)?;
-    Ok(Arc::new(operation_router::RoutedTool::new(
-        tool,
-        router.clone(),
-    )?))
-}
-
-fn described_tool(
-    tool: Arc<dyn Tool>,
-    catalog: Option<&aw_tools::toolset::Toolset>,
-) -> Result<Arc<dyn Tool>> {
-    Ok(match catalog {
-        Some(catalog) => {
-            let mut spec = tool.spec();
-            let operation = aw_tools::OperationId::from_model_name(&spec.name)
-                .ok_or_else(|| Error::Config("unknown canonical tool metadata target".into()))?;
-            if !catalog.has_text_override(operation) {
-                tool
-            } else {
-                let mut title = aw_tools::toolset::operation_title(operation).to_owned();
-                catalog
-                    .override_descriptions(
-                        operation,
-                        &mut title,
-                        &mut spec.description,
-                        &mut spec.parameters,
-                    )
-                    .map_err(|err| Error::Config(err.to_string()))?;
-                Arc::new(DescribedTool { tool, spec })
-            }
-        }
-        None => tool,
-    })
+    catalog: Option<ConfiguredCatalog<'_>>,
+) -> Result<operation_router::RoutedTool> {
+    let mut routed = operation_router::RoutedTool::new(tool, router.clone())?;
+    if let Some(catalog) = catalog {
+        routed.apply_catalog(catalog)?;
+    }
+    Ok(routed)
 }
 
 struct OfferContext<'a, 'b> {
-    selected: &'a BTreeSet<&'b str>,
-    available: &'a mut BTreeSet<String>,
+    all: bool,
+    remaining: BTreeSet<&'b str>,
     policy: &'a mut ToolPolicy,
     actor: &'a PrincipalId,
     router: &'a Arc<operation_router::OperationRouterSlot>,
-    catalog: Option<&'a aw_tools::toolset::Toolset>,
+    catalog: Option<ConfiguredCatalog<'a>>,
 }
-fn offer<T: Tool + 'static>(
-    builder: AgentBuilder,
-    tool: T,
-    context: &mut OfferContext<'_, '_>,
-) -> Result<AgentBuilder> {
-    offer_shared(builder, Arc::new(tool), context)
+impl OfferContext<'_, '_> {
+    fn permit(&mut self, name: &str, effect: &ToolEffect, required: bool) -> Result<bool> {
+        let selected = self.remaining.remove(name);
+        if !self.all && !selected && !required {
+            return Ok(false);
+        }
+        self.policy.permit_host(self.actor.clone(), name, effect)?;
+        Ok(true)
+    }
 }
+
 fn offer_shared(
     builder: AgentBuilder,
     tool: Arc<dyn Tool>,
     context: &mut OfferContext<'_, '_>,
 ) -> Result<AgentBuilder> {
-    let spec = tool.spec();
-    context.available.insert(spec.name.clone());
-    if context.selected.is_empty() || context.selected.contains(spec.name.as_str()) {
-        context
-            .policy
-            .permit_host(context.actor.clone(), &spec.name, &spec.effect)?;
-        Ok(builder.shared_tool(routed_tool(tool, context.router, context.catalog)?))
-    } else {
-        Ok(builder)
-    }
-}
-fn offer_unrouted_shared(
-    builder: AgentBuilder,
-    tool: Arc<dyn Tool>,
-    context: &mut OfferContext<'_, '_>,
-) -> Result<AgentBuilder> {
-    let spec = tool.spec();
-    context.available.insert(spec.name.clone());
-    if context.selected.is_empty() || context.selected.contains(spec.name.as_str()) {
-        context
-            .policy
-            .permit_host(context.actor.clone(), &spec.name, &spec.effect)?;
-        Ok(builder.shared_tool(tool))
+    let routed = routed_tool(tool, context.router, context.catalog)?;
+    let spec = routed.declaration();
+    if context.permit(&spec.name, &spec.effect, false)? {
+        Ok(builder.tool(routed))
     } else {
         Ok(builder)
     }
 }
 
-fn offer_job(
+fn offer_reviewed(
     builder: AgentBuilder,
-    tool: jobs_tools::JobsTool,
-    required: bool,
+    tool: Arc<dyn Tool>,
+    root: &Path,
+    shell: Option<approval::ShellApprovalContext>,
     context: &mut OfferContext<'_, '_>,
 ) -> Result<AgentBuilder> {
-    let spec = tool.spec();
-    context.available.insert(spec.name.clone());
-    if required || context.selected.is_empty() || context.selected.contains(spec.name.as_str()) {
-        context
-            .policy
-            .permit_host(context.actor.clone(), &spec.name, &spec.effect)?;
-        let version = tool.version()?;
-        let tool = routed_tool(Arc::new(tool), context.router, context.catalog)?;
-        Ok(builder.versioned_tool(tool, version))
+    let reviewed =
+        approval::ReviewedTool::new(tool, root, context.router.clone(), shell, context.catalog)?;
+    let spec = reviewed.declaration();
+    if context.permit(&spec.name, &spec.effect, false)? {
+        Ok(builder.tool(reviewed))
     } else {
         Ok(builder)
     }
+}
+
+fn offer_jobs(
+    mut builder: AgentBuilder,
+    runtime: &Arc<job_runtime::JobRuntime>,
+    required: bool,
+    context: &mut OfferContext<'_, '_>,
+) -> Result<AgentBuilder> {
+    for kind in jobs_tools::CONTROLS {
+        let (operation, _) = jobs_tools::metadata(kind);
+        if !context.permit(
+            operation.model_name(),
+            &agent_effect(operation.effect()),
+            required,
+        )? {
+            continue;
+        }
+        let tool = jobs_tools::JobsTool::new(runtime.clone(), kind);
+        let version = tool.version()?;
+        let tool = routed_tool(Arc::new(tool), context.router, context.catalog)?;
+        builder = builder.versioned_tool(Arc::new(tool), version);
+    }
+    Ok(builder)
 }
 /// Existing host composition remains unchanged when no toolset is supplied.
 pub fn configure(
@@ -1123,9 +742,7 @@ pub fn configure_with_toolset(
     options: &LocalToolOptions,
     toolset: &aw_tools::toolset::Toolset,
 ) -> Result<AgentBuilder> {
-    let mut configured = options.clone();
-    configured.limits = options.limits.with_toolset(toolset);
-    Ok(configure_inner(builder, actor, &configured, Some(toolset), configured_shell)?.builder)
+    Ok(configure_inner(builder, actor, options, Some(toolset), configured_shell)?.builder)
 }
 /// Register only explicit canonical native tools. No ambient root, shell,
 /// Job or mutable router fallback.
@@ -1232,7 +849,7 @@ fn configure_fixed_sources(
     )>,
     graph: Option<Arc<dyn native_filesystem::SourceGraphExecutor>>,
 ) -> Result<ConfiguredLocalTools> {
-    use aw_tools::{filesystem::schema::Tool as FsTool, OperationId};
+    use aw_tools::OperationId;
     let selected = options
         .selected_tools
         .iter()
@@ -1316,35 +933,27 @@ fn configure_fixed_sources(
         }
         policy.execution_site = options.execution_site.clone();
     }
-    policy.max_parallel_reads = policy
-        .max_parallel_reads
-        .min(concurrency.parallelism.max_parallel_reads);
-    policy.allow_parallel_bash &= concurrency.parallelism.allow_parallel_shell;
-    policy.max_parallel_bash = policy
-        .max_parallel_bash
-        .min(concurrency.parallelism.max_parallel_shell);
-    if process_selected || graph_selected {
-        // Complete source custody is exclusive, including reads. A mixed
-        // direct tool set never starts two source effects in a wave.
-        policy.max_parallel_reads = 1;
-        policy.allow_parallel_bash = false;
-        policy.max_parallel_bash = 1;
+    let effective = if process_selected || graph_selected {
+        // Complete source custody is exclusive, including reads.
+        LocalToolConcurrency {
+            graph_width: 1,
+            parallelism: aw_agent_core::ToolParallelism {
+                max_parallel_reads: 1,
+                allow_parallel_shell: false,
+                max_parallel_shell: 1,
+            },
+        }
+    } else {
+        concurrency
     }
-    let effective = LocalToolConcurrency {
-        graph_width: if process_selected || graph_selected {
-            1
-        } else {
-            concurrency.graph_width
-        },
-        parallelism: policy.parallelism(),
-    };
+    .constrain(&mut policy);
     builder = builder.tool_policy_lifecycle(Arc::new(ParallelismCeiling {
         ceiling: effective.parallelism,
     }));
     if let Some(native) = native {
         for &tool in &native_tools {
             let fixed = operation_router::RoutedTool::fixed(
-                Arc::new(RoutedNativeTool { tool, limits }),
+                Arc::new(native_filesystem::FilesystemTool::routed(tool, limits)),
                 native.clone(),
             )?;
             if (process_selected || graph_selected)
@@ -1354,7 +963,7 @@ fn configure_fixed_sources(
                     "mixed source tools require exact fixed native claim gate",
                 ));
             }
-            let spec = fixed.spec();
+            let spec = fixed.declaration();
             policy.permit_host(actor.clone(), &spec.name, &spec.effect)?;
             builder = builder.shared_tool(Arc::new(fixed));
         }
@@ -1411,16 +1020,6 @@ fn configure_fixed_sources(
     })
 }
 
-/// Job controls selectable independently when a durable Agent owner is attached.
-pub const JOB_CONTROL_NAMES: &[&str] = &[
-    "jobs_list",
-    "jobs_get",
-    "jobs_read",
-    "jobs_ack",
-    "jobs_send",
-    "jobs_cancel",
-];
-
 fn configured_shell(
     options: &LocalToolOptions,
     root: &Path,
@@ -1432,12 +1031,12 @@ fn configured_shell(
     use shell::PowerShell as LocalShell;
     #[cfg(unix)]
     let (missing, invalid) = (
-        "trusted mode needs an absolute --tools-bash executable",
+        "full mode needs an absolute --tools-bash executable",
         "bash must be an absolute executable file",
     );
     #[cfg(windows)]
     let (missing, invalid) = (
-        "trusted mode needs an absolute --tools-powershell executable",
+        "full mode needs an absolute --tools-powershell executable",
         "powershell executable must be absolute",
     );
     let executable = options
@@ -1484,41 +1083,33 @@ fn configure_inner(
     let selected = options
         .selected_tools
         .iter()
-        // Input-only legacy selection alias. The registered model tool
-        // advertises the sealed DL-150 pwsh identity on Windows.
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    let constructor_selected = selected
-        .iter()
-        .any(|name| matches!(*name, "batch" | "bash" | "pwsh" | "powershell"));
-    let control_selected = selected.iter().any(|name| JOB_CONTROL_NAMES.contains(name));
-    let wants_jobs =
-        selected.is_empty() || constructor_selected || control_selected || options.durable_jobs;
-    let active_tools = aw_tools::filesystem::schema::Tool::ALL
+    let all = selected.is_empty();
+    #[cfg(unix)]
+    let shell_requested = selected.contains("bash");
+    #[cfg(windows)]
+    let shell_requested = selected.contains("pwsh") || selected.contains("powershell");
+    let shell_enabled = (all || shell_requested)
+        && options
+            .mode
+            .access()
+            .permits(aw_tools::filesystem::access::Action::Shell);
+    let mut active_tools = FsTool::ALL
         .into_iter()
         .filter(|tool| catalog.is_none_or(|catalog| catalog.tools().contains(tool)))
         .filter(|tool| options.mode.access().permits(tool.action()))
-        .filter(|tool| selected.is_empty() || selected.contains(tool.name()))
+        .filter(|tool| all || selected.contains(tool.name()))
         .collect::<Vec<_>>();
-    let shell_enabled = options
-        .mode
-        .access()
-        .permits(aw_tools::filesystem::access::Action::Shell)
-        && (selected.is_empty()
-            || selected.iter().any(|name| {
-                #[cfg(unix)]
-                {
-                    *name == "bash"
-                }
-                #[cfg(windows)]
-                {
-                    matches!(*name, "pwsh" | "powershell")
-                }
-            }));
-    let limits =
-        options
-            .limits
-            .validate_for_core_tools(&active_tools, shell_enabled, wants_jobs)?;
+    // Direct limits precede root preparation. JobRuntime validates the Job
+    // profile and capacity for the actual nodes once the root is known.
+    let limits = catalog
+        .map_or(options.limits, |set| options.limits.with_toolset(set))
+        .validate_for_core_tools(&active_tools, shell_enabled, false)?;
+    let catalog = catalog.map(|set| ConfiguredCatalog {
+        set,
+        limits: &limits,
+    });
     let mut policy = builder.tool_policy_snapshot();
     if options.process_input {
         policy.permit_host(actor.clone(), "process.input", &ToolEffect::Control)?;
@@ -1533,20 +1124,7 @@ fn configure_inner(
             ));
         }
     }
-    // Adapter composition is narrow-only for host resource policy. Existing
-    // builder ceilings are authoritative; LocalToolOptions may tighten them but
-    // must never silently widen an embedding host's scheduler policy.
-    policy.max_parallel_reads = policy
-        .max_parallel_reads
-        .min(concurrency.parallelism.max_parallel_reads);
-    policy.allow_parallel_bash &= concurrency.parallelism.allow_parallel_shell;
-    policy.max_parallel_bash = policy
-        .max_parallel_bash
-        .min(concurrency.parallelism.max_parallel_shell);
-    let effective_concurrency = LocalToolConcurrency {
-        graph_width: concurrency.graph_width,
-        parallelism: policy.parallelism(),
-    };
+    let effective_concurrency = concurrency.constrain(&mut policy);
     builder = builder.tool_policy_lifecycle(Arc::new(ParallelismCeiling {
         ceiling: effective_concurrency.parallelism,
     }));
@@ -1560,66 +1138,53 @@ fn configure_inner(
     let durable_remove = root
         .as_ref()
         .is_some_and(|root| root.private_artifacts().is_durable());
-    let mut available = BTreeSet::new();
-    let multi_node_constructor = selected.is_empty() || selected.contains("batch");
-    let max_graph_nodes = if multi_node_constructor {
-        aw_tools::filesystem::batch::MAX_OPS
-    } else {
-        1
-    };
-    let graph_native_tools = aw_tools::filesystem::schema::Tool::GRAPH_NATIVE
-        .into_iter()
-        .filter(|tool| catalog.is_none_or(|catalog| catalog.tools().contains(tool)))
-        .filter(|tool| options.mode.access().permits(tool.action()))
-        .filter(|tool| *tool != aw_tools::filesystem::schema::Tool::Remove || durable_remove)
-        .filter(|tool| {
-            *tool != aw_tools::filesystem::schema::Tool::Write || !options.require_write_approval
-        })
-        .filter(|tool| selected.is_empty() || selected.contains(tool.name()))
-        .collect::<Vec<_>>();
-    let graph_available = !graph_native_tools.is_empty()
-        || (shell_enabled && !options.require_bash_approval)
-        || options.allow_agent_graph;
-    if control_selected && !constructor_selected && !options.durable_jobs {
-        return Err(Error::Denied(
-            "selected finite Job controls require batch/shell",
-        ));
+    if !durable_remove {
+        active_tools.retain(|tool| *tool != FsTool::Remove);
     }
-    if selected.contains("batch") && !graph_available {
+    let batch_requested = selected.contains("batch");
+    let graph_native_tools = active_tools
+        .iter()
+        .copied()
+        .filter(|tool| tool.graph_eligible())
+        .filter(|tool| *tool != FsTool::Write || !options.require_write_approval)
+        .collect::<Vec<_>>();
+    let batch_enabled = (all || batch_requested)
+        && (!graph_native_tools.is_empty()
+            || (shell_enabled && !options.require_bash_approval)
+            || options.allow_agent_graph);
+    if batch_requested && !batch_enabled {
         return Err(Error::Denied(
             "batch requires a selected node that can execute without individual approval",
         ));
     }
-    // Exact node results reserve their captured semantic capacity before an
-    // effect starts and remain retained until ACK/expiry. Every constructor uses
-    // the same capacity preflight so valid Graphs never degrade into quota-driven
-    // skips merely because the host chose an internally inconsistent limit set.
-    if wants_jobs {
-        limits.validate_job_runtime_capacity(
-            concurrency.graph_width.min(max_graph_nodes),
-            max_graph_nodes,
-            !graph_native_tools.is_empty(),
-            shell_enabled,
-        )?;
+    let has_constructor = batch_enabled || shell_enabled;
+    let needs_runtime = has_constructor || options.durable_jobs;
+    if !needs_runtime && selected.iter().any(|name| JOB_CONTROL_NAMES.contains(name)) {
+        return Err(Error::Denied(
+            "selected finite Job controls require batch/shell",
+        ));
     }
+    let ask_user = selected.contains(question::ASK_USER);
     let mut offered = OfferContext {
-        selected: &selected,
-        available: &mut available,
+        all,
+        remaining: selected,
         policy: &mut policy,
         actor: &actor,
         router: &options.operation_router,
         catalog,
     };
-    if selected.contains(question::ASK_USER) {
-        builder = offer_unrouted_shared(builder, Arc::new(question::AskUser), &mut offered)?;
+    if ask_user && offered.permit(question::ASK_USER, &ToolEffect::Control, false)? {
+        builder = builder.tool(question::AskUser);
     }
     if options.events.is_installed()? {
-        for tool in events::model_tools(options.events.clone()) {
-            builder = offer_unrouted_shared(builder, tool, &mut offered)?;
+        for kind in events::EventToolKind::ALL {
+            if offered.permit(kind.name(), &ToolEffect::Control, false)? {
+                builder = builder.tool(events::EventTool::new(options.events.clone(), kind));
+            }
         }
     }
 
-    let job_runtime = if wants_jobs {
+    let job_runtime = if needs_runtime {
         let runtime = job_runtime::JobRuntime::new_with_native_tools_bounded(
             root.clone(),
             builder.tool_binding_authority(),
@@ -1632,63 +1197,37 @@ fn configure_inner(
                 graph_host_tools: options.graph_host_tools.clone(),
                 allow_agent_graph: options.allow_agent_graph,
                 allow_wake: options.allow_wake,
-                max_graph_nodes,
+                max_graph_nodes: if batch_enabled {
+                    aw_tools::filesystem::batch::MAX_OPS
+                } else {
+                    1
+                },
             },
             graph_native_tools,
         )?;
         builder = builder
             .scope_lifecycle(runtime.clone())
             .tool_policy_lifecycle(runtime.clone());
-        for kind in [
-            jobs_tools::JobsKind::List,
-            jobs_tools::JobsKind::Get,
-            jobs_tools::JobsKind::Read,
-            jobs_tools::JobsKind::Ack,
-            jobs_tools::JobsKind::Send,
-            jobs_tools::JobsKind::Cancel,
-        ] {
-            builder = offer_job(
-                builder,
-                jobs_tools::JobsTool::new(runtime.clone(), kind),
-                constructor_selected,
-                &mut offered,
-            )?;
-        }
+        builder = offer_jobs(builder, &runtime, has_constructor, &mut offered)?;
         Some(runtime)
     } else {
-        offered.available.insert("batch".into());
-        offered
-            .available
-            .extend(JOB_CONTROL_NAMES.iter().map(|name| (*name).to_owned()));
         None
     };
     if let Some(root) = &root {
+        let authority = builder.tool_binding_authority();
         let ambient = native_filesystem::ambient::AmbientRoot::new(
             root.clone(),
             Some(root_path.clone()),
             options.agent_jobs.clone(),
         );
-        for core in aw_tools::filesystem::schema::Tool::ALL {
-            if catalog.is_some_and(|catalog| !catalog.tools().contains(&core))
-                || !options.mode.access().permits(core.action())
-            {
-                continue;
-            }
-            if core == aw_tools::filesystem::schema::Tool::Remove && !durable_remove {
-                continue;
-            }
-            let tool = Arc::new(CanonicalFilesystemTool::new(ambient.clone(), core, limits));
-            builder = if options.require_write_approval
-                && core == aw_tools::filesystem::schema::Tool::Write
-            {
-                // The approved operation executes only on the original local root.
-                let reviewed = approval::ReviewedTool {
-                    shell: None,
-                    tool: described_tool(tool, catalog)?,
-                    root: root_path.clone(),
-                    router: options.operation_router.clone(),
-                };
-                offer_unrouted_shared(builder, Arc::new(reviewed), &mut offered)?
+        for core in active_tools {
+            let tool = Arc::new(native_filesystem::FilesystemTool::local(
+                ambient.clone().for_tool(&authority, core),
+                core,
+                limits,
+            ));
+            builder = if options.require_write_approval && core == FsTool::Write {
+                offer_reviewed(builder, tool, &root_path, None, &mut offered)?
             } else {
                 offer_shared(builder, tool, &mut offered)?
             };
@@ -1709,41 +1248,20 @@ fn configure_inner(
         runtime.register_shell(shell.clone())?;
         let direct = Arc::new(job_tools::JobShell::new(runtime.clone(), shell));
         builder = if let Some(shell) = review {
-            let reviewed = approval::ReviewedTool {
-                tool: described_tool(direct, catalog)?,
-                root: root_path.clone(),
-                router: options.operation_router.clone(),
-                shell: Some(shell),
-            };
-            offer_unrouted_shared(builder, Arc::new(reviewed), &mut offered)?
+            offer_reviewed(builder, direct, &root_path, Some(shell), &mut offered)?
         } else {
             offer_shared(builder, direct, &mut offered)?
         };
-    } else {
-        #[cfg(unix)]
-        if options
-            .mode
-            .access()
-            .permits(aw_tools::filesystem::access::Action::Shell)
-        {
-            offered.available.insert("bash".into());
-        }
     }
-    // Seal the model-facing Graph schema only after every prepared interpreter
-    // has been attached to the shared runtime. Registering Batch earlier would
-    // capture a native-only schema even though the direct shell constructor was
-    // live on the same runtime.
-    if let Some(runtime) = job_runtime.as_ref().filter(|_| graph_available) {
-        builder = offer(
+    // Seal the Batch schema only after attaching every prepared interpreter.
+    if let Some(runtime) = job_runtime.as_ref().filter(|_| batch_enabled) {
+        builder = offer_shared(
             builder,
-            job_tools::Batch::new(runtime.clone()),
+            Arc::new(job_tools::Batch::new(runtime.clone())),
             &mut offered,
         )?;
     }
-    if selected
-        .iter()
-        .any(|name| !offered.available.contains(*name))
-    {
+    if !offered.remaining.is_empty() {
         return Err(Error::Denied(
             "selected tool is unavailable under the current tool mode",
         ));

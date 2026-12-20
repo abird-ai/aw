@@ -495,6 +495,14 @@ enum Route {
 }
 
 impl RoutedTool {
+    pub(super) fn declaration(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    pub(super) fn apply_catalog(&mut self, catalog: crate::ConfiguredCatalog<'_>) -> Result<()> {
+        catalog.apply(self.operation, &mut self.spec)
+    }
+
     pub(crate) fn new(original: Arc<dyn Tool>, router: Arc<OperationRouterSlot>) -> Result<Self> {
         Self::with_route(original, Route::Slot(router))
     }
@@ -530,6 +538,10 @@ pub fn routed_host_tool(
 impl Tool for RoutedTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+
+    fn result_ceiling_bytes(&self) -> usize {
+        self.original.result_ceiling_bytes()
     }
 
     fn claim_route(&self) -> Option<aw_agent_core::tool::ToolClaimRoute> {

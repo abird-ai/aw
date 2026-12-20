@@ -12,8 +12,8 @@ impl Router {
             let Some(host) = &live.list_host else {
                 return false;
             };
-            linux::current_grant(&self.store, host, caller)
-                .is_ok_and(|grant| live.file_watches.supported(&self.store, host, &grant))
+            linux::prepare_watch(&self.store, &live, host, caller, None)
+                .is_ok_and(|(grant, _layout)| live.file_watches.supported(&grant))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -124,15 +124,15 @@ impl Router {
                 .list_host
                 .as_ref()
                 .ok_or(Error::Denied("file source host unavailable"))?;
-            let grant = linux::current_grant(&self.store, host, caller)?;
-            // Check kernel support and path access before accepting new work.
-            // A lost receipt is recovered even when its old path has since changed.
-            let pending = if self
+            // Only fresh work probes the path. A lost receipt can be
+            // recovered even when its old path or writer has changed.
+            let (grant, pending) = if self
                 .store
                 .host_operation_get(caller, origin, key)?
                 .is_none()
             {
-                let layout = linux::hold_layout(&self.store, host)?;
+                let (grant, layout) =
+                    linux::prepare_watch(&self.store, live, host, caller, Some(parent))?;
                 let initial = match condition {
                     SourceCondition::File(watch) => {
                         grant.arm(watch)?;
@@ -144,9 +144,9 @@ impl Router {
                         return Err(Error::Protocol("unexpected alarm in file driver"))
                     }
                 };
-                Some(linux::PendingWatch::new(initial, layout))
+                (grant, Some(linux::PendingWatch::new(initial, layout)))
             } else {
-                None
+                (linux::current_grant(&self.store, host, caller)?, None)
             };
             let handle = live.native_sources.driver()?;
             let (registered, created) = grant.with_authority(|| {
@@ -222,15 +222,7 @@ mod linux {
             }
         }
 
-        pub(super) fn supported(
-            &self,
-            store: &SessionStore,
-            host: &AgentListHost,
-            grant: &FileWatchGrant,
-        ) -> bool {
-            let Ok(_layout) = hold_layout(store, host) else {
-                return false;
-            };
+        pub(super) fn supported(&self, grant: &FileWatchGrant) -> bool {
             if self.kernel.get().is_some() {
                 return true;
             }
@@ -260,7 +252,12 @@ mod linux {
                 let host = host.clone();
                 let pending = match pending {
                     Some(pending) => pending,
-                    None => PendingWatch::new(None, hold_layout(&store, &host)?),
+                    None => PendingWatch::new(
+                        None,
+                        host.with_file_layout(|binding, root| {
+                            store.hold_native_sandbox_layout(binding, root)
+                        })?,
+                    ),
                 };
                 let task = match job.condition {
                     SourceCondition::Changes(_) => {
@@ -342,11 +339,19 @@ mod linux {
         }
     }
 
-    pub(super) fn hold_layout(
+    pub(super) fn prepare_watch(
         store: &SessionStore,
+        live: &LiveOwner,
         host: &AgentListHost,
-    ) -> Result<SandboxLayoutUse> {
-        host.with_file_layout(|binding, root| store.hold_native_sandbox_layout(binding, root))
+        caller: &PrincipalId,
+        parent: Option<&str>,
+    ) -> Result<(FileWatchGrant, SandboxLayoutUse)> {
+        let epoch = live.owner.bound_peer_scope().4;
+        let (layout, access) = host.with_file_layout(|binding, root| {
+            store.hold_file_source_layout(caller, binding, epoch, parent, root)
+        })?;
+        let grant = host.file_watch_grant(caller, &access, store.source_state_directory()?)?;
+        Ok((grant, layout))
     }
 
     pub(super) fn current_grant(
@@ -380,6 +385,28 @@ mod linux {
         }
     }
 
+    // Losing the original writer must drop the local watcher, not hold the
+    // layout while retrying a settlement this driver can no longer publish.
+    async fn retire_failed(
+        store: &SessionStore,
+        host: &AgentListHost,
+        caller: &PrincipalId,
+        reference: &str,
+        binding: &[u8; 32],
+    ) -> bool {
+        let origin = host.binding().canonical_ref();
+        match host
+            .with_file_owner(|| store.fail_file_source_job(caller, origin, reference, binding))
+        {
+            Ok(()) => {
+                let _ = host.notify_file_events().await;
+                true
+            }
+            Err(Error::Denied(_) | Error::Conflict(_)) => true,
+            Err(_) => false,
+        }
+    }
+
     enum FileProgress {
         Waiting(AsyncFd<std::fs::File>),
         Settled,
@@ -405,10 +432,7 @@ mod linux {
             // Periodic reconciliation also releases cancelled Jobs and recovers from
             // resource pressure, mount changes or dropped filesystem notifications.
             let attempt = (|| -> Result<FileProgress> {
-                let Some(current) = store.source_job_get(&caller, origin, &job.job_ref)? else {
-                    return Ok(FileProgress::Stop);
-                };
-                if current.state != aw_store::SourceJobState::Waiting {
+                if !store.file_source_waiting(&caller, origin, &job.job_ref, &binding)? {
                     return Ok(FileProgress::Stop);
                 }
                 let grant = current_grant(&store, &host, &caller)?;
@@ -438,13 +462,7 @@ mod linux {
                     return
                 }
                 Err(err) if permanent(&err) => {
-                    if host
-                        .with_file_owner(|| {
-                            store.fail_file_source_job(&caller, origin, &job.job_ref, &binding)
-                        })
-                        .is_ok()
-                    {
-                        let _ = host.notify_file_events().await;
+                    if retire_failed(&store, &host, &caller, &job.job_ref, &binding).await {
                         return;
                     }
                     tokio::time::sleep(Duration::from_secs(5)).await;

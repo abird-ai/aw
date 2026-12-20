@@ -115,7 +115,7 @@ For a required question, **Send answer** releases the waiting call. The next mod
 
 ## Approve a native file write
 
-On a private Linux web owner with SQLite, add `--web-approve-write` at launch and grant the tools the application needs. For a paired owner restricted to text writes, use `aw agent --web-serve --server-control --server-control-turns --web-allow-tools --tools-mode workspace --tools-allow write --web-approve-write` with the usual provider and Session options.
+On a private Linux web owner with SQLite, add `--web-approve-write` at launch and grant the tools the application needs. For a paired owner restricted to text writes, use `aw agent --web-serve --server-control --server-control-turns --web-allow-tools --tools-mode rw --tools-allow write --web-approve-write` with the usual provider and Session options.
 
 Chat and Review show the original workspace root, relative path and complete proposed replacement text before the native `write` starts. Select **Show escaped text** to inspect line endings and whitespace. If the call specifies create-only or an expected SHA-256 for the existing contents, the card shows that condition. **Approve once** releases just this proposal. **Decline** ends this Turn before the write starts. The proposal can wait for up to five minutes, bounded by the remaining Turn time and paired browser session lifetime. Reloading the tab or losing the decision response lets you check the original receipt. A consumed receipt records permission. The Turn's tool result records what happened on disk. After owner restart, an authorized client can inspect the outcome using the original request ID, call ID and proposal digest. The browser tab retains these identifiers for its original web origin.
 

@@ -10,6 +10,7 @@ pub use aw_process::{
     ContainmentRequirement, OutputPageError, OutputStream, ProcessOutputPage, ProcessSnapshot,
     StreamSnapshot, CAPTURE_HEAD, CAPTURE_TAIL, MAX_PROCESS_PAGE_BYTES,
 };
+use aw_process::{OutputSink, SinkError};
 use aw_tools::{
     execution_stop::{
         ExecutionEventSink, StopEvidence, StopReason as ProcessStopReason, StopRecord,
@@ -475,96 +476,64 @@ impl HostTaskOperations for BoundProcessTaskHost<'_> {
     }
 }
 
-enum RetainedSinkKind {
-    Legacy(Arc<Mutex<BoundedFileSpool>>),
-    Job(OutputWriter),
+/// Choose the pipe sink at spawn. Only a host spool needs an explicit
+/// reader lease; a Job writer already owns its output generation.
+struct HostSpoolSink {
+    spool: Arc<Mutex<BoundedFileSpool>>,
+    _reader_lease: SpoolWriterLease,
 }
 
-struct RetainedSink {
-    inner: RetainedSinkKind,
-    // The shared SpoolWriters gate remains an AW storage concern. Holding this
-    // lease through the shared sink worker keeps legacy spool readiness tied to
-    // the actual pipe-reader lifetime without teaching aw-process about spools.
-    _reader_lease: Option<SpoolWriterLease>,
-}
-
-impl RetainedSink {
-    fn legacy(spool: Arc<Mutex<BoundedFileSpool>>, lease: SpoolWriterLease) -> Self {
-        Self {
-            inner: RetainedSinkKind::Legacy(spool),
-            _reader_lease: Some(lease),
-        }
-    }
-
-    fn job(writer: OutputWriter) -> Self {
-        Self {
-            inner: RetainedSinkKind::Job(writer),
-            _reader_lease: None,
-        }
+impl HostSpoolSink {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BoundedFileSpool> {
+        self.spool.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
-impl aw_process::OutputSink for RetainedSink {
-    fn discard_if_full(&mut self, seen: u64) -> Result<bool, aw_process::SinkError> {
-        match &self.inner {
-            RetainedSinkKind::Legacy(spool) => spool
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .discard_if_full(seen)
-                .map_err(|_| aw_process::SinkError),
-            RetainedSinkKind::Job(writer) => writer
-                .discard_if_full(seen)
-                .map_err(|_| aw_process::SinkError),
-        }
+impl OutputSink for HostSpoolSink {
+    fn discard_if_full(&mut self, seen: u64) -> Result<bool, SinkError> {
+        self.lock().discard_if_full(seen).map_err(|_| SinkError)
     }
 
-    fn append(&mut self, bytes: &[u8]) -> Result<usize, aw_process::SinkError> {
-        match &self.inner {
-            RetainedSinkKind::Legacy(spool) => spool
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .append(bytes)
-                .map_err(|_| aw_process::SinkError),
-            RetainedSinkKind::Job(writer) => {
-                writer.append(bytes).map_err(|_| aw_process::SinkError)
-            }
-        }
+    fn append(&mut self, bytes: &[u8]) -> Result<usize, SinkError> {
+        self.lock().append(bytes).map_err(|_| SinkError)
     }
 
-    fn observe_after_failure(&mut self, seen: u64) -> Result<(), aw_process::SinkError> {
-        match &self.inner {
-            RetainedSinkKind::Legacy(spool) => spool
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .observe_after_failure(seen)
-                .map_err(|_| aw_process::SinkError),
-            RetainedSinkKind::Job(writer) => writer
-                .observe_after_failure(seen)
-                .map_err(|_| aw_process::SinkError),
-        }
+    fn observe_after_failure(&mut self, seen: u64) -> Result<(), SinkError> {
+        self.lock()
+            .observe_after_failure(seen)
+            .map_err(|_| SinkError)
     }
 
     fn mark_failed(&mut self) {
-        match &self.inner {
-            RetainedSinkKind::Legacy(spool) => spool
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .mark_writer_failed(),
-            RetainedSinkKind::Job(writer) => {
-                let _ = writer.mark_failed();
-            }
-        }
+        self.lock().mark_writer_failed();
     }
 
-    fn finish(&mut self) -> Result<(), aw_process::SinkError> {
-        match &self.inner {
-            RetainedSinkKind::Legacy(spool) => spool
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .finish_writer()
-                .map_err(|_| aw_process::SinkError),
-            RetainedSinkKind::Job(writer) => writer.finish().map_err(|_| aw_process::SinkError),
-        }
+    fn finish(&mut self) -> Result<(), SinkError> {
+        self.lock().finish_writer().map_err(|_| SinkError)
+    }
+}
+
+struct JobSink(OutputWriter);
+
+impl OutputSink for JobSink {
+    fn discard_if_full(&mut self, seen: u64) -> Result<bool, SinkError> {
+        self.0.discard_if_full(seen).map_err(|_| SinkError)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<usize, SinkError> {
+        self.0.append(bytes).map_err(|_| SinkError)
+    }
+
+    fn observe_after_failure(&mut self, seen: u64) -> Result<(), SinkError> {
+        self.0.observe_after_failure(seen).map_err(|_| SinkError)
+    }
+
+    fn mark_failed(&mut self) {
+        let _ = self.0.mark_failed();
+    }
+
+    fn finish(&mut self) -> Result<(), SinkError> {
+        self.0.finish().map_err(|_| SinkError)
     }
 }
 
@@ -783,7 +752,7 @@ pub trait SourceJobProcessExecutor: Send + Sync {
 
 enum SpawnOutputTarget {
     None,
-    Legacy(HostSpoolFiles),
+    Host(HostSpoolFiles),
     Job {
         stdout: OutputWriter,
         stderr: OutputWriter,
@@ -792,8 +761,8 @@ enum SpawnOutputTarget {
 
 struct RuntimeOutput {
     spools: Option<ProcessSpoolAccess>,
-    stdout: Option<Box<dyn aw_process::OutputSink>>,
-    stderr: Option<Box<dyn aw_process::OutputSink>>,
+    stdout: Option<Box<dyn OutputSink>>,
+    stderr: Option<Box<dyn OutputSink>>,
 }
 
 fn map_process_error(error: aw_process::Error) -> crate::Error {
@@ -865,6 +834,14 @@ impl<P> PreparedPipeLaunch<P> {
 
     pub(crate) fn containment(&self) -> ContainmentRequirement {
         self.containment
+    }
+
+    /// A refusal consumes the command before the layout can be armed.
+    pub(crate) fn require_supported(self) -> Result<Self, PipeLaunchFailure> {
+        self.containment
+            .require_supported()
+            .map_err(PipeLaunchFailure::from_runtime)?;
+        Ok(self)
     }
 
     /// Transfer additional live authority/capability custody with this launch.
@@ -945,7 +922,7 @@ impl PipeProcess {
         spec: PipeSpec,
         files: HostSpoolFiles,
     ) -> crate::Result<Self> {
-        Self::spawn_inner(spec, SpawnOutputTarget::Legacy(files), None, None).await
+        Self::spawn_inner(spec, SpawnOutputTarget::Host(files), None, None).await
     }
 
     pub async fn spawn_with_job_outputs(
@@ -1221,7 +1198,7 @@ impl PipeProcess {
     // spawn. Only the tiny OutputSink adapter crosses into aw-process.
     fn prepare_outputs(target: SpawnOutputTarget) -> crate::Result<RuntimeOutput> {
         Ok(match target {
-            SpawnOutputTarget::Legacy(files) => {
+            SpawnOutputTarget::Host(files) => {
                 {
                     let _quota_check = files.session_quota.lock().map_err(|_| {
                         crate::Error::Denied(
@@ -1266,14 +1243,20 @@ impl PipeProcess {
                 };
                 RuntimeOutput {
                     spools: Some(access),
-                    stdout: Some(Box::new(RetainedSink::legacy(stdout, out_lease))),
-                    stderr: Some(Box::new(RetainedSink::legacy(stderr, err_lease))),
+                    stdout: Some(Box::new(HostSpoolSink {
+                        spool: stdout,
+                        _reader_lease: out_lease,
+                    })),
+                    stderr: Some(Box::new(HostSpoolSink {
+                        spool: stderr,
+                        _reader_lease: err_lease,
+                    })),
                 }
             }
             SpawnOutputTarget::Job { stdout, stderr } => RuntimeOutput {
                 spools: None,
-                stdout: Some(Box::new(RetainedSink::job(stdout))),
-                stderr: Some(Box::new(RetainedSink::job(stderr))),
+                stdout: Some(Box::new(JobSink(stdout))),
+                stderr: Some(Box::new(JobSink(stderr))),
             },
             SpawnOutputTarget::None => RuntimeOutput {
                 spools: None,
@@ -1331,12 +1314,31 @@ impl PipeProcess {
         cancellation: C,
         deadline: Duration,
     ) -> ProcessReceipt {
+        self.wait_with_stop(
+            async move {
+                cancellation.await;
+                ProcessStopReason::Cancelled
+            },
+            deadline,
+        )
+        .await
+    }
+
+    pub(crate) async fn wait_with_stop(
+        self,
+        stop: impl core::future::Future<Output = ProcessStopReason>,
+        deadline: Duration,
+    ) -> ProcessReceipt {
         let Self {
             process,
             spools,
             binding,
         } = self;
-        ProcessReceipt::from_runtime(process.wait(cancellation, deadline).await, spools, binding)
+        ProcessReceipt::from_runtime(
+            process.wait_with_stop(stop, deadline).await,
+            spools,
+            binding,
+        )
     }
 
     pub(crate) async fn wait_interactive<C: core::future::Future<Output = ()>>(

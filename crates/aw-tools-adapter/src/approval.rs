@@ -61,21 +61,56 @@ pub async fn with_responder<F: Future>(
     RESPONDER.scope(responder, drive).await
 }
 
-pub(crate) struct ReviewedTool {
-    pub(crate) tool: Arc<dyn Tool>,
-    pub(crate) root: PathBuf,
-    pub(crate) router: Arc<crate::operation_router::OperationRouterSlot>,
-    pub(crate) shell: Option<ShellApprovalContext>,
+pub(super) struct ReviewedTool {
+    tool: Arc<dyn Tool>,
+    spec: ToolSpec,
+    root: PathBuf,
+    router: Arc<crate::operation_router::OperationRouterSlot>,
+    shell: Option<ShellApprovalContext>,
 }
 
 impl ReviewedTool {
-    fn require_local(&self, site: &str) -> aw_agent_core::Result<()> {
-        let op = if self.shell.is_some() {
+    pub(super) fn new(
+        tool: Arc<dyn Tool>,
+        root: &Path,
+        router: Arc<crate::operation_router::OperationRouterSlot>,
+        shell: Option<ShellApprovalContext>,
+        catalog: Option<crate::ConfiguredCatalog<'_>>,
+    ) -> aw_agent_core::Result<Self> {
+        let mut spec = tool.spec();
+        if let Some(catalog) = catalog {
+            catalog.apply(Self::operation(shell), &mut spec)?;
+        }
+        if shell.is_some() {
+            spec.parameters["properties"]["interactive"] = serde_json::json!({"const":false});
+            spec.description.push_str(
+                " Each command requires owner approval. Only the submitted stdin is available.",
+            );
+        }
+        Ok(Self {
+            tool,
+            spec,
+            root: root.to_owned(),
+            router,
+            shell,
+        })
+    }
+
+    pub(super) fn declaration(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    fn operation(shell: Option<ShellApprovalContext>) -> aw_tools::OperationId {
+        if shell.is_some() {
             aw_tools::OperationId::Bash
         } else {
             aw_tools::OperationId::Fs(aw_tools::filesystem::schema::Tool::Write)
-        };
-        self.router.require_reviewed_local(op, site)
+        }
+    }
+
+    fn require_local(&self, site: &str) -> aw_agent_core::Result<()> {
+        self.router
+            .require_reviewed_local(Self::operation(self.shell), site)
     }
 }
 
@@ -102,14 +137,7 @@ impl NativeToolApproval for ReviewedTool {
 
 impl Tool for ReviewedTool {
     fn spec(&self) -> ToolSpec {
-        let mut spec = self.tool.spec();
-        if self.shell.is_some() {
-            spec.parameters["properties"]["interactive"] = serde_json::json!({"const":false});
-            spec.description.push_str(
-                " Each command requires owner approval. Only the submitted stdin is available.",
-            );
-        }
-        spec
+        self.spec.clone()
     }
 
     fn is_available(&self) -> bool {

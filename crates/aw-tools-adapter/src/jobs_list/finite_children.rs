@@ -300,7 +300,7 @@ impl JobRuntime {
         let grant = crate::job_host::binding_hash(&ctx.actor, read.binding());
         let observer = ListObserver::children(ctx, read.binding(), grant).map_err(private)?;
         let root = FiniteRoot::lookup(host.clone(), reference).map_err(private)?;
-        let (epoch, router) = self.list_router_slot().capture()?;
+        let (epoch, router) = self.list_router_slot().capture_finite()?;
         let grant = observer.grant;
         let proof = || {
             read.check()?;
@@ -421,7 +421,12 @@ impl JobRuntime {
         }
         let read = self.list_read(ctx, caller).map_err(private_anchor)?;
         let nodes = NodePage::new(self, ctx, page, traversal)?;
-        let (epoch, router) = self.list_router_slot().capture()?;
+        let slot = self.list_router_slot();
+        let (epoch, router) = if target.is_some() {
+            slot.capture()?
+        } else {
+            slot.capture_finite()?
+        };
         let binding = read.binding().clone();
         let caller_grant = caller
             .routed_list_fingerprint(crate::job_host::binding_hash(&ctx.actor, &binding), epoch);

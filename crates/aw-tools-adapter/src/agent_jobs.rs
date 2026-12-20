@@ -165,11 +165,37 @@ pub trait MixedRootDraft: Send {
     ) -> Result<()>;
 }
 
+/// Keep the pin through worker exit. Mutable hosts also supply a short
+/// worker-entry check; it must not reenter the router slot or Tool authority.
+pub struct NativeWorkerAdmission {
+    pub layout: Box<dyn Send>,
+    pub recheck: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
+}
+
+pub(crate) struct RoutedHandoff<A> {
+    pub(crate) slot: Arc<AgentJobRouterSlot>,
+    pub(crate) epoch: u64,
+    pub(crate) router: Arc<dyn AgentJobRouter>,
+    pub(crate) admission: A,
+}
+
+/// One synchronous authorization on the actual spawn lane. The supplied
+/// callback can consume only the original command.
+pub type FiniteProcessLaunch = Box<dyn FnOnce(&mut dyn FnMut()) -> Result<()> + Send>;
+
 /// Trusted custody of an admitted closed-descendant Process. Dropping this
 /// handle is not a release, including after an interrupted spawn await.
 pub trait FiniteProcessLayout: Send {
     /// Commit before handing the Process capability to the launcher.
     fn arm(&mut self) -> Result<()>;
+
+    /// Final synchronous handoff. Hosts with mutable admission can keep
+    /// their writer fence through the one-shot launch.
+    fn arm_with(&mut self, launch: &mut dyn FnMut()) -> Result<()> {
+        self.arm()?;
+        launch();
+        Ok(())
+    }
 
     fn settle(
         self: Box<Self>,
@@ -193,6 +219,19 @@ pub trait AgentJobRouter: Send + Sync {
         ))
     }
 
+    /// A mutable host must capture the original authority with the pin.
+    /// The default is for static layout grants only.
+    fn prepare_native_tool_worker(
+        &self,
+        ctx: &ToolContext,
+        tool_root: &std::path::Path,
+    ) -> Result<NativeWorkerAdmission> {
+        Ok(NativeWorkerAdmission {
+            layout: self.hold_native_tool_layout(ctx, tool_root)?,
+            recheck: None,
+        })
+    }
+
     /// Pin the configured root against the original finite Job's layout.
     /// The guard follows the worker even if the runner stops awaiting it.
     fn hold_native_finite_layout(
@@ -204,6 +243,30 @@ pub trait AgentJobRouter: Send + Sync {
         Err(Error::Denied(
             "routed finite Job layout custody unavailable",
         ))
+    }
+
+    /// A static layout grant needs only its pin. Mutable admission must
+    /// capture the original authority here, not reacquire a new grant later.
+    fn prepare_finite_native_worker(
+        &self,
+        owner: &FiniteExposureOwner,
+        job: &str,
+        tool_root: &std::path::Path,
+    ) -> Result<NativeWorkerAdmission> {
+        Ok(NativeWorkerAdmission {
+            layout: self.hold_native_finite_layout(owner, job, tool_root)?,
+            recheck: None,
+        })
+    }
+
+    /// Capture the original local Process authority before queueing and
+    /// recheck it when the spawn lane supplies its one-shot launch.
+    fn prepare_finite_process_launch(
+        &self,
+        _owner: &FiniteExposureOwner,
+        _job: &str,
+    ) -> Result<FiniteProcessLaunch> {
+        Err(Error::Denied("routed Process launch authority unavailable"))
     }
 
     /// Closed policy requires custody from the original route. A router
@@ -508,6 +571,7 @@ pub trait AgentJobRouter: Send + Sync {
 #[derive(Default)]
 pub struct AgentJobRouterSlot {
     inner: RwLock<RouterRegistration>,
+    finite_only: bool,
 }
 
 #[derive(Default)]
@@ -543,11 +607,24 @@ impl std::fmt::Debug for AgentJobRouterSlot {
             .unwrap_or(true);
         f.debug_struct("AgentJobRouterSlot")
             .field("installed", &installed)
+            .field("finite_only", &self.finite_only)
             .finish()
     }
 }
 
 impl AgentJobRouterSlot {
+    /// Retain native layout and local finite Job custody without routing
+    /// Agent/Turn requests, foreign Jobs or wakes. Replacement keeps this limit.
+    pub fn finite_only(router: Arc<dyn AgentJobRouter>) -> Self {
+        Self {
+            inner: RwLock::new(RouterRegistration {
+                epoch: 1,
+                current: Some(router),
+            }),
+            finite_only: true,
+        }
+    }
+
     pub fn replace(&self, router: Arc<dyn AgentJobRouter>) -> Result<()> {
         self.install(Some(router))
     }
@@ -571,24 +648,32 @@ impl AgentJobRouterSlot {
         Ok(())
     }
 
+    fn registration(&self) -> Result<std::sync::RwLockReadGuard<'_, RouterRegistration>> {
+        self.inner
+            .read()
+            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))
+    }
+
+    /// Whether Agent/Turn routing is enabled, not just local finite custody.
     pub fn is_installed(&self) -> Result<bool> {
-        Ok(self.current()?.is_some())
+        Ok(!self.finite_only && self.registration()?.current.is_some())
     }
 
     pub(crate) fn capture(&self) -> Result<(u64, Option<Arc<dyn AgentJobRouter>>)> {
-        let state = self
-            .inner
-            .read()
-            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
+        if self.finite_only {
+            return Ok((self.registration()?.epoch, None));
+        }
+        self.capture_finite()
+    }
+
+    /// Only for native layout, finite publication and same-owner finite proofs.
+    pub(crate) fn capture_finite(&self) -> Result<(u64, Option<Arc<dyn AgentJobRouter>>)> {
+        let state = self.registration()?;
         Ok((state.epoch, state.current.clone()))
     }
 
     pub(crate) fn matches(&self, epoch: u64, router: &Arc<dyn AgentJobRouter>) -> Result<bool> {
-        let state = self
-            .inner
-            .read()
-            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
-        Ok(state.matches(epoch, router))
+        Ok(self.registration()?.matches(epoch, router))
     }
 
     pub(crate) fn hold_native_tool_layout(
@@ -596,13 +681,23 @@ impl AgentJobRouterSlot {
         ctx: &ToolContext,
         tool_root: Option<&std::path::Path>,
     ) -> Result<Option<Box<dyn Send>>> {
-        let (epoch, router) = self.capture()?;
+        self.with_native_tool_root(tool_root, |_, router, path| {
+            router.hold_native_tool_layout(ctx, path)
+        })
+    }
+
+    pub(crate) fn with_native_tool_root<T>(
+        &self,
+        tool_root: Option<&std::path::Path>,
+        apply: impl FnOnce(u64, &Arc<dyn AgentJobRouter>, &std::path::Path) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let (epoch, router) = self.capture_finite()?;
         match router {
             Some(router) => self.with_registration(epoch, &router, || {
                 let tool_root = tool_root.ok_or(Error::Denied(
                     "routed native Tool requires a configured root",
                 ))?;
-                router.hold_native_tool_layout(ctx, tool_root).map(Some)
+                apply(epoch, &router, tool_root).map(Some)
             }),
             None if epoch == 0 => Ok(None),
             None => Err(Error::Denied("native Tool layout owner was removed")),
@@ -617,10 +712,7 @@ impl AgentJobRouterSlot {
         router: &Arc<dyn AgentJobRouter>,
         apply: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let state = self
-            .inner
-            .read()
-            .map_err(|_| Error::Protocol("Agent Job router slot poisoned"))?;
+        let state = self.registration()?;
         state.check(epoch, router)?;
         apply()
     }

@@ -1,6 +1,10 @@
 //! Typed finite Job reads through the original runtime and output owner.
 
-use crate::{job_host::JobHost, job_runtime::JobRuntime, Error, Result};
+use crate::{
+    job_host::JobHost,
+    job_runtime::{JobReadGrant, JobRuntime},
+    Error, Result,
+};
 use aw_agent_core::{ToolContext, ToolOutput};
 use aw_control::{ReadStreamRequest, StreamEncoding, StreamPage, StreamReadPage};
 use aw_tools::{
@@ -214,14 +218,16 @@ impl JobRuntime {
         request: FiniteJobRead<'_>,
     ) -> Result<ToolOutput> {
         let host = self.host_for(ctx)?;
-        self.read_finite_with_host(ctx, &host, request).await
+        let grant = self.read_grant(ctx, &host)?;
+        self.read_finite_with_host(ctx, &host, grant, request).await
     }
 
-    // The model adapter captures this host before awaiting Agent-history routing.
+    // Preserve both the host and the grant captured before Agent-history routing.
     pub(crate) async fn read_finite_with_host(
         &self,
         ctx: &ToolContext,
         host: &Arc<JobHost>,
+        grant: JobReadGrant<'_>,
         request: FiniteJobRead<'_>,
     ) -> Result<ToolOutput> {
         let FiniteJobRead {
@@ -232,10 +238,7 @@ impl JobRuntime {
             encoding,
             wait_ms,
         } = request;
-        if reference.is_empty() || reference.len() > 2048 || reference.chars().any(char::is_control)
-        {
-            return Err(Error::Denied("invalid execution ref"));
-        }
+        crate::jobs_tools::job_reference(reference)?;
         let profile = self.job_profile();
         let limit = profile
             .resolve_read_page(limit)
@@ -256,7 +259,7 @@ impl JobRuntime {
         )
         .expect("validated ToolContext result budget is non-zero");
         let (id, node) = host.resolve_job_ref(reference)?;
-        let read = self.payload_read(ctx, host, &id)?;
+        let read = grant.into_finite(&id)?;
         let kind = host
             .manager()
             .finite_kind(&id)

@@ -377,8 +377,7 @@ impl aw_host::service::InputRuntime for agent_jobs::Router {
         store: &SessionStore,
         caller: &PrincipalId,
     ) -> Option<Arc<dyn aw_host::service::execution::FiniteJobsRuntime>> {
-        self.supports_host_finite_jobs(store, caller)
-            .then_some(self)
+        self.matches_owner(store, caller).then_some(self)
     }
 
     fn source_runtime(&self) -> Option<&dyn aw_host::service::sources::SourceRuntime> {
@@ -767,7 +766,7 @@ impl HostAgentActivation {
         )
     }
 
-    fn configure_legacy(
+    fn configure_ambient(
         &self,
         builder: aw_agent_core::AgentBuilder,
         mut tools: aw_tools_adapter::LocalToolOptions,
@@ -775,10 +774,14 @@ impl HostAgentActivation {
         // The child's exact-actor facade must never retarget its parent's runtime.
         let jobs_enabled = tools.agent_jobs.is_installed()?;
         let events_enabled = tools.events.is_installed()?;
-        tools.agent_jobs = Default::default();
         tools.events = Default::default();
         if jobs_enabled {
+            tools.agent_jobs = Default::default();
             tools.agent_jobs.replace(self.router.clone())?;
+        } else {
+            tools.agent_jobs = Arc::new(
+                aw_tools_adapter::agent_jobs::AgentJobRouterSlot::finite_only(self.router.clone()),
+            );
         }
         if events_enabled {
             tools.events.replace(self.router.clone())?;
@@ -840,8 +843,7 @@ impl HostAgentActivation {
         wake: StartupWake<'_>,
     ) -> Result<Option<BoundAgentDriver>> {
         let binding = self.binding_for(canonical_ref)?;
-        let native_source = self.uses_native_source();
-        if native_source && self.mcp_tools.is_some() {
+        if self.uses_native_source() && self.mcp_tools.is_some() {
             return Err(Error::Denied(
                 "native source execution cannot install external MCP tools",
             ));
@@ -857,111 +859,96 @@ impl HostAgentActivation {
             binding.session_id.clone(),
             binding.branch_id.clone(),
         )?;
-        // Ordinary activation must still pass its source-free Store
-        // gate before ambient tools are configured. The explicit native
-        // route instead builds from read-only immutable Session metadata,
-        // then activates its exact journal under the actual live policy.
-        if !native_source && source_open.is_some() {
-            return Err(Error::Denied(
-                "explicit source opening requires a native host",
-            ));
-        }
-        let legacy = if native_source {
-            // This driver does not attest a selected native source composition.
-            // Refuse before any explicit admission opening, never fall back.
+        let prepare = |session: SessionBinding| {
+            let mut options = self.options.clone();
+            options.system_prompt = session.system_prompt;
+            let mut tools = self.tools.clone();
+            tools.root = session.tool_root;
+            (
+                Agent::builder_from_selection(self.selection.clone(), options),
+                tools,
+            )
+        };
+        let start = |agent, owner, jobs, creation_ceiling| {
+            let close = Arc::new(RootAgentClose::new(
+                self.store.clone(),
+                self.actor.clone(),
+                canonical_ref.to_owned(),
+                owner,
+                jobs,
+                self.router.clone(),
+            )?);
+            driver::activate(agent, self.selection.clone(), close, wake, creation_ceiling)
+        };
+
+        // Build the exact native route before opening admission. A failure
+        // here must never fall through to ambient tool configuration.
+        #[cfg(feature = "workspace")]
+        if let Some(host) = &self.source_host {
             self.store.check_current_harness(
                 &self.actor,
                 &binding.session_id,
                 &binding.branch_id,
                 None,
             )?;
-            None
-        } else {
-            Some(
-                self.store
-                    .activate(&self.actor, &binding.session_id, &binding.branch_id)?,
-            )
-        };
-        let session = match &legacy {
-            Some((view, _)) => view.session.clone(),
-            None => self.store.session(&self.actor, &binding.session_id)?,
-        };
-        let mut options = self.options.clone();
-        options.system_prompt = session.binding.system_prompt.clone();
-        let mut tools = self.tools.clone();
-        tools.root = session.binding.tool_root.clone();
-        let builder = Agent::builder_from_selection(self.selection.clone(), options);
-        let ceiling = builder.tool_policy_snapshot();
-        #[cfg(feature = "workspace")]
-        let (mut agent, job_runtime, source) = match &self.source_host {
-            Some(host) => {
-                let (agent, source) = host.build_execution(
-                    &self.store,
-                    self.actor.clone(),
-                    execution.clone(),
-                    builder,
-                    &tools,
-                )?;
-                if let Some((manager, rev)) = source_open {
-                    self.store.agent_open_with_source(manager, rev, &source)?;
-                }
-                (agent, None, Some(source))
-            }
-            None => {
-                let configured = self.configure_legacy(builder, tools)?;
-                (configured.builder.build()?, configured.job_runtime, None)
-            }
-        };
-        #[cfg(not(feature = "workspace"))]
-        let (mut agent, job_runtime, source): (_, _, Option<aw_store::SandboxExecution>) = {
-            let configured = self.configure_legacy(builder, tools)?;
-            (configured.builder.build()?, configured.job_runtime, None)
-        };
-        let (view, journal) = match source.as_ref() {
-            Some(source) => self.store.activate_with_source(source)?,
-            None => legacy.ok_or(Error::Storage("legacy Agent activation missing"))?,
-        };
-        agent.load_history(view.history, Some(Arc::new(journal)))?;
-        agent.bind_execution_owner(execution)?;
-        let creation_ceiling = (!native_source).then(|| {
-            creation_harness::CreationCeiling::new(&ceiling, agent.options().max_output_bytes)
-        });
-        if !native_source {
-            if let Some(tools) = &self.mcp_tools {
-                tools.install(&mut agent)?;
-            }
-            install_creation_harness(
+            let session = self.store.session(&self.actor, &binding.session_id)?;
+            let (builder, tools) = prepare(session.binding);
+            let (mut agent, source) = host.build_execution(
                 &self.store,
-                &self.actor,
-                &self.selection,
-                None,
-                &ceiling,
-                &mut agent,
+                self.actor.clone(),
+                execution.clone(),
+                builder,
+                &tools,
             )?;
-        }
-
-        let owner = match source {
-            Some(source) => actor_owner::Service::attach_for_agent_with_source(
+            if let Some((manager, rev)) = source_open {
+                self.store.agent_open_with_source(manager, rev, &source)?;
+            }
+            let (view, journal) = self.store.activate_with_source(&source)?;
+            agent.load_history(view.history, Some(Arc::new(journal)))?;
+            agent.bind_execution_owner(execution)?;
+            let owner = actor_owner::Service::attach_for_agent_with_source(
                 self.store.clone(),
                 &agent,
                 source,
-            )?,
-            None => actor_owner::Service::attach_for_agent(
-                self.store.clone(),
-                &binding.session_id,
-                &binding.branch_id,
-                &agent,
-            )?,
-        };
-        let close = Arc::new(RootAgentClose::new(
+            )?;
+            return start(agent, owner, None, None);
+        }
+        if source_open.is_some() {
+            return Err(Error::Denied(
+                "explicit source opening requires a native host",
+            ));
+        }
+
+        // Store verifies the branch is source-free before we open a local root.
+        let (view, journal) =
+            self.store
+                .activate(&self.actor, &binding.session_id, &binding.branch_id)?;
+        let (builder, tools) = prepare(view.session.binding);
+        let ceiling = builder.tool_policy_snapshot();
+        let configured = self.configure_ambient(builder, tools)?;
+        let mut agent = configured.builder.build()?;
+        agent.load_history(view.history, Some(Arc::new(journal)))?;
+        agent.bind_execution_owner(execution)?;
+        let creation_ceiling =
+            creation_harness::CreationCeiling::new(&ceiling, agent.options().max_output_bytes);
+        if let Some(tools) = &self.mcp_tools {
+            tools.install(&mut agent)?;
+        }
+        install_creation_harness(
+            &self.store,
+            &self.actor,
+            &self.selection,
+            None,
+            &ceiling,
+            &mut agent,
+        )?;
+        let owner = actor_owner::Service::attach_for_agent(
             self.store.clone(),
-            self.actor.clone(),
-            canonical_ref.to_owned(),
-            owner.clone(),
-            job_runtime,
-            self.router.clone(),
-        )?);
-        driver::activate(agent, self.selection.clone(), close, wake, creation_ceiling)
+            &binding.session_id,
+            &binding.branch_id,
+            &agent,
+        )?;
+        start(agent, owner, configured.job_runtime, Some(creation_ceiling))
     }
 }
 
@@ -2570,12 +2557,33 @@ mod tests {
                 drop(approval);
                 drop(store);
 
-                // No current Process driver or approval. The original
-                // source registry is needed only for the existing
-                // per-effect release owner, not logical no-start.
+                let target = || aw_host::source_process::SourceToolRecoveryTarget {
+                    agent_ref: &reference,
+                    turn_id,
+                    call_id: "source-process-recovery",
+                };
+                let recorded =
+                    |store: &SessionStore, actor: &PrincipalId, sandbox: &str, key: &DriverKey| {
+                        store.sandbox_recover_recorded_process(
+                            actor,
+                            &reference,
+                            turn_id,
+                            target().call_id,
+                            None,
+                            sandbox,
+                            key,
+                        )
+                    };
+                let key = &driver.descriptor().driver;
+                let selected = &sandbox.canonical_ref;
+                // Recorded quiescence is not a substitute for a compatible
+                // Git definition. Logical no-start needs no driver.
+                let store = SessionStore::open(&state).unwrap();
                 let store = if no_start {
-                    SessionStore::open(&state).unwrap()
+                    store
                 } else {
+                    assert!(recorded(&store, &manager, selected, key).is_err());
+                    drop(store);
                     reopen_with_hazard()
                 };
                 let interrupted = store
@@ -2602,11 +2610,6 @@ mod tests {
                 assert!(store
                     .reconcile_native_turn(&manager, &reference, turn_id)
                     .is_err());
-                let target = || aw_host::source_process::SourceToolRecoveryTarget {
-                    agent_ref: &reference,
-                    turn_id,
-                    call_id: "source-process-recovery",
-                };
                 let unavailable = SandboxDriverRegistry::new();
                 if mixed {
                     assert_eq!(
@@ -2672,25 +2675,10 @@ mod tests {
                         b"recovered-process"
                     );
                     // Selection and authority precede both release and replay.
-                    let recorded = |actor: &PrincipalId, sandbox: &str, key: &DriverKey| {
-                        store.sandbox_recover_recorded_process(
-                            actor,
-                            &reference,
-                            turn_id,
-                            target().call_id,
-                            None,
-                            sandbox,
-                            key,
-                        )
-                    };
-                    let key = &driver.descriptor().driver;
-                    let selected = &sandbox.canonical_ref;
-                    assert!(
-                        recorded(&manager, selected, &DriverKey::builtin("other").unwrap())
-                            .is_err()
-                    );
-                    assert!(recorded(&manager, &parent_ref, key).is_err());
-                    assert!(recorded(&outsider, selected, key).is_err());
+                    let other = DriverKey::builtin("other").unwrap();
+                    assert!(recorded(&store, &manager, selected, &other).is_err());
+                    assert!(recorded(&store, &manager, &parent_ref, key).is_err());
+                    assert!(recorded(&store, &outsider, selected, key).is_err());
                     // The Run stays held until per-effect release.
                     assert!(store
                         .reconcile_source_turn(&manager, &reference, turn_id)
@@ -2707,10 +2695,10 @@ mod tests {
                         current
                     );
                     assert_eq!(
-                        recorded(&manager, selected, key).unwrap(),
+                        recorded(&store, &manager, selected, key).unwrap(),
                         aw_store::SandboxEffectOutcome::Settled
                     );
-                    assert!(recorded(&outsider, selected, key).is_err());
+                    assert!(recorded(&store, &outsider, selected, key).is_err());
                     assert_eq!(
                         store
                             .actor_queue_fact(&owner, &session, request_id)
