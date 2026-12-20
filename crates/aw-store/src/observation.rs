@@ -9,6 +9,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 mod activity;
+use activity::queue_visible;
 
 pub const MAX_OBSERVATION_WAIT_MS: u64 = 30_000;
 pub const OBSERVATION_CURSOR_BYTES: usize = 199;
@@ -198,7 +199,6 @@ pub fn finite_job_snapshot(
 struct Disclosure {
     node: Option<String>,
     harness_generation: Option<[u8; 32]>,
-    active_turn_generation: Option<[u8; 32]>,
     file_binding: Option<[u8; 32]>,
     inherited_generation: Option<[u8; 32]>,
 }
@@ -258,22 +258,38 @@ pub(crate) fn agent_with_activity_in(
 ) -> Result<(
     AgentSnapshot,
     Option<aw_control::AgentJobActivity>,
-    Option<[u8; 32]>,
+    Option<String>,
 )> {
     use agent_host::ActiveTurn;
     let (agent, active) = agent_host::exact_snapshot_in(connection, caller, agent_ref, authority)?;
-    let active_turn_generation = match active {
+    let node = match active {
         ActiveTurn::Idle => None,
         ActiveTurn::Hidden => return Ok((agent, None, None)),
-        ActiveTurn::Visible { node } => Some(context::observation_generation(
-            connection,
-            caller,
-            &authority.session,
-            Some(&node),
-        )?),
+        ActiveTurn::Visible { node } => Some(node),
     };
     let activity = activity::agent_activity_in(connection, caller, authority, agent.lifecycle)?;
-    Ok((agent, activity, active_turn_generation))
+    Ok((agent, activity, node))
+}
+
+/// Recheck the exact fields carried by a captured Agent or Turn, not a newly
+/// projected status or the current active Turn. Never load a result payload.
+pub(crate) fn require_job_fields_in(
+    c: &rusqlite::Connection,
+    caller: &PrincipalId,
+    authority: &turn_observation::ReadAuthority,
+    visible_turn: Option<u64>,
+    includes_work: bool,
+) -> Result<Option<turn_observation::TurnMetadata>> {
+    let turn = visible_turn
+        .map(|turn| {
+            turn_observation::metadata_in(c, caller, authority, turn)?
+                .ok_or(Error::Denied("original visible Turn unavailable"))
+        })
+        .transpose()?;
+    if includes_work && !queue_visible(c, caller, &authority.session)? {
+        return Err(Error::Denied("original Agent activity unavailable"));
+    }
+    Ok(turn)
 }
 
 // One authorized projection for compact native status and versioned reads.
@@ -328,7 +344,7 @@ fn agent_or_turn_in(
             )
         }
         None => {
-            let (agent, activity, active_turn_generation) =
+            let (agent, activity, node) =
                 agent_with_activity_in(connection, caller, agent_ref, authority)?;
             let (selected_harness, generation) = crate::harness_binding::job_harness_in(
                 connection, caller, origin_ref, agent_ref, authority, None, false,
@@ -340,8 +356,8 @@ fn agent_or_turn_in(
                     selected_harness,
                 },
                 Disclosure {
+                    node,
                     harness_generation: generation,
-                    active_turn_generation,
                     ..Default::default()
                 },
             )
@@ -350,6 +366,100 @@ fn agent_or_turn_in(
 }
 
 impl SessionStore {
+    /// Recheck disclosure of a captured Store Job value for native presentation.
+    /// Its original result, Queue counts and selection are not read again.
+    pub fn require_host_job_view(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        value: &aw_control::JobSnapshotValue,
+    ) -> Result<()> {
+        use aw_control::{JobSnapshotValue, TurnJobActivity};
+
+        self.read_agent_snapshot(|tx| match value {
+            JobSnapshotValue::Agent {
+                agent,
+                activity,
+                selected_harness,
+            } => {
+                let agent_ref = agent.agent_ref.as_str();
+                let authority =
+                    turn_observation::authorize_read_in(tx, caller, origin_ref, agent_ref)?;
+                require_job_fields_in(
+                    tx,
+                    caller,
+                    &authority,
+                    agent.active_turn.map(|id| id.get()),
+                    activity.is_some(),
+                )?;
+                crate::harness_binding::require_job_harness_view_in(
+                    tx,
+                    caller,
+                    origin_ref,
+                    agent_ref,
+                    selected_harness,
+                )
+            }
+            JobSnapshotValue::Turn {
+                job,
+                activity,
+                admitted_harness,
+            } => {
+                let agent_ref = job.execution_ref.agent_ref();
+                let turn_id = job.execution_ref.turn_id();
+                let authority =
+                    turn_observation::authorize_read_in(tx, caller, origin_ref, agent_ref)?;
+                let turn = require_job_fields_in(
+                    tx,
+                    caller,
+                    &authority,
+                    job.observation.as_ref().map(|_| turn_id),
+                    matches!(
+                        activity,
+                        Some(TurnJobActivity::Waiting | TurnJobActivity::Cancelling)
+                    ),
+                )?;
+                if job
+                    .observation
+                    .as_ref()
+                    .is_some_and(|observation| observation.result.is_some())
+                    && !turn.is_some_and(|metadata| metadata.has_result)
+                {
+                    return Err(Error::Denied("original Turn result unavailable"));
+                }
+                if let (None, Some(TurnJobActivity::Settled { outcome })) =
+                    (&job.observation, activity)
+                {
+                    let inherited = crate::history_owner::inherited_outcome_in(
+                        tx,
+                        caller,
+                        &authority.session,
+                        &authority.branch,
+                        turn_id,
+                    )?;
+                    if !inherited
+                        .is_some_and(|(current, _)| activity::settled_outcome(current) == *outcome)
+                    {
+                        return Err(Error::Denied("original inherited outcome unavailable"));
+                    }
+                }
+                crate::harness_binding::require_job_harness_view_in(
+                    tx,
+                    caller,
+                    origin_ref,
+                    agent_ref,
+                    admitted_harness,
+                )
+            }
+            JobSnapshotValue::Source { job } => {
+                host_operation::sources::require_source_job_view_in(tx, caller, origin_ref, job)
+            }
+            JobSnapshotValue::Finite { .. } => Err(Error::Unavailable(
+                "finite Job requires its original manager",
+            )),
+        })
+    }
+
     /// Agent or Turn metadata under the caller's origin, target and source
     /// gates. The Agent revision is not a snapshot version or disclosure grant.
     pub fn agent_job_status(
@@ -417,18 +527,20 @@ impl SessionStore {
         canonical_ref: &str,
         after: Option<&str>,
     ) -> Result<ObservationOutcome> {
-        let source = canonical_ref
-            .contains("/j:")
-            .then(|| {
+        enum Target {
+            Source(aw_control::SourceJobRef),
+            AgentOrTurn(String, Option<u64>),
+        }
+        let target = if canonical_ref.contains("/j:") {
+            Target::Source(
                 aw_control::SourceJobRef::new(canonical_ref)
-                    .map_err(|_| Error::Protocol("invalid durable source job ref"))
-            })
-            .transpose()?;
-        let parent = source
-            .as_ref()
-            .map_or(canonical_ref, |r| r.parent_turn_ref());
-        let (agent_ref, turn_id) =
-            host_operation::canonical_target(parent, parent.contains("/t:"))?;
+                    .map_err(|_| Error::Protocol("invalid durable source job ref"))?,
+            )
+        } else {
+            let (agent, turn) =
+                host_operation::canonical_target(canonical_ref, canonical_ref.contains("/t:"))?;
+            Target::AgentOrTurn(agent, turn)
+        };
         let mut connection = self.connection()?;
         let transaction = db(connection.transaction())?;
         let ObservationCaller {
@@ -451,14 +563,10 @@ impl SessionStore {
                 return Err(Error::Denied("outside selected child observation"));
             }
         }
-        let authority =
-            turn_observation::authorize_read_in(&transaction, caller, origin_ref, &agent_ref)?;
-        let (value, disclosure) = match (source, turn_id) {
-            (Some(job_ref), Some(turn)) => {
-                let metadata =
-                    turn_observation::metadata_in(&transaction, caller, &authority, turn)?;
-                let job =
-                    crate::source_job_read_in(&transaction, caller, origin_ref, job_ref.as_str())?;
+        let (authority, value, disclosure) = match target {
+            Target::Source(job_ref) => {
+                let (authority, node, job) =
+                    crate::source_job_snapshot_in(&transaction, caller, origin_ref, &job_ref)?;
                 let source_binding = job.as_ref().and_then(|j| j.source_binding);
                 let observation = job.map(|j| aw_control::SourceJobStatus {
                     kind: match j.condition {
@@ -471,27 +579,36 @@ impl SessionStore {
                     revision: j.version.into(),
                 });
                 (
+                    authority,
                     ObservationValue::Source(aw_control::SourceJobView {
                         job_ref,
                         observation,
                     }),
                     Disclosure {
-                        node: metadata.map(|m| m.disclosure_node),
+                        node: Some(node),
                         file_binding: source_binding,
                         ..Default::default()
                     },
                 )
             }
-            (None, turn) => agent_or_turn_in(
-                &transaction,
-                caller,
-                origin_ref,
-                &agent_ref,
-                &authority,
-                turn.map(|id| (canonical_ref, id)),
-                content,
-            )?,
-            (Some(_), None) => return Err(Error::Protocol("source job requires a parent Turn")),
+            Target::AgentOrTurn(agent_ref, turn) => {
+                let authority = turn_observation::authorize_read_in(
+                    &transaction,
+                    caller,
+                    origin_ref,
+                    &agent_ref,
+                )?;
+                let (value, disclosure) = agent_or_turn_in(
+                    &transaction,
+                    caller,
+                    origin_ref,
+                    &agent_ref,
+                    &authority,
+                    turn.map(|id| (canonical_ref, id)),
+                    content,
+                )?;
+                (authority, value, disclosure)
+            }
         };
         let scope = StoreScope::load(&transaction)?;
         let source_generation = match &value {
@@ -552,12 +669,20 @@ impl SessionStore {
         let snapshot_digest = value_digest(&value)?;
         // Admission/settlement can change the value within this Agent scope. If the visible
         // value is identical, neither a harness nor an active-source regrant revives its version.
-        let field_authority = match disclosure.active_turn_generation {
-            Some(generation) => digest(
-                b"aw-agent-active-turn-authority-v1\0",
-                &(disclosure.harness_generation, generation),
-            )?,
-            None => digest(
+        let field_authority = match (&value, disclosure.node.as_deref()) {
+            (ObservationValue::Agent { .. }, Some(node)) => {
+                let generation = context::observation_generation(
+                    &transaction,
+                    caller,
+                    &authority.session,
+                    Some(node),
+                )?;
+                digest(
+                    b"aw-agent-active-turn-authority-v1\0",
+                    &(disclosure.harness_generation, generation),
+                )?
+            }
+            _ => digest(
                 b"aw-job-harness-authority-v1\0",
                 &disclosure.harness_generation,
             )?,
@@ -951,6 +1076,12 @@ mod tests {
             ObservationValue::Turn { observation: Some(value), .. }
                 if value.status == crate::TurnStatus::Completed
                     && value.result.as_ref().unwrap().answer == "retained answer"));
+        assert_eq!(
+            read(&owner, &registered.job_ref, Some(&stopped_version)).unwrap(),
+            ObservationOutcome::Unchanged {
+                cursor: stopped_version
+            }
+        );
 
         // A status grant must neither select answer bytes nor disclose a digest
         // that could be used to guess the answer. Use two payload projections
@@ -1103,12 +1234,25 @@ mod tests {
         );
         begun.unwrap();
         let (active_version, value) = snapshot(active.unwrap().unwrap());
+        assert_eq!(
+            store.agent_job_status(&owner, &agent, &agent).unwrap().1,
+            value
+        );
         assert!(
             matches!(value, ObservationValue::Agent { agent, .. } if agent.active_turn == Some(2))
         );
         let inspect = || store.agent_get_with_summaries(&owner, &agent).unwrap();
+        let listed = |project| {
+            store
+                .host_agent_list(&owner, &agent, project, None, 16)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.canonical_ref == agent)
+                .unwrap()
+        };
         let running = inspect();
         assert_eq!(running.agent.active_turn, Some(2));
+        assert_eq!(listed(&running.agent.project_ref), running.agent);
         assert_eq!(store.agent_get(&owner, &agent).unwrap(), running.agent);
         assert_eq!(running.work.unwrap().current_turn.get(), 2);
         let (source_cursor, _) = snapshot(read(&owner, &turn_ref, None).unwrap());
@@ -1126,12 +1270,37 @@ mod tests {
             ObservationValue::Agent { agent, activity: None, .. } if agent.active_turn.is_none()));
         let hidden = inspect();
         assert_eq!(hidden.agent.active_turn, None);
+        assert_eq!(listed(&hidden.agent.project_ref), hidden.agent);
+        assert_eq!(
+            store
+                .branch_agent_snapshot(&owner, &session.id, &branch.id)
+                .unwrap(),
+            hidden.agent
+        );
         assert_eq!(
             store.host_agent_get(&owner, &agent, &agent).unwrap(),
             hidden.agent
         );
         assert_eq!(hidden.work, None);
         assert_eq!(hidden.inputs, running.inputs);
+        // A hidden Turn still excludes standalone publication.
+        let types = aw_agent_core::EventTypeRegistry::new();
+        let key = types
+            .register::<serde_json::Value>("fixture", "busy", 1)
+            .unwrap();
+        assert!(matches!(
+            store.prepare_event_publication(
+                &owner,
+                agent.as_str(),
+                aw_control::OperationKey::new("busy").unwrap(),
+                &types,
+                &key,
+                serde_json::Value::Null,
+            ),
+            Err(Error::Denied(
+                "host Event needs control of an idle open Agent"
+            ))
+        ));
         store
             .grant(&source_owner, &source.id, &owner, Some(false))
             .unwrap();

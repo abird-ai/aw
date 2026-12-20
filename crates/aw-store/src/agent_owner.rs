@@ -577,9 +577,12 @@ pub(crate) fn require_open_admission(connection: &Connection, agent: AgentKey<'_
     Ok(())
 }
 
-pub(crate) fn require_future_admission(connection: &Connection, agent: AgentKey<'_>) -> Result<()> {
+pub(crate) fn require_future_admission(
+    connection: &Connection,
+    agent: AgentKey<'_>,
+) -> Result<(String, String)> {
     require_open_admission(connection, agent)?;
-    crate::sandbox_owner::require_execution_in(connection, agent.session)
+    crate::sandbox_owner::admitted_layout_in(connection, agent.session)
 }
 
 fn retire_work_in(

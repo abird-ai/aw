@@ -2,16 +2,17 @@
 //! and restore materialization contracts. No Agent/session is manufactured.
 use super::{
     authorize_project, authorize_project_user, layout, parse_project_ref, parse_sandbox_ref,
-    publish_constructed_in, require_fresh_source_layout_in, require_layout_quiescent_in,
+    publish_checked_constructed_in, require_fresh_source_layout_in, require_layout_quiescent_in,
     snapshot_with_sources,
     source_bindings::{self, VersionedSourceBinding},
-    SandboxLifecycle, SandboxSnapshot,
+    CheckedSourceBindings, SandboxLifecycle, SandboxSnapshot,
 };
 use crate::{
     construction_receipt::{
         self, require_matching_sources, validate_inspected_bindings,
-        validate_materialized_bindings, ConstructionCandidate, ConstructionOperation,
-        ConstructionPreparation, PreparationState, SourceInvocation, SourceRecovery,
+        validate_materialized_bindings, CheckedSourceClaim, ConstructionCandidate,
+        ConstructionOperation, ConstructionPreparation, PreparationState, SourceInvocation,
+        SourceRecovery,
     },
     db, id, label,
     resources::project::authorize_project_create,
@@ -21,11 +22,11 @@ use crate::{
     SourceMutationBarrier, SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{
-    CheckpointPolicy, DriverSchemaPin, ExternalEvidence, PreparedSourceSet, RecoveryInspection,
-    SourceBinding, SourceDriverRegistryReader, SourceOperationKind, SourcePublicationFence,
+    CheckpointPolicy, ExternalEvidence, PreparedSourceSet, RecoveryInspection, SourceBinding,
+    SourceDriverRegistryReader, SourceOperationKind, SourcePublicationFence,
     SourcePublicationProof, SourceSet, SourceSetLimit,
 };
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -52,6 +53,12 @@ struct ParentDerivation {
     reference: String,
     rev: u64,
     bindings: Vec<VersionedSourceBinding>,
+}
+
+impl ParentDerivation {
+    fn validate_retained(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
+        source_bindings::validate_retained_bindings(registry, &self.bindings, None)
+    }
 }
 
 /// Trusted selection. The mutable parent's exact bindings are observed
@@ -115,13 +122,6 @@ impl SandboxCreateSources<'_> {
         }
     }
 
-    fn pin(self, index: usize) -> Result<DriverSchemaPin> {
-        match self {
-            Self::Baseline(set) => set.anchors[index].pin(),
-            Self::Parent(bindings) => bindings[index].binding.pin(),
-        }
-    }
-
     fn validate_inspection(
         self,
         registry: &SourceDriverRegistryReader,
@@ -157,7 +157,6 @@ fn observe_parent(
     c: &Connection,
     project: &str,
     reference: &str,
-    registry: &SourceDriverRegistryReader,
     limit: SourceSetLimit,
 ) -> Result<ParentDerivation> {
     let key = parse_sandbox_ref(reference)?;
@@ -171,7 +170,8 @@ fn observe_parent(
         return Err(Error::Conflict("Sandbox derivation requires open parent"));
     }
     require_layout_quiescent_in(c, &parent)?;
-    let bindings = source_bindings::select_in(c, reference, None, limit, registry)?;
+    parent.require_source_input_in(c)?;
+    let bindings = source_bindings::select_inputs_in(c, reference, None, limit)?;
     // Do not silently omit/recreate ephemeral bindings without destination policy.
     if bindings.is_empty() || bindings.len() != parent.sources.len() {
         return Err(Error::Denied(
@@ -239,10 +239,15 @@ impl SandboxCreateBoundary {
         }
     }
 
-    pub(crate) fn require_compatible(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
-        let input = self.input();
-        for index in 0..input.len() {
-            registry.resolve(&input.pin(index)?)?;
+    pub(crate) fn validate_publish_inputs(
+        &self,
+        registry: &SourceDriverRegistryReader,
+    ) -> Result<()> {
+        if let Some(parent) = &self.parent {
+            return parent.validate_retained(registry);
+        }
+        for anchor in &self.baseline.as_ref().expect("validated baseline").anchors {
+            registry.resolve(&anchor.pin()?)?;
         }
         Ok(())
     }
@@ -338,21 +343,29 @@ impl SandboxCreateBoundary {
 
     fn require_current(
         &self,
-        tx: &Transaction<'_>,
+        tx: &Connection,
         actor: &PrincipalId,
         binding: &SessionBinding,
-        registry: &SourceDriverRegistryReader,
         limit: SourceSetLimit,
         own_preparation: Option<&str>,
     ) -> Result<()> {
         let writer = authorize_project_create(tx, actor, &parse_project_ref(&self.project_ref)?)?;
-        self.require_publishable_in(tx, &writer, registry, limit)?;
+        self.require_publishable_in(tx, &writer, limit)?;
+        self.require_layout_in(tx, binding, own_preparation)
+    }
+
+    fn require_layout_in(
+        &self,
+        c: &Connection,
+        binding: &SessionBinding,
+        own_preparation: Option<&str>,
+    ) -> Result<()> {
         if !self.matches_layout(binding)? {
             return Err(Error::Conflict(
                 "Sandbox construction authority or layout changed",
             ));
         }
-        require_fresh_source_layout_in(tx, &self.project_ref, binding, own_preparation)
+        require_fresh_source_layout_in(c, &self.project_ref, binding, own_preparation)
     }
 
     // Recheck the original inputs, never select a new parent for recovery.
@@ -360,14 +373,12 @@ impl SandboxCreateBoundary {
         &self,
         tx: &Connection,
         writer: &crate::WorkspaceWriterInfo,
-        registry: &SourceDriverRegistryReader,
         limit: SourceSetLimit,
     ) -> Result<()> {
         writer.require_epoch(self.writer_epoch)?;
         limit.admit(self.input().len())?;
         if let Some(parent) = &self.parent {
-            let current =
-                observe_parent(tx, &self.project_ref, &parent.reference, registry, limit)?;
+            let current = observe_parent(tx, &self.project_ref, &parent.reference, limit)?;
             if current != *parent {
                 return Err(Error::Conflict("Sandbox derivation parent changed"));
             }
@@ -476,6 +487,28 @@ fn require_new(
     Ok((creator, project))
 }
 
+#[derive(PartialEq, Eq)]
+struct CreatePreflight {
+    creator: String,
+    scope: StoreScope,
+    writer: crate::WorkspaceWriterInfo,
+    parent: Option<ParentDerivation>,
+    pending: Option<ConstructionPreparation>,
+}
+
+impl CreatePreflight {
+    fn parent(&self) -> Option<&ParentDerivation> {
+        self.parent.as_ref().or_else(|| {
+            self.pending
+                .as_ref()?
+                .sandbox_boundary
+                .as_ref()?
+                .parent
+                .as_ref()
+        })
+    }
+}
+
 /// Original private candidate and complete source custody.
 #[must_use = "retain the original candidate through publication or recovery"]
 pub struct PreparedSandboxCreate<'a> {
@@ -508,32 +541,52 @@ impl<'a> PreparedSandboxCreate<'a> {
         self.receipt.sources.as_ref().expect("validated source set")
     }
 
-    fn require_current_in(&self, tx: &Transaction<'_>) -> Result<SourceDriverRegistryReader> {
+    fn require_current(&self, binding: Option<&SessionBinding>) -> Result<()> {
+        let mut connection = self.store.connection()?;
+        let tx = db(connection.transaction())?;
         construction_receipt::require_unpublished_sources_in(
-            tx,
+            &tx,
             &self.actor,
             &self.receipt,
             &self.barrier,
         )?;
-        self.boundary().authorize(tx, &self.actor, true)?;
+        if let Some(binding) = binding {
+            self.boundary().require_current(
+                &tx,
+                &self.actor,
+                binding,
+                self.store.source_set_limit(),
+                self.layout_preparation(),
+            )?;
+        } else {
+            self.boundary().authorize(&tx, &self.actor, true)?;
+        }
+        db(tx.commit())
+    }
+
+    fn validate_publish_inputs(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
+        self.boundary().validate_publish_inputs(registry)?;
+        self.receipt.require_compatible(registry, None)
+    }
+
+    fn current_registry(
+        &self,
+        binding: Option<&SessionBinding>,
+    ) -> Result<SourceDriverRegistryReader> {
+        self.require_current(binding)?;
         let registry = self.store.inner.source_drivers.reader()?;
-        self.receipt.require_compatible(&registry, None)?;
+        let validation = if binding.is_some() {
+            self.validate_publish_inputs(&registry)
+        } else {
+            self.receipt.require_compatible(&registry, None)
+        };
+        self.require_current(binding)?;
+        validation?;
         Ok(registry)
     }
 
     pub fn revalidate(&self, binding: &SessionBinding) -> Result<()> {
-        let mut connection = self.store.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let registry = self.require_current_in(&tx)?;
-        self.boundary().require_current(
-            &tx,
-            &self.actor,
-            binding,
-            &registry,
-            self.store.source_set_limit(),
-            self.layout_preparation(),
-        )?;
-        db(tx.rollback())
+        self.current_registry(Some(binding)).map(|_| ())
     }
 
     pub fn mark_unknown(self) -> Result<()> {
@@ -545,14 +598,6 @@ impl<'a> PreparedSandboxCreate<'a> {
         )
     }
 
-    fn inspection_registry(&self) -> Result<SourceDriverRegistryReader> {
-        let mut connection = self.store.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let registry = self.require_current_in(&tx)?;
-        db(tx.commit())?;
-        Ok(registry)
-    }
-
     pub fn inspect(
         self,
         inspect: impl FnOnce(
@@ -562,12 +607,18 @@ impl<'a> PreparedSandboxCreate<'a> {
         ) -> Result<Vec<RecoveryInspection<SourceBinding>>>,
     ) -> Result<InspectedSandboxCreate<'a>> {
         let result = (|| {
-            let registry = self.inspection_registry()?;
-            let results = inspect(&registry, self.input(), self.sources())?;
-            let (bindings, evidence) = self.input().validate_inspection(&registry, results)?;
-            self.receipt
-                .require_materializations(&self.inspection_registry()?, &bindings)?;
-            Ok((bindings, evidence))
+            let registry = self.current_registry(None)?;
+            let results = inspect(&registry, self.input(), self.sources());
+            self.require_current(None)?;
+            let validation = (|| {
+                let (bindings, evidence) = self.input().validate_inspection(&registry, results?)?;
+                self.receipt.require_compatible(&registry, None)?;
+                self.receipt
+                    .require_materializations(&registry, &bindings)?;
+                Ok((bindings, evidence))
+            })();
+            self.require_current(None)?;
+            validation
         })();
         match result {
             Ok((bindings, evidence)) => Ok(InspectedSandboxCreate {
@@ -596,7 +647,7 @@ impl<'a> PreparedSandboxCreate<'a> {
             &self.receipt,
             &self.barrier,
             || {
-                let registry = self.inspection_registry()?;
+                let registry = self.current_registry(None)?;
                 reconcile(&registry, self.input(), self.sources())
             },
         )
@@ -624,8 +675,7 @@ impl InspectedSandboxCreate<'_> {
     ) -> Result<SandboxSnapshot> {
         let create = &self.create;
         let result = (|| {
-            create.revalidate(binding)?;
-            let registry = create.inspection_registry()?;
+            let registry = create.current_registry(Some(binding))?;
             let proofs = verify(
                 &registry,
                 create.input(),
@@ -633,6 +683,14 @@ impl InspectedSandboxCreate<'_> {
                 &self.bindings,
                 &self.evidence,
             )?;
+            create.require_current(Some(binding))?;
+            let validation = create.validate_publish_inputs(&registry).and_then(|()| {
+                CheckedSourceBindings::validate(
+                    create.store.source_set_limit(),
+                    &registry,
+                    &self.bindings,
+                )
+            });
             construction_receipt::publish_sources(
                 create.store,
                 &create.actor,
@@ -645,20 +703,17 @@ impl InspectedSandboxCreate<'_> {
                         tx,
                         &create.actor,
                         binding,
-                        &registry,
                         create.store.source_set_limit(),
                         create.layout_preparation(),
                     )?;
                     create.receipt.candidate.require_absent_in(tx)?;
-                    create.receipt.require_compatible(&registry, None)?;
-                    let fresh = publish_constructed_in(
+                    let sources = validation?;
+                    let fresh = publish_checked_constructed_in(
                         tx,
                         &create.actor,
                         (create.sandbox_ref(), create.boundary().parent_ref()),
                         (binding, create.layout_preparation()),
-                        &self.bindings,
-                        &create.store.inner.source_drivers,
-                        create.store.source_set_limit(),
+                        &sources,
                     )?;
                     let snapshot = snapshot_with_sources(tx, &fresh.reference)?;
                     Ok((fresh.reference, snapshot))
@@ -722,47 +777,60 @@ impl SessionStore {
     ) -> Result<Option<SandboxSnapshot>> {
         let actor = caller.actor();
         owner(self)?;
-        self.read_agent_snapshot(|tx| {
-            let (_, project, receipt) = prior(tx, actor, project_ref, from, request_id)?;
+        let observe = |c: &Connection| {
+            let (creator, project, receipt) = prior(c, actor, project_ref, from, request_id)?;
             let Some(applied) = invocation.applied(receipt.as_ref())? else {
-                let writer = workspace_writer::require_workspace_writer(tx, &project.project)?;
+                let writer = workspace_writer::require_workspace_writer(c, &project.project)?;
                 caller.check_writer(project_ref, writer.writer_epoch)?;
-                if let Some(pending) = receipt {
-                    pending.candidate.require_absent_in(tx)?;
+                let mut parent = None;
+                if let Some(pending) = &receipt {
+                    pending.candidate.require_absent_in(c)?;
                     pending
                         .sandbox_boundary
                         .as_ref()
                         .expect("validated by prior")
-                        .require_publishable_in(
-                            tx,
-                            &writer,
-                            &self.inner.source_drivers.reader()?,
-                            self.source_set_limit(),
-                        )?;
+                        .require_publishable_in(c, &writer, self.source_set_limit())?;
                 } else if let Some(reference) = from {
-                    let parent = observe_parent(
-                        tx,
-                        project_ref,
-                        reference,
-                        &self.inner.source_drivers.reader()?,
-                        self.source_set_limit(),
-                    )?;
-                    SandboxCreateSources::Parent(&parent.bindings)
+                    let observed =
+                        observe_parent(c, project_ref, reference, self.source_set_limit())?;
+                    SandboxCreateSources::Parent(&observed.bindings)
                         .mutation_set()?
-                        .require_unleased_in(tx)?;
+                        .require_unleased_in(c)?;
+                    parent = Some(observed);
                 }
-                return Ok(None);
+                return Ok((
+                    None,
+                    Some(CreatePreflight {
+                        creator,
+                        scope: StoreScope::load(c)?,
+                        writer,
+                        parent,
+                        pending: receipt,
+                    }),
+                ));
             };
             let reference = applied
                 .result_ref
                 .as_deref()
                 .ok_or(Error::Storage("published Sandbox result missing"))?;
-            let snapshot = snapshot_with_sources(tx, reference)?;
+            let snapshot = snapshot_with_sources(c, reference)?;
             if snapshot.project_ref != project_ref {
                 return Err(Error::Storage("published Sandbox Project changed"));
             }
-            Ok(Some(snapshot))
-        })
+            Ok((Some(snapshot), None))
+        };
+        let (replay, preflight) = self.read_agent_snapshot(observe)?;
+        if let Some(parent) = preflight.as_ref().and_then(CreatePreflight::parent) {
+            let registry = self.inner.source_drivers.reader()?;
+            let validation = parent.validate_retained(&registry);
+            if self.read_agent_snapshot(observe)?.1 != preflight {
+                return Err(Error::Conflict(
+                    "Sandbox construction changed during preflight",
+                ));
+            }
+            validation?;
+        }
+        Ok(replay)
     }
 
     /// Fresh Project baseline from independently retained immutable versions.
@@ -826,7 +894,7 @@ impl SessionStore {
         review: impl FnOnce(&[VersionedSourceBinding]) -> Result<T>,
     ) -> Result<T> {
         let (_, boundary, _) = self.observe_sandbox_create(
-            actor,
+            actor.into(),
             project_ref,
             binding,
             SandboxCreateFrom::Parent(parent),
@@ -841,7 +909,7 @@ impl SessionStore {
 
     fn observe_sandbox_create(
         &self,
-        actor: &PrincipalId,
+        caller: crate::SourceCaller<'_>,
         project_ref: &str,
         binding: &SessionBinding,
         from: SandboxCreateFrom<'_>,
@@ -853,54 +921,64 @@ impl SessionStore {
             SandboxCreateFrom::Parent(parent) => Some(*parent),
             _ => None,
         };
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (creator, project) = require_new(&tx, actor, project_ref, parent_ref, request_id)?;
-        let writer_epoch =
-            workspace_writer::require_workspace_writer(&tx, &project.project)?.writer_epoch;
-        require_fresh_source_layout_in(&tx, project_ref, binding, None)?;
-        let registry = self.inner.source_drivers.reader()?;
-        let (baseline, parent) = match from {
-            SandboxCreateFrom::Baseline(mut baseline) => {
-                baseline.admit(self.source_set_limit())?;
-                if baseline.anchors.is_empty() {
-                    return Err(Error::Denied(
-                        "effectful Sandbox baseline requires retained sources",
-                    ));
+        let actor = caller.actor();
+        let limit = self.source_set_limit();
+        let (creator, boundary, scope) = self.read_agent_snapshot(|c| {
+            let (creator, project) = require_new(c, actor, project_ref, parent_ref, request_id)?;
+            let writer_epoch =
+                workspace_writer::require_workspace_writer(c, &project.project)?.writer_epoch;
+            caller.check_writer(project_ref, writer_epoch)?;
+            require_fresh_source_layout_in(c, project_ref, binding, None)?;
+            let (baseline, parent) = match from {
+                SandboxCreateFrom::Baseline(mut baseline) => {
+                    baseline.admit(limit)?;
+                    if baseline.anchors.is_empty() {
+                        return Err(Error::Denied(
+                            "effectful Sandbox baseline requires retained sources",
+                        ));
+                    }
+                    baseline
+                        .anchors
+                        .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+                    (Some(baseline), None)
                 }
-                baseline
-                    .anchors
-                    .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-                (Some(baseline), None)
+                SandboxCreateFrom::Parent(reference) => (
+                    None,
+                    Some(observe_parent(c, project_ref, reference, limit)?),
+                ),
+            };
+            if expected_parent_rev
+                .is_some_and(|rev| parent.as_ref().is_none_or(|parent| parent.rev != rev))
+            {
+                return Err(Error::Conflict("approved Sandbox parent revision changed"));
             }
-            SandboxCreateFrom::Parent(reference) => (
-                None,
-                Some(observe_parent(
-                    &tx,
-                    project_ref,
-                    reference,
-                    &registry,
-                    self.source_set_limit(),
-                )?),
-            ),
-        };
-        if expected_parent_rev
-            .is_some_and(|rev| parent.as_ref().is_none_or(|parent| parent.rev != rev))
-        {
-            return Err(Error::Conflict("approved Sandbox parent revision changed"));
-        }
-        let boundary = SandboxCreateBoundary {
-            project_ref: project_ref.to_owned(),
-            writer_epoch,
-            layout_digest: layout(binding)?.digest,
-            baseline,
-            parent,
-            layout_reservation: Some(LayoutReservation::from_binding(binding)?),
-        };
-        boundary.require_compatible(&registry)?;
-        boundary.input().mutation_set()?.require_unleased_in(&tx)?;
-        let scope = StoreScope::load(&tx)?;
-        db(tx.commit())?;
+            Ok((
+                creator,
+                SandboxCreateBoundary {
+                    project_ref: project_ref.to_owned(),
+                    writer_epoch,
+                    layout_digest: layout(binding)?.digest,
+                    baseline,
+                    parent,
+                    layout_reservation: Some(LayoutReservation::from_binding(binding)?),
+                },
+                StoreScope::load(c)?,
+            ))
+        })?;
+        let registry = self.inner.source_drivers.reader()?;
+        let validation = boundary.validate_publish_inputs(&registry);
+        self.read_agent_snapshot(|c| {
+            if StoreScope::load(c)? != scope
+                || require_new(c, actor, project_ref, parent_ref, request_id)?.0 != creator
+            {
+                return Err(Error::Conflict(
+                    "Sandbox construction owner changed before planning",
+                ));
+            }
+            boundary.require_current(c, actor, binding, limit, None)?;
+            boundary.input().mutation_set()?.require_unleased_in(c)
+        })?;
+        validation?;
         Ok((creator, boundary, scope))
     }
 
@@ -921,14 +999,13 @@ impl SessionStore {
             _ => None,
         };
         let (creator, boundary, scope) = self.observe_sandbox_create(
-            actor,
+            caller,
             project_ref,
             binding,
             from,
             request_id,
             expected_parent_rev,
         )?;
-        caller.check_writer(project_ref, boundary.writer_epoch)?;
         let candidate = ConstructionCandidate::Sandbox {
             sandbox: format!("{project_ref}/s:{}", id("sbx")?),
         };
@@ -960,30 +1037,27 @@ impl SessionStore {
             result_ref: None,
             note: None,
         };
+        let boundary = receipt.sandbox_boundary.as_ref().expect("Project boundary");
+        let check = |c: &Connection| {
+            if StoreScope::load(c)? != scope
+                || require_new(c, actor, project_ref, parent_ref, request_id)?.0 != receipt.creator
+            {
+                return Err(Error::Conflict(
+                    "Sandbox construction owner changed during planning",
+                ));
+            }
+            receipt.candidate.require_absent_in(c)?;
+            boundary.require_current(c, actor, binding, self.source_set_limit(), None)
+        };
+        self.read_agent_snapshot(check)?;
+        let compatibility = CheckedSourceClaim::for_sandbox(self, &receipt);
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if StoreScope::load(&tx)? != scope
-            || require_new(&tx, actor, project_ref, parent_ref, request_id)?.0 != receipt.creator
-        {
-            return Err(Error::Conflict(
-                "Sandbox construction owner changed during planning",
-            ));
-        }
-        receipt.candidate.require_absent_in(&tx)?;
-        receipt
-            .sandbox_boundary
-            .as_ref()
-            .expect("Project boundary")
-            .require_current(
-                &tx,
-                actor,
-                binding,
-                &self.inner.source_drivers.reader()?,
-                self.source_set_limit(),
-                None,
-            )?;
-        let barrier = construction_receipt::claim_sources_in(self, &tx, actor, &receipt, &set)?;
+        check(&tx)?;
+        let checked = compatibility?;
+        let barrier = checked.claim_in(&tx, actor, &set)?;
         db(tx.commit())?;
+        drop(checked);
         Ok(PreparedSandboxCreate {
             store: self,
             actor: actor.clone(),
@@ -1029,45 +1103,80 @@ impl SessionStore {
         exact: Option<(SandboxRecoverySelection<'_>, &SessionBinding)>,
     ) -> Result<Option<PreparedSandboxCreate<'_>>> {
         owner(self)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (_, project, receipt) = prior(&tx, actor, project_ref, from, request_id)?;
-        let receipt = receipt.ok_or(Error::Denied("original Sandbox construction unavailable"))?;
+        let read_receipt = |c: &Connection| -> Result<ConstructionPreparation> {
+            let (_, _, receipt) = prior(c, actor, project_ref, from, request_id)?;
+            let receipt =
+                receipt.ok_or(Error::Denied("original Sandbox construction unavailable"))?;
+            let boundary = receipt
+                .sandbox_boundary
+                .as_ref()
+                .ok_or(Error::Storage("Sandbox recovery boundary missing"))?;
+            if let Some((selection, binding)) = exact {
+                if !selection.matches(boundary) || !boundary.matches_layout(binding)? {
+                    return Err(Error::Denied(
+                        "Sandbox approval differs from original source selection or layout",
+                    ));
+                }
+            }
+            Ok(receipt)
+        };
+        let check = |c: &Connection, receipt: &ConstructionPreparation| {
+            if !receipt.state.unresolved() {
+                return Err(Error::Conflict("Sandbox construction is already terminal"));
+            }
+            let boundary = receipt
+                .sandbox_boundary
+                .as_ref()
+                .expect("recovery boundary");
+            let writer =
+                authorize_project_create(c, actor, &parse_project_ref(&boundary.project_ref)?)?;
+            if let SourceRecovery::Publish(binding) = &intent {
+                boundary.require_publishable_in(c, &writer, self.source_set_limit())?;
+                boundary.require_layout_in(
+                    c,
+                    binding,
+                    boundary.layout_preparation(&receipt.candidate),
+                )?;
+            }
+            receipt.candidate.require_absent_in(c)?;
+            Ok(writer)
+        };
+        let Some((receipt, writer, scope)) = self.read_agent_snapshot(|c| {
+            let receipt = read_receipt(c)?;
+            if matches!(&intent, SourceRecovery::Abandon)
+                && construction_receipt::is_reconciled_in(c, &receipt)?
+            {
+                return Ok(None);
+            }
+            let writer = check(c, &receipt)?;
+            Ok(Some((receipt, writer, StoreScope::load(c)?)))
+        })?
+        else {
+            return Ok(None);
+        };
         let boundary = receipt
             .sandbox_boundary
             .as_ref()
-            .ok_or(Error::Storage("Sandbox recovery boundary missing"))?;
-        if let Some((selection, binding)) = exact {
-            if !selection.matches(boundary) || !boundary.matches_layout(binding)? {
-                return Err(Error::Denied(
-                    "Sandbox approval differs from original source selection or layout",
-                ));
-            }
-        }
-        if matches!(intent, SourceRecovery::Abandon)
-            && construction_receipt::is_reconciled_in(&tx, &receipt)?
-        {
-            return Ok(None);
-        }
-        if !receipt.state.unresolved() {
-            return Err(Error::Conflict("Sandbox construction is already terminal"));
-        }
-        let registry = self.inner.source_drivers.reader()?;
-        if let SourceRecovery::Publish(binding) = intent {
-            boundary.require_current(
-                &tx,
-                actor,
-                binding,
-                &registry,
-                self.source_set_limit(),
-                boundary.layout_preparation(&receipt.candidate),
-            )?;
-        } else {
-            workspace_writer::require_workspace_writer(&tx, &project.project)?;
-        }
-        receipt.candidate.require_absent_in(&tx)?;
-        receipt.require_compatible(&registry, None)?;
+            .expect("recovery boundary");
         let set = boundary.mutation_set()?;
+        let registry = self.inner.source_drivers.reader()?;
+        let validation = (|| {
+            if matches!(&intent, SourceRecovery::Publish(_)) {
+                boundary.validate_publish_inputs(&registry)?;
+            }
+            receipt.require_compatible(&registry, None)
+        })();
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if StoreScope::load(&tx)? != scope
+            || read_receipt(&tx)? != receipt
+            || check(&tx, &receipt)? != writer
+        {
+            return Err(Error::Conflict(
+                "Sandbox recovery changed during validation",
+            ));
+        }
+        validation?;
         let barrier =
             self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;
         construction_receipt::require_unpublished_sources_in(&tx, actor, &receipt, &barrier)?;

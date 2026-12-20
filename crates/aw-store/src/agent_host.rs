@@ -109,6 +109,7 @@ pub struct AgentSnapshot {
     pub access_generation: [u8; 32],
     pub lifecycle: AgentLifecycle,
     pub admission: AgentAdmission,
+    /// Only visible with current source access. Absence does not prove idle.
     pub active_turn: Option<u64>,
     pub parent_agent_ref: Option<String>,
     pub sandbox_ref: Option<String>,
@@ -466,6 +467,7 @@ pub(crate) fn snapshot_in(
         agent_owner::AgentKey::new(&session, &branch),
         access,
     )
+    .map(|(agent, _)| agent)
 }
 
 pub(crate) enum ActiveTurn {
@@ -474,25 +476,81 @@ pub(crate) enum ActiveTurn {
     Visible { node: String },
 }
 
-/// Exact Agent reads may disclose the active Turn only under its source gates.
-/// Keep Hidden distinct from Idle: Queue activity can identify the same Turn.
+/// Reuse both Views from the exact Agent or Job read.
 pub(crate) fn exact_snapshot_in(
     connection: &Connection,
     actor: &PrincipalId,
     canonical_ref: &str,
     authority: &crate::turn_observation::ReadAuthority,
 ) -> Result<(AgentSnapshot, ActiveTurn)> {
-    let mut agent = snapshot_for_view_in(
+    snapshot_for_view_in(
         connection,
         actor,
         canonical_ref,
         agent_owner::AgentKey::new(&authority.session, &authority.branch),
         authority.target,
-    )?;
+    )
+}
+
+/// All snapshots share the active Turn's source gate. Hidden is not idle:
+/// Queue activity can identify that Turn and standalone Events require idle.
+fn snapshot_for_view_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    canonical_ref: &str,
+    key: agent_owner::AgentKey<'_>,
+    access: crate::AgentAccessEvidence,
+) -> Result<(AgentSnapshot, ActiveTurn)> {
+    let mut query = db(connection.prepare_cached(
+        "SELECT '/d:'||a.domain_handle||'/i:'||a.identity_handle||'/p:'||a.project_handle,
+                '/d:'||a.domain_handle||'/i:'||a.owner_handle,
+                a.title,a.rev,a.lifecycle,a.admission,a.parent_agent_ref,a.sandbox_id,
+                b.head,h.history_content_digest,a.created_at,a.updated_at,r.turn_id
+         FROM agent_state_current a
+         JOIN branches b ON b.session_id=a.session_id AND b.id=a.branch_id
+         LEFT JOIN history_bases h ON h.base_id=a.history_base_id
+         LEFT JOIN runs r ON r.id=b.active_run AND r.session_id=a.session_id
+                          AND r.branch_id=a.branch_id AND r.status='running'
+         WHERE a.session_id=?1 AND a.branch_id=?2",
+    ))?;
+    let mut rows = db(query.query(params![key.session, key.branch]))?;
+    let row = db(rows.next())?.ok_or(Error::Storage("Agent snapshot unavailable"))?;
+    let text = |column: usize| {
+        db(row.get_ref(column))?
+            .as_str()
+            .map_err(|_| Error::Storage("invalid Agent snapshot field"))
+    };
+    let sandbox_ref: Option<String> = db(row.get(7))?;
+    if sandbox_ref
+        .as_deref()
+        .is_some_and(|reference| !reference.starts_with("/d:"))
+    {
+        return Err(Error::Storage(
+            "Agent Sandbox binding is not a canonical Sandbox ref",
+        ));
+    }
+    let mut agent = AgentSnapshot {
+        canonical_ref: canonical_ref.to_owned(),
+        project_ref: db(row.get(0))?,
+        owner_ref: db(row.get(1))?,
+        title: db(row.get(2))?,
+        rev: db(row.get(3))?,
+        caller_permissions: access.effective_permissions,
+        access_generation: access.access_generation,
+        lifecycle: AgentLifecycle::parse(text(4)?)?,
+        admission: AgentAdmission::parse(text(5)?)?,
+        parent_agent_ref: parent_if_visible(connection, actor, db(row.get(6))?)?,
+        sandbox_ref,
+        history_head: db(row.get(8))?,
+        history_content_digest: db(row.get(9))?,
+        created_at: db(row.get(10))?,
+        updated_at: db(row.get(11))?,
+        active_turn: db(row.get(12))?,
+    };
     let Some(turn) = agent.active_turn else {
         return Ok((agent, ActiveTurn::Idle));
     };
-    let active = match crate::turn_observation::metadata_in(connection, actor, authority, turn) {
+    let active = match crate::turn_observation::metadata_for_view_in(connection, actor, key, turn) {
         Ok(Some(metadata)) => ActiveTurn::Visible {
             node: metadata.disclosure_node,
         },
@@ -504,96 +562,6 @@ pub(crate) fn exact_snapshot_in(
         Err(error) => return Err(error),
     };
     Ok((agent, active))
-}
-
-/// Project the exact target already authorized in this read transaction.
-fn snapshot_for_view_in(
-    connection: &Connection,
-    actor: &PrincipalId,
-    canonical_ref: &str,
-    agent_owner::AgentKey { session, branch }: agent_owner::AgentKey<'_>,
-    access: crate::AgentAccessEvidence,
-) -> Result<AgentSnapshot> {
-    let row: (
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        u64,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        i64,
-        i64,
-        Option<u64>,
-    ) = db(connection.query_row(
-        "SELECT a.domain_handle,a.identity_handle,a.project_handle,
-                a.owner_kind,a.owner_handle,a.title,a.rev,a.lifecycle,a.admission,
-                a.parent_agent_ref,a.sandbox_id,b.head,h.history_content_digest,
-                a.created_at,a.updated_at,r.turn_id
-         FROM agent_state_current a
-         JOIN branches b ON b.session_id=a.session_id AND b.id=a.branch_id
-         LEFT JOIN history_bases h ON h.base_id=a.history_base_id
-         LEFT JOIN runs r ON r.id=b.active_run AND r.session_id=a.session_id
-                          AND r.branch_id=a.branch_id AND r.status='running'
-         WHERE a.session_id=?1 AND a.branch_id=?2",
-        params![session, branch],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-                row.get(11)?,
-                row.get(12)?,
-                row.get(13)?,
-                row.get(14)?,
-                row.get(15)?,
-            ))
-        },
-    ))?;
-    let owner_ref = format!("/d:{}/i:{}", row.0, row.4);
-    let project_ref = format!("/d:{}/i:{}/p:{}", row.0, row.1, row.2);
-    let parent = parent_if_visible(connection, actor, row.9)?;
-    let sandbox_ref = match row.10 {
-        Some(reference) if reference.starts_with("/d:") => Some(reference),
-        Some(_) => {
-            return Err(Error::Storage(
-                "Agent Sandbox binding is not a canonical Sandbox ref",
-            ))
-        }
-        None => None,
-    };
-    Ok(AgentSnapshot {
-        canonical_ref: canonical_ref.to_owned(),
-        project_ref,
-        owner_ref,
-        title: row.5,
-        rev: row.6,
-        caller_permissions: access.effective_permissions,
-        access_generation: access.access_generation,
-        lifecycle: AgentLifecycle::parse(&row.7)?,
-        admission: AgentAdmission::parse(&row.8)?,
-        active_turn: row.15,
-        parent_agent_ref: parent,
-        sandbox_ref,
-        history_head: row.11,
-        history_content_digest: row.12,
-        created_at: row.13,
-        updated_at: row.14,
-    })
 }
 
 pub(crate) fn validate_initial_custom_access(grants: &[AgentCreateAccessGrant]) -> Result<()> {
@@ -1032,6 +1000,58 @@ impl SessionStore {
         })
     }
 
+    /// Recheck disclosure of an already-read Agent without projecting a new
+    /// snapshot. If the initial snapshot included a Turn, check its current
+    /// retained disclosure too; no Turn result or answer is read.
+    pub fn require_host_agent_view(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        visible_turn: Option<u64>,
+    ) -> Result<()> {
+        self.require_host_agent_projection(actor, origin_ref, canonical_ref, visible_turn, false)
+    }
+
+    /// Recheck the original summary's visibility without reading the Queue,
+    /// draft plan or a new Agent snapshot.
+    pub fn require_host_agent_inspection(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        inspection: &AgentInspection,
+    ) -> Result<()> {
+        self.require_host_agent_projection(
+            actor,
+            origin_ref,
+            &inspection.agent.canonical_ref,
+            inspection.agent.active_turn,
+            inspection.work.is_some(),
+        )
+    }
+
+    fn require_host_agent_projection(
+        &self,
+        actor: &PrincipalId,
+        origin_ref: &str,
+        canonical_ref: &str,
+        visible_turn: Option<u64>,
+        includes_work: bool,
+    ) -> Result<()> {
+        self.read_agent_snapshot(|tx| {
+            let authority =
+                crate::turn_observation::authorize_read_in(tx, actor, origin_ref, canonical_ref)?;
+            crate::observation::require_job_fields_in(
+                tx,
+                actor,
+                &authority,
+                visible_turn,
+                includes_work,
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn host_agent_list(
         &self,
         actor: &PrincipalId,
@@ -1096,6 +1116,7 @@ impl SessionStore {
         self.read_agent_snapshot(|connection| {
             origin.authorize_in(connection, actor)?;
             Self::agent_close_preflight_in(connection, actor, canonical_ref, expected_rev)
+                .map(|(snapshot, ..)| snapshot)
         })
     }
 
@@ -1286,7 +1307,7 @@ impl SessionStore {
             return Err(Error::Limit("invalid Agent list limit"));
         }
         let project = parse_project_ref(project_ref)?;
-        let mut cursor = if let Some(reference) = after {
+        let (created, handle) = if let Some(reference) = after {
             let (session, branch) = agent_owner::key_for_ref_optional(connection, reference)?
                 .ok_or(Error::Denied("Agent list cursor is unavailable"))?;
             agent_owner::authorize_permission(
@@ -1299,86 +1320,62 @@ impl SessionStore {
                 Error::Denied(_) => Error::Denied("Agent list cursor is unavailable"),
                 other => other,
             })?;
-            let row: Option<(i64, String, String, String, String)> = db(connection
+            let cursor: Option<(i64, String, bool)> = db(connection
                 .query_row(
-                    "SELECT created_at,agent_handle,domain_handle,identity_handle,project_handle
-                     FROM agent_state_current
-                     WHERE session_id=?1 AND branch_id=?2",
-                    params![session, branch],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    },
+                    "SELECT created_at,agent_handle,
+                        domain_handle=?3 AND identity_handle=?4 AND project_handle=?5
+                 FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
+                    params![
+                        session,
+                        branch,
+                        project.domain,
+                        project.identity,
+                        project.project
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional())?;
-            let Some((created, agent, domain, identity, project_handle)) = row else {
-                return Err(Error::Denied("Agent list cursor is unavailable"));
-            };
-            if domain != project.domain
-                || identity != project.identity
-                || project_handle != project.project
-            {
+            let (created, handle, same_project) =
+                cursor.ok_or(Error::Denied("Agent list cursor is unavailable"))?;
+            if !same_project {
                 return Err(Error::Denied(
                     "Agent list cursor belongs to another Project",
                 ));
             }
-            Some((created, agent))
+            (created, handle)
         } else {
-            None
+            (i64::MIN, String::new())
         };
 
+        // Stop the index walk after enough visible rows, not after enough candidates.
+        let mut query = db(connection.prepare_cached(
+            "SELECT agent_handle FROM agent_state_current
+             WHERE domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
+               AND (created_at,agent_handle)>(?4,?5)
+             ORDER BY created_at,agent_handle",
+        ))?;
+        let mut rows = db(query.query(params![
+            project.domain,
+            project.identity,
+            project.project,
+            created,
+            handle
+        ]))?;
+        let mut reference =
+            canonical_agent_ref(&project.domain, &project.identity, &project.project, "");
+        let prefix = reference.len();
         let mut out = Vec::with_capacity(limit);
         while out.len() < limit {
-            let batch = (limit.saturating_sub(out.len()).max(16) * 2).min(512);
-            let (created, handle) = cursor.clone().unwrap_or((i64::MIN, String::new()));
-            let mut query = db(connection.prepare(
-                "SELECT created_at,agent_handle
-                 FROM agent_state_current
-                 WHERE domain_handle=?1 AND identity_handle=?2 AND project_handle=?3
-                   AND (created_at,agent_handle)>(?4,?5)
-                 ORDER BY created_at,agent_handle
-                 LIMIT ?6",
-            ))?;
-            let rows = db(query.query_map(
-                params![
-                    project.domain,
-                    project.identity,
-                    project.project,
-                    created,
-                    handle,
-                    batch as u64
-                ],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            ))?;
-            let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-            if rows.is_empty() {
-                break;
-            }
-            let fetched = rows.len();
-            for (created, handle) in rows {
-                cursor = Some((created, handle.clone()));
-                let canonical = canonical_agent_ref(
-                    &project.domain,
-                    &project.identity,
-                    &project.project,
-                    &handle,
-                );
-                match snapshot_in(connection, actor, &canonical) {
-                    Ok(snapshot) => out.push(snapshot),
-                    Err(Error::Denied(_)) => {}
-                    Err(error) => return Err(error),
-                }
-                if out.len() == limit {
-                    break;
-                }
-            }
-            if fetched < batch {
-                break;
+            let Some(row) = db(rows.next())? else { break };
+            let handle = db(row.get_ref(0))?
+                .as_str()
+                .map_err(|_| Error::Storage("invalid Agent handle"))?;
+            reference.truncate(prefix);
+            reference.push_str(handle);
+            match snapshot_in(connection, actor, &reference) {
+                Ok(snapshot) => out.push(snapshot),
+                Err(Error::Denied(_)) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(out)
@@ -1896,6 +1893,7 @@ impl SessionStore {
                 destination.require_epoch(*epoch)?;
             }
             let allocation = resources::AgentAllocation {
+                worktree: None,
                 ids: match &prepared_task {
                     Some((preparation, ..)) => preparation.candidate.agent_ids()?,
                     None => resources::mint_session_candidate_ids()?,
@@ -2076,6 +2074,8 @@ impl SessionStore {
                 return Err(reject_precommit(error));
             }
         };
+        // A failed projection must not undo an applied publication or its receipt.
+        let snapshot = snapshot_in(&tx, actor, &canonical);
         if let Err(error) = db(tx.commit()) {
             drop(connection);
             if let Some((preparation, ..)) = &prepared_task {
@@ -2090,7 +2090,7 @@ impl SessionStore {
             }
             return Err(error);
         }
-        snapshot_in(&connection, actor, &canonical)
+        snapshot
     }
 
     pub fn agent_edit(
@@ -2133,9 +2133,10 @@ impl SessionStore {
             guard.as_ref(),
             PrincipalLookup::RegisterKnownUser,
         )?;
-        db(tx.commit())?;
-        self.signal_event_wake();
-        snapshot_in(&connection, actor, target)
+        // Observe the written revision, but commit even if the caller removed its own View.
+        let snapshot = snapshot_in(&tx, actor, target);
+        self.commit_and_wake(tx)?;
+        snapshot
     }
 
     /// Replay-safe offline change. The exact Agent is both origin and target.
@@ -2269,8 +2270,8 @@ impl SessionStore {
                 }
             }
             origin.authorize_in(&tx, actor)?;
-            let current = Self::agent_close_preflight_in(&tx, actor, target, expected_rev)?;
-            let (session, branch) = agent_owner::key_for_ref(&tx, target)?;
+            let (current, session, branch) =
+                Self::agent_close_preflight_in(&tx, actor, target, expected_rev)?;
             let writer = workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
             (
                 current,
@@ -2377,8 +2378,10 @@ impl SessionStore {
         canonical_ref: &str,
         expected_rev: Option<u64>,
     ) -> Result<AgentSnapshot> {
-        let connection = self.connection()?;
-        Self::agent_close_preflight_in(&connection, actor, canonical_ref, expected_rev)
+        self.read_agent_snapshot(|tx| {
+            Self::agent_close_preflight_in(tx, actor, canonical_ref, expected_rev)
+                .map(|(snapshot, ..)| snapshot)
+        })
     }
 
     fn agent_close_preflight_in(
@@ -2386,15 +2389,18 @@ impl SessionStore {
         actor: &PrincipalId,
         canonical_ref: &str,
         expected_rev: Option<u64>,
-    ) -> Result<AgentSnapshot> {
-        let (session, branch) = agent_owner::key_for_ref(connection, canonical_ref)?;
+    ) -> Result<(AgentSnapshot, String, String)> {
+        let (session, branch, access) =
+            agent_owner::view_for_ref(connection, actor, canonical_ref)?;
+        access
+            .effective_permissions
+            .require(AgentPermission::Control)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(connection, actor, agent, AgentPermission::Control)?;
-        let revision = agent_owner::revision(connection, agent)?;
-        if expected_rev.is_some_and(|expected| expected != revision) {
+        let (snapshot, _) = snapshot_for_view_in(connection, actor, canonical_ref, agent, access)?;
+        if expected_rev.is_some_and(|expected| snapshot.rev != expected) {
             return Err(Error::Conflict("stale Agent revision"));
         }
-        snapshot_in(connection, actor, canonical_ref)
+        Ok((snapshot, session, branch))
     }
 
     /// Lower close lifecycle seam for the live host. This atomically fences
@@ -2476,13 +2482,21 @@ impl SessionStore {
         let canonical_ref = owner.reference;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, branch) = agent_owner::key_for_ref(&tx, canonical_ref)?;
+        let (session, branch, access) = agent_owner::view_for_ref(&tx, actor, canonical_ref)?;
+        access
+            .effective_permissions
+            .require(AgentPermission::Control)?;
         let agent = agent_owner::AgentKey::new(&session, &branch);
-        agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Control)?;
+        // Closing changes lifecycle, not the caller's ACL.
+        let snapshot = || {
+            snapshot_for_view_in(&tx, actor, canonical_ref, agent, access)
+                .map(|(snapshot, _)| snapshot)
+        };
         let (lifecycle, _) = agent_owner::lifecycle(&tx, agent)?;
         if lifecycle == "closed" {
+            let closed = snapshot();
             db(tx.commit())?;
-            return snapshot_in(&connection, actor, canonical_ref);
+            return closed;
         }
         if lifecycle != "closing" {
             return Err(Error::Conflict(
@@ -2509,9 +2523,9 @@ impl SessionStore {
             }),
         )?;
         crate::subagents::emit_lifecycle_in(&tx, canonical_ref, agent, Some(actor))?;
-        db(tx.commit())?;
-        self.signal_event_wake();
-        snapshot_in(&connection, actor, canonical_ref)
+        let closed = snapshot();
+        self.commit_and_wake(tx)?;
+        closed
     }
 
     pub fn agent_access_list_ref(
@@ -3232,19 +3246,35 @@ mod tests {
             assert_eq!(event.turn, None);
             assert_eq!(event.causal_root, None);
         }
-        let manager = store
-            .agent_access_set_ref(
-                &actor,
+        let grant_manager = |rev| {
+            store
+                .agent_access_set_ref(
+                    &actor,
+                    close_origin,
+                    &group.reference,
+                    Some(AgentPermissions {
+                        view: true,
+                        manage: true,
+                        ..Default::default()
+                    }),
+                    rev,
+                )
+                .unwrap()
+        };
+        let manager = grant_manager(origin_restored.rev);
+        assert!(matches!(
+            store.host_agent_access_set(
+                &collaborator,
+                close_origin,
                 close_origin,
                 &group.reference,
-                Some(AgentPermissions {
-                    view: true,
-                    manage: true,
-                    ..Default::default()
-                }),
-                origin_restored.rev,
-            )
-            .unwrap();
+                None,
+                manager.rev,
+            ),
+            Err(Error::Denied(_))
+        ));
+        // The denied read did not roll back the removal.
+        let manager = grant_manager(manager.rev + 1);
         let before_removal = changes(close_origin, EventReadAfter::Now).next;
         let viewer = agent_changes(&store, &collaborator, close_origin, EventReadAfter::Now).next;
         let relinquish = || {

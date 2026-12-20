@@ -609,6 +609,17 @@ impl ConstructionPreparation {
         })
     }
 
+    pub(crate) fn require_attachment_compatible(
+        &self,
+        registry: &SourceDriverRegistryReader,
+    ) -> Result<()> {
+        let ConstructionCandidate::SandboxAttachment { boundary, .. } = &self.candidate else {
+            return Err(Error::Storage("source attachment candidate missing"));
+        };
+        boundary.require_compatible(registry)?;
+        self.require_compatible(registry, None)
+    }
+
     pub(crate) fn require_materializations(
         &self,
         registry: &SourceDriverRegistryReader,
@@ -776,12 +787,9 @@ fn append_in(
     )
 }
 
-/// Claim once in the existing receipt owner, before any external effect.
-/// The caller still owns operation-specific source/capability preflight.
-pub(crate) fn claim_in(
+fn require_new_claim_in(
     tx: &Transaction<'_>,
     actor: &PrincipalId,
-    registry: &SourceDriverRegistry,
     limit: SourceSetLimit,
     receipt: &ConstructionPreparation,
 ) -> Result<()> {
@@ -818,13 +826,33 @@ pub(crate) fn claim_in(
     } = &receipt.candidate
     {
         boundary.authorize(tx, actor, sandbox)?;
-        boundary.require_compatible(&registry.reader()?)?;
     } else if let Some(boundary) = &receipt.sandbox_boundary {
         boundary.authorize(tx, actor, true)?;
-        boundary.require_compatible(&registry.reader()?)?;
     } else {
         agent_owner::authorize_permission(tx, actor, receipt.origin(), AgentPermission::View)?;
     }
+    Ok(())
+}
+
+/// Claim once in the existing receipt owner, before any external effect.
+/// The caller still owns operation-specific source/capability preflight.
+pub(crate) fn claim_in(
+    tx: &Transaction<'_>,
+    actor: &PrincipalId,
+    registry: &SourceDriverRegistry,
+    limit: SourceSetLimit,
+    receipt: &ConstructionPreparation,
+) -> Result<()> {
+    if matches!(
+        receipt.candidate,
+        ConstructionCandidate::SandboxAttachment { .. }
+            | ConstructionCandidate::Sandbox { .. }
+            | ConstructionCandidate::Checkpoint { .. }
+    ) || (receipt.restore_boundary.is_some() && receipt.sources.is_some())
+    {
+        return Err(Error::Storage("source claim requires unlocked validation"));
+    }
+    require_new_claim_in(tx, actor, limit, receipt)?;
     let restored = receipt
         .restore_boundary
         .as_ref()
@@ -836,23 +864,105 @@ pub(crate) fn claim_in(
     append_in(tx, actor, receipt)
 }
 
-pub(crate) fn claim_sources_in(
-    store: &SessionStore,
-    tx: &Transaction<'_>,
-    actor: &PrincipalId,
-    receipt: &ConstructionPreparation,
-    set: &crate::SourceMutationSet,
-) -> Result<SourceMutationBarrier> {
-    let barrier =
-        store.acquire_source_mutation_barrier_in(tx, set, receipt.candidate.prepare_id())?;
-    claim_in(
-        tx,
-        actor,
-        &store.inner.source_drivers,
-        store.inner.source_limit,
-        receipt,
-    )?;
-    Ok(barrier)
+/// Pins the drivers for one exact fresh receipt. Not an authority check.
+pub(crate) struct CheckedSourceClaim<'a> {
+    store: &'a SessionStore,
+    receipt: &'a ConstructionPreparation,
+    _registry: SourceDriverRegistryReader,
+}
+
+impl<'a> CheckedSourceClaim<'a> {
+    pub(crate) fn for_attachment(
+        store: &'a SessionStore,
+        receipt: &'a ConstructionPreparation,
+        validate_layout: impl FnOnce(&SourceDriverRegistryReader) -> Result<()>,
+    ) -> Result<Self> {
+        Self::validate(store, receipt, |registry| {
+            validate_layout(registry)?;
+            receipt.require_attachment_compatible(registry)
+        })
+    }
+
+    pub(crate) fn for_capture(
+        store: &'a SessionStore,
+        receipt: &'a ConstructionPreparation,
+    ) -> Result<Self> {
+        let boundary = receipt
+            .capture_boundary
+            .as_ref()
+            .ok_or(Error::Storage("capture receipt has no exact boundary"))?;
+        Self::validate(store, receipt, |registry| {
+            crate::sandbox_owner::source_bindings::validate_retained_bindings(
+                registry,
+                &boundary.bindings,
+                None,
+            )?;
+            receipt.require_compatible(registry, None)
+        })
+    }
+
+    pub(crate) fn for_sandbox(
+        store: &'a SessionStore,
+        receipt: &'a ConstructionPreparation,
+    ) -> Result<Self> {
+        let boundary = receipt
+            .sandbox_boundary
+            .as_ref()
+            .ok_or(Error::Storage("Sandbox claim has no exact boundary"))?;
+        Self::validate(store, receipt, |registry| {
+            boundary.validate_publish_inputs(registry)?;
+            receipt.require_compatible(registry, None)
+        })
+    }
+
+    pub(crate) fn for_restore(
+        store: &'a SessionStore,
+        receipt: &'a ConstructionPreparation,
+        anchors: &SourceSet,
+        validate_inputs: impl FnOnce(&SourceDriverRegistryReader) -> Result<()>,
+    ) -> Result<Self> {
+        let boundary = receipt
+            .restore_boundary
+            .as_ref()
+            .ok_or(Error::Storage("restore claim has no exact boundary"))?;
+        boundary.require_original_anchors(anchors)?;
+        Self::validate(store, receipt, |registry| {
+            validate_inputs(registry)?;
+            receipt.require_compatible(registry, Some(anchors))
+        })
+    }
+
+    fn validate(
+        store: &'a SessionStore,
+        receipt: &'a ConstructionPreparation,
+        check: impl FnOnce(&SourceDriverRegistryReader) -> Result<()>,
+    ) -> Result<Self> {
+        receipt.validate()?;
+        let registry = store.inner.source_drivers.reader()?;
+        check(&registry)?;
+        Ok(Self {
+            store,
+            receipt,
+            _registry: registry,
+        })
+    }
+
+    pub(crate) fn claim_in(
+        &self,
+        tx: &Transaction<'_>,
+        actor: &PrincipalId,
+        set: &crate::SourceMutationSet,
+    ) -> Result<SourceMutationBarrier> {
+        let receipt = self.receipt;
+        let barrier = self.store.acquire_source_mutation_barrier_in(
+            tx,
+            set,
+            receipt.candidate.prepare_id(),
+        )?;
+        require_new_claim_in(tx, actor, self.store.inner.source_limit, receipt)?;
+        append_in(tx, actor, receipt)?;
+        Ok(barrier)
+    }
 }
 
 pub(crate) fn require_current_sources_in(
@@ -1790,13 +1900,20 @@ mod tests {
         let claim = |store: &SessionStore, receipt: &ConstructionPreparation| {
             let mut connection = store.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            claim_in(
-                &tx,
-                &actor,
-                &store.inner.source_drivers,
-                store.inner.source_limit,
-                receipt,
-            )?;
+            if receipt.operation == ConstructionOperation::CheckpointCreate {
+                // Historical capture fixture, before receipts carried exact bindings.
+                require_new_claim_in(&tx, &actor, store.inner.source_limit, receipt)?;
+                receipt.require_compatible(&store.inner.source_drivers.reader()?, None)?;
+                append_in(&tx, &actor, receipt)?;
+            } else {
+                claim_in(
+                    &tx,
+                    &actor,
+                    &store.inner.source_drivers,
+                    store.inner.source_limit,
+                    receipt,
+                )?;
+            }
             db(tx.commit())
         };
         let mut invalid = capture.clone();

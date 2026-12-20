@@ -50,12 +50,13 @@ impl JobRootPager {
         self.reserve_seals(1)?;
         let mut frame = [0; FRAME_LEN];
         frame[0] = ancestors.len() as u8;
-        for (word, value) in frame[1..].chunks_exact_mut(8).zip(
+        let (words, _) = frame[1..].as_chunks_mut::<8>();
+        for (word, value) in words.iter_mut().zip(
             [through.get(), key.position, key.identity]
                 .iter()
                 .chain(ancestors),
         ) {
-            word.copy_from_slice(&value.to_be_bytes());
+            *word = value.to_be_bytes();
         }
         self.seal_frame::<RAW_LEN>(scope, &frame)
     }

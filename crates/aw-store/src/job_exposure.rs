@@ -6,20 +6,27 @@
 //! Agent lifecycle/history stay in SessionStore and finite lifecycle stays in
 //! JobManager.
 
-// One finite publication is the reservation's first closure, not the
-// reservation itself. Shared by all fixed-cut public Jobs pages.
+// A reservation's first closure fixes both launch eligibility and page order.
+macro_rules! finite_closure_position {
+    () => {
+        "(SELECT c.seq FROM commit_log c
+          WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id AND c.seq>r.seq
+          ORDER BY c.seq LIMIT 1)"
+    };
+}
+
 macro_rules! finite_publication_source {
     () => {
-        "SELECT e.*,r.actor AS producer,p.seq AS page_position
-         FROM job_exposure_current e INDEXED BY job_exposure_finite_page
-         CROSS JOIN commit_log r ON r.seq=e.position
-         CROSS JOIN commit_log p ON p.seq=(
-            SELECT c.seq FROM commit_log c
-            WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id AND c.seq>r.seq
-            ORDER BY c.seq LIMIT 1)
-         WHERE e.kind='finite' AND e.state='published'
-           AND r.kind='job.exposure.reserved' AND r.entity_type='job_exposure'
-           AND p.kind='job.exposure.published'"
+        concat!(
+            "SELECT e.*,r.actor AS producer,p.seq AS page_position
+             FROM job_exposure_current e INDEXED BY job_exposure_finite_page
+             CROSS JOIN commit_log r ON r.seq=e.position
+             CROSS JOIN commit_log p ON p.seq=",
+            finite_closure_position!(),
+            " WHERE e.kind='finite' AND e.state='published'
+               AND r.kind='job.exposure.reserved' AND r.entity_type='job_exposure'
+               AND p.kind='job.exposure.published'"
+        )
     };
 }
 
@@ -223,17 +230,6 @@ fn kind_state(kind: &str) -> Result<FiniteExposureState> {
         PUBLISHED => Ok(FiniteExposureState::Published),
         RELEASED => Ok(FiniteExposureState::Released),
         _ => Err(Error::Storage("invalid finite Job exposure event kind")),
-    }
-}
-
-fn projection_state(state: &str) -> Result<FiniteExposureState> {
-    match state {
-        "reserved" => Ok(FiniteExposureState::Reserved),
-        "published" => Ok(FiniteExposureState::Published),
-        "released" => Ok(FiniteExposureState::Released),
-        _ => Err(Error::Storage(
-            "invalid finite Job exposure projection state",
-        )),
     }
 }
 
@@ -612,68 +608,49 @@ fn latest(
     generation: &str,
     canonical_ref: &str,
 ) -> Result<Option<FiniteExposure>> {
-    let row: Option<(
-        String,
-        u64,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        u64,
-    )> = db(c
-        .query_row(
-            "SELECT canonical_ref,position,state,generation,domain_handle,identity_handle,
-                    project_handle,session_id,branch_id,writer_epoch
-             FROM job_exposure_current
-             WHERE kind='finite' AND generation=?1 AND canonical_ref=?2",
-            params![generation, canonical_ref],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                ))
-            },
-        )
-        .optional())?;
-    row.map(
-        |(
-            canonical_ref,
-            position,
-            state,
-            generation,
-            domain_handle,
-            identity_handle,
-            project_handle,
-            session_id,
-            branch_id,
-            writer_epoch,
-        )| {
-            Ok(FiniteExposure {
-                canonical_ref,
-                position,
-                state: projection_state(&state)?,
-                generation,
-                domain_handle,
-                identity_handle,
-                project_handle,
-                session_id,
-                branch_id,
-                writer_epoch,
-            })
-        },
-    )
-    .transpose()
+    let mut query = db(c.prepare_cached(
+        "SELECT canonical_ref,position,state,generation,domain_handle,identity_handle,
+                project_handle,session_id,branch_id,writer_epoch
+         FROM job_exposure_current
+         WHERE kind='finite' AND generation=?1 AND canonical_ref=?2",
+    ))?;
+    let mut rows = db(query.query(params![generation, canonical_ref]))?;
+    let Some(row) = db(rows.next())? else {
+        return Ok(None);
+    };
+    let state = match db(row.get_ref(2))?.as_str() {
+        Ok("reserved") => FiniteExposureState::Reserved,
+        Ok("published") => FiniteExposureState::Published,
+        Ok("released") => FiniteExposureState::Released,
+        _ => {
+            return Err(Error::Storage(
+                "invalid finite Job exposure projection state",
+            ))
+        }
+    };
+    Ok(Some(FiniteExposure {
+        canonical_ref: db(row.get(0))?,
+        position: db(row.get(1))?,
+        state,
+        generation: db(row.get(3))?,
+        domain_handle: db(row.get(4))?,
+        identity_handle: db(row.get(5))?,
+        project_handle: db(row.get(6))?,
+        session_id: db(row.get(7))?,
+        branch_id: db(row.get(8))?,
+        writer_epoch: db(row.get(9))?,
+    }))
+}
+
+// Only a never-reserved identity permits fresh admission or an absent release.
+fn require_no_exposure_history(c: &rusqlite::Connection, key: &str) -> Result<()> {
+    let mut query = db(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM commit_log WHERE entity_type=?1 AND entity_id=?2)",
+    ))?;
+    if db(query.query_row(params![ENTITY, key], |row| row.get::<_, bool>(0)))? {
+        return Err(Error::Conflict("finite Job exposure projection is missing"));
+    }
+    Ok(())
 }
 
 /// Finite roots own exactly one terminal Event transition. Use its source
@@ -728,57 +705,74 @@ fn require_finite_layout_owner(
     binding: &AgentBindingInfo,
     generation: &str,
     canonical_ref: &str,
-) -> Result<FiniteExposure> {
-    let actual = authoritative_binding(c, actor, binding)?;
+) -> Result<FiniteLayoutOwner> {
+    let (actual, view) = authoritative_view(c, actor, binding)?;
     let writer = workspace_writer::require_workspace_writer_for_session(c, &actual.session_id)?;
     let existing = latest(c, generation, canonical_ref)?
         .ok_or(Error::Denied("finite Job exposure reservation is missing"))?;
     if existing.session_id != actual.session_id
         || existing.branch_id != actual.branch_id
         || existing.writer_epoch != writer.writer_epoch
-        || reservation_provenance(c, generation, canonical_ref)?.initiating_actor != actor.as_str()
     {
         return Err(Error::Denied("finite Job layout writer/owner changed"));
     }
-    Ok(existing)
+    original_exposure(c, &existing, actor.as_str())?;
+    Ok(FiniteLayoutOwner {
+        position: existing.position,
+        generation: existing.generation,
+        reference: existing.canonical_ref,
+        session: existing.session_id,
+        branch: existing.branch_id,
+        writer_epoch: existing.writer_epoch,
+        actor: actor.clone(),
+        view,
+    })
 }
 
-/// The immutable finite reservation selected before layout custody. Recheck
-/// it at arm, without carrying the publication or rereading its audit history.
+/// Recheck the selected reservation and first closure at worker entry without
+/// carrying a publication or decoding the original payloads again.
 pub(crate) struct FiniteLayoutOwner {
+    position: u64,
     generation: String,
     reference: String,
     session: String,
     branch: String,
     writer_epoch: u64,
+    actor: PrincipalId,
+    view: [u8; 32],
 }
 
 impl FiniteLayoutOwner {
-    fn new(exposure: FiniteExposure) -> Self {
-        Self {
-            generation: exposure.generation,
-            reference: exposure.canonical_ref,
-            session: exposure.session_id,
-            branch: exposure.branch_id,
-            writer_epoch: exposure.writer_epoch,
-        }
+    fn with_admission(self, store: &SessionStore, admit: impl FnOnce()) -> Result<()> {
+        let mut conn = store.coordination_connection()?;
+        crate::coordination::validate_ordinary_access(&conn)?;
+        let tx = db(conn.transaction())?;
+        self.require_launch_in(&tx)?;
+        admit();
+        Ok(())
     }
 
     fn require_available_in(&self, c: &rusqlite::Connection) -> Result<()> {
-        let mut query = db(c.prepare_cached(
+        let mut query = db(c.prepare_cached(concat!(
             "SELECT EXISTS(SELECT 1 FROM job_exposure_current e
-             LEFT JOIN event_sources_current s ON s.source_ref=e.canonical_ref
+             JOIN commit_log r ON r.seq=e.position
+             LEFT JOIN commit_log p ON p.seq=",
+            finite_closure_position!(),
+            " LEFT JOIN event_sources_current s ON s.source_ref=e.canonical_ref
              WHERE e.kind='finite' AND e.generation=?1 AND e.canonical_ref=?2
                AND e.session_id=?3 AND e.branch_id=?4 AND e.writer_epoch=?5
-               AND e.state IN ('reserved','published') AND COALESCE(s.next_event_rev,1)=1)",
-        ))?;
+               AND e.position=?6 AND COALESCE(s.next_event_rev,1)=1
+               AND ((e.state='reserved' AND p.seq IS NULL)
+                 OR (e.state='published' AND p.kind='job.exposure.published')))"
+        )))?;
         let live: bool = db(query.query_row(
             params![
                 self.generation,
                 self.reference,
                 self.session,
                 self.branch,
-                self.writer_epoch
+                self.writer_epoch,
+                self.position
             ],
             |row| row.get(0),
         ))?;
@@ -790,43 +784,120 @@ impl FiniteLayoutOwner {
         Ok(())
     }
 
-    pub(crate) fn require_arm_in(&self, c: &rusqlite::Connection) -> Result<()> {
-        workspace_writer::verify_writer_epoch_for_session(c, &self.session, self.writer_epoch)?;
-        self.require_available_in(c)
+    pub(crate) fn require_launch_in(&self, c: &rusqlite::Connection) -> Result<()> {
+        let agent = crate::agent_owner::AgentKey::new(&self.session, &self.branch);
+        crate::sandbox_owner::layout_use::require_layout_actor_in(
+            c,
+            &self.actor,
+            agent,
+            self.writer_epoch,
+            self.view,
+        )?;
+        self.require_available_in(c)?;
+        crate::sandbox_owner::layout_use::require_ambient_admission_in(c, agent).map(drop)
     }
 }
 
-fn reservation_provenance(
+/// Offline disposition of one original finite Process layout claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FiniteLayoutRecovery {
+    /// The durable reservation proves the launch was never armed.
+    Unarmed,
+    /// The operator independently verified that no worker can still use the layout.
+    /// This is not a Process result or backend containment proof.
+    OperatorConfirmedQuiescent,
+}
+
+/// One best-effort launch, bound to the reservation selected before queueing.
+/// Keep the separate layout pin through managed Process teardown.
+#[must_use]
+pub struct FiniteProcessLaunch {
+    store: SessionStore,
+    owner: FiniteLayoutOwner,
+}
+
+impl FiniteProcessLaunch {
+    /// Hold the exclusive owner's connection through synchronous spawn.
+    /// No await, Store reentry or post-spawn commit.
+    pub fn with_admission(self, launch: impl FnOnce()) -> Result<()> {
+        self.owner.with_admission(&self.store, launch)
+    }
+}
+
+/// The projection is a locator. Verify the reservation and its first
+/// closure in commit order before trusting the owner, writer or state.
+struct OriginalExposure {
+    provenance: FiniteExposureProvenance,
+    // Legacy facts allow owner recovery, not a new disclosure proof.
+    explicit_publication: Option<u64>,
+}
+
+fn original_exposure(
     c: &rusqlite::Connection,
-    generation: &str,
-    canonical_ref: &str,
-) -> Result<FiniteExposureProvenance> {
-    let key = entity_key(generation, canonical_ref);
-    let (actor, payload_json): (Option<String>, String) = db(c.query_row(
-        "SELECT actor,payload_json FROM commit_log
-         WHERE kind=?1 AND entity_type=?2 AND entity_id=?3
-         ORDER BY seq LIMIT 1",
-        params![RESERVED, ENTITY, key],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+    root: &FiniteExposure,
+    initiating_actor: &str,
+) -> Result<OriginalExposure> {
+    const UNAVAILABLE: Error = Error::Denied("finite Job publication unavailable for caller");
+    let mut query = db(c.prepare_cached(
+        "SELECT seq,kind,payload_json,
+                actor IS ?3 AND store_id=(SELECT value FROM store_meta WHERE key='store_id')
+         FROM commit_log WHERE entity_type=?1 AND entity_id=?2 ORDER BY seq LIMIT 2",
     ))?;
-    let actor = actor.ok_or(Error::Storage(
-        "finite Job exposure reservation lacks initiating actor",
-    ))?;
-    let payload: Payload = crate::decode(&payload_json)?;
-    if payload.generation != generation || payload.canonical_ref != canonical_ref {
-        return Err(Error::Storage(
-            "finite Job exposure reservation identity changed",
-        ));
+    let mut rows = db(query.query(params![
+        ENTITY,
+        entity_key(&root.generation, &root.canonical_ref),
+        initiating_actor
+    ]))?;
+    let provenance = provenance_from_ref(&root.canonical_ref, initiating_actor)?;
+    let mut explicit = true;
+    let mut check =
+        |row: &rusqlite::Row<'_>, kind: &str, reservation: Option<u64>| -> Result<u64> {
+            if !db(row.get::<_, bool>(3))?
+                || db(row.get_ref(1))?.as_str().map_err(|_| UNAVAILABLE)? != kind
+            {
+                return Err(UNAVAILABLE);
+            }
+            let encoded = db(row.get_ref(2))?.as_str().map_err(|_| UNAVAILABLE)?;
+            let fact: Payload = crate::decode(encoded)?;
+            if fact.reservation_position != reservation
+                || fact.generation != root.generation
+                || fact.canonical_ref != root.canonical_ref
+                || fact.domain_handle != root.domain_handle
+                || fact.identity_handle != root.identity_handle
+                || fact.project_handle != root.project_handle
+                || fact.session_id != root.session_id
+                || fact.branch_id != root.branch_id
+                || fact.writer_epoch != root.writer_epoch
+                || fact
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|stored| stored != &provenance)
+            {
+                return Err(UNAVAILABLE);
+            }
+            explicit &= fact.provenance.is_some();
+            db(row.get(0))
+        };
+    let first = db(rows.next())?.ok_or(UNAVAILABLE)?;
+    if check(first, RESERVED, None)? != root.position {
+        return Err(UNAVAILABLE);
     }
-    let derived = provenance_from_ref(canonical_ref, &actor)?;
-    if let Some(stored) = payload.provenance {
-        if stored != derived {
-            return Err(Error::Storage(
-                "finite Job exposure reservation provenance changed",
-            ));
+    let explicit_publication = match (root.state, db(rows.next())?) {
+        (FiniteExposureState::Reserved, None) => None,
+        (FiniteExposureState::Released, Some(row)) => {
+            check(row, RELEASED, Some(root.position))?;
+            None
         }
-    }
-    Ok(derived)
+        (FiniteExposureState::Published, Some(row)) => {
+            let position = check(row, PUBLISHED, Some(root.position))?;
+            explicit.then_some(position)
+        }
+        _ => return Err(UNAVAILABLE),
+    };
+    Ok(OriginalExposure {
+        provenance,
+        explicit_publication,
+    })
 }
 
 fn payload(
@@ -1233,12 +1304,7 @@ impl SessionStore {
                     "finite Job exposure identity was reused across owners",
                 ));
             }
-            let provenance = reservation_provenance(&tx, generation, canonical_ref)?;
-            if provenance.initiating_actor != actor.as_str() {
-                return Err(Error::Denied(
-                    "finite Job exposure initiating actor cannot be rewritten",
-                ));
-            }
+            original_exposure(&tx, &existing, actor.as_str())?;
             if fresh {
                 return Err(Error::Conflict("finite Job exposure ref already reserved"));
             }
@@ -1250,6 +1316,7 @@ impl SessionStore {
             };
         }
 
+        require_no_exposure_history(&tx, &key)?;
         let agent = crate::agent_owner::AgentKey::new(&actual.session_id, &actual.branch_id);
         if crate::agent_owner::lifecycle(&tx, agent)?.0 != "open" {
             return Err(Error::Denied("Agent is closing or closed"));
@@ -1318,13 +1385,59 @@ impl SessionStore {
         canonical_ref: &str,
         tool_root: &std::path::Path,
     ) -> Result<crate::SandboxLayoutUse> {
+        self.prepare_finite_native_worker(actor, binding, generation, canonical_ref, tool_root)
+            .map(|(pin, _)| pin)
+    }
+
+    /// Pin through worker exit. Recheck the original grant at worker entry;
+    /// do not hold the Store connection during filesystem work.
+    pub fn prepare_finite_native_worker(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+        tool_root: &std::path::Path,
+    ) -> Result<(
+        crate::SandboxLayoutUse,
+        impl FnOnce() -> Result<()> + Send + 'static,
+    )> {
         validate_generation(generation)?;
         validate_ref(binding, canonical_ref)?;
         let agent = crate::agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id);
-        self.hold_ambient_sandbox_layout(agent, tool_root, |tx| {
-            let exposure =
-                require_finite_layout_owner(tx, actor, binding, generation, canonical_ref)?;
-            FiniteLayoutOwner::new(exposure).require_available_in(tx)
+        let (pin, owner) = self.hold_ambient_sandbox_layout(agent, tool_root, |tx| {
+            let owner = require_finite_layout_owner(tx, actor, binding, generation, canonical_ref)?;
+            owner.require_available_in(tx)?;
+            Ok(owner)
+        })?;
+        let store = self.clone();
+        Ok((pin, move || owner.with_admission(&store, || {})))
+    }
+
+    /// Select the original Actor and Job for the local spawn lane. No
+    /// durable descendant claim or release evidence.
+    pub fn prepare_finite_process_launch(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+    ) -> Result<FiniteProcessLaunch> {
+        validate_generation(generation)?;
+        validate_ref(binding, canonical_ref)?;
+        if self.inner.mode == crate::StoreMode::TrustedLocalDirect {
+            return Err(Error::Denied(
+                "finite Process launch requires a single Store owner",
+            ));
+        }
+        let mut conn = self.coordination_connection()?;
+        crate::coordination::validate_ordinary_access(&conn)?;
+        let tx = db(conn.transaction())?;
+        let owner = require_finite_layout_owner(&tx, actor, binding, generation, canonical_ref)?;
+        owner.require_available_in(&tx)?;
+        Ok(FiniteProcessLaunch {
+            store: self.clone(),
+            owner,
         })
     }
 
@@ -1349,16 +1462,10 @@ impl SessionStore {
         let mut conn = self.coordination_connection()?;
         crate::coordination::validate_ordinary_access(&conn)?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let owner = FiniteLayoutOwner::new(require_finite_layout_owner(
-            &tx,
-            actor,
-            binding,
-            generation,
-            canonical_ref,
-        )?);
+        let owner = require_finite_layout_owner(&tx, actor, binding, generation, canonical_ref)?;
         owner.require_available_in(&tx)?;
         let agent = crate::agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id);
-        let (root, cwd) = layout_use::ambient_paths_in(&tx, agent)?;
+        let (root, cwd) = layout_use::require_ambient_admission_in(&tx, agent)?;
         if tool_root != std::path::Path::new(&root) {
             return Err(Error::Denied(
                 "finite Process root differs from its Store layout",
@@ -1370,10 +1477,54 @@ impl SessionStore {
         Ok(claim.bind(self.clone(), owner))
     }
 
+    /// Recover a lost router namespace for one known canonical Job, never
+    /// the newest of several generations. The selector proves neither
+    /// publication nor Process release. Only the original Actor and writer
+    /// may recover it through the exclusive Store owner.
+    pub fn finite_job_recovery_generation(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        canonical_ref: &str,
+    ) -> Result<String> {
+        const UNAVAILABLE: Error =
+            Error::Denied("unique finite Job recovery generation unavailable");
+        if self.inner.mode != crate::StoreMode::OwnerLock {
+            return Err(UNAVAILABLE);
+        }
+        validate_ref(binding, canonical_ref)?;
+        self.read_agent_snapshot(|tx| {
+            // Seek the Project across namespaces. Include released reservations:
+            // exposure retirement says nothing about physical layout custody.
+            let mut query = db(tx.prepare_cached(
+                "SELECT generation FROM job_exposure_current INDEXED BY job_exposure_finite_page
+                 WHERE kind='finite' AND domain_handle=?1 AND identity_handle=?2
+                   AND project_handle=?3 AND canonical_ref=?4 LIMIT 2",
+            ))?;
+            let mut rows = db(query.query(params![
+                binding.domain_handle,
+                binding.identity_handle,
+                binding.project_handle,
+                canonical_ref
+            ]))?;
+            let row = db(rows.next())?.ok_or(UNAVAILABLE)?;
+            let generation: String = db(row.get(0))?;
+            if db(rows.next())?.is_some() {
+                return Err(UNAVAILABLE);
+            }
+            validate_generation(&generation)?;
+            match require_finite_layout_owner(tx, actor, binding, &generation, canonical_ref) {
+                Ok(owner) => Ok(owner.generation),
+                Err(Error::Denied(_)) => Err(UNAVAILABLE),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     /// Release the original node's unarmed layout reservation after an owner
-    /// restart. The persisted pre-launch state is positive no-start proof;
-    /// armed, legacy and missing claims are not recoverable by this operation.
-    /// Does not settle the Job or make it runnable.
+    /// restart, or confirm the same already released reservation. The
+    /// persisted pre-launch state is positive no-start proof; armed, legacy
+    /// and missing claims are refused. Does not settle or rerun the Job.
     pub fn release_unarmed_finite_process_layout(
         &self,
         actor: &PrincipalId,
@@ -1382,6 +1533,29 @@ impl SessionStore {
         canonical_ref: &str,
         coordinate: u32,
     ) -> Result<()> {
+        self.release_finite_process_layout(
+            actor,
+            binding,
+            generation,
+            canonical_ref,
+            coordinate,
+            FiniteLayoutRecovery::Unarmed,
+        )
+    }
+
+    /// Offline recovery by the original Actor and writer. Operator confirmation
+    /// additionally requires current Manage; it resolves only an armed or legacy
+    /// layout hazard, never the Job, command outcome or another owner's claims.
+    pub fn release_finite_process_layout(
+        &self,
+        actor: &PrincipalId,
+        binding: &AgentBindingInfo,
+        generation: &str,
+        canonical_ref: &str,
+        coordinate: u32,
+        recovery: FiniteLayoutRecovery,
+    ) -> Result<()> {
+        use crate::agent_owner::{self, AgentKey, AgentPermission};
         use crate::sandbox_owner::{layout_process, layout_use};
         validate_generation(generation)?;
         validate_ref(binding, canonical_ref)?;
@@ -1395,9 +1569,18 @@ impl SessionStore {
         crate::coordination::validate_ordinary_access(&conn)?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         require_finite_layout_owner(&tx, actor, binding, generation, canonical_ref)?;
+        let operator = match recovery {
+            FiniteLayoutRecovery::Unarmed => None,
+            FiniteLayoutRecovery::OperatorConfirmedQuiescent => {
+                let agent = AgentKey::new(&binding.session_id, &binding.branch_id);
+                agent_owner::authorize_permission(&tx, actor, agent, AgentPermission::Manage)?;
+                crate::resources::project::require_active_agent_project(&tx, agent)?;
+                Some(actor)
+            }
+        };
         let (root, cwd) = layout_use::backing_paths_in(&tx, &binding.session_id)?;
         let node = format!("{generation}:{canonical_ref}/n:{coordinate}");
-        layout_process::release_unarmed_in(&tx, &process, &root, &cwd, &node)?;
+        layout_process::release_in(&tx, &process, &root, &cwd, &node, operator)?;
         db(tx.commit())
     }
 
@@ -1426,6 +1609,7 @@ impl SessionStore {
                 "finite Job exposure writer/owner changed before publication",
             ));
         }
+        let provenance = original_exposure(&tx, &existing, actor.as_str())?.provenance;
         match existing.state {
             FiniteExposureState::Published => return Ok(existing),
             FiniteExposureState::Released => {
@@ -1434,12 +1618,6 @@ impl SessionStore {
                 ))
             }
             FiniteExposureState::Reserved => {}
-        }
-        let provenance = reservation_provenance(&tx, generation, canonical_ref)?;
-        if provenance.initiating_actor != actor.as_str() {
-            return Err(Error::Denied(
-                "finite Job exposure initiating actor changed before publication",
-            ));
         }
 
         let txid = durability::tx_id()?;
@@ -1487,10 +1665,7 @@ impl SessionStore {
                 "finite Event source is not a current publication",
             ));
         }
-        let provenance = reservation_provenance(&tx, generation, canonical_ref)?;
-        if provenance.initiating_actor != actor.as_str() {
-            return Err(Error::Denied("finite Event publication actor changed"));
-        }
+        let provenance = original_exposure(&tx, &exposure, actor.as_str())?.provenance;
 
         // These are the only system Events on a finite root. The existing
         // source counter records the one terminal transition across replay,
@@ -1522,11 +1697,13 @@ impl SessionStore {
         let actual = authoritative_binding(&tx, actor, binding)?;
         let existing = match latest(&tx, generation, canonical_ref)? {
             None => {
+                require_no_exposure_history(&tx, &key)?;
                 db(tx.commit())?;
                 return Ok(());
             }
             Some(existing) => existing,
         };
+        let provenance = original_exposure(&tx, &existing, actor.as_str())?.provenance;
         match existing.state {
             FiniteExposureState::Released => {
                 db(tx.commit())?;
@@ -1541,12 +1718,6 @@ impl SessionStore {
         }
         if existing.session_id != actual.session_id || existing.branch_id != actual.branch_id {
             return Err(Error::Denied("finite Job exposure release owner changed"));
-        }
-        let provenance = reservation_provenance(&tx, generation, canonical_ref)?;
-        if provenance.initiating_actor != actor.as_str() {
-            return Err(Error::Denied(
-                "finite Job exposure initiating actor changed before release",
-            ));
         }
         let txid = durability::tx_id()?;
         let encoded = serde_json::to_value(payload(
@@ -1763,6 +1934,10 @@ mod tests {
             "no-start does not authorize replay"
         );
         let mut stale = claim(&job, 2, &paths.tool_root).unwrap();
+        let prepared = hold(&job).unwrap();
+        let local = store
+            .prepare_finite_process_launch(&actor, &owner, "host", &job)
+            .unwrap();
         // Model failback after claim: same local writer, different epoch.
         store
             .connection()
@@ -1774,9 +1949,28 @@ mod tests {
             .unwrap();
         assert!(matches!(stale.arm(), Err(Error::Conflict(_))));
         assert!(matches!(
+            local.with_admission(|| panic!("a preparation pin cannot authorize a stale launch")),
+            Err(Error::Conflict(_))
+        ));
+        drop(prepared);
+        assert!(matches!(
             hold(&job),
             Err(Error::Denied("finite Job layout writer/owner changed"))
         ));
+        // A rebuilt index cannot rebind the original reservation to the new writer.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE job_exposure_current SET writer_epoch=writer_epoch+1
+             WHERE kind='finite' AND generation='host' AND canonical_ref=?1",
+                [&job],
+            )
+            .unwrap();
+        assert!(matches!(hold(&job), Err(Error::Denied(_))));
+        assert!(store
+            .finite_job_recovery_generation(&actor, &owner, &job)
+            .is_err());
         assert!(matches!(
             close(&store, &first, "first"),
             Err(Error::Conflict(
@@ -1792,6 +1986,17 @@ mod tests {
         store
             .finite_job_exposure_release_unpublished(&actor, &owner, "host", &retired)
             .unwrap();
+        // A stale projection cannot revive a release while the node waits to spawn.
+        let changed = store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE job_exposure_current SET state='reserved'
+                 WHERE kind='finite' AND generation='host' AND canonical_ref=?1 AND state='released'",
+                [&retired],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
         let unavailable = "finite Job layout reservation is no longer runnable";
         assert!(matches!(retired_claim.arm(), Err(Error::Denied(msg)) if msg == unavailable));
         assert!(matches!(
@@ -1808,25 +2013,125 @@ mod tests {
         // Fresh work uses a new Job. Never update the old reservation's writer.
         let job = format!("{agent}/t:1/j:process-current");
         reserve(&job);
-        let pin = hold(&job).unwrap();
+        let (pin, admit_worker) = store
+            .prepare_finite_native_worker(&actor, &owner, "host", &job, &paths.tool_root)
+            .unwrap();
         assert!(matches!(
             close(&store, &second, "second"),
             Err(Error::Conflict("Sandbox layout still has native workers"))
         ));
+        let queued = store
+            .prepare_finite_process_launch(&actor, &owner, "host", &job)
+            .unwrap();
+        // Same active principal after an authority rotation, not the same grant.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE users SET security_epoch=security_epoch+1
+             WHERE user_id=(SELECT owner_user_id FROM sessions WHERE id=?1)",
+                [&session.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            queued.with_admission(|| panic!("changed Actor must not reach spawn")),
+            Err(Error::Denied("native layout Actor authority changed"))
+        ));
+        assert!(matches!(admit_worker(), Err(Error::Denied(_))));
         drop(pin);
+        let mut held = claim(&job, 6, &paths.tool_root).unwrap();
+        store
+            .agent_admission(&actor, &agent, crate::AgentAdmission::Held, None)
+            .unwrap();
+        assert!(matches!(
+            held.arm_with(|| panic!("held Agent must not reach spawn")),
+            Err(Error::Denied("Agent admission is held"))
+        ));
+        assert!(matches!(
+            close(&store, &second, "second"),
+            Err(Error::Conflict(
+                "Sandbox layout still has unresolved Process custody"
+            ))
+        ));
+        held.settle(Some(ProcessReleaseEvidence::NotStarted))
+            .unwrap();
+        store
+            .agent_admission(&actor, &agent, crate::AgentAdmission::Open, None)
+            .unwrap();
         // Losing a reservation before arming is different from losing an
         // armed worker. Neither may be released from the Job's terminal fact.
-        drop(claim(&job, 2, &paths.tool_root).unwrap());
+        let pending = claim(&job, 2, &paths.tool_root).unwrap();
         assert!(store
             .release_unarmed_finite_process_layout(&actor, &owner, "host", &job, 2)
             .is_err());
-        let mut armed = claim(&job, 3, &paths.tool_root).unwrap();
-        armed.arm().unwrap();
-        drop(armed);
-        let mut late = claim(&job, 4, &paths.tool_root).unwrap();
+        let node = format!("host:{job}/n:2");
+        let reservation = format!("layout-unarmed-v1:{node}");
+        let change_last = |store: &SessionStore, from: &str, to: &str| {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE local_coordination_leases SET run_id=?2 WHERE rowid=(
+                       SELECT rowid FROM local_coordination_leases
+                       WHERE scope_kind='execution' AND run_id=?1 ORDER BY rowid DESC LIMIT 1)",
+                    params![from, to],
+                )
+                .unwrap()
+        };
+        // If only the cwd looks armed, roll back the root release too.
+        // Both paths must still recover after reopen.
+        assert_eq!(change_last(&store, &reservation, &node), 1);
+        assert!(matches!(
+            pending.settle(Some(ProcessReleaseEvidence::NotStarted)),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(change_last(&store, &node, &reservation), 1);
+        let fresh_node = format!("host:{job}/n:7");
+        assert_eq!(change_last(&store, &reservation, &fresh_node), 1);
+        assert!(matches!(
+            claim(&job, 7, &paths.tool_root),
+            Err(Error::Conflict(
+                "original Process layout claim already exists"
+            ))
+        ));
+        assert_eq!(change_last(&store, &fresh_node, &reservation), 1);
+        let mut fresh = claim(&job, 7, &paths.tool_root).unwrap();
+        assert_eq!(change_last(&store, &reservation, &fresh_node), 1);
+        assert!(matches!(
+            fresh.arm(),
+            Err(Error::Conflict(
+                "finite Process layout claim has extra paths"
+            ))
+        ));
+        assert_eq!(change_last(&store, &fresh_node, &reservation), 1);
+        // Publication, unlike release, keeps a queued node runnable.
         store
             .finite_job_exposure_publish(&actor, &owner, "host", &job)
             .unwrap();
+        fresh
+            .arm_with(|| {
+                assert!(
+                    store.inner.conn.try_lock().is_err(),
+                    "retain writer exclusion through spawn"
+                );
+            })
+            .unwrap();
+        fresh
+            .settle(Some(ProcessReleaseEvidence::NotStarted))
+            .unwrap();
+
+        let mut armed = claim(&job, 3, &paths.tool_root).unwrap();
+        armed.arm().unwrap();
+        let extra = format!("layout-unarmed-v1:host:{job}/n:3");
+        assert_eq!(change_last(&store, &reservation, &extra), 1);
+        assert!(matches!(
+            armed.settle(Some(ProcessReleaseEvidence::ClosedScopeEmpty)),
+            Err(Error::Conflict(
+                "finite Process layout claim has extra paths"
+            ))
+        ));
+        assert_eq!(change_last(&store, &extra, &reservation), 1);
+        let mut late = claim(&job, 4, &paths.tool_root).unwrap();
         store
             .finite_job_events_settled(&actor, &owner, "host", &job)
             .unwrap();
@@ -1839,6 +2144,77 @@ mod tests {
             .unwrap();
         drop(store);
 
+        let reopened = SessionStore::open(&state.0).unwrap();
+        // Model a mixed durable set: cwd was marked armed, but the earlier
+        // root row still looks unarmed. Neither may be partially released.
+        assert_eq!(change_last(&reopened, &reservation, &node), 1);
+        assert!(matches!(
+            reopened.release_unarmed_finite_process_layout(&actor, &owner, "host", &job, 2),
+            Err(Error::Conflict(
+                "exact unarmed finite Process layout hazard is unavailable"
+            ))
+        ));
+        let confirm = |store: &SessionStore, coordinate| {
+            store.release_finite_process_layout(
+                &actor,
+                &owner,
+                "host",
+                &job,
+                coordinate,
+                FiniteLayoutRecovery::OperatorConfirmedQuiescent,
+            )
+        };
+        assert!(confirm(&reopened, 2).is_err(), "mixed arm state");
+        let hazards = || -> u64 {
+            reopened
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM local_coordination_leases
+                     WHERE scope_kind='execution' AND state='hazard' AND run_id IN (?1, ?2)",
+                    params![reservation, node],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            hazards(),
+            2,
+            "a refused mixed set releases neither layout path"
+        );
+        assert_eq!(change_last(&reopened, &node, &reservation), 1);
+
+        // Both expected paths are unarmed, but another armed row identifies
+        // this Node. Do not report a complete no-start release for the subset.
+        let other_node = format!("host:{job}/n:3");
+        assert_eq!(change_last(&reopened, &other_node, &node), 1);
+        assert!(matches!(
+            reopened.release_unarmed_finite_process_layout(&actor, &owner, "host", &job, 2),
+            Err(Error::Conflict(
+                "finite Process layout claim has extra paths"
+            ))
+        ));
+        assert_eq!(hazards(), 3);
+        assert_eq!(change_last(&reopened, &node, &other_node), 1);
+        let original = reopened
+            .finite_job_recovery_generation(&actor, &owner, &job)
+            .unwrap();
+        assert_eq!(original, "host");
+        // A second generation cannot shadow the original, even after
+        // withdrawing its own unpublished reservation.
+        reopened
+            .finite_job_exposure_reserve_new(&actor, &owner, "replacement", &job, 8)
+            .unwrap();
+        reopened
+            .finite_job_exposure_release_unpublished(&actor, &owner, "replacement", &job)
+            .unwrap();
+        assert!(reopened
+            .finite_job_recovery_generation(&actor, &owner, &job)
+            .is_err());
+        reopened
+            .release_unarmed_finite_process_layout(&actor, &owner, &original, &job, 2)
+            .unwrap();
+        drop(reopened);
         let reopened = SessionStore::open(&state.0).unwrap();
         reopened
             .release_unarmed_finite_process_layout(&actor, &owner, "host", &job, 2)
@@ -1859,6 +2235,15 @@ mod tests {
             ))
         ));
         let conn = reopened.connection().unwrap();
+        let releases: u64 = conn
+            .query_row(
+                "SELECT count(*) FROM local_coordination_events WHERE kind='lease.released'
+             AND json_extract(payload_json,'$.run_id')=?1",
+                [format!("host:{job}/n:2")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(releases, 2, "one release per retained layout path");
         let (key, generation) = conn
             .query_row(
                 "SELECT scope_key,generation FROM local_coordination_leases
@@ -1872,6 +2257,26 @@ mod tests {
             reopened.resolve_local_execution_hazard(&key, generation, "operator note"),
             Err(Error::Denied(_))
         ));
+        confirm(&reopened, 3).unwrap();
+        confirm(&reopened, 3).unwrap();
+        close(&reopened, &second, "second").unwrap().unwrap();
+        let resolutions: u64 = reopened
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM local_coordination_events WHERE kind='lease.hazard_resolved'
+                 AND json_extract(payload_json,'$.run_id')=?1
+                 AND json_extract(payload_json,'$.operator')=?2
+                 AND json_extract(payload_json,'$.operator_confirmed_quiescent')=1
+                 AND json_type(payload_json,'$.process_release') IS NULL",
+                params![other_node, actor.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            resolutions, 2,
+            "one manual resolution per path, no invented proof"
+        );
     }
 
     #[test]

@@ -2,13 +2,13 @@
 //! Same Project receipt, source coordinator and binding publication owner.
 use super::{
     insert_at_revision, next_source_rev, publish_source_change_in,
-    release::{observe_managed_in, release_event_id, ManagedMutation},
+    release::{managed_inputs_in, release_event_id, ManagedMutation},
     remove_binding_in, retained_in, SourceChange, VersionedSourceBinding,
 };
 use crate::{
     construction_receipt::{
-        self, ConstructionCandidate, ConstructionOperation, ConstructionPreparation,
-        PreparationState, SourceInvocation, SourceRecovery,
+        self, CheckedSourceClaim, ConstructionCandidate, ConstructionOperation,
+        ConstructionPreparation, PreparationState, SourceInvocation, SourceRecovery,
     },
     db, id, sandbox_owner,
     source_barrier::{require_unleased_layout_in, LayoutReservation},
@@ -137,20 +137,6 @@ impl AttachmentBoundary {
             .admit(self.bindings.len() + usize::from(!self.replace))
     }
 
-    // Check the original layout, not a fresh setter: its own source and
-    // first-layout reservations must remain held during recovery.
-    fn preflight_recovery_in(
-        &self,
-        store: &SessionStore,
-        c: &Connection,
-        actor: &PrincipalId,
-        sandbox: &str,
-    ) -> Result<()> {
-        let current = observe_managed_in(store, c, actor, sandbox, Some(self.expected_rev))?;
-        self.require_publishable(store, current.writer_epoch)?;
-        self.require_layout(&current.snapshot, &current.bindings)
-    }
-
     pub(crate) fn unpublished_in(&self, c: &Connection, sandbox: &str) -> Result<SandboxSnapshot> {
         let (snapshot, bindings) = retained_in(c, sandbox)?;
         self.require_layout(&snapshot, &bindings)?;
@@ -259,6 +245,7 @@ impl ManagedMutation {
     fn require_unleased_first_layout_in(&self, c: &Connection) -> Result<()> {
         if let Some((root, cwd)) = first_layout_paths(&self.snapshot, &self.bindings)? {
             require_unleased_layout_in(c, root, cwd)?;
+            crate::subagents::require_outside_bound_worktrees_in(c, root, cwd)?;
         }
         Ok(())
     }
@@ -497,6 +484,123 @@ fn new_request(
     Ok(creator)
 }
 
+struct FreshAttachment {
+    creator: String,
+    layout: ManagedMutation,
+    scope: StoreScope,
+}
+
+impl FreshAttachment {
+    fn capture_in(c: &Connection, creator: String, layout: ManagedMutation) -> Result<Self> {
+        Ok(Self {
+            creator,
+            layout,
+            scope: StoreScope::load(c)?,
+        })
+    }
+
+    fn require_current_in(
+        &self,
+        c: &Connection,
+        actor: &PrincipalId,
+        request_id: &str,
+    ) -> Result<()> {
+        let sandbox = &self.layout.snapshot.canonical_ref;
+        if StoreScope::load(c)? != self.scope
+            || new_request(c, actor, sandbox, request_id)? != self.creator
+            || managed_inputs_in(c, actor, sandbox, Some(self.layout.snapshot.rev))? != self.layout
+        {
+            return Err(Error::Conflict("attachment changed before planning"));
+        }
+        Ok(())
+    }
+
+    fn validate_preflight(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        request_id: &str,
+        replace: bool,
+    ) -> Result<()> {
+        let registry = store.inner.source_drivers.reader()?;
+        let validation = self.layout.validate(&registry);
+        store.read_agent_snapshot(|tx| {
+            self.require_current_in(tx, actor, request_id)?;
+            self.layout.preflight_attachment(store, tx, replace)
+        })?;
+        validation
+    }
+}
+
+struct AttachmentRecovery<'a> {
+    receipt: &'a ConstructionPreparation,
+    boundary: &'a AttachmentBoundary,
+    scope: StoreScope,
+    layout: ManagedMutation,
+    publication: bool,
+}
+
+impl<'a> AttachmentRecovery<'a> {
+    fn capture_in(
+        store: &SessionStore,
+        c: &Connection,
+        actor: &PrincipalId,
+        sandbox: &str,
+        receipt: &'a ConstructionPreparation,
+        publication: bool,
+    ) -> Result<Self> {
+        let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate else {
+            return Err(Error::Storage("attachment boundary unavailable"));
+        };
+        // The original layout may still hold its own source and layout reservations.
+        let layout = managed_inputs_in(c, actor, sandbox, Some(boundary.expected_rev))?;
+        if publication {
+            boundary.require_publishable(store, layout.writer_epoch)?;
+        }
+        boundary.require_layout(&layout.snapshot, &layout.bindings)?;
+        Ok(Self {
+            receipt,
+            boundary,
+            scope: StoreScope::load(c)?,
+            layout,
+            publication,
+        })
+    }
+
+    fn require_current_in(
+        &self,
+        store: &SessionStore,
+        c: &Connection,
+        actor: &PrincipalId,
+    ) -> Result<()> {
+        let sandbox = &self.layout.snapshot.canonical_ref;
+        let rev = self.layout.snapshot.rev;
+        if StoreScope::load(c)? != self.scope
+            || prior(c, actor, sandbox, &self.receipt.request_id)?
+                .1
+                .as_ref()
+                != Some(self.receipt)
+            || managed_inputs_in(c, actor, sandbox, Some(rev))? != self.layout
+        {
+            return Err(Error::Conflict(
+                "attachment recovery changed during validation",
+            ));
+        }
+        if self.publication {
+            self.boundary
+                .require_publishable(store, self.layout.writer_epoch)?;
+        }
+        Ok(())
+    }
+
+    fn validate_preflight(&self, store: &SessionStore, actor: &PrincipalId) -> Result<()> {
+        let registry = store.inner.source_drivers.reader()?;
+        let validation = self.layout.validate(&registry);
+        store.read_agent_snapshot(|tx| self.require_current_in(store, tx, actor))?;
+        validation
+    }
+}
+
 #[must_use = "retain original attachment custody through publication or reconciliation"]
 pub struct PreparedSandboxAttachment<'a> {
     store: &'a SessionStore,
@@ -526,11 +630,7 @@ impl<'a> PreparedSandboxAttachment<'a> {
             .prepared
     }
 
-    fn require_current_in(
-        &self,
-        tx: &Transaction<'_>,
-        publication: bool,
-    ) -> Result<SourceDriverRegistryReader> {
+    fn require_current_in(&self, tx: &Transaction<'_>, publication: bool) -> Result<()> {
         construction_receipt::require_unpublished_sources_in(
             tx,
             &self.actor,
@@ -539,13 +639,7 @@ impl<'a> PreparedSandboxAttachment<'a> {
         )?;
         let boundary = self.boundary();
         let sandbox = &self.observation.snapshot().canonical_ref;
-        let current = observe_managed_in(
-            self.store,
-            tx,
-            &self.actor,
-            sandbox,
-            Some(boundary.expected_rev),
-        )?;
+        let current = managed_inputs_in(tx, &self.actor, sandbox, Some(boundary.expected_rev))?;
         if publication {
             boundary.require_publishable(self.store, current.writer_epoch)?;
         }
@@ -554,17 +648,27 @@ impl<'a> PreparedSandboxAttachment<'a> {
                 "attachment authority or retained layout changed",
             ));
         }
-        let registry = self.store.inner.source_drivers.reader()?;
-        boundary.require_compatible(&registry)?;
-        self.receipt.require_compatible(&registry, None)?;
-        Ok(registry)
+        Ok(())
+    }
+
+    fn require_current(&self, publication: bool) -> Result<()> {
+        let mut connection = self.store.connection()?;
+        let tx = db(connection.transaction())?;
+        self.require_current_in(&tx, publication)?;
+        db(tx.commit())
+    }
+
+    fn validate_retained(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
+        self.observation.layout.validate(registry)?;
+        self.receipt.require_attachment_compatible(registry)
     }
 
     fn inspection_registry(&self, publication: bool) -> Result<SourceDriverRegistryReader> {
-        let mut connection = self.store.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let registry = self.require_current_in(&tx, publication)?;
-        db(tx.commit())?;
+        self.require_current(publication)?;
+        let registry = self.store.inner.source_drivers.reader()?;
+        let validation = self.validate_retained(&registry);
+        self.require_current(publication)?;
+        validation?;
         Ok(registry)
     }
 
@@ -592,17 +696,24 @@ impl<'a> PreparedSandboxAttachment<'a> {
         let result = (|| {
             let registry = self.inspection_registry(false)?;
             let result = inspect(&registry, &self.observation, self.source())?;
-            let (mut bindings, mut evidence) = construction_receipt::validate_inspected_bindings(
-                &registry,
-                &self.boundary().baseline,
-                vec![result],
-            )?;
-            self.receipt
-                .require_materializations(&self.inspection_registry(false)?, &bindings)?;
-            Ok((
-                bindings.pop().expect("one inspected binding"),
-                evidence.pop().expect("one inspected proof"),
-            ))
+            self.require_current(false)?;
+            let validation = (|| {
+                let (mut bindings, mut evidence) =
+                    construction_receipt::validate_inspected_bindings(
+                        &registry,
+                        &self.boundary().baseline,
+                        vec![result],
+                    )?;
+                self.validate_retained(&registry)?;
+                self.receipt
+                    .require_materializations(&registry, &bindings)?;
+                Ok((
+                    bindings.pop().expect("one inspected binding"),
+                    evidence.pop().expect("one inspected proof"),
+                ))
+            })();
+            self.require_current(false)?;
+            validation
         })();
         match result {
             Ok((binding, evidence)) => Ok(InspectedSandboxAttachment {
@@ -672,6 +783,12 @@ impl InspectedSandboxAttachment<'_> {
                 &self.binding,
                 &self.evidence,
             )?;
+            attach.require_current(true)?;
+            let validation = attach.validate_retained(&registry).and_then(|()| {
+                registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Binding(
+                    &self.binding,
+                ))
+            });
             construction_receipt::publish_sources(
                 attach.store,
                 &attach.actor,
@@ -681,12 +798,10 @@ impl InspectedSandboxAttachment<'_> {
                 vec![proof],
                 |tx| {
                     attach.require_current_in(tx, true)?;
+                    validation?;
                     let boundary = attach.boundary();
                     let sandbox = &attach.observation.snapshot().canonical_ref;
                     let rev = next_source_rev(boundary.expected_rev)?;
-                    registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Binding(
-                        &self.binding,
-                    ))?;
                     let released = if let Some((old, original)) = attach.observation.replaced() {
                         remove_binding_in(tx, sandbox, &old.binding.name, old.binding_rev)?;
                         Some(release_event_id(sandbox, original)?)
@@ -763,38 +878,44 @@ impl SessionStore {
         intent: SandboxAttachmentIntent,
     ) -> Result<()> {
         owner(self)?;
-        self.read_agent_snapshot(|tx| {
-            let (_, receipt) = prior(tx, actor, sandbox, request_id)?;
-            let state = receipt.as_ref().map(|r| r.state);
-            match intent {
-                SandboxAttachmentIntent::Fresh => SourceInvocation::Fresh.require_state(state),
-                SandboxAttachmentIntent::Recover => SourceInvocation::Recover.require_state(state),
-                SandboxAttachmentIntent::Abandon => require_abandonable(state),
-            }?;
-            let Some(receipt) = receipt else {
-                // No CAS until policy is read. Observe only; never submit this revision.
-                return observe_managed_in(self, tx, actor, sandbox, None)?
-                    .preflight_attachment(self, tx, replace);
-            };
-            let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate
-            else {
-                return Err(Error::Storage("attachment boundary unavailable"));
-            };
-            if boundary.replace != replace {
-                return Err(Error::Conflict("attachment request differs from original"));
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        let (creator, receipt) = prior(&tx, actor, sandbox, request_id)?;
+        let state = receipt.as_ref().map(|r| r.state);
+        match intent {
+            SandboxAttachmentIntent::Fresh => SourceInvocation::Fresh.require_state(state),
+            SandboxAttachmentIntent::Recover => SourceInvocation::Recover.require_state(state),
+            SandboxAttachmentIntent::Abandon => require_abandonable(state),
+        }?;
+        let Some(receipt) = receipt else {
+            // No caller CAS until policy is read. This revision only fences the observation.
+            let layout = managed_inputs_in(&tx, actor, sandbox, None)?;
+            layout.preflight_attachment(self, &tx, replace)?;
+            let fresh = FreshAttachment::capture_in(&tx, creator, layout)?;
+            db(tx.commit())?;
+            drop(connection);
+            return fresh.validate_preflight(self, actor, request_id, replace);
+        };
+        let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate else {
+            return Err(Error::Storage("attachment boundary unavailable"));
+        };
+        if boundary.replace != replace {
+            return Err(Error::Conflict("attachment request differs from original"));
+        }
+        // Terminal replay needs disclosure, not the old layout or writer.
+        if receipt.state.unresolved() {
+            if matches!(intent, SandboxAttachmentIntent::Recover) {
+                let recovery =
+                    AttachmentRecovery::capture_in(self, &tx, actor, sandbox, &receipt, true)?;
+                db(tx.commit())?;
+                drop(connection);
+                return recovery.validate_preflight(self, actor);
             }
-            // Terminal replay needs disclosure, not the old layout or writer.
-            if receipt.state.unresolved() {
-                if matches!(intent, SandboxAttachmentIntent::Recover) {
-                    boundary.preflight_recovery_in(self, tx, actor, sandbox)?;
-                } else {
-                    // Cleanup needs today's writer, not the old admission cap.
-                    boundary.authorize(tx, actor, sandbox)?;
-                    boundary.unpublished_in(tx, sandbox)?;
-                }
-            }
-            Ok(())
-        })
+            // Cleanup needs today's writer, not the old admission cap.
+            boundary.authorize(&tx, actor, sandbox)?;
+            boundary.unpublished_in(&tx, sandbox)?;
+        }
+        db(tx.commit())
     }
 
     pub fn sandbox_replay_attachment(
@@ -895,7 +1016,7 @@ impl SessionStore {
         owner(self)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction())?;
-        let (_, receipt) = prior(&tx, actor, sandbox, request_id)?;
+        let (creator, receipt) = prior(&tx, actor, sandbox, request_id)?;
         if let Some(receipt) = &receipt {
             let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate
             else {
@@ -917,18 +1038,29 @@ impl SessionStore {
             }
             .require_original(sandbox, receipt)?;
             if matches!(invocation, SourceInvocation::Recover) && receipt.state.unresolved() {
-                boundary.preflight_recovery_in(self, &tx, actor, sandbox)?;
+                let recovery =
+                    AttachmentRecovery::capture_in(self, &tx, actor, sandbox, receipt, true)?;
+                db(tx.commit())?;
+                drop(connection);
+                recovery.validate_preflight(self, actor)?;
+                return Ok(None);
             }
         } else if let AttachmentSelection::Binding(binding) = selection {
             // A new keyed setter supplies the name and CAS, but neither
             // the private version nor authority to replace the old one.
-            let layout = observe_managed_in(self, &tx, actor, sandbox, Some(expected_rev))?;
+            invocation.require_state(None)?;
+            let layout = managed_inputs_in(&tx, actor, sandbox, Some(expected_rev))?;
             caller.check_writer(&layout.snapshot.project_ref, layout.writer_epoch)?;
             let replace = layout
                 .bindings
                 .iter()
                 .any(|b| &b.binding.name == binding.name);
             layout.preflight_attachment(self, &tx, replace)?;
+            let fresh = FreshAttachment::capture_in(&tx, creator, layout)?;
+            db(tx.commit())?;
+            drop(connection);
+            fresh.validate_preflight(self, actor, request_id, replace)?;
+            return Ok(None);
         }
         let result = if let Some(receipt) = invocation.applied(receipt.as_ref())? {
             if receipt.result_ref.as_deref() != Some(sandbox) {
@@ -1002,11 +1134,9 @@ impl SessionStore {
         let (anchor, replace) = selection;
         owner(self)?;
         anchor.validate()?;
-        let (creator, observation, scope) = {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let creator = new_request(&tx, actor, sandbox, request_id)?;
-            let layout = observe_managed_in(self, &tx, actor, sandbox, Some(expected_rev))?;
+        let (fresh, sources) = self.read_agent_snapshot(|tx| {
+            let creator = new_request(tx, actor, sandbox, request_id)?;
+            let layout = managed_inputs_in(tx, actor, sandbox, Some(expected_rev))?;
             caller.check_writer(&layout.snapshot.project_ref, layout.writer_epoch)?;
             self.source_set_limit()
                 .admit(layout.bindings.len() + usize::from(!replace))?;
@@ -1018,25 +1148,35 @@ impl SessionStore {
             {
                 return Err(Error::Conflict("source materialization requires the selected name to match its attach/replace mode"));
             }
-            self.inner
-                .source_drivers
-                .reader()?
-                .resolve(&anchor.pin()?)?;
-            layout.require_unleased_first_layout_in(&tx)?;
-            attachment_source_set(&layout.bindings, &anchor)?.require_unleased_in(&tx)?;
-            let scope = StoreScope::load(&tx)?;
-            db(tx.commit())?;
-            (
-                creator,
-                SandboxAttachment {
-                    layout,
-                    baseline: SourceSet {
-                        coverage: SourceCoverage::Selected,
-                        anchors: vec![anchor],
-                    },
-                },
-                scope,
-            )
+            let sources = attachment_source_set(&layout.bindings, &anchor)?;
+            layout.require_unleased_first_layout_in(tx)?;
+            sources.require_unleased_in(tx)?;
+            Ok((FreshAttachment::capture_in(tx, creator, layout)?, sources))
+        })?;
+        {
+            let registry = self.inner.source_drivers.reader()?;
+            let validation = fresh.layout.validate(&registry).and_then(|()| {
+                registry.resolve(&anchor.pin()?)?;
+                Ok(())
+            });
+            self.read_agent_snapshot(|tx| {
+                fresh.require_current_in(tx, actor, request_id)?;
+                fresh.layout.require_unleased_first_layout_in(tx)?;
+                sources.require_unleased_in(tx)
+            })?;
+            validation?;
+        }
+        let FreshAttachment {
+            creator,
+            layout,
+            scope,
+        } = fresh;
+        let observation = SandboxAttachment {
+            layout,
+            baseline: SourceSet {
+                coverage: SourceCoverage::Selected,
+                anchors: vec![anchor],
+            },
         };
         let prepare_id = id("sbxattach")?;
         let prepared = plan(&observation, &prepare_id)?;
@@ -1081,19 +1221,23 @@ impl SessionStore {
             result_ref: None,
             note: None,
         };
+        let compatibility = CheckedSourceClaim::for_attachment(self, &receipt, |registry| {
+            observation.layout.validate(registry)
+        });
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         if StoreScope::load(&tx)? != scope
             || new_request(&tx, actor, sandbox, request_id)? != receipt.creator
-            || observe_managed_in(self, &tx, actor, sandbox, Some(expected_rev))?
-                != observation.layout
+            || managed_inputs_in(&tx, actor, sandbox, Some(expected_rev))? != observation.layout
         {
             return Err(Error::Conflict("attachment changed during planning"));
         }
         receipt.candidate.require_absent_in(&tx)?;
         observation.layout.require_unleased_first_layout_in(&tx)?;
-        let barrier = construction_receipt::claim_sources_in(self, &tx, actor, &receipt, &set)?;
+        let checked = compatibility?;
+        let barrier = checked.claim_in(&tx, actor, &set)?;
         db(tx.commit())?;
+        drop(checked);
         Ok(PreparedSandboxAttachment {
             store: self,
             actor: actor.clone(),
@@ -1135,7 +1279,7 @@ impl SessionStore {
     ) -> Result<Option<PreparedSandboxAttachment<'_>>> {
         owner(self)?;
         let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let tx = db(connection.transaction())?;
         let (_, receipt) = prior(&tx, actor, sandbox, request_id)?;
         let receipt = receipt.ok_or(Error::Denied("original attachment unavailable"))?;
         if let Some(request) = exact {
@@ -1147,26 +1291,34 @@ impl SessionStore {
         if !receipt.state.unresolved() {
             return Err(Error::Conflict("attachment already terminal"));
         }
-        let ConstructionCandidate::SandboxAttachment { boundary, .. } = &receipt.candidate else {
-            return Err(Error::Storage("attachment boundary unavailable"));
-        };
-        receipt.candidate.require_absent_in(&tx)?;
-        let layout = observe_managed_in(self, &tx, actor, sandbox, Some(boundary.expected_rev))?;
-        if matches!(intent, SourceRecovery::Publish(())) {
-            boundary.require_publishable(self, layout.writer_epoch)?;
-        }
+        let recovery = AttachmentRecovery::capture_in(
+            self,
+            &tx,
+            actor,
+            sandbox,
+            &receipt,
+            matches!(intent, SourceRecovery::Publish(())),
+        )?;
+        db(tx.commit())?;
+        drop(connection);
         let registry = self.inner.source_drivers.reader()?;
-        boundary.require_compatible(&registry)?;
-        receipt.require_compatible(&registry, None)?;
+        let validation = recovery
+            .layout
+            .validate(&registry)
+            .and_then(|()| receipt.require_attachment_compatible(&registry));
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        recovery.require_current_in(self, &tx, actor)?;
+        validation?;
         let barrier = self.recover_source_mutation_barrier_in(
             &tx,
-            &boundary.mutation_set(&layout.snapshot)?,
+            &recovery.boundary.mutation_set(&recovery.layout.snapshot)?,
             receipt.candidate.prepare_id(),
         )?;
         construction_receipt::require_unpublished_sources_in(&tx, actor, &receipt, &barrier)?;
         let observation = SandboxAttachment {
-            layout,
-            baseline: boundary.baseline.clone(),
+            layout: recovery.layout,
+            baseline: recovery.boundary.baseline.clone(),
         };
         db(tx.commit())?;
         Ok(Some(PreparedSandboxAttachment {

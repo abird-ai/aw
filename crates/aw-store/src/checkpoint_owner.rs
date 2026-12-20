@@ -146,10 +146,10 @@ impl StoredSource {
         })
     }
 
-    fn summary(&self) -> CheckpointSourceSummary {
+    fn into_summary(self) -> CheckpointSourceSummary {
         CheckpointSourceSummary {
-            name: self.anchor.name.clone(),
-            driver: self.anchor.driver.clone(),
+            name: self.anchor.name,
+            driver: self.anchor.driver,
             anchor_schema: self.anchor.anchor_schema,
             access: self.anchor.access,
             checkpoint_policy: self.anchor.checkpoint_policy,
@@ -158,12 +158,12 @@ impl StoredSource {
     }
 }
 
-fn sources_in(
+fn read_stored_sources_in<T>(
     connection: &Connection,
     checkpoint: &str,
-    coverage: SourceCoverage,
-) -> Result<(SourceSet, Vec<SourceCompatibility>)> {
-    let mut query = db(connection.prepare(
+    project: impl Fn(StoredSource) -> T,
+) -> Result<Vec<T>> {
+    let mut query = db(connection.prepare_cached(
         "SELECT source_name,driver_key,anchor_schema,source_ref,
                 captured_access,captured_checkpoint_policy,anchor_identity,retention,
                 anchor_fields_json,compatibility
@@ -171,17 +171,43 @@ fn sources_in(
          ORDER BY source_name LIMIT ?2",
     ))?;
     let mut rows = db(query.query(params![checkpoint, HARD_MAX_SOURCES_PER_SANDBOX + 1]))?;
-    let mut anchors = Vec::new();
-    let mut compatibilities = Vec::new();
+    let mut sources = Vec::new();
     while let Some(row) = db(rows.next())? {
-        validate_source_set_hard_limit(anchors.len() + 1)?;
-        let stored = StoredSource::decode(row)?;
-        anchors.push(stored.anchor);
-        compatibilities.push(stored.compatibility);
+        validate_source_set_hard_limit(sources.len() + 1)?;
+        sources.push(project(StoredSource::decode(row)?));
     }
-    let set = SourceSet { coverage, anchors };
+    Ok(sources)
+}
+
+fn stored_sources_in(
+    connection: &Connection,
+    checkpoint: &str,
+    coverage: SourceCoverage,
+) -> Result<Vec<StoredSource>> {
+    let sources = read_stored_sources_in(connection, checkpoint, std::convert::identity)?;
+    coverage.validate_anchors(sources.iter().map(|source| &source.anchor))?;
+    Ok(sources)
+}
+
+fn read_source_set_in(
+    connection: &Connection,
+    checkpoint: &str,
+    coverage: SourceCoverage,
+) -> Result<SourceSet> {
+    Ok(SourceSet {
+        coverage,
+        anchors: read_stored_sources_in(connection, checkpoint, |source| source.anchor)?,
+    })
+}
+
+fn sources_in(
+    connection: &Connection,
+    checkpoint: &str,
+    coverage: SourceCoverage,
+) -> Result<SourceSet> {
+    let set = read_source_set_in(connection, checkpoint, coverage)?;
     set.validate()?;
-    Ok((set, compatibilities))
+    Ok(set)
 }
 
 struct CheckpointRow {
@@ -274,6 +300,23 @@ fn snapshot_in(
     Ok(snapshot_projected_in(connection, actor, checkpoint, None, None)?.snapshot)
 }
 
+fn authorize_metadata_source_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    project: Option<&str>,
+    key: AgentKey<'_>,
+    source: &str,
+) -> Result<()> {
+    if let Some(project) = project {
+        require_checkpoint_project(project, source)?;
+    }
+    agent_owner::authorize_permission(connection, actor, key, AgentPermission::View)?;
+    if agent_owner::canonical_ref(connection, key)? != source {
+        return Err(Error::Storage("checkpoint source Agent identity changed"));
+    }
+    Ok(())
+}
+
 fn snapshot_projected_in(
     connection: &Connection,
     actor: &PrincipalId,
@@ -282,15 +325,14 @@ fn snapshot_projected_in(
     approval: Option<&crate::SourceMetadataApproval>,
 ) -> Result<crate::SourceMetadataView<CheckpointSnapshot>> {
     let mut row = row_in(connection, checkpoint)?;
-    if let Some(project) = project {
-        require_checkpoint_project(project, &row.snapshot.source_agent_ref)?;
-    }
+    authorize_metadata_source_in(
+        connection,
+        actor,
+        project,
+        AgentKey::new(&row.session, &row.branch),
+        &row.snapshot.source_agent_ref,
+    )?;
     let mut disclosed = Vec::new();
-    let key = AgentKey::new(&row.session, &row.branch);
-    agent_owner::authorize_permission(connection, actor, key, AgentPermission::View)?;
-    if agent_owner::canonical_ref(connection, key)? != row.snapshot.source_agent_ref {
-        return Err(Error::Storage("checkpoint source Agent identity changed"));
-    }
     // A retired checkpoint is a replay tombstone. Retention metadata may have
     // been cleaned; never require a released history/source object to read it.
     if row.snapshot.lifecycle == CheckpointLifecycle::Live {
@@ -300,25 +342,18 @@ fn snapshot_projected_in(
                 "checkpoint history head disagrees with its base",
             ));
         }
-        let (sources, compatibility) =
-            sources_in(connection, checkpoint, row.snapshot.source_coverage)?;
-        row.snapshot.sources = sources
-            .anchors
-            .into_iter()
-            .zip(compatibility)
-            .map(|(anchor, compatibility)| {
-                if let Some(source) =
-                    approval.and_then(|approval| approval.anchor(&row.snapshot, &anchor))
-                {
-                    disclosed.push(source);
-                }
-                StoredSource {
-                    anchor,
-                    compatibility,
-                }
-                .summary()
-            })
-            .collect();
+        row.snapshot.sources =
+            stored_sources_in(connection, checkpoint, row.snapshot.source_coverage)?
+                .into_iter()
+                .map(|stored| {
+                    if let Some(source) =
+                        approval.and_then(|approval| approval.anchor(&row.snapshot, &stored.anchor))
+                    {
+                        disclosed.push(source);
+                    }
+                    stored.into_summary()
+                })
+                .collect();
     }
     Ok(crate::SourceMetadataView {
         snapshot: row.snapshot,
@@ -341,20 +376,30 @@ struct Publication<'a> {
     request_fingerprint: &'a str,
 }
 
+fn validate_retained_anchors(
+    registry: &SourceDriverRegistryReader,
+    checkpoint: &str,
+    anchors: &[SourceAnchor],
+) -> Result<()> {
+    // Check exact checkpoint identity, not physical authority or retention.
+    registry.with_validation(|validation| {
+        for anchor in anchors {
+            validation.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
+                checkpoint,
+                anchor,
+            })?;
+        }
+        Ok(())
+    })
+}
+
+// Source-bearing publication holds its validated anchors and driver reader through commit.
 fn publish_in(
     tx: &Transaction<'_>,
-    registry: &SourceDriverRegistryReader,
     limit: SourceSetLimit,
     publication: Publication<'_>,
 ) -> Result<()> {
     publication.sources.admit(limit)?;
-    // Check exact checkpoint identity, not physical authority or retention.
-    for anchor in &publication.sources.anchors {
-        registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
-            checkpoint: publication.checkpoint,
-            anchor,
-        })?;
-    }
     let reference = agent_owner::canonical_ref(tx, publication.source)?;
     let history_head = history_head_in(tx, publication.history_base_id)?;
     db(tx.execute(
@@ -661,10 +706,8 @@ impl SessionStore {
         }
         let history = history_owner::seal_latest_committed_in(&tx, &session, &branch)?;
         let checkpoint = id("cp")?;
-        let registry = self.inner.source_drivers.reader()?;
         publish_in(
             &tx,
-            &registry,
             self.inner.source_limit,
             Publication {
                 actor,
@@ -696,6 +739,41 @@ impl SessionStore {
         Ok(self
             .checkpoint_read(caller.into(), checkpoint, None)?
             .snapshot)
+    }
+
+    /// Recheck the authority for an already-read metadata projection without
+    /// loading anchors or history. Retirement no longer discloses live sources.
+    pub fn require_checkpoint_metadata_view<'a>(
+        &self,
+        caller: impl Into<crate::MetadataCaller<'a>>,
+        original: &crate::CheckpointMetadata,
+    ) -> Result<()> {
+        label(&original.id, 128)?;
+        caller.into().read_in_project(self, |tx, actor, project| {
+            let mut query = db(tx.prepare_cached(
+                "SELECT source_session_id,source_branch_id,lifecycle FROM checkpoints
+                 WHERE checkpoint_id=?1 AND source_agent_ref=?2",
+            ))?;
+            let (session, branch, lifecycle): (String, String, String) = db(query
+                .query_row(params![original.id, original.source_agent_ref], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional())?
+            .ok_or(Error::Denied("checkpoint unavailable or not authorized"))?;
+            authorize_metadata_source_in(
+                tx,
+                actor,
+                project,
+                AgentKey::new(&session, &branch),
+                &original.source_agent_ref,
+            )?;
+            if CheckpointLifecycle::parse(&lifecycle)? != original.lifecycle {
+                return Err(Error::Conflict(
+                    "checkpoint lifecycle changed before disclosure",
+                ));
+            }
+            Ok(())
+        })
     }
 
     /// Current history view and independent exact anchor disclosure in the
@@ -742,12 +820,11 @@ pub(crate) fn visit_driver_artifacts(
     while let Some(row) = db(rows.next())? {
         let checkpoint: String = db(row.get(0))?;
         let coverage = parse_coverage(&db(row.get::<_, String>(1))?)?;
-        let (set, _) = sources_in(connection, &checkpoint, coverage)?;
-        for anchor in set.anchors {
-            if &anchor.driver == driver {
+        for stored in stored_sources_in(connection, &checkpoint, coverage)? {
+            if &stored.anchor.driver == driver {
                 visit(aw_agent_core::RetainedSourceArtifact::Anchor {
                     checkpoint: &checkpoint,
-                    anchor: &anchor,
+                    anchor: &stored.anchor,
                 })?;
             }
         }
@@ -772,15 +849,18 @@ pub(crate) fn revalidate_in(
     while let Some(row) = db(rows.next())? {
         let checkpoint: String = db(row.get(0))?;
         let coverage = parse_coverage(&db(row.get::<_, String>(1))?)?;
-        let (set, compatibilities) = sources_in(connection, &checkpoint, coverage)?;
-        for (anchor, stored) in set.anchors.into_iter().zip(compatibilities) {
+        for StoredSource {
+            anchor,
+            compatibility: previous,
+        } in stored_sources_in(connection, &checkpoint, coverage)?
+        {
             let next = compatibility(registry.validate_retained(
                 aw_agent_core::RetainedSourceArtifact::Anchor {
                     checkpoint: &checkpoint,
                     anchor: &anchor,
                 },
             ))?;
-            if next != stored {
+            if next != previous {
                 db(connection.execute(
                     "UPDATE checkpoint_sources SET compatibility=?1
                      WHERE checkpoint_id=?2 AND source_name=?3",
@@ -1102,12 +1182,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let insert = |store: &SessionStore, id: &str, set: &SourceSet, limit: SourceSetLimit| {
+            let registry = store.inner.source_drivers.reader()?;
+            validate_retained_anchors(&registry, id, &set.anchors)?;
             let mut connection = store.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             let history = history_owner::seal_in(&tx, &session.id, &branch.id)?;
             publish_in(
                 &tx,
-                &store.inner.source_drivers.reader()?,
                 limit,
                 Publication {
                     actor: &actor,
@@ -1151,8 +1232,8 @@ mod tests {
             .all(|source| source.compatibility == SourceCompatibility::Compatible));
         assert!(!crate::json(&expected).unwrap().contains("protected-"));
         {
-            let conn = store.connection().unwrap();
-            assert_eq!(sources_in(&conn, &checkpoint, set.coverage).unwrap().0, set);
+            let mut conn = store.connection().unwrap();
+            assert_eq!(sources_in(&conn, &checkpoint, set.coverage).unwrap(), set);
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM checkpoints", [], |r| r
                     .get::<_, u64>(0))
@@ -1178,6 +1259,26 @@ mod tests {
                     [&checkpoint]
                 )
                 .is_err());
+            // A later sibling owned by another driver still invalidates
+            // the complete durable set before the first dependency visit.
+            {
+                let tx = conn.transaction().unwrap();
+                assert_eq!(
+                    tx.execute(
+                        "INSERT INTO checkpoint_sources SELECT checkpoint_id,'zzz',driver_key,
+                     anchor_schema,source_ref,captured_access,captured_checkpoint_policy,
+                     'https://invalid.invalid',retention,anchor_fields_json,compatibility
+                     FROM checkpoint_sources WHERE checkpoint_id=?1 AND source_name='dataset'",
+                        [&checkpoint],
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert!(matches!(
+                    visit_driver_artifacts(&tx, &git, |_| panic!("visited before validating siblings")),
+                    Err(Error::Config(reason)) if reason == "source anchor requires opaque identities, not URLs"
+                ));
+            }
             // Actual retirement changes lifecycle only; replay survives and
             // the historical ID is no longer a live history retention root.
             drop(conn);
@@ -1239,22 +1340,43 @@ mod tests {
             degraded
         );
         assert_eq!(
-            sources_in(&store.connection().unwrap(), &checkpoint, set.coverage)
-                .unwrap()
-                .0,
+            sources_in(&store.connection().unwrap(), &checkpoint, set.coverage).unwrap(),
             set
         );
         let backup = temp.0.join("checkpoint-backup.sqlite3");
         store.backup(&backup).unwrap();
         drop(store);
 
+        #[derive(Default)]
+        struct CleanupProbeState {
+            store: Option<crate::WeakSessionStore>,
+            calls: usize,
+        }
+        struct CleanupProbe(Arc<std::sync::Mutex<CleanupProbeState>>);
+        impl aw_agent_core::SourceDriverCompatibility for CleanupProbe {
+            fn validate_retained(
+                &self,
+                artifact: aw_agent_core::RetainedSourceArtifact<'_>,
+            ) -> Result<()> {
+                let mut state = self.0.lock().unwrap();
+                if let Some(store) = state
+                    .store
+                    .as_ref()
+                    .and_then(crate::WeakSessionStore::upgrade)
+                {
+                    assert!(
+                        store.inner.conn.try_lock().is_ok(),
+                        "validation held the Store lock"
+                    );
+                    state.calls += 1;
+                }
+                crate::source_compatibility::Fixture(()).validate_retained(artifact)
+            }
+        }
+        let probe = Arc::new(std::sync::Mutex::new(CleanupProbeState::default()));
         let reinstalled = SourceDriverRegistry::new();
         let dataset_handle = reinstalled
-            .register(
-                dataset.clone(),
-                schemas(1, 1),
-                crate::source_compatibility::Fixture(()),
-            )
+            .register(dataset.clone(), schemas(1, 1), CleanupProbe(probe.clone()))
             .unwrap();
         let git_handle = reinstalled
             .register(
@@ -1328,7 +1450,7 @@ mod tests {
         {
             let conn = store.connection().unwrap();
             assert_eq!(
-                sources_in(&conn, first, cleanup_set.coverage).unwrap().0,
+                sources_in(&conn, first, cleanup_set.coverage).unwrap(),
                 cleanup_set
             );
             assert_eq!(conn.query_row("SELECT count(*) FROM commit_log WHERE kind='checkpoint.retired' AND entity_type='checkpoint' AND entity_id=?1", [first], |r| r.get::<_, u64>(0)).unwrap(), 1);
@@ -1389,13 +1511,37 @@ mod tests {
             },
             |_, _| panic!("changed Workspace writer reached physical release"),
         ), Err(Error::Conflict(_))));
+        let retirement_backup = temp.0.join("retirement-backup.sqlite3");
+        store.backup(&retirement_backup).unwrap();
+        let current_writer = || {
+            crate::workspace_writer::require_workspace_writer_for_session(
+                &store.connection().unwrap(),
+                &session.id,
+            )
+            .unwrap()
+        };
+        let writer = current_writer();
+        let cleanup = store
+            .checkpoint_retention(&actor, first, Some((project, writer.writer_epoch)))
+            .unwrap();
+        assert!(matches!(
+            cleanup.reconcile(
+                |store, set| {
+                    assert_eq!(set, &cleanup_set);
+                    store.restore_backup(&retirement_backup)
+                },
+                |_, _| panic!("pre-restore approval reached physical release"),
+            ),
+            Err(Error::Conflict(
+                "Store generation changed before checkpoint retention cleanup"
+            ))
+        ));
+        assert_eq!(current_writer(), writer);
         assert_eq!(
-            sources_in(&store.connection().unwrap(), first, cleanup_set.coverage)
-                .unwrap()
-                .0,
+            sources_in(&store.connection().unwrap(), first, cleanup_set.coverage).unwrap(),
             cleanup_set
         );
-        // Neither refusal left an Unknown cleanup or mutated retained rows.
+        // The refusals left no Unknown cleanup or retained-row mutation.
         let held = store
             .acquire_source_mutation_barrier(&mutations, "other-retention")
             .unwrap();
@@ -1413,6 +1559,7 @@ mod tests {
         for path in &paths {
             std::fs::write(path, b"retained").unwrap();
         }
+        probe.lock().unwrap().store = Some(store.downgrade());
         assert!(store
             .checkpoint_reconcile_retired_sources(&actor, first, |original| {
                 assert_eq!(original, &cleanup_set);
@@ -1423,11 +1570,17 @@ mod tests {
                 Err(Error::Conflict("fixture interruption after first release"))
             })
             .is_err());
+        {
+            let mut state = probe.lock().unwrap();
+            assert_eq!(
+                state.calls, 2,
+                "preflight and claim must validate the driver"
+            );
+            state.store = None;
+        }
         assert!(!paths[0].exists() && paths[1].exists());
         assert_eq!(
-            sources_in(&store.connection().unwrap(), first, cleanup_set.coverage)
-                .unwrap()
-                .0,
+            sources_in(&store.connection().unwrap(), first, cleanup_set.coverage).unwrap(),
             cleanup_set
         );
         drop(store);
@@ -1470,11 +1623,6 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        store
-            .checkpoint_reconcile_retired_sources(&actor, first, |_| {
-                panic!("released retention must not replay inspection")
-            })
-            .unwrap();
         assert_eq!(
             store
                 .source_driver_dependencies(&git)
@@ -1511,6 +1659,19 @@ mod tests {
         // anchor, not an outstanding clone, must block retirement.
         drop(store);
         let mut store = SessionStore::open_with_sources(&temp.0, reinstalled, limit).unwrap();
+        assert_eq!(
+            store
+                .checkpoint_get_metadata(&actor, first)
+                .unwrap()
+                .source_coverage,
+            cleanup_set.coverage,
+            "retirement preserves the original nonempty coverage declaration"
+        );
+        store
+            .checkpoint_reconcile_retired_sources(&actor, first, |_| {
+                panic!("released retention must not replay inspection after restart")
+            })
+            .unwrap();
         for driver in [&git, &dataset] {
             let deps = store.source_driver_dependencies(driver).unwrap();
             assert_eq!(

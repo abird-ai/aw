@@ -194,7 +194,7 @@ pub use harness_binding::{
 };
 pub use history_owner::turn_order::TurnTimelineStatus;
 pub use history_owner::{AgentHistoryForkAccess, CommittedTurnFact, TurnFactProvenance};
-pub(crate) use host_operation::sources::{source_job_read_in, source_wake_matches_in};
+pub(crate) use host_operation::sources::{source_job_snapshot_in, source_wake_matches_in};
 pub use host_operation::sources::{SourceJob, SourceJobState};
 pub use host_operation::{
     AgentCancelReceipt, AgentCancelStart, AgentCreateReceipt, AgentCreateState, AgentSendStart,
@@ -206,8 +206,9 @@ pub use host_operation::{
 };
 pub use identity_continuity::*;
 pub use job_exposure::{
-    FiniteExposure, FiniteExposureState, HostTurnListing, JobRootPager, PreparedRootPage,
-    PreparedTurnTimeline, TurnPageDecision, TurnTimelineItem, TurnTimelinePage,
+    FiniteExposure, FiniteExposureState, FiniteLayoutRecovery, FiniteProcessLaunch,
+    HostTurnListing, JobRootPager, PreparedRootPage, PreparedTurnTimeline, TurnPageDecision,
+    TurnTimelineItem, TurnTimelinePage,
 };
 pub use journal::{SessionHandle, SessionOperationGuard};
 pub use model_agent_pause::{

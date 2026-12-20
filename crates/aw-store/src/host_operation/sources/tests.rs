@@ -28,8 +28,9 @@ impl SourceFixture {
         aw_platform::ensure_private_dir(&dir.0).unwrap();
         let store = SessionStore::open(&dir.0).unwrap();
         let actor = PrincipalId::new("local").unwrap();
+        let workspace = store.create_workspace(&actor, None, "sources").unwrap();
         let (s, b) = store
-            .create(
+            .create_in_workspace(
                 &actor,
                 "source owner",
                 SessionBinding {
@@ -40,6 +41,9 @@ impl SourceFixture {
                     profile_hint: "fixture".into(),
                     destination_fingerprint: "0".repeat(64),
                 },
+                None,
+                Some(&workspace.id),
+                None,
             )
             .unwrap();
         let agent = agent_owner::AgentKey::new(&s.id, &b.id);
@@ -358,6 +362,11 @@ async fn closing_retires_waits_without_inheriting_the_file_grant() -> Result<()>
         crate::workspace_writer::workspace_writer_for_session(&c, &f.session)?.writer_epoch
     };
     let original = crate::AgentStateOrigin::new(origin, Some(epoch));
+    let owner = store.agent_execution_binding(actor, origin)?;
+    let preflight =
+        |writer| store.hold_file_source_layout(actor, &owner, writer, Some(&f.turn), &f.dir.0);
+    drop(preflight(epoch)?);
+    assert!(matches!(preflight(epoch + 1), Err(Error::Conflict(_))));
     let register = |key, condition| {
         store.source_job_register(
             actor,
@@ -380,6 +389,35 @@ async fn closing_retires_waits_without_inheriting_the_file_grant() -> Result<()>
         "watch",
         SourceCondition::Changes(FileChanges::new("private", [FileChangeKind::Create])),
     )?;
+    let crate::ObservationOutcome::Snapshot {
+        value: crate::ObservationValue::Source(job),
+        ..
+    } = store.observation_read(
+        crate::SnapshotContent::Status,
+        actor,
+        origin,
+        &watch.job_ref,
+        None,
+    )?
+    else {
+        panic!("expected source Job status");
+    };
+    assert_eq!(
+        job.observation.as_ref().unwrap().state,
+        SourceJobState::Waiting
+    );
+    let captured = aw_control::JobSnapshotValue::Source { job };
+    let same_user = {
+        let c = store.connection()?;
+        crate::stable_user_principal(&crate::user_for_principal(&c, actor)?.unwrap())?
+    };
+    assert!(store.agent_turn_get(&same_user, origin, &f.turn)?.is_some());
+    assert!(matches!(
+        store.require_host_job_view(&same_user, origin, &captured),
+        Err(Error::Denied(
+            "file source Job requires its original caller"
+        ))
+    ));
     let batch = [FileChange::Create {
         path: "secret".into(),
     }];
@@ -390,6 +428,26 @@ async fn closing_retires_waits_without_inheriting_the_file_grant() -> Result<()>
             .len(),
         2
     );
+    // A layout pin cannot extend read authority. Receipt recovery and close remain independent.
+    assert!(store.file_source_waiting(actor, origin, &watch.job_ref, &binding)?);
+    store.archive_workspace(actor, None, &store.session(actor, &f.session)?.workspace_id)?;
+    assert!(matches!(
+        store.file_source_waiting(actor, origin, &watch.job_ref, &binding),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        store.complete_file_source_job(actor, origin, &once.job_ref, &binding),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        store.append_file_changes(actor, origin, &watch.job_ref, &binding, &batch),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        register("withdrawn", once.condition.clone()),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(register("file", once.condition.clone())?, once);
     store
         .connection()?
         .execute(
@@ -451,6 +509,7 @@ async fn closing_retires_waits_without_inheriting_the_file_grant() -> Result<()>
         .unwrap();
     let closing = store.agent_request_close(actor, origin, None)?;
     assert_eq!(closing.lifecycle, crate::AgentLifecycle::Closing);
+    store.require_host_job_view(actor, origin, &captured)?;
     assert_eq!(
         store.agent_request_close(actor, origin, None)?.rev,
         closing.rev
@@ -987,29 +1046,32 @@ async fn directory_watch_delivery_preserves_original_authority_and_recovers_bloc
     assert_eq!(inputs(&store), 1);
 
     // Losing delivery after publication preserves complete replay and original scan progress.
-    store
-        .connection()
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER interrupt_watch_input BEFORE INSERT ON agent_event_inputs
+    let publish_blocked = |store: &SessionStore| {
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt_watch_input BEFORE INSERT ON agent_event_inputs
              WHEN EXISTS(SELECT 1 FROM agent_event_inputs WHERE recipient_ref=NEW.recipient_ref
                  AND subscription_subject=NEW.subscription_subject
                  AND subscription_generation=NEW.subscription_generation)
              BEGIN SELECT RAISE(ABORT,'interrupted second input'); END;",
-        )
-        .unwrap();
-    store
-        .append_file_changes(&actor, &origin, &watch.job_ref, &binding, &batch)
-        .unwrap();
+            )
+            .unwrap();
+        store
+            .append_file_changes(&actor, &origin, &watch.job_ref, &binding, &batch)
+            .unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER interrupt_watch_input")
+            .unwrap();
+    };
+    publish_blocked(&store);
     assert_eq!(inputs(&store), 1);
     drop(journal);
     drop(store);
     let store = SessionStore::open(&dir.0).unwrap();
-    store
-        .connection()
-        .unwrap()
-        .execute_batch("DROP TRIGGER interrupt_watch_input")
-        .unwrap();
     assert!(matches!(
         store.reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &[2; 32]),
         Err(Error::Denied(_))
@@ -1022,6 +1084,31 @@ async fn directory_watch_delivery_preserves_original_authority_and_recovers_bloc
         .reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &binding)
         .unwrap();
     assert_eq!(inputs(&store), 3);
+
+    // The retained batch is not authority to create new Inputs after withdrawal.
+    publish_blocked(&store);
+    let workspace = store.session(&actor, &session).unwrap().workspace_id;
+    store.archive_workspace(&actor, None, &workspace).unwrap();
+    assert!(matches!(
+        store.reconcile_directory_watch_delivery(&actor, &origin, &watch.job_ref, &binding),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(inputs(&store), 3);
+    assert_eq!(
+        store
+            .subscribe_directory_watch(&actor, &origin, "standing", &req, &binding)
+            .unwrap(),
+        rearmed
+    );
+    req.enabled = false;
+    store
+        .subscribe_directory_watch(&actor, &origin, "disable", &req, &binding)
+        .unwrap();
+    req.enabled = true;
+    assert!(matches!(
+        store.subscribe_directory_watch(&actor, &origin, "enable", &req, &binding),
+        Err(Error::Denied(_))
+    ));
 
     store
         .connection()

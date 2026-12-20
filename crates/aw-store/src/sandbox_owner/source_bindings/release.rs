@@ -3,14 +3,15 @@
 //! source-coordination claim fences its exact CAS until publication.
 use super::{
     next_source_rev, publish_source_change_in, remove_binding_in,
-    require_unshared_materializations_in, retained_in, SourceChange, VersionedSourceBinding,
+    require_unshared_materializations_in, retained_in, validate_retained_bindings, SourceChange,
+    VersionedSourceBinding,
 };
 use crate::{
-    db, sandbox_owner, Error, PrincipalId, Result, SandboxLifecycle, SandboxSnapshot, SessionStore,
-    SourceMutationOutcome, SourceMutationSet, StoreMode,
+    db, sandbox_owner, store_scope::StoreScope, Error, PrincipalId, Result, SandboxLifecycle,
+    SandboxSnapshot, SessionStore, SourceMutationOutcome, SourceMutationSet, StoreMode,
 };
-use aw_agent_core::{NamedPreparedSource, SourceName};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use aw_agent_core::{NamedPreparedSource, SourceDriverRegistryReader, SourceName};
+use rusqlite::{params, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 pub(crate) const SOURCE_RELEASE_PREFIX: &str = "sandbox-source-release:";
@@ -30,25 +31,6 @@ pub(super) fn release_event_id(sandbox: &str, source: &NamedPreparedSource) -> R
     hash.update(b"aw-sandbox-original-source-release-v1\0");
     hash.update(identity.as_bytes());
     Ok(format!("sbx-release:{:x}", hash.finalize()))
-}
-
-fn released_in(c: &Connection, sandbox: &str, source: &NamedPreparedSource) -> Result<bool> {
-    db(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM commit_log WHERE event_id=?1
-         AND entity_type='sandbox' AND entity_id=?2 AND kind='sandbox.sources.changed'
-         AND json_extract(payload_json,'$.source_name')=?3
-         AND json_extract(payload_json,'$.released')=1)
-         OR EXISTS(SELECT 1 FROM commit_log
-         WHERE entity_type='sandbox' AND entity_id=?2 AND kind='sandbox.sources.changed'
-         AND json_extract(payload_json,'$.source_name')=?3
-         AND json_extract(payload_json,'$.replaced_materialization')=?1)",
-        params![
-            release_event_id(sandbox, source)?,
-            sandbox,
-            source.name.as_str()
-        ],
-        |row| row.get(0),
-    ))
 }
 
 /// Only exact retained original descriptors. Missing names need a factual
@@ -75,44 +57,66 @@ pub(super) fn managed_preparations_in(
     {
         return Ok(None);
     }
+    let mut release = db(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM commit_log WHERE event_id=?1
+         AND entity_type='sandbox' AND entity_id=?2 AND kind='sandbox.sources.changed'
+         AND json_extract(payload_json,'$.source_name')=?3
+         AND json_extract(payload_json,'$.released')=1)
+         OR EXISTS(SELECT 1 FROM commit_log
+         WHERE entity_type='sandbox' AND entity_id=?2 AND kind='sandbox.sources.changed'
+         AND json_extract(payload_json,'$.source_name')=?3
+         AND json_extract(payload_json,'$.replaced_materialization')=?1)",
+    ))?;
+    let mut released = |source: &NamedPreparedSource| -> Result<bool> {
+        db(release.query_row(
+            params![
+                release_event_id(sandbox, source)?,
+                sandbox,
+                source.name.as_str()
+            ],
+            |row| row.get(0),
+        ))
+    };
+    let inconsistent_release =
+        || Error::Conflict("original materialization release evidence differs from retention");
+    // Bindings arrive in source_name order from scan_bindings.
     let mut original = original.map_or_else(Vec::new, |set| set.sources);
     original.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-    let mut current = bindings.iter().peekable();
-    for source in &original {
-        while current
-            .peek()
-            .is_some_and(|binding| binding.binding.name.as_str() < source.name.as_str())
-        {
-            current.next();
-        }
-        let retained = current
-            .peek()
-            .is_some_and(|binding| binding.binding.name == source.name && binding.binding_rev == 1);
-        if retained == released_in(c, sandbox, source)? {
-            return Err(Error::Conflict(
-                "original materialization release evidence differs from retention",
-            ));
-        }
-    }
+    let mut original = original.into_iter().peekable();
     let mut retained = Vec::with_capacity(bindings.len());
     for binding in bindings {
-        let source = if binding.binding_rev == 1 {
-            let index = original
-                .binary_search_by(|s| s.name.as_str().cmp(binding.binding.name.as_str()))
-                .map_err(|_| Error::Conflict("original materialization unavailable"))?;
-            original[index].clone()
+        let name = &binding.binding.name;
+        while let Some(skipped) = original.next_if(|s| s.name.as_str() < name.as_str()) {
+            if !released(&skipped)? {
+                return Err(inconsistent_release());
+            }
+        }
+        let original_at_name = original.next_if(|s| &s.name == name);
+        let original_binding = binding.binding_rev == 1;
+        if let Some(source) = &original_at_name {
+            if released(source)? == original_binding {
+                return Err(inconsistent_release());
+            }
+        }
+        let source = if original_binding {
+            original_at_name.ok_or(Error::Conflict("original materialization unavailable"))?
         } else {
             super::attachment::attached_preparation_in(c, sandbox, binding)?
         };
         if binding.binding.name != source.name
             || binding.binding.driver != source.prepared.descriptor.driver
-            || released_in(c, sandbox, &source)?
+            || (!original_binding && released(&source)?)
         {
             return Err(Error::Conflict(
                 "retained source differs from original materialization",
             ));
         }
         retained.push(source);
+    }
+    for source in original {
+        if !released(&source)? {
+            return Err(inconsistent_release());
+        }
     }
     Ok(Some(retained))
 }
@@ -131,6 +135,10 @@ pub(super) struct ManagedMutation {
 impl ManagedMutation {
     pub(super) fn source_set(&self) -> Result<SourceMutationSet> {
         SourceMutationSet::from_binding_refs(self.bindings.iter().map(|b| &b.binding))
+    }
+
+    pub(super) fn validate(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
+        validate_retained_bindings(registry, &self.bindings, Some(&self.preparations))
     }
 }
 
@@ -178,8 +186,7 @@ pub(super) fn prepare_id(sandbox: &str, source: &NamedPreparedSource, rev: u64) 
     ))
 }
 
-pub(super) fn observe_managed_in(
-    store: &SessionStore,
+pub(super) fn managed_inputs_in(
     tx: &Connection,
     actor: &PrincipalId,
     sandbox: &str,
@@ -270,36 +277,24 @@ pub(super) fn observe_managed_in(
         }
     };
     sandbox_owner::require_layout_quiescent_in(tx, &snapshot)?;
-    let preparation = retained_preparations_in(tx, sandbox, &bindings)?;
-    store
-        .inner
-        .source_drivers
-        .reader()?
-        .with_validation(|validation| {
-            for (binding, source) in bindings.iter().zip(&preparation) {
-                super::require_binding(validation, &binding.binding, Some(source))?;
-            }
-            Ok(())
-        })?;
+    let preparations = retained_preparations_in(tx, sandbox, &bindings)?;
     Ok(ManagedMutation {
         snapshot,
         bindings,
-        preparations: preparation,
+        preparations,
         writer_epoch: writer.writer_epoch,
         bound_agent,
     })
 }
 
-fn observe_in(
-    store: &SessionStore,
-    tx: &Transaction<'_>,
+fn release_inputs_in(
+    c: &Connection,
     caller: crate::SourceCaller<'_>,
     sandbox: &str,
     name: &SourceName,
     rev: u64,
 ) -> Result<SandboxSourceRelease> {
-    let actor = caller.actor();
-    let layout = observe_managed_in(store, tx, actor, sandbox, Some(rev))?;
+    let layout = managed_inputs_in(c, caller.actor(), sandbox, Some(rev))?;
     caller.check_writer(&layout.snapshot.project_ref, layout.writer_epoch)?;
     let selected = layout
         .bindings
@@ -355,6 +350,72 @@ impl SandboxReleaseIntent<'_> {
     }
 }
 
+struct FreshRelease {
+    scope: StoreScope,
+    target: SandboxSourceRelease,
+    request: Option<String>,
+}
+
+impl FreshRelease {
+    fn observe_in(
+        c: &Connection,
+        caller: crate::SourceCaller<'_>,
+        sandbox: &str,
+        name: &SourceName,
+        rev: u64,
+        request: Option<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            scope: StoreScope::load(c)?,
+            target: release_inputs_in(c, caller, sandbox, name, rev)?,
+            request,
+        })
+    }
+
+    fn require_current_in(
+        &self,
+        c: &Connection,
+        caller: crate::SourceCaller<'_>,
+        intent: SandboxReleaseIntent<'_>,
+    ) -> Result<()> {
+        let target = &self.target;
+        if StoreScope::load(c)? != self.scope
+            || intent.fresh_in(c, caller.actor())? != self.request
+            || release_inputs_in(
+                c,
+                caller,
+                &target.snapshot().canonical_ref,
+                &target.bindings()[target.selected].binding.name,
+                intent.rev(),
+            )? != *target
+        {
+            return Err(Error::Conflict(
+                "Sandbox source release changed during authorization",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_current(
+        &self,
+        store: &SessionStore,
+        caller: crate::SourceCaller<'_>,
+        intent: SandboxReleaseIntent<'_>,
+        unleased: Option<&SourceMutationSet>,
+    ) -> Result<()> {
+        let registry = store.inner.source_drivers.reader()?;
+        let validation = self.target.layout.validate(&registry);
+        store.read_agent_snapshot(|c| {
+            self.require_current_in(c, caller, intent)?;
+            if let Some(set) = unleased {
+                set.require_unleased_in(c)?;
+            }
+            Ok(())
+        })?;
+        validation
+    }
+}
+
 impl SessionStore {
     /// Replay the exact prior physical removal (Sandbox, name, original
     /// CAS revision) using the existing immutable source-change fact.
@@ -401,9 +462,19 @@ impl SessionStore {
                 None => {
                     // Fresh setters require the writer and exact live layout.
                     // They cannot borrow a maintenance hazard.
-                    let target = observe_in(self, &tx, caller, sandbox, name, expected_rev)?;
-                    target.layout.source_set()?.require_unleased_in(&tx)?;
+                    let fresh = FreshRelease::observe_in(
+                        &tx,
+                        caller,
+                        sandbox,
+                        name,
+                        expected_rev,
+                        Some(setter.removal_id),
+                    )?;
+                    let set = fresh.target.layout.source_set()?;
+                    set.require_unleased_in(&tx)?;
                     db(tx.commit())?;
+                    drop(connection);
+                    fresh.validate_current(self, caller, intent, Some(&set))?;
                     return Ok(None);
                 }
             }
@@ -470,28 +541,24 @@ impl SessionStore {
         }
         let intent = intent.into();
         let expected_rev = intent.rev();
-        let observe =
-            |tx: &Transaction<'_>| observe_in(self, tx, caller, &sandbox, name, expected_rev);
-        let (original, request) = {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let request = intent.fresh_in(&tx, actor)?;
-            let observation = observe(&tx)?;
-            db(tx.commit())?;
-            (observation, request)
-        };
-        let fence = authorize(&original)?;
+        let fresh = self.read_agent_snapshot(|c| {
+            let request = intent.fresh_in(c, actor)?;
+            FreshRelease::observe_in(c, caller, &sandbox, name, expected_rev, request)
+        })?;
+        fresh.validate_current(self, caller, intent, None)?;
+        let original = &fresh.target;
+        let fence = authorize(original)?;
         let prepare_id = original.prepare_id()?;
+        let set = original.layout.source_set()?;
         let barrier = {
+            // Keep the validated registry pinned across the claim, not the callback.
+            let registry = self.inner.source_drivers.reader()?;
+            let validation = original.layout.validate(&registry);
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            if intent.fresh_in(&tx, actor)? != request || observe(&tx)? != original {
-                return Err(Error::Conflict(
-                    "Sandbox source release changed during authorization",
-                ));
-            }
-            let set = original.layout.source_set()?;
-            let barrier = if let Some(id) = &request {
+            fresh.require_current_in(&tx, caller, intent)?;
+            validation?;
+            let barrier = if let Some(id) = &fresh.request {
                 // A fresh setter cannot recover an existing hazard.
                 // Claim the request and all scopes in one transaction.
                 crate::durability::commit_event_position_with_id(
@@ -513,11 +580,13 @@ impl SessionStore {
             barrier
         };
         let finish = (|| {
-            reconcile(&original, &fence)?;
+            reconcile(original, &fence)?;
+            let registry = self.inner.source_drivers.reader()?;
+            let validation = original.layout.validate(&registry);
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             barrier.require_preparation_in(&tx, &prepare_id)?;
-            if let Some(id) = &request {
+            if let Some(id) = &fresh.request {
                 let setter = intent
                     .request_in(&tx, actor)?
                     .ok_or(Error::Storage("source removal intent missing"))?;
@@ -530,11 +599,12 @@ impl SessionStore {
                     return Err(Error::Conflict("source removal intent changed"));
                 }
             }
-            if observe(&tx)? != original {
+            if release_inputs_in(&tx, caller, &sandbox, name, expected_rev)? != *original {
                 return Err(Error::Conflict(
                     "Sandbox source release changed before publication",
                 ));
             }
+            validation?;
             let binding = &original.layout.bindings[original.selected];
             remove_binding_in(&tx, &sandbox, name, binding.binding_rev)?;
             publish_source_change_in(

@@ -3244,6 +3244,13 @@ mod tests {
         let retained = store
             .sandbox_materialization_preparations(&actor, &replaced.canonical_ref)
             .unwrap();
+        assert!(retained
+            .iter()
+            .map(|s| (s.name.as_str(), s.prepared.operation))
+            .eq([
+                ("code", SourceOperationKind::Restore),
+                ("data", SourceOperationKind::Derive),
+            ]));
         let implementation = store.source_driver(&driver).unwrap();
         assert!(implementation
             .execute_derive(&retained[1].prepared)
@@ -3459,14 +3466,32 @@ mod tests {
         .is_empty());
         let sibling = child_root.join("data/tracked");
         fs::write(&sibling, b"independent sibling edits").unwrap();
-        Connection::open(&database).unwrap().execute_batch(
-            "CREATE TRIGGER fixture_fail_source_release BEFORE UPDATE OF rev ON sandboxes_current
-             BEGIN SELECT RAISE(ABORT,'fixture source release publication failure'); END;",
-        ).unwrap();
         let removal = aw_store::SandboxReleaseIntent::Request {
             rev: child.rev,
             request_id: "fixture:remove-code",
         };
+        let release_backup = root.join("sandbox-source-release.sqlite3");
+        store.backup(&release_backup).unwrap();
+        assert!(matches!(
+            store.sandbox_release_source(
+                &actor,
+                &child.canonical_ref,
+                &removed_name,
+                removal,
+                |release| {
+                    assert_eq!(release.snapshot(), &child);
+                    store.restore_backup(&release_backup)
+                },
+                |_, _| panic!("pre-restore approval reached named source release"),
+            ),
+            Err(aw_agent_core::Error::Conflict(
+                "Sandbox source release changed during authorization"
+            ))
+        ));
+        Connection::open(&database).unwrap().execute_batch(
+            "CREATE TRIGGER fixture_fail_source_release BEFORE UPDATE OF rev ON sandboxes_current
+             BEGIN SELECT RAISE(ABORT,'fixture source release publication failure'); END;",
+        ).unwrap();
         assert!(host
             .release_sandbox_source(
                 &actor,

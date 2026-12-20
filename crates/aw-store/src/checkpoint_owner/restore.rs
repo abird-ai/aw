@@ -1,20 +1,20 @@
 //! Restore preparation uses the immutable checkpoint owner and ordinary
 //! exact-history fork authority. Candidates are private until publication.
 //! Source-bearing execution stays held until realization is admitted.
-use super::{history_head_in, row_in, sources_in, CheckpointLifecycle};
+use super::{history_head_in, row_in, sources_in, validate_retained_anchors, CheckpointLifecycle};
 use crate::{
     agent_host::snapshot_in,
     agent_owner::{self, AgentKey, AgentPermission},
     construction_receipt::{
-        self, require_matching_sources, validate_inspected_bindings, ConstructionCandidate,
-        ConstructionOperation, ConstructionPreparation, InitialTask, PreparationState,
-        SourceRecovery,
+        self, require_matching_sources, validate_inspected_bindings, CheckedSourceClaim,
+        ConstructionCandidate, ConstructionOperation, ConstructionPreparation, InitialTask,
+        PreparationState, SourceRecovery,
     },
     db, history_owner, id, label, resources,
     resources::project::{
         authorize_project_create, parse_project_ref, require_active_agent_project, ProjectRef,
     },
-    sandbox_owner,
+    sandbox_owner::{self, CheckedSourceBindings},
     source_barrier::LayoutReservation,
     stable_user_principal,
     store_scope::StoreScope,
@@ -156,6 +156,21 @@ impl RestoreBoundary {
         &self.checkpoint
     }
 
+    pub(crate) fn require_original_anchors(&self, anchors: &SourceSet) -> Result<()> {
+        let exact = if let Some(baseline) = &self.baseline_sources {
+            baseline == anchors
+        } else {
+            self.coverage == anchors.coverage
+                && self.source_set_digest == source_set_digest(anchors)?
+        };
+        if !exact {
+            return Err(Error::Conflict(
+                "restore inputs differ from original anchors",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(
         &self,
         candidate: &ConstructionCandidate,
@@ -282,7 +297,7 @@ impl RestoreBoundary {
     ) -> Result<SourceSet> {
         let row = row_in(connection, &self.checkpoint)?;
         self.require_checkpoint(&row, receipt)?;
-        let (set, _) = sources_in(connection, &self.checkpoint, self.coverage)?;
+        let set = sources_in(connection, &self.checkpoint, self.coverage)?;
         if source_set_digest(&set)? != self.source_set_digest {
             return Err(Error::Storage("restore checkpoint source set changed"));
         }
@@ -437,17 +452,24 @@ fn observe_in(
     registry: &SourceDriverRegistryReader,
     scope: Option<EmptyBaselineScope<'_>>,
 ) -> Result<RestoreObservation> {
+    let observed = observe_inputs_in(connection, actor, request, binding_digest, limit, scope)?;
+    validate_retained_anchors(registry, &request.checkpoint, &observed.sources.anchors)?;
+    Ok(observed)
+}
+
+fn observe_inputs_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    request: &CheckpointRestoreRequest,
+    binding_digest: &str,
+    limit: SourceSetLimit,
+    scope: Option<EmptyBaselineScope<'_>>,
+) -> Result<RestoreObservation> {
     let row = row_in(connection, &request.checkpoint)?;
     let (project, writer, source) = authorize_restore_in(connection, actor, request, &row, scope)?;
     let snapshot = row.snapshot;
-    let (sources, _) = sources_in(connection, &request.checkpoint, snapshot.source_coverage)?;
+    let sources = sources_in(connection, &request.checkpoint, snapshot.source_coverage)?;
     sources.admit(limit)?;
-    for anchor in &sources.anchors {
-        registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
-            checkpoint: &request.checkpoint,
-            anchor,
-        })?;
-    }
     let title = request.title.as_deref().unwrap_or("Restored Agent");
     label(title, 160)?;
     let boundary = RestoreBoundary {
@@ -475,22 +497,35 @@ fn observe_in(
     })
 }
 
-fn observe_prepared_in(
+fn validate_restore_inputs(
+    registry: &SourceDriverRegistryReader,
+    boundary: &RestoreBoundary,
+    anchors: &SourceSet,
+) -> Result<()> {
+    if boundary.baseline_sources.is_some() {
+        for anchor in &anchors.anchors {
+            registry.resolve(&anchor.pin()?)?;
+        }
+        Ok(())
+    } else {
+        validate_retained_anchors(registry, boundary.checkpoint(), &anchors.anchors)
+    }
+}
+
+fn observe_prepared_inputs_in(
     connection: &Connection,
     actor: &PrincipalId,
     request: &CheckpointRestoreRequest,
     binding: &SessionBinding,
     limit: SourceSetLimit,
-    registry: &SourceDriverRegistryReader,
     baseline: Option<&SourceSet>,
 ) -> Result<RestoreObservation> {
-    let mut observed = observe_in(
+    let mut observed = observe_inputs_in(
         connection,
         actor,
         request,
         &binding_digest(binding)?,
         limit,
-        registry,
         None,
     )?;
     observed.boundary.layout_reservation = Some(LayoutReservation::from_binding(binding)?);
@@ -502,9 +537,6 @@ fn observe_prepared_in(
         }
         limit.admit(baseline.anchors.len())?;
         require_versioned_baseline(observed.boundary.coverage, baseline)?;
-        for anchor in &baseline.anchors {
-            registry.resolve(&anchor.pin()?)?;
-        }
         observed.boundary.baseline_sources = Some(baseline.clone());
     } else if observed.sources.anchors.is_empty() {
         return Err(Error::Conflict(
@@ -607,25 +639,38 @@ impl<'a> PreparedCheckpointRestore<'a> {
     /// authorization and complete lease set. Publication must repeat this
     /// inside its own final transaction.
     pub fn revalidate(&self, binding: &SessionBinding) -> Result<()> {
-        let mut connection = self.store.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        self.require_current_in(&tx, binding)?;
-        db(tx.rollback())
+        self.current_registry(binding).map(|_| ())
     }
 
-    fn require_current_in(
-        &self,
-        tx: &Transaction<'_>,
-        binding: &SessionBinding,
-    ) -> Result<SourceDriverRegistryReader> {
+    fn require_current(&self, binding: &SessionBinding) -> Result<()> {
+        let mut connection = self.store.connection()?;
+        let tx = db(connection.transaction())?;
+        self.require_receipt_in(&tx)?;
+        self.require_current_boundary_in(&tx, binding)?;
+        db(tx.commit())
+    }
+
+    fn require_receipt_in(&self, tx: &Transaction<'_>) -> Result<()> {
         construction_receipt::require_current_sources_in(
             tx,
             &self.actor,
             &self.receipt,
             &self.barrier,
-        )?;
+        )
+    }
+
+    fn validate_current_sources(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
+        validate_restore_inputs(registry, self.boundary(), &self.anchors)?;
+        self.receipt
+            .require_compatible(registry, Some(&self.anchors))
+    }
+
+    fn current_registry(&self, binding: &SessionBinding) -> Result<SourceDriverRegistryReader> {
+        self.require_current(binding)?;
         let registry = self.store.inner.source_drivers.reader()?;
-        self.require_current_boundary_in(tx, binding, &registry)?;
+        let validation = self.validate_current_sources(&registry);
+        self.require_current(binding)?;
+        validation?;
         Ok(registry)
     }
 
@@ -633,16 +678,14 @@ impl<'a> PreparedCheckpointRestore<'a> {
         &self,
         tx: &Transaction<'_>,
         binding: &SessionBinding,
-        registry: &SourceDriverRegistryReader,
     ) -> Result<history_owner::ResolvedHistorySource> {
         let boundary = self.boundary();
-        let mut observed = observe_prepared_in(
+        let mut observed = observe_prepared_inputs_in(
             tx,
             &self.actor,
             &boundary.request(),
             binding,
             self.store.inner.source_limit,
-            registry,
             boundary.baseline_sources.as_ref(),
         )?;
         if observed.boundary.layout_reservation != boundary.layout_reservation {
@@ -664,8 +707,6 @@ impl<'a> PreparedCheckpointRestore<'a> {
         {
             return Err(Error::Conflict("checkpoint restore boundary changed"));
         }
-        self.receipt
-            .require_compatible(registry, Some(&self.anchors))?;
         require_candidate_absent(tx, &self.receipt.candidate)?;
         sandbox_owner::require_fresh_source_layout_in(
             tx,
@@ -685,21 +726,22 @@ impl<'a> PreparedCheckpointRestore<'a> {
         )
     }
 
-    fn inspection_registry(&self) -> Result<SourceDriverRegistryReader> {
+    fn require_inspectable(&self) -> Result<()> {
         let mut connection = self.store.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        construction_receipt::require_current_sources_in(
-            &tx,
-            &self.actor,
-            &self.receipt,
-            &self.barrier,
-        )?;
-        let registry = self.store.inner.source_drivers.reader()?;
-        let anchors = inspection_sources_in(&tx, &self.actor, &self.receipt, &registry)?;
-        if anchors != self.anchors {
+        let tx = db(connection.transaction())?;
+        self.require_receipt_in(&tx)?;
+        if inspection_inputs_in(&tx, &self.actor, &self.receipt)?.0 != self.anchors {
             return Err(Error::Storage("restore inspection source set changed"));
         }
-        db(tx.commit())?;
+        db(tx.commit())
+    }
+
+    fn inspection_registry(&self) -> Result<SourceDriverRegistryReader> {
+        self.require_inspectable()?;
+        let registry = self.store.inner.source_drivers.reader()?;
+        let validation = validate_inspection_sources(&registry, &self.receipt, &self.anchors);
+        self.require_inspectable()?;
+        validation?;
         Ok(registry)
     }
 
@@ -736,13 +778,18 @@ impl<'a> PreparedCheckpointRestore<'a> {
     ) -> Result<InspectedCheckpointRestore<'a>> {
         let result = (|| {
             let registry = self.inspection_registry()?;
-            let results = inspect(&registry, &self.anchors, self.sources())?;
-            let (bindings, evidence) =
-                validate_inspected_bindings(&registry, &self.anchors, results)?;
-            let registry = self.inspection_registry()?;
-            self.receipt
-                .require_materializations(&registry, &bindings)?;
-            Ok((bindings, evidence))
+            let results = inspect(&registry, &self.anchors, self.sources());
+            self.require_inspectable()?;
+            let validation = (|| {
+                let (bindings, evidence) =
+                    validate_inspected_bindings(&registry, &self.anchors, results?)?;
+                validate_inspection_sources(&registry, &self.receipt, &self.anchors)?;
+                self.receipt
+                    .require_materializations(&registry, &bindings)?;
+                Ok((bindings, evidence))
+            })();
+            self.require_inspectable()?;
+            validation
         })();
         match result {
             Ok((bindings, evidence)) => Ok(InspectedCheckpointRestore {
@@ -807,13 +854,7 @@ impl InspectedCheckpointRestore<'_> {
     ) -> Result<CheckpointRestoreResult> {
         let result = (|| {
             let restore = &self.restore;
-            let registry = {
-                let mut connection = restore.store.connection()?;
-                let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-                let registry = restore.require_current_in(&tx, binding)?;
-                db(tx.rollback())?;
-                registry
-            };
+            let registry = restore.current_registry(binding)?;
             let proofs = verify(
                 &registry,
                 &restore.anchors,
@@ -826,6 +867,14 @@ impl InspectedCheckpointRestore<'_> {
                     .store
                     .verify_prepared_queue_custody(&task.custody())?;
             }
+            restore.require_current(binding)?;
+            let validation = restore.validate_current_sources(&registry).and_then(|()| {
+                CheckedSourceBindings::validate(
+                    restore.store.inner.source_limit,
+                    &registry,
+                    &self.bindings,
+                )
+            });
             construction_receipt::publish_sources(
                 restore.store,
                 &restore.actor,
@@ -834,7 +883,7 @@ impl InspectedCheckpointRestore<'_> {
                 &self.evidence,
                 proofs,
                 |tx| {
-                    let history = restore.require_current_boundary_in(tx, binding, &registry)?;
+                    let history = restore.require_current_boundary_in(tx, binding)?;
                     publish_restored_agent_in(
                         tx,
                         restore.store,
@@ -842,7 +891,7 @@ impl InspectedCheckpointRestore<'_> {
                         &restore.receipt,
                         &history,
                         binding,
-                        &self.bindings,
+                        RestoreBindings::Checked(&validation?),
                     )
                 },
             )
@@ -857,6 +906,11 @@ impl InspectedCheckpointRestore<'_> {
     }
 }
 
+enum RestoreBindings<'a> {
+    Checked(&'a CheckedSourceBindings<'a>),
+    Baseline(&'a [SourceBinding]),
+}
+
 /// The same ordinary exact-history constructor and fresh Sandbox owner
 /// publish both captured-source and current-baseline restores.
 fn publish_restored_agent_in(
@@ -866,7 +920,7 @@ fn publish_restored_agent_in(
     receipt: &ConstructionPreparation,
     history: &history_owner::ResolvedHistorySource,
     binding: &SessionBinding,
-    sources: &[SourceBinding],
+    sources: RestoreBindings<'_>,
 ) -> Result<(String, CheckpointRestoreResult)> {
     let boundary = receipt
         .restore_boundary
@@ -880,15 +934,25 @@ fn publish_restored_agent_in(
         return Err(Error::Storage("restore publication lost its fresh Sandbox"));
     };
     let project = parse_project_ref(&boundary.destination_project)?;
-    let fresh = sandbox_owner::publish_fresh_in(
-        tx,
-        actor,
-        sandbox,
-        (binding, boundary.layout_preparation(&receipt.candidate)),
-        sources,
-        &store.inner.source_drivers,
-        store.inner.source_limit,
-    )?;
+    let layout = (binding, boundary.layout_preparation(&receipt.candidate));
+    let fresh = match sources {
+        RestoreBindings::Checked(sources) => sandbox_owner::publish_checked_constructed_in(
+            tx,
+            actor,
+            (sandbox, None),
+            layout,
+            sources,
+        )?,
+        RestoreBindings::Baseline(sources) => sandbox_owner::publish_fresh_in(
+            tx,
+            actor,
+            sandbox,
+            layout,
+            sources,
+            &store.inner.source_drivers,
+            store.inner.source_limit,
+        )?,
+    };
     let (session, branch) = history_owner::create_agent_from_resolved_history_with_ids_in(
         tx,
         actor,
@@ -926,7 +990,10 @@ fn inspection_authority_in<'a>(
     tx: &Connection,
     actor: &PrincipalId,
     receipt: &'a ConstructionPreparation,
-) -> Result<&'a RestoreBoundary> {
+) -> Result<(
+    &'a RestoreBoundary,
+    crate::workspace_writer::WorkspaceWriterInfo,
+)> {
     if receipt.operation != ConstructionOperation::CheckpointRestore || !receipt.state.unresolved()
     {
         return Err(Error::Conflict("checkpoint restore is not unresolved"));
@@ -939,34 +1006,38 @@ fn inspection_authority_in<'a>(
     if agent_owner::canonical_ref(tx, receipt.origin())? != boundary.source_agent_ref {
         return Err(Error::Conflict("restore source identity changed"));
     }
-    authorize_project_create(
+    let writer = authorize_project_create(
         tx,
         actor,
         &parse_project_ref(&boundary.destination_project)?,
     )?;
     require_candidate_absent(tx, &receipt.candidate)?;
-    Ok(boundary)
+    Ok((boundary, writer))
 }
 
-fn inspection_sources_in(
-    tx: &Transaction<'_>,
+fn inspection_inputs_in(
+    c: &Connection,
     actor: &PrincipalId,
     receipt: &ConstructionPreparation,
+) -> Result<(SourceSet, crate::workspace_writer::WorkspaceWriterInfo)> {
+    receipt.require_actor(c, actor)?;
+    let (boundary, writer) = inspection_authority_in(c, actor, receipt)?;
+    Ok((boundary.materialization_sources_in(c, receipt)?, writer))
+}
+
+fn validate_inspection_sources(
     registry: &SourceDriverRegistryReader,
-) -> Result<SourceSet> {
-    receipt.require_actor(tx, actor)?;
-    let boundary = inspection_authority_in(tx, actor, receipt)?;
-    let anchors = boundary.materialization_sources_in(tx, receipt)?;
+    receipt: &ConstructionPreparation,
+    anchors: &SourceSet,
+) -> Result<()> {
+    let boundary = receipt
+        .restore_boundary
+        .as_ref()
+        .ok_or(Error::Storage("restore inspection lost its boundary"))?;
     if boundary.baseline_sources.is_none() {
-        for anchor in &anchors.anchors {
-            registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
-                checkpoint: boundary.checkpoint(),
-                anchor,
-            })?;
-        }
+        validate_retained_anchors(registry, boundary.checkpoint(), &anchors.anchors)?;
     }
-    receipt.require_compatible(registry, Some(&anchors))?;
-    Ok(anchors)
+    receipt.require_compatible(registry, Some(anchors))
 }
 
 fn restore_fingerprint(request: &CheckpointRestoreRequest, request_id: &str) -> Result<String> {
@@ -1411,7 +1482,7 @@ fn publish_task_baseline(
         receipt,
         &observed.history,
         binding,
-        sources,
+        RestoreBindings::Baseline(sources),
     )?;
     construction_receipt::publish_task_baseline_in(&tx, actor, receipt, reference)?;
     db(tx.commit())?;
@@ -1731,7 +1802,7 @@ impl SessionStore {
             &receipt,
             &observed.history,
             binding,
-            baseline_sources,
+            RestoreBindings::Baseline(baseline_sources),
         )?;
         receipt.result_ref = Some(reference);
         construction_receipt::record_atomic_agent_in(&tx, actor, &receipt)?;
@@ -1915,14 +1986,13 @@ impl SessionStore {
         caller: crate::SourceCaller<'_>,
         request: &CheckpointRestoreRequest,
         layout: &CheckpointRestoreLayout<'_>,
-    ) -> Result<(RestoreObservation, StoreScope)> {
-        let observed = observe_prepared_in(
+    ) -> Result<(RestoreObservation, StoreScope, SourceMutationSet)> {
+        let observed = observe_prepared_inputs_in(
             c,
             caller.actor(),
             request,
             layout.binding,
             self.inner.source_limit,
-            &self.inner.source_drivers.reader()?,
             layout.baseline.as_ref(),
         )?;
         observed.boundary.check_writer(caller)?;
@@ -1932,9 +2002,9 @@ impl SessionStore {
             layout.binding,
             None,
         )?;
-        SourceMutationSet::from_anchors(&observed.materialization_sources().anchors)?
-            .require_unleased_in(c)?;
-        Ok((observed, StoreScope::load(c)?))
+        let sources = SourceMutationSet::from_anchors(&observed.materialization_sources().anchors)?;
+        sources.require_unleased_in(c)?;
+        Ok((observed, StoreScope::load(c)?, sources))
     }
 
     /// Read-only inspection of the live captured set under restore authority.
@@ -1964,15 +2034,29 @@ impl SessionStore {
                 .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
             Ok((user, self.restore_plan_in(c, caller, request, &layout)?))
         };
-        let (user, (before, scope)) = self.read_agent_snapshot(observe)?;
+        let (user, (before, scope, _)) = self.read_agent_snapshot(observe)?;
+        let check = || {
+            let (current_user, (after, current_scope, _)) = self.read_agent_snapshot(observe)?;
+            if current_user != user || current_scope != scope || after != before {
+                return Err(Error::Conflict(
+                    "checkpoint changed during retention inspection",
+                ));
+            }
+            Ok(())
+        };
+        let registry = self.inner.source_drivers.reader()?;
+        let validate = || {
+            let validation = validate_restore_inputs(&registry, &before.boundary, &before.sources);
+            check()?;
+            validation
+        };
+        validate()?;
         let guard = protect(&before.sources)?;
+        check()?;
+        validate()?;
         let result = inspect(&before.sources, &guard);
-        let (current_user, (after, current_scope)) = self.read_agent_snapshot(observe)?;
-        if current_user != user || current_scope != scope || after != before {
-            return Err(Error::Conflict(
-                "checkpoint changed during retention inspection",
-            ));
-        }
+        check()?;
+        validate()?;
         drop(guard);
         result
     }
@@ -1996,17 +2080,36 @@ impl SessionStore {
         let binding = layout.binding;
         require_baseline_owner(self)?;
         let limit = self.inner.source_limit;
-        let (creator, observed, store_scope) = {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let creator = user_for_principal(&tx, actor)?
+        let claimant = |c: &Connection| -> Result<String> {
+            let creator = user_for_principal(c, actor)?
                 .ok_or(Error::Denied("checkpoint restore caller unavailable"))?;
-            require_new_request(&tx, &creator, request_id, &fingerprint)?;
-            layout.canonicalize()?;
-            let (observed, store_scope) = self.restore_plan_in(&tx, caller, request, &layout)?;
-            db(tx.commit())?;
-            (creator, observed, store_scope)
+            require_new_request(c, &creator, request_id, &fingerprint)?;
+            Ok(creator)
         };
+        let (creator, (observed, store_scope, source_scopes)) = self.read_agent_snapshot(|c| {
+            let creator = claimant(c)?;
+            layout.canonicalize()?;
+            Ok((creator, self.restore_plan_in(c, caller, request, &layout)?))
+        })?;
+        {
+            let registry = self.inner.source_drivers.reader()?;
+            let validation = validate_restore_inputs(
+                &registry,
+                &observed.boundary,
+                observed.materialization_sources(),
+            );
+            self.read_agent_snapshot(|c| {
+                let current_creator = claimant(c)?;
+                let (current, scope, _) = self.restore_plan_in(c, caller, request, &layout)?;
+                if current_creator != creator || scope != store_scope || current != observed {
+                    return Err(Error::Conflict(
+                        "checkpoint restore boundary changed before planning",
+                    ));
+                }
+                Ok(())
+            })?;
+            validation?;
+        }
         let ids = resources::mint_session_candidate_ids()?;
         let task = request
             .task
@@ -2014,7 +2117,11 @@ impl SessionStore {
             .map(|payload| InitialTask::mint(request_id, &ids.session, payload, execution_site))
             .transpose()?;
         let sandbox = format!("{}/s:{}", observed.boundary.destination_project, id("sbx")?);
-        let anchors = observed.materialization_sources().clone();
+        let anchors = observed
+            .boundary
+            .baseline_sources
+            .clone()
+            .unwrap_or(observed.sources);
         let mut sources = plan(&ids.session, &sandbox, &anchors)?;
         sources.admit(limit)?;
         sources
@@ -2028,7 +2135,6 @@ impl SessionStore {
             sandbox: Some(sandbox),
         };
         observed.boundary.validate(&candidate, Some(&sources))?;
-        let set = observed.boundary.mutation_set(&anchors)?;
         let receipt = ConstructionPreparation {
             operation: ConstructionOperation::CheckpointRestore,
             scope: creator.clone(),
@@ -2048,28 +2154,43 @@ impl SessionStore {
             note: None,
         };
 
+        let require_claimant_in = |c: &Connection| {
+            if StoreScope::load(c)? != store_scope {
+                return Err(Error::Conflict(
+                    "Store generation changed during restore planning",
+                ));
+            }
+            receipt.require_actor(c, actor)?;
+            require_new_request(c, &receipt.creator, request_id, &receipt.fingerprint)
+        };
+        self.read_agent_snapshot(|c| {
+            require_claimant_in(c)?;
+            let row = row_in(c, &request.checkpoint)?;
+            let (project, writer, _) = authorize_restore_in(c, actor, request, &row, None)?;
+            caller.check_writer(&project.canonical(), writer.writer_epoch)
+        })?;
+        let boundary = receipt
+            .restore_boundary
+            .as_ref()
+            .expect("fresh restore boundary");
+        let compatibility = CheckedSourceClaim::for_restore(self, &receipt, &anchors, |registry| {
+            validate_restore_inputs(registry, boundary, &anchors)
+        });
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if StoreScope::load(&tx)? != store_scope {
-            return Err(Error::Conflict(
-                "Store generation changed during restore planning",
-            ));
-        }
-        receipt.require_actor(&tx, actor)?;
-        require_new_request(&tx, &receipt.creator, request_id, &receipt.fingerprint)?;
-        let registry = self.inner.source_drivers.reader()?;
-        let current = observe_prepared_in(
+        require_claimant_in(&tx)?;
+        let current = observe_prepared_inputs_in(
             &tx,
             actor,
             request,
             binding,
             limit,
-            &registry,
             layout.baseline.as_ref(),
         )?;
-        if receipt.restore_boundary.as_ref() != Some(&current.boundary)
+        if *boundary != current.boundary
             || &anchors != current.materialization_sources()
             || receipt.origin() != AgentKey::new(&current.session, &current.branch)
+            || observed.history != current.history
         {
             return Err(Error::Conflict(
                 "checkpoint restore boundary changed during planning",
@@ -2082,9 +2203,15 @@ impl SessionStore {
             binding,
             None,
         )?;
-        let barrier = construction_receipt::claim_sources_in(self, &tx, actor, &receipt, &set)?;
+        // Scope identities can be reused after the exact source comparison;
+        // every lease is still acquired in this transaction.
+        let set =
+            source_scopes.with_layout_reservation(current.boundary.layout_reservation.as_ref());
+        let checked = compatibility?;
+        let barrier = checked.claim_in(&tx, actor, &set)?;
         db(tx.commit())?;
         drop(connection);
+        drop(checked);
         let restore = PreparedCheckpointRestore {
             store: self,
             actor: actor.clone(),
@@ -2310,38 +2437,69 @@ impl SessionStore {
                 "checkpoint restore recovery requires the exclusive Store owner",
             ));
         }
-        {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let receipt = recovery_receipt_in(&tx, actor, request_id)?;
-            if let Some((fingerprint, digest, baseline)) = exact {
-                require_source_receipt(&receipt, &fingerprint, Some((&digest, baseline.as_ref())))?;
+        let read_receipt = |c: &Connection| -> Result<ConstructionPreparation> {
+            let receipt = recovery_receipt_in(c, actor, request_id)?;
+            if let Some((fingerprint, digest, baseline)) = &exact {
+                require_source_receipt(&receipt, fingerprint, Some((digest, baseline.as_ref())))?;
             }
-            if construction_receipt::is_reconciled_in(&tx, &receipt)? {
+            Ok(receipt)
+        };
+        let Some((receipt, anchors, writer, scope)) = self.read_agent_snapshot(|c| {
+            let receipt = read_receipt(c)?;
+            if construction_receipt::is_reconciled_in(c, &receipt)? {
                 return Ok(None);
             }
-            let registry = self.inner.source_drivers.reader()?;
-            let anchors = inspection_sources_in(&tx, actor, &receipt, &registry)?;
-            let boundary = receipt
-                .restore_boundary
-                .as_ref()
-                .ok_or(Error::Storage("restore recovery lost its boundary"))?;
-            let set = boundary.mutation_set(&anchors)?;
-            let barrier =
-                self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;
-            let prepared = PreparedCheckpointRestore {
-                store: self,
-                actor: actor.clone(),
-                receipt,
-                anchors,
-                barrier,
-            };
-            if let SourceRecovery::Publish(binding) = intent {
-                prepared.require_current_boundary_in(&tx, binding, &registry)?;
-            }
-            db(tx.commit())?;
-            Ok(Some(prepared))
+            let (anchors, writer) = inspection_inputs_in(c, actor, &receipt)?;
+            Ok(Some((receipt, anchors, writer, StoreScope::load(c)?)))
+        })?
+        else {
+            return Ok(None);
+        };
+        let boundary = receipt
+            .restore_boundary
+            .as_ref()
+            .ok_or(Error::Storage("restore recovery lost its boundary"))?;
+        let registry = self.inner.source_drivers.reader()?;
+        let validation =
+            validate_inspection_sources(&registry, &receipt, &anchors).and_then(|()| {
+                // Captured inputs have already passed anchor validation. For an
+                // independent baseline, publication also checks its selected pins.
+                if matches!(&intent, SourceRecovery::Publish(_))
+                    && boundary.baseline_sources.is_some()
+                {
+                    validate_restore_inputs(&registry, boundary, &anchors)?;
+                }
+                Ok(())
+            });
+        let set = boundary.mutation_set(&anchors)?;
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if StoreScope::load(&tx)? != scope || read_receipt(&tx)? != receipt {
+            return Err(Error::Conflict(
+                "restore recovery changed during validation",
+            ));
         }
+        let (current_anchors, current_writer) = inspection_inputs_in(&tx, actor, &receipt)?;
+        if current_anchors != anchors || current_writer != writer {
+            return Err(Error::Conflict(
+                "restore recovery changed during validation",
+            ));
+        }
+        let barrier =
+            self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;
+        let prepared = PreparedCheckpointRestore {
+            store: self,
+            actor: actor.clone(),
+            receipt,
+            anchors,
+            barrier,
+        };
+        if let SourceRecovery::Publish(binding) = intent {
+            prepared.require_current_boundary_in(&tx, binding)?;
+        }
+        validation?;
+        db(tx.commit())?;
+        Ok(Some(prepared))
     }
 }
 
@@ -2533,13 +2691,53 @@ mod tests {
         use aw_agent_core::{RetainedSourceArtifact, SourceDriverCompatibility};
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
-            Arc,
+            Arc, Mutex,
         };
 
-        struct Counted(Arc<AtomicUsize>);
+        #[derive(Default)]
+        struct RecipeProbe {
+            unlocked: Option<crate::WeakSessionStore>,
+            restore: Option<PathBuf>,
+            refuse: bool,
+            recovery_only: bool,
+        }
+        struct Counted {
+            validations: Arc<AtomicUsize>,
+            probe: Arc<Mutex<RecipeProbe>>,
+        }
         impl SourceDriverCompatibility for Counted {
             fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.validations.fetch_add(1, Ordering::Relaxed);
+                let (store, restore, refuse) = {
+                    let mut probe = self.probe.lock().unwrap();
+                    let (restore, refuse) = if !probe.recovery_only
+                        || matches!(&artifact, RetainedSourceArtifact::Recovery { .. })
+                    {
+                        (probe.restore.take(), std::mem::take(&mut probe.refuse))
+                    } else {
+                        (None, false)
+                    };
+                    (
+                        probe.unlocked.as_ref().and_then(|s| s.upgrade()),
+                        restore,
+                        refuse,
+                    )
+                };
+                if let Some(store) = store {
+                    drop(
+                        store
+                            .inner
+                            .conn
+                            .try_lock()
+                            .expect("validation held the Store lock"),
+                    );
+                    if let Some(backup) = restore {
+                        store.restore_backup(&backup)?;
+                    }
+                }
+                if refuse {
+                    return Err(Error::Conflict("fixture incompatible retained recipe"));
+                }
                 crate::source_compatibility::Fixture(()).validate_retained(artifact)
             }
         }
@@ -2549,6 +2747,7 @@ mod tests {
         let driver = DriverKey::builtin("fixture-restore").unwrap();
         let schema = SchemaSupport::new(1, 1).unwrap();
         let validations = Arc::new(AtomicUsize::new(0));
+        let recipe_probe = Arc::new(Mutex::new(RecipeProbe::default()));
         let registry = SourceDriverRegistry::new();
         registry
             .register(
@@ -2558,7 +2757,10 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                Counted(validations.clone()),
+                Counted {
+                    validations: validations.clone(),
+                    probe: recipe_probe.clone(),
+                },
             )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
@@ -2639,6 +2841,8 @@ mod tests {
                 })
                 .collect(),
         };
+        let reader = registry.reader().unwrap();
+        validate_retained_anchors(&reader, &checkpoint, &anchors.anchors).unwrap();
         let (base, creator) = {
             let mut connection = store.connection().unwrap();
             let tx = connection
@@ -2648,7 +2852,6 @@ mod tests {
             let creator = user_for_principal(&tx, &actor).unwrap().unwrap();
             publish_in(
                 &tx,
-                &registry.reader().unwrap(),
                 limit,
                 Publication {
                     actor: &actor,
@@ -2666,6 +2869,7 @@ mod tests {
             tx.commit().unwrap();
             (base, creator)
         };
+        drop(reader);
         handle
             .begin(TurnStart {
                 turn_id: 2,
@@ -3492,8 +3696,34 @@ mod tests {
             )
             .is_err());
 
-        // Abandon an actual private candidate without touching the source
-        // checkpoint or publishing either candidate identity.
+        // Another owner can take the last source after preflight. The
+        // Prepared claim must still acquire the entire original set.
+        let mut competing = None;
+        assert!(matches!(
+            store.checkpoint_prepare_restore(
+                &actor,
+                &request,
+                &layout,
+                "host:abandon-restore",
+                "local",
+                |candidate, sandbox, selected| {
+                    let prepared = plan(candidate, sandbox, selected)?;
+                    let last = SourceMutationSet::from_anchors(&selected.anchors[1..])?;
+                    competing = Some(store.acquire_source_mutation_barrier(&last, "fixture:late")?);
+                    Ok(prepared)
+                },
+            ),
+            Err(Error::Conflict(
+                "source mutation is active or requires reconciliation"
+            ))
+        ));
+        competing
+            .unwrap()
+            .settle(crate::SourceMutationOutcome::Settled)
+            .unwrap();
+
+        // The same ID is still fresh. Abandon its real private candidate
+        // without touching the checkpoint or publishing either identity.
         let abandoned = store
             .checkpoint_prepare_restore(
                 &actor,
@@ -3573,8 +3803,14 @@ mod tests {
         let unrelated = store
             .checkpoint_create_history_only(&actor, &reference, None, "host:unrelated")
             .unwrap();
-        let prepared = store
-            .checkpoint_prepare_restore(
+        *recipe_probe.lock().unwrap() = RecipeProbe {
+            unlocked: Some(store.downgrade()),
+            refuse: true,
+            recovery_only: true,
+            ..RecipeProbe::default()
+        };
+        let prepare = || {
+            store.checkpoint_prepare_restore(
                 &actor,
                 &request,
                 &layout,
@@ -3586,8 +3822,14 @@ mod tests {
                     plan(candidate, sandbox, selected)
                 },
             )
-            .unwrap();
+        };
+        assert!(matches!(
+            prepare(),
+            Err(Error::Denied("SourceDriver refused retained artifact"))
+        ));
+        let prepared = prepare().unwrap();
         prepared.revalidate(&layout).unwrap();
+        *recipe_probe.lock().unwrap() = RecipeProbe::default();
         // The original restore pins this checkpoint, not an unrelated one.
         // Neither custody decision needs a SourceDriver compatibility call.
         let before = validations.load(Ordering::Relaxed);
@@ -3715,9 +3957,14 @@ mod tests {
             .checkpoint_inspect_restore(&actor, "host:restore", inspect)
             .is_err());
         write_effect(&receipt.sources.as_ref().unwrap().sources[1]);
-        let inspected = store
-            .checkpoint_inspect_restore(&actor, "host:restore", inspect)
-            .unwrap();
+        let inspect_prepared = || {
+            recipe_probe.lock().unwrap().unlocked = Some(store.downgrade());
+            let prepared = store
+                .recover_checkpoint_restore(&actor, "host:restore", SourceRecovery::Inspect, None)?
+                .ok_or(Error::Conflict("fixture restore is already reconciled"))?;
+            prepared.inspect(inspect)
+        };
+        let inspected = inspect_prepared().unwrap();
         assert_eq!(inspected.prepare_id(), candidate);
         assert_eq!(inspected.sandbox_ref(), sandbox);
         assert_eq!(inspected.bindings().len(), 2);
@@ -3784,6 +4031,7 @@ mod tests {
                 .unwrap();
         }
         assert!(inspected.publish(&layout, verify).is_err());
+        recipe_probe.lock().unwrap().unlocked = None;
         {
             let connection = store.connection().unwrap();
             connection
@@ -3819,11 +4067,11 @@ mod tests {
         store
             .verify_prepared_queue_custody(&task.custody())
             .unwrap();
-        let restored = store
-            .checkpoint_inspect_restore(&actor, "host:restore", inspect)
+        let restored = inspect_prepared()
             .unwrap()
             .publish(&layout, verify)
             .unwrap();
+        recipe_probe.lock().unwrap().unlocked = None;
         assert_eq!(restored.source_coverage, SourceCoverage::Selected);
         assert_eq!(
             restored.agent.sandbox_ref.as_deref(),
@@ -3937,11 +4185,34 @@ mod tests {
             ..request.clone()
         };
         let unused = temp.0.join("retention-check");
+        std::fs::create_dir(&unused).unwrap();
         let check_layout = SessionBinding {
             working_directory: unused.clone(),
             tool_root: unused,
             ..layout.clone()
         };
+        let mut interposed = None;
+        recipe_probe.lock().unwrap().unlocked = Some(store.downgrade());
+        let result: Result<()> = store.checkpoint_inspect_live_sources(
+            &actor,
+            &check,
+            &check_layout,
+            |_| {
+                interposed = Some(store.sandbox_create_fresh(&actor, &project, &check_layout)?);
+                Ok(())
+            },
+            |_, _| panic!("a newly occupied layout must block inspection"),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Conflict(
+                "isolated construction requires a fresh Sandbox layout"
+            ))
+        ));
+        store
+            .sandbox_close(&actor, &interposed.unwrap().canonical_ref, None)
+            .unwrap();
+
         let result = store.checkpoint_inspect_live_sources(
             &actor,
             &check,
@@ -3952,6 +4223,7 @@ mod tests {
                 store.checkpoint_delete(&actor, &checkpoint)
             },
         );
+        recipe_probe.lock().unwrap().unlocked = None;
         assert!(matches!(result, Err(Error::Conflict(_))));
         assert_eq!(
             store
@@ -4035,6 +4307,213 @@ mod tests {
             .unwrap();
         assert!(store.sandbox_close(&actor, &sandbox, None).is_err());
         let closed_agent = store.agent_finish_close(&actor, &restored_ref).unwrap();
+
+        let name = &snapshot.sources[0].name;
+        let removal = crate::SandboxReleaseIntent::Request {
+            rev: snapshot.rev,
+            request_id: "fixture:refused-release",
+        };
+        recipe_probe.lock().unwrap().unlocked = Some(store.downgrade());
+        let mut approved = false;
+        let release = store.sandbox_release_source(
+            &actor,
+            &sandbox,
+            name,
+            removal,
+            |observed| {
+                assert_eq!(observed.snapshot(), &snapshot);
+                recipe_probe.lock().unwrap().refuse = true;
+                approved = true;
+                Ok(())
+            },
+            |_, _| panic!("incompatible original recipe reached named source release"),
+        );
+        assert!(
+            approved
+                && matches!(
+                    release,
+                    Err(Error::Denied("SourceDriver refused retained artifact"))
+                ),
+            "unexpected named release result (approved={approved}): {release:?}"
+        );
+        recipe_probe.lock().unwrap().unlocked = None;
+        let release_backup = temp.0.join("open-sandbox-release.sqlite3");
+        store.backup(&release_backup).unwrap();
+        let restore_in_validator = || {
+            *recipe_probe.lock().unwrap() = RecipeProbe {
+                unlocked: Some(store.downgrade()),
+                restore: Some(release_backup.clone()),
+                refuse: true,
+                ..RecipeProbe::default()
+            };
+        };
+        restore_in_validator();
+        assert!(matches!(
+            store.sandbox_release_source(
+                &actor,
+                &sandbox,
+                name,
+                removal,
+                |_| panic!("stale recipe reached independent approval"),
+                |_, _: &()| panic!("stale recipe reached physical release"),
+            ),
+            Err(Error::Conflict(
+                "Sandbox source release changed during authorization"
+            ))
+        ));
+        restore_in_validator();
+        assert!(matches!(
+            store.sandbox_replay_source_release(&actor, &sandbox, name, removal),
+            Err(Error::Conflict(
+                "Sandbox source release changed during authorization"
+            ))
+        ));
+        assert_eq!(
+            store
+                .sandbox_replay_source_release(&actor, &sandbox, name, removal)
+                .unwrap(),
+            None
+        );
+        let replacement = anchors.anchors.iter().find(|a| &a.name == name).unwrap();
+        let replacement_id = "fixture:replacement-plan";
+        restore_in_validator();
+        assert!(matches!(
+            store.sandbox_prepare_replacement(
+                &actor,
+                &sandbox,
+                snapshot.rev,
+                replacement_id,
+                replacement.clone(),
+                |_, _| panic!("stale layout reached replacement planning"),
+            ),
+            Err(Error::Conflict("attachment changed before planning"))
+        ));
+        let replacement_preflight = || {
+            store.sandbox_preflight_attachment(
+                &actor,
+                &sandbox,
+                replacement_id,
+                true,
+                crate::SandboxAttachmentIntent::Fresh,
+            )
+        };
+        let replacement_replay = || {
+            store.sandbox_replay_source_binding(
+                &actor,
+                &sandbox,
+                snapshot.rev,
+                replacement_id,
+                replacement.selection(),
+            )
+        };
+        restore_in_validator();
+        assert!(matches!(
+            replacement_preflight(),
+            Err(Error::Conflict("attachment changed before planning"))
+        ));
+        restore_in_validator();
+        assert!(matches!(
+            replacement_replay(),
+            Err(Error::Conflict("attachment changed before planning"))
+        ));
+        replacement_preflight().unwrap();
+        assert_eq!(replacement_replay().unwrap(), None);
+        let plan_replacement = |observed: &crate::SandboxAttachment, prepare_id: &str| {
+            assert_eq!(observed.snapshot(), &snapshot);
+            let mut planned = plan(
+                prepare_id,
+                &sandbox,
+                &SourceSet {
+                    coverage: SourceCoverage::Selected,
+                    anchors: vec![observed.anchor().clone()],
+                },
+            )?;
+            Ok(planned.sources.pop().unwrap().prepared)
+        };
+        assert!(matches!(
+            store.sandbox_prepare_replacement(
+                &actor,
+                &sandbox,
+                snapshot.rev,
+                replacement_id,
+                replacement.clone(),
+                |observed, prepare_id| {
+                    let planned = plan_replacement(observed, prepare_id)?;
+                    restore_in_validator();
+                    recipe_probe.lock().unwrap().recovery_only = true;
+                    Ok(planned)
+                },
+            ),
+            Err(Error::Conflict("attachment changed during planning"))
+        ));
+        assert_eq!(replacement_replay().unwrap(), None);
+        let prepared = store
+            .sandbox_prepare_replacement(
+                &actor,
+                &sandbox,
+                snapshot.rev,
+                replacement_id,
+                replacement.clone(),
+                plan_replacement,
+            )
+            .unwrap();
+        recipe_probe.lock().unwrap().refuse = true;
+        assert!(matches!(
+            prepared.revalidate(),
+            Err(Error::Denied("SourceDriver refused retained artifact"))
+        ));
+        prepared.revalidate().unwrap();
+        let original_prepare_id = prepared.source().descriptor.prepare_id.clone();
+        prepared.mark_unknown().unwrap();
+        let exact_replacement = crate::SandboxMaterializationRequest {
+            expected_rev: snapshot.rev,
+            anchor: replacement,
+            replace: true,
+        };
+        store
+            .sandbox_preflight_attachment(
+                &actor,
+                &sandbox,
+                replacement_id,
+                true,
+                crate::SandboxAttachmentIntent::Recover,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .sandbox_replay_recovered_attachment(
+                    &actor,
+                    &sandbox,
+                    replacement_id,
+                    exact_replacement
+                )
+                .unwrap(),
+            None
+        );
+        recipe_probe.lock().unwrap().refuse = true;
+        let resume = || {
+            store.sandbox_resume_attachment(
+                &actor,
+                &sandbox,
+                replacement_id,
+                Some(exact_replacement),
+            )
+        };
+        assert!(matches!(
+            resume(),
+            Err(Error::Denied("SourceDriver refused retained artifact"))
+        ));
+        // No fixture effect ran; the recovered candidate leaves old sources intact.
+        resume()
+            .unwrap()
+            .abandon(|_, observed, source| {
+                assert_eq!(observed.snapshot(), &snapshot);
+                assert_eq!(source.descriptor.prepare_id, original_prepare_id);
+                Ok(())
+            })
+            .unwrap();
+        recipe_probe.lock().unwrap().unlocked = None;
+        assert_eq!(store.sandbox_get(&actor, &sandbox).unwrap(), snapshot);
 
         // A new empty Sandbox cannot interpose once the source owner exists.
         assert!(store
@@ -4278,8 +4757,69 @@ mod tests {
                         |(actual, original)| &actual.binding == original && actual.binding_rev == 1
                     ));
             };
+        let cleanup_backup = temp.0.join("closed-sandbox-cleanup.sqlite3");
+        store.backup(&cleanup_backup).unwrap();
+        *recipe_probe.lock().unwrap() = RecipeProbe {
+            unlocked: Some(store.downgrade()),
+            restore: Some(cleanup_backup.clone()),
+            refuse: true,
+            ..RecipeProbe::default()
+        };
+        assert!(matches!(
+            store.sandbox_materialization_preparations(&actor, &sandbox),
+            Err(Error::Conflict(
+                "closed Sandbox provenance changed during validation"
+            ))
+        ));
+        assert_eq!(
+            store.sandbox_restore_preparation(&actor, &sandbox).unwrap(),
+            *receipt.sources.as_ref().unwrap()
+        );
+        recipe_probe.lock().unwrap().unlocked = None;
+        assert!(matches!(
+            store.sandbox_reconcile_closed_sources_fenced(
+                &actor,
+                &sandbox,
+                Some(revalidated.rev),
+                |current, retained| {
+                    assert_retained(current, retained);
+                    store.restore_backup(&cleanup_backup)
+                },
+                |_, _, _| panic!("pre-restore approval reached closed Sandbox cleanup"),
+            ),
+            Err(Error::Conflict(
+                "Store generation changed before closed Sandbox cleanup"
+            ))
+        ));
+        assert_eq!(store.sandbox_get(&actor, &sandbox).unwrap(), revalidated);
+        let writer = crate::workspace_writer::require_workspace_writer_for_session(
+            &store.connection().unwrap(),
+            &ids.session,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.sandbox_reconcile_closed_sources_fenced(
+                &actor,
+                &sandbox,
+                Some(revalidated.rev),
+                |current, retained| {
+                    assert_retained(current, retained);
+                    // Model failover and return to this node while approval was open.
+                    assert_eq!(db(store.connection()?.execute(
+                        "UPDATE workspace_writer_state SET writer_epoch=writer_epoch+2,revision=revision+2
+                         WHERE workspace_id=?1 AND writer_epoch=?2",
+                        params![writer.workspace_id, writer.writer_epoch],
+                    ))?, 1);
+                    Ok(())
+                },
+                |_, _, _| panic!("expired writer approval reached closed Sandbox cleanup"),
+            ),
+            Err(Error::Conflict("closed Sandbox changed before cleanup"))
+        ));
         // A real partial release in the isolated fixture leaves the
         // original complete set and layout reserved, not a partial success.
+        recipe_probe.lock().unwrap().unlocked = Some(store.downgrade());
+        let before = validations.load(Ordering::Relaxed);
         assert!(store
             .sandbox_reconcile_closed_sources::<()>(&actor, &sandbox, |current, retained| {
                 assert_retained(current, retained);
@@ -4293,6 +4833,12 @@ mod tests {
                 Err(Error::Conflict("fixture interrupted physical retirement"))
             })
             .is_err());
+        recipe_probe.lock().unwrap().unlocked = None;
+        // Every binding and recipe is validated at both preflight and claim.
+        assert_eq!(
+            validations.load(Ordering::Relaxed) - before,
+            4 * original_bindings.len()
+        );
         assert_eq!(store.sandbox_get(&actor, &sandbox).unwrap(), revalidated);
         assert!(store
             .create(&actor, "after partial cleanup", layout.clone())
@@ -4415,7 +4961,7 @@ mod tests {
                 &actor,
                 &project,
                 &alias,
-                crate::SandboxCreateFrom::Baseline(anchors),
+                crate::SandboxCreateFrom::Baseline(anchors.clone()),
                 "fixture:ambient-reuse",
                 |_, _, _| panic!("closed ambient layout must not reach source planning"),
             ),
@@ -4423,5 +4969,85 @@ mod tests {
                 "source layout has prior Session use without layout release"
             ))
         ));
+
+        // Reuse the driver probe and actual receipt/barrier owner for a
+        // standalone baseline; the Git fixture also covers parent derivation.
+        let baseline = SourceSet {
+            coverage: SourceCoverage::Selected,
+            anchors: vec![anchors.anchors[0].clone()],
+        };
+        let directory = temp.0.join("standalone-unlocked");
+        std::fs::create_dir(&directory).unwrap();
+        let layout = SessionBinding {
+            working_directory: directory.clone(),
+            tool_root: directory,
+            ..alias
+        };
+        recipe_probe.lock().unwrap().unlocked = Some(store.downgrade());
+        let request_id = "fixture:standalone-unlocked";
+        let prepared = store
+            .sandbox_prepare_create(
+                &actor,
+                &project,
+                &layout,
+                crate::SandboxCreateFrom::Baseline(baseline.clone()),
+                request_id,
+                |id, sandbox, input| match input {
+                    crate::SandboxCreateSources::Baseline(set) => plan(id, sandbox, set),
+                    _ => panic!("expected the original baseline"),
+                },
+            )
+            .unwrap();
+        let candidate = prepared.sandbox_ref().to_owned();
+        prepared.mark_unknown().unwrap();
+        let prepared = store
+            .sandbox_resume_create(
+                &actor,
+                &project,
+                None,
+                request_id,
+                &layout,
+                Some(crate::SandboxRecoverySelection::Baseline(&baseline)),
+            )
+            .unwrap();
+        let inspected = prepared
+            .inspect(|_, input, sources| {
+                let crate::SandboxCreateSources::Baseline(set) = input else {
+                    panic!("expected the original baseline");
+                };
+                assert_eq!(set, &baseline);
+                let anchor = &set.anchors[0];
+                let identity = &sources.sources[0].prepared.descriptor.prepared_identity;
+                Ok(vec![RecoveryInspection::completed(
+                    SourceBinding {
+                        name: anchor.name.clone(),
+                        driver: anchor.driver.clone(),
+                        binding_schema: 1,
+                        source_ref: anchor.source_ref.clone(),
+                        materialization: identity.clone(),
+                        access: anchor.access,
+                        checkpoint_policy: anchor.checkpoint_policy,
+                    },
+                    ExternalEvidence::immutable("fixture-version", identity)?,
+                )?])
+            })
+            .unwrap();
+        let published = inspected
+            .publish::<std::convert::Infallible>(&layout, |_, _, _, _, evidence| {
+                Ok(evidence
+                    .iter()
+                    .cloned()
+                    .map(SourcePublicationProof::Immutable)
+                    .collect())
+            })
+            .unwrap();
+        recipe_probe.lock().unwrap().unlocked = None;
+        assert_eq!(published.canonical_ref, candidate);
+        assert_eq!(
+            store
+                .sandbox_replay_create(&actor, &project, None, request_id)
+                .unwrap(),
+            Some(published)
+        );
     }
 }

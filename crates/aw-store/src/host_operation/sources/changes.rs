@@ -100,6 +100,36 @@ impl SessionStore {
         authorize_stream_in(&tx, caller, origin, job.as_str(), binding).map(drop)
     }
 
+    /// Recheck the native driver's original authority before observing the layout.
+    /// Terminal Jobs stop the driver without requiring a live Project.
+    pub fn file_source_waiting(
+        &self,
+        caller: &PrincipalId,
+        origin: &str,
+        job: &str,
+        binding: &[u8; 32],
+    ) -> Result<bool> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction())?;
+        // Keep conditions and opaque stream checkpoints out of the readiness loop.
+        let mut query = db(tx.prepare_cached(
+            "SELECT parent_turn_ref,access_generation,writer_epoch,state='waiting'
+             FROM durable_source_jobs
+             WHERE job_ref=?1 AND origin_ref=?2 AND created_by=?3 AND source_binding=?4",
+        ))?;
+        let (parent, original, waiting): (String, _, bool) = db(query
+            .query_row(
+                params![job, origin, caller.as_str(), binding.as_slice()],
+                |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?), r.get(3)?)),
+            )
+            .optional())?
+        .ok_or(Error::Denied("original file source binding required"))?;
+        if waiting {
+            authorize_driver_in(&tx, caller, origin, &parent, original, true)?;
+        }
+        Ok(waiting)
+    }
+
     /// Original native producer, under its captured read grant. One batch commits together.
     pub fn append_file_changes(
         &self,

@@ -643,6 +643,27 @@ pub(crate) fn job_harness_in(
     }
 }
 
+/// Check the originally disclosed candidate, not the Agent's newer selection.
+pub(crate) fn require_job_harness_view_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    origin_ref: &str,
+    agent_ref: &str,
+    selection: &aw_control::HarnessSelection,
+) -> Result<()> {
+    if let aw_control::HarnessSelection::Bound(binding) = selection {
+        let scope = binding_read_scope(connection, caller, origin_ref, agent_ref)?;
+        require_candidate_digest_in(
+            connection,
+            caller,
+            &scope,
+            binding.revision.as_str(),
+            &binding.digest,
+        )?;
+    }
+    Ok(())
+}
+
 /// The original operation owner, rather than a caller-provided pin, selects this
 /// constraint. Historical absence must never become a reconstructed selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -717,7 +738,13 @@ pub(crate) fn authorize_constraint_in(
     let reference =
         agent_owner::canonical_ref(connection, agent_owner::AgentKey::new(session, branch))?;
     let scope = harness::authorize_origin(connection, caller, &reference, false)?;
-    let digest = admitted_digest_in(connection, caller, &scope, expected)?;
+    let digest = require_candidate_digest_in(
+        connection,
+        caller,
+        &scope,
+        &expected.revision,
+        &expected.digest,
+    )?;
     Ok(Some(HarnessBinding {
         agent_ref: reference,
         revision: expected.revision.clone(),
@@ -726,14 +753,15 @@ pub(crate) fn authorize_constraint_in(
     }))
 }
 
-fn admitted_digest_in(
+fn require_candidate_digest_in(
     connection: &Connection,
     caller: &PrincipalId,
     scope: &harness::Scope,
-    expected: &HarnessExecutionPin,
+    revision: &str,
+    expected: &str,
 ) -> Result<String> {
-    let digest = harness::candidate_digest_in(connection, caller, scope, &expected.revision)?;
-    if digest != expected.digest {
+    let digest = harness::candidate_digest_in(connection, caller, scope, revision)?;
+    if digest != expected {
         return Err(Error::Storage(
             "admitted harness digest differs from candidate",
         ));
@@ -847,7 +875,7 @@ pub(crate) fn require_native_scope_in(
                 "prepared harness differs from original admission",
             ));
         }
-        admitted_digest_in(connection, caller, &scope, pin)?;
+        require_candidate_digest_in(connection, caller, &scope, &pin.revision, &pin.digest)?;
     } else if current_pin_in(connection, caller, &scope)?.as_ref() != Some(native.pin()) {
         return Err(Error::Conflict(
             "prepared harness differs from current selection",

@@ -119,13 +119,17 @@ impl SandboxExecution {
         // admission or minting an input.
         let guard = result.read(store)?;
         let c = store.connection()?;
-        guard.require_in(
+        // Prior use is immutable while the source layout is protected.
+        // Scan it once per handle, not on every journal or context check.
+        let sandbox = guard.checked_sandbox_in(
             &c,
             &result.actor,
             result.agent.session_id(),
             result.agent.branch_id(),
             false,
         )?;
+        let (root, cwd) = sandbox.layout_paths()?;
+        super::require_layout_session_releases_in(&c, root, cwd, Some(&sandbox.canonical_ref))?;
         drop(c);
         drop(guard);
         Ok(result)
@@ -211,6 +215,18 @@ impl SandboxExecutionGuard<'_> {
         branch: &str,
         future: bool,
     ) -> Result<()> {
+        self.checked_sandbox_in(c, actor, session, branch, future)
+            .map(drop)
+    }
+
+    fn checked_sandbox_in(
+        &self,
+        c: &Connection,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+        future: bool,
+    ) -> Result<super::SandboxSnapshot> {
         let e = self.execution;
         if actor != &e.actor
             || session != e.agent.session_id()
@@ -310,7 +326,7 @@ impl SandboxExecutionGuard<'_> {
             )?
             .require_unleased_in(c)?;
         }
-        Ok(())
+        Ok(snapshot)
     }
 
     pub(crate) fn require_tool(
@@ -357,6 +373,6 @@ pub(crate) fn require_future_in(
             }
             source.require_in(c, actor, key.session, key.branch, true)
         }
-        None => agent_owner::require_future_admission(c, key),
+        None => agent_owner::require_future_admission(c, key).map(drop),
     }
 }

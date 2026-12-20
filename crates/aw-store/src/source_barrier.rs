@@ -3,13 +3,14 @@
 use crate::{
     coordination::{self, ProcessIdentity, SOURCE_MUTATION_SCOPE_PREFIX},
     db,
+    sandbox_owner::{any_open_layout_in, lexical_layout_path, matches_layout_path},
     store_scope::StoreScope,
     Error, LocalCoordinationLease, Result, SessionStore, StoreMode,
 };
 use aw_agent_core::{validate_source_set_hard_limit, DriverKey, SourceAnchor, SourceBinding};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
+use std::path::Path;
 
 /// Canonical, deduplicated mutation scopes of a complete selected SourceSet.
 /// Names, checkout paths, access maxima and artifact schema versions do not
@@ -83,21 +84,16 @@ impl SourceMutationSet {
     ) -> Result<Self> {
         let mut scopes = Vec::with_capacity(count);
         for (driver, source) in identities {
-            let driver = crate::json(driver)?;
-            let mut hash = Sha256::new();
-            hash.update(b"aw-source-mutation-scope-v1\0");
-            for part in [driver.as_bytes(), source.as_bytes()] {
-                hash.update((part.len() as u64).to_be_bytes());
-                hash.update(part);
-            }
-            scopes.push(format!(
-                "{SOURCE_MUTATION_SCOPE_PREFIX}{:x}",
-                hash.finalize()
-            ));
+            scopes.push(scope_for_source(driver, source)?);
         }
+        Ok(Self::from_scope_keys(count, scopes))
+    }
+
+    /// `count` comes from the bounded source scan, before scope deduplication.
+    pub(super) fn from_scope_keys(count: usize, mut scopes: Vec<String>) -> Self {
         scopes.sort_unstable();
         scopes.dedup();
-        Ok(Self { count, scopes })
+        Self { count, scopes }
     }
 
     /// First-source construction must fence the old ambient layout too.
@@ -126,6 +122,20 @@ impl SourceMutationSet {
         }
         coordination::require_unleased_sources_in(tx, &self.scopes, None)
     }
+}
+
+pub(super) fn scope_for_source(driver: &DriverKey, source: &str) -> Result<String> {
+    let driver = crate::json(driver)?;
+    let mut hash = Sha256::new();
+    hash.update(b"aw-source-mutation-scope-v1\0");
+    for part in [driver.as_bytes(), source.as_bytes()] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    Ok(format!(
+        "{SOURCE_MUTATION_SCOPE_PREFIX}{:x}",
+        hash.finalize()
+    ))
 }
 
 /// An unrelated driver may change only when every outstanding lease is a
@@ -293,25 +303,6 @@ fn layout_scopes(root: &str, cwd: &str) -> Vec<String> {
     }
 }
 
-fn lexical_layout_path(path: &str) -> Cow<'_, str> {
-    #[cfg(unix)]
-    if path != "/"
-        && path
-            .strip_prefix('/')
-            .is_some_and(|tail| tail.split('/').any(|part| part.is_empty() || part == "."))
-    {
-        // Match Unix Path equality without resolving links or collapsing `..`.
-        let normalized: std::path::PathBuf = std::path::Path::new(path).components().collect();
-        return Cow::Owned(
-            normalized
-                .into_os_string()
-                .into_string()
-                .expect("UTF-8 components"),
-        );
-    }
-    Cow::Borrowed(path)
-}
-
 /// Persist the original claim keys, not private paths or external proof.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
@@ -370,23 +361,85 @@ pub(crate) fn require_unleased_layout_in(c: &Connection, root: &str, cwd: &str) 
     require_unleased_layout_for_in(c, root, cwd, None)
 }
 
+fn require_unleased_layout_keys_in(
+    c: &Connection,
+    paths: [&str; 4],
+    own_preparation: Option<&str>,
+) -> Result<()> {
+    let scopes = paths
+        .iter()
+        .enumerate()
+        .filter(|(i, path)| !paths[..*i].contains(path))
+        .map(|(_, path)| layout_scope(path));
+    coordination::require_unleased_sources_in(c, scopes, own_preparation)
+}
+
+/// Keep the original close fence. Closing a quiescent, already-interposed
+/// alias does not admit work or settle another Sandbox's reservation.
+pub(super) fn require_unleased_layout_for_close_in(
+    c: &Connection,
+    root: &str,
+    cwd: &str,
+) -> Result<()> {
+    require_unleased_layout_keys_in(
+        c,
+        [
+            root,
+            cwd,
+            &lexical_layout_path(root),
+            &lexical_layout_path(cwd),
+        ],
+        None,
+    )
+}
+
 pub(crate) fn require_unleased_layout_for_in(
     c: &Connection,
     root: &str,
     cwd: &str,
     own_preparation: Option<&str>,
 ) -> Result<()> {
-    let mut scopes = layout_scopes(root, cwd);
+    crate::subagents::require_unreserved_worktree_in(c, Path::new(root), Path::new(cwd))?;
+    require_unleased_source_layout_in(c, root, cwd, own_preparation)
+}
+
+/// Managed Git changes check overlapping worktrees separately.
+pub(super) fn require_unleased_source_layout_in(
+    c: &Connection,
+    root: &str,
+    cwd: &str,
+    own_preparation: Option<&str>,
+) -> Result<()> {
+    // Without another unresolved layout claim there are no keys to derive.
+    let mut leases = db(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
+         WHERE scope_kind='execution' AND scope_key GLOB 'source-mutation:layout:*'
+           AND state IN ('active','hazard') AND (?1 IS NULL OR run_id IS NOT ?1))",
+    ))?;
+    if !db(leases.query_row([own_preparation], |row| row.get::<_, bool>(0)))? {
+        return Ok(());
+    }
+
+    let (root_path, cwd_path) = (Path::new(root), Path::new(cwd));
     let (lex_root, lex_cwd) = (lexical_layout_path(root), lexical_layout_path(cwd));
-    // Older claims still own their original spelling. Check both forms;
-    // only the persisted set can be recovered or settled.
-    if lex_root != root && lex_root != cwd {
-        scopes.push(layout_scope(&lex_root));
-    }
-    if lex_cwd != cwd && lex_cwd != root && lex_cwd != lex_root {
-        scopes.push(layout_scope(&lex_cwd));
-    }
-    coordination::require_unleased_sources_in(c, &scopes, own_preparation)
+    let checked = [root, cwd, lex_root.as_ref(), lex_cwd.as_ref()];
+    require_unleased_layout_keys_in(c, checked, own_preparation)?;
+
+    // Older first-source attachments used the open Sandbox's raw paths.
+    // A normalized caller cannot derive those keys from its own spelling.
+    any_open_layout_in(c, root, cwd, None, |_, used_root, used_cwd| {
+        for path in std::iter::once(used_root).chain((used_cwd != used_root).then_some(used_cwd)) {
+            if !checked.contains(&path) && matches_layout_path(root_path, cwd_path, path) {
+                coordination::require_unleased_sources_in(
+                    c,
+                    [layout_scope(path)],
+                    own_preparation,
+                )?;
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(())
 }
 
 /// Outcome of a *trusted* owner's source-operation settlement. Unknown is
@@ -739,6 +792,13 @@ mod tests {
         #[cfg(unix)]
         {
             let path = "/private/prepared/.";
+            let sandbox = store
+                .sandbox_create_fresh(&actor, &project, &destination(path))
+                .unwrap();
+            let normalized = destination("/private/prepared");
+            let interposed = store
+                .sandbox_create_fresh(&actor, &project, &normalized)
+                .unwrap();
             let legacy = LayoutReservation(layout_scopes(path, path));
             assert!(legacy.matches_binding(&destination(path)).unwrap());
             let original = independent.clone().with_layout_reservation(Some(&legacy));
@@ -751,7 +811,25 @@ mod tests {
                     "source mutation is active or requires reconciliation"
                 ))
             ));
+            assert!(store
+                .sandbox_close(&actor, &sandbox.canonical_ref, Some(sandbox.rev))
+                .is_err());
+            store
+                .sandbox_close(&actor, &interposed.canonical_ref, Some(interposed.rev))
+                .unwrap();
+            assert!(matches!(
+                store.create(&actor, "alias of legacy reservation", normalized.clone()),
+                Err(Error::Conflict(
+                    "source mutation is active or requires reconciliation"
+                ))
+            ));
+            store
+                .create(&actor, "unrelated layout", destination("/private/other"))
+                .unwrap();
             claim.settle(SourceMutationOutcome::Settled).unwrap();
+            store
+                .create(&actor, "alias after exact settlement", normalized)
+                .unwrap();
         }
         let unused = destination("/source-publication");
         assert!(store

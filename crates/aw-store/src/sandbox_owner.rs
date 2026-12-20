@@ -15,7 +15,10 @@ use aw_agent_core::{SourceBinding, SourceDriverRegistry, SourceSetLimit};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 const MAX_SANDBOX_LIST: usize = 256;
 
@@ -89,6 +92,19 @@ pub struct SandboxSnapshot {
 }
 
 impl SandboxSnapshot {
+    /// An idle legacy layout can still overlap an unreleased ambient
+    /// Session. Check before new source work, not on close or settlement.
+    pub(crate) fn require_source_input_in(&self, c: &Connection) -> Result<()> {
+        let (root, cwd) = self.layout_paths()?;
+        require_no_retained_layout_in(c, root, cwd, None)?;
+        if has_open_layout_in(c, root, cwd, Some(&self.canonical_ref))? {
+            return Err(Error::Conflict(
+                "source input shares an open Sandbox layout",
+            ));
+        }
+        require_layout_session_releases_in(c, root, cwd, Some(&self.canonical_ref))
+    }
+
     fn layout_paths(&self) -> Result<(&str, &str)> {
         Ok((
             self.tool_root
@@ -99,6 +115,14 @@ impl SandboxSnapshot {
                 .ok_or(Error::Storage("invalid Sandbox working directory"))?,
         ))
     }
+}
+
+struct SandboxListEntry {
+    reference: String,
+    rev: u64,
+    lifecycle: SandboxLifecycle,
+    parent: Option<String>,
+    source_count: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +154,18 @@ fn parse_sandbox_ref(value: &str) -> Result<SandboxKey> {
         project,
         sandbox: sandbox.to_owned(),
     })
+}
+
+fn authorize_metadata_project_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    key: &SandboxKey,
+    project: Option<&str>,
+) -> Result<()> {
+    if project.is_some_and(|p| p != key.project.canonical()) {
+        return Err(Error::Denied("Sandbox outside the bound Project"));
+    }
+    authorize_project(connection, actor, &key.project, false)
 }
 
 /// Exact metadata visibility first. Resolve the Domain and Workspace
@@ -448,6 +484,11 @@ pub(crate) fn require_fresh_source_layout_in(
     parse_project_ref(project_ref)?;
     let layout = layout(binding)?;
     require_isolated_layout_in(connection, &layout, own_preparation)?;
+    crate::subagents::require_outside_bound_worktrees_in(
+        connection,
+        &layout.tool_root,
+        &layout.working_directory,
+    )?;
     require_layout_session_releases_in(
         connection,
         &layout.tool_root,
@@ -456,7 +497,26 @@ pub(crate) fn require_fresh_source_layout_in(
     )
 }
 
-fn matches_layout_path(root: &Path, cwd: &Path, value: &str) -> bool {
+/// Match Unix Path equality for absolute layouts, preserving `..` and links.
+pub(crate) fn lexical_layout_path(path: &str) -> Cow<'_, str> {
+    #[cfg(unix)]
+    if path != "/"
+        && path
+            .strip_prefix('/')
+            .is_some_and(|tail| tail.split('/').any(|part| part.is_empty() || part == "."))
+    {
+        let normalized: PathBuf = Path::new(path).components().collect();
+        return Cow::Owned(
+            normalized
+                .into_os_string()
+                .into_string()
+                .expect("UTF-8 components"),
+        );
+    }
+    Cow::Borrowed(path)
+}
+
+pub(super) fn matches_layout_path(root: &Path, cwd: &Path, value: &str) -> bool {
     let path = Path::new(value);
     path == root || path == cwd
 }
@@ -499,8 +559,8 @@ fn any_layout_row(
     Ok(false)
 }
 
-// An existing source mutation can inspect its own exact layout. The caller
-// separately checks that Sandbox's lifecycle, held Agents and original custody.
+// Only the original source Sandbox's exact binding is exempt. The caller
+// separately checks lifecycle, admission and custody.
 fn require_layout_session_releases_in(
     connection: &Connection,
     root: &str,
@@ -548,7 +608,12 @@ fn require_isolated_layout_in(
         &layout.working_directory,
         own_preparation,
     )?;
-    require_layout_unused_in(connection, &layout.tool_root, &layout.working_directory)?;
+    require_layout_unused_in(
+        connection,
+        &layout.tool_root,
+        &layout.working_directory,
+        LayoutCheck::Workers,
+    )?;
     // An isolated restore cannot share even an unused logical Sandbox.
     if has_open_layout_in(
         connection,
@@ -570,12 +635,22 @@ fn has_open_layout_in(
     cwd: &str,
     own_sandbox: Option<&str>,
 ) -> Result<bool> {
+    any_open_layout_in(connection, root, cwd, own_sandbox, |_, _, _| Ok(true))
+}
+
+pub(super) fn any_open_layout_in(
+    connection: &Connection,
+    root: &str,
+    cwd: &str,
+    own_sandbox: Option<&str>,
+    matches: impl FnMut(&str, &str, &str) -> Result<bool>,
+) -> Result<bool> {
     let mut open = db(connection.prepare_cached(
         "SELECT sandbox_id,tool_root,working_directory FROM sandboxes_current
          WHERE lifecycle='open' AND sandbox_id IS NOT ?1",
     ))?;
     let rows = db(open.query([own_sandbox]))?;
-    any_layout_row(rows, root, cwd, |_, _, _| Ok(true))
+    any_layout_row(rows, root, cwd, matches)
 }
 
 /// Constructor-owned fresh Sandbox identity. Only its publication owner can
@@ -585,7 +660,7 @@ pub(crate) struct FreshSandbox {
     reference: String,
 }
 
-pub(crate) use source_bindings::validate_set as validate_source_bindings;
+pub(crate) use source_bindings::{validate_set as validate_source_bindings, CheckedSourceBindings};
 
 pub(crate) fn publish_fresh_in(
     tx: &Transaction<'_>,
@@ -596,28 +671,27 @@ pub(crate) fn publish_fresh_in(
     registry: &SourceDriverRegistry,
     limit: SourceSetLimit,
 ) -> Result<FreshSandbox> {
-    publish_constructed_in(
-        tx,
-        actor,
-        (canonical_ref, None),
-        layout,
-        sources,
-        registry,
-        limit,
-    )
+    source_bindings::validate_set(limit, registry, sources)?;
+    publish_constructed_row_in(tx, actor, (canonical_ref, None), layout, sources)
 }
 
-fn publish_constructed_in(
+pub(crate) fn publish_checked_constructed_in(
     tx: &Transaction<'_>,
     actor: &PrincipalId,
     candidate: (&str, Option<&str>),
+    layout: (&SessionBinding, Option<&str>),
+    sources: &CheckedSourceBindings<'_>,
+) -> Result<FreshSandbox> {
+    publish_constructed_row_in(tx, actor, candidate, layout, sources.bindings())
+}
+
+fn publish_constructed_row_in(
+    tx: &Transaction<'_>,
+    actor: &PrincipalId,
+    (canonical_ref, parent): (&str, Option<&str>),
     (binding, own_preparation): (&SessionBinding, Option<&str>),
     sources: &[SourceBinding],
-    registry: &SourceDriverRegistry,
-    limit: SourceSetLimit,
 ) -> Result<FreshSandbox> {
-    let (canonical_ref, parent) = candidate;
-    source_bindings::validate_set(limit, registry, sources)?;
     let key = parse_sandbox_ref(canonical_ref)?;
     authorize_project(tx, actor, &key.project, true)?;
     let layout = layout(binding)?;
@@ -689,7 +763,14 @@ pub(crate) fn bind_fresh_initial_in(
 /// a legacy activation/branch/tool path. Until realization and grants are
 /// installed, any source-bearing Agent in that Session is effect-inert.
 pub(crate) fn require_execution_in(connection: &Connection, session: &str) -> Result<()> {
-    let (root, cwd, blocked): (String, String, bool) = db(connection.query_row(
+    admitted_layout_in(connection, session).map(drop)
+}
+
+pub(crate) fn admitted_layout_in(
+    connection: &Connection,
+    session: &str,
+) -> Result<(String, String)> {
+    let mut lookup = db(connection.prepare_cached(
         "SELECT json_extract(r.binding_json,'$.tool_root'),json_extract(r.binding_json,'$.working_directory'),
          EXISTS(
              SELECT 1 FROM agent_state_current a
@@ -708,48 +789,68 @@ pub(crate) fn require_execution_in(connection: &Connection, session: &str) -> Re
                  ))
              )
          ) FROM sessions r WHERE r.id=?1",
-        [session],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ))?;
+    let (root, cwd, blocked): (String, String, bool) =
+        db(lookup.query_row([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))))?;
     if blocked || has_protected_layout_in(connection, &root, &cwd, None)? {
         return Err(Error::Denied(
             "source-bearing Agent Sandbox realization is unavailable",
         ));
     }
-    crate::source_barrier::require_unleased_layout_in(connection, &root, &cwd)
+    crate::source_barrier::require_unleased_layout_in(connection, &root, &cwd)?;
+    Ok((root, cwd))
 }
 
-fn require_layout_unused_in(connection: &Connection, root: &str, cwd: &str) -> Result<()> {
-    let (live, retained): (bool, bool) = db(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM temp.sandbox_layout_users),
-                EXISTS(SELECT 1 FROM local_coordination_leases
-                       WHERE scope_kind='execution' AND scope_key GLOB 'layout-process:*'
-                         AND state IN ('active','hazard'))",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ))?;
-    let (root_path, cwd_path) = (Path::new(root), Path::new(cwd));
-    if live {
-        layout_use::require_unused_in(connection, root_path, cwd_path)?;
+enum LayoutCheck<'a> {
+    Workers,
+    Quiescent { sandbox: Option<&'a str> },
+}
+
+fn require_layout_unused_in(
+    connection: &Connection,
+    root: &str,
+    cwd: &str,
+    check: LayoutCheck<'_>,
+) -> Result<()> {
+    layout_use::require_unused_in(connection, root, cwd)?;
+    let retained = layout_process::has_claims_in(connection)?;
+    if retained {
+        layout_process::require_unused_in(connection, root, cwd)?;
     }
-    if !retained {
+    if let LayoutCheck::Quiescent { sandbox } = check {
+        require_no_layout_runs_in(connection, root, cwd, sandbox)?;
+    } else if !retained {
         return Ok(());
     }
 
-    let require_unused = |a: &str, b: &str| layout_process::require_unused_in(connection, a, b);
-    require_unused(root, cwd)?;
-    // Durable Process claims hash the original Session paths. Check
-    // alternate spellings without changing those persisted keys.
-    any_layout_session_in(connection, root, cwd, |_, used_root, used_cwd| {
-        let mut aliases = [used_root, used_cwd].into_iter().filter(|&path| {
-            path != root && path != cwd && matches_layout_path(root_path, cwd_path, path)
-        });
-        if let Some(path) = aliases.next() {
-            require_unused(path, aliases.next().unwrap_or(path))?;
+    // One pass for original Process key spellings and Actor custody that
+    // outlives a Run. Isolation alone does not consult Actor ledgers.
+    let (root_path, cwd_path) = (Path::new(root), Path::new(cwd));
+    any_layout_session_in(connection, root, cwd, |session, used_root, used_cwd| {
+        if retained {
+            let mut aliases = [used_root, used_cwd].into_iter().filter(|&path| {
+                path != root && path != cwd && matches_layout_path(root_path, cwd_path, path)
+            });
+            if let Some(path) = aliases.next() {
+                layout_process::require_unused_in(
+                    connection,
+                    path,
+                    aliases.next().unwrap_or(path),
+                )?;
+            }
+        }
+        if matches!(check, LayoutCheck::Quiescent { .. }) {
+            crate::actor_queue::require_cold_actor_custody_in(connection, session)?;
         }
         Ok(false)
     })?;
     Ok(())
+}
+
+// New metadata-only publication, not inspection of an existing preparation.
+fn require_unused_source_destination_in(c: &Connection, root: &str, cwd: &str) -> Result<()> {
+    crate::subagents::require_outside_bound_worktrees_in(c, root, cwd)?;
+    require_no_layout_sessions_in(c, root, cwd)
 }
 
 // Metadata alone cannot convert paths previously used by a Session into
@@ -771,12 +872,27 @@ pub(crate) fn require_layout_quiescent_in(
     sandbox: &SandboxSnapshot,
 ) -> Result<()> {
     let (root, cwd) = sandbox.layout_paths()?;
-    require_layout_unused_in(connection, root, cwd)?;
-    let root_key = crate::tool_root_key(&sandbox.tool_root)?;
-    let cwd_key = if root == cwd {
-        root_key.clone()
+    require_layout_unused_in(
+        connection,
+        root,
+        cwd,
+        LayoutCheck::Quiescent {
+            sandbox: Some(&sandbox.canonical_ref),
+        },
+    )
+}
+
+fn require_no_layout_runs_in(
+    connection: &Connection,
+    root: &str,
+    cwd: &str,
+    sandbox: Option<&str>,
+) -> Result<()> {
+    let root_key = crate::tool_root_key(Path::new(root))?;
+    let cwd_key = if root != cwd {
+        Some(crate::tool_root_key(Path::new(cwd))?)
     } else {
-        crate::tool_root_key(&sandbox.working_directory)?
+        None
     };
     let blocked: bool = db(connection.query_row(
         "WITH bound(session_id) AS (
@@ -788,7 +904,7 @@ pub(crate) fn require_layout_quiescent_in(
                    AND (root_key IN (?2,?3) OR session_id IN bound))
          OR EXISTS(SELECT 1 FROM hazards WHERE state<>'settled'
                    AND (root_key IN (?2,?3) OR session_id IN bound))",
-        params![sandbox.canonical_ref, root_key, cwd_key],
+        params![sandbox, root_key, cwd_key.as_ref().unwrap_or(&root_key)],
         |row| row.get(0),
     ))?;
     let busy = || Error::Conflict("Sandbox layout has active work or unresolved execution hazards");
@@ -809,12 +925,6 @@ pub(crate) fn require_layout_quiescent_in(
     if any_layout_row(db(work.query([]))?, root, cwd, |_, _, _| Ok(true))? {
         return Err(busy());
     }
-    // A claimed/accepted delivery or unresolved Input/Control can still
-    // own execution custody without an active Run. Pending work is inert.
-    any_layout_session_in(connection, root, cwd, |session, _, _| {
-        crate::actor_queue::require_queue_boundary_in(connection, session, None)?;
-        Ok(false)
-    })?;
     Ok(())
 }
 
@@ -839,19 +949,78 @@ fn require_close_quiescent_in(
     require_layout_quiescent_in(connection, current)?;
     if source_bearing {
         let (root, cwd) = current.layout_paths()?;
-        let mut live = db(connection.prepare_cached(
-            "SELECT r.id,json_extract(r.binding_json,'$.tool_root'),
-                         json_extract(r.binding_json,'$.working_directory')
-             FROM agent_state_current a JOIN sessions r ON r.id=a.session_id
-             WHERE a.lifecycle IN ('open','closing')",
-        ))?;
-        if any_layout_row(db(live.query([]))?, root, cwd, |_, _, _| Ok(true))? {
-            return Err(Error::Conflict(
-                "source Sandbox layout is still used by a live Agent",
-            ));
-        }
+        require_layout_agents_closed_in(connection, root, cwd)?;
     }
     Ok(())
+}
+
+fn require_layout_agents_closed_in(connection: &Connection, root: &str, cwd: &str) -> Result<()> {
+    let mut live = db(connection.prepare_cached(
+        "SELECT r.id,json_extract(r.binding_json,'$.tool_root'),
+                     json_extract(r.binding_json,'$.working_directory')
+         FROM agent_state_current a JOIN sessions r ON r.id=a.session_id
+         WHERE a.lifecycle IN ('open','closing')",
+    ))?;
+    if any_layout_row(db(live.query([]))?, root, cwd, |_, _, _| Ok(true))? {
+        return Err(Error::Conflict(
+            "Sandbox layout is still used by a live Agent",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the entire destination before Git creation, publication or removal.
+pub(crate) fn require_worktree_layout_in(
+    connection: &Connection,
+    worktree: &Path,
+    child: Option<&str>,
+) -> Result<()> {
+    // Another Sandbox must close and release its sources first.
+    let mut layouts = db(connection.prepare_cached(
+        "SELECT tool_root,working_directory FROM sandboxes_current s
+         WHERE (s.lifecycle='open' OR EXISTS(
+             SELECT 1 FROM sandbox_source_bindings_current b WHERE b.sandbox_id=s.sandbox_id
+         )) AND NOT EXISTS(
+             SELECT 1 FROM agent_state_current a WHERE a.session_id=?1 AND a.sandbox_id=s.sandbox_id
+         )",
+    ))?;
+    let mut rows = db(layouts.query([child]))?;
+    while let Some(row) = db(rows.next())? {
+        for column in [0, 1] {
+            let path = db(row.get_ref(column))?
+                .as_str()
+                .map_err(|_| Error::Storage("invalid stored layout"))?;
+            if Path::new(path).starts_with(worktree) {
+                return Err(Error::Conflict("managed worktree contains another Sandbox"));
+            }
+        }
+    }
+    let check = |root: &str, cwd: &str| {
+        crate::source_barrier::require_unleased_source_layout_in(connection, root, cwd, None)?;
+        if has_protected_layout_in(connection, root, cwd, None)? {
+            return Err(Error::Conflict(
+                "managed worktree has a protected source layout",
+            ));
+        }
+        require_layout_unused_in(
+            connection,
+            root,
+            cwd,
+            LayoutCheck::Quiescent { sandbox: None },
+        )?;
+        require_layout_agents_closed_in(connection, root, cwd)
+    };
+    if let Some(session) = child {
+        let (root, cwd) = layout_use::backing_paths_in(connection, session)?;
+        check(&root, &cwd)?;
+        if worktree == Path::new(&root) || worktree == Path::new(&cwd) {
+            return Ok(());
+        }
+    }
+    let path = worktree
+        .to_str()
+        .ok_or(Error::Storage("invalid managed worktree path"))?;
+    check(path, path)
 }
 
 fn ensure_layout(
@@ -1120,6 +1289,34 @@ impl SessionStore {
             .snapshot)
     }
 
+    /// Recheck an already-read Sandbox's Project authority without loading
+    /// its layout or source metadata, and without comparing its revision.
+    pub fn require_sandbox_metadata_view<'a>(
+        &self,
+        caller: impl Into<crate::MetadataCaller<'a>>,
+        canonical_ref: &str,
+    ) -> Result<()> {
+        let key = parse_sandbox_ref(canonical_ref)?;
+        caller.into().read_in_project(self, |tx, actor, project| {
+            authorize_metadata_project_in(tx, actor, &key, project)?;
+            let exact: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sandboxes_current WHERE sandbox_id=?1
+                   AND domain_handle=?2 AND identity_handle=?3 AND project_handle=?4)",
+                params![
+                    canonical_ref,
+                    key.project.domain,
+                    key.project.identity,
+                    key.project.project
+                ],
+                |row| row.get(0),
+            ))?;
+            if !exact {
+                return Err(Error::Denied("Sandbox ref is unavailable or not permitted"));
+            }
+            Ok(())
+        })
+    }
+
     /// Current Project view and independent exact metadata approval in a
     /// single read snapshot. Host retains its live disclosure guard.
     pub fn sandbox_get_with_source_metadata<'a>(
@@ -1139,16 +1336,16 @@ impl SessionStore {
     ) -> Result<crate::SourceMetadataView<SandboxSnapshot>> {
         let key = parse_sandbox_ref(canonical_ref)?;
         caller.read_in_project(self, |tx, actor, project| {
-            if project.is_some_and(|p| p != key.project.canonical()) {
-                return Err(Error::Denied("Sandbox outside the bound Project"));
-            }
-            authorize_project(tx, actor, &key.project, false)?;
+            authorize_metadata_project_in(tx, actor, &key, project)?;
             let reference = key.canonical();
             let (snapshot, disclosed) = if let Some(approval) = approval {
                 approval.require_scope_in(tx, actor)?;
                 let mut snapshot = snapshot_row(tx, &reference)?;
                 let disclosed = if source_bindings::available(tx)? {
-                    source_bindings::project_summaries(tx, &mut snapshot, approval)?
+                    let (summaries, disclosed) =
+                        source_bindings::project_summaries(tx, &snapshot, approval)?;
+                    snapshot.sources = summaries;
+                    disclosed
                 } else {
                     Vec::new()
                 };
@@ -1183,6 +1380,35 @@ impl SessionStore {
         })
     }
 
+    /// Brief list for native/v1 metadata readers, with the original list range.
+    /// Neither layouts nor named bindings are loaded.
+    pub fn sandbox_list_metadata<'a>(
+        &self,
+        caller: impl Into<crate::MetadataCaller<'a>>,
+        project_ref: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::SandboxMetadata>> {
+        caller.into().read_in_project(self, |tx, actor, project| {
+            if project.is_some_and(|p| p != project_ref) {
+                return Err(Error::Denied("Sandbox list outside the bound Project"));
+            }
+            Self::sandbox_list_metadata_in(tx, actor, project_ref, after, limit, |item| {
+                let source_count = usize::from(item.source_count);
+                aw_agent_core::validate_source_set_hard_limit(source_count)?;
+                Ok(crate::SandboxMetadata {
+                    canonical_ref: item.reference,
+                    project_ref: project_ref.into(),
+                    rev: item.rev,
+                    lifecycle: item.lifecycle,
+                    parent_sandbox_ref: item.parent,
+                    source_count,
+                    sources: None,
+                })
+            })
+        })
+    }
+
     /// Control inspection: origin View and independent Project authority in one read
     /// transaction. Count retained bindings without opening their private locators.
     pub fn host_sandbox_list(
@@ -1202,42 +1428,27 @@ impl SessionStore {
         };
         self.host_agent_read(actor, origin.as_str(), |connection| {
             let limit = usize::from(request.limit);
-            let mut counts = if source_bindings::available(connection)? {
-                Some(db(connection.prepare(
-                    "SELECT count(*) FROM (SELECT 1 FROM sandbox_source_bindings_current
-                     WHERE sandbox_id=?1 LIMIT ?2)",
-                ))?)
-            } else {
-                None // No SourceBindings in the pre-v55 layout.
-            };
             let cursor = request.cursor.as_ref().map(SandboxRef::as_str);
-            let items =
-                Self::sandbox_list_in(connection, actor, project.as_str(), cursor, limit, |row| {
-                    let reference = sandbox_ref(db(row.get(0))?)?;
-                    let source_count = match &mut counts {
-                        Some(statement) => db(statement.query_row(
-                            params![
-                                reference.as_str(),
-                                aw_agent_core::HARD_MAX_SOURCES_PER_SANDBOX + 1
-                            ],
-                            |row| row.get(0),
-                        ))?,
-                        None => 0,
-                    };
+            let items = Self::sandbox_list_metadata_in(
+                connection,
+                actor,
+                project.as_str(),
+                cursor,
+                limit,
+                |item| {
                     Ok(SandboxSummary {
-                        sandbox_ref: reference,
+                        sandbox_ref: sandbox_ref(item.reference)?,
                         project: project.clone(),
-                        rev: db(row.get::<_, u64>(1))?.into(),
-                        lifecycle: match SandboxLifecycle::parse(&db(row.get::<_, String>(2))?)? {
+                        rev: item.rev.into(),
+                        lifecycle: match item.lifecycle {
                             SandboxLifecycle::Open => aw_control::SandboxLifecycle::Open,
                             SandboxLifecycle::Closed => aw_control::SandboxLifecycle::Closed,
                         },
-                        parent: db(row.get::<_, Option<String>>(3))?
-                            .map(sandbox_ref)
-                            .transpose()?,
-                        source_count,
+                        parent: item.parent.map(sandbox_ref).transpose()?,
+                        source_count: item.source_count,
                     })
-                })?;
+                },
+            )?;
             let next_cursor = (items.len() == limit).then(|| items[limit - 1].sandbox_ref.clone());
             let page = SandboxPage {
                 project: project.clone(),
@@ -1247,6 +1458,41 @@ impl SessionStore {
             page.validate_for(request, &project)
                 .map_err(|_| Error::Storage("invalid stored Sandbox page"))?;
             Ok(page)
+        })
+    }
+
+    fn sandbox_list_metadata_in<T>(
+        connection: &Connection,
+        actor: &PrincipalId,
+        project_ref: &str,
+        after: Option<&str>,
+        limit: usize,
+        mut project_item: impl FnMut(SandboxListEntry) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut counts = if source_bindings::available(connection)? {
+            Some(db(connection.prepare(
+                "SELECT count(*) FROM (SELECT 1 FROM sandbox_source_bindings_current
+                 WHERE sandbox_id=?1 LIMIT ?2)",
+            ))?)
+        } else {
+            None // No SourceBindings in the pre-v55 layout.
+        };
+        Self::sandbox_list_in(connection, actor, project_ref, after, limit, |row| {
+            let reference: String = db(row.get(0))?;
+            let source_count = match &mut counts {
+                Some(statement) => db(statement.query_row(
+                    params![reference, aw_agent_core::HARD_MAX_SOURCES_PER_SANDBOX + 1],
+                    |row| row.get(0),
+                ))?,
+                None => 0,
+            };
+            project_item(SandboxListEntry {
+                reference,
+                rev: db(row.get(1))?,
+                lifecycle: SandboxLifecycle::parse(&db(row.get::<_, String>(2))?)?,
+                parent: db(row.get(3))?,
+                source_count,
+            })
         })
     }
 
@@ -1364,7 +1610,11 @@ impl SessionStore {
             }
         } else {
             require_isolated_layout_in(&tx, &layout, None)?;
-            require_no_layout_sessions_in(&tx, &layout.tool_root, &layout.working_directory)?;
+            require_unused_source_destination_in(
+                &tx,
+                &layout.tool_root,
+                &layout.working_directory,
+            )?;
         }
         mutation_set.require_unleased_in(&tx)?;
         let fresh = publish_fresh_in(
@@ -1536,7 +1786,7 @@ impl SessionStore {
 
     fn close_open_sandbox_in(&self, tx: &Transaction<'_>, current: &SandboxSnapshot) -> Result<()> {
         let (root, cwd) = current.layout_paths()?;
-        crate::source_barrier::require_unleased_layout_in(tx, root, cwd)?;
+        crate::source_barrier::require_unleased_layout_for_close_in(tx, root, cwd)?;
         let source_protected = source_bindings::has_sources(tx, &current.canonical_ref)?
             || source_bindings::has_held_source_boundary_in(tx, &current.canonical_ref)?;
         require_close_quiescent_in(tx, current, source_protected)?;
@@ -1862,6 +2112,34 @@ mod tests {
                 "source-bearing Agent Sandbox realization is unavailable"
             ))
         ));
+        assert!(matches!(
+            store.sandbox_prepare_create(
+                &actor,
+                &project,
+                &binding("/derived"),
+                crate::SandboxCreateFrom::Parent(&historical),
+                "fixture:legacy-derive",
+                |_, _, _| panic!("unreleased parent must not reach source planning"),
+            ),
+            Err(Error::Conflict(
+                "source layout has prior Session use without layout release"
+            ))
+        ));
+        let rev = store.sandbox_get(&actor, &historical).unwrap().rev;
+        assert!(matches!(
+            store.sandbox_sources_detach_final(
+                &actor,
+                &historical,
+                &sources[0].name,
+                rev,
+                |_, _| -> Result<()> {
+                    panic!("unreleased layout must not reach final detach verification")
+                }
+            ),
+            Err(Error::Conflict(
+                "source layout has prior Session use without layout release"
+            ))
+        ));
         let closed = store.sandbox_close(&actor, &historical, None).unwrap();
         assert!(matches!(
             store.sandbox_create_fresh_with_sources(&actor, &project, &binding("/tmp"), &sources),
@@ -1964,6 +2242,55 @@ mod tests {
             Err(Error::Limit(_))
         ));
 
+        // A one-source selection fits the lowered limit, but a malformed
+        // later sibling still invalidates the complete durable layout.
+        let set = crate::SourceMutationSet::from_bindings(&sources[1..]).unwrap();
+        let barrier = store
+            .acquire_source_mutation_barrier(&set, "fixture:close-lease")
+            .unwrap();
+        {
+            let mut connection = store.connection().unwrap();
+            let tx = connection.transaction().unwrap();
+            let reader = store.inner.source_drivers.reader().unwrap();
+            let select = || {
+                source_bindings::select_in(
+                    &tx,
+                    &created.canonical_ref,
+                    Some(std::slice::from_ref(&sources[1].name)),
+                    store.source_set_limit(),
+                    &reader,
+                )
+            };
+            let selected = select().unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].binding, sources[1]);
+            let unleased =
+                || source_bindings::require_unleased_layout_in(&tx, &created.canonical_ref);
+            assert!(matches!(
+                unleased(),
+                Err(Error::Conflict(
+                    "source mutation is active or requires reconciliation"
+                ))
+            ));
+            tx.execute(
+                "UPDATE sandbox_source_bindings_current SET driver_key='invalid'
+                 WHERE sandbox_id=?1 AND source_name='code'",
+                [&created.canonical_ref],
+            )
+            .unwrap();
+            assert!(matches!(
+                select(),
+                Err(Error::Storage("invalid durable SourceDriver key"))
+            ));
+            assert!(matches!(
+                unleased(),
+                Err(Error::Storage("invalid durable SourceDriver key"))
+            ));
+        }
+        barrier
+            .settle(crate::SourceMutationOutcome::Settled)
+            .unwrap();
+
         // Restoring a disk backup must also revalidate against this host's
         // registry before the restored database is published.
         store.restore_backup(&backup).unwrap();
@@ -2020,8 +2347,12 @@ mod tests {
     fn v40_migration_preserves_layout_identity_and_sandbox_close_is_quiescent() {
         let store = SessionStore::in_memory().unwrap();
         let actor = PrincipalId::new("internal:fixture:sandbox-v41").unwrap();
-        let (first, first_branch) = store.create(&actor, "first", binding("/tmp")).unwrap();
-        let (second, second_branch) = store.create(&actor, "second", binding("/tmp")).unwrap();
+        let shared = SessionBinding {
+            tool_root: PathBuf::from("/tmp//."),
+            ..binding("/tmp")
+        };
+        let (first, first_branch) = store.create(&actor, "first", shared.clone()).unwrap();
+        let (second, second_branch) = store.create(&actor, "second", shared).unwrap();
         let (third, third_branch) = store.create(&actor, "third", binding("/var/tmp")).unwrap();
 
         {

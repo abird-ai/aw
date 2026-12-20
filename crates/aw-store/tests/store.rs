@@ -1434,7 +1434,26 @@ async fn delegation_deadline_blocks_new_child_admission() {
         })
         .await
         .unwrap();
+    let (_, pending) = store
+        .reserve_delegation_child(&actor, &parent.id, &branch.id, 1, limits, None, 1)
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(matches!(
+        store.plan_subagent_execution_binding(
+            &actor,
+            &new_subagent_execution_binding_id().unwrap(),
+            &parent.id,
+            &branch.id,
+            1,
+            &root.id,
+            &pending.id,
+            "read-only",
+            &parent.binding.tool_root,
+            &PathBuf::from("/state/subagents/worktrees/late"),
+            &"a".repeat(40),
+        ),
+        Err(Error::Conflict(_))
+    ));
     assert!(matches!(
         journal
             .start_delegated_invocation(&root.id, 1, 1, identity, None)
@@ -1479,23 +1498,45 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
         .reserve_delegation_child(&actor, &parent.id, &branch.id, 1, limits, None, 1)
         .unwrap();
     assert_eq!(root.limits.max_depth, 2);
-    let (first, first_child, first_branch) = store
-        .create_subagent_session(
-            &actor,
-            &parent.id,
-            &branch.id,
-            1,
-            "first",
-            &format!("{:x}", Sha256::digest(b"first")),
-            &identity,
-            &root.id,
-            &first_alloc.id,
-            1,
-            "off",
-            None,
-            SubagentMode::Foreground,
-        )
-        .unwrap();
+    let publish =
+        |parent: &SessionInfo, allocation: &DelegationChildAllocationInfo, title: &str, mode| {
+            let id = new_subagent_execution_binding_id().unwrap();
+            store
+                .plan_subagent_execution_binding(
+                    &actor,
+                    &id,
+                    &parent.id,
+                    &allocation.parent_branch_id,
+                    1,
+                    &root.id,
+                    &allocation.id,
+                    "read-only",
+                    &parent.binding.tool_root,
+                    &PathBuf::from("/worktrees").join(&id),
+                    &"a".repeat(40),
+                )
+                .unwrap();
+            store.mark_subagent_execution_ready(&actor, &id).unwrap();
+            store
+                .create_subagent_session(
+                    &actor,
+                    &parent.id,
+                    &allocation.parent_branch_id,
+                    1,
+                    title,
+                    &format!("{:x}", Sha256::digest(title.as_bytes())),
+                    &identity,
+                    &root.id,
+                    &allocation.id,
+                    allocation.depth,
+                    "read-only",
+                    Some(&id),
+                    mode,
+                )
+                .unwrap()
+        };
+    let (first, first_child, first_branch) =
+        publish(&parent, &first_alloc, "first", SubagentMode::Foreground);
     assert_eq!(first.depth, Some(1));
     store.mark_subagent_running(&actor, &first.id).unwrap();
     let (_, first_handle) = store
@@ -1552,23 +1593,12 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
         second_alloc.parent_allocation_id.as_deref(),
         Some(first_alloc.id.as_str())
     );
-    let (second, second_child, second_branch) = store
-        .create_subagent_session(
-            &actor,
-            &first_child.id,
-            &first_branch.id,
-            1,
-            "second",
-            &format!("{:x}", Sha256::digest(b"second")),
-            &identity,
-            &root.id,
-            &second_alloc.id,
-            2,
-            "off",
-            None,
-            SubagentMode::Foreground,
-        )
-        .unwrap();
+    let (second, second_child, second_branch) = publish(
+        &first_child,
+        &second_alloc,
+        "second",
+        SubagentMode::Foreground,
+    );
     assert_eq!(second.parent_session_id, first_child.id);
     assert_eq!(second.depth, Some(2));
     store.mark_subagent_running(&actor, &second.id).unwrap();
@@ -1586,23 +1616,12 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
             &identity,
         )
         .unwrap();
-    let (sibling, _, _) = store
-        .create_subagent_session(
-            &actor,
-            &first_child.id,
-            &first_branch.id,
-            1,
-            "sibling",
-            &format!("{:x}", Sha256::digest(b"sibling")),
-            &identity,
-            &root.id,
-            &sibling_alloc.id,
-            2,
-            "off",
-            None,
-            SubagentMode::Background,
-        )
-        .unwrap();
+    let (sibling, _, _) = publish(
+        &first_child,
+        &sibling_alloc,
+        "sibling",
+        SubagentMode::Background,
+    );
     assert!(store.mark_subagent_running(&actor, &sibling.id).is_err());
     store
         .fail_admitted_subagent(&actor, &sibling.id, "shared active limit")
@@ -1703,6 +1722,22 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
             .active_children,
         0
     );
+    // Neither completion nor failed admission retires the Git dependency.
+    for child in [&second, &sibling] {
+        assert!(matches!(
+            store.begin_subagent_execution_cleanup(&actor, &first.id),
+            Err(Error::Conflict(_))
+        ));
+        let checkout = store
+            .begin_subagent_execution_cleanup(&actor, &child.id)
+            .unwrap();
+        store
+            .finish_subagent_execution_cleanup(&actor, &checkout.id)
+            .unwrap();
+    }
+    store
+        .begin_subagent_execution_cleanup(&actor, &first.id)
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -1857,7 +1892,10 @@ async fn retired_workflows_reopen_as_history_under_original_authority() {
 
 #[tokio::test]
 async fn subagent_execution_binding_remaps_child_root_and_cleanup_keeps_session() {
-    let store = SessionStore::in_memory().unwrap();
+    use aw_store_api::SessionBackend as _;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0).unwrap();
     let (agent, _, _) = agent();
     let actor = agent.actor().clone();
     let identity = agent.default_identity().unwrap();
@@ -1896,13 +1934,31 @@ async fn subagent_execution_binding_remaps_child_root_and_cleanup_keeps_session(
         .unwrap();
     assert_eq!(planned.state, "planned");
     assert_eq!(planned.tool_mode, "workspace");
+    let mut nested = binding();
+    nested.working_directory = planned.execution_root.join("other");
+    nested.tool_root = nested.working_directory.clone();
+    assert!(matches!(
+        store.create(&actor, "during preparation", nested.clone()),
+        Err(Error::Conflict(_))
+    ));
     let ready = store
         .mark_subagent_execution_ready(&actor, &binding_id)
         .unwrap();
     assert_eq!(ready.state, "ready");
+    // Cancelling cleanup restores the original reservation, not a free path.
+    store
+        .begin_subagent_execution_cleanup(&actor, &binding_id)
+        .unwrap();
+    store
+        .cancel_subagent_execution_cleanup(&actor, &binding_id)
+        .unwrap();
+    assert!(matches!(
+        store.create(&actor, "before publication", nested.clone()),
+        Err(Error::Conflict(_))
+    ));
 
-    let (relation, child, _) = store
-        .create_subagent_session(
+    let create = |mode: &str, execution: Option<&str>| {
+        store.create_subagent_session(
             &actor,
             &parent.id,
             &branch.id,
@@ -1913,11 +1969,26 @@ async fn subagent_execution_binding_remaps_child_root_and_cleanup_keeps_session(
             &root.id,
             &allocation.id,
             1,
-            "workspace",
-            Some(&binding_id),
+            mode,
+            execution,
             SubagentMode::Background,
         )
+    };
+    assert!(matches!(create("off", None), Err(Error::Conflict(_))));
+    let publish = || create("workspace", Some(&binding_id));
+    // The checkout is factual, not authority to publish after a hold.
+    let parent_ref = store
+        .agent_binding(&actor, &parent.id, &branch.id)
+        .unwrap()
+        .canonical_ref();
+    store
+        .agent_admission(&actor, &parent_ref, AgentAdmission::Held, None)
         .unwrap();
+    assert!(publish().is_err());
+    store
+        .agent_admission(&actor, &parent_ref, AgentAdmission::Open, None)
+        .unwrap();
+    let (relation, child, child_branch) = publish().unwrap();
     assert_eq!(relation.tool_mode, "workspace");
     assert_eq!(
         child.binding.working_directory,
@@ -1938,18 +2009,67 @@ async fn subagent_execution_binding_remaps_child_root_and_cleanup_keeps_session(
         .begin_subagent_execution_cleanup(&actor, &relation.id)
         .is_err());
     store.mark_subagent_running(&actor, &relation.id).unwrap();
+    let agent = store
+        .agent_binding(&actor, &child.id, &child_branch.id)
+        .unwrap();
+    let project = format!(
+        "/d:{}/i:{}/p:{}",
+        agent.domain_handle, agent.identity_handle, agent.project_handle
+    );
+    let execution = agent.into_execution_binding().unwrap();
+    let (worker, admit) = store
+        .prepare_native_tool_worker(&actor, &execution, &child.binding.tool_root)
+        .unwrap();
+    admit().unwrap();
     store
         .settle_subagent(&actor, &relation.id, "completed", None)
+        .unwrap();
+    // Logical close does not join a detached worker, even by direct binding ID.
+    assert!(store
+        .begin_subagent_execution_cleanup(&actor, &binding_id)
+        .is_err());
+    drop(worker);
+    // The checkout also contains an independent, unused Sandbox.
+    let other = store
+        .sandbox_create_fresh(&actor, &project, &nested)
+        .unwrap();
+    // Publishing the child allows an empty Sandbox, not source materialization.
+    let attach = |sandbox: &str| {
+        store.sandbox_preflight_attachment(
+            &actor,
+            sandbox,
+            "nested-source",
+            false,
+            aw_store::SandboxAttachmentIntent::Fresh,
+        )
+    };
+    assert!(matches!(
+        attach(&other.canonical_ref),
+        Err(Error::Conflict(_))
+    ));
+    assert!(store
+        .begin_subagent_execution_cleanup(&actor, &relation.id)
+        .is_err());
+    store
+        .sandbox_close(&actor, &other.canonical_ref, None)
         .unwrap();
     let cleanup = store
         .begin_subagent_execution_cleanup(&actor, &relation.id)
         .unwrap();
     assert_eq!(cleanup.state, "cleanup_planned");
+    // No new Session under the checkout between the intent and Git removal.
+    assert!(store
+        .create(&actor, "during cleanup", nested.clone())
+        .is_err());
     let removed = store
         .finish_subagent_execution_cleanup(&actor, &binding_id)
         .unwrap();
     assert_eq!(removed.state, "removed");
     assert_eq!(store.session(&actor, &child.id).unwrap().id, child.id);
+    let fresh = store
+        .sandbox_create_fresh(&actor, &project, &nested)
+        .unwrap();
+    attach(&fresh.canonical_ref).unwrap();
 }
 
 #[tokio::test]
@@ -5211,6 +5331,15 @@ async fn turn_tree_resume_revisits_exact_publication_at_original_cut() {
         1
     );
     drop(db);
+    // The lost index row does not erase the original reservation or publication.
+    assert!(matches!(
+        store.finite_job_exposure_release_unpublished(&viewer, &info, pager.generation(), &graph),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.finite_job_exposure_reserve_new(&viewer, &info, pager.generation(), &graph, 8),
+        Err(Error::Conflict(_))
+    ));
     for (i, root) in [local, routed].into_iter().enumerate() {
         assert!(matches!(
             page(root, 1, cursors[i].clone(), true),
@@ -7632,6 +7761,7 @@ async fn restart_marks_planned_subagent_worktree_unknown_without_replay() {
     };
 
     let reopened = SessionStore::open(&temp.0).unwrap();
+    let mut competing = binding();
     let binding = reopened
         .subagent_execution_binding(&actor, &binding_id)
         .unwrap();
@@ -7641,6 +7771,11 @@ async fn restart_marks_planned_subagent_worktree_unknown_without_replay() {
         .as_deref()
         .is_some_and(|message| message.contains("inspect Git worktrees before any retry")));
     assert!(binding.child_session_id.is_none());
+    competing.working_directory = binding.execution_root.join("src");
+    assert!(matches!(
+        reopened.create(&actor, "after restart", competing),
+        Err(Error::Conflict(_))
+    ));
 }
 
 #[tokio::test]

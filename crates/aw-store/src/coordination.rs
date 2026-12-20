@@ -688,6 +688,61 @@ pub(crate) fn acquire_source_leases_in(
         .collect()
 }
 
+// Include armed and unarmed rows, even after release. Stop at the first
+// extra path; the per-key reads or updates must still match every expected row.
+fn require_layout_inventory_in(
+    tx: &Transaction<'_>,
+    process: &ProcessIdentity,
+    node: &str,
+    paths: usize,
+) -> Result<()> {
+    let mut lookup = db(tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
+         WHERE scope_kind='execution' AND scope_key GLOB 'layout-process:*'
+           AND store_generation=?1 AND run_id IN (?2,?3 || ?2) LIMIT 1 OFFSET ?4)",
+    ))?;
+    if db(lookup.query_row(
+        params![
+            process.store_generation,
+            node,
+            UNARMED_LAYOUT_PROCESS,
+            paths
+        ],
+        |row| row.get::<_, bool>(0),
+    ))? {
+        return Err(Error::Conflict(if paths == 0 {
+            "original Process layout claim already exists"
+        } else {
+            "finite Process layout claim has extra paths"
+        }));
+    }
+    Ok(())
+}
+
+fn require_live_layout_in<'a>(
+    tx: &Transaction<'_>,
+    process: &ProcessIdentity,
+    leases: &'a [LocalCoordinationLease],
+    armed: bool,
+) -> Result<&'a str> {
+    let run_id = leases
+        .first()
+        .and_then(|lease| lease.run_id.as_deref())
+        .ok_or(Error::Conflict("missing finite Process layout claim"))?;
+    // A generation name may itself equal the unarmed tag.
+    let node = if armed {
+        run_id
+    } else {
+        run_id
+            .strip_prefix(UNARMED_LAYOUT_PROCESS)
+            .ok_or(Error::Conflict(
+                "finite Process layout reservation is not unarmed",
+            ))?
+    };
+    require_layout_inventory_in(tx, process, node, leases.len())?;
+    Ok(node)
+}
+
 /// Shared layout readers/writers have distinct scope keys per original node.
 /// Keep them until factual disposition, not process heartbeat or a TTL.
 pub(crate) fn acquire_layout_process_leases_in(
@@ -703,11 +758,12 @@ pub(crate) fn acquire_layout_process_leases_in(
     }
     let at = now();
     admit_scope_leases_in(tx, process, at)?;
+    require_layout_inventory_in(tx, process, node, 0)?;
+    let reservation = format!("{UNARMED_LAYOUT_PROCESS}{node}");
     let mut exists = db(tx.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
          WHERE scope_kind='execution' AND scope_key=?1)",
     ))?;
-    let reservation = format!("{UNARMED_LAYOUT_PROCESS}{node}");
     scopes
         .iter()
         .map(|scope| {
@@ -739,16 +795,11 @@ pub(crate) fn arm_layout_process_leases_in(
 ) -> Result<String> {
     let at = now();
     validate_process_in(tx, process, at)?;
-    let reservation = leases.first().and_then(|lease| lease.run_id.as_deref());
-    let node = reservation
-        .and_then(|id| id.strip_prefix(UNARMED_LAYOUT_PROCESS))
-        .ok_or(Error::Conflict(
-            "finite Process layout reservation is not unarmed",
-        ))?;
+    let node = require_live_layout_in(tx, process, leases, false)?;
     let mut arm = db(tx.prepare_cached(
         "UPDATE local_coordination_leases SET run_id=?1,updated_at=?2
          WHERE scope_kind='execution' AND scope_key=?3 AND holder_process_id=?4
-           AND store_generation=?5 AND generation=?6 AND state='active' AND run_id=?7",
+           AND store_generation=?5 AND generation=?6 AND state='active' AND run_id=?7 || ?1",
     ))?;
     for lease in leases {
         if db(arm.execute(params![
@@ -758,7 +809,7 @@ pub(crate) fn arm_layout_process_leases_in(
             process.process_id,
             process.store_generation,
             lease.generation,
-            reservation
+            UNARMED_LAYOUT_PROCESS
         ]))? != 1
         {
             return Err(Error::Conflict(
@@ -769,61 +820,92 @@ pub(crate) fn arm_layout_process_leases_in(
     Ok(node.to_owned())
 }
 
-/// Factual no-start from an intact unarmed reservation of a prior exclusive
-/// owner, not from terminal status, missing rows or a negative OS probe.
-pub(crate) fn release_unarmed_layout_process_leases_in(
+/// Match one complete prior-owner claim. Manual resolution targets only
+/// bare (armed or legacy) IDs and never manufactures no-start evidence.
+pub(crate) fn release_layout_process_leases_in(
     tx: &Transaction<'_>,
     process: &ProcessIdentity,
     scopes: &[String],
     node: &str,
+    operator: Option<&crate::PrincipalId>,
 ) -> Result<()> {
     let at = now();
     validate_process_in(tx, process, at)?;
     let store = StoreScope::load(tx)?;
-    let reservation = format!("{UNARMED_LAYOUT_PROCESS}{node}");
+    require_layout_inventory_in(tx, process, node, scopes.len())?;
+    let reservation;
+    let (run_id, unavailable) = if operator.is_some() {
+        (
+            node,
+            "exact armed finite Process layout hazard is unavailable",
+        )
+    } else {
+        reservation = format!("{UNARMED_LAYOUT_PROCESS}{node}");
+        (
+            reservation.as_str(),
+            "exact unarmed finite Process layout hazard is unavailable",
+        )
+    };
+    let mut lookup = db(tx.prepare_cached(
+        "SELECT l.holder_process_id, l.generation, l.state='released'
+         FROM local_coordination_leases l
+         JOIN local_process_incarnations p ON p.process_id=l.holder_process_id
+         WHERE l.scope_kind='execution' AND l.scope_key=?1 AND l.run_id=?2
+           AND l.store_generation=?3 AND l.state IN ('hazard','released') AND l.expires_at=?4
+           AND p.store_id=?5 AND p.store_generation=?3 AND p.process_kind='owner_lock'
+           AND p.state<>'active' AND p.process_id<>?6",
+    ))?;
     let mut release = db(tx.prepare_cached(
         "UPDATE local_coordination_leases SET state='released',updated_at=?1
-         WHERE scope_kind='execution' AND scope_key=?2 AND run_id=?3
-           AND store_generation=?4 AND state='hazard' AND expires_at=?5
-           AND holder_process_id IN (
-               SELECT process_id FROM local_process_incarnations
-               WHERE store_id=?6 AND store_generation=?4 AND process_kind='owner_lock'
-                 AND state<>'active' AND process_id<>?7
-           ) RETURNING holder_process_id,generation",
+         WHERE scope_kind='execution' AND scope_key=?2 AND generation=?3 AND state='hazard'",
     ))?;
-    let mut prior_owner = None;
+    let mut prior = None;
     for scope in scopes {
-        let (owner, generation): (String, u64) = db(release
+        let (owner, generation, released): (String, u64, bool) = db(lookup
             .query_row(
                 params![
-                    at,
                     scope,
-                    reservation,
+                    run_id,
                     process.store_generation,
                     i64::MAX,
                     store.id().as_str(),
                     process.process_id
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional())?
-        .ok_or(Error::Conflict(
-            "exact unarmed finite Process layout hazard is unavailable",
-        ))?;
-        if prior_owner.as_ref().is_some_and(|prior| prior != &owner) {
+        .ok_or(Error::Conflict(unavailable))?;
+        let current = (owner, released);
+        if prior.as_ref().is_some_and(|prior| prior != &current) {
             return Err(Error::Conflict(
-                "finite Process layout hazard has mixed owners",
+                "finite Process layout claim has mixed owners or states",
             ));
         }
-        prior_owner = Some(owner);
+        prior = Some(current);
+        if released {
+            continue;
+        }
+        if db(release.execute(params![at, scope, generation]))? != 1 {
+            return Err(Error::Conflict("finite Process layout claim changed"));
+        }
+        let (kind, detail) = match operator {
+            Some(actor) => (
+                "lease.hazard_resolved",
+                serde_json::json!({"run_id":node, "operator":actor.as_str(), "operator_confirmed_quiescent":true}),
+            ),
+            None => (
+                "lease.released",
+                serde_json::json!({"process_release":"not_started", "run_id":node, "reconciled_unarmed":true}),
+            ),
+        };
         event(
             tx,
             Some(process),
-            "lease.released",
+            kind,
             Some("execution"),
             Some(scope),
             Some(generation),
-            serde_json::json!({"process_release":"not_started", "run_id":node, "reconciled_unarmed":true}),
+            detail,
         )?;
     }
     Ok(())
@@ -833,9 +915,11 @@ pub(crate) fn settle_layout_process_leases_in(
     tx: &Transaction<'_>,
     process: &ProcessIdentity,
     leases: &[LocalCoordinationLease],
+    armed: bool,
     evidence: Option<aw_tools::filesystem::runner::ProcessReleaseEvidence>,
 ) -> Result<()> {
     use aw_tools::filesystem::runner::ProcessReleaseEvidence;
+    require_live_layout_in(tx, process, leases, armed)?;
     let fact = match evidence {
         Some(ProcessReleaseEvidence::NotStarted) => "not_started",
         Some(ProcessReleaseEvidence::ClosedScopeEmpty) => "closed_scope_empty",
@@ -943,7 +1027,7 @@ pub(crate) fn recover_source_leases_in(
 /// publication transaction; absent/released scopes need no extra lease row.
 pub(crate) fn require_unleased_sources_in(
     c: &Connection,
-    scopes: &[String],
+    scopes: impl IntoIterator<Item = impl AsRef<str>>,
     own_preparation: Option<&str>,
 ) -> Result<()> {
     let mut query = db(c.prepare_cached(
@@ -952,6 +1036,7 @@ pub(crate) fn require_unleased_sources_in(
            AND (?2 IS NULL OR run_id IS NOT ?2))",
     ))?;
     for scope in scopes {
+        let scope = scope.as_ref();
         validate_scope(scope)?;
         if !scope.starts_with(SOURCE_MUTATION_SCOPE_PREFIX) {
             return Err(Error::Config("invalid source mutation scope".into()));
@@ -1086,7 +1171,7 @@ fn settle_scope_lease_with_detail_in(
     let changed = db(c.execute(
         "UPDATE local_coordination_leases SET state=?1,updated_at=?2
          WHERE scope_kind=?3 AND scope_key=?4 AND holder_process_id=?5
-           AND store_generation=?6 AND generation=?7 AND state='active'",
+           AND store_generation=?6 AND generation=?7 AND state='active' AND run_id IS ?8",
         params![
             state,
             at,
@@ -1094,7 +1179,8 @@ fn settle_scope_lease_with_detail_in(
             lease.scope_key,
             process.process_id,
             process.store_generation,
-            lease.generation
+            lease.generation,
+            lease.run_id
         ],
     ))?;
     if changed != 1 {

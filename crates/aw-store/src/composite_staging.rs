@@ -241,7 +241,7 @@ impl PartialCapture {
         // Same parent -> same filesystem. Linux renameat2(NO_REPLACE) makes
         // an existing empty directory, normal file or symlink a hard failure.
         // NO `std::fs::rename`/overwrite/check-then-rename TOCTOU fallback.
-        rename_private_no_replace(&self.directory, &destination)?;
+        aw_platform::publish_private_new(&self.directory, &destination)?;
         // As soon as the kernel reports a successful rename, never unlink the
         // named artifact on subsequent failure, including parent-dir fsync.
         self.published = true;
@@ -539,46 +539,6 @@ fn verify_manifest_payload(
         return Err(Error::Denied(
             "staged active encrypted custody differs from original receipt counts",
         ));
-    }
-    Ok(())
-}
-
-/// Linux native same-parent, atomic and NO-OVERWRITE directory publication.
-/// The file descriptor/paths are deliberately PRIVATE to the original Store
-/// module. Other native platforms must separately implement and validate their
-/// own original filesystem semantics before publication is enabled there.
-#[cfg(target_os = "linux")]
-fn rename_private_no_replace(from: &Path, to: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    unsafe extern "C" {
-        fn renameat2(
-            oldfd: i32,
-            old: *const std::ffi::c_char,
-            newfd: i32,
-            new: *const std::ffi::c_char,
-            flags: u32,
-        ) -> i32;
-    }
-    const AT_FDCWD: i32 = -100;
-    const RENAME_NOREPLACE: u32 = 1;
-    let old = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| Error::Denied("internal partial path contains NUL"))?;
-    let new = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| Error::Denied("composite publication destination contains NUL"))?;
-    // SAFETY: Linux renameat2(2) accepts these NUL-terminated valid buffers;
-    // AT_FDCWD refers to current process, RENAME_NOREPLACE is documented.
-    // Both paths share the same parent and the caller holds source ownership.
-    let outcome = unsafe {
-        renameat2(
-            AT_FDCWD,
-            old.as_ptr(),
-            AT_FDCWD,
-            new.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    };
-    if outcome != 0 {
-        return Err(Error::Io(std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -1326,9 +1286,9 @@ where
     verify_cold_quarantined_state(&stage.directory, &original, generation)?;
     boundary(ColdRestoreStep::AfterOfflineFence, &stage.directory)?;
     boundary(ColdRestoreStep::BeforeRename, &stage.directory)?;
-    // The R kernel NO-REPLACE publication helper is reused, but this is a
-    // RESTORED QUARANTINE, not a completed backup or runnable owner Store.
-    rename_private_no_replace(&stage.directory, &destination)?;
+    // Atomic no-replace publication creates restored quarantine, not a
+    // completed backup or runnable owner Store.
+    aw_platform::publish_private_new(&stage.directory, &destination)?;
     stage.published = true;
     boundary(ColdRestoreStep::AfterRenameBeforeParentSync, &destination)?;
     aw_platform::sync_parent(&destination)?;
@@ -2382,6 +2342,52 @@ mod tests {
             .publish_complete(&owner, "aw-composite-preserved-claimed-hazard", |_, _| {
                 Ok(())
             })
+            .unwrap();
+        // Inspect the source fixture's never-dispatched claim. The terminal
+        // fact clears its layout fence without changing the captured claim.
+        owner
+            .actor_queue_inspect(
+                &actor,
+                &session.id,
+                &original.request.request_id,
+                epoch,
+                "fixture claim never dispatched",
+            )
+            .unwrap();
+        crate::sandbox_owner::require_layout_quiescent_in(&owner.connection().unwrap(), &alias)
+            .unwrap();
+        // With Queue custody cleared, a later direct Input still owns the layout.
+        let input = crate::ActorInputAdmission {
+            request_id: "direct_input_after_queue_inspection".into(),
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+            branch_head: branch.head.clone(),
+            branch_revision: branch.revision,
+            writer_epoch: epoch,
+            turn_id: original_claim.turn_id,
+            sender: "r9g1a1g1".into(),
+            target: "r9g1a1g1".into(),
+            message_id: original_claim.message_id + 1,
+            payload_sha256: crate::actor_queue::hash_payload(b"direct input"),
+            priority: 0,
+            participant: None,
+        };
+        owner.actor_input_prepare(&actor, input.clone()).unwrap();
+        assert!(matches!(
+            owner.sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev)),
+            Err(Error::Conflict(
+                "Actor queue still has unresolved execution custody"
+            ))
+        ));
+        owner
+            .actor_input_transition(
+                &actor,
+                &input,
+                crate::InputAdmissionState::Prepared,
+                crate::InputAdmissionState::Rejected,
+            )
+            .unwrap();
+        crate::sandbox_owner::require_layout_quiescent_in(&owner.connection().unwrap(), &alias)
             .unwrap();
         drop(owner);
         let target = parent.join("aw-restored-claimed-input-inspect");

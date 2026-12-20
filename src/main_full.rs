@@ -5434,6 +5434,7 @@ impl aw::headless::CheckpointDeletePort for StdioAgentStatePort {
     }
 }
 
+#[cfg(any(feature = "workspace", test))]
 fn sandbox_snapshot_value(
     snapshot: &aw_store::SandboxSnapshot,
     include_sources: bool,
@@ -5466,6 +5467,7 @@ impl StdioSandboxPort {
         Ok(project)
     }
 
+    #[cfg(feature = "workspace")]
     fn require_current_project(&self, snapshot: &aw_store::SandboxSnapshot) -> Result<()> {
         if snapshot.project_ref != self.current_project_ref {
             return Err(Error::Denied(
@@ -5509,16 +5511,15 @@ impl aw::headless::SandboxPort for StdioSandboxPort {
                             .ok_or(Error::Protocol("sandbox_list cursor must be a string"))
                     })
                     .transpose()?;
-                let items = self.store.sandbox_list(caller, project, cursor, limit)?;
-                let next_cursor = (items.len() == limit)
-                    .then(|| items.last().map(|item| item.canonical_ref.clone()))
-                    .flatten();
+                let items = self
+                    .store
+                    .sandbox_list_metadata(caller, project, cursor, limit)?;
+                let next_cursor =
+                    (items.len() == limit).then(|| items[limit - 1].canonical_ref.as_str());
                 Ok(serde_json::json!({
-                    "project":project,
-                    "items":items.iter()
-                        .map(|item| sandbox_snapshot_value(item, false))
-                        .collect::<Vec<_>>(),
-                    "next_cursor":next_cursor,
+                    "project": project,
+                    "items": items,
+                    "next_cursor": next_cursor,
                 }))
             }
             "sandbox_get" | "sandbox_sources_list" => {
@@ -11549,21 +11550,38 @@ mod phase54_cli_tests {
                 };
                 assert_eq!(page.items.len(), 1);
                 let mut legacy = sandbox_snapshot_value(expected, false);
+                let v1 = sandbox_port.apply("sandbox_list", params.clone()).unwrap();
+                assert_eq!(v1["project"], project);
+                assert_eq!(v1["items"], json!([legacy]));
+                assert_eq!(v1["next_cursor"], json!(page.next_cursor));
                 legacy["rev"] = json!(expected.rev.to_string());
                 assert_eq!(serde_json::to_value(&page.items[0]).unwrap(), legacy);
                 assert_eq!(page.items[0].source_count, i as u16); // root, then source-bearing Sandbox
                 params["cursor"] = json!(page.next_cursor.unwrap());
             }
+            let v1_end = sandbox_port.apply("sandbox_list", params.clone()).unwrap();
             let Outcome::Result(ResultValue::SandboxesList(end)) =
                 control.dispatch(list(params)).outcome
             else {
                 panic!("expected end page")
             };
+            assert_eq!(
+                v1_end,
+                json!({"project": project, "items": [], "next_cursor": null})
+            );
             assert!(end.items.is_empty() && end.next_cursor.is_none());
+            let v1_wide = sandbox_port
+                .apply("sandbox_list", json!({"limit": 256}))
+                .unwrap();
+            assert_eq!(v1_wide["items"].as_array().unwrap().len(), 2);
             for params in [
                 json!({"project":"/d:d/i:i/p:other"}),
                 json!({"cursor":"/d:d/i:i/p:other/s:0"}),
             ] {
+                assert!(matches!(
+                    sandbox_port.apply("sandbox_list", params.clone()),
+                    Err(Error::Denied(_))
+                ));
                 assert!(
                     matches!(control.dispatch(list(params)).outcome, Outcome::Error(e) if e.code == ErrorCode::PermissionDenied && e.effect_state == EffectState::NotStarted)
                 );

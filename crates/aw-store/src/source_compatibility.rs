@@ -2,13 +2,16 @@
 //! Diagnostics are not driver authority or proof of external materialization.
 use crate::{db, Error, Inner, Result, SessionStore, StoreMode};
 use aw_agent_core::{
-    DriverArtifact, DriverKey, DriverRegistration, DriverSchemaPin, RetainedSourceArtifact,
-    SourceDriverCompatibility, SourceDriverHandle, SourceDriverRegistry, SourceDriverSchemas,
-    SourceDriverUpgrade, SourceDriverValidation,
+    DriverArtifact, DriverKey, DriverRegistration, DriverSchemaPin, DriverSchemaPinRef,
+    RetainedSourceArtifact, SourceDriverCompatibility, SourceDriverHandle, SourceDriverRegistry,
+    SourceDriverSchemas, SourceDriverUpgrade, SourceDriverValidation,
 };
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,13 +93,16 @@ fn visit_artifacts_in(
     crate::sandbox_owner::source_bindings::visit_driver_artifacts(connection, driver, &mut visit)?;
     crate::checkpoint_owner::visit_driver_artifacts(connection, driver, &mut visit)?;
     crate::construction_receipt::visit_unresolved_source_inputs(connection, |_, source, input| {
-        if &source.prepared.descriptor.driver == driver
-            || input
-                .map(|input| input.pin())
-                .transpose()?
-                .is_some_and(|pin| &pin.driver == driver)
-        {
-            visit(RetainedSourceArtifact::Recovery { source, input })?;
+        let artifact = RetainedSourceArtifact::Recovery { source, input };
+        let (primary, input) = artifact.schema_pins();
+        if primary.driver == driver {
+            return visit(artifact);
+        }
+        if let Some(input) = input {
+            input.validate()?;
+            if input.driver == driver {
+                visit(artifact)?;
+            }
         }
         Ok(())
     })
@@ -104,23 +110,26 @@ fn visit_artifacts_in(
 
 fn visit_pins(
     artifact: RetainedSourceArtifact<'_>,
-    mut visit: impl FnMut(SourceDependencyKind, DriverSchemaPin) -> Result<()>,
+    mut visit: impl FnMut(SourceDependencyKind, DriverSchemaPinRef<'_>) -> Result<()>,
 ) -> Result<()> {
     use SourceDependencyKind::*;
-    match artifact {
-        RetainedSourceArtifact::Binding(binding) => visit(Binding, binding.pin()?),
-        RetainedSourceArtifact::Anchor { anchor, .. } => visit(CheckpointAnchor, anchor.pin()?),
-        RetainedSourceArtifact::Materialization { source, .. } => {
-            visit(RetainedMaterialization, source.prepared.descriptor.pin()?)
-        }
-        RetainedSourceArtifact::Recovery { source, input } => {
-            visit(UnresolvedConstruction, source.prepared.descriptor.pin()?)?;
-            if let Some(input) = input {
-                visit(UnresolvedConstruction, input.pin()?)?;
-            }
-            Ok(())
+    let kind = match artifact {
+        RetainedSourceArtifact::Binding(_) => Binding,
+        RetainedSourceArtifact::Anchor { .. } => CheckpointAnchor,
+        RetainedSourceArtifact::Materialization { .. } => RetainedMaterialization,
+        RetainedSourceArtifact::Recovery { .. } => UnresolvedConstruction,
+    };
+    let (primary, input) = artifact.schema_pins();
+    primary.validate()?;
+    visit(kind, primary)?;
+    // A managed materialization's live binding already has its own row.
+    if kind == UnresolvedConstruction {
+        if let Some(input) = input {
+            input.validate()?;
+            visit(kind, input)?;
         }
     }
+    Ok(())
 }
 
 fn dependencies_in(
@@ -136,19 +145,22 @@ fn dependencies_in(
     visit_artifacts_in(connection, driver, |artifact| {
         let status = compatibility(registry.validate_retained(artifact))?;
         visit_pins(artifact, |kind, pin| {
-            if &pin.driver == driver {
-                let key = (kind, pin.artifact, pin.schema_version);
-                if counts.len() >= 4096 && !counts.contains_key(&key) {
-                    return Err(Error::Limit(
-                        "source dependency schema group bound exceeded",
-                    ));
-                }
-                let group = counts.entry(key).or_insert(SourceDriverDependency {
-                    kind,
-                    pin,
-                    compatibility: status,
-                    count: 0,
-                });
+            if pin.driver == driver {
+                let full = counts.len() >= 4096;
+                let group = match counts.entry((kind, pin.artifact, pin.version)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) if !full => entry.insert(SourceDriverDependency {
+                        kind,
+                        pin: pin.owned()?,
+                        compatibility: status,
+                        count: 0,
+                    }),
+                    Entry::Vacant(_) => {
+                        return Err(Error::Limit(
+                            "source dependency schema group bound exceeded",
+                        ))
+                    }
+                };
                 if status == SourceCompatibility::RecoveryRequired {
                     group.compatibility = status;
                 }
@@ -249,9 +261,9 @@ impl SessionStore {
                     candidate.validate_replacement(previous, handle.driver(), schemas)?;
                     visit_artifacts_in(tx, handle.driver(), |artifact| {
                         visit_pins(artifact, |_, pin| {
-                            if &pin.driver != handle.driver()
-                                || !handle.schemas().supports(&pin)
-                                || !schemas.supports(&pin)
+                            if pin.driver != handle.driver()
+                                || !handle.schemas().supports_ref(pin)
+                                || !schemas.supports_ref(pin)
                             {
                                 return Err(Error::Conflict(
                                     "SourceDriver replacement cannot cover retained artifact schema",

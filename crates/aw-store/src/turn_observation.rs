@@ -240,7 +240,7 @@ pub(crate) struct TurnMetadata {
     pub attachment: TurnAttachment,
     pub provider_dispatch_unknown: bool,
     pub(crate) disclosure_node: String,
-    has_result: bool,
+    pub(crate) has_result: bool,
 }
 
 /// Does not select the final Turn payload. Requires both exact Agent Views
@@ -252,8 +252,22 @@ pub(crate) fn metadata_in(
     authority: &ReadAuthority,
     turn_id: u64,
 ) -> Result<Option<TurnMetadata>> {
-    let session = &authority.session;
-    // SQLite owns positive signed integer IDs; both View gates already ran.
+    metadata_for_view_in(
+        connection,
+        caller,
+        agent_owner::AgentKey::new(&authority.session, &authority.branch),
+        turn_id,
+    )
+}
+
+/// Requires the caller's target View in this same read snapshot.
+pub(crate) fn metadata_for_view_in(
+    connection: &Connection,
+    caller: &PrincipalId,
+    agent_owner::AgentKey { session, branch }: agent_owner::AgentKey<'_>,
+    turn_id: u64,
+) -> Result<Option<TurnMetadata>> {
+    // SQLite owns positive signed integer IDs.
     let Ok(stored_turn_id) = i64::try_from(turn_id) else {
         return Ok(None);
     };
@@ -262,7 +276,7 @@ pub(crate) fn metadata_in(
             "SELECT r.status,r.attach_status,r.prompt_node,r.final_node,a.dispatch_state
              FROM runs r LEFT JOIN llm_attempts a ON a.run_id=r.id
              WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3",
-            params![session, authority.branch, stored_turn_id],
+            params![session, branch, stored_turn_id],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -350,6 +364,14 @@ pub(crate) fn branch_activity_in(
     })
 }
 
+pub(crate) fn exact_turn_target(reference: &str) -> Result<(String, u64)> {
+    let (agent, turn) = host_operation::canonical_target(reference, true)?;
+    Ok((
+        agent,
+        turn.ok_or(Error::Protocol("Turn reference is required"))?,
+    ))
+}
+
 impl SessionStore {
     /// Read one exact branch's activity under both the Session tree and Agent View gates.
     pub fn agent_branch_activity(
@@ -392,20 +414,30 @@ impl SessionStore {
         origin_ref: &str,
         canonical_turn_ref: &str,
     ) -> Result<Option<AgentTurnView>> {
-        let (agent_ref, turn_id) = host_operation::canonical_target(canonical_turn_ref, true)?;
-        let turn_id = turn_id.ok_or(Error::Protocol("Turn reference is required"))?;
-        let mut connection = self.connection()?;
-        let transaction = db(connection.transaction())?;
-        let authority = authorize_read_in(&transaction, caller, origin_ref, &agent_ref)?;
-        let (observation, _) = turn_in(
-            &transaction,
-            caller,
-            &authority,
-            canonical_turn_ref,
-            turn_id,
-            crate::SnapshotContent::Full,
-        )?;
-        db(transaction.commit())?;
-        Ok(observation)
+        let (agent_ref, turn_id) = exact_turn_target(canonical_turn_ref)?;
+        self.read_agent_snapshot(|tx| {
+            let authority = authorize_read_in(tx, caller, origin_ref, &agent_ref)?;
+            turn_in(
+                tx,
+                caller,
+                &authority,
+                canonical_turn_ref,
+                turn_id,
+                crate::SnapshotContent::Full,
+            )
+            .map(|(observation, _)| observation)
+        })
+    }
+
+    /// Recheck disclosure of the exact, previously read Turn without loading
+    /// its answer or replacing the original projection.
+    pub fn require_host_turn_view(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        canonical_turn_ref: &str,
+    ) -> Result<()> {
+        let (agent_ref, turn) = exact_turn_target(canonical_turn_ref)?;
+        self.require_host_agent_view(caller, origin_ref, &agent_ref, Some(turn))
     }
 }

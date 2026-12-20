@@ -5,8 +5,8 @@
 use crate::{
     agent_owner::{self, AgentKey, AgentPermission},
     construction_receipt::{
-        self, ConstructionCandidate, ConstructionOperation, ConstructionPreparation,
-        PreparationState,
+        self, CheckedSourceClaim, ConstructionCandidate, ConstructionOperation,
+        ConstructionPreparation, PreparationState,
     },
     db, history_owner, id, label,
     sandbox_owner::{
@@ -188,14 +188,13 @@ pub(super) fn require_empty_auto_in(connection: &Connection, origin: AgentKey<'_
     Ok(())
 }
 
-fn observe_in(
+fn observe_inputs_in(
     connection: &Connection,
     actor: &PrincipalId,
     origin: AgentKey<'_>,
     selection: &CheckpointCaptureSelection,
     note: Option<&str>,
     limit: SourceSetLimit,
-    registry: &SourceDriverRegistryReader,
 ) -> Result<CaptureBoundary> {
     let access =
         agent_owner::authorize_permission(connection, actor, origin, AgentPermission::View)?;
@@ -203,8 +202,9 @@ fn observe_in(
     let (sandbox_ref, sandbox_rev) = open_binding_in(connection, origin)?;
     let sandbox = sandbox_owner::snapshot_row(connection, &sandbox_ref)?;
     sandbox_owner::require_layout_quiescent_in(connection, &sandbox)?;
+    sandbox.require_source_input_in(connection)?;
     let bindings =
-        source_bindings::select_in(connection, &sandbox_ref, selection.names(), limit, registry)?;
+        source_bindings::select_inputs_in(connection, &sandbox_ref, selection.names(), limit)?;
     if bindings.is_empty() {
         return Err(Error::Conflict(
             "automatic selection has no required sources; use empty Auto capture",
@@ -307,46 +307,53 @@ impl PreparedCheckpointCapture<'_> {
 
     /// Recheck the owner-specific boundary inside the publication transaction.
     /// The shared constructor separately checks the receipt and barrier.
-    fn require_current_boundary_in(
-        &self,
-        tx: &Transaction<'_>,
-        registry: &SourceDriverRegistryReader,
-    ) -> Result<()> {
+    fn require_current_boundary_in(&self, tx: &Transaction<'_>) -> Result<()> {
         let boundary = self.boundary();
         crate::workspace_writer::verify_writer_epoch_for_session(
             tx,
             self.receipt.origin().session,
             self.writer_epoch,
         )?;
-        let observed = observe_in(
+        let observed = observe_inputs_in(
             tx,
             &self.actor,
             self.receipt.origin(),
             &boundary.selection,
             boundary.checkpoint_note.as_deref(),
             self.store.inner.source_limit,
-            registry,
         )?;
         if &observed != boundary {
             return Err(Error::Conflict("checkpoint capture boundary changed"));
         }
+        Ok(())
+    }
+
+    fn require_current(&self) -> Result<()> {
+        let mut connection = self.store.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        self.require_receipt_in(&tx)?;
+        self.require_current_boundary_in(&tx)?;
+        db(tx.rollback())
+    }
+
+    fn validate_current_sources(&self, registry: &SourceDriverRegistryReader) -> Result<()> {
+        source_bindings::validate_retained_bindings(registry, self.bindings(), None)?;
         self.receipt.require_compatible(registry, None)
     }
 
-    fn require_current_in(&self, tx: &Transaction<'_>) -> Result<SourceDriverRegistryReader> {
-        self.require_receipt_in(tx)?;
+    fn current_registry(&self) -> Result<SourceDriverRegistryReader> {
+        self.require_current()?;
         let registry = self.store.inner.source_drivers.reader()?;
-        self.require_current_boundary_in(tx, &registry)?;
+        let validation = self.validate_current_sources(&registry);
+        self.require_current()?;
+        validation?;
         Ok(registry)
     }
 
     /// Revalidate before driver execution/inspection. This is not a
     /// publication token or a substitute for the final in-transaction check.
     pub fn revalidate(&self) -> Result<()> {
-        let mut connection = self.store.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        self.require_current_in(&tx)?;
-        db(tx.rollback())
+        self.current_registry().map(|_| ())
     }
 
     /// Record uncertain effect outcome and preserve the complete barrier as
@@ -463,19 +470,17 @@ impl SessionStore {
             };
             let (session, branch) = agent_owner::key_for_ref(&tx, reference)?;
             let writer_epoch = super::checkpoint_writer(&tx, caller, &session, reference)?;
-            let registry = self.inner.source_drivers.reader()?;
-            let boundary = observe_in(
+            let boundary = observe_inputs_in(
                 &tx,
                 actor,
                 AgentKey::new(&session, &branch),
                 &selection,
                 note,
                 limit,
-                &registry,
             )?;
-            boundary.mutation_set()?.require_unleased_in(&tx)?;
             let store_scope = StoreScope::load(&tx)?;
-            db(tx.commit())?;
+            // Do not leave a new HistoryBase on a refused observation.
+            db(tx.rollback())?;
             (
                 creator,
                 session,
@@ -485,7 +490,44 @@ impl SessionStore {
                 store_scope,
             )
         };
-
+        let mutation_set = boundary.mutation_set()?;
+        let require_claimant_in = |c: &Connection, creator: &str, origin: AgentKey<'_>| {
+            if StoreScope::load(c)? != store_scope
+                || user_for_principal(c, actor)?.as_deref() != Some(creator)
+            {
+                return Err(Error::Conflict(
+                    "Store or caller changed during checkpoint capture",
+                ));
+            }
+            require_new_request(c, creator, request_id)?;
+            crate::workspace_writer::verify_writer_epoch_for_session(
+                c,
+                origin.session,
+                writer_epoch,
+            )?;
+            Ok(())
+        };
+        let require_current_in =
+            |tx: &Connection, creator: &str, origin: AgentKey<'_>, expected: &CaptureBoundary| {
+                require_claimant_in(tx, creator, origin)?;
+                if observe_inputs_in(tx, actor, origin, &selection, note, limit)? != *expected {
+                    return Err(Error::Conflict(
+                        "checkpoint capture boundary changed during planning",
+                    ));
+                }
+                Ok(())
+            };
+        {
+            let registry = self.inner.source_drivers.reader()?;
+            let validation =
+                source_bindings::validate_retained_bindings(&registry, &boundary.bindings, None);
+            let mut connection = self.connection()?;
+            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            require_current_in(&tx, &creator, AgentKey::new(&session, &branch), &boundary)?;
+            mutation_set.require_unleased_in(&tx)?;
+            validation?;
+            db(tx.commit())?;
+        }
         let checkpoint = id("cp")?;
         let mut sources = plan(&boundary.agent_ref, &checkpoint, &boundary.bindings)?;
         sources.admit(limit)?;
@@ -498,7 +540,6 @@ impl SessionStore {
                 "source descriptors belong to another checkpoint candidate",
             ));
         }
-        let mutation_set = boundary.mutation_set()?;
         let receipt = ConstructionPreparation {
             operation: ConstructionOperation::CheckpointCreate,
             scope: creator.clone(),
@@ -518,38 +559,27 @@ impl SessionStore {
             note: None,
         };
 
+        self.read_agent_snapshot(|c| {
+            require_claimant_in(c, &receipt.creator, receipt.origin())?;
+            agent_owner::authorize_permission(c, actor, receipt.origin(), AgentPermission::View)?;
+            Ok(())
+        })?;
+        let compatibility = CheckedSourceClaim::for_capture(self, &receipt);
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if StoreScope::load(&tx)? != store_scope {
-            return Err(Error::Conflict(
-                "Store generation changed during checkpoint planning",
-            ));
-        }
-        receipt.require_actor(&tx, actor)?;
-        require_new_request(&tx, &receipt.creator, request_id)?;
-        let registry = self.inner.source_drivers.reader()?;
-        crate::workspace_writer::verify_writer_epoch_for_session(
+        require_current_in(
             &tx,
-            receipt.origin().session,
-            writer_epoch,
-        )?;
-        let observed = observe_in(
-            &tx,
-            actor,
+            &receipt.creator,
             receipt.origin(),
-            &selection,
-            note,
-            limit,
-            &registry,
+            receipt
+                .capture_boundary
+                .as_ref()
+                .expect("fresh capture boundary"),
         )?;
-        if receipt.capture_boundary.as_ref() != Some(&observed) {
-            return Err(Error::Conflict(
-                "checkpoint capture boundary changed during planning",
-            ));
-        }
-        let barrier =
-            construction_receipt::claim_sources_in(self, &tx, actor, &receipt, &mutation_set)?;
+        let checked = compatibility?;
+        let barrier = checked.claim_in(&tx, actor, &mutation_set)?;
         db(tx.commit())?;
+        drop(checked);
         Ok(PreparedCheckpointCapture {
             store: self,
             actor: actor.clone(),
@@ -769,6 +799,48 @@ mod tests {
             })
             .await
             .unwrap();
+        // A retained hazard still owns the original layout after the Run
+        // finishes, even when the Sandbox names only a lexical alias.
+        assert_eq!(
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "INSERT INTO hazards(run_id,session_id,root_key,state,updated_at)
+                     SELECT id,session_id,root_key,'needs_inspection',?2 FROM runs
+                     WHERE session_id=?1 AND turn_id=1",
+                    params![session.id, crate::now()],
+                )
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            store.sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev)),
+            Err(Error::Conflict(
+                "Sandbox layout has active work or unresolved execution hazards"
+            ))
+        ));
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE hazards SET state='settled' WHERE session_id=?1",
+                [&session.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.checkpoint_prepare_capture(
+                &viewer,
+                &reference,
+                CheckpointCaptureSelection::Auto,
+                None,
+                "host:alias",
+                |_, _| panic!("open layout alias must block capture planning"),
+            ),
+            Err(Error::Conflict(
+                "source input shares an open Sandbox layout"
+            ))
+        ));
         store
             .sandbox_close(&actor, &alias.canonical_ref, Some(alias.rev))
             .unwrap();
@@ -1028,14 +1100,57 @@ mod tests {
     #[test]
     fn capture_recovery_reclaims_original_hazards_without_replaying() {
         use aw_agent_core::{
-            ExternalEvidence, RecoveryInspection, SourceAccess, SourceAnchor, SourceBinding,
+            ExternalEvidence, RecoveryInspection, RetainedSourceArtifact, SourceAccess,
+            SourceAnchor, SourceBinding, SourceDriverCompatibility,
         };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        struct Probe {
+            store: Arc<Mutex<Option<crate::WeakSessionStore>>>,
+            change_binding: Arc<AtomicBool>,
+        }
+        impl SourceDriverCompatibility for Probe {
+            fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
+                let store = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|s| s.upgrade());
+                if let Some(store) = store {
+                    let conn = store
+                        .inner
+                        .conn
+                        .try_lock()
+                        .expect("capture validation held Store lock");
+                    if let RetainedSourceArtifact::Recovery {
+                        input: Some(aw_agent_core::SourceRecoveryInput::Binding(binding)),
+                        ..
+                    } = &artifact
+                    {
+                        if self.change_binding.swap(false, Ordering::SeqCst) {
+                            assert_eq!(db(conn.execute(
+                                "UPDATE sandbox_source_bindings_current SET binding_rev=binding_rev+1
+                                 WHERE source_name=?1 AND source_ref=?2 AND materialization=?3",
+                                params![binding.name.as_str(), binding.source_ref, binding.materialization],
+                            ))?, 1);
+                        }
+                    }
+                }
+                crate::source_compatibility::Fixture(()).validate_retained(artifact)
+            }
+        }
 
         let temp = PrivateTemp(std::env::temp_dir().join(id("aw-capture-recovery").unwrap()));
         let actor = PrincipalId::new("internal:fixture:capture-recovery").unwrap();
         let driver = DriverKey::builtin("fixture-git").unwrap();
         let schema = SchemaSupport::new(1, 1).unwrap();
         let registry = SourceDriverRegistry::new();
+        let probe = Arc::new(Mutex::new(None));
+        let change_binding = Arc::new(AtomicBool::new(false));
         registry
             .register(
                 driver.clone(),
@@ -1044,7 +1159,10 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                crate::source_compatibility::Fixture(()),
+                Probe {
+                    store: probe.clone(),
+                    change_binding: change_binding.clone(),
+                },
             )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
@@ -1062,7 +1180,7 @@ mod tests {
             .unwrap();
         let origin = AgentKey::new(&session.id, &branch.id);
         let reference = agent_owner::canonical_ref(&store.connection().unwrap(), origin).unwrap();
-        let original = store
+        let sandbox = store
             .agent_get(&actor, &reference)
             .unwrap()
             .sandbox_ref
@@ -1082,20 +1200,18 @@ mod tests {
             tool_root: PathBuf::from("/var/tmp"),
             ..layout
         };
-        let sandbox = store
+        let other = store
             .sandbox_create_fresh_with_sources(&actor, project, &isolated, &bindings)
             .unwrap()
             .canonical_ref;
-        // Test-only association for the lower capture boundary. Keep the
-        // exact backing layout without exposing that retrofit to callers.
+        // Fixture only: attach the validated rows to the original Sandbox
+        // without making two open Sandboxes own the same paths.
         store
             .connection()
             .unwrap()
             .execute(
-                "UPDATE sandboxes_current SET (tool_root,working_directory,layout_digest)=(
-                 SELECT tool_root,working_directory,layout_digest FROM sandboxes_current
-                 WHERE sandbox_id=?2) WHERE sandbox_id=?1",
-                params![sandbox, original],
+                "UPDATE sandbox_source_bindings_current SET sandbox_id=?1 WHERE sandbox_id=?2",
+                params![sandbox, other],
             )
             .unwrap();
         let bind_fixture = |store: &SessionStore, target: &str| {
@@ -1104,7 +1220,21 @@ mod tests {
                 params![target, session.id, branch.id],
             ).unwrap();
         };
-        bind_fixture(&store, &sandbox);
+        *probe.lock().unwrap() = Some(store.downgrade());
+        change_binding.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            store.checkpoint_prepare_capture(
+                &actor,
+                &reference,
+                CheckpointCaptureSelection::Auto,
+                None,
+                "host:recover",
+                plan_fixture,
+            ),
+            Err(Error::Conflict(
+                "checkpoint capture boundary changed during planning"
+            ))
+        ));
         let prepared = store
             .checkpoint_prepare_capture(
                 &actor,
@@ -1136,33 +1266,33 @@ mod tests {
         };
         write_effect(&prepared.sources().sources[0]);
         drop(prepared);
-        // Keep the real source rows and receipt, but remove the test-only
-        // association before reopen (production startup must still deny
-        // source-bearing Agent realization). Reinstall the fixture below.
-        bind_fixture(&store, &original);
+        *probe.lock().unwrap() = None;
         drop(store);
 
         let store = SessionStore::open(&temp.0).unwrap();
+        use crate::SourceDependencyKind::{Binding, UnresolvedConstruction};
+        use aw_agent_core::DriverArtifact;
         let dependencies = store.source_driver_dependencies(&driver).unwrap();
         assert_eq!(
             dependencies
                 .iter()
-                .filter(|dep| dep.kind == crate::SourceDependencyKind::Binding)
-                .map(|dep| dep.count)
-                .sum::<u64>(),
-            2
+                .map(|dep| (
+                    dep.kind,
+                    dep.pin.artifact,
+                    dep.pin.schema_version,
+                    dep.count
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (Binding, DriverArtifact::Binding, 1, 2),
+                (UnresolvedConstruction, DriverArtifact::Binding, 1, 2),
+                (UnresolvedConstruction, DriverArtifact::Recovery, 1, 2),
+            ]
         );
-        assert_eq!(
-            dependencies
-                .iter()
-                .filter(|dep| dep.kind == crate::SourceDependencyKind::UnresolvedConstruction)
-                .map(|dep| dep.count)
-                .sum::<u64>(),
-            4
-        );
-        assert!(dependencies
-            .iter()
-            .all(|dep| dep.compatibility == crate::SourceCompatibility::RecoveryRequired));
+        assert!(dependencies.iter().all(|dep| {
+            dep.pin.driver == driver
+                && dep.compatibility == crate::SourceCompatibility::RecoveryRequired
+        }));
         assert!(store
             .checkpoint_inspect_capture(&actor, "host:recover", |_, _, _| {
                 panic!("unavailable recovery schema must refuse before inspection")
@@ -1336,6 +1466,7 @@ mod tests {
         assert_eq!(inspected.checkpoint_id(), candidate);
         assert_eq!(inspected.source_set().anchors.len(), 2);
         assert_eq!(inspected.evidence().len(), 2);
+        bind_fixture(&store, &other);
         assert!(
             inspected.revalidate().is_err(),
             "stale association cannot be published"
@@ -1543,10 +1674,13 @@ mod tests {
         let before_rev = store
             .agent_public_revision(&actor, &session.id, &branch.id)
             .unwrap();
+        *probe.lock().unwrap() = Some(store.downgrade());
         let inspected = store
             .checkpoint_inspect_capture(&actor, "host:recover", inspect)
             .unwrap();
+        inspected.revalidate().unwrap();
         let snapshot = inspected.publish(verify(true)).unwrap();
+        *probe.lock().unwrap() = None;
         assert_eq!(snapshot.id, candidate);
         assert_eq!(
             snapshot.history_base_id,
@@ -1653,7 +1787,6 @@ mod tests {
         assert!(store
             .acquire_source_mutation_barrier(&set, "still-abandoned")
             .is_err());
-        bind_fixture(&store, &original);
         drop(store);
         let missing = SessionStore::open(&temp.0).unwrap();
         assert!(missing

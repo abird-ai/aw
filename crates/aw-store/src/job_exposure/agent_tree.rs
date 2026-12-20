@@ -564,7 +564,7 @@ fn finite_project_slice_is_charged_per_scan_not_per_match() {
     assert_eq!(range.reference, job);
     assert!(finite(&range).is_empty());
     range.inclusive = true;
-    assert_eq!(finite(&range), [row.clone()]);
+    assert_eq!(finite(&range), std::slice::from_ref(&row));
     range.inclusive = false;
     range.reference.pop();
     assert_eq!(finite(&range), [row]);

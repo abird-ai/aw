@@ -1,6 +1,7 @@
 //! Durable named bindings within the logical Sandbox owner.
 use crate::{
-    db, durability, now, Error, PrincipalId, Result, SessionStore, SourceMutationSet, StoreMode,
+    db, durability, now, store_scope::StoreScope, Error, PrincipalId, Result, SessionStore,
+    SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{
     validate_source_set_hard_limit, CheckpointPolicy, DriverKey, NamedPreparedSource,
@@ -113,6 +114,31 @@ impl StoredBinding {
             compatibility: self.compatibility,
         }
     }
+
+    fn into_versioned(self) -> VersionedSourceBinding {
+        VersionedSourceBinding {
+            binding: self.binding,
+            binding_rev: self.binding_rev,
+        }
+    }
+
+    fn into_versioned_with_status(self) -> (VersionedSourceBinding, SourceBindingCompatibility) {
+        let status = self.compatibility;
+        (self.into_versioned(), status)
+    }
+
+    fn into_retained(self) -> (SourceBindingSummary, VersionedSourceBinding) {
+        let summary = SourceBindingSummary {
+            name: self.binding.name.clone(),
+            driver: self.binding.driver.clone(),
+            binding_schema: self.binding.binding_schema,
+            access: self.binding.access,
+            checkpoint_policy: self.binding.checkpoint_policy,
+            binding_rev: self.binding_rev,
+            compatibility: self.compatibility,
+        };
+        (summary, self.into_versioned())
+    }
 }
 
 pub(super) fn available(connection: &Connection) -> Result<bool> {
@@ -144,19 +170,33 @@ pub(super) fn has_held_source_boundary_in(c: &Connection, sandbox: &str) -> Resu
     ))
 }
 
-fn bindings_in(connection: &Connection, sandbox: &str) -> Result<Vec<StoredBinding>> {
-    let mut query = db(connection.prepare(
+fn scan_bindings(
+    connection: &Connection,
+    sandbox: &str,
+    mut visit: impl FnMut(StoredBinding) -> Result<()>,
+) -> Result<()> {
+    let mut query = db(connection.prepare_cached(
         "SELECT source_name,driver_key,binding_schema,source_ref,materialization,
                 access,checkpoint_policy,binding_rev,compatibility
          FROM sandbox_source_bindings_current WHERE sandbox_id=?1
          ORDER BY source_name LIMIT ?2",
     ))?;
     let mut rows = db(query.query(params![sandbox, HARD_MAX_SOURCES_PER_SANDBOX + 1]))?;
-    let mut bindings = Vec::new();
+    let mut count = 0;
     while let Some(row) = db(rows.next())? {
-        validate_source_set_hard_limit(bindings.len() + 1)?;
-        bindings.push(StoredBinding::decode(row)?);
+        count += 1;
+        validate_source_set_hard_limit(count)?;
+        visit(StoredBinding::decode(row)?)?;
     }
+    Ok(())
+}
+
+fn bindings_in(connection: &Connection, sandbox: &str) -> Result<Vec<StoredBinding>> {
+    let mut bindings = Vec::new();
+    scan_bindings(connection, sandbox, |stored| {
+        bindings.push(stored);
+        Ok(())
+    })?;
     Ok(bindings)
 }
 
@@ -167,28 +207,29 @@ pub(super) fn versioned_bindings_in(
     connection: &Connection,
     sandbox: &str,
 ) -> Result<Vec<VersionedSourceBinding>> {
-    Ok(bindings_in(connection, sandbox)?
-        .into_iter()
-        .map(|stored| VersionedSourceBinding {
-            binding: stored.binding,
-            binding_rev: stored.binding_rev,
-        })
-        .collect())
+    let mut bindings = Vec::new();
+    scan_bindings(connection, sandbox, |stored| {
+        bindings.push(stored.into_versioned());
+        Ok(())
+    })?;
+    Ok(bindings)
 }
 
 pub(super) fn project_summaries(
     connection: &Connection,
-    snapshot: &mut super::SandboxSnapshot,
+    snapshot: &super::SandboxSnapshot,
     approval: &crate::SourceMetadataApproval,
-) -> Result<Vec<crate::SourceMetadataRef>> {
+) -> Result<(Vec<SourceBindingSummary>, Vec<crate::SourceMetadataRef>)> {
+    let mut summaries = Vec::new();
     let mut disclosed = Vec::new();
-    for stored in bindings_in(connection, &snapshot.canonical_ref)? {
+    scan_bindings(connection, &snapshot.canonical_ref, |stored| {
         if let Some(source) = approval.binding(snapshot, &stored.binding, stored.binding_rev) {
             disclosed.push(source);
         }
-        snapshot.sources.push(stored.summary());
-    }
-    Ok(disclosed)
+        summaries.push(stored.summary());
+        Ok(())
+    })?;
+    Ok((summaries, disclosed))
 }
 
 /// All retained binding identities, including missing/incompatible drivers.
@@ -197,19 +238,28 @@ pub(super) fn require_unleased_layout_in(
     tx: &rusqlite::Transaction<'_>,
     sandbox: &str,
 ) -> Result<()> {
-    let bindings = bindings_in(tx, sandbox)?;
-    SourceMutationSet::from_binding_refs(bindings.iter().map(|stored| &stored.binding))?
-        .require_unleased_in(tx)
+    let mut scopes = Vec::new();
+    scan_bindings(tx, sandbox, |stored| {
+        let binding = stored.binding;
+        scopes.push(crate::source_barrier::scope_for_source(
+            &binding.driver,
+            &binding.source_ref,
+        )?);
+        Ok(())
+    })?;
+    SourceMutationSet::from_scope_keys(scopes.len(), scopes).require_unleased_in(tx)
 }
 
 pub(super) fn summaries(
     connection: &Connection,
     sandbox: &str,
 ) -> Result<Vec<SourceBindingSummary>> {
-    Ok(bindings_in(connection, sandbox)?
-        .into_iter()
-        .map(StoredBinding::summary)
-        .collect())
+    let mut summaries = Vec::new();
+    scan_bindings(connection, sandbox, |stored| {
+        summaries.push(stored.summary());
+        Ok(())
+    })?;
+    Ok(summaries)
 }
 
 fn require_binding(
@@ -224,6 +274,19 @@ fn require_binding(
     Ok(())
 }
 
+pub(crate) fn validate_retained_bindings(
+    registry: &SourceDriverRegistryReader,
+    bindings: &[VersionedSourceBinding],
+    recipes: Option<&[NamedPreparedSource]>,
+) -> Result<()> {
+    registry.with_validation(|validation| {
+        for (i, binding) in bindings.iter().enumerate() {
+            require_binding(validation, &binding.binding, recipes.map(|set| &set[i]))?;
+        }
+        Ok(())
+    })
+}
+
 /// Select exactly the required bindings (None) or the named subset (Some).
 /// Startup can veto a binding for an incompatible retained cleanup recipe.
 /// A positive diagnostic never replaces live registration and validation.
@@ -233,6 +296,17 @@ pub(crate) fn select_in(
     names: Option<&[SourceName]>,
     limit: SourceSetLimit,
     registry: &SourceDriverRegistryReader,
+) -> Result<Vec<VersionedSourceBinding>> {
+    let selected = select_inputs_in(connection, sandbox, names, limit)?;
+    validate_retained_bindings(registry, &selected, None)?;
+    Ok(selected)
+}
+
+pub(crate) fn select_inputs_in(
+    connection: &Connection,
+    sandbox: &str,
+    names: Option<&[SourceName]>,
+    limit: SourceSetLimit,
 ) -> Result<Vec<VersionedSourceBinding>> {
     let requested = if let Some(names) = names {
         limit.admit(names.len())?;
@@ -252,8 +326,10 @@ pub(crate) fn select_in(
     } else {
         None
     };
+    // Decode the complete durable layout before admitting the selection.
+    // An unselected row can still invalidate the layout.
     let mut selected = Vec::new();
-    for stored in bindings_in(connection, sandbox)? {
+    scan_bindings(connection, sandbox, |stored| {
         let include = match &requested {
             Some(names) => names.contains(stored.binding.name.as_str()),
             None => stored.binding.checkpoint_policy == CheckpointPolicy::Required,
@@ -263,13 +339,10 @@ pub(crate) fn select_in(
             if stored.compatibility == SourceBindingCompatibility::RecoveryRequired {
                 return Err(Error::Denied("SourceBinding requires owner recovery"));
             }
-            registry.validate_retained(RetainedSourceArtifact::Binding(&stored.binding))?;
-            selected.push(VersionedSourceBinding {
-                binding: stored.binding,
-                binding_rev: stored.binding_rev,
-            });
+            selected.push(stored.into_versioned());
         }
-    }
+        Ok(())
+    })?;
     if requested
         .as_ref()
         .is_some_and(|names| names.len() != selected.len())
@@ -289,16 +362,49 @@ pub(crate) fn validate_set(
     if bindings.is_empty() {
         return Ok(());
     }
-    let registry = registry.reader()?;
+    validate_binding_definitions(&registry.reader()?, bindings)
+}
+
+fn validate_binding_definitions(
+    registry: &SourceDriverRegistryReader,
+    bindings: &[SourceBinding],
+) -> Result<()> {
     let mut names = BTreeSet::new();
-    for binding in bindings {
-        binding.validate()?;
-        if !names.insert(binding.name.as_str()) {
-            return Err(Error::Conflict("duplicate SourceBinding name"));
+    registry.with_validation(|validation| {
+        for binding in bindings {
+            binding.validate()?;
+            if !names.insert(binding.name.as_str()) {
+                return Err(Error::Conflict("duplicate SourceBinding name"));
+            }
+            validation.validate_retained(RetainedSourceArtifact::Binding(binding))?;
         }
-        registry.validate_retained(RetainedSourceArtifact::Binding(binding))?;
+        Ok(())
+    })
+}
+
+/// Borrows the exact admitted set and its live driver reader. No authority.
+pub(crate) struct CheckedSourceBindings<'a> {
+    bindings: &'a [SourceBinding],
+    _registry: &'a SourceDriverRegistryReader,
+}
+
+impl<'a> CheckedSourceBindings<'a> {
+    pub(crate) fn validate(
+        limit: SourceSetLimit,
+        registry: &'a SourceDriverRegistryReader,
+        bindings: &'a [SourceBinding],
+    ) -> Result<Self> {
+        limit.admit(bindings.len())?;
+        validate_binding_definitions(registry, bindings)?;
+        Ok(Self {
+            bindings,
+            _registry: registry,
+        })
     }
-    Ok(())
+
+    pub(super) fn bindings(&self) -> &'a [SourceBinding] {
+        self.bindings
+    }
 }
 
 /// Called only inside the initial Sandbox publication transaction, after
@@ -628,15 +734,7 @@ impl SessionStore {
                 "managed Sandbox source changes require effectful structural custody",
             ));
         }
-        let tool_root = current
-            .tool_root
-            .to_str()
-            .ok_or(Error::Storage("invalid Sandbox tool root"))?;
-        let cwd = current
-            .working_directory
-            .to_str()
-            .ok_or(Error::Storage("invalid Sandbox working directory"))?;
-        super::require_no_retained_layout_in(&tx, tool_root, cwd, None)?;
+        let first = bindings.is_empty();
         let count = bindings.len() - usize::from(old.is_some()) + usize::from(binding.is_some());
         if count == 0 && verify_final.is_none() {
             // Never turn a protected source layout into an ambient root
@@ -663,35 +761,34 @@ impl SessionStore {
         // First/last source transitions cannot reinterpret an existing
         // Agent's ambient layout or another known open layout. Physical
         // aliases and cross-Store isolation remain the host's responsibility.
-        if bindings.is_empty() || count == 0 {
-            if bindings.is_empty() {
-                super::require_no_layout_sessions_in(&tx, tool_root, cwd)?;
-            }
-            let used: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_state_current WHERE sandbox_id=?1)",
-                [&sandbox],
-                |row| row.get(0),
-            ))?;
-            if used || super::has_open_layout_in(&tx, tool_root, cwd, Some(&sandbox))? {
-                return Err(Error::Conflict(
-                    "source-bearing layout transition requires an unused isolated Sandbox",
-                ));
+        let not_isolated = || {
+            Error::Conflict("source-bearing layout transition requires an unused isolated Sandbox")
+        };
+        if first {
+            let (root, cwd) = current.layout_paths()?;
+            super::require_no_retained_layout_in(&tx, root, cwd, None)?;
+            super::require_unused_source_destination_in(&tx, root, cwd)?;
+            if super::has_open_layout_in(&tx, root, cwd, Some(&sandbox))? {
+                return Err(not_isolated());
             }
         } else {
-            let executable: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_state_current
-                 WHERE sandbox_id=?1 AND admission<>'held')",
-                [&sandbox],
-                |row| row.get(0),
-            ))?;
-            if executable {
-                return Err(Error::Conflict(
-                    "source mutation requires held Agent admission",
-                ));
-            }
+            current.require_source_input_in(&tx)?;
+        }
+        let needs_unused = first || count == 0;
+        let blocked: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_state_current
+             WHERE sandbox_id=?1 AND (?2 OR admission<>'held'))",
+            params![sandbox, needs_unused],
+            |row| row.get(0),
+        ))?;
+        if blocked {
+            return Err(if needs_unused {
+                not_isolated()
+            } else {
+                Error::Conflict("source mutation requires held Agent admission")
+            });
         }
         super::require_layout_quiescent_in(&tx, &current)?;
-        crate::source_barrier::require_unleased_layout_in(&tx, tool_root, cwd)?;
         SourceMutationSet::from_binding_refs(bindings.iter().map(|stored| &stored.binding))?
             .require_unleased_in(&tx)?;
         let registry = self.inner.source_drivers.reader()?;
@@ -763,14 +860,12 @@ fn retained_in(
 ) -> Result<(super::SandboxSnapshot, Vec<VersionedSourceBinding>)> {
     let mut snapshot = super::snapshot_row(connection, sandbox)?;
     let mut bindings = Vec::new();
-    for stored in bindings_in(connection, sandbox)? {
-        let version = VersionedSourceBinding {
-            binding: stored.binding.clone(),
-            binding_rev: stored.binding_rev,
-        };
-        snapshot.sources.push(stored.summary());
+    scan_bindings(connection, sandbox, |stored| {
+        let (summary, version) = stored.into_retained();
+        snapshot.sources.push(summary);
         bindings.push(version);
-    }
+        Ok(())
+    })?;
     Ok((snapshot, bindings))
 }
 
@@ -894,13 +989,32 @@ pub(crate) fn check_retained_hazards_in(
     Ok(())
 }
 
+struct ClosedCleanupInputs {
+    snapshot: super::SandboxSnapshot,
+    bindings: Vec<VersionedSourceBinding>,
+    custody: Option<ClosedCleanupCustody>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ClosedCleanupCustody {
+    writer: crate::workspace_writer::WorkspaceWriterInfo,
+    recipes: Option<Vec<NamedPreparedSource>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ClosedMaterializationRead {
+    writer: crate::workspace_writer::WorkspaceWriterInfo,
+    snapshot: super::SandboxSnapshot,
+    bindings: Vec<VersionedSourceBinding>,
+    recipes: Vec<NamedPreparedSource>,
+}
+
 fn closed_cleanup_inputs_in(
-    store: &SessionStore,
     c: &Connection,
     caller: crate::SourceCaller<'_>,
     key: &super::SandboxKey,
     expected_rev: Option<u64>,
-) -> Result<(super::SandboxSnapshot, Vec<VersionedSourceBinding>)> {
+) -> Result<ClosedCleanupInputs> {
     let actor = caller.actor();
     super::authorize_project(c, actor, &key.project, false)?;
     let (snapshot, bindings) = closed_retained_in(c, &key.canonical())?;
@@ -926,28 +1040,21 @@ fn closed_cleanup_inputs_in(
             return Err(Error::Conflict("closed Sandbox revision changed"));
         }
     }
-    if !bindings.is_empty() {
+    let custody = if bindings.is_empty() {
+        None
+    } else {
         let writer = crate::workspace_writer::require_workspace_writer(c, &key.project.project)?;
         caller.check_writer(&snapshot.project_ref, writer.writer_epoch)?;
         super::require_close_quiescent_in(c, &snapshot, true)?;
         require_unshared_materializations_in(c, &snapshot)?;
         let recipes = release::managed_preparations_in(c, &snapshot.canonical_ref, &bindings)?;
-        store
-            .inner
-            .source_drivers
-            .reader()?
-            .with_validation(|validation| {
-                for (i, binding) in bindings.iter().enumerate() {
-                    require_binding(
-                        validation,
-                        &binding.binding,
-                        recipes.as_ref().map(|set| &set[i]),
-                    )?;
-                }
-                Ok(())
-            })?;
-    }
-    Ok((snapshot, bindings))
+        Some(ClosedCleanupCustody { writer, recipes })
+    };
+    Ok(ClosedCleanupInputs {
+        snapshot,
+        bindings,
+        custody,
+    })
 }
 
 impl SessionStore {
@@ -976,37 +1083,47 @@ impl SessionStore {
     }
 
     /// Exact owner-private descriptor per retained binding, in name order.
-    /// Attachment and initial construction can have distinct origins.
+    /// Recheck the original authority and custody after driver validation.
     pub fn sandbox_materialization_preparations(
         &self,
         actor: &PrincipalId,
         sandbox_ref: &str,
-    ) -> Result<Vec<aw_agent_core::NamedPreparedSource>> {
+    ) -> Result<Vec<NamedPreparedSource>> {
         let key = super::parse_sandbox_ref(sandbox_ref)?;
         let sandbox = key.canonical();
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        super::authorize_project(&tx, actor, &key.project, true)?;
-        if super::snapshot_row(&tx, &sandbox)?.lifecycle != super::SandboxLifecycle::Closed
-            || !has_sources(&tx, &sandbox)?
-        {
-            return Err(Error::Denied(
-                "restore cleanup requires retained closed Sandbox",
-            ));
-        }
-        let (_, bindings) = closed_retained_in(&tx, &sandbox)?;
-        let sources = release::retained_preparations_in(&tx, &sandbox, &bindings)?;
-        self.inner
-            .source_drivers
-            .reader()?
-            .with_validation(|validation| {
-                for (binding, source) in bindings.iter().zip(&sources) {
-                    require_binding(validation, &binding.binding, Some(source))?;
-                }
-                Ok(())
-            })?;
-        db(tx.commit())?;
-        Ok(sources)
+        let observe = |c: &Connection| {
+            let writer =
+                crate::resources::project::authorize_project_create(c, actor, &key.project)?;
+            let snapshot = super::snapshot_row(c, &sandbox)?;
+            if snapshot.lifecycle != super::SandboxLifecycle::Closed || !has_sources(c, &sandbox)? {
+                return Err(Error::Denied(
+                    "restore cleanup requires retained closed Sandbox",
+                ));
+            }
+            let bindings = versioned_bindings_in(c, &sandbox)?;
+            let recipes = release::retained_preparations_in(c, &sandbox, &bindings)?;
+            Ok(ClosedMaterializationRead {
+                writer,
+                snapshot,
+                bindings,
+                recipes,
+            })
+        };
+        let (scope, original) =
+            self.read_agent_snapshot(|c| Ok((StoreScope::load(c)?, observe(c)?)))?;
+        let registry = self.inner.source_drivers.reader()?;
+        let validation =
+            validate_retained_bindings(&registry, &original.bindings, Some(&original.recipes));
+        self.read_agent_snapshot(|c| {
+            if StoreScope::load(c)? != scope || observe(c)? != original {
+                return Err(Error::Conflict(
+                    "closed Sandbox provenance changed during validation",
+                ));
+            }
+            Ok(())
+        })?;
+        validation?;
+        Ok(original.recipes)
     }
 
     /// Trusted closed-Sandbox physical reconciliation. Independently
@@ -1074,38 +1191,60 @@ impl SessionStore {
             ));
         }
         let prepare_id = cleanup_id(&sandbox);
-        let (original, bindings) = {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction())?;
-            let observation = closed_cleanup_inputs_in(self, &tx, caller, &key, expected_rev)?;
-            db(tx.commit())?;
-            observation
-        };
-        if bindings.is_empty() {
+        let (
+            ClosedCleanupInputs {
+                snapshot: original,
+                bindings,
+                custody,
+            },
+            store_scope,
+        ) = self.read_agent_snapshot(|c| {
+            Ok((
+                closed_cleanup_inputs_in(c, caller, &key, expected_rev)?,
+                StoreScope::load(c)?,
+            ))
+        })?;
+        let Some(custody) = custody else {
             return Ok(original);
-        }
+        };
+        validate_retained_bindings(
+            &self.inner.source_drivers.reader()?,
+            &bindings,
+            custody.recipes.as_deref(),
+        )?;
         let next_rev = original
             .rev
             .checked_add(1)
             .filter(|r| *r <= i64::MAX as u64)
             .ok_or(Error::Limit("Sandbox revision exhausted"))?;
         let authority = authorize(&original, &bindings)?;
+        // Pin the validated definitions through the claim, not physical work.
+        let registry = self.inner.source_drivers.reader()?;
+        validate_retained_bindings(&registry, &bindings, custody.recipes.as_deref())?;
+        let set = SourceMutationSet::from_binding_refs(bindings.iter().map(|b| &b.binding))?;
         let barrier = {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let (current, retained) =
-                closed_cleanup_inputs_in(self, &tx, caller, &key, expected_rev)?;
-            if retained.is_empty() {
-                return Ok(current);
+            if StoreScope::load(&tx)? != store_scope {
+                return Err(Error::Conflict(
+                    "Store generation changed before closed Sandbox cleanup",
+                ));
             }
-            if current != original || retained != bindings {
+            let current = closed_cleanup_inputs_in(&tx, caller, &key, expected_rev)?;
+            let Some(current_custody) = current.custody else {
+                return Ok(current.snapshot);
+            };
+            if current.snapshot != original
+                || current.bindings != bindings
+                || current_custody != custody
+            {
                 return Err(Error::Conflict("closed Sandbox changed before cleanup"));
             }
-            let set = SourceMutationSet::from_binding_refs(bindings.iter().map(|b| &b.binding))?;
             let barrier = self.reconcile_retained_sources_in(&tx, &set, &prepare_id)?;
             db(tx.commit())?;
             barrier
         };
+        drop(registry);
         let fence = match reconcile(&original, &bindings, &authority) {
             Ok(fence) => fence,
             Err(error) => {
@@ -1287,18 +1426,14 @@ pub(crate) fn revalidate_in(
         let mut rows = db(query.query([]))?;
         while let Some(row) = db(rows.next())? {
             let sandbox: String = db(row.get(0))?;
-            let (bindings, statuses): (Vec<_>, Vec<_>) = bindings_in(tx, &sandbox)?
-                .into_iter()
-                .map(|stored| {
-                    (
-                        VersionedSourceBinding {
-                            binding: stored.binding,
-                            binding_rev: stored.binding_rev,
-                        },
-                        stored.compatibility,
-                    )
-                })
-                .unzip();
+            let mut bindings = Vec::new();
+            let mut statuses = Vec::new();
+            scan_bindings(tx, &sandbox, |stored| {
+                let (binding, status) = stored.into_versioned_with_status();
+                bindings.push(binding);
+                statuses.push(status);
+                Ok(())
+            })?;
             let recipes = release::managed_preparations_in(tx, &sandbox, &bindings)?;
             for (i, (stored, previous)) in bindings.iter().zip(statuses).enumerate() {
                 let next = compatibility(require_binding(

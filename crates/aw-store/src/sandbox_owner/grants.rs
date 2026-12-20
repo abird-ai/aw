@@ -3,8 +3,9 @@
 use super::{authorize_project, parse_sandbox_ref, source_bindings};
 use crate::{
     agent_owner::{self, AgentKey, AgentPermission},
-    audit_with_security_metadata, db, label, user_for_principal, Error, Result, SessionStore,
-    VersionedSourceBinding,
+    audit_with_security_metadata, db, label,
+    store_scope::StoreScope,
+    user_for_principal, Error, Result, SessionStore, VersionedSourceBinding,
 };
 use aw_agent_core::{
     validate_source_set_hard_limit, DriverKey, NamedSourceAccess, PrincipalId, SourceAccess,
@@ -179,6 +180,66 @@ impl Grant {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct GrantTarget {
+    session: String,
+    branch: String,
+    sandbox: String,
+    sandbox_rev: Option<u64>,
+    current: Option<Grant>,
+}
+
+impl GrantTarget {
+    fn read(
+        connection: &Connection,
+        manager: &PrincipalId,
+        agent_ref: &str,
+        issuing: bool,
+        expected_revision: u64,
+    ) -> Result<Self> {
+        let (session, branch) = agent_owner::key_for_ref(connection, agent_ref)?;
+        let key = AgentKey::new(&session, &branch);
+        let (sandbox, sandbox_rev) = if issuing {
+            let (sandbox, rev) = open_binding_in(connection, key)?;
+            (sandbox, Some(rev))
+        } else {
+            (binding_in(connection, key)?, None)
+        };
+        authorize_project(
+            connection,
+            manager,
+            &parse_sandbox_ref(&sandbox)?.project,
+            true,
+        )?;
+        let current = grant_in(connection, key, &sandbox)?;
+        let target = Self {
+            session,
+            branch,
+            sandbox,
+            sandbox_rev,
+            current,
+        };
+        if target.status().revision != expected_revision {
+            return Err(Error::Conflict("stale Sandbox grant revision"));
+        }
+        Ok(target)
+    }
+
+    fn key(&self) -> AgentKey<'_> {
+        AgentKey::new(&self.session, &self.branch)
+    }
+
+    fn status(&self) -> SandboxGrantStatus {
+        self.current.as_ref().map_or(
+            SandboxGrantStatus {
+                revision: 0,
+                active: false,
+            },
+            |grant| grant.status,
+        )
+    }
+}
+
 fn grant_in(connection: &Connection, key: AgentKey<'_>, sandbox: &str) -> Result<Option<Grant>> {
     let mut query = db(connection.prepare_cached(
         "SELECT grant_rev,state,policy_ref,policy_digest,authority_ref,authority_generation,
@@ -269,22 +330,80 @@ fn ceilings(
     Ok(map)
 }
 
-fn selected_bindings(
-    store: &SessionStore,
-    connection: &Connection,
-    sandbox: &str,
-    names: &[SourceName],
-) -> Result<Vec<VersionedSourceBinding>> {
-    if names.is_empty() {
-        return Ok(Vec::new());
+struct GrantCeilings<'a> {
+    policy: BTreeMap<&'a str, &'a SandboxSourceGrant>,
+    tools: BTreeMap<&'a str, SourceAccess>,
+}
+
+impl<'a> GrantCeilings<'a> {
+    fn new(
+        current_policy: &'a SandboxGrantPolicy,
+        tool_ceiling: &'a [NamedSourceAccess],
+        limit: SourceSetLimit,
+    ) -> Result<Self> {
+        limit.admit(current_policy.sources.len())?;
+        let mut policy = BTreeMap::new();
+        for source in &current_policy.sources {
+            source.validate()?;
+            if policy.insert(source.name.as_str(), source).is_some() {
+                return Err(Error::Conflict("duplicate named host source ceiling"));
+            }
+        }
+        Ok(Self {
+            policy,
+            tools: ceilings(tool_ceiling, limit)?,
+        })
     }
-    source_bindings::select_in(
-        connection,
-        sandbox,
-        Some(names),
-        store.inner.source_limit,
-        &store.inner.source_drivers.reader()?,
-    )
+}
+
+#[derive(PartialEq, Eq)]
+struct GrantSelection {
+    sandbox: String,
+    sandbox_rev: u64,
+    grant: Grant,
+    bindings: Vec<VersionedSourceBinding>,
+}
+
+impl GrantSelection {
+    fn project(
+        self,
+        agent_ref: &str,
+        ceilings: GrantCeilings<'_>,
+    ) -> Result<SandboxGrantObservation> {
+        let mut sources = Vec::with_capacity(self.bindings.len());
+        for (pin, binding) in self.grant.sources.iter().zip(self.bindings) {
+            if !pin.matches(&binding) {
+                return Err(Error::Conflict("Sandbox grant source binding changed"));
+            }
+            let Some(policy) = ceilings.policy.get(pin.name.as_str()) else {
+                continue;
+            };
+            if !policy.matches(&binding) {
+                return Err(Error::Conflict(
+                    "current host source authorization refers to another binding revision",
+                ));
+            }
+            let Some(tool) = ceilings.tools.get(pin.name.as_str()) else {
+                continue;
+            };
+            let access = binding
+                .binding
+                .access
+                .intersect(pin.access)
+                .intersect(policy.access)
+                .intersect(*tool);
+            sources.push(EffectiveSourceBinding { binding, access });
+        }
+        Ok(SandboxGrantObservation {
+            agent_ref: agent_ref.to_owned(),
+            sandbox_ref: self.sandbox,
+            grant_revision: self.grant.status.revision,
+            actor: self.grant.actor,
+            access_generation: self.grant.access_generation,
+            policy: self.grant.policy,
+            sources,
+        })
+    }
 }
 
 fn grant_audit(
@@ -310,11 +429,11 @@ fn approval_scope_in(
     manager: &PrincipalId,
     actor: &PrincipalId,
     agent_ref: &str,
-) -> Result<String> {
+) -> Result<(String, u64)> {
     label(agent_ref, 2048)?;
     let (session, branch) = agent_owner::key_for_ref(c, agent_ref)?;
     let key = AgentKey::new(&session, &branch);
-    let (sandbox, _) = open_binding_in(c, key)?;
+    let (sandbox, rev) = open_binding_in(c, key)?;
     authorize_project(c, manager, &parse_sandbox_ref(&sandbox)?.project, true)?;
     agent_owner::authorize_permission(c, actor, key, AgentPermission::Submit)?;
     if agent_owner::canonical_ref(c, key)? != agent_ref {
@@ -322,7 +441,7 @@ fn approval_scope_in(
             "source approval requires the exact Agent reference",
         ));
     }
-    Ok(sandbox)
+    Ok((sandbox, rev))
 }
 
 impl SessionStore {
@@ -353,14 +472,29 @@ impl SessionStore {
         if names.is_empty() {
             return Err(Error::Denied("source approval requires a named selection"));
         }
-        self.read_agent_snapshot(|tx| {
-            let sandbox = approval_scope_in(tx, manager, actor, agent_ref)?;
-            let current = super::snapshot_with_sources(tx, &sandbox)?;
-            if current.rev != expected_sandbox_rev {
+        let select = |tx: &Connection, sandbox: &str| {
+            source_bindings::select_inputs_in(tx, sandbox, Some(names), self.inner.source_limit)
+        };
+        let (sandbox, sources) = self.read_agent_snapshot(|tx| {
+            let (sandbox, rev) = approval_scope_in(tx, manager, actor, agent_ref)?;
+            if rev != expected_sandbox_rev {
                 return Err(Error::Conflict("Sandbox changed before source approval"));
             }
-            let sources = selected_bindings(self, tx, &sandbox, names)?;
-            Ok((current, sources))
+            let sources = select(tx, &sandbox)?;
+            Ok((sandbox, sources))
+        })?;
+
+        let registry = self.inner.source_drivers.reader()?;
+        let validation = source_bindings::validate_retained_bindings(&registry, &sources, None);
+        self.read_agent_snapshot(|tx| {
+            let (current, rev) = approval_scope_in(tx, manager, actor, agent_ref)?;
+            if current != sandbox || rev != expected_sandbox_rev || select(tx, &sandbox)? != sources
+            {
+                return Err(Error::Conflict("Sandbox changed during source approval"));
+            }
+            // Reauthorize before returning either driver diagnostics or private bindings.
+            validation?;
+            Ok((super::snapshot_with_sources(tx, &sandbox)?, sources))
         })
     }
 
@@ -377,28 +511,67 @@ impl SessionStore {
         policy: Option<&SandboxGrantPolicy>,
     ) -> Result<SandboxGrantStatus> {
         label(agent_ref, 2048)?;
+        let mut sources = if let Some(policy) = policy {
+            self.inner.source_limit.admit(policy.sources.len())?;
+            policy.sources.clone()
+        } else {
+            Vec::new()
+        };
+        sources.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        for source in &sources {
+            source.validate()?;
+        }
+        let names = sources
+            .iter()
+            .map(|source| source.name.clone())
+            .collect::<Vec<_>>();
+        let target_in = |c: &Connection| {
+            GrantTarget::read(c, manager, agent_ref, policy.is_some(), expected_revision)
+        };
+        let select = |c: &Connection, target: &GrantTarget, policy: &SandboxGrantPolicy| {
+            policy.require_subject(c, agent_ref, &target.sandbox, &policy.actor)?;
+            let access = agent_owner::authorize_permission(
+                c,
+                &policy.actor,
+                target.key(),
+                AgentPermission::Submit,
+            )?;
+            let bindings = if names.is_empty() {
+                Vec::new()
+            } else {
+                source_bindings::select_inputs_in(
+                    c,
+                    &target.sandbox,
+                    Some(&names),
+                    self.inner.source_limit,
+                )?
+            };
+            Ok::<_, Error>((access.access_generation, bindings))
+        };
+        // Keep these definitions through publication, without their callbacks
+        // holding the Store lock. Source-free updates still need only the writer.
+        let registry;
+        let validated = match policy {
+            Some(policy) if !names.is_empty() => {
+                let (scope, target, inputs) = self.read_agent_snapshot(|c| {
+                    let target = target_in(c)?;
+                    let inputs = select(c, &target, policy)?;
+                    Ok((StoreScope::load(c)?, target, inputs))
+                })?;
+                registry = self.inner.source_drivers.reader()?;
+                let validation =
+                    source_bindings::validate_retained_bindings(&registry, &inputs.1, None);
+                Some((scope, target, inputs, validation))
+            }
+            _ => None,
+        };
+
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, branch) = agent_owner::key_for_ref(&tx, agent_ref)?;
-        let key = AgentKey::new(&session, &branch);
-        let sandbox = if policy.is_some() {
-            open_binding_in(&tx, key)?.0
-        } else {
-            binding_in(&tx, key)?
-        };
-        let project = parse_sandbox_ref(&sandbox)?.project;
-        authorize_project(&tx, manager, &project, true)?;
-        let current = grant_in(&tx, key, &sandbox)?;
-        let before = current.as_ref().map_or(
-            SandboxGrantStatus {
-                revision: 0,
-                active: false,
-            },
-            |grant| grant.status,
-        );
-        if before.revision != expected_revision {
-            return Err(Error::Conflict("stale Sandbox grant revision"));
-        }
+        let target = target_in(&tx)?;
+        let key = target.key();
+        let sandbox = &target.sandbox;
+        let before = target.status();
         let next_revision = || {
             before
                 .revision
@@ -407,24 +580,19 @@ impl SessionStore {
                 .ok_or(Error::Limit("Sandbox grant revision exhausted"))
         };
         let status = if let Some(policy) = policy {
-            policy.require_subject(&tx, agent_ref, &sandbox, &policy.actor)?;
-            let access = agent_owner::authorize_permission(
-                &tx,
-                &policy.actor,
-                key,
-                AgentPermission::Submit,
-            )?;
-            self.inner.source_limit.admit(policy.sources.len())?;
-            let mut sources = policy.sources.clone();
-            sources.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-            for source in &sources {
-                source.validate()?;
+            let inputs = select(&tx, &target, policy)?;
+            if let Some((scope, original_target, original_inputs, validation)) = validated {
+                if StoreScope::load(&tx)? != scope
+                    || target != original_target
+                    || inputs != original_inputs
+                {
+                    return Err(Error::Conflict(
+                        "Sandbox grant changed during source validation",
+                    ));
+                }
+                validation?;
             }
-            let names = sources
-                .iter()
-                .map(|source| source.name.clone())
-                .collect::<Vec<_>>();
-            let bindings = selected_bindings(self, &tx, &sandbox, &names)?;
+            let (access_generation, bindings) = inputs;
             for (pin, version) in sources.iter_mut().zip(bindings) {
                 if !pin.matches(&version) {
                     return Err(Error::Conflict(
@@ -441,11 +609,11 @@ impl SessionStore {
                 policy: policy.evidence.clone(),
                 actor: policy.actor.clone(),
                 actor_user_id: policy.actor_user_id.clone(),
-                access_generation: access.access_generation,
+                access_generation,
                 sources,
             };
             next.validate()?;
-            if current.as_ref() == Some(&next) {
+            if target.current.as_ref() == Some(&next) {
                 return Ok(before);
             }
             next.status.revision = next_revision()?;
@@ -467,7 +635,7 @@ impl SessionStore {
                     authority_generation=excluded.authority_generation,actor_principal=excluded.actor_principal,
                     actor_user_id=excluded.actor_user_id,access_generation=excluded.access_generation,
                     source_pins_json=excluded.source_pins_json",
-                params![session,branch,sandbox,next.status.revision,next.policy.policy_ref,
+                params![key.session,key.branch,sandbox,next.status.revision,next.policy.policy_ref,
                     next.policy.policy_digest,next.policy.authority_ref,next.policy.authority_generation,
                     next.actor.as_str(),next.actor_user_id,next.access_generation,pins],
             ))?;
@@ -480,7 +648,7 @@ impl SessionStore {
             db(tx.execute(
                 "UPDATE agent_sandbox_grants_current SET grant_rev=?1,state='revoked'
                  WHERE session_id=?2 AND branch_id=?3 AND sandbox_id=?4",
-                params![revision, session, branch, sandbox],
+                params![revision, key.session, key.branch, sandbox],
             ))?;
             SandboxGrantStatus {
                 revision,
@@ -526,15 +694,32 @@ impl SessionStore {
         current_policy: &SandboxGrantPolicy,
         tool_ceiling: &[NamedSourceAccess],
     ) -> Result<SandboxGrantObservation> {
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction())?;
-        let observation =
-            self.sandbox_grant_preflight_in(&tx, actor, agent_ref, current_policy, tool_ceiling)?;
-        db(tx.commit())?;
-        Ok(observation)
+        let select = |c: &Connection| self.grant_selection_in(c, actor, agent_ref, current_policy);
+        let (original, scope) = self.read_agent_snapshot(|c| {
+            let selection = select(c)?;
+            let scope = (!selection.bindings.is_empty())
+                .then(|| StoreScope::load(c))
+                .transpose()?;
+            Ok((selection, scope))
+        })?;
+        let ceilings = GrantCeilings::new(current_policy, tool_ceiling, self.inner.source_limit)?;
+        let registry;
+        if let Some(scope) = scope {
+            registry = self.inner.source_drivers.reader()?;
+            let validation =
+                source_bindings::validate_retained_bindings(&registry, &original.bindings, None);
+            self.read_agent_snapshot(|c| {
+                // Fence all bindings the driver saw, not just those the tool may use.
+                if StoreScope::load(c)? != scope || select(c)? != original {
+                    return Err(Error::Conflict("Sandbox grant changed during preflight"));
+                }
+                validation
+            })?;
+        }
+        original.project(agent_ref, ceilings)
     }
 
-    /// Shared read-side boundary for a future effect admission transaction.
+    /// Shared read-side boundary for an effect admission transaction.
     /// The caller separately owns the live host policy fence.
     pub(crate) fn sandbox_grant_preflight_in(
         &self,
@@ -544,9 +729,28 @@ impl SessionStore {
         current_policy: &SandboxGrantPolicy,
         tool_ceiling: &[NamedSourceAccess],
     ) -> Result<SandboxGrantObservation> {
+        let selection = self.grant_selection_in(connection, actor, agent_ref, current_policy)?;
+        let ceilings = GrantCeilings::new(current_policy, tool_ceiling, self.inner.source_limit)?;
+        if !selection.bindings.is_empty() {
+            source_bindings::validate_retained_bindings(
+                &self.inner.source_drivers.reader()?,
+                &selection.bindings,
+                None,
+            )?;
+        }
+        selection.project(agent_ref, ceilings)
+    }
+
+    fn grant_selection_in(
+        &self,
+        connection: &Connection,
+        actor: &PrincipalId,
+        agent_ref: &str,
+        current_policy: &SandboxGrantPolicy,
+    ) -> Result<GrantSelection> {
         let (session, branch) = agent_owner::key_for_ref(connection, agent_ref)?;
         let key = AgentKey::new(&session, &branch);
-        let (sandbox, _) = open_binding_in(connection, key)?;
+        let (sandbox, sandbox_rev) = open_binding_in(connection, key)?;
         let access =
             agent_owner::authorize_permission(connection, actor, key, AgentPermission::Submit)?;
         let grant = grant_in(connection, key, &sandbox)?
@@ -562,55 +766,26 @@ impl SessionStore {
                 "Sandbox grant actor or current authority changed",
             ));
         }
-        self.inner
-            .source_limit
-            .admit(current_policy.sources.len())?;
-        let mut policy = BTreeMap::new();
-        for source in &current_policy.sources {
-            source.validate()?;
-            if policy.insert(source.name.as_str(), source).is_some() {
-                return Err(Error::Conflict("duplicate named host source ceiling"));
-            }
-        }
-        let tools = ceilings(tool_ceiling, self.inner.source_limit)?;
-        let names = grant
-            .sources
-            .iter()
-            .map(|source| source.name.clone())
-            .collect::<Vec<_>>();
-        let bindings = selected_bindings(self, connection, &sandbox, &names)?;
-        let mut sources = Vec::with_capacity(bindings.len());
-        for (pin, binding) in grant.sources.iter().zip(bindings) {
-            if !pin.matches(&binding) {
-                return Err(Error::Conflict("Sandbox grant source binding changed"));
-            }
-            let Some(policy) = policy.get(pin.name.as_str()) else {
-                continue;
-            };
-            if !policy.matches(&binding) {
-                return Err(Error::Conflict(
-                    "current host source authorization refers to another binding revision",
-                ));
-            }
-            let Some(tool) = tools.get(pin.name.as_str()) else {
-                continue;
-            };
-            let access = binding
-                .binding
-                .access
-                .intersect(pin.access)
-                .intersect(policy.access)
-                .intersect(*tool);
-            sources.push(EffectiveSourceBinding { binding, access });
-        }
-        Ok(SandboxGrantObservation {
-            agent_ref: agent_ref.to_owned(),
-            sandbox_ref: sandbox,
-            grant_revision: grant.status.revision,
-            actor: actor.clone(),
-            access_generation: access.access_generation,
-            policy: grant.policy,
-            sources,
+        let bindings = if grant.sources.is_empty() {
+            Vec::new()
+        } else {
+            let names = grant
+                .sources
+                .iter()
+                .map(|source| source.name.clone())
+                .collect::<Vec<_>>();
+            source_bindings::select_inputs_in(
+                connection,
+                &sandbox,
+                Some(&names),
+                self.inner.source_limit,
+            )?
+        };
+        Ok(GrantSelection {
+            sandbox,
+            sandbox_rev,
+            grant,
+            bindings,
         })
     }
 }
@@ -620,9 +795,32 @@ mod tests {
     use super::*;
     use crate::{AgentAdmission, AgentPermissions, SessionBinding};
     use aw_agent_core::{
-        CheckpointPolicy, SchemaSupport, SourceBinding, SourceDriverRegistry, SourceDriverSchemas,
+        CheckpointPolicy, RetainedSourceArtifact, SchemaSupport, SourceBinding,
+        SourceDriverCompatibility, SourceDriverRegistry, SourceDriverSchemas,
     };
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
+    type ApprovalChange = (crate::WeakSessionStore, &'static str, String);
+
+    struct ApprovalProbe(Arc<Mutex<Option<ApprovalChange>>>);
+
+    impl SourceDriverCompatibility for ApprovalProbe {
+        fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
+            if let Some((store, sql, id)) = self.0.lock().unwrap().take() {
+                let store = store.upgrade().unwrap();
+                let conn = store
+                    .inner
+                    .conn
+                    .try_lock()
+                    .expect("approval held Store lock");
+                assert_eq!(conn.execute(sql, [&id]).unwrap(), 1);
+            }
+            crate::source_compatibility::Fixture(()).validate_retained(artifact)
+        }
+    }
 
     struct PrivateTemp(PathBuf);
     impl Drop for PrivateTemp {
@@ -675,6 +873,7 @@ mod tests {
                 .unwrap();
         }
         let registry = SourceDriverRegistry::new();
+        let probe = Arc::new(Mutex::new(None));
         let driver = DriverKey::builtin("fixture-grant").unwrap();
         let schema = SchemaSupport::new(1, 1).unwrap();
         registry
@@ -685,7 +884,7 @@ mod tests {
                     anchor: schema,
                     recovery: schema,
                 },
-                crate::source_compatibility::Fixture(()),
+                ApprovalProbe(probe.clone()),
             )
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
@@ -846,6 +1045,31 @@ mod tests {
         assert!(store
             .sandbox_grant_preflight(&owner, &reference, &policy, &tool_rw)
             .is_err());
+        *probe.lock().unwrap() = Some((
+            store.downgrade(),
+            "UPDATE sandbox_source_bindings_current SET materialization=materialization || ':changed'
+             WHERE sandbox_id=?1 AND source_name='code'",
+            sandbox.clone(),
+        ));
+        assert!(matches!(
+            store.sandbox_grant_set(&owner, &reference, 0, Some(&policy)),
+            Err(Error::Conflict(
+                "Sandbox grant changed during source validation"
+            ))
+        ));
+        assert_eq!(
+            store.sandbox_grant_status(&owner, &reference).unwrap(),
+            no_grant
+        );
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE sandbox_source_bindings_current SET materialization=?1
+             WHERE sandbox_id=?2 AND source_name='code'",
+                params![sources[0].materialization, sandbox],
+            )
+            .unwrap();
         let first = store
             .sandbox_grant_set(&owner, &reference, 0, Some(&policy))
             .unwrap();
@@ -890,24 +1114,38 @@ mod tests {
                 .access,
             SourceAccess::ReadOnly,
         );
-        assert_eq!(
-            store
-                .sandbox_grant_preflight(
-                    &owner,
-                    &reference,
-                    &policy,
-                    &[NamedSourceAccess {
-                        name: sources[0].name.clone(),
-                        access: SourceAccess::ReadOnly,
-                    }]
-                )
-                .unwrap()
-                .sources
-                .iter()
-                .map(|source| source.access)
-                .collect::<Vec<_>>(),
-            [SourceAccess::ReadOnly],
-        );
+        let code_only = [NamedSourceAccess {
+            name: sources[0].name.clone(),
+            access: SourceAccess::ReadOnly,
+        }];
+        *probe.lock().unwrap() = Some((
+            store.downgrade(),
+            "UPDATE sandbox_source_bindings_current SET materialization=materialization || ':changed'
+             WHERE sandbox_id=?1 AND source_name='data'",
+            sandbox.clone(),
+        ));
+        assert!(matches!(
+            store.sandbox_grant_preflight(&owner, &reference, &policy, &code_only),
+            Err(Error::Conflict("Sandbox grant changed during preflight"))
+        ));
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE sandbox_source_bindings_current SET materialization=?1
+             WHERE sandbox_id=?2 AND source_name='data'",
+                params![sources[1].materialization, sandbox],
+            )
+            .unwrap();
+        let narrowed = store
+            .sandbox_grant_preflight(&owner, &reference, &policy, &code_only)
+            .unwrap();
+        assert_eq!(narrowed.grant_revision, first.revision);
+        let [source] = narrowed.sources.as_slice() else {
+            panic!("expected only the selected binding");
+        };
+        assert_eq!(source.binding.binding.name, code_only[0].name);
+        assert_eq!(source.access, SourceAccess::ReadOnly);
         narrower.evidence.authority_generation += 1;
         assert!(store
             .sandbox_grant_preflight(&owner, &reference, &narrower, &tool_rw)
@@ -966,7 +1204,8 @@ mod tests {
         let before_other = store.agent_get(&owner, &other_ref).unwrap();
         use crate::{
             event_read::tests::{assert_sandbox_changes, page},
-            EventReadAfter as After, EventReadOutcome,
+            EventHandlerAuthority, EventHandlerPoll, EventHandlerStart, EventReadAfter as After,
+            EventReadOutcome,
         };
         let subject =
             aw_tools::event_subject::EventSubject::from_resource_ref(&sandbox, "changed").unwrap();
@@ -981,6 +1220,71 @@ mod tests {
                 .unwrap(),
         )
         .next;
+        let handlers = aw_agent_core::EventHandlerRegistry::new();
+        let handler = handlers
+            .register("fixture", "sandbox", subject.as_str(), 1, ())
+            .unwrap()
+            .descriptor();
+        let authority =
+            |actor| EventHandlerAuthority::new(actor, "svc:fixture:sandbox", 1).unwrap();
+        assert!(matches!(
+            store.events_handler_activate(
+                &handler,
+                &authority(participant.clone()),
+                EventHandlerStart::Now
+            ),
+            Err(Error::Denied(_))
+        ));
+        let handler_authority = authority(owner.clone());
+        store
+            .events_handler_activate(&handler, &handler_authority, EventHandlerStart::Now)
+            .unwrap();
+        let (recipient, recipient_branch) = store
+            .create(
+                &owner,
+                "metadata recipient",
+                SessionBinding {
+                    working_directory: temp.0.join("recipient"),
+                    tool_root: temp.0.join("recipient"),
+                    ..unused_layout
+                },
+            )
+            .unwrap();
+        let recipient_ref = agent_owner::canonical_ref(
+            &store.connection().unwrap(),
+            AgentKey::new(&recipient.id, &recipient_branch.id),
+        )
+        .unwrap();
+        let viewer = |permissions| {
+            store.agent_access_set(
+                &owner,
+                &recipient.id,
+                &recipient_branch.id,
+                &participant_ref,
+                permissions,
+                store.agent_get(&owner, &recipient_ref).unwrap().rev,
+            )
+        };
+        let view = Some(AgentPermissions {
+            view: true,
+            ..Default::default()
+        });
+        let subscribe = || store.events_subscribe(&owner, subject.as_str(), &recipient_ref, true);
+        let deliver_input = || {
+            store
+                .deliver_current_event_for_test(&recipient_ref, subject.as_str(), 16)
+                .unwrap()
+        };
+        viewer(view).unwrap();
+        assert!(matches!(
+            subscribe(),
+            Err(Error::Denied(
+                "metadata Event recipient audience is not authorized"
+            ))
+        ));
+        viewer(None).unwrap();
+        assert!(subscribe().unwrap().changed);
+        viewer(view).unwrap(); // The audience can still change before any EventInput exists.
         let mut wake = store.event_wake_receiver();
         let current = store.sandbox_get(&owner, &sandbox).unwrap();
         let mut replacement = sources[0].clone();
@@ -1015,6 +1319,24 @@ mod tests {
         assert!(wake.has_changed().unwrap());
         assert_eq!(removed.rev, current.rev + 1);
         assert_eq!(removed.sources.len(), 1);
+        let EventHandlerPoll::Delivery(delivery) = store
+            .events_handler_poll(&handler, &handler_authority)
+            .unwrap()
+        else {
+            panic!("expected exact Sandbox source invalidation");
+        };
+        assert_eq!(delivery.event.subject, subject.as_str());
+        assert_eq!(
+            delivery.event.data,
+            Some(serde_json::json!({"aspect":"sources","rev":removed.rev}))
+        );
+        assert_eq!(delivery.event.actor, None);
+        assert!(
+            store
+                .events_handler_ack(&handler, &handler_authority, &delivery.receipt)
+                .unwrap()
+                .advanced
+        );
         assert!(store
             .sandbox_sources_set(&owner, &sandbox, &sources[1].name, None, removed.rev,)
             .is_err());
@@ -1029,7 +1351,28 @@ mod tests {
                 }
             )
             .is_err());
+        assert_eq!(deliver_input().accepted, 0);
+        viewer(None).unwrap();
         let reattached = set(&owner, Some(&sources[0]), removed.rev).unwrap();
+        let run = deliver_input();
+        assert_eq!(run.accepted, 1);
+        {
+            let c = store.connection().unwrap();
+            let retained: (String, Option<String>, Option<u64>, String) = c.query_row(
+                "SELECT source_scope_ref,source_actor,source_turn,data_json FROM agent_event_inputs WHERE delivery_id=?1",
+                [&run.ready_inputs[0]],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(
+                (&retained.0, retained.1, retained.2),
+                (&sandbox, None, None)
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&retained.3).unwrap(),
+                serde_json::json!({"aspect":"sources","rev":reattached.rev})
+            );
+        }
+        assert!(matches!(viewer(view), Err(Error::Denied(_))));
         assert_eq!(reattached.sources[0].binding_rev, reattached.rev);
         assert!(store
             .sandbox_grant_preflight(&participant, &reference, &policy, &tool_rw)
@@ -1160,19 +1503,22 @@ mod tests {
             no_grant
         );
 
-        // Withdrawing the Domain closes both Project and participant paths
-        // even though the stored ACL, Sandbox and actor grant are unchanged.
-        let connection = store.connection().unwrap();
-        assert_eq!(
-            connection
-                .execute(
-                    "UPDATE domains SET status='suspended' WHERE domain_id=?1",
-                    [&domain.id]
-                )
-                .unwrap(),
-            1
-        );
-        drop(connection);
+        let read_while_changing = |sql, id: &str| {
+            *probe.lock().unwrap() = Some((store.downgrade(), sql, id.to_owned()));
+            let result =
+                store.sandbox_grant_sources(&owner, &participant, &reference, changed.rev, &names);
+            assert!(probe.lock().unwrap().is_none());
+            result
+        };
+        // Withdrawing the Domain during validation closes both Project and
+        // participant paths without changing the stored ACL or grant.
+        assert!(matches!(
+            read_while_changing(
+                "UPDATE domains SET status='suspended' WHERE domain_id=?1",
+                &domain.id
+            ),
+            Err(Error::Denied(_))
+        ));
         assert!(matches!(
             store.sandbox_get(&owner, &sandbox),
             Err(Error::Denied(_))
@@ -1237,5 +1583,27 @@ mod tests {
             page(read(After::Checkpoint(start)).unwrap()).events.len(),
             3
         );
+
+        // Isolate each fence: a changed private locator at the same revision,
+        // then a changed Sandbox revision with the selected rows untouched.
+        assert!(matches!(
+            read_while_changing(
+                "UPDATE sandbox_source_bindings_current SET materialization=materialization || ':changed'
+                 WHERE sandbox_id=?1 AND source_name='code'",
+                &sandbox,
+            ),
+            Err(Error::Conflict("Sandbox changed during source approval"))
+        ));
+        assert!(matches!(
+            read_while_changing(
+                "UPDATE sandboxes_current SET rev=rev+1 WHERE sandbox_id=?1",
+                &sandbox
+            ),
+            Err(Error::Conflict("Sandbox changed during source approval"))
+        ));
+        let (current, _) = store
+            .sandbox_grant_sources(&owner, &participant, &reference, changed.rev + 1, &names)
+            .unwrap();
+        assert_eq!(current.rev, changed.rev + 1);
     }
 }

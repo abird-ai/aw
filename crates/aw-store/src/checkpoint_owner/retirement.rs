@@ -1,13 +1,15 @@
 //! Logical retirement and exact retained-anchor reconciliation.
 //! The retired row + immutable anchors own cleanup intent, not a new ledger.
 use super::{
-    row_in, snapshot_projected_in, sources_in, CheckpointLifecycle, CheckpointRow,
-    CheckpointSnapshot,
+    read_source_set_in, row_in, snapshot_projected_in, validate_retained_anchors,
+    CheckpointLifecycle, CheckpointRow, CheckpointSnapshot,
 };
 use crate::{
     agent_owner::{self, AgentKey, AgentPermission},
-    construction_receipt, db, durability, label, user_for_principal, workspace_writer, Error,
-    Result, SessionStore, SourceMutationOutcome, SourceMutationSet, StoreMode,
+    construction_receipt, db, durability, label,
+    store_scope::StoreScope,
+    user_for_principal, workspace_writer, Error, Result, SessionStore, SourceMutationOutcome,
+    SourceMutationSet, StoreMode,
 };
 use aw_agent_core::{PrincipalId, SourceSet};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -44,17 +46,13 @@ fn retained_in(c: &Connection, row: &CheckpointRow) -> Result<Option<SourceSet>>
             "checkpoint retention cleanup requires retirement",
         ));
     }
-    let exists: bool = db(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM checkpoint_sources WHERE checkpoint_id=?1)",
-        [&row.snapshot.id],
-        |r| r.get(0),
-    ))?;
-    if !exists {
+    let set = read_source_set_in(c, &row.snapshot.id, row.snapshot.source_coverage)?;
+    if set.anchors.is_empty() {
+        // History-only or already settled. Coverage stays as captured.
         return Ok(None);
     }
-    Ok(Some(
-        sources_in(c, &row.snapshot.id, row.snapshot.source_coverage)?.0,
-    ))
+    set.validate()?;
+    Ok(Some(set))
 }
 
 fn require_unshared_in(c: &Connection, checkpoint: &str) -> Result<()> {
@@ -82,7 +80,6 @@ fn require_unshared_in(c: &Connection, checkpoint: &str) -> Result<()> {
 
 fn cleanup_inputs_in(
     c: &Connection,
-    store: &SessionStore,
     actor: &PrincipalId,
     checkpoint: &str,
     scope: Option<(&str, u64)>,
@@ -97,13 +94,6 @@ fn cleanup_inputs_in(
     let writer = require_writer(c, &row, scope.map(|(_, epoch)| epoch))?;
     construction_receipt::require_no_unresolved_restore_in(c, checkpoint)?;
     require_unshared_in(c, checkpoint)?;
-    let registry = store.inner.source_drivers.reader()?;
-    for anchor in &set.anchors {
-        registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
-            checkpoint,
-            anchor,
-        })?;
-    }
     Ok(Some((set, writer)))
 }
 
@@ -112,15 +102,17 @@ pub(crate) fn check_retired_hazards_in(
     driver: &aw_agent_core::DriverKey,
     hazards: &mut crate::source_barrier::RetainedHazards,
 ) -> Result<()> {
-    let mut query = db(c.prepare(
+    let mut query = db(c.prepare_cached(
         "SELECT checkpoint_id FROM checkpoints WHERE lifecycle='retired'
          AND EXISTS(SELECT 1 FROM checkpoint_sources s WHERE s.checkpoint_id=checkpoints.checkpoint_id)",
     ))?;
     let mut rows = db(query.query([]))?;
     while let Some(row) = db(rows.next())? {
-        let checkpoint: String = db(row.get(0))?;
-        hazards.check(c, &cleanup_id(&checkpoint), || {
-            let Some(set) = retained_in(c, &row_in(c, &checkpoint)?)? else {
+        let checkpoint = db(row.get_ref(0))?
+            .as_str()
+            .map_err(|_| Error::Storage("invalid retired checkpoint ID"))?;
+        hazards.check(c, &cleanup_id(checkpoint), || {
+            let Some(set) = retained_in(c, &row_in(c, checkpoint)?)? else {
                 return Ok(None);
             };
             if set.anchors.iter().any(|a| &a.driver == driver) {
@@ -444,8 +436,23 @@ impl SessionStore {
                 "retention cleanup requires the exclusive Store owner",
             ));
         }
-        let inputs =
-            self.read_agent_snapshot(|c| cleanup_inputs_in(c, self, actor, checkpoint, scope))?;
+        let inputs = self.read_agent_snapshot(|c| {
+            let Some((set, writer)) = cleanup_inputs_in(c, actor, checkpoint, scope)? else {
+                return Ok(None);
+            };
+            Ok(Some(RetentionInputs {
+                store_scope: StoreScope::load(c)?,
+                set,
+                writer,
+            }))
+        })?;
+        if let Some(inputs) = &inputs {
+            validate_retained_anchors(
+                &self.inner.source_drivers.reader()?,
+                checkpoint,
+                &inputs.set.anchors,
+            )?;
+        }
         Ok(CheckpointRetention {
             store: self,
             actor,
@@ -462,7 +469,13 @@ pub struct CheckpointRetention<'a> {
     actor: &'a PrincipalId,
     checkpoint: &'a str,
     scope: Option<(&'a str, u64)>,
-    inputs: Option<(SourceSet, workspace_writer::WorkspaceWriterInfo)>,
+    inputs: Option<RetentionInputs>,
+}
+
+struct RetentionInputs {
+    store_scope: StoreScope,
+    set: SourceSet,
+    writer: workspace_writer::WorkspaceWriterInfo,
 }
 
 impl CheckpointRetention<'_> {
@@ -480,16 +493,29 @@ impl CheckpointRetention<'_> {
             scope,
             inputs,
         } = self;
-        let Some((set, writer)) = inputs else {
+        let Some(RetentionInputs {
+            store_scope,
+            set,
+            writer,
+        }) = inputs
+        else {
             return Ok(());
         };
         let fence = authorize(store, &set)?;
+        // The reader excludes replacement through the claim; application
+        // compatibility code runs before taking the Store lock.
+        let registry = store.inner.source_drivers.reader()?;
+        validate_retained_anchors(&registry, checkpoint, &set.anchors)?;
         let prepare_id = cleanup_id(checkpoint);
         let barrier = {
             let mut connection = store.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let Some((current, current_writer)) =
-                cleanup_inputs_in(&tx, store, actor, checkpoint, scope)?
+            if StoreScope::load(&tx)? != store_scope {
+                return Err(Error::Conflict(
+                    "Store generation changed before checkpoint retention cleanup",
+                ));
+            }
+            let Some((current, current_writer)) = cleanup_inputs_in(&tx, actor, checkpoint, scope)?
             else {
                 return Ok(());
             };
@@ -503,6 +529,7 @@ impl CheckpointRetention<'_> {
             db(tx.commit())?;
             barrier
         };
+        drop(registry);
         if let Err(error) = reconcile(&set, &fence) {
             barrier.settle(SourceMutationOutcome::Unknown)?;
             return Err(error);

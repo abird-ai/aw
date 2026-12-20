@@ -3,7 +3,9 @@
 //! publish external effects.
 
 use super::*;
-use crate::checkpoint_owner::{publish_in, snapshot_in, CheckpointSnapshot, Publication};
+use crate::checkpoint_owner::{
+    publish_in, snapshot_in, validate_retained_anchors, CheckpointSnapshot, Publication,
+};
 use aw_agent_core::{
     ExternalEvidence, RecoveryInspection, SourceAnchor, SourcePublicationFence,
     SourcePublicationProof, SourceSet,
@@ -65,13 +67,7 @@ impl InspectedCheckpointCapture<'_> {
         let result = (|| {
             let capture = &self.capture;
             let boundary = capture.boundary();
-            let registry = {
-                let mut connection = capture.store.connection()?;
-                let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-                let registry = capture.require_current_in(&tx)?;
-                db(tx.rollback())?;
-                registry
-            };
+            let registry = capture.current_registry()?;
             let proofs = verify(
                 &registry,
                 &boundary.bindings,
@@ -79,6 +75,10 @@ impl InspectedCheckpointCapture<'_> {
                 &self.sources,
                 &self.evidence,
             )?;
+            capture.require_current()?;
+            let validation = capture.validate_current_sources(&registry).and_then(|()| {
+                validate_retained_anchors(&registry, capture.checkpoint_id(), &self.sources.anchors)
+            });
             construction_receipt::publish_sources(
                 capture.store,
                 &capture.actor,
@@ -87,10 +87,10 @@ impl InspectedCheckpointCapture<'_> {
                 &self.evidence,
                 proofs,
                 |tx| {
-                    capture.require_current_boundary_in(tx, &registry)?;
+                    capture.require_current_boundary_in(tx)?;
+                    validation?;
                     publish_in(
                         tx,
-                        &registry,
                         capture.store.inner.source_limit,
                         Publication {
                             actor: &capture.actor,
@@ -120,10 +120,9 @@ impl InspectedCheckpointCapture<'_> {
 }
 
 fn require_inspection_authority_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     actor: &PrincipalId,
     receipt: &ConstructionPreparation,
-    registry: &SourceDriverRegistryReader,
 ) -> Result<()> {
     receipt.require_actor(tx, actor)?;
     let boundary = receipt.capture_boundary.as_ref().ok_or(Error::Conflict(
@@ -140,18 +139,24 @@ fn require_inspection_authority_in(
     if agent_owner::canonical_ref(tx, receipt.origin())? != boundary.agent_ref {
         return Err(Error::Conflict("capture origin identity changed"));
     }
-    boundary.validate(sources)?;
-    receipt.require_compatible(registry, None)
+    boundary.validate(sources)
 }
 
 impl<'a> PreparedCheckpointCapture<'a> {
-    fn inspection_registry(&self) -> Result<SourceDriverRegistryReader> {
+    fn require_inspectable(&self) -> Result<()> {
         let mut connection = self.store.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let tx = db(connection.transaction())?;
         self.require_receipt_in(&tx)?;
+        require_inspection_authority_in(&tx, &self.actor, &self.receipt)?;
+        db(tx.commit())
+    }
+
+    fn inspection_registry(&self) -> Result<SourceDriverRegistryReader> {
+        self.require_inspectable()?;
         let registry = self.store.inner.source_drivers.reader()?;
-        require_inspection_authority_in(&tx, &self.actor, &self.receipt, &registry)?;
-        db(tx.commit())?;
+        let validation = self.receipt.require_compatible(&registry, None);
+        self.require_inspectable()?;
+        validation?;
         Ok(registry)
     }
 
@@ -195,7 +200,9 @@ impl<'a> PreparedCheckpointCapture<'a> {
         let result = (|| {
             let registry = self.inspection_registry()?;
             let boundary = self.boundary();
-            let inspections = inspect(&registry, &boundary.bindings, self.sources())?;
+            let inspections = inspect(&registry, &boundary.bindings, self.sources());
+            self.require_inspectable()?;
+            let inspections = inspections?;
             if inspections.len() != boundary.bindings.len() {
                 return Err(Error::Conflict(
                     "inspection must account for the complete source set",
@@ -221,10 +228,6 @@ impl<'a> PreparedCheckpointCapture<'a> {
                         "inspected anchor differs from the selected binding",
                     ));
                 }
-                registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
-                    checkpoint: self.checkpoint_id(),
-                    anchor: &anchor,
-                })?;
                 anchors.push(anchor);
                 evidence.push(proof);
             }
@@ -233,15 +236,14 @@ impl<'a> PreparedCheckpointCapture<'a> {
                 anchors,
             };
             sources.validate()?;
-            // Recheck current receipt, barrier and disclosure after calling
-            // external code, without relying on the previous SQLite read.
-            let registry = self.inspection_registry()?;
-            for anchor in &sources.anchors {
-                registry.validate_retained(aw_agent_core::RetainedSourceArtifact::Anchor {
-                    checkpoint: self.checkpoint_id(),
-                    anchor,
-                })?;
-            }
+            let validation = self
+                .receipt
+                .require_compatible(&registry, None)
+                .and_then(|()| {
+                    validate_retained_anchors(&registry, self.checkpoint_id(), &sources.anchors)
+                });
+            self.require_inspectable()?;
+            validation?;
             Ok((sources, evidence))
         })();
         match result {
@@ -283,6 +285,36 @@ fn recovery_receipt_in(
         }
     }
     Ok(receipt)
+}
+
+fn require_recoverable_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    receipt: &ConstructionPreparation,
+) -> Result<u64> {
+    require_inspection_authority_in(connection, actor, receipt)?;
+    let published: bool = db(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE checkpoint_id=?1
+            OR (created_by=?2 AND request_id=?3))",
+        params![
+            receipt.candidate.prepare_id(),
+            receipt.creator,
+            receipt.request_id
+        ],
+        |row| row.get(0),
+    ))?;
+    if published {
+        return Err(Error::Conflict(
+            "checkpoint recovery already has a published resource",
+        ));
+    }
+    Ok(
+        crate::workspace_writer::require_workspace_writer_for_session(
+            connection,
+            receipt.origin().session,
+        )?
+        .writer_epoch,
+    )
 }
 
 impl SessionStore {
@@ -412,48 +444,46 @@ impl SessionStore {
                 "checkpoint recovery requires the exclusive Store owner",
             ));
         }
-        {
-            let mut connection = self.connection()?;
-            let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let receipt = recovery_receipt_in(&tx, actor, request_id, request)?;
-            if construction_receipt::is_reconciled_in(&tx, &receipt)? {
+        let Some((receipt, writer_epoch, scope)) = self.read_agent_snapshot(|c| {
+            let receipt = recovery_receipt_in(c, actor, request_id, request)?;
+            if construction_receipt::is_reconciled_in(c, &receipt)? {
                 return Ok(None);
             }
-            let registry = self.inner.source_drivers.reader()?;
-            require_inspection_authority_in(&tx, actor, &receipt, &registry)?;
-            let checkpoint = receipt.candidate.prepare_id();
-            let published: bool = db(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE checkpoint_id=?1
-                    OR (created_by=?2 AND request_id=?3))",
-                params![checkpoint, receipt.creator, request_id],
-                |row| row.get(0),
-            ))?;
-            if published {
-                return Err(Error::Conflict(
-                    "checkpoint recovery already has a published resource",
-                ));
-            }
-            let set = receipt
-                .capture_boundary
-                .as_ref()
-                .ok_or(Error::Conflict(
-                    "capture receipt has no exact recovery boundary",
-                ))?
-                .mutation_set()?;
-            let writer_epoch = crate::workspace_writer::require_workspace_writer_for_session(
-                &tx,
-                receipt.origin().session,
-            )?
-            .writer_epoch;
-            let barrier = self.recover_source_mutation_barrier_in(&tx, &set, checkpoint)?;
-            db(tx.commit())?;
-            Ok(Some(PreparedCheckpointCapture {
-                store: self,
-                actor: actor.clone(),
-                receipt,
-                writer_epoch,
-                barrier,
-            }))
+            let writer = require_recoverable_in(c, actor, &receipt)?;
+            Ok(Some((receipt, writer, StoreScope::load(c)?)))
+        })?
+        else {
+            return Ok(None);
+        };
+        let set = receipt
+            .capture_boundary
+            .as_ref()
+            .ok_or(Error::Conflict(
+                "capture receipt has no exact recovery boundary",
+            ))?
+            .mutation_set()?;
+        let registry = self.inner.source_drivers.reader()?;
+        let validation = receipt.require_compatible(&registry, None);
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if StoreScope::load(&tx)? != scope
+            || recovery_receipt_in(&tx, actor, request_id, request)? != receipt
+            || require_recoverable_in(&tx, actor, &receipt)? != writer_epoch
+        {
+            return Err(Error::Conflict(
+                "checkpoint recovery changed during validation",
+            ));
         }
+        validation?;
+        let barrier =
+            self.recover_source_mutation_barrier_in(&tx, &set, receipt.candidate.prepare_id())?;
+        db(tx.commit())?;
+        Ok(Some(PreparedCheckpointCapture {
+            store: self,
+            actor: actor.clone(),
+            receipt,
+            writer_epoch,
+            barrier,
+        }))
     }
 }

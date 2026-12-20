@@ -509,9 +509,9 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
-/// Atomically move one already-created private file to a new name without ever
-/// replacing an existing destination. Both paths must name entries in the same
-/// filesystem; callers own file and parent durability barriers around this step.
+/// Atomically move a private file or directory without replacing an existing
+/// destination. Both paths must be on the same filesystem; callers own the
+/// durability barriers around this step.
 pub fn publish_private_new(from: &Path, to: &Path) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
@@ -521,11 +521,11 @@ pub fn publish_private_new(from: &Path, to: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: both C strings are NUL-terminated, AT_FDCWD selects the
-        // supplied absolute/relative pathnames, and RENAME_NOREPLACE prevents
-        // replacement of any pre-existing destination entry.
+        // Use the Linux syscall: statically linked musl need not export renameat2.
+        // SAFETY: both C strings are NUL-terminated and used only for the call.
         let status = unsafe {
-            libc::renameat2(
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 from.as_ptr(),
                 libc::AT_FDCWD,

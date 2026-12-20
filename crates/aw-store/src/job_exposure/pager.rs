@@ -22,8 +22,8 @@ pub use turn_timeline::{
 };
 
 use super::{
-    entity_key, latest, provenance_from_ref, root_ref, validate_generation, validate_ref,
-    FiniteExposure, FiniteExposureState, Payload, RootRange, ENTITY, PUBLISHED, RESERVED,
+    latest, original_exposure, root_ref, validate_generation, validate_ref, FiniteExposure,
+    FiniteExposureState, RootRange, ENTITY, PUBLISHED, RESERVED,
 };
 use crate::{
     db,
@@ -209,47 +209,9 @@ pub(crate) fn original_publication(
                 && row.project_handle == binding.project_handle
         })
         .ok_or(UNAVAILABLE)?;
-    let original = provenance_from_ref(canonical_ref, initiating_actor)?;
-    let (reserved, published, seq): (String, String, u64) = db(tx
-        .query_row(
-            "SELECT r.payload_json,p.payload_json,p.seq FROM commit_log r JOIN commit_log p
-               ON p.entity_type=r.entity_type AND p.entity_id=r.entity_id AND p.seq>r.seq
-             WHERE r.seq=?1 AND r.entity_type=?2 AND r.entity_id=?3 AND r.kind=?4
-               AND p.kind=?5 AND r.actor=?6 AND p.actor=r.actor
-               AND r.store_id=(SELECT value FROM store_meta WHERE key='store_id')
-               AND p.store_id=r.store_id
-               AND r.seq=(SELECT seq FROM commit_log WHERE entity_type=r.entity_type
-                          AND entity_id=r.entity_id ORDER BY seq LIMIT 1)
-               AND p.seq=(SELECT seq FROM commit_log WHERE entity_type=r.entity_type
-                          AND entity_id=r.entity_id AND seq>r.seq ORDER BY seq LIMIT 1)",
-            params![
-                root.position,
-                ENTITY,
-                entity_key(generation, canonical_ref),
-                RESERVED,
-                PUBLISHED,
-                initiating_actor
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional())?
-    .ok_or(UNAVAILABLE)?;
-    for (encoded, reservation) in [(reserved, None), (published, Some(root.position))] {
-        let fact: Payload = crate::decode(&encoded)?;
-        if fact.reservation_position != reservation
-            || fact.provenance.as_ref() != Some(&original)
-            || fact.generation != root.generation
-            || fact.canonical_ref != root.canonical_ref
-            || fact.domain_handle != root.domain_handle
-            || fact.identity_handle != root.identity_handle
-            || fact.project_handle != root.project_handle
-            || fact.session_id != root.session_id
-            || fact.branch_id != root.branch_id
-            || fact.writer_epoch != root.writer_epoch
-        {
-            return Err(UNAVAILABLE);
-        }
-    }
+    let seq = original_exposure(tx, &root, initiating_actor)?
+        .explicit_publication
+        .ok_or(UNAVAILABLE)?;
     Ok((root, seq))
 }
 

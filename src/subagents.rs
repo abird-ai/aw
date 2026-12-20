@@ -1985,13 +1985,20 @@ impl Service {
         if child_tool_mode == ToolMode::Off {
             return Ok(None);
         }
-        let scope = ctx.scope.as_ref().ok_or(Error::Denied(
-            "tool-enabled subagents require a durable parent Session/branch",
+        ctx.check_cancellation()?;
+        let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
+            "managed worktree requires a bound parent Agent",
         ))?;
-        let parent = inner.store.session(&ctx.actor, &scope.session_id)?;
+        let parent = inner.store.session(&ctx.actor, owner.session_id())?;
         let git = inner.git.as_ref().ok_or(Error::Denied(
             "tool-enabled subagents require a trusted Git executable",
         ))?;
+        let _layout = inner.store.hold_subagent_parent_layout(
+            &ctx.actor,
+            owner,
+            ctx.turn_id,
+            &parent.binding.tool_root,
+        )?;
         let repo =
             aw_git::Repository::discover(git, &parent.binding.tool_root).map_err(|error| {
                 Error::Config(format!("cannot prepare isolated child worktree: {error}"))
@@ -2019,7 +2026,7 @@ impl Service {
         if let Some(lineage) = &self.lineage {
             let parent_execution = inner
                 .store
-                .subagent_execution_binding_for_child_session(&ctx.actor, &scope.session_id)?
+                .subagent_execution_binding_for_child_session(&ctx.actor, owner.session_id())?
                 .ok_or(Error::Denied(
                     "recursive tool-enabled delegation requires the direct parent managed binding",
                 ))?;
@@ -2038,13 +2045,14 @@ impl Service {
                 "top-level parent repository cannot already be an aw managed subagent worktree",
             ));
         }
+        ctx.check_cancellation()?;
         let binding_id = aw_store::new_subagent_execution_binding_id()?;
         let execution_root = managed_parent.join(&binding_id);
         inner.store.plan_subagent_execution_binding(
             &ctx.actor,
             &binding_id,
-            &scope.session_id,
-            &scope.branch_id,
+            owner.session_id(),
+            owner.branch_id(),
             ctx.turn_id,
             delegation_root_id,
             delegation_allocation_id,
@@ -2055,8 +2063,12 @@ impl Service {
         )?;
         match repo.create_managed_worktree(&execution_root, &base_revision) {
             Ok(worktree) => {
-                let actual = worktree.path.canonicalize().map_err(Error::Io)?;
-                if actual != execution_root || worktree.head.as_deref() != Some(&base_revision) {
+                if !worktree
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|actual| actual == execution_root)
+                    || worktree.head.as_deref() != Some(&base_revision)
+                {
                     let _ = inner.store.mark_subagent_execution_unknown(
                         &ctx.actor,
                         &binding_id,

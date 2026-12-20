@@ -310,9 +310,13 @@ pub fn new_subagent_execution_binding_id() -> Result<String> {
 }
 
 fn path_bytes(path: &Path) -> Result<Vec<u8>> {
-    if !path.is_absolute() {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
         return Err(Error::Config(
-            "subagent execution paths must be absolute".into(),
+            "subagent execution paths must be absolute without '..'".into(),
         ));
     }
     let bytes = aw_platform::os_str_bytes(path.as_os_str())
@@ -333,6 +337,104 @@ fn path_from_bytes(bytes: Vec<u8>) -> Result<PathBuf> {
     Ok(PathBuf::from(
         aw_platform::os_string_from_bytes(bytes).map_err(Error::Io)?,
     ))
+}
+
+fn require_clear_worktrees(
+    mut rows: rusqlite::Rows<'_>,
+    conflicts: impl Fn(&Path) -> bool,
+) -> Result<()> {
+    while let Some(row) = db(rows.next())? {
+        let checkout = path_from_bytes(db(row.get(0))?)?;
+        if conflicts(&checkout) {
+            return Err(Error::Conflict("managed worktree is reserved"));
+        }
+    }
+    Ok(())
+}
+
+/// Only publication hands a ready checkout to ordinary Sandbox admission.
+/// An unknown outcome keeps the original creation or cleanup reservation.
+pub(crate) fn require_unreserved_worktree_in(
+    c: &rusqlite::Connection,
+    root: &Path,
+    cwd: &Path,
+) -> Result<()> {
+    let mut query = db(c.prepare_cached(
+        "SELECT execution_root FROM subagent_execution_bindings
+         WHERE state IN ('planned','ready','cleanup_planned','unknown')",
+    ))?;
+    let rows = db(query.query([]))?;
+    require_clear_worktrees(rows, |path| root.starts_with(path) || cwd.starts_with(path))
+}
+
+/// Binding admits ambient use, but Git still owns the entire checkout
+/// until removal. A new source must not materialize under that owner.
+pub(crate) fn require_outside_bound_worktrees_in(
+    c: &rusqlite::Connection,
+    root: &str,
+    cwd: &str,
+) -> Result<()> {
+    let mut query = db(c.prepare_cached(
+        "SELECT execution_root FROM subagent_execution_bindings WHERE state='bound'",
+    ))?;
+    let rows = db(query.query([]))?;
+    let (root, cwd) = (Path::new(root), Path::new(cwd));
+    require_clear_worktrees(rows, |path| root.starts_with(path) || cwd.starts_with(path))
+}
+
+/// Git changes the entire checkout. Even a bound checkout with both
+/// Session paths in subdirectories must not overlap another checkout.
+fn require_worktree_change_in(
+    c: &rusqlite::Connection,
+    root: &Path,
+    current: Option<&SubagentExecutionBindingInfo>,
+) -> Result<()> {
+    let mut query = db(c.prepare_cached(
+        "SELECT execution_root FROM subagent_execution_bindings
+         WHERE state<>'removed' AND id IS NOT ?1",
+    ))?;
+    let rows = db(query.query([current.map(|binding| binding.id.as_str())]))?;
+    require_clear_worktrees(rows, |other| {
+        root.starts_with(other) || other.starts_with(root)
+    })?;
+    crate::sandbox_owner::require_worktree_layout_in(
+        c,
+        root,
+        current.and_then(|binding| binding.child_session_id.as_deref()),
+    )
+}
+
+fn managed_relative<'a>(path: &'a Path, repo: &Path) -> Result<&'a Path> {
+    path.strip_prefix(repo)
+        .ok()
+        .filter(|suffix| {
+            !suffix
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        })
+        .ok_or(Error::Denied(
+            "parent paths must stay inside the managed Git repository",
+        ))
+}
+
+/// Constructed only after checking the exact parent Turn and allocation.
+pub(crate) struct ReadyWorktree(String);
+
+impl ReadyWorktree {
+    pub(crate) fn bind_in(self, c: &rusqlite::Connection, child: &str) -> Result<()> {
+        let changed = db(c.execute(
+            "UPDATE subagent_execution_bindings
+             SET state='bound',child_session_id=?1,bound_at=?2,error=NULL
+             WHERE id=?3 AND state='ready' AND child_session_id IS NULL",
+            params![child, now(), self.0],
+        ))?;
+        if changed != 1 {
+            return Err(Error::Conflict(
+                "managed child execution binding was consumed concurrently",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn validate_revision(value: &str) -> Result<()> {
@@ -824,6 +926,37 @@ pub(crate) fn delegation_allocation_row(
         settled_at: value.16,
         error: value.17,
     })
+}
+
+// Planning requires an unused reservation. Publication must consume
+// exactly the checkout linked by that plan, never a model-only fallback.
+fn reserved_child_in(
+    c: &rusqlite::Connection,
+    parent: crate::agent_owner::AgentKey<'_>,
+    turn: u64,
+    root_id: &str,
+    allocation_id: &str,
+    execution_binding_id: Option<&str>,
+) -> Result<(DelegationRootInfo, DelegationChildAllocationInfo)> {
+    let root = delegation_root_row(c, root_id)?;
+    let allocation = delegation_allocation_row(c, allocation_id)?;
+    if root.state != "active"
+        || now() >= root.deadline_at
+        || allocation.root_id != root_id
+        || allocation.parent_session_id != parent.session
+        || allocation.parent_branch_id != parent.branch
+        || allocation.parent_turn_id != turn
+        || allocation.depth == 0
+        || allocation.depth > root.limits.max_depth
+        || allocation.state != "reserved"
+        || allocation.child_session_id.is_some()
+        || allocation.execution_binding_id.as_deref() != execution_binding_id
+    {
+        return Err(Error::Conflict(
+            "child does not match its live delegation reservation",
+        ));
+    }
+    Ok((root, allocation))
 }
 
 pub(crate) fn require_active_parent_turn(
@@ -1897,6 +2030,25 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Pin the original ambient parent before Git discovery through creation.
+    /// Planning and child publication recheck admission; this is not a writer lease.
+    pub fn hold_subagent_parent_layout(
+        &self,
+        actor: &PrincipalId,
+        parent: &aw_agent_core::AgentExecutionBinding,
+        turn: u64,
+        tool_root: &Path,
+    ) -> Result<crate::SandboxLayoutUse> {
+        let key = crate::agent_owner::AgentKey::new(parent.session_id(), parent.branch_id());
+        self.hold_ambient_sandbox_layout(key, tool_root, |tx| {
+            if crate::agent_owner::canonical_ref(tx, key)? != parent.canonical_ref() {
+                return Err(Error::Denied("managed worktree parent Agent changed"));
+            }
+            require_active_parent_turn(tx, actor, key.session, key.branch, turn).map(drop)
+        })
+        .map(|(pin, ())| pin)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn plan_subagent_execution_binding(
         &self,
@@ -1921,7 +2073,9 @@ impl SessionStore {
         validate_revision(base_revision)?;
         let parent_repo_bytes = path_bytes(parent_repo_root)?;
         let execution_bytes = path_bytes(execution_root)?;
-        if parent_repo_root == execution_root || execution_root.starts_with(parent_repo_root) {
+        if parent_repo_root.starts_with(execution_root)
+            || execution_root.starts_with(parent_repo_root)
+        {
             return Err(Error::Denied(
                 "managed child worktree must be outside the parent repository root",
             ));
@@ -1931,25 +2085,19 @@ impl SessionStore {
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (parent, branch) =
             require_active_parent_turn(&tx, actor, parent_session, parent_branch, parent_turn_id)?;
-        let allocation = delegation_allocation_row(&tx, delegation_allocation_id)?;
-        if allocation.root_id != delegation_root_id
-            || allocation.parent_session_id != parent_session
-            || allocation.parent_branch_id != branch.id
-            || allocation.parent_turn_id != parent_turn_id
-            || allocation.state != "reserved"
-            || allocation.child_session_id.is_some()
-        {
-            return Err(Error::Conflict(
-                "managed worktree does not match the reserved delegation allocation",
-            ));
-        }
-        for path in [&parent.binding.working_directory, &parent.binding.tool_root] {
-            if !path.is_absolute() || path.strip_prefix(parent_repo_root).is_err() {
-                return Err(Error::Denied(
-                    "parent working/tool roots must be inside the managed Git repository",
-                ));
-            }
-        }
+        let parent_agent = crate::agent_owner::AgentKey::new(parent_session, &branch.id);
+        crate::sandbox_owner::layout_use::require_ambient_admission_in(&tx, parent_agent)?;
+        reserved_child_in(
+            &tx,
+            parent_agent,
+            parent_turn_id,
+            delegation_root_id,
+            delegation_allocation_id,
+            None,
+        )?;
+        managed_relative(&parent.binding.working_directory, parent_repo_root)?;
+        managed_relative(&parent.binding.tool_root, parent_repo_root)?;
+        require_worktree_change_in(&tx, execution_root, None)?;
         let user = ensure_user_for_principal(&tx, actor)?;
         let created = now();
         db(tx.execute(
@@ -2166,18 +2314,25 @@ impl SessionStore {
             ));
         }
         if let Some(child_session) = info.child_session_id.as_deref() {
-            let live: bool = db(tx.query_row(
+            // Recursive checkouts are siblings on disk, but their cleanup
+            // still discovers Git through this direct parent's checkout.
+            let needed: bool = db(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM subagent_sessions
                   WHERE child_session_id=?1 AND state IN ('admitted','running'))
                  OR EXISTS(SELECT 1 FROM agent_state_current
-                  WHERE session_id=?1 AND lifecycle<>'closed')",
+                  WHERE session_id=?1 AND lifecycle<>'closed')
+                 OR EXISTS(SELECT 1 FROM subagent_execution_bindings
+                  WHERE parent_session_id=?1 AND state<>'removed')",
                 [child_session],
                 |r| r.get(0),
             ))?;
-            if live {
-                return Err(Error::Conflict("cannot clean a running subagent worktree"));
+            if needed {
+                return Err(Error::Conflict(
+                    "managed worktree still needed by a live Agent or descendant checkout",
+                ));
             }
         }
+        require_worktree_change_in(&tx, &info.execution_root, Some(&info))?;
         let changed = db(tx.execute(
             "UPDATE subagent_execution_bindings
              SET state='cleanup_planned',cleanup_started_at=?1,error=NULL
@@ -2476,8 +2631,15 @@ impl SessionStore {
                 ));
             }
         }
-        let root = delegation_root_row(&tx, delegation_root_id)?;
-        let allocation = delegation_allocation_row(&tx, delegation_allocation_id)?;
+        let parent_agent = crate::agent_owner::AgentKey::new(parent_session, &branch.id);
+        let (root, allocation) = reserved_child_in(
+            &tx,
+            parent_agent,
+            parent_turn_id,
+            delegation_root_id,
+            delegation_allocation_id,
+            execution_binding_id,
+        )?;
         if identity_authority == ChildIdentityAuthority::ParticipantSubmit
             && root.child_routing_revision_id.is_some()
         {
@@ -2485,21 +2647,8 @@ impl SessionStore {
                 "participant policy delegation cannot change provider identity through child routing",
             ));
         }
-        if root.state != "active"
-            || now() >= root.deadline_at
-            || depth == 0
-            || depth > root.limits.max_depth
-            || allocation.root_id != delegation_root_id
-            || allocation.parent_session_id != parent_session
-            || allocation.parent_branch_id != branch.id
-            || allocation.parent_turn_id != parent_turn_id
-            || allocation.depth != depth
-            || allocation.state != "reserved"
-            || allocation.child_session_id.is_some()
-        {
-            return Err(Error::Conflict(
-                "child Session does not match its reserved delegation allocation",
-            ));
+        if allocation.depth != depth {
+            return Err(Error::Conflict("child depth differs from its reservation"));
         }
         if depth == 1 {
             if allocation.parent_allocation_id.is_some()
@@ -2640,19 +2789,23 @@ impl SessionStore {
         };
         let user = ensure_user_for_principal(&tx, actor)?;
         let target = resources::session_target_in(&tx, parent_session)?;
-        let binding = if tool_mode == "off" {
+        let (binding, worktree) = if tool_mode == "off" {
             if execution_binding_id.is_some() {
                 return Err(Error::Denied(
                     "model-only child cannot consume a managed execution binding",
                 ));
             }
-            SessionBinding {
-                profile_hint: identity.account_id.clone(),
-                model_hint: identity.model.clone(),
-                destination_fingerprint: child_destination_fingerprint.clone(),
-                ..parent.binding.clone()
-            }
+            (
+                SessionBinding {
+                    profile_hint: identity.account_id.clone(),
+                    model_hint: identity.model.clone(),
+                    destination_fingerprint: child_destination_fingerprint.clone(),
+                    ..parent.binding.clone()
+                },
+                None,
+            )
         } else {
+            crate::sandbox_owner::layout_use::require_ambient_admission_in(&tx, parent_agent)?;
             let binding_id = execution_binding_id.ok_or(Error::Denied(
                 "tool-enabled child requires a ready managed execution binding",
             ))?;
@@ -2670,26 +2823,26 @@ impl SessionStore {
                     "managed child execution binding does not match this exact parent turn",
                 ));
             }
-            let cwd_relative = parent
-                .binding
-                .working_directory
-                .strip_prefix(&execution.parent_repo_root)
-                .map_err(|_| Error::Denied("parent cwd moved outside managed repository"))?;
-            let tool_relative = parent
-                .binding
-                .tool_root
-                .strip_prefix(&execution.parent_repo_root)
-                .map_err(|_| Error::Denied("parent tool root moved outside managed repository"))?;
-            SessionBinding {
-                working_directory: execution.execution_root.join(cwd_relative),
-                tool_root: execution.execution_root.join(tool_relative),
-                profile_hint: identity.account_id.clone(),
-                model_hint: identity.model.clone(),
-                system_prompt: parent.binding.system_prompt.clone(),
-                destination_fingerprint: child_destination_fingerprint.clone(),
-            }
+            // A ready intent can predate layout exclusion.
+            require_worktree_change_in(&tx, &execution.execution_root, Some(&execution))?;
+            let cwd_relative = managed_relative(
+                &parent.binding.working_directory,
+                &execution.parent_repo_root,
+            )?;
+            let tool_relative =
+                managed_relative(&parent.binding.tool_root, &execution.parent_repo_root)?;
+            (
+                SessionBinding {
+                    working_directory: execution.execution_root.join(cwd_relative),
+                    tool_root: execution.execution_root.join(tool_relative),
+                    profile_hint: identity.account_id.clone(),
+                    model_hint: identity.model.clone(),
+                    system_prompt: parent.binding.system_prompt.clone(),
+                    destination_fingerprint: child_destination_fingerprint.clone(),
+                },
+                Some(ReadyWorktree(execution.id)),
+            )
         };
-        let parent_agent = crate::agent_owner::AgentKey::new(parent_session, &branch.id);
         let harness = selection
             .harness_revision
             .map(|revision| {
@@ -2707,6 +2860,7 @@ impl SessionStore {
             resources::AgentAllocation {
                 ids: resources::mint_session_candidate_ids()?,
                 harness,
+                worktree,
             },
             None,
         )?;
@@ -2719,19 +2873,6 @@ impl SessionStore {
                 &child_branch.id,
                 crate::AgentHistoryForkAccess::Inherit,
             )?;
-        }
-        if let Some(binding_id) = execution_binding_id {
-            let changed = db(tx.execute(
-                "UPDATE subagent_execution_bindings
-                 SET state='bound',child_session_id=?1,bound_at=?2,error=NULL
-                 WHERE id=?3 AND state='ready' AND child_session_id IS NULL",
-                params![child.id, now(), binding_id],
-            ))?;
-            if changed != 1 {
-                return Err(Error::Conflict(
-                    "managed child execution binding was consumed concurrently",
-                ));
-            }
         }
         let allocation_bound = db(tx.execute(
             "UPDATE delegation_child_allocations

@@ -1125,6 +1125,13 @@ fn domain_handle(reference: &str) -> Result<&str> {
     Ok(id)
 }
 
+fn require_domain_metadata_in(c: &Connection, actor: &PrincipalId, id: &str) -> Result<()> {
+    if !has_active_domain_membership(c, actor, id)? {
+        return Err(Error::Denied("domain unavailable or not permitted"));
+    }
+    Ok(())
+}
+
 impl SessionStore {
     /// Active Domain metadata only. Unlike domains(), never provision a user or default.
     pub fn domain_list<'a>(
@@ -1171,9 +1178,7 @@ impl SessionStore {
     ) -> Result<DomainSummary> {
         let id = domain_handle(reference)?;
         caller.into().read(self, |tx, actor| {
-            if !has_active_domain_membership(tx, actor, id)? {
-                return Err(Error::Denied("domain unavailable or not permitted"));
-            }
+            require_domain_metadata_in(tx, actor, id)?;
             Ok(DomainSummary {
                 canonical_ref: reference.to_owned(),
                 name: db(tx.query_row(
@@ -1183,6 +1188,18 @@ impl SessionStore {
                 ))?,
             })
         })
+    }
+
+    /// Recheck a captured exact Domain's visibility without reading its name.
+    pub fn require_domain_metadata_view<'a>(
+        &self,
+        caller: impl Into<MetadataCaller<'a>>,
+        reference: &str,
+    ) -> Result<()> {
+        let id = domain_handle(reference)?;
+        caller
+            .into()
+            .read(self, |tx, actor| require_domain_metadata_in(tx, actor, id))
     }
 
     pub fn domains(&self, actor: &PrincipalId) -> Result<Vec<DomainInfo>> {
@@ -1371,6 +1388,18 @@ impl SessionStore {
                 canonical_ref: reference.to_owned(),
                 name,
             })
+        })
+    }
+
+    /// Recheck an exact Project under its own authority without reading its name.
+    pub fn require_project_metadata_view<'a>(
+        &self,
+        caller: impl Into<MetadataCaller<'a>>,
+        reference: &str,
+    ) -> Result<()> {
+        let key = project::parse_project_ref(reference)?;
+        caller.into().read(self, |tx, actor| {
+            project::authorize_project(tx, actor, &key, false)
         })
     }
 
@@ -3387,11 +3416,16 @@ pub(crate) struct SessionCandidateIds {
 pub(crate) struct AgentAllocation {
     pub(crate) ids: SessionCandidateIds,
     pub(crate) harness: Option<crate::harness::Candidate>,
+    pub(crate) worktree: Option<crate::subagents::ReadyWorktree>,
 }
 
 impl From<SessionCandidateIds> for AgentAllocation {
     fn from(ids: SessionCandidateIds) -> Self {
-        Self { ids, harness: None }
+        Self {
+            ids,
+            harness: None,
+            worktree: None,
+        }
     }
 }
 
@@ -3440,7 +3474,11 @@ pub(crate) fn create_in_workspace_with_ids_and_sandbox_tx(
         return Err(Error::Denied("workspace unavailable or not permitted"));
     };
     let _writer = crate::workspace_writer::require_workspace_writer(c, workspace)?;
-    let AgentAllocation { ids, harness } = allocation.into();
+    let AgentAllocation {
+        ids,
+        harness,
+        worktree,
+    } = allocation.into();
     let SessionCandidateIds {
         session,
         root,
@@ -3548,6 +3586,11 @@ pub(crate) fn create_in_workspace_with_ids_and_sandbox_tx(
         Some(owner),
         serde_json::json!({"session_id":session,"branch_id":branch,"head":root,"workspace_id":workspace,"target":target}),
     )?;
+    // The child FK now exists. Consume its reservation before automatic
+    // Sandbox selection; any later failure rolls back both together.
+    if let Some(worktree) = worktree {
+        worktree.bind_in(c, &session)?;
+    }
     crate::agent_owner::created_with_initial_state(
         c,
         crate::agent_owner::AgentKey::new(&session, &branch),

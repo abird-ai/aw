@@ -139,31 +139,63 @@ fn row_in(c: &Connection, job_ref: &str) -> Result<Option<SourceJob>> {
     .transpose()
 }
 
-fn authorize_parent(
+fn source_parent_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    agent: &str,
+    turn: u64,
+) -> Result<(
+    turn_observation::ReadAuthority,
+    turn_observation::TurnMetadata,
+)> {
+    let authority = turn_observation::authorize_read_in(c, caller, origin, agent)?;
+    let parent = turn_observation::metadata_in(c, caller, &authority, turn)?
+        .ok_or(Error::Denied("source parent Turn is unavailable"))?;
+    Ok((authority, parent))
+}
+
+struct SourceWriter {
+    session: String,
+    branch: String,
+    turn: u64,
+    access_generation: [u8; 32],
+    writer_epoch: u64,
+}
+
+impl SourceWriter {
+    fn require_project(&self, c: &Connection) -> Result<()> {
+        crate::resources::project::require_active_agent_project(
+            c,
+            agent_owner::AgentKey::new(&self.session, &self.branch),
+        )
+    }
+}
+
+fn source_writer_in(
     c: &Connection,
     caller: &PrincipalId,
     origin: &str,
     parent: &str,
-    write: bool,
-) -> Result<(String, String, u64)> {
-    let (agent, turn) = canonical_target(parent, true)?;
-    let turn = turn.ok_or(Error::Protocol("source needs an issued parent Turn"))?;
-    if write && agent != origin {
+) -> Result<SourceWriter> {
+    let (agent, turn) = turn_observation::exact_turn_target(parent)?;
+    if agent != origin {
         return Err(Error::Denied("source requires the issuing Agent origin"));
     }
-    let authority = turn_observation::authorize_read_in(c, caller, origin, &agent)?;
-    if turn_observation::metadata_in(c, caller, &authority, turn)?.is_none() {
-        return Err(Error::Denied("source parent Turn is unavailable"));
+    let (authority, _) = source_parent_in(c, caller, origin, &agent, turn)?;
+    let owner = agent_owner::AgentKey::new(&authority.session, &authority.branch);
+    let access = agent_owner::authorize_permission(c, caller, owner, AgentPermission::Control)?;
+    let writer = crate::workspace_writer::require_workspace_writer_for_session(c, owner.session)?;
+    if agent_owner::lifecycle(c, owner)?.0 != "open" {
+        return Err(Error::Conflict("source requires an open Agent"));
     }
-    if write {
-        let owner = agent_owner::AgentKey::new(&authority.session, &authority.branch);
-        agent_owner::authorize_permission(c, caller, owner, AgentPermission::Control)?;
-        crate::workspace_writer::require_workspace_writer_for_session(c, &authority.session)?;
-        if agent_owner::lifecycle(c, owner)?.0 != "open" {
-            return Err(Error::Conflict("source requires an open Agent"));
-        }
-    }
-    Ok((authority.session, authority.branch, turn))
+    Ok(SourceWriter {
+        session: authority.session,
+        branch: authority.branch,
+        turn,
+        access_generation: access.access_generation,
+        writer_epoch: writer.writer_epoch,
+    })
 }
 
 /// Current authority for origin-scoped source access. Compare both values to the registration.
@@ -190,35 +222,46 @@ enum CancelScope<'a> {
     DirectoryWatch(&'a [u8; 32]),
 }
 
-/// A grant that was revoked and reissued cannot settle work authorized by the prior grant.
+/// Reissuing a grant cannot revive an observation under the old grant.
+fn authorize_driver_in(
+    c: &Connection,
+    creator: &PrincipalId,
+    origin: &str,
+    parent: &str,
+    original: ([u8; 32], u64),
+    file_bound: bool,
+) -> Result<()> {
+    let current = source_writer_in(c, creator, origin, parent)?;
+    if original != (current.access_generation, current.writer_epoch) {
+        return Err(Error::Denied("original source authority changed"));
+    }
+    if file_bound {
+        current.require_project(c)?;
+    }
+    Ok(())
+}
+
 fn authorize_settlement(
     c: &Connection,
     creator: &PrincipalId,
     origin: &str,
     row: &SourceJob,
 ) -> Result<()> {
-    let (session, branch, _) = authorize_parent(c, creator, origin, &row.parent_turn_ref, true)?;
-    let current = agent_owner::authorize_permission(
+    let mut query = db(c.prepare_cached(
+        "SELECT access_generation,writer_epoch FROM durable_source_jobs WHERE job_ref=?1",
+    ))?;
+    let original = db(query.query_row([&row.job_ref], |r| Ok((r.get(0)?, r.get(1)?))))?;
+    authorize_driver_in(
         c,
         creator,
-        agent_owner::AgentKey::new(&session, &branch),
-        AgentPermission::Control,
-    )?
-    .access_generation;
-    let epoch =
-        crate::workspace_writer::require_workspace_writer_for_session(c, &session)?.writer_epoch;
-    let original: ([u8; 32], u64) = db(c.query_row(
-        "SELECT access_generation,writer_epoch FROM durable_source_jobs WHERE job_ref=?1",
-        [&row.job_ref],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ))?;
-    if original != (current, epoch) {
-        return Err(Error::Denied("original source authority changed"));
-    }
-    Ok(())
+        origin,
+        &row.parent_turn_ref,
+        original,
+        row.source_binding.is_some(),
+    )
 }
 
-pub(crate) fn source_job_read_in(
+fn source_job_read_in(
     c: &Connection,
     caller: &PrincipalId,
     origin: &str,
@@ -226,17 +269,74 @@ pub(crate) fn source_job_read_in(
 ) -> Result<Option<SourceJob>> {
     let reference = aw_control::SourceJobRef::new(job_ref)
         .map_err(|_| Error::Protocol("expected an exact source Job ref"))?;
-    authorize_parent(c, caller, origin, reference.parent_turn_ref(), false)?;
-    let row = row_in(c, job_ref)?;
-    if row
-        .as_ref()
-        .is_some_and(|r| r.created_by != caller.as_str() && r.source_binding.is_some())
-    {
+    source_job_snapshot_in(c, caller, origin, &reference).map(|(_, _, row)| row)
+}
+
+fn source_job_parent_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    reference: &aw_control::SourceJobRef,
+) -> Result<(
+    turn_observation::ReadAuthority,
+    turn_observation::TurnMetadata,
+)> {
+    let (agent, turn) = turn_observation::exact_turn_target(reference.parent_turn_ref())?;
+    source_parent_in(c, caller, origin, &agent, turn)
+}
+
+fn require_source_job_caller(
+    caller: &PrincipalId,
+    created_by: &str,
+    file_bound: bool,
+) -> Result<()> {
+    if file_bound && created_by != caller.as_str() {
         return Err(Error::Denied(
             "file source Job requires its original caller",
         ));
     }
-    Ok(row)
+    Ok(())
+}
+
+/// Read the SourceJob and the exact parent's disclosure in one pass.
+pub(crate) fn source_job_snapshot_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    reference: &aw_control::SourceJobRef,
+) -> Result<(turn_observation::ReadAuthority, String, Option<SourceJob>)> {
+    let (authority, parent) = source_job_parent_in(c, caller, origin, reference)?;
+    let row = row_in(c, reference.as_str())?;
+    if let Some(row) = &row {
+        require_source_job_caller(caller, &row.created_by, row.source_binding.is_some())?;
+    }
+    Ok((authority, parent.disclosure_node, row))
+}
+
+/// Recheck a captured public View without reading the private condition or
+/// stream checkpoint, or projecting a new status after the callback.
+pub(crate) fn require_source_job_view_in(
+    c: &Connection,
+    caller: &PrincipalId,
+    origin: &str,
+    view: &aw_control::SourceJobView,
+) -> Result<()> {
+    source_job_parent_in(c, caller, origin, &view.job_ref)?;
+    let mut query = db(c.prepare_cached(
+        "SELECT created_by,source_binding FROM durable_source_jobs WHERE job_ref=?1",
+    ))?;
+    let fact: Option<(String, Option<[u8; 32]>)> = db(query
+        .query_row([view.job_ref.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional())?;
+    match fact {
+        Some((created_by, binding)) => {
+            require_source_job_caller(caller, &created_by, binding.is_some())
+        }
+        None if view.observation.is_some() => Err(Error::Denied("original source Job unavailable")),
+        None => Ok(()),
+    }
 }
 
 fn make_locator(
@@ -500,6 +600,30 @@ impl SessionStore {
         )
     }
 
+    /// Pin the registered root and select the Control generation before native
+    /// watch I/O. Only the capability probe has no issuing Turn yet.
+    pub fn hold_file_source_layout(
+        &self,
+        caller: &PrincipalId,
+        binding: &aw_agent_core::AgentExecutionBinding,
+        writer_epoch: u64,
+        parent: Option<&str>,
+        tool_root: &std::path::Path,
+    ) -> Result<(crate::SandboxLayoutUse, [u8; 32])> {
+        self.hold_bound_layout(binding, tool_root, |tx, _| {
+            let origin = binding.canonical_ref();
+            let (access, writer) = match parent {
+                Some(parent) => {
+                    let owner = source_writer_in(tx, caller, origin, parent)?;
+                    (owner.access_generation, owner.writer_epoch)
+                }
+                None => source_control_authority(tx, caller, origin)?,
+            };
+            crate::workspace_writer::require_epoch(writer, writer_epoch)?;
+            Ok(access)
+        })
+    }
+
     /// Persist a selected wake only with a fresh registration by the original driver.
     #[allow(clippy::too_many_arguments)]
     pub fn host_source_job_register(
@@ -551,14 +675,17 @@ impl SessionStore {
             };
             return Ok((r, false));
         }
-        let (session, branch, turn) = authorize_parent(&tx, caller, origin, parent, true)?;
-        let owner_key = agent_owner::AgentKey::new(&session, &branch);
-        let registration_access =
-            agent_owner::authorize_permission(&tx, caller, owner_key, AgentPermission::Control)?
-                .access_generation;
-        let writer_epoch =
-            crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?
-                .writer_epoch;
+        let writer = source_writer_in(&tx, caller, origin, parent)?;
+        if source_binding.is_some() {
+            writer.require_project(&tx)?;
+        }
+        let SourceWriter {
+            session,
+            branch,
+            turn,
+            access_generation: registration_access,
+            writer_epoch,
+        } = writer;
         if let Some(expected) = driver.writer_epoch {
             crate::workspace_writer::require_epoch(writer_epoch, expected)?;
         }
@@ -812,7 +939,7 @@ impl SessionStore {
             row.require_original_alarm(caller, origin)?;
             authorize_settlement(&tx, caller, origin, &row)?;
         } else {
-            authorize_parent(&tx, caller, origin, &row.parent_turn_ref, true)?;
+            source_writer_in(&tx, caller, origin, &row.parent_turn_ref)?;
         }
         if expected.is_some_and(|v| v != row.version) {
             return Err(Error::Conflict("source Job version changed"));
