@@ -1,13 +1,17 @@
 //! Local owner controls for the selected provider. The durable configuration
 //! and account registry are not an editable Session preferences store.
-use crate::{model_cli, Host};
+use crate::{model_cli, tui::feedback::Feedback, Host};
 use aw::{
     config::{Profile, ReasoningEffort},
     terminal, Error, Result,
 };
 
 impl Host {
-    pub(super) fn model_policy_command(&mut self, input: Option<&str>) -> Result<()> {
+    pub(super) fn model_policy_command(
+        &mut self,
+        input: Option<&str>,
+        feedback: &mut Feedback,
+    ) -> Result<()> {
         let profile = &self.settings.profile;
         if let Some(value) = input {
             let policy = match value {
@@ -30,7 +34,10 @@ impl Host {
             "policy": profile.explain_model(model)?,
             "session": profile.session_policy(),
         });
-        eprintln!("{}", terminal::safe_text(&view.to_string()));
+        if feedback.is_fullscreen() {
+            return feedback.json(&view);
+        }
+        feedback.line(format_args!("{}", terminal::safe_text(&view.to_string())));
         Ok(())
     }
 

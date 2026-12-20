@@ -1,5 +1,8 @@
 use super::theme::{palette_for, Palette};
-use super::{performance::PerformanceStats, status::StatusContext};
+use super::{
+    performance::PerformanceStats,
+    status::{balanced_line, Field, StatusContext},
+};
 use aw::config::{StatusItem, StatusLineConfig, StatusRegion, UiConfig};
 use aw_ui_extension::{
     Context, Contribution, Line as ExtensionLine, Manifest, Performance, Registry, Slot, Span,
@@ -9,10 +12,11 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span as TuiSpan},
 };
-use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
+use std::sync::{Arc, LazyLock};
 
 const STATUS_ID: &str = "builtin.status-line";
+static DEFAULT_ROWS: LazyLock<Vec<StatusLineConfig>> =
+    LazyLock::new(|| UiConfig::default().status_lines);
 const PERFORMANCE_ID: &str = "builtin.performance";
 const FACTUAL_NOTICES_ID: &str = "builtin.factual-notices";
 
@@ -44,8 +48,9 @@ impl UiExtension for StatusLineExtension {
         };
         let mut lines = Vec::new();
         for config in self.lines.iter().filter(|line| line.region == region) {
-            let mut spans = status_spans(&config.items, context);
-            let right = status_spans(&config.right_items, context);
+            let stock = DEFAULT_ROWS.contains(config);
+            let mut spans = status_spans(&config.items, context, stock);
+            let right = status_spans(&config.right_items, context, stock);
             if !spans.is_empty() && !right.is_empty() {
                 spans.push(Span::text(" · ", Tone::Muted));
             }
@@ -231,40 +236,17 @@ pub fn project_status(
         .iter()
         .filter(|line| line.region == region)
         .filter_map(|line| {
-            let left = status_tui_spans(&line.items, &context, palette);
-            let right = status_tui_spans(&line.right_items, &context, palette);
-            (!left.is_empty() || !right.is_empty()).then(|| balanced_line(left, right, width))
+            let stock = DEFAULT_ROWS.contains(line);
+            let mut left = status_tui_spans(&line.items, &context, palette, stock);
+            let right = status_tui_spans(&line.right_items, &context, palette, stock);
+            if stock && region == StatusRegion::BelowComposer && context.state == "running" {
+                // The standalone Agent already paints a live activity line.
+                left.retain(|(item, _)| *item != StatusItem::State);
+            }
+            (!left.is_empty() || !right.is_empty())
+                .then(|| balanced_line(left, right, width, palette, stock))
         })
         .collect()
-}
-
-fn spans_width(spans: &[TuiSpan<'_>]) -> usize {
-    spans
-        .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
-        .sum()
-}
-
-fn balanced_line(
-    mut left: Vec<TuiSpan<'static>>,
-    right: Vec<TuiSpan<'static>>,
-    width: usize,
-) -> Line<'static> {
-    let left_width = spans_width(&left);
-    let right_width = spans_width(&right);
-    if left.is_empty() {
-        if right_width < width {
-            left.push(TuiSpan::raw(" ".repeat(width - right_width)));
-        }
-        left.extend(right);
-        return Line::from(left);
-    }
-    if left_width.saturating_add(right_width).saturating_add(1) <= width {
-        left.push(TuiSpan::raw(" ".repeat(width - left_width - right_width)));
-        left.extend(right);
-        return Line::from(left);
-    }
-    Line::from(left)
 }
 
 fn registry(ui: &UiConfig) -> Registry {
@@ -290,17 +272,14 @@ pub fn event_registry(ui: &UiConfig) -> Registry {
     registry(ui)
 }
 
-fn status_spans(items: &[StatusItem], context: &Context) -> Vec<Span> {
+fn status_spans(items: &[StatusItem], context: &Context, stock: bool) -> Vec<Span> {
     let mut spans = Vec::new();
     for item in items {
-        let Some(mut span) = status_span(*item, context) else {
+        let Some(span) = status_span(*item, context, stock) else {
             continue;
         };
         if !spans.is_empty() {
             spans.push(Span::text(" · ", Tone::Muted));
-        }
-        if matches!(item, StatusItem::Model) {
-            span.bold = true;
         }
         spans.push(span);
     }
@@ -311,14 +290,18 @@ fn status_tui_spans(
     items: &[StatusItem],
     context: &Context,
     palette: Palette,
-) -> Vec<TuiSpan<'static>> {
-    status_spans(items, context)
-        .into_iter()
-        .map(|span| to_tui_span(span, palette))
+    stock: bool,
+) -> Vec<Field> {
+    items
+        .iter()
+        .filter_map(|&item| {
+            let span = status_span(item, context, stock)?;
+            Some((item, to_tui_span(span, palette)))
+        })
         .collect()
 }
 
-fn status_span(item: StatusItem, context: &Context) -> Option<Span> {
+fn status_span(item: StatusItem, context: &Context, stock: bool) -> Option<Span> {
     match item {
         StatusItem::Model if !context.model.is_empty() => {
             Some(Span::text(context.model.clone(), Tone::Model))
@@ -327,7 +310,11 @@ fn status_span(item: StatusItem, context: &Context) -> Option<Span> {
             Some(Span::text(context.profile.clone(), Tone::Profile))
         }
         StatusItem::Provider if !context.provider.is_empty() => Some(Span::text(
-            format!("[{}]", context.provider),
+            if stock {
+                context.provider.clone()
+            } else {
+                format!("[{}]", context.provider)
+            },
             Tone::Provider,
         )),
         StatusItem::Effort if !context.effort.is_empty() => {
@@ -336,10 +323,19 @@ fn status_span(item: StatusItem, context: &Context) -> Option<Span> {
         StatusItem::SessionTps => context
             .session_tps
             .map(|tps| Span::text(format!("{tps:.0} avg t/s"), Tone::Performance)),
-        StatusItem::Directory if !context.directory.is_empty() => Some(Span::text(
-            compact_path(&context.directory),
-            Tone::Directory,
-        )),
+        StatusItem::Directory if !context.directory.is_empty() => {
+            let path = compact_path(&context.directory);
+            let label = if stock {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&path)
+                    .to_owned()
+            } else {
+                path
+            };
+            Some(Span::text(label, Tone::Directory))
+        }
         StatusItem::Agent if !context.agent.is_empty() => {
             Some(Span::text(format!("agent {}", context.agent), Tone::Agent))
         }
@@ -357,14 +353,20 @@ fn status_span(item: StatusItem, context: &Context) -> Option<Span> {
         StatusItem::Session if !context.session.is_empty() => {
             Some(Span::text(context.session.clone(), Tone::Session))
         }
+        StatusItem::State if stock && context.state == "ready" => None,
         StatusItem::State if !context.state.is_empty() => {
-            Some(Span::text(context.state.clone(), Tone::State))
+            let tone = if context.state == "inspect" {
+                Tone::Warning
+            } else {
+                Tone::State
+            };
+            Some(Span::text(context.state.clone(), tone))
         }
         _ => None,
     }
 }
 
-fn compact_path(path: &str) -> String {
+pub(super) fn compact_path(path: &str) -> String {
     let Some(home) = std::env::var_os("HOME") else {
         return path.to_owned();
     };
@@ -435,22 +437,15 @@ fn tone_style(tone: Tone, palette: Palette) -> Style {
         Tone::Muted | Tone::Profile | Tone::Provider | Tone::Tools | Tone::Performance => {
             palette.muted
         }
-        Tone::Accent | Tone::Model | Tone::Effort | Tone::Agent | Tone::Branch | Tone::Session => {
-            palette.accent
+        Tone::Accent => palette.accent,
+        Tone::Branch => palette.branch,
+        Tone::Model | Tone::Agent | Tone::Directory | Tone::Session => {
+            palette.tool_neutral_foreground
         }
-        Tone::Directory => palette.foreground,
+        Tone::Effort => palette.muted,
         Tone::Good => palette.tool_foreground,
         Tone::Error => palette.tool_error_foreground,
-        Tone::Warning => {
-            #[cfg(feature = "workspace")]
-            {
-                palette.warning
-            }
-            #[cfg(not(feature = "workspace"))]
-            {
-                palette.accent
-            }
-        }
+        Tone::Warning => palette.warning,
     };
     Style::default().fg(foreground)
 }
@@ -475,7 +470,10 @@ mod tests {
                 Some(palette.foreground)
             );
             assert_eq!(tone_style(Tone::Muted, palette).fg, Some(palette.muted));
-            assert_eq!(tone_style(Tone::Model, palette).fg, Some(palette.accent));
+            assert_eq!(
+                tone_style(Tone::Model, palette).fg,
+                Some(palette.tool_neutral_foreground)
+            );
             assert_eq!(
                 tone_style(Tone::Good, palette).fg,
                 Some(palette.tool_foreground)
@@ -566,6 +564,50 @@ mod tests {
     }
 
     #[test]
+    fn stock_footer_compacts_metadata_before_tools_model_and_inspection() {
+        let ui = UiConfig::default();
+        let mut status = StatusContext {
+            directory: "/srv/finch".into(),
+            agent: "main".into(),
+            branch: "main".into(),
+            tools: "rw".into(),
+            state: "ready".into(),
+            provider: "ollama".into(),
+            model: "deepseek-v4.1-flash:1017".into(),
+            ..Default::default()
+        };
+        let render = |slot, status: &StatusContext, width| {
+            let rows = project_status(slot, &ui, status, None, width);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].width(), usize::from(width));
+            rows[0]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        let wide = render(Slot::BelowComposer, &status, 104);
+        assert!(wide.starts_with("  aw  /  finch · agent main · tools rw"));
+        assert!(wide
+            .trim_end()
+            .ends_with("ollama · deepseek-v4.1-flash:1017"));
+        let compact = render(Slot::BelowComposer, &status, 60);
+        assert!(compact.starts_with("  finch · tools rw"));
+        assert!(!compact.contains("ollama") && compact.trim_end().ends_with(&status.model));
+        let embedded = render(Slot::FullscreenStatus, &status, 104);
+        assert!(embedded
+            .trim_start()
+            .starts_with("agent main · tools rw · deepseek"));
+        assert!(!embedded.contains("ready"));
+        status.directory = "🐦".repeat(200);
+        status.state = "inspect".into();
+        for width in [16, 32, 60, 100] {
+            let row = render(Slot::BelowComposer, &status, width);
+            assert!(row.contains("inspect"), "{row:?}");
+        }
+    }
+
+    #[test]
     fn width_aware_status_uses_same_typed_left_right_rows_for_custom_layouts() {
         let ui = UiConfig {
             status_lines: vec![StatusLineConfig {
@@ -593,6 +635,14 @@ mod tests {
         assert!(text.starts_with("main · 42 avg t/s"));
         assert!(text.ends_with("gpt · [openai] · high"));
         assert_eq!(lines[0].width(), 60);
+        let narrow = project_status(Slot::BelowComposer, &ui, &status, None, 12);
+        assert_eq!(narrow[0].width(), 12);
+        let text = narrow[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>();
+        assert!(text.starts_with("main") && text.trim_end().ends_with("gpt"));
     }
 
     #[test]

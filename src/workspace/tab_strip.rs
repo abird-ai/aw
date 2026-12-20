@@ -1,20 +1,40 @@
-use aw_workspace::layout::Id;
 use ratatui::{
     layout::Rect,
-    style::{Color, Style},
+    style::{Modifier, Style},
     text::Span,
     widgets::Paragraph,
     Frame,
 };
 use unicode_width::UnicodeWidthStr;
 
-pub(super) fn draw(
+pub(super) fn draw<T: Copy + Eq>(
     frame: &mut Frame<'_>,
     area: Rect,
-    tabs: &[(Id, String, Color)],
-    active: Option<Id>,
+    tabs: &[(T, String)],
+    active: Option<T>,
     palette: crate::tui::theme::Palette,
-) -> (Vec<(Rect, Id)>, u16) {
+) -> (Vec<(Rect, T)>, u16) {
+    strip(frame, area, tabs, active, palette, false)
+}
+
+pub(super) fn mini<T: Copy + Eq>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    tabs: &[(T, String)],
+    active: T,
+    palette: crate::tui::theme::Palette,
+) -> (Vec<(Rect, T)>, u16) {
+    strip(frame, area, tabs, Some(active), palette, true)
+}
+
+fn strip<T: Copy + Eq>(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    tabs: &[(T, String)],
+    active: Option<T>,
+    palette: crate::tui::theme::Palette,
+    mini: bool,
+) -> (Vec<(Rect, T)>, u16) {
     if area.width == 0 || area.height == 0 || tabs.is_empty() {
         return (Vec::new(), 0);
     }
@@ -22,14 +42,20 @@ pub(super) fn draw(
     // Anchor the viewport to the selected tab, including after keyboard cycling.
     // Overflow arrows select the adjacent hidden tab through the ordinary tab
     // hit target, so paint and input need no second tab order or scroll state.
-    const GAP: usize = 1;
     let available = usize::from(area.width);
     let widths = tabs
         .iter()
-        .map(|(_, label, _)| UnicodeWidthStr::width(label.as_str()).saturating_add(2))
+        .map(|(_, label)| {
+            UnicodeWidthStr::width(label.as_str()).saturating_add(if mini { 0 } else { 2 })
+        })
         .collect::<Vec<_>>();
+    let gap = if mini && widths.iter().sum::<usize>() + 2 * (tabs.len() - 1) <= available {
+        2usize
+    } else {
+        1usize
+    };
     let selected = active
-        .and_then(|id| tabs.iter().position(|(tab, _, _)| *tab == id))
+        .and_then(|id| tabs.iter().position(|(tab, _)| *tab == id))
         .unwrap_or(0);
     let mut start = selected;
     let mut end = selected + 1;
@@ -39,7 +65,7 @@ pub(super) fn draw(
     let show_overflow = available >= 3;
     let needed = |start: usize, end: usize, natural: usize| {
         natural
-            .saturating_add(GAP.saturating_mul(end - start - 1))
+            .saturating_add(gap.saturating_mul(end - start - 1))
             .saturating_add(usize::from(show_overflow && start > 0))
             .saturating_add(usize::from(show_overflow && end < tabs.len()))
     };
@@ -79,29 +105,29 @@ pub(super) fn draw(
     }
     let content_right = area.right().saturating_sub(u16::from(right));
     for index in start..end {
-        let (tab, label, _) = &tabs[index];
+        let (tab, label) = &tabs[index];
         let width = widths[index].min(usize::from(content_right.saturating_sub(x))) as u16;
         if width == 0 {
             break;
         }
         let rect = Rect::new(x, area.y, width, 1);
-        let padding = usize::from(width >= 3);
+        let padding = usize::from(!mini && width >= 3);
         let shown = truncate_cells(label, usize::from(width).saturating_sub(padding * 2));
         let text = if padding == 0 {
             shown
         } else {
             format!(" {shown} ")
         };
-        let style = if active == Some(*tab) {
-            palette.tab_active_style()
-        } else {
-            quiet
+        let style = match (active == Some(*tab), mini) {
+            (true, true) => palette.text_style().add_modifier(Modifier::BOLD),
+            (true, false) => palette.tab_active_style(),
+            (false, _) => quiet,
         };
         frame.render_widget(Paragraph::new(Span::styled(text, style)).style(style), rect);
         hits.push((rect, *tab));
         x = x.saturating_add(width);
         if index + 1 < end {
-            x = x.saturating_add(GAP as u16);
+            x = x.saturating_add(gap as u16);
         }
     }
     if right {
@@ -134,15 +160,15 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 
-    fn tabs() -> Vec<(Id, String, Color)> {
-        (1..=7)
-            .map(|id| (id, format!("Tab {id}"), Color::Green))
-            .collect()
+    use aw_workspace::Id;
+
+    fn tabs() -> Vec<(Id, String)> {
+        (1..=7).map(|id| (id, format!("Tab {id}"))).collect()
     }
 
     fn paint(
         width: u16,
-        tabs: &[(Id, String, Color)],
+        tabs: &[(Id, String)],
         active: Option<Id>,
     ) -> (Buffer, Vec<(Rect, Id)>, u16) {
         let mut terminal = Terminal::new(TestBackend::new(width.max(1), 4)).unwrap();
@@ -205,7 +231,9 @@ mod tests {
                 .map(|x| buffer[(x, 0)].symbol())
                 .collect::<String>();
             assert!(painted.contains(&format!("Tab {active}")));
-            assert_eq!(buffer[(rect.x, 0)].bg, palette.user_prompt_background);
+            let style = palette.tab_active_style();
+            assert_eq!(Some(buffer[(rect.x, 0)].bg), style.bg);
+            assert_eq!(Some(buffer[(rect.x, 0)].fg), style.fg);
         }
     }
 
@@ -231,7 +259,7 @@ mod tests {
         assert_eq!(truncate_cells(label, 6), "界cafe\u{301}");
         assert_eq!(truncate_cells(label, 7), "界cafe\u{301}");
         assert_eq!(truncate_cells(label, 8), "界cafe\u{301}👩‍💻");
-        let tabs = vec![(1, label.into(), Color::Red)];
+        let tabs = vec![(1, label.into())];
         let (buffer, hits, rows) = paint(10, &tabs, Some(1));
         assert_eq!(rows, 1);
         assert_eq!(hits, vec![(Rect::new(0, 0, 10, 1), 1)]);

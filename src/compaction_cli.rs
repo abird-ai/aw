@@ -1,4 +1,5 @@
 //! Local owner controls. Never turn a choice into a paid request.
+use crate::tui::feedback::Feedback;
 use aw::{
     config::{ModelField, Profile},
     provider::compaction::Mode,
@@ -9,15 +10,14 @@ use aw_agent_core::{
     CompactionMode, CompactionPolicy,
 };
 
-#[derive(Clone, Copy)]
 pub enum Command<'a> {
     Ensure,
-    Interactive(Option<&'a str>),
+    Interactive(Option<&'a str>, &'a mut Feedback),
 }
 
 impl Command<'_> {
-    pub fn requested(self, initial: &Option<String>, profile: &Profile) -> bool {
-        matches!(self, Self::Interactive(_))
+    pub fn requested(&self, initial: &Option<String>, profile: &Profile) -> bool {
+        matches!(self, Self::Interactive(..))
             || initial.is_some()
             || profile.selected_compaction().is_some()
     }
@@ -37,8 +37,8 @@ pub fn configure(
     let agent = agent.ok_or(Error::Denied("configure a provider and model first"))?;
     let selected = agent.default_selection()?;
     let owner = agent.actor().clone();
-    let requested = match command {
-        Command::Interactive(Some(name)) => Some(name),
+    let requested = match &command {
+        Command::Interactive(Some(name), _) => Some(*name),
         _ => initial.as_deref(),
     };
     let name = requested.filter(|&n| n != "default");
@@ -94,13 +94,13 @@ pub fn configure(
         }
     };
     *initial = None;
-    if matches!(command, Command::Interactive(_)) {
-        eprintln!(
+    if let Command::Interactive(_, feedback) = command {
+        feedback.line(format_args!(
             "compaction: {} ({}, default: {}, revision: {})\nmethods: {}; /compaction default to reset",
             choice.active,
             if choice.inherited { "inherited" } else { "Session override" },
             choice.default, choice.revision, choice.methods.join(", ")
-        );
+        ));
     }
     Ok(())
 }

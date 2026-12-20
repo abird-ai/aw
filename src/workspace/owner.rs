@@ -597,6 +597,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 s.performance = None;
             });
             if let Err(error) = host.ensure(false, &prompt) {
+                host.shell_return.not_sent();
                 view.change(|s| {
                     s.pending_prompt.clear();
                     s.live.clear();
@@ -771,6 +772,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                             },
                         ),
                 );
+            host.remember_turn(&result, aw::config::TuiMode::Fullscreen);
             if let Ok(turn) = &result {
                 let first = *first_delta.lock().unwrap_or_else(|e| e.into_inner());
                 let stats = crate::tui::performance::PerformanceStats::from_turn(

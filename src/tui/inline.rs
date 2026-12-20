@@ -34,6 +34,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod fullscreen;
+
 pub enum ReadOutcome {
     PaletteCommand {
         command: String,
@@ -84,6 +86,7 @@ pub struct OwnedPresenter {
     notice: String,
     command_palette: Option<command_palette::State>,
     deferred_focus: Option<DeferredFocus>,
+    fullscreen: Option<Box<fullscreen::Reader>>,
     inline_height: u16,
     inline_origin_y: u16,
     inline_bottom_saturated: bool,
@@ -139,8 +142,10 @@ impl OwnedPresenter {
         }
         let surface = match mode {
             aw::config::TuiMode::Inline => Surface::PrimaryOwned,
-            aw::config::TuiMode::Fullscreen => Surface::Alternate { mouse: false },
-            aw::config::TuiMode::Scrollback => unreachable!("validated above"),
+            aw::config::TuiMode::Fullscreen => Surface::Alternate { mouse: true },
+            aw::config::TuiMode::Scrollback | aw::config::TuiMode::Compat => {
+                unreachable!("validated above")
+            }
         };
         let session = TerminalSession::enter(surface)?;
         let (mut terminal, inline_fixed_fallback) = if mode == aw::config::TuiMode::Inline {
@@ -159,6 +164,7 @@ impl OwnedPresenter {
             notice: String::new(),
             command_palette: None,
             deferred_focus: None,
+            fullscreen: (mode == aw::config::TuiMode::Fullscreen).then(Box::default),
             inline_height: 1,
             inline_origin_y,
             inline_bottom_saturated: false,
@@ -347,7 +353,6 @@ struct FlowRequest {
     popup_rows: u16,
     composer_rows: u16,
     below_rows: u16,
-    natural_flow: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,7 +383,6 @@ fn flow_layout(request: FlowRequest) -> FlowLayout {
         popup_rows,
         composer_rows: requested_composer_rows,
         below_rows,
-        natural_flow,
     } = request;
     let non_composer = above_rows
         .saturating_add(notice_rows)
@@ -389,13 +393,7 @@ fn flow_layout(request: FlowRequest) -> FlowLayout {
         .max(u16::from(height > non_composer));
     let chrome = non_composer.saturating_add(composer);
     let available_transcript = height.saturating_sub(chrome);
-    let transcript = if natural_flow {
-        transcript_rows
-            .min(usize::from(available_transcript))
-            .min(usize::from(u16::MAX)) as u16
-    } else {
-        available_transcript
-    };
+    let transcript = transcript_rows.min(usize::from(available_transcript)) as u16;
     let used = chrome.saturating_add(transcript);
     FlowLayout {
         transcript,
@@ -525,7 +523,6 @@ fn draw_with_cursor(
         popup_rows,
         composer_rows: requested_composer,
         below_rows,
-        natural_flow: true,
     });
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -872,7 +869,11 @@ fn owned_transcript_lines(
         answer: &live.answer,
         tools: &live.tools,
     });
-    let header = super::agent_chrome::AgentHeader::from_resources(resources);
+    let header = if header_mode == super::agent_chrome::HeaderMode::Full {
+        super::agent_chrome::AgentHeader::from_resources(resources)
+    } else {
+        Default::default()
+    };
     super::agent_chrome::transcript_lines(super::agent_chrome::TranscriptProjection {
         header: &header,
         header_mode,
@@ -977,8 +978,12 @@ fn draw_owned(
     frame: &mut Frame<'_>,
     editor: &Editor,
     state: OwnedDrawState<'_, '_>,
-    natural_flow: bool,
+    fullscreen: Option<&mut fullscreen::Reader>,
 ) -> u16 {
+    if let Some(reader) = fullscreen {
+        reader.draw(frame, editor, state);
+        return 0; // No primary-screen exit row on the alternate screen.
+    }
     let OwnedDrawState {
         selected,
         context,
@@ -1038,7 +1043,6 @@ fn draw_owned(
         popup_rows,
         composer_rows: requested_composer,
         below_rows,
-        natural_flow,
     });
 
     let chunks = Layout::default()
@@ -1415,6 +1419,9 @@ impl OwnedPresenter {
         let mut settings = focus.and_then(|focus| focus.settings);
         let mut quit_armed_until: Option<Instant> = None;
 
+        if let Some(reader) = self.fullscreen.as_mut() {
+            reader.begin(&context);
+        }
         loop {
             self.reconcile_inline_history(
                 &editor,
@@ -1446,11 +1453,19 @@ impl OwnedPresenter {
                         command_palette: menu.as_ref(),
                         notice: &self.notice,
                     },
-                    self.mode == aw::config::TuiMode::Inline,
+                    self.fullscreen.as_deref_mut(),
                 );
             })?;
             self._session.set_primary_exit_row(exit_row);
             let event = event::read()?;
+            if self
+                .fullscreen
+                .as_mut()
+                .is_some_and(|reader| reader.handle(&event))
+            {
+                quit_armed_until = None;
+                continue;
+            }
             match event {
                 Event::Paste(text) => {
                     if let Some(state) = menu.as_mut() {
@@ -1489,7 +1504,7 @@ impl OwnedPresenter {
                                 command,
                                 draft: editor,
                                 ui,
-                            })
+                            });
                         }
                     }
                     if let Some(active) = settings.as_mut() {
@@ -1614,12 +1629,18 @@ impl OwnedPresenter {
         let mut settings = focus.and_then(|focus| focus.settings);
         self.notice.clear();
 
+        if let Some(reader) = self.fullscreen.as_mut() {
+            reader.begin(&context);
+        }
         std::thread::scope(|scope| -> Result<StreamOutcome> {
             let handle = scope.spawn(move || worker(tx, worker_cancel));
             while !handle.is_finished() {
                 live.elapsed = started.elapsed();
                 while let Ok(event) = rx.try_recv() {
                     live.event(&event, started);
+                    if let Some(reader) = self.fullscreen.as_mut() {
+                        reader.live_changed(&event);
+                    }
                 }
                 self.reconcile_inline_history(
                     &editor,
@@ -1651,7 +1672,7 @@ impl OwnedPresenter {
                             command_palette: menu.as_ref(),
                             notice: &self.notice,
                         },
-                        self.mode == aw::config::TuiMode::Inline,
+                        self.fullscreen.as_deref_mut(),
                     );
                 })?;
                 self._session.set_primary_exit_row(exit_row);
@@ -1659,7 +1680,15 @@ impl OwnedPresenter {
                 if !event::poll(Duration::from_millis(25))? {
                     continue;
                 }
-                match event::read()? {
+                let event = event::read()?;
+                if self
+                    .fullscreen
+                    .as_mut()
+                    .is_some_and(|reader| reader.handle(&event))
+                {
+                    continue;
+                }
+                match event {
                     Event::Paste(text) => {
                         if let Some(state) = menu.as_mut() {
                             state
@@ -2086,7 +2115,7 @@ impl ScrollbackPresenter {
                                 command,
                                 draft: editor,
                                 ui,
-                            })
+                            });
                         }
                     }
                     if let Some(active) = settings.as_mut() {
@@ -2420,6 +2449,7 @@ impl Drop for ScrollbackPresenter {
 }
 
 pub enum AgentPresenter {
+    Compat(super::compat::Presenter),
     Scrollback(ScrollbackPresenter),
     Owned(OwnedPresenter),
 }
@@ -2427,6 +2457,7 @@ pub enum AgentPresenter {
 impl AgentPresenter {
     pub fn enter(mode: aw::config::TuiMode) -> Result<Self> {
         match mode {
+            aw::config::TuiMode::Compat => super::compat::Presenter::enter().map(Self::Compat),
             aw::config::TuiMode::Scrollback => ScrollbackPresenter::enter().map(Self::Scrollback),
             aw::config::TuiMode::Inline | aw::config::TuiMode::Fullscreen => {
                 OwnedPresenter::enter(mode).map(Self::Owned)
@@ -2436,6 +2467,7 @@ impl AgentPresenter {
 
     pub fn mode(&self) -> aw::config::TuiMode {
         match self {
+            Self::Compat(_) => aw::config::TuiMode::Compat,
             Self::Scrollback(_) => aw::config::TuiMode::Scrollback,
             Self::Owned(owned) => owned.mode(),
         }
@@ -2444,6 +2476,7 @@ impl AgentPresenter {
     pub fn set_notice(&mut self, notice: impl Into<String>) {
         let notice = notice.into();
         match self {
+            Self::Compat(compat) => compat.notice = notice,
             Self::Scrollback(scrollback) => scrollback.set_notice(notice),
             Self::Owned(owned) => owned.set_notice(notice),
         }
@@ -2458,6 +2491,7 @@ impl AgentPresenter {
         ui: aw::config::UiConfig,
     ) -> Result<ReadOutcome> {
         match self {
+            Self::Compat(compat) => compat.read_prompt(initial, context, ui),
             Self::Scrollback(scrollback) => scrollback.read_prompt(initial, history, context, ui),
             Self::Owned(owned) => owned.read_prompt(initial, history, context, turns, ui),
         }
@@ -2480,6 +2514,7 @@ impl AgentPresenter {
             + Send,
     {
         match self {
+            Self::Compat(compat) => compat.stream_turn(initial_draft, context, ui, worker),
             Self::Scrollback(scrollback) => {
                 scrollback.stream_turn(initial_draft, context, prompt, ui, worker)
             }
@@ -2521,9 +2556,8 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
 
-    #[test]
-    fn palette_resize_and_live_updates_keep_authoritative_turns_and_editor() {
-        let context = ComposerContext {
+    fn fixture_context() -> ComposerContext<'static> {
+        ComposerContext {
             resources: Default::default(),
             cwd: "/fixture",
             profile: "fixture",
@@ -2536,7 +2570,201 @@ mod tests {
             session: "session-17",
             state: "running",
             session_tps: None,
+        }
+    }
+
+    fn fullscreen_frame(
+        reader: &mut fullscreen::Reader,
+        (width, height): (u16, u16),
+        editor: &Editor,
+        selected: usize,
+        turns: &[aw::conversation::Turn],
+        live: Option<&LiveTurn>,
+    ) -> (Vec<String>, ratatui::layout::Position) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_owned(
+                    frame,
+                    editor,
+                    OwnedDrawState {
+                        selected,
+                        context: &fixture_context(),
+                        ui: &aw::config::UiConfig::default(),
+                        turns,
+                        header_mode: crate::tui::agent_chrome::HeaderMode::Hidden,
+                        pending_prompt: live.map(|_| "next question"),
+                        live,
+                        settings: None,
+                        show_keymap: false,
+                        command_palette: None,
+                        notice: "",
+                    },
+                    Some(reader),
+                );
+            })
+            .unwrap();
+        let backend = terminal.backend();
+        let caret = backend.cursor_position();
+        assert!(backend.cursor_visible() && backend.buffer().area.contains(caret));
+        let rows = backend
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        (rows, caret)
+    }
+
+    #[test]
+    fn fullscreen_keeps_a_wrapped_passage_and_caret_through_stream_resize_and_settlement() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mouse = |kind, row| {
+            Event::Mouse(MouseEvent {
+                kind,
+                row,
+                column: 3,
+                modifiers: KeyModifiers::NONE,
+            })
         };
+        let answer = (0..320)
+            .map(|n| format!("term{n:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut turns = vec![inline_turn(
+            &answer,
+            aw::conversation::Outcome::Completed,
+            None,
+            None,
+        )];
+        let mut editor = Editor::default();
+        editor.set("What about running jobs?").unwrap();
+        editor.left();
+        let original_editor = editor.clone();
+        let mut reader = fullscreen::Reader::default();
+        reader.begin(&fixture_context());
+        let mut live = LiveTurn {
+            answer: "starting".into(),
+            ..Default::default()
+        };
+        let render = |reader: &mut fullscreen::Reader,
+                      size,
+                      turns: &[aw::conversation::Turn],
+                      live: Option<&LiveTurn>| {
+            let (rows, caret) = fullscreen_frame(reader, size, &editor, 0, turns, live);
+            assert_eq!(
+                rows[usize::from(caret.y)].chars().nth(usize::from(caret.x)),
+                Some('?')
+            );
+            assert_eq!(caret.y + 3, size.1, "the footer stays below the dock");
+            rows
+        };
+        let wide = (86, 17);
+        let following = render(&mut reader, wide, &turns, Some(&live)).join("\n");
+        assert!(following.contains("starting") && following.contains("Ctrl+C"));
+        assert!(reader.handle(&key(KeyCode::PageUp)));
+        let reading = render(&mut reader, wide, &turns, Some(&live));
+        assert!(reader.handle(&key(KeyCode::PageDown)));
+        assert_eq!(
+            render(&mut reader, wide, &turns, Some(&live)).join("\n"),
+            following
+        );
+        let passage = reading[0]
+            .split_whitespace()
+            .find(|word| word.starts_with("term"))
+            .unwrap();
+        // The stream can extend between navigation and the next frame.
+        assert!(reader.handle(&key(KeyCode::PageUp)));
+        let event = aw::AgentEvent::Delta {
+            turn_id: 2,
+            text: format!("{}\nLATEST", "\nmore".repeat(18)),
+        };
+        live.event(&event, Instant::now());
+        reader.live_changed(&event);
+        let narrow = render(&mut reader, (60, 14), &turns, Some(&live));
+        assert!(narrow[0].contains(passage));
+        assert!(narrow
+            .iter()
+            .any(|row| row.contains("New output") && row.contains("Jump to latest")));
+        assert_eq!(
+            render(&mut reader, wide, &turns, Some(&live))[0],
+            reading[0]
+        );
+        let mut settled = inline_turn(
+            &live.answer,
+            aw::conversation::Outcome::Completed,
+            None,
+            None,
+        );
+        settled.id = 2;
+        turns.push(settled);
+        reader.begin(&fixture_context());
+        assert!(render(&mut reader, wide, &turns, None)[0].contains(passage));
+        assert!(reader.handle(&key(KeyCode::PageDown)));
+        assert!(!render(&mut reader, wide, &turns, None)[0].contains(passage));
+        assert!(reader.handle(&key(KeyCode::End)));
+        assert!(render(&mut reader, wide, &turns, None)
+            .join("\n")
+            .contains("LATEST"));
+        assert!(
+            !reader.handle(&key(KeyCode::End)),
+            "End belongs to the editor at the tail"
+        );
+        assert!(reader.handle(&mouse(MouseEventKind::ScrollUp, 1)));
+        let rows = render(&mut reader, wide, &turns, None);
+        let jump = rows
+            .iter()
+            .position(|row| row.contains("Jump to latest"))
+            .unwrap();
+        assert!(reader.handle(&mouse(MouseEventKind::Down(MouseButton::Left), jump as u16)));
+        assert!(render(&mut reader, (60, 14), &turns, None)
+            .join("\n")
+            .contains("LATEST"));
+        assert_eq!(editor, original_editor);
+    }
+
+    #[test]
+    fn empty_fullscreen_has_only_the_composer_and_one_footer() {
+        let mut reader = fullscreen::Reader::default();
+        let (rows, caret) =
+            fullscreen_frame(&mut reader, (105, 32), &Editor::default(), 0, &[], None);
+        let (prompt, footer) = rows.split_at(usize::from(caret.y));
+        assert!(prompt.iter().all(|row| row.trim().is_empty()));
+        assert!(footer[0].contains("Ask anything"));
+        assert!(footer.last().unwrap().contains("fixture"));
+        assert_eq!(
+            footer.iter().filter(|row| !row.trim().is_empty()).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn fullscreen_slash_keeps_the_selected_command_and_editor_on_tiny_screens() {
+        let mut reader = fullscreen::Reader::default();
+        let mut editor = Editor::default();
+        editor.set("/").unwrap();
+        let matches = slash_matches("/", false);
+        let selected = matches.len() - 1;
+        let label = format!("/{}", matches[selected].name);
+        for size in [(60, 14), (16, 4), (12, 2), (1, 1)] {
+            let (rows, caret) = fullscreen_frame(&mut reader, size, &editor, selected, &[], None);
+            if size.1 > 1 {
+                assert!(
+                    rows[..usize::from(caret.y)]
+                        .iter()
+                        .any(|row| row.contains(&label)),
+                    "{rows:?}"
+                );
+                assert!(rows[usize::from(caret.y)].contains('/'));
+            }
+            assert!(!rows.join("\n").contains("[Context]"));
+        }
+    }
+
+    #[test]
+    fn palette_resize_and_live_updates_keep_authoritative_turns_and_editor() {
+        let context = fixture_context();
         let turns = vec![inline_turn(
             "ACCEPTED_OUTPUT",
             aw::conversation::Outcome::Completed,
@@ -2585,7 +2813,7 @@ mod tests {
                             command_palette: Some(&menu),
                             notice: "",
                         },
-                        true,
+                        None,
                     );
                 })
                 .unwrap();
@@ -2611,7 +2839,7 @@ mod tests {
                         command_palette: None,
                         notice: "",
                     },
-                    true,
+                    None,
                 );
             })
             .unwrap();
@@ -2738,8 +2966,15 @@ mod tests {
             .unwrap();
         let popup_x = row(popup_y).find("/model [MODEL]").unwrap() as u16;
         let palette = crate::tui::theme::palette_for(&ui);
-        assert_eq!(buffer[(popup_x, popup_y)].bg, palette.accent);
-        assert_eq!(buffer[(popup_x, popup_y)].fg, palette.accent_foreground);
+        let selected = palette.menu_selected_style();
+        assert_eq!(
+            buffer[(popup_x, popup_y)].bg,
+            selected.bg.unwrap_or(palette.background)
+        );
+        assert_eq!(
+            buffer[(popup_x, popup_y)].fg,
+            selected.fg.unwrap_or(palette.foreground)
+        );
         let upper_rule = (0..composer_y)
             .rev()
             .find(|y| row(*y).contains('─'))
@@ -2822,8 +3057,8 @@ mod tests {
             width: 100,
         });
         assert_eq!(
-            idle, 5,
-            "two default status rows plus compact composer should reserve five rows"
+            idle, 4,
+            "one default footer plus compact composer should reserve four rows"
         );
 
         let mut slash = Editor::default();
@@ -3177,7 +3412,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_short_content_flows_naturally_with_two_status_rows_below_composer() {
+    fn inline_short_content_flows_naturally_with_footer_below_composer() {
         let ui = aw::config::UiConfig::default();
         let context = ComposerContext {
             resources: super::super::agent_resources::LoadedResourceSummary::with_system_prompt(
@@ -3218,7 +3453,7 @@ mod tests {
                         command_palette: None,
                         notice: "",
                     },
-                    true,
+                    None,
                 );
             })
             .unwrap();
@@ -3304,7 +3539,7 @@ mod tests {
                         command_palette: None,
                         notice: "",
                     },
-                    true,
+                    None,
                 );
             })
             .unwrap();
@@ -3318,9 +3553,9 @@ mod tests {
             .find(|y| row(*y).contains("Ask anything"))
             .expect("composer row");
         assert_eq!(
-            composer_y + 4,
+            composer_y + 3,
             height,
-            "after natural saturation the composer plus two status rows should reach the physical bottom"
+            "after natural saturation the composer and footer should reach the physical bottom"
         );
     }
 
@@ -3372,7 +3607,7 @@ mod tests {
                             command_palette: None,
                             notice: "",
                         },
-                        true,
+                        None,
                     );
                 })
                 .unwrap();

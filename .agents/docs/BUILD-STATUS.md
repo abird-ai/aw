@@ -6,7 +6,7 @@ Current work and verified completion belong in the [plan TODO hierarchy](../plan
 
 | Area | Available implementation | Boundary |
 | --- | --- | --- |
-| Application | One `aw` CLI, inline/scrollback Agent UI, fullscreen Workspace and browser UI; shared palette and explicit focus handling. | Native read-only Agent tabs pin exact authorized branches; scoped Files and Git containers retain independent human roots and exact review/index admission. Browser read-only Agent tabs use the same exact authorized branch reader. Memory-only browser Files/Git containers retain independent view state through exact launch-root and verified-worktree capabilities; docking remains planned. |
+| Application | One `aw` CLI, fullscreen Agent and Workspace, line-oriented compatibility mode and browser UI; shared palette and explicit focus handling. | Native read-only Agent tabs pin exact authorized branches; scoped Files and Git containers retain independent human roots and exact review/index admission. Browser read-only Agent tabs use the same exact authorized branch reader. Memory-only browser Files/Git containers retain independent view state through exact launch-root and verified-worktree capabilities; docking remains planned. |
 | Agent and providers | Shared Agent/tool loop, provider/model catalog, bounded tool concurrency, project resources/skills, MCP, process extensions, JSONL output and stdio RPC. | Local mocks validate protocol behavior; they do not certify current live vendors, prices or billing. |
 | State and authority | Domain → Workspace → Session, immutable accepted history, exact branch/CAS and writer fences, durable effect receipts, SQLite and bounded JSONL stores. | Browsing does not grant execution. Unknown external effects are not automatically replayed; account, payer, custody and executor remain distinct. |
 | Feature cuts | Default Full, JSONL Minimal and stateless CLI; separately tested Workspace and optional feature combinations. | Passing one cut does not establish another. Workspace package versions, schema and wire/ABI versions evolve independently. |
@@ -44,6 +44,11 @@ For probes that execute a built binary, take the path from Cargo's artifact
 output or pass the actual path via the probe's override (for example
 `AW_TEST_BINARY`). `cargo metadata --locked --no-deps --format-version 1` gives
 `target_directory` for the selected checkout and environment.
+
+Linux native terminal smoke (full CLI, Python 3.11+, no model requests):
+`AW_TEST_BINARY=/absolute/path/to/aw python3 tests/native_tui_pty.py -v`.
+It checks screen ownership across Agent/Workspace switches and resize, empty
+exit, and terminal restoration on a signal in compat mode.
 
 ## Validate the current candidate
 

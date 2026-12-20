@@ -55,6 +55,7 @@ thread_local! {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Surface {
+    Line,
     Scrollback,
     PrimaryOwned,
     Alternate { mouse: bool },
@@ -64,10 +65,31 @@ pub(crate) enum Surface {
 pub(crate) struct TerminalSession {
     owner: u64,
     active: bool,
+    borrowed_screen: bool,
+}
+
+/// Own the alternate buffer across presenter changes. Individual presenters
+/// still own raw input, enhanced keys, paste, cursor visibility and mouse.
+/// Between views the terminal is cooked (e.g. for interactive authorization).
+#[derive(Default)]
+pub(crate) struct AppScreen(Option<TerminalSession>);
+
+impl AppScreen {
+    pub fn fullscreen(&mut self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.0 = None;
+        } else if self.0.is_none() {
+            let mut owner = TerminalSession::acquire(false)?;
+            execute!(io::stdout(), EnterAlternateScreen)?;
+            owner.mark(ALTERNATE);
+            self.0 = Some(owner);
+        }
+        Ok(())
+    }
 }
 
 impl TerminalSession {
-    pub(crate) fn enter(surface: Surface) -> Result<Self> {
+    fn acquire(alternate: bool) -> Result<Self> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(Error::Config(
                 "native terminal presentation requires a real terminal; use --output-print for redirected output"
@@ -75,6 +97,22 @@ impl TerminalSession {
             ));
         }
 
+        // Only an idle alternate buffer can lend its owner to a new view.
+        // Never permit nested presenters or another thread to take it over.
+        if alternate && ACTIVE_FLAGS.load(Ordering::Acquire) == ALTERNATE {
+            let thread = ACTIVE_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+            let owner = ACTIVE_OWNER.load(Ordering::Acquire);
+            if *thread == Some(std::thread::current().id())
+                && owner != RESTORING_OWNER
+                && owner != 0
+            {
+                return Ok(Self {
+                    owner,
+                    active: true,
+                    borrowed_screen: true,
+                });
+            }
+        }
         let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed).max(1);
         ACTIVE_OWNER
             .compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire)
@@ -84,17 +122,28 @@ impl TerminalSession {
         *ACTIVE_THREAD
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(std::thread::current().id());
-        let mut guard = Self {
+        Ok(Self {
             owner,
             active: true,
-        };
+            borrowed_screen: false,
+        })
+    }
 
+    pub(crate) fn enter(surface: Surface) -> Result<Self> {
+        let alternate = matches!(surface, Surface::Alternate { .. });
+        let mut guard = Self::acquire(alternate)?;
         let setup = (|| -> Result<()> {
             if surface == Surface::PrimaryOwned {
                 guard.mark(PRIMARY_OWNED);
             }
             enable_raw_mode()?;
             guard.mark(RAW);
+
+            if surface == Surface::Line {
+                execute!(io::stdout(), EnableBracketedPaste)?;
+                guard.mark(PASTE);
+                return Ok(());
+            }
 
             let known_direct_keyboard_protocol = [
                 "KITTY_WINDOW_ID",
@@ -126,7 +175,10 @@ impl TerminalSession {
                 guard.mark(KEYBOARD_ENHANCED);
             }
 
-            if matches!(surface, Surface::Alternate { .. }) {
+            if guard.borrowed_screen {
+                // Ratatui's new diff buffer knows nothing about the last view.
+                execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+            } else if alternate {
                 execute!(io::stdout(), EnterAlternateScreen)?;
                 guard.mark(ALTERNATE);
             }
@@ -171,7 +223,7 @@ impl TerminalSession {
             return;
         }
         self.active = false;
-        restore_owner(self.owner);
+        restore_owner(self.owner, self.borrowed_screen);
     }
 }
 
@@ -196,19 +248,25 @@ fn keyboard_enhancement_allowed(
     }
 }
 
-fn restore_owner(owner: u64) {
+fn restore_owner(owner: u64, retain_alternate: bool) {
     if ACTIVE_OWNER
         .compare_exchange(owner, RESTORING_OWNER, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return;
     }
-    let flags = ACTIVE_FLAGS.swap(0, Ordering::AcqRel);
-    *ACTIVE_THREAD
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
-    restore_flags(flags);
-    ACTIVE_OWNER.store(0, Ordering::Release);
+    if retain_alternate {
+        let flags = ACTIVE_FLAGS.swap(ALTERNATE, Ordering::AcqRel);
+        restore_flags(flags & !ALTERNATE);
+        ACTIVE_OWNER.store(owner, Ordering::Release);
+    } else {
+        let flags = ACTIVE_FLAGS.swap(0, Ordering::AcqRel);
+        *ACTIVE_THREAD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        restore_flags(flags);
+        ACTIVE_OWNER.store(0, Ordering::Release);
+    }
 }
 
 fn restore_flags(flags: u32) {
@@ -476,7 +534,7 @@ mod tests {
         // Pure owner-generation invariant; no physical terminal mutation.
         ACTIVE_OWNER.store(41, Ordering::Release);
         ACTIVE_FLAGS.store(PASTE, Ordering::Release);
-        restore_owner(40);
+        restore_owner(40, false);
         assert_eq!(ACTIVE_OWNER.load(Ordering::Acquire), 41);
         assert_eq!(ACTIVE_FLAGS.load(Ordering::Acquire), PASTE);
         reset();

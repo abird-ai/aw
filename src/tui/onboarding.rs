@@ -1,24 +1,25 @@
 use super::{
     editor::{edit_key, EditMode},
-    inline::inline_terminal,
+    palette::menu,
     terminal_session::{Surface, TerminalSession},
+    theme::{palette_for, Palette},
 };
 use aw::{
     config::{FileConfig, Preset, Profile, ProfileUpdate, ProviderKind, PRESETS},
     Error, Result,
 };
 use aw_editor::Editor;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
-    style::{Color, Modifier, Style},
+    backend::CrosstermBackend,
+    layout::Rect,
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
-    Frame,
+    widgets::{Paragraph, Wrap},
+    Frame, Terminal,
 };
 use std::io::{self, IsTerminal};
-
-const SETUP_COLOR: Color = Color::Rgb(255, 133, 71);
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderChoice {
@@ -51,6 +52,8 @@ impl ProviderChoice {
         match self {
             Self::ChatGptPlan => "ChatGPT subscription",
             Self::Builtin(p) => match p.name {
+                "openai" => "OpenAI API",
+                "openai-responses" => "OpenAI Responses API",
                 "anthropic" => "Claude API (Anthropic)",
                 "gemini" => "Gemini API (Google)",
                 "ollama-cloud" => "Ollama Cloud",
@@ -60,25 +63,24 @@ impl ProviderChoice {
                 name => name,
             },
             Self::Azure => "Azure OpenAI",
-            Self::CustomChatCompletions => "OpenAI-compatible Chat Completions",
-            Self::CustomResponses => "OpenAI-compatible Responses API",
+            Self::CustomChatCompletions => "Custom Chat Completions",
+            Self::CustomResponses => "Custom Responses API",
             Self::Skip => "Skip for now",
         }
     }
 
     fn description(self) -> &'static str {
         match self {
-            Self::ChatGptPlan => {
-                "Continue with ChatGPT; tokens stay in SecretStore and inference uses Responses"
-            }
+            Self::ChatGptPlan if cfg!(feature = "oidc") => "Sign in · tokens in SecretStore",
+            Self::ChatGptPlan => "Sign-in needs an OIDC build",
             Self::Builtin(p) if p.adapter().tools == aw::config::ToolSupport::Disabled => {
                 "Text chat · no tool calling"
             }
-            Self::Builtin(p) => p.base_url,
-            Self::Azure => "Chat Completions · resource origin + deployment name",
-            Self::CustomChatCompletions => "Streaming OpenAI-compatible /chat/completions endpoint",
-            Self::CustomResponses => "Streaming OpenAI-compatible /responses endpoint",
-            Self::Skip => "Stay unconfigured; Settings and aw web remain available later",
+            Self::Builtin(p) => p.api_key_env.unwrap_or(p.base_url),
+            Self::Azure => "Resource origin + deployment name",
+            Self::CustomChatCompletions => "OpenAI-compatible · /chat/completions",
+            Self::CustomResponses => "OpenAI-compatible · /responses",
+            Self::Skip => "Configure later in Settings",
         }
     }
 
@@ -155,6 +157,7 @@ struct Wizard {
     model: String,
     models: Vec<String>,
     model_selected: usize,
+    review_offset: usize,
     editor: Editor,
     notice: String,
 }
@@ -171,6 +174,7 @@ impl Default for Wizard {
             model: String::new(),
             models: Vec::new(),
             model_selected: 0,
+            review_offset: 0,
             editor: Editor::default(),
             notice: String::new(),
         }
@@ -245,7 +249,7 @@ impl Wizard {
             Step::Endpoint => "Provider base URL",
             Step::ApiEnv if self.requires_key() => "API key environment variable",
             Step::ApiEnv => "API key environment variable (optional)",
-            Step::Model => "Model ID (automatic discovery fallback)",
+            Step::Model => "Enter a model ID",
             _ => "",
         }
     }
@@ -319,6 +323,7 @@ impl Wizard {
                 }
                 self.model = value;
                 self.editor.clear();
+                self.review_offset = 0;
                 self.step = Step::Confirm;
             }
             _ => {}
@@ -367,16 +372,27 @@ impl Wizard {
         }
     }
 
+    fn model_rows(&self) -> Vec<(&str, &str)> {
+        matching_models(
+            self.models.iter().map(|id| (id.as_str(), id.as_str())),
+            self.editor.text(),
+        )
+    }
+
     fn choose_discovered_model(&mut self) {
-        if self.model_selected >= self.models.len() {
-            self.editor.clear();
-            self.notice.clear();
-            self.step = Step::Model;
-            return;
-        }
-        self.model = self.models[self.model_selected].clone();
+        let model = self
+            .model_rows()
+            .get(self.model_selected)
+            .map(|&(_, id)| id.to_owned());
+        self.editor.clear();
         self.notice.clear();
-        self.step = Step::Confirm;
+        if let Some(model) = model {
+            self.model = model;
+            self.review_offset = 0;
+            self.step = Step::Confirm;
+        } else {
+            self.step = Step::Model;
+        }
     }
 
     fn key_reference(&self) -> Option<String> {
@@ -436,6 +452,7 @@ impl Wizard {
                 if self.models.is_empty() {
                     self.back_to_credentials();
                 } else {
+                    self.editor.clear();
                     self.model_selected = self
                         .models
                         .iter()
@@ -458,207 +475,386 @@ impl Wizard {
     }
 }
 
-fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, theme_mode: aw::config::ThemeMode) {
-    let palette = crate::tui::theme::palette(theme_mode);
-    let area = frame.area();
-    frame.render_widget(Clear, area);
-    frame.render_widget(Block::default().style(palette.base_style()), area);
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(SETUP_COLOR));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+/// Search only the supplied catalog. The second field is always the provider ID.
+fn matching_models<'a>(
+    models: impl Iterator<Item = (&'a str, &'a str)>,
+    query: &str,
+) -> Vec<(&'a str, &'a str)> {
+    let query = query.trim().to_lowercase();
+    models
+        .filter(|(name, id)| {
+            query.is_empty()
+                || name.to_lowercase().contains(&query)
+                || (name != id && id.to_lowercase().contains(&query))
+        })
+        .collect()
+}
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(1),
-            Constraint::Length(2),
-        ])
-        .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "First run",
-                Style::default()
-                    .fg(SETUP_COLOR)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "  Configure a provider/model now, or skip.",
-                Style::default().fg(palette.faint),
-            ),
-        ])),
-        chunks[0],
-    );
-
-    match wizard.step {
-        Step::Choose => {
-            let mut state = ListState::default();
-            state.select(Some(wizard.selected));
-            let rows = ProviderChoice::all()
-                .map(|choice| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!("{:<34}", choice.title()),
-                            Style::default().fg(palette.foreground),
-                        ),
-                        Span::styled(choice.description(), Style::default().fg(palette.muted)),
-                    ]))
-                })
-                .collect::<Vec<_>>();
-            frame.render_stateful_widget(
-                List::new(rows).highlight_style(palette.selected_style()),
-                chunks[1],
-                &mut state,
-            );
-        }
-        Step::Name | Step::Endpoint | Step::ApiEnv | Step::Model => {
-            let prompt = wizard.input_prompt();
-            let view = wizard.editor.view(chunks[1].width.saturating_sub(2), 3);
-            let mut lines = vec![
-                Line::styled(prompt, Style::default().fg(palette.faint)),
-                Line::from(vec![
-                    Span::styled("› ", Style::default().fg(SETUP_COLOR)),
-                    Span::raw(view.lines.first().cloned().unwrap_or_default()),
-                ]),
-            ];
-            if wizard.step == Step::ApiEnv {
-                lines.push(Line::styled(
-                    "Store only the environment-variable NAME; the secret value never enters config.",
-                    Style::default().fg(palette.muted),
-                ));
+fn model_key(key: KeyEvent, selected: &mut usize, editor: &mut Editor, len: usize) -> Result<()> {
+    let last = len.saturating_sub(1);
+    match key.code {
+        KeyCode::Up => *selected = selected.saturating_sub(1),
+        KeyCode::Down => *selected = (*selected + 1).min(last),
+        KeyCode::PageUp => *selected = selected.saturating_sub(8),
+        KeyCode::PageDown => *selected = (*selected + 8).min(last),
+        KeyCode::Home => *selected = 0,
+        KeyCode::End => *selected = last,
+        _ => {
+            let before = editor.text().to_owned();
+            edit_key(editor, key, EditMode::SingleLine)
+                .map_err(|error| Error::Config(error.to_string()))?;
+            if editor.text() != before {
+                *selected = 0;
             }
-            frame.render_widget(Paragraph::new(lines), chunks[1]);
-            frame.set_cursor_position((
-                chunks[1].x + 2 + view.cursor_x,
-                chunks[1].y + 1 + view.cursor_y,
-            ));
-        }
-        Step::Discovering => {
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::styled(
-                        "Discovering available models…",
-                        Style::default()
-                            .fg(SETUP_COLOR)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Line::styled(
-                        format!(
-                            "{}  {}",
-                            wizard.endpoint,
-                            if wizard.api_key_env.is_empty() {
-                                "no credential"
-                            } else {
-                                "credential via environment"
-                            }
-                        ),
-                        Style::default().fg(palette.muted),
-                    ),
-                ]),
-                chunks[1],
-            );
-        }
-        Step::Models => {
-            let visible = usize::from(chunks[1].height.max(1));
-            let start = wizard
-                .model_selected
-                .saturating_sub(visible.saturating_sub(1));
-            let mut rows = wizard
-                .models
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(visible)
-                .map(|(index, model)| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            if index == wizard.model_selected {
-                                "● "
-                            } else {
-                                "  "
-                            },
-                            Style::default().fg(SETUP_COLOR),
-                        ),
-                        Span::styled(model, Style::default().fg(palette.foreground)),
-                    ]))
-                })
-                .collect::<Vec<_>>();
-            if start + rows.len() <= wizard.models.len() && rows.len() < visible {
-                rows.push(ListItem::new(Line::from(vec![
-                    Span::styled("  ", Style::default()),
-                    Span::styled(
-                        "Enter model ID manually…",
-                        Style::default().fg(palette.faint),
-                    ),
-                ])));
-            }
-            let mut state = ListState::default();
-            state.select(Some(
-                wizard
-                    .model_selected
-                    .saturating_sub(start)
-                    .min(rows.len().saturating_sub(1)),
-            ));
-            frame.render_stateful_widget(
-                List::new(rows).highlight_style(palette.selected_style()),
-                chunks[1],
-                &mut state,
-            );
-        }
-        Step::Confirm => {
-            let kind = wizard
-                .choice
-                .and_then(ProviderChoice::preset)
-                .expect("preset")
-                .kind;
-            let lines = vec![
-                Line::styled(
-                    "Save this profile?",
-                    Style::default()
-                        .fg(SETUP_COLOR)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::from(format!("profile   {}", wizard.profile_name)),
-                Line::from(format!("provider  {kind:?}")),
-                Line::from(format!("endpoint  {}", wizard.endpoint)),
-                Line::from(format!("model     {}", wizard.model)),
-                Line::from(format!(
-                    "secret    {}",
-                    if wizard.api_key_env.is_empty() {
-                        "none".into()
-                    } else {
-                        format!("env:{}", wizard.api_key_env)
-                    }
-                )),
-                Line::from(""),
-                Line::styled(
-                    "No provider request is made while saving.",
-                    Style::default().fg(palette.muted),
-                ),
-            ];
-            frame.render_widget(Paragraph::new(lines), chunks[1]);
         }
     }
+    Ok(())
+}
 
-    let footer = if wizard.notice.is_empty() {
-        match wizard.step {
-            Step::Choose => "↑↓ choose · PgUp/PgDn page · Enter continue · Esc skip",
-            Step::Discovering => "Discovering models…",
-            Step::Models => "↑↓ choose · Enter use model · Esc back",
-            Step::Confirm => "Enter save · Esc back · Ctrl+C skip",
-            _ => "Enter continue · Esc back · Ctrl+C skip",
+fn draw_models(
+    frame: &mut Frame<'_>,
+    colors: Palette,
+    provider: &str,
+    editor: &Editor,
+    models: &[(&str, &str)],
+    selected: usize,
+    manual: bool,
+) {
+    let area = menu::page(frame, colors, 23);
+    let title = Line::from(vec![
+        Span::styled("Choose model", colors.markdown_strong_style()),
+        Span::styled(format!("  ·  {provider}"), colors.muted),
+    ]);
+    let note = match models.get(selected) {
+        Some(&(_, id)) if id.width() > usize::from(area.width) => {
+            format!(
+                "…{}",
+                menu::tail(id, usize::from(area.width.saturating_sub(1)))
+            )
         }
+        Some(&(name, id)) if name != id || id.width() + 2 > usize::from(area.width) => {
+            id.to_owned()
+        }
+        _ => "Choosing a model does not send a prompt.".to_owned(),
+    };
+    let esc = if manual {
+        "back"
     } else {
-        &wizard.notice
+        "cancel sign-in setup"
+    };
+    let list = menu::search_page(
+        frame,
+        area,
+        colors,
+        (
+            title,
+            &format!(
+                "{} {}",
+                models.len(),
+                if models.len() == 1 { "model" } else { "models" }
+            ),
+        ),
+        (editor, "Filter models…"),
+        &note,
+        &[
+            ("↑↓", "move"),
+            ("Enter", "select"),
+            ("Esc", esc),
+            ("PgUp/PgDn", "page"),
+        ],
+    );
+    let visible = menu::window(models.len() + usize::from(manual), selected, list.height);
+    for (rect, index) in list.rows().zip(visible) {
+        let (name, id) = models
+            .get(index)
+            .copied()
+            .unwrap_or(("Enter model ID manually…", ""));
+        let column = if name != id && rect.width >= 40 {
+            rect.width / 2
+        } else {
+            0
+        };
+        menu::choice(
+            frame,
+            rect,
+            colors,
+            index == selected,
+            name,
+            column,
+            Span::styled(id, colors.muted),
+        );
+    }
+    if models.is_empty() && !manual {
+        frame.render_widget(Line::styled("No matching models", colors.muted), list);
+    }
+}
+
+fn draw_providers(frame: &mut Frame<'_>, selected: usize, colors: Palette) {
+    let area = menu::page(frame, colors, 25);
+    if area.is_empty() {
+        return;
+    }
+    let gap = u16::from(area.height >= 10);
+    let header = u16::from(area.height >= 2);
+    let footer = u16::from(area.height >= 3);
+    let intro = u16::from(area.height >= 7 && area.width >= 40);
+    let note = u16::from(area.height >= 6);
+    let count = ProviderChoice::all().count();
+    if header != 0 {
+        let mut title = Vec::new();
+        if area.width >= 30 {
+            title.extend([
+                Span::styled("aw", colors.user_marker_style()),
+                Span::styled("  ·  ", colors.faint),
+            ]);
+        }
+        title.push(Span::styled(
+            "Choose a provider",
+            colors.markdown_strong_style(),
+        ));
+        let right = format!("Setup  /  Provider    {} / {count}", selected + 1);
+        menu::heading(frame, menu::row(area, 0), Line::from(title), &right, colors);
+    }
+    if intro != 0 {
+        let text = if area.width >= 58 {
+            "Pick where requests will go. You can also skip setup."
+        } else {
+            "Pick where requests will go."
+        };
+        frame.render_widget(
+            Line::styled(text, colors.muted),
+            menu::row(area, header + gap),
+        );
+    }
+    let top = header + intro + gap * (1 + intro);
+    let list = Rect {
+        y: area.y + top,
+        height: area.height - top - note - footer - 2 * gap,
+        ..area
+    };
+    let range = menu::window(count, selected, list.height);
+    let choices = ProviderChoice::all().enumerate().skip(range.start);
+    for (rect, (index, choice)) in list.rows().zip(choices) {
+        let column = if rect.width >= 40 {
+            (rect.width / 2).clamp(26, 34)
+        } else {
+            0
+        };
+        menu::choice(
+            frame,
+            rect,
+            colors,
+            index == selected,
+            choice.title(),
+            column,
+            Span::styled(choice.description(), colors.muted),
+        );
+    }
+    if note != 0 {
+        let choice = ProviderChoice::all()
+            .nth(selected)
+            .expect("selected provider");
+        let detail = match choice {
+            ProviderChoice::Builtin(p) if area.width >= 40 && p.api_key_env.is_some() => p.base_url,
+            _ if area.width < 40 => choice.description(),
+            _ => "",
+        };
+        menu::cell(
+            frame,
+            menu::row(area, top + list.height + gap),
+            detail,
+            Style::default().fg(colors.muted),
+        );
+    }
+    if footer != 0 {
+        menu::hints(
+            frame,
+            menu::row(area, area.height - 1),
+            colors,
+            &[
+                ("↑↓", "move"),
+                ("Enter", "continue"),
+                ("Esc", "skip"),
+                ("PgUp/PgDn", "page"),
+            ],
+        );
+    }
+}
+
+fn draw_review(frame: &mut Frame<'_>, area: Rect, wizard: &mut Wizard, colors: Palette) -> bool {
+    let mut lines = Vec::new();
+    let kind = wizard
+        .choice
+        .and_then(ProviderChoice::preset)
+        .expect("preset")
+        .kind;
+    for (label, value) in [
+        ("Profile", wizard.profile_name.as_str()),
+        ("Provider", kind.label()),
+        ("Endpoint", wizard.endpoint.as_str()),
+        ("Model", wizard.model.as_str()),
+        (
+            "Key env",
+            if wizard.api_key_env.is_empty() {
+                "None"
+            } else {
+                wizard.api_key_env.as_str()
+            },
+        ),
+    ] {
+        let mut prefix = vec![Span::styled(format!("{label:<10}"), colors.muted)];
+        if area.width < 20 {
+            lines.push(Line::from(std::mem::take(&mut prefix)));
+        }
+        lines.extend(super::markdown::wrap_with_prefix(
+            prefix,
+            vec![Span::styled(aw_editor::display(value), colors.foreground)],
+            usize::from(area.width),
+            true,
+        ));
+    }
+    let max = lines.len().saturating_sub(usize::from(area.height));
+    wizard.review_offset = wizard.review_offset.min(max);
+    frame.render_widget(
+        Paragraph::new(
+            lines
+                .into_iter()
+                .skip(wizard.review_offset)
+                .collect::<Vec<_>>(),
+        ),
+        area,
+    );
+    max > 0
+}
+
+fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
+    let provider = wizard.choice.map_or("", ProviderChoice::title);
+    let title = match wizard.step {
+        Step::Choose => return draw_providers(frame, wizard.selected, colors),
+        Step::Models => {
+            return draw_models(
+                frame,
+                colors,
+                provider,
+                &wizard.editor,
+                &wizard.model_rows(),
+                wizard.model_selected,
+                true,
+            )
+        }
+        Step::Confirm => "Save this profile?",
+        Step::Discovering => "Discovering available models…",
+        Step::ApiEnv if frame.area().width < 44 => {
+            if wizard.requires_key() {
+                "Key variable name"
+            } else {
+                "Key variable (optional)"
+            }
+        }
+        _ => wizard.input_prompt(),
+    };
+    let area = menu::page(
+        frame,
+        colors,
+        if wizard.step == Step::Confirm { 15 } else { 11 },
+    );
+    if area.is_empty() {
+        return;
+    }
+    let gap = u16::from(area.height >= 9);
+    let header = u16::from(area.height >= 2 || wizard.step == Step::Discovering);
+    let notice = !wizard.notice.is_empty();
+    let footer =
+        u16::from(area.height >= 3 + u16::from(notice) && wizard.step != Step::Discovering);
+    if header != 0 {
+        menu::heading(
+            frame,
+            menu::row(area, 0),
+            Line::styled(title, colors.markdown_strong_style()),
+            provider,
+            colors,
+        );
+    }
+    let top = header + gap;
+    let mut body = Rect {
+        y: area.y + top,
+        height: area.height - top - footer - gap,
+        ..area
+    };
+    let mut scroll = false;
+    match wizard.step {
+        Step::Discovering => {
+            let key = if wizard.api_key_env.is_empty() {
+                "No credential"
+            } else {
+                "Credential via environment"
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{}\n{key}", aw_editor::display(&wizard.endpoint)))
+                    .style(Style::default().fg(colors.muted))
+                    .wrap(Wrap { trim: true }),
+                body,
+            );
+            return;
+        }
+        Step::Confirm => {
+            let notes = if notice {
+                2.min(body.height.saturating_sub(1))
+            } else {
+                u16::from(body.height >= 7)
+            };
+            body.height -= notes;
+            scroll = draw_review(frame, body, wizard, colors);
+            body = Rect {
+                y: body.bottom(),
+                height: notes,
+                ..body
+            };
+        }
+        _ => {
+            menu::field(frame, menu::row(body, 0), colors, &wizard.editor, "", None);
+            body.y += 1 + gap;
+            body.height -= 1 + gap;
+        }
+    }
+    let note = if notice {
+        aw_editor::display(&wizard.notice)
+    } else {
+        match wizard.step {
+            Step::ApiEnv if wizard.choice == Some(ProviderChoice::Azure) => {
+                "Variable name only, not the key.".to_owned()
+            }
+            Step::ApiEnv => format!(
+                "Variable name only, not the key.\nEnter loads models and may contact {}.",
+                aw_editor::display(&wizard.endpoint)
+            ),
+            Step::Confirm => {
+                "Saving sets the default. No provider request is made while saving.".to_owned()
+            }
+            _ => String::new(),
+        }
+    };
+    let style = if notice {
+        colors.error_style()
+    } else {
+        Style::default().fg(colors.muted)
     };
     frame.render_widget(
-        Paragraph::new(Span::styled(footer, Style::default().fg(palette.muted))),
-        chunks[2],
+        Paragraph::new(note).style(style).wrap(Wrap { trim: true }),
+        body,
     );
+    if footer != 0 {
+        let enter = if wizard.step == Step::Confirm {
+            "save"
+        } else {
+            "continue"
+        };
+        let mut keys = vec![("Enter", enter), ("Esc", "back"), ("Ctrl+C", "skip")];
+        if scroll {
+            keys.insert(0, ("↑↓", "review"));
+        }
+        menu::hints(frame, menu::row(area, area.height - 1), colors, &keys);
+    }
 }
 
 #[cfg(feature = "oidc")]
@@ -676,74 +872,23 @@ pub fn choose_chatgpt_model(
             "ChatGPT model selection requires an interactive terminal".into(),
         ));
     }
-    let _session = TerminalSession::enter(Surface::Scrollback)?;
-    let mut terminal = inline_terminal(15)?;
+    let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut selected = 0usize;
-    let palette = crate::tui::theme::palette(theme_mode);
+    let mut editor = Editor::default();
+    let colors = palette_for(&aw::config::UiConfig {
+        theme: theme_mode,
+        ..Default::default()
+    });
     loop {
-        terminal.draw(|frame| {
-            let area = frame.area();
-            frame.render_widget(Clear, area);
-            frame.render_widget(Block::default().style(palette.base_style()), area);
-            let block = Block::default()
-                .borders(Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(palette.muted));
-            let inner = block.inner(area);
-            frame.render_widget(block, area);
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(2),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                ])
-                .split(inner);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        "ChatGPT",
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "  Choose a model available to this signed-in account.",
-                        Style::default().fg(palette.faint),
-                    ),
-                ])),
-                chunks[0],
-            );
-            let visible = usize::from(chunks[1].height.max(1));
-            let start = selected.saturating_sub(visible.saturating_sub(1));
-            let rows = models
+        let rows = matching_models(
+            models
                 .iter()
-                .skip(start)
-                .take(visible)
-                .map(|model| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!("{:<28}", model.display_name),
-                            Style::default().fg(palette.foreground),
-                        ),
-                        Span::styled(&model.slug, Style::default().fg(palette.muted)),
-                    ]))
-                })
-                .collect::<Vec<_>>();
-            let mut state = ListState::default();
-            state.select(Some(selected.saturating_sub(start)));
-            frame.render_stateful_widget(
-                List::new(rows).highlight_style(palette.selected_style()),
-                chunks[1],
-                &mut state,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "↑↓ choose · Enter use model · Esc cancel sign-in setup",
-                    Style::default().fg(palette.muted),
-                )),
-                chunks[2],
-            );
-        })?;
+                .map(|model| (model.display_name.as_str(), model.slug.as_str())),
+            editor.text(),
+        );
+        terminal
+            .draw(|frame| draw_models(frame, colors, "ChatGPT", &editor, &rows, selected, false))?;
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -751,21 +896,13 @@ pub fn choose_chatgpt_model(
             continue;
         }
         match key.code {
-            KeyCode::Up => selected = selected.saturating_sub(1),
-            KeyCode::Down => selected = (selected + 1).min(models.len() - 1),
-            KeyCode::PageUp => selected = selected.saturating_sub(8),
-            KeyCode::PageDown => selected = (selected + 8).min(models.len() - 1),
-            KeyCode::Home => selected = 0,
-            KeyCode::End => selected = models.len() - 1,
             KeyCode::Enter => {
-                terminal.clear()?;
-                return Ok(Some(models[selected].slug.clone()));
+                if let Some(&(_, id)) = rows.get(selected) {
+                    return Ok(Some(id.to_owned()));
+                }
             }
-            KeyCode::Esc => {
-                terminal.clear()?;
-                return Ok(None);
-            }
-            _ => {}
+            KeyCode::Esc => return Ok(None),
+            _ => model_key(key, &mut selected, &mut editor, rows.len())?,
         }
     }
 }
@@ -780,12 +917,15 @@ pub fn run_with_discovery(
                 .into(),
         ));
     }
-    let _session = TerminalSession::enter(Surface::Scrollback)?;
-    let mut terminal = inline_terminal(15)?;
+    // The invoking presenter has released input. Drop the terminal before the
+    // guard returns the alternate buffer to its owner, including on OAuth handoff.
+    let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let colors = palette_for(&config.ui);
     let mut wizard = Wizard::default();
 
     loop {
-        terminal.draw(|frame| draw(frame, &mut wizard, config.ui.theme))?;
+        terminal.draw(|frame| draw(frame, &mut wizard, colors))?;
 
         if wizard.step == Step::Discovering {
             let result = wizard.discovery_profile().and_then(|mut profile| {
@@ -804,16 +944,12 @@ pub fn run_with_discovery(
             continue;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            terminal.clear()?;
             return Ok(OnboardingOutcome::Skip);
         }
 
         match wizard.step {
             Step::Choose => match key.code {
-                KeyCode::Esc => {
-                    terminal.clear()?;
-                    return Ok(OnboardingOutcome::Skip);
-                }
+                KeyCode::Esc => return Ok(OnboardingOutcome::Skip),
                 KeyCode::Home => wizard.selected = 0,
                 KeyCode::End => wizard.selected = ProviderChoice::all().count() - 1,
                 KeyCode::PageUp => wizard.selected = wizard.selected.saturating_sub(8),
@@ -827,7 +963,6 @@ pub fn run_with_discovery(
                 }
                 KeyCode::Enter => {
                     if let Some(outcome) = wizard.select(config) {
-                        terminal.clear()?;
                         return Ok(outcome);
                     }
                 }
@@ -848,33 +983,21 @@ pub fn run_with_discovery(
             },
             Step::Models => match key.code {
                 KeyCode::Esc => wizard.back(),
-                KeyCode::Up => {
-                    wizard.model_selected = wizard.model_selected.saturating_sub(1);
-                }
-                KeyCode::Down => {
-                    wizard.model_selected = (wizard.model_selected + 1).min(wizard.models.len());
-                }
-                KeyCode::PageUp => {
-                    wizard.model_selected = wizard.model_selected.saturating_sub(8);
-                }
-                KeyCode::PageDown => {
-                    wizard.model_selected = (wizard.model_selected + 8).min(wizard.models.len());
-                }
-                KeyCode::Home => wizard.model_selected = 0,
-                KeyCode::End => wizard.model_selected = wizard.models.len(),
                 KeyCode::Enter => wizard.choose_discovered_model(),
-                _ => {}
+                _ => {
+                    let len = wizard.model_rows().len() + 1;
+                    model_key(key, &mut wizard.model_selected, &mut wizard.editor, len)?;
+                }
             },
             Step::Discovering => unreachable!("discovery is handled before reading input"),
             Step::Confirm => match key.code {
                 KeyCode::Esc => wizard.back(),
+                KeyCode::Up => wizard.review_offset = wizard.review_offset.saturating_sub(1),
+                KeyCode::Down => wizard.review_offset = wizard.review_offset.saturating_add(1),
                 KeyCode::Enter => {
                     let update = wizard.update();
                     match aw::config::apply_profile_update(config, update.clone()) {
-                        Ok(_) => {
-                            terminal.clear()?;
-                            return Ok(OnboardingOutcome::Save(update));
-                        }
+                        Ok(_) => return Ok(OnboardingOutcome::Save(update)),
                         Err(error) => {
                             wizard.notice = error.to_string();
                         }
@@ -934,6 +1057,61 @@ mod tests {
         assert_eq!(preset.base_url, "https://ollama.com");
         assert_eq!(preset.api_key_env, Some("OLLAMA_API_KEY"));
         assert_eq!(preset.kind, ProviderKind::Ollama);
+    }
+
+    #[test]
+    fn compact_setup_filters_locally_and_confirms_the_exact_catalog_id() {
+        let config = FileConfig::default();
+        let colors = super::super::theme::palette(aw::config::ThemeMode::Dark);
+        let mut wizard = Wizard {
+            selected: ProviderChoice::all()
+                .position(|choice| choice.title() == "Ollama Cloud")
+                .unwrap(),
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(26, 7)).unwrap();
+        let render = |terminal: &mut Terminal<ratatui::backend::TestBackend>,
+                      wizard: &mut Wizard| {
+            terminal.draw(|frame| draw(frame, wizard, colors)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let providers = render(&mut terminal, &mut wizard);
+        assert!(providers.contains("› Ollama Cloud"));
+        assert!(providers.contains("OLLAMA_API_KEY"));
+        wizard.select(&config);
+        wizard.submit_input(&config).unwrap();
+        wizard.submit_input(&config).unwrap();
+        assert_eq!(wizard.step, Step::Discovering);
+        wizard.apply_discovery(Ok(vec!["first".into(), "second".into()]));
+        let key = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE);
+        model_key(key, &mut wizard.model_selected, &mut wizard.editor, 3).unwrap();
+        let models = render(&mut terminal, &mut wizard);
+        assert!(models.contains("› second"));
+        assert!(!models.contains("first"));
+        assert!(!models.contains("Cached"));
+        wizard.choose_discovered_model();
+        assert_eq!(wizard.step, Step::Confirm);
+        assert_eq!(wizard.update().default_model.as_deref(), Some("second"));
+        wizard.review_offset = usize::MAX;
+        assert!(render(&mut terminal, &mut wizard).contains("OLLAMA_API_KEY"));
+        wizard.back();
+        assert_eq!(wizard.model_selected, 1);
+        assert!(wizard.editor.is_empty());
+        model_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &mut wizard.model_selected,
+            &mut wizard.editor,
+            3,
+        )
+        .unwrap();
+        wizard.choose_discovered_model();
+        assert_eq!(wizard.step, Step::Model);
     }
 
     #[test]

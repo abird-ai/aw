@@ -2,6 +2,65 @@
 //! Owns visible rows, rendering, hit geometry and demand-driven presentation work.
 use super::*;
 
+/// Keep the reader's requested top separately from the clamped viewport. A
+/// tall projection can temporarily fit the entire document. Wrapping also
+/// changes row numbers, so bookmark the passage, not a fraction of the tail.
+#[derive(Default)]
+pub(super) struct ReadingPosition {
+    painted: Option<Viewport>,
+    width: u16,
+    row: usize,
+    passage: usize,
+}
+
+impl ReadingPosition {
+    fn project(
+        &mut self,
+        viewport: &mut Viewport,
+        area: Rect,
+        count: usize,
+        overscroll: bool,
+        transcript: Option<&[Line<'_>]>,
+    ) {
+        // Soft wraps drop spaces; padding, continuations and horizontal rules
+        // add them. Count a blank as one step to preserve paragraph breaks.
+        let units = |line: &Line<'_>| crate::tui::agent_chrome::passage_units(line).max(1);
+        let moved = self.painted != Some(*viewport);
+        let requested = viewport.offset();
+        let height = usize::from(area.height);
+        viewport.configure(count, height, overscroll);
+        let mut tail = Viewport::following_end();
+        tail.configure(count, height, overscroll);
+        if *viewport == tail {
+            self.painted = None;
+            return;
+        }
+        if moved {
+            self.row = requested;
+            if let Some(lines) = transcript {
+                self.passage = lines.iter().take(self.row).map(units).sum();
+            }
+        } else if self.width != area.width {
+            if let Some(lines) = transcript {
+                let mut end = 0;
+                self.row = lines
+                    .iter()
+                    .position(|line| {
+                        end += units(line);
+                        end > self.passage
+                    })
+                    .unwrap_or(count);
+            }
+        }
+        if self.row != viewport.offset() {
+            viewport.home();
+            viewport.scroll(self.row as isize);
+        }
+        self.width = area.width;
+        self.painted = Some(*viewport);
+    }
+}
+
 impl Ui {
     pub(super) fn conversation_lines(&self, width: u16) -> Vec<String> {
         crate::tui::markdown::plain_lines(&self.conversation_view_lines(width))
@@ -278,14 +337,15 @@ impl Ui {
     }
 
     pub(in crate::workspace) fn schedule_visible_background_work(&mut self) {
+        self.resize_visible_terminals();
         self.schedule_agent_views();
-        let Some(tab) = self.layout.active(self.layout.focused).cloned() else {
-            return;
-        };
-        if !matches!(tab.target, Target::Conversation) {
-            return;
-        }
-        let Some(view) = self.selectable_views.get(&tab.id) else {
+        let Some(view) = self.selectable_views.iter().find_map(|(id, view)| {
+            matches!(
+                self.layout.tabs.get(id).map(|t| &t.target),
+                Some(Target::Conversation)
+            )
+            .then_some(view)
+        }) else {
             return;
         };
         let width = view.area.width;
@@ -410,7 +470,11 @@ impl Ui {
                 else{rows.join("\n")}
             },
             Target::File{scope_id,path}=>format!("File: {} — read only; not model context\n\n{}",path,self.files.get(&FileKey::new(scope_id.clone(),path.clone())).map(String::as_str).unwrap_or("Loading explicit local file preview…")),
-            Target::Help=>format!("{}\n{}\nExplicit human browsing root: {}",WORKSPACE_KEYMAP,HELP,self.root.display()),
+            Target::Help=>{
+                let header = crate::tui::agent_chrome::AgentHeader::from_resources(&self.snapshot.loaded_resources);
+                let resources = crate::tui::agent_chrome::header_lines(&header, crate::tui::agent_chrome::HeaderMode::Full, &self.ui_config);
+                format!("{}\n{}\n{}\nExplicit human browsing root: {}",crate::tui::markdown::plain_lines(&resources).join("\n"),WORKSPACE_KEYMAP,HELP,self.root.display())
+            },
             Target::Diff{review}=>match self.git.reviews.get(review){Some(entry)=>{let r=entry.display();let mut text=format!("{} · {} · {}{}\nSnapshot {}\n",r.root_label,r.path_label,r.basis,if self.git.reviewed.contains(review){" [REVIEWED]"}else{""},r.id);for (i,line) in r.lines.iter().enumerate(){text.push_str(&format!("{:>4} {:>6} {:>6} {}\n",i+1,line.old.map(|n|n.to_string()).unwrap_or_default(),line.new.map(|n|n.to_string()).unwrap_or_default(),line.text));}if let Some(comments)=self.git.comments.get(review){for c in comments{text.push_str(&format!("\nCOMMENT row {}: {}\n",c.row+1,c.text));}}
                 if r.truncated_display{text.push_str(r.truncation_notice());text.push('\n');}text},None=>"Review no longer cached. Reopen from Git; no stale patch is applied automatically.".into()},
             Target::Terminal{..}=>"Terminal renderer unavailable; use terminal-start for an explicit new process".into(),
@@ -450,7 +514,7 @@ impl Ui {
         let revision = match target {
             Target::File { .. } => self.file_revision,
             Target::Diff { .. } => self.git.revision,
-            Target::Settings | Target::Help => 0,
+            Target::Settings => 0,
             _ => self.snapshot.generation,
         };
         if let Some(c) = self.rendered.get(&id) {
@@ -554,20 +618,10 @@ impl Ui {
             Target::Settings => "Settings".into(),
             Target::Help => "Help".into(),
         };
-        truncate_cells(&raw, 24)
-    }
-
-    pub(super) fn tab_color(&self, target: &Target) -> Color {
-        let palette = crate::tui::theme::palette_for(&self.ui_config);
-        match target {
-            Target::Conversation => palette.success,
-            Target::AgentView { .. }
-            | Target::File { .. }
-            | Target::Activity
-            | Target::Settings => palette.accent,
-            Target::Diff { .. } | Target::Terminal { .. } | Target::ContextFlow => palette.warning,
-            Target::SessionTree | Target::Help => palette.muted,
-        }
+        truncate_cells(
+            &aw::presentation::safe_text(&raw).replace(['\n', '\r', '\t'], " "),
+            24,
+        )
     }
 
     pub(super) fn tab_dirty(&self, target: &Target) -> bool {
@@ -611,12 +665,14 @@ impl Ui {
             .unwrap_or_else(|| session.to_owned())
     }
 
-    pub(super) fn draw_agent_sidecar(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        if area.width < 36 || area.height < 4 {
-            return;
+    // Owned rows in Activity, or a compact rail above the transcript when
+    // Activity folds. Never draw a floating box across selectable text.
+    pub(super) fn draw_agent_sidecar(&mut self, frame: &mut Frame<'_>, mut area: Rect) -> u16 {
+        if area.width < 14 || area.height < 2 {
+            return 0;
         }
         let Some((parent, children)) = self.agent_family() else {
-            return;
+            return 0;
         };
         let current = self.snapshot.session.as_deref();
         let palette = crate::tui::theme::palette_for(&self.ui_config);
@@ -650,96 +706,67 @@ impl Ui {
             } else {
                 "  "
             };
-            rows.push((
-                child.child_session.clone(),
-                Line::from(vec![
-                    Span::styled(format!("{current_mark}{icon} "), Style::default().fg(color)),
-                    Span::styled(
-                        truncate_cells(
-                            &if child.tool_mode == "off" {
-                                title
-                            } else {
-                                format!("{} · isolated · {title}", child.tool_mode)
-                            },
-                            38,
-                        ),
-                        Style::default().fg(palette.foreground),
-                    ),
-                ]),
-            ));
+            let mode =
+                (child.tool_mode != "off").then(|| format!("{} · isolated", child.tool_mode));
+            let mut line = Line::from(vec![
+                Span::styled(format!("{current_mark}{icon} "), Style::default().fg(color)),
+                Span::styled(
+                    truncate_cells(&title, usize::from(area.width.saturating_sub(4))),
+                    palette.text_style(),
+                ),
+            ]);
+            let mut detail = None;
+            if let Some(mode) = mode {
+                let quiet = Style::default().fg(palette.muted);
+                if line.width() + 3 + mode.width() <= usize::from(area.width) {
+                    line.spans.push(Span::styled(format!(" · {mode}"), quiet));
+                } else {
+                    detail = Some(Line::styled(format!("    {mode}"), quiet));
+                }
+            }
+            rows.push((child.child_session.clone(), line));
+            if let Some(detail) = detail {
+                rows.push((child.child_session.clone(), detail));
+            }
         }
 
-        if rows.is_empty() {
-            return;
+        let height = area.height;
+        let mut title = "Subagents".to_owned();
+        let mut detail = None;
+        if let Some(budget) = &self.snapshot.delegation_budget {
+            title.push_str(&format!(
+                " {} {}/{}",
+                budget.state, budget.children_created, budget.max_children_created
+            ));
+            let counts = format!(
+                "active {}/{} · calls {}/{}",
+                budget.active_children,
+                budget.max_active_children,
+                budget.model_attempts_started,
+                budget.max_model_attempts
+            );
+            if title.width() + counts.width() + 3 <= usize::from(area.width) {
+                title.push_str(&format!(" · {counts}"));
+            } else if height >= 3 {
+                detail = Some(counts);
+            }
         }
-        let max_width = if self.snapshot.delegation_budget.is_some() {
-            58
-        } else {
-            42
-        };
-        let width = area.width.saturating_sub(2).min(max_width);
-        if width < 28 {
-            return;
-        }
-        let height = (rows.len() as u16).saturating_add(2).min(area.height);
-        let rect = Rect {
-            x: area.x.saturating_add(area.width.saturating_sub(width)),
-            y: area.y,
-            width,
-            height,
-        };
-        frame.render_widget(Clear, rect);
-        let budget_title = self
-            .snapshot
-            .delegation_budget
-            .as_ref()
-            .map(|budget| {
-                format!(
-                    " Subagents {} {}/{} · active {}/{} · calls {}/{} ",
-                    budget.state,
-                    budget.children_created,
-                    budget.max_children_created,
-                    budget.active_children,
-                    budget.max_active_children,
-                    budget.model_attempts_started,
-                    budget.max_model_attempts,
-                )
-            })
-            .unwrap_or_else(|| " Subagents ".into());
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(Span::styled(
-                truncate_cells(&budget_title, usize::from(width.saturating_sub(2))),
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .style(palette.base_style())
-            .border_style(Style::default().fg(palette.muted));
-        let inner = block.inner(rect);
-        frame.render_widget(block, rect);
         frame.render_widget(
-            Paragraph::new(
-                rows.iter()
-                    .take(usize::from(inner.height))
-                    .map(|(_, line)| line.clone())
-                    .collect::<Vec<_>>(),
-            ),
-            inner,
+            Paragraph::new(title).style(palette.text_style().add_modifier(Modifier::BOLD)),
+            chrome::take_rows(&mut area, 1),
         );
-        for (index, (session, _)) in rows.iter().take(usize::from(inner.height)).enumerate() {
-            self.hit(
-                Rect {
-                    x: inner.x,
-                    y: inner.y.saturating_add(index as u16),
-                    width: inner.width,
-                    height: 1,
-                },
-                Hit::AgentSession {
-                    session: session.clone(),
-                },
+        if let Some(detail) = detail {
+            frame.render_widget(
+                Paragraph::new(detail).style(Style::default().fg(palette.muted)),
+                chrome::take_rows(&mut area, 1),
             );
         }
+        for (session, line) in rows.into_iter().take(usize::from(area.height)) {
+            let row = chrome::take_rows(&mut area, 1);
+            frame.render_widget(line, row);
+            self.hit(row, Hit::AgentSession { session });
+        }
+        height - area.height
     }
 
     pub(super) fn open_settings(&mut self) {
@@ -900,8 +927,47 @@ impl Ui {
         }
     }
 
+    // Use the same post-header rectangle as terminals::draw. No entry for a
+    // folded or undersized view; a duplicate view cannot outvote the owner.
+    pub(super) fn terminal_sizes(&self) -> BTreeMap<&str, (u16, u16)> {
+        let focused = self.layout.active(self.layout.focused).map(|t| t.id);
+        let mut sizes = BTreeMap::new();
+        for (id, area) in &self.terminal_areas {
+            let Some(Target::Terminal { terminal }) = self.layout.tabs.get(id).map(|t| &t.target)
+            else {
+                continue;
+            };
+            if area.width >= 4 && area.height >= 3 {
+                let size = ((area.height - 1).min(120), area.width.min(300));
+                if Some(*id) == focused {
+                    sizes.insert(terminal.as_str(), size);
+                } else {
+                    sizes.entry(terminal.as_str()).or_insert(size);
+                }
+            }
+        }
+        sizes
+    }
+
+    fn resize_visible_terminals(&self) {
+        if let Some(pool) = &self.terminal_pool {
+            for (id, (rows, cols)) in self.terminal_sizes() {
+                if matches!(
+                    pool.dock_mode(id),
+                    Some(
+                        super::super::terminal_control::Mode::Local
+                            | super::super::terminal_control::Mode::Offered
+                    )
+                ) {
+                    let _ = pool.resize_local(id, rows, cols);
+                }
+            }
+        }
+    }
+
     pub(in crate::workspace) fn draw(&mut self, frame: &mut Frame<'_>) {
         self.can_submit = false;
+        self.terminal_areas.clear();
         self.hit_regions.clear();
         self.selectable_views.clear();
         let palette = crate::tui::theme::palette_for(&self.ui_config);
@@ -948,8 +1014,6 @@ impl Ui {
             self.snapshot.performance.as_ref(),
             area.width,
         );
-        // P6-8B: v2 regions are opt-in. No extra chrome, header, footer or
-        // pane offset is introduced for the original default UiConfig.
         let below_status = extensions::project_status(
             Slot::BelowStatus,
             &self.ui_config,
@@ -959,7 +1023,12 @@ impl Ui {
         );
         let below_rows = below_status.len().min(2) as u16;
         let status_rows = status_lines.len().min(6) as u16;
-        let footer_rows = status_rows.saturating_add(below_rows).saturating_add(1);
+        let show_notice = self.search.is_some()
+            || !self.notice.is_empty()
+            || self.snapshot.needs_inspection
+            || (!self.snapshot.status.is_empty()
+                && self.snapshot.status != "Workspace opened without a new model request.");
+        let footer_rows = status_rows + below_rows + u16::from(show_notice);
         if area.height <= footer_rows.saturating_add(1) {
             return;
         }
@@ -995,10 +1064,11 @@ impl Ui {
         } else {
             0
         };
-        let body_height = area.height - footer_rows;
+        let title_rows = u16::from(area.height >= 10) + u16::from(area.height >= 22);
+        let body_height = area.height.saturating_sub(footer_rows + title_rows);
         let body = ModelRect {
             x: area.x + left_width,
-            y: area.y,
+            y: area.y + title_rows,
             width: area.width - left_width - right_width,
             height: body_height,
         };
@@ -1017,39 +1087,25 @@ impl Ui {
             projected_layout = Some(layout);
         }
         let geometry_layout = projected_layout.as_ref().unwrap_or(&self.layout);
-        if let Ok(geometry) = geometry_layout.geometry(body, self.maximized) {
-            let mut sizes = BTreeMap::<String, (bool, u16, u16)>::new();
-            for item in &geometry.visible {
-                if let Some(Target::Terminal { terminal }) =
-                    self.layout.active(item.pane).map(|t| &t.target)
-                {
-                    let pane_area = Self::pane_content_area(
-                        Rect {
-                            x: item.area.x,
-                            y: item.area.y,
-                            width: item.area.width,
-                            height: item.area.height,
-                        },
-                        &geometry.visible,
-                    );
-                    let cols = pane_area.width.min(300);
-                    // One tab row and the terminal's own factual status row.
-                    let rows = pane_area.height.saturating_sub(2).min(120);
-                    if cols >= 4 && rows >= 2 {
-                        let focused = item.pane == self.layout.focused;
-                        if !sizes.contains_key(terminal) || focused {
-                            sizes.insert(terminal.clone(), (focused, rows, cols));
-                        }
-                    }
-                }
+        let focus_only = body.width < 92
+            || body.height < 12
+            || (self.maximized && !self.reviewing(self.layout.focused));
+        if let Ok(geometry) = geometry_layout.geometry(body, focus_only) {
+            if title_rows != 0 {
+                self.draw_title(
+                    frame,
+                    Rect { height: 1, ..area },
+                    geometry.hidden > 0 || hide_explorer,
+                );
             }
-            if let Some(pool) = &self.terminal_pool {
-                for (id, (_, rows, cols)) in sizes {
-                    if let Some(terminal) = pool.get(&id) {
-                        let _ = pool.resize_local(&terminal.id, rows, cols);
-                    }
-                }
-            }
+            self.chrome.activity_visible = geometry.visible.iter().any(|item| {
+                matches!(
+                    self.layout.panes.get(&item.pane),
+                    Some(Pane::Navigator {
+                        kind: Navigator::Sessions
+                    })
+                ) && self.paired_sidebar(item.pane, item.area.height)
+            });
             for item in &geometry.visible {
                 let rect = Rect {
                     x: item.area.x,
@@ -1087,7 +1143,7 @@ impl Ui {
                     Paragraph::new(left_status.clone()).style(Style::default().fg(palette.muted)),
                     Rect {
                         x: area.x,
-                        y: area.y,
+                        y: body.y,
                         width: left_width,
                         height: body_height,
                     },
@@ -1098,7 +1154,7 @@ impl Ui {
                     Paragraph::new(right_status.clone()).style(Style::default().fg(palette.muted)),
                     Rect {
                         x: area.x + area.width - right_width,
-                        y: area.y,
+                        y: body.y,
                         width: right_width,
                         height: body_height,
                     },
@@ -1116,7 +1172,7 @@ impl Ui {
                     .style(Style::default().fg(palette.muted)),
                     Rect {
                         x: area.x,
-                        y: area.y + body_height,
+                        y: body.y + body_height,
                         width: area.width,
                         height: below_rows,
                     },
@@ -1149,24 +1205,8 @@ impl Ui {
                 self.notice.clone()
             } else if self.snapshot.needs_inspection {
                 "Inspection required before more model work · F1 for actions".into()
-            } else if !self.snapshot.status.is_empty()
-                && self.snapshot.status != "Workspace opened without a new model request."
-            {
-                self.snapshot.status.clone()
             } else {
-                let focused = self
-                    .layout
-                    .active(self.layout.focused)
-                    .map(|tab| &tab.target);
-                match focused {
-                    Some(Target::Conversation) => {
-                        "? shortcuts · / commands · /minimal return to Agent".into()
-                    }
-                    Some(Target::Terminal { .. }) => {
-                        "Ctrl+` return to workspace · F1 commands".into()
-                    }
-                    _ => "? shortcuts · F1 commands".into(),
-                }
+                self.snapshot.status.clone()
             };
             frame.render_widget(
                 Paragraph::new(aw_workspace::editor::display(&hint))
@@ -1175,7 +1215,7 @@ impl Ui {
                     x: area.x,
                     y: area.y + area.height - 1,
                     width: area.width,
-                    height: 1,
+                    height: u16::from(show_notice),
                 },
             );
         }
@@ -1183,1078 +1223,928 @@ impl Ui {
             self.draw_palette(frame, area);
         }
     }
-    pub(super) fn draw_pane(&mut self, frame: &mut Frame<'_>, id: Id, area: Rect) {
-        let Some(pane) = self.layout.panes.get(&id).cloned() else {
-            return;
-        };
-        let focused = self.layout.focused == id;
-        let palette = crate::tui::theme::palette_for(&self.ui_config);
-        let inner = area;
-        let surface = if matches!(pane, Pane::Navigator { .. }) {
-            palette.base_style().bg(palette.surface)
-        } else {
-            palette.base_style()
-        };
-        frame.render_widget(Block::default().style(surface), area);
-        self.hit(area, Hit::Pane(id));
-        if inner.width == 0 || inner.height == 0 {
+    pub(super) fn draw_navigator(
+        &mut self,
+        frame: &mut Frame<'_>,
+        id: Id,
+        kind: Navigator,
+        mut rows: Rect,
+    ) {
+        if rows.is_empty() {
             return;
         }
-        let control_width = inner.width.min(2);
-        let header_area = Rect {
-            width: inner.width - control_width,
-            height: 1,
-            ..inner
-        };
-        let control_area = Rect {
-            x: header_area.right(),
-            width: control_width,
-            height: 1,
-            ..inner
-        };
-        let control_style = Style::default().fg(if focused {
-            palette.accent
-        } else {
-            palette.muted
-        });
-        frame.render_widget(
-            Paragraph::new(if self.maximized { "❐ " } else { "⛶ " }).style(control_style),
-            control_area,
-        );
-        self.hit(control_area, Hit::MaximizePane(id));
-        match pane {
-            Pane::Navigator { kind } => {
-                let categories = Self::navigator_order();
-                let labels = categories
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (candidate, label))| {
-                        (
-                            index as Id,
-                            (*label).to_owned(),
-                            self.navigator_color(*candidate),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let active = categories
-                    .iter()
-                    .position(|(candidate, _)| *candidate == kind)
-                    .map(|index| index as Id);
-                let (nav_hits, _) =
-                    super::super::tab_strip::draw(frame, header_area, &labels, active, palette);
-                for (area, candidate) in nav_hits {
-                    if let Some((kind, _)) = categories.get(candidate as usize) {
-                        self.hit(
-                            area,
-                            Hit::NavigatorKind {
-                                pane: id,
-                                kind: *kind,
-                            },
-                        );
-                    }
-                }
-                let nav_rows = 1;
-                let mut rows = Rect {
-                    y: inner.y.saturating_add(nav_rows),
-                    height: inner.height.saturating_sub(nav_rows),
-                    ..inner
+        let palette = crate::tui::theme::palette_for(&self.ui_config);
+        if kind == Navigator::Git {
+            if rows.height > 0 {
+                let label = self
+                    .layout
+                    .git_context_for(id)
+                    .map(|context| self.git_context_label(context))
+                    .unwrap_or_else(|| "unavailable repository".into());
+                frame.render_widget(
+                    Paragraph::new(label).style(Style::default().fg(palette.muted)),
+                    Rect { height: 1, ..rows },
+                );
+                rows.y += 1;
+                rows.height = rows.height.saturating_sub(1);
+            }
+            let (mode, display, info, items, selected) = {
+                let nav = self.git.panes.entry(id).or_default();
+                let info = if nav.pending.is_some() {
+                    "Working…".to_owned()
+                } else if !nav.notice.is_empty() {
+                    nav.notice.clone()
+                } else if let Some(repo) = &nav.repo {
+                    aw_git::escape_bytes(repo.root().as_os_str().as_encoded_bytes())
+                } else {
+                    "Git repository not discovered yet".into()
                 };
-                if kind == Navigator::Git {
-                    if rows.height > 0 {
-                        let label = self
-                            .layout
-                            .git_context_for(id)
-                            .map(|context| self.git_context_label(context))
-                            .unwrap_or_else(|| "unavailable repository".into());
-                        frame.render_widget(
-                            Paragraph::new(label).style(Style::default().fg(palette.muted)),
-                            Rect { height: 1, ..rows },
-                        );
-                        rows.y += 1;
-                        rows.height = rows.height.saturating_sub(1);
-                    }
-                    let (mode, display, info, items, selected) = {
-                        let nav = self.git.panes.entry(id).or_default();
-                        let info = if nav.pending.is_some() {
-                            "Working…".to_owned()
-                        } else if !nav.notice.is_empty() {
-                            nav.notice.clone()
-                        } else if let Some(repo) = &nav.repo {
-                            aw_git::escape_bytes(repo.root().as_os_str().as_encoded_bytes())
-                        } else {
-                            "Git repository not discovered yet".into()
-                        };
-                        (nav.mode, nav.display, info, nav.rows(), nav.selected)
-                    };
-                    if rows.height > 0 {
-                        let mode_area = rows;
-                        let display_toggle = (mode == git::Mode::Changes && mode_area.width >= 4)
-                            .then(|| Rect {
-                                x: mode_area.x + mode_area.width - 2,
-                                y: mode_area.y,
-                                width: 2,
-                                height: 1,
-                            });
-                        let modes_area = Rect {
-                            width: mode_area
-                                .width
-                                .saturating_sub(display_toggle.map_or(0, |area| area.width)),
-                            ..mode_area
-                        };
-                        let modes = [
-                            (git::Mode::Changes, "Changes"),
-                            (git::Mode::Worktrees, "Worktrees"),
-                            (git::Mode::Branches, "Branches"),
-                        ];
-                        let (mode_hits, consumed) = draw_segmented_control(
-                            frame,
-                            modes_area,
-                            &modes,
-                            mode,
-                            palette.success,
-                            palette.muted,
-                        );
-                        for (area, candidate) in mode_hits {
-                            self.hit(
-                                area,
-                                Hit::GitMode {
-                                    pane: id,
-                                    mode: candidate,
-                                },
-                            );
-                        }
-                        if let Some(toggle) = display_toggle {
-                            let next = if display == git::Display::Tree {
-                                git::Display::List
-                            } else {
-                                git::Display::Tree
-                            };
-                            frame.render_widget(
-                                Paragraph::new(format!(" {}", Self::git_display_icon(display)))
-                                    .style(Style::default().fg(palette.muted)),
-                                toggle,
-                            );
-                            self.hit(
-                                toggle,
-                                Hit::GitDisplay {
-                                    pane: id,
-                                    display: next,
-                                },
-                            );
-                        }
-                        rows.y = rows.y.saturating_add(consumed);
-                        rows.height = rows.height.saturating_sub(consumed);
-                    }
-                    if rows.height > 0 {
-                        frame.render_widget(
-                            Paragraph::new(aw_workspace::editor::display(&info))
-                                .style(Style::default().fg(palette.muted)),
-                            Rect { height: 1, ..rows },
-                        );
-                        rows.y += 1;
-                        rows.height = rows.height.saturating_sub(1);
-                    }
-                    let git_filter = self
-                        .git
-                        .panes
-                        .get(&id)
-                        .map(|nav| nav.filter.clone())
-                        .unwrap_or_default();
-                    if !git_filter.is_empty() && rows.height > 0 {
-                        frame.render_widget(
-                            Paragraph::new(format!("filter: {git_filter}"))
-                                .style(Style::default().fg(palette.muted)),
-                            Rect { height: 1, ..rows },
-                        );
-                        rows.y += 1;
-                        rows.height = rows.height.saturating_sub(1);
-                    }
-                    let mut state = ListState::default();
-                    if !items.is_empty() {
-                        let selected = selected.min(items.len() - 1);
-                        self.git.panes.entry(id).or_default().selected = selected;
-                        state.select(Some(selected));
-                    }
-                    frame.render_stateful_widget(
-                        List::new(
-                            items
-                                .iter()
-                                .map(|row| {
-                                    let style = match &row.item {
-                                        git::Item::Heading(key) => {
-                                            // Git state uses semantic palette roles in
-                                            // System/Light/Dark, never fixed bright ANSI
-                                            // colors that vanish on light terminals.
-                                            let color = if key.contains("Conflicts") {
-                                                palette.danger
-                                            } else if key.contains("Staged") {
-                                                palette.accent
-                                            } else if key.contains("Untracked") {
-                                                palette.success
-                                            } else {
-                                                palette.warning
-                                            };
-                                            Style::default().fg(color).add_modifier(Modifier::BOLD)
-                                        }
-                                        git::Item::Folder(_) => Style::default().fg(palette.accent),
-                                        git::Item::Change(change) => {
-                                            let color = match change.code {
-                                                'A' | '?' => palette.success,
-                                                'D' => palette.danger,
-                                                'M' => palette.warning,
-                                                'R' | 'C' => palette.accent,
-                                                _ => palette.foreground,
-                                            };
-                                            Style::default().fg(color)
-                                        }
-                                        #[cfg(all(feature = "net", feature = "surfaces"))]
-                                        git::Item::Remote(selection) => {
-                                            let color = match selection.item.status.as_deref() {
-                                                Some("A" | "?") => palette.success,
-                                                Some("D") => palette.danger,
-                                                Some("M") => palette.warning,
-                                                Some("R" | "C" | "existing" | "locked") => {
-                                                    palette.accent
-                                                }
-                                                Some("current") => palette.success,
-                                                _ => palette.foreground,
-                                            };
-                                            Style::default().fg(color)
-                                        }
-                                        git::Item::Worktree(_) => {
-                                            Style::default().fg(palette.accent)
-                                        }
-                                        git::Item::Branch(branch) => {
-                                            if branch.current {
-                                                Style::default()
-                                                    .fg(palette.success)
-                                                    .add_modifier(Modifier::BOLD)
-                                            } else {
-                                                Style::default().fg(palette.muted)
-                                            }
-                                        }
-                                    };
-                                    ListItem::new(row.label.clone()).style(style)
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .highlight_style(palette.selected_style()),
-                        rows,
-                        &mut state,
-                    );
-                    let visible_start = state.offset();
-                    draw_scroll_indicator(
-                        frame,
-                        rows,
-                        items.len(),
-                        usize::from(rows.height),
-                        visible_start,
-                        palette,
-                    );
-                    for (offset, _) in items
-                        .iter()
-                        .skip(visible_start)
-                        .take(usize::from(rows.height))
-                        .enumerate()
-                    {
-                        self.hit(
-                            Rect {
-                                x: rows.x,
-                                y: rows.y + offset as u16,
-                                width: rows.width,
-                                height: 1,
-                            },
-                            Hit::NavigatorRow {
-                                pane: id,
-                                row: visible_start + offset,
-                            },
-                        );
-                    }
-                    return;
-                }
-
-                self.nav.entry((id, kind)).or_default();
-
-                if kind == Navigator::Files && rows.height > 0 {
-                    let (display, directory, filter) = {
-                        let state = self.nav.entry((id, Navigator::Files)).or_default();
-                        (state.display, state.directory.clone(), state.filter.clone())
-                    };
-                    let toggle = Rect {
-                        x: rows.x + rows.width.saturating_sub(2),
-                        y: rows.y,
-                        width: 2.min(rows.width),
-                        height: 1,
-                    };
-                    let root = self
-                        .layout
-                        .files_scope_for(id)
-                        .map(|scope| self.file_scope_label(scope))
-                        .unwrap_or_else(|| "unavailable folder".into());
-                    let cwd = if directory.is_empty() {
-                        root
-                    } else {
-                        format!("{}/{}", root.trim_end_matches('/'), directory)
-                    };
-                    frame.render_widget(
-                        Paragraph::new(cwd).style(Style::default().fg(palette.muted)),
-                        Rect {
-                            width: rows.width.saturating_sub(toggle.width),
-                            height: 1,
-                            ..rows
-                        },
-                    );
-                    let next = if display == NavDisplay::Tree {
-                        NavDisplay::List
-                    } else {
-                        NavDisplay::Tree
-                    };
-                    frame.render_widget(
-                        Paragraph::new(format!(" {}", Self::nav_display_icon(display)))
-                            .style(Style::default().fg(palette.muted)),
-                        toggle,
-                    );
-                    self.hit(
-                        toggle,
-                        Hit::NavigatorDisplay {
-                            pane: id,
-                            display: next,
-                        },
-                    );
-                    rows.y += 1;
-                    rows.height = rows.height.saturating_sub(1);
-                    if !filter.is_empty() && rows.height > 0 {
-                        frame.render_widget(
-                            Paragraph::new(format!("filter: {filter}"))
-                                .style(Style::default().fg(palette.muted)),
-                            Rect { height: 1, ..rows },
-                        );
-                        rows.y += 1;
-                        rows.height = rows.height.saturating_sub(1);
-                    }
-                } else if kind == Navigator::Sessions && rows.height > 0 {
-                    let (display, scope, filter, multi_select) = {
-                        let state = self.nav.entry((id, Navigator::Sessions)).or_default();
-                        (
-                            state.display,
-                            state.session_scope,
-                            state.filter.clone(),
-                            state.multi_select,
-                        )
-                    };
-                    let toggle = Rect {
-                        x: rows.x + rows.width.saturating_sub(2),
-                        y: rows.y,
-                        width: 2.min(rows.width),
-                        height: 1,
-                    };
-                    let multi = (rows.width >= 4).then_some(Rect {
-                        x: rows.x + rows.width.saturating_sub(4),
-                        y: rows.y,
+                (nav.mode, nav.display, info, nav.rows(), nav.selected)
+            };
+            if rows.height > 0 {
+                let mode_area = rows;
+                let display_toggle =
+                    (mode == git::Mode::Changes && mode_area.width >= 4).then(|| Rect {
+                        x: mode_area.x + mode_area.width - 2,
+                        y: mode_area.y,
                         width: 2,
                         height: 1,
                     });
-                    let scopes_area = Rect {
-                        width: rows
-                            .width
-                            .saturating_sub(toggle.width)
-                            .saturating_sub(multi.map_or(0, |area| area.width)),
-                        ..rows
-                    };
-                    let scopes = [
-                        (SessionScope::User, "User"),
-                        (SessionScope::Autonomous, "Autonomous"),
-                        (SessionScope::Archived, "Archived"),
-                    ];
-                    let (scope_hits, consumed) = draw_segmented_control(
-                        frame,
-                        scopes_area,
-                        &scopes,
-                        scope,
-                        palette.accent,
-                        palette.muted,
+                let modes_area = Rect {
+                    width: mode_area
+                        .width
+                        .saturating_sub(display_toggle.map_or(0, |area| area.width)),
+                    ..mode_area
+                };
+                let modes = [
+                    (git::Mode::Changes, "Changes"),
+                    (git::Mode::Worktrees, "Worktrees"),
+                    (git::Mode::Branches, "Branches"),
+                ];
+                let (mode_hits, consumed) = draw_segmented_control(
+                    frame,
+                    modes_area,
+                    &modes,
+                    mode,
+                    palette.success,
+                    palette.muted,
+                );
+                for (area, candidate) in mode_hits {
+                    self.hit(
+                        area,
+                        Hit::GitMode {
+                            pane: id,
+                            mode: candidate,
+                        },
                     );
-                    for (area, candidate) in scope_hits {
-                        self.hit(
-                            area,
-                            Hit::SessionScope {
-                                pane: id,
-                                scope: candidate,
-                            },
-                        );
-                    }
-                    if let Some(multi) = multi {
-                        frame.render_widget(
-                            Paragraph::new(if multi_select { " ▣" } else { " □" }).style(
-                                Style::default().fg(if multi_select {
-                                    palette.accent
-                                } else {
-                                    palette.muted
-                                }),
-                            ),
-                            multi,
-                        );
-                        self.hit(multi, Hit::SessionMultiSelect { pane: id });
-                    }
-                    let next = if display == NavDisplay::Tree {
-                        NavDisplay::List
+                }
+                if let Some(toggle) = display_toggle {
+                    let next = if display == git::Display::Tree {
+                        git::Display::List
                     } else {
-                        NavDisplay::Tree
+                        git::Display::Tree
                     };
                     frame.render_widget(
-                        Paragraph::new(format!(" {}", Self::nav_display_icon(display)))
+                        Paragraph::new(format!(" {}", Self::git_display_icon(display)))
                             .style(Style::default().fg(palette.muted)),
                         toggle,
                     );
                     self.hit(
                         toggle,
-                        Hit::NavigatorDisplay {
+                        Hit::GitDisplay {
                             pane: id,
                             display: next,
                         },
                     );
-                    rows.y = rows.y.saturating_add(consumed);
-                    rows.height = rows.height.saturating_sub(consumed);
-                    if rows.height > 0 {
-                        frame.render_widget(
-                            Paragraph::new(self.snapshot.root.clone())
-                                .style(Style::default().fg(palette.muted)),
-                            Rect { height: 1, ..rows },
-                        );
-                        rows.y += 1;
-                        rows.height = rows.height.saturating_sub(1);
-                    }
-                    if !filter.is_empty() && rows.height > 0 {
-                        frame.render_widget(
-                            Paragraph::new(format!("filter: {filter}"))
-                                .style(Style::default().fg(palette.muted)),
-                            Rect { height: 1, ..rows },
-                        );
-                        rows.y += 1;
-                        rows.height = rows.height.saturating_sub(1);
-                    }
                 }
-
-                let items = if kind == Navigator::Files {
-                    let state = self
-                        .nav
-                        .get(&(id, Navigator::Files))
-                        .expect("files navigator state exists");
-                    Self::file_rows(state)
-                } else {
-                    self.session_rows(id)
-                };
-                let selected = {
-                    let state = self.nav.entry((id, kind)).or_default();
-                    if items.is_empty() {
-                        state.selected = 0;
-                        None
-                    } else {
-                        state.selected = state.selected.min(items.len() - 1);
-                        Some(state.selected)
-                    }
-                };
-                let session_list = kind == Navigator::Sessions
-                    && self
-                        .nav
-                        .get(&(id, Navigator::Sessions))
-                        .is_some_and(|state| state.display == NavDisplay::List);
-                if session_list {
-                    let (multi_select, selected_sessions) = self
-                        .nav
-                        .get(&(id, Navigator::Sessions))
-                        .map(|state| (state.multi_select, state.selected_sessions.clone()))
-                        .unwrap_or_default();
-                    let capacity = usize::from(rows.height / 2).max(1);
-                    let visible_start = selected
-                        .map(|selected| selected.saturating_sub(capacity.saturating_sub(1)))
-                        .unwrap_or(0)
-                        .min(items.len().saturating_sub(capacity));
-                    let active_session = self.snapshot.session.clone();
-                    let active_branch = self.snapshot.branch.clone();
-                    let session_meta = self
-                        .snapshot
-                        .sessions
-                        .iter()
-                        .map(|session| {
-                            (
-                                session.id.clone(),
-                                (
-                                    session.updated_at,
-                                    session.turn_count,
-                                    session.title.clone(),
-                                ),
-                            )
-                        })
-                        .collect::<BTreeMap<_, _>>();
-                    let completed = self
-                        .snapshot
-                        .subagents
-                        .iter()
-                        .filter(|relation| relation.state == "completed")
-                        .map(|relation| relation.child_session.clone())
-                        .collect::<BTreeSet<_>>();
-                    let in_progress = self
-                        .snapshot
-                        .subagents
-                        .iter()
-                        .filter(|relation| {
-                            matches!(relation.state.as_str(), "admitted" | "running")
-                        })
-                        .map(|relation| relation.child_session.clone())
-                        .collect::<BTreeSet<_>>();
-
-                    for (offset, row) in items.iter().skip(visible_start).take(capacity).enumerate()
-                    {
-                        let y = rows.y.saturating_add((offset as u16).saturating_mul(2));
-                        if y >= rows.bottom() {
-                            break;
-                        }
-                        let item_height = 2.min(rows.bottom().saturating_sub(y));
-                        let rect = Rect {
-                            x: rows.x,
-                            y,
-                            width: rows.width,
-                            height: item_height,
-                        };
-                        let session_id = navigator_session_id(&row.item);
-                        let checked =
-                            session_id.is_some_and(|session| selected_sessions.contains(session));
-                        let active = session_id.is_some_and(|session| {
-                            active_session.as_deref() == Some(session)
-                                && navigator_branch(&row.item)
-                                    .is_none_or(|branch| branch == active_branch)
-                        });
-                        let prefix = if multi_select {
-                            if checked {
-                                "☑ "
-                            } else {
-                                "☐ "
-                            }
-                        } else if active {
-                            "› "
-                        } else {
-                            "  "
-                        };
-                        let notification =
-                            session_id.is_some_and(|session| completed.contains(session));
-                        let running = session_id.is_some_and(|session| {
-                            in_progress.contains(session)
-                                || (active_session.as_deref() == Some(session)
-                                    && self.snapshot.busy)
-                        });
-                        let marker_width = if running {
-                            3
-                        } else if notification {
-                            1
-                        } else {
-                            0
-                        };
-                        let title_budget = usize::from(
-                            rect.width
-                                .saturating_sub(marker_width)
-                                .saturating_sub(u16::from(marker_width > 0)),
-                        );
-                        let title = truncate_cells(
-                            &format!("{prefix}{}", aw_workspace::editor::display(&row.label)),
-                            title_budget,
-                        );
-                        let title_width = UnicodeWidthStr::width(title.as_str()) as u16;
-                        let gap = rect
-                            .width
-                            .saturating_sub(title_width)
-                            .saturating_sub(marker_width);
-                        let selected_style = selected == Some(visible_start + offset);
-                        let title_style = if selected_style {
-                            palette.selected_style()
-                        } else {
-                            Style::default()
-                                .fg(if matches!(row.item, NavigatorItem::UnsavedSession) {
-                                    palette.muted
-                                } else {
-                                    palette.accent
-                                })
-                                .add_modifier(Modifier::BOLD)
-                        };
-                        let notify_style = if selected_style {
-                            palette.selected_style()
-                        } else {
-                            Style::default().fg(palette.success)
-                        };
-                        let progress_elapsed = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default();
-                        let mut first_spans = vec![
-                            Span::styled(title, title_style),
-                            Span::styled(" ".repeat(usize::from(gap)), title_style),
-                        ];
-                        if running {
-                            let (a, b, c) =
-                                crate::tui::agent_chrome::progress_indicator(progress_elapsed);
-                            let active_style = if selected_style {
-                                palette.selected_style()
-                            } else {
-                                Style::default().fg(palette.accent)
-                            };
-                            let inactive_style = if selected_style {
-                                palette.selected_style()
-                            } else {
-                                Style::default().fg(palette.faint)
-                            };
-                            for glyph in [a, b, c] {
-                                first_spans.push(Span::styled(
-                                    glyph,
-                                    if glyph == "▪" {
-                                        active_style
-                                    } else {
-                                        inactive_style
-                                    },
-                                ));
-                            }
-                        } else if notification {
-                            first_spans.push(Span::styled("●", notify_style));
-                        }
-                        let first = Line::from(first_spans);
-
-                        let detail = match session_id.and_then(|session| session_meta.get(session))
-                        {
-                            Some((updated_at, turn_count, _)) => {
-                                let branch = navigator_branch(&row.item).unwrap_or("main");
-                                format!(
-                                    "  {} · {} turn{} · {}",
-                                    relative_age(*updated_at),
-                                    turn_count,
-                                    if *turn_count == 1 { "" } else { "s" },
-                                    branch
-                                )
-                            }
-                            None => "  unsaved Agent".into(),
-                        };
-                        let detail = truncate_cells(&detail, usize::from(rect.width));
-                        let detail_style = if selected_style {
-                            palette.selected_style()
-                        } else {
-                            Style::default().fg(palette.muted)
-                        };
-                        let lines = if item_height > 1 {
-                            vec![first, Line::styled(detail, detail_style)]
-                        } else {
-                            vec![first]
-                        };
-                        frame.render_widget(Paragraph::new(lines), rect);
-                        self.hit(
-                            rect,
-                            Hit::NavigatorRow {
-                                pane: id,
-                                row: visible_start + offset,
-                            },
-                        );
-                    }
-                    draw_scroll_indicator(
-                        frame,
-                        rows,
-                        items.len().saturating_mul(2),
-                        usize::from(rows.height),
-                        visible_start.saturating_mul(2),
-                        palette,
-                    );
-                } else {
-                    let mut list_state = ListState::default();
-                    list_state.select(selected);
-                    frame.render_stateful_widget(
-                        List::new(
-                            items
-                                .iter()
-                                .map(|row| {
-                                    let style = match &row.item {
-                                        NavigatorItem::Parent => Style::default().fg(palette.muted),
-                                        NavigatorItem::File(entry) => match entry.kind {
-                                            EntryKind::Directory => Style::default()
-                                                .fg(palette.accent)
-                                                .add_modifier(Modifier::BOLD),
-                                            EntryKind::File => {
-                                                Style::default().fg(palette.foreground)
-                                            }
-                                            EntryKind::Unsupported => {
-                                                Style::default().fg(palette.danger)
-                                            }
-                                        },
-                                        NavigatorItem::UnsavedSession => {
-                                            Style::default().fg(palette.muted)
-                                        }
-                                        NavigatorItem::SessionRoot { .. } => Style::default()
-                                            .fg(palette.accent)
-                                            .add_modifier(Modifier::BOLD),
-                                        NavigatorItem::SessionBranch { .. } => {
-                                            Style::default().fg(palette.accent)
-                                        }
-                                    };
-                                    ListItem::new(aw_workspace::editor::display(&row.label))
-                                        .style(style)
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .highlight_style(palette.selected_style()),
-                        rows,
-                        &mut list_state,
-                    );
-                    let visible_start = list_state.offset();
-                    draw_scroll_indicator(
-                        frame,
-                        rows,
-                        items.len(),
-                        usize::from(rows.height),
-                        visible_start,
-                        palette,
-                    );
-                    for (offset, _) in items
-                        .iter()
-                        .skip(visible_start)
-                        .take(usize::from(rows.height))
-                        .enumerate()
-                    {
-                        self.hit(
-                            Rect {
-                                x: rows.x,
-                                y: rows.y + offset as u16,
-                                width: rows.width,
-                                height: 1,
-                            },
-                            Hit::NavigatorRow {
-                                pane: id,
-                                row: visible_start + offset,
-                            },
-                        );
-                    }
-                }
+                rows.y = rows.y.saturating_add(consumed);
+                rows.height = rows.height.saturating_sub(consumed);
             }
-            Pane::Group { tabs, active } => {
-                let labels = tabs
-                    .iter()
-                    .filter_map(|tab_id| {
-                        self.layout.tabs.get(tab_id).map(|tab| {
-                            let mut label = self.tab_label(&tab.target, tab.pinned);
-                            if self.tab_dirty(&tab.target) {
-                                label.push(' ');
-                                label.push_str(TAB_DIRTY_ICON);
-                            }
-                            (*tab_id, label, self.tab_color(&tab.target))
+            if rows.height > 0 {
+                frame.render_widget(
+                    Paragraph::new(aw_workspace::editor::display(&info))
+                        .style(Style::default().fg(palette.muted)),
+                    Rect { height: 1, ..rows },
+                );
+                rows.y += 1;
+                rows.height = rows.height.saturating_sub(1);
+            }
+            let git_filter = self
+                .git
+                .panes
+                .get(&id)
+                .map(|nav| nav.filter.clone())
+                .unwrap_or_default();
+            if !git_filter.is_empty() && rows.height > 0 {
+                frame.render_widget(
+                    Paragraph::new(format!("filter: {git_filter}"))
+                        .style(Style::default().fg(palette.muted)),
+                    Rect { height: 1, ..rows },
+                );
+                rows.y += 1;
+                rows.height = rows.height.saturating_sub(1);
+            }
+            let mut state = ListState::default();
+            if !items.is_empty() {
+                let selected = selected.min(items.len() - 1);
+                self.git.panes.entry(id).or_default().selected = selected;
+                state.select(Some(selected));
+            }
+            frame.render_stateful_widget(
+                List::new(
+                    items
+                        .iter()
+                        .map(|row| {
+                            let style = match &row.item {
+                                git::Item::Heading(key) => {
+                                    // Git state uses semantic palette roles in
+                                    // System/Light/Dark, never fixed bright ANSI
+                                    // colors that vanish on light terminals.
+                                    let color = if key.contains("Conflicts") {
+                                        palette.danger
+                                    } else if key.contains("Staged") {
+                                        palette.accent
+                                    } else if key.contains("Untracked") {
+                                        palette.success
+                                    } else {
+                                        palette.warning
+                                    };
+                                    Style::default().fg(color).add_modifier(Modifier::BOLD)
+                                }
+                                git::Item::Folder(_) => Style::default().fg(palette.accent),
+                                git::Item::Change(change) => {
+                                    let color = match change.code {
+                                        'A' | '?' => palette.success,
+                                        'D' => palette.danger,
+                                        'M' => palette.warning,
+                                        'R' | 'C' => palette.accent,
+                                        _ => palette.foreground,
+                                    };
+                                    Style::default().fg(color)
+                                }
+                                #[cfg(all(feature = "net", feature = "surfaces"))]
+                                git::Item::Remote(selection) => {
+                                    let color = match selection.item.status.as_deref() {
+                                        Some("A" | "?") => palette.success,
+                                        Some("D") => palette.danger,
+                                        Some("M") => palette.warning,
+                                        Some("R" | "C" | "existing" | "locked") => palette.accent,
+                                        Some("current") => palette.success,
+                                        _ => palette.foreground,
+                                    };
+                                    Style::default().fg(color)
+                                }
+                                git::Item::Worktree(_) => Style::default().fg(palette.accent),
+                                git::Item::Branch(branch) => {
+                                    if branch.current {
+                                        Style::default()
+                                            .fg(palette.success)
+                                            .add_modifier(Modifier::BOLD)
+                                    } else {
+                                        Style::default().fg(palette.muted)
+                                    }
+                                }
+                            };
+                            ListItem::new(row.label.clone()).style(style)
                         })
-                    })
-                    .collect::<Vec<_>>();
-                let (tab_hits, _) =
-                    super::super::tab_strip::draw(frame, header_area, &labels, active, palette);
-                let tab_rows = 1;
-                for (area, tab) in tab_hits {
-                    self.hit(area, Hit::GroupTab { group: id, tab });
-                }
-                let content_area = Rect {
-                    y: inner.y.saturating_add(tab_rows),
-                    height: inner.height.saturating_sub(tab_rows),
-                    ..inner
-                };
-                let Some(tab) = active.and_then(|id| self.layout.tabs.get(&id)).cloned() else {
-                    frame.render_widget(
-                        Paragraph::new(
-                            "Empty tab group. Ctrl+Shift+P opens commands; choose Agent or Activity.",
+                        .collect::<Vec<_>>(),
+                )
+                .highlight_style(palette.selected_style()),
+                rows,
+                &mut state,
+            );
+            let visible_start = state.offset();
+            draw_scroll_indicator(
+                frame,
+                rows,
+                items.len(),
+                usize::from(rows.height),
+                visible_start,
+                palette,
+            );
+            for (offset, _) in items
+                .iter()
+                .skip(visible_start)
+                .take(usize::from(rows.height))
+                .enumerate()
+            {
+                self.hit(
+                    Rect {
+                        x: rows.x,
+                        y: rows.y + offset as u16,
+                        width: rows.width,
+                        height: 1,
+                    },
+                    Hit::NavigatorRow {
+                        pane: id,
+                        kind,
+                        row: visible_start + offset,
+                    },
+                );
+            }
+            return;
+        }
+
+        self.nav.entry((id, kind)).or_default();
+
+        if kind == Navigator::Files && rows.height > 0 {
+            let (display, directory, filter) = {
+                let state = self.nav.entry((id, Navigator::Files)).or_default();
+                (state.display, state.directory.clone(), state.filter.clone())
+            };
+            let toggle = Rect {
+                x: rows.x + rows.width.saturating_sub(2),
+                y: rows.y,
+                width: 2.min(rows.width),
+                height: 1,
+            };
+            let root = self
+                .layout
+                .files_scope_for(id)
+                .map(|scope| self.file_scope_label(scope))
+                .unwrap_or_else(|| "unavailable folder".into());
+            let cwd = if directory.is_empty() {
+                root
+            } else {
+                format!("{}/{}", root.trim_end_matches('/'), directory)
+            };
+            frame.render_widget(
+                Paragraph::new(cwd).style(Style::default().fg(palette.muted)),
+                Rect {
+                    width: rows.width.saturating_sub(toggle.width),
+                    height: 1,
+                    ..rows
+                },
+            );
+            let next = if display == NavDisplay::Tree {
+                NavDisplay::List
+            } else {
+                NavDisplay::Tree
+            };
+            frame.render_widget(
+                Paragraph::new(format!(" {}", Self::nav_display_icon(display)))
+                    .style(Style::default().fg(palette.muted)),
+                toggle,
+            );
+            self.hit(
+                toggle,
+                Hit::NavigatorDisplay {
+                    pane: id,
+                    kind,
+                    display: next,
+                },
+            );
+            rows.y += 1;
+            rows.height = rows.height.saturating_sub(1);
+            if !filter.is_empty() && rows.height > 0 {
+                frame.render_widget(
+                    Paragraph::new(format!("filter: {filter}"))
+                        .style(Style::default().fg(palette.muted)),
+                    Rect { height: 1, ..rows },
+                );
+                rows.y += 1;
+                rows.height = rows.height.saturating_sub(1);
+            }
+        } else if kind == Navigator::Sessions && rows.height > 0 {
+            let (display, scope, filter, multi_select) = {
+                let state = self.nav.entry((id, Navigator::Sessions)).or_default();
+                (
+                    state.display,
+                    state.session_scope,
+                    state.filter.clone(),
+                    state.multi_select,
+                )
+            };
+            let toggle = Rect {
+                x: rows.x + rows.width.saturating_sub(2),
+                y: rows.y,
+                width: 2.min(rows.width),
+                height: 1,
+            };
+            let multi = (rows.width >= 4).then_some(Rect {
+                x: rows.x + rows.width.saturating_sub(4),
+                y: rows.y,
+                width: 2,
+                height: 1,
+            });
+            let scopes_area = Rect {
+                width: rows
+                    .width
+                    .saturating_sub(toggle.width)
+                    .saturating_sub(multi.map_or(0, |area| area.width)),
+                ..rows
+            };
+            let compact = scopes_area.width < 19;
+            let scopes = [
+                (SessionScope::User, "User"),
+                (
+                    SessionScope::Autonomous,
+                    if compact { "Auto" } else { "Autonomous" },
+                ),
+                (
+                    SessionScope::Archived,
+                    if compact { "Arch" } else { "Archived" },
+                ),
+            ];
+            let (scope_hits, consumed) = draw_segmented_control(
+                frame,
+                scopes_area,
+                &scopes,
+                scope,
+                palette.accent,
+                palette.muted,
+            );
+            for (area, candidate) in scope_hits {
+                self.hit(
+                    area,
+                    Hit::SessionScope {
+                        pane: id,
+                        scope: candidate,
+                    },
+                );
+            }
+            if let Some(multi) = multi {
+                frame.render_widget(
+                    Paragraph::new(if multi_select { " ▣" } else { " □" }).style(
+                        Style::default().fg(if multi_select {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        }),
+                    ),
+                    multi,
+                );
+                self.hit(multi, Hit::SessionMultiSelect { pane: id });
+            }
+            let next = if display == NavDisplay::Tree {
+                NavDisplay::List
+            } else {
+                NavDisplay::Tree
+            };
+            frame.render_widget(
+                Paragraph::new(format!(" {}", Self::nav_display_icon(display)))
+                    .style(Style::default().fg(palette.muted)),
+                toggle,
+            );
+            self.hit(
+                toggle,
+                Hit::NavigatorDisplay {
+                    pane: id,
+                    kind,
+                    display: next,
+                },
+            );
+            rows.y = rows.y.saturating_add(consumed);
+            rows.height = rows.height.saturating_sub(consumed);
+            if !filter.is_empty() && rows.height > 0 {
+                frame.render_widget(
+                    Paragraph::new(format!("filter: {filter}"))
+                        .style(Style::default().fg(palette.muted)),
+                    Rect { height: 1, ..rows },
+                );
+                rows.y += 1;
+                rows.height = rows.height.saturating_sub(1);
+            }
+        }
+
+        let items = if kind == Navigator::Files {
+            let state = self
+                .nav
+                .get(&(id, Navigator::Files))
+                .expect("files navigator state exists");
+            Self::file_rows(state)
+        } else {
+            self.session_rows(id)
+        };
+        let selected = {
+            let state = self.nav.entry((id, kind)).or_default();
+            if items.is_empty() {
+                state.selected = 0;
+                None
+            } else {
+                state.selected = state.selected.min(items.len() - 1);
+                Some(state.selected)
+            }
+        };
+        let session_list = kind == Navigator::Sessions
+            && self
+                .nav
+                .get(&(id, Navigator::Sessions))
+                .is_some_and(|state| state.display == NavDisplay::List);
+        if session_list {
+            let (multi_select, selected_sessions) = self
+                .nav
+                .get(&(id, Navigator::Sessions))
+                .map(|state| (state.multi_select, state.selected_sessions.clone()))
+                .unwrap_or_default();
+            let capacity = usize::from(rows.height / 2).max(1);
+            let visible_start = selected
+                .map(|selected| selected.saturating_sub(capacity.saturating_sub(1)))
+                .unwrap_or(0)
+                .min(items.len().saturating_sub(capacity));
+            let active_session = self.snapshot.session.clone();
+            let active_branch = self.snapshot.branch.clone();
+            let session_meta = self
+                .snapshot
+                .sessions
+                .iter()
+                .map(|session| {
+                    (
+                        session.id.clone(),
+                        (
+                            session.updated_at,
+                            session.turn_count,
+                            session.title.clone(),
                         ),
-                        content_area,
-                    );
-                    return;
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let completed = self
+                .snapshot
+                .subagents
+                .iter()
+                .filter(|relation| relation.state == "completed")
+                .map(|relation| relation.child_session.clone())
+                .collect::<BTreeSet<_>>();
+            let in_progress = self
+                .snapshot
+                .subagents
+                .iter()
+                .filter(|relation| matches!(relation.state.as_str(), "admitted" | "running"))
+                .map(|relation| relation.child_session.clone())
+                .collect::<BTreeSet<_>>();
+
+            for (offset, row) in items.iter().skip(visible_start).take(capacity).enumerate() {
+                let y = rows.y.saturating_add((offset as u16).saturating_mul(2));
+                if y >= rows.bottom() {
+                    break;
+                }
+                let item_height = 2.min(rows.bottom().saturating_sub(y));
+                let rect = Rect {
+                    x: rows.x,
+                    y,
+                    width: rows.width,
+                    height: item_height,
                 };
-                if let Target::Terminal { terminal } = &tab.target {
-                    let area = content_area;
-                    if let Some(t) = self.terminal_pool.as_ref().and_then(|p| p.get(terminal)) {
-                        terminals::draw(
-                            frame,
-                            area,
-                            &t,
-                            *self.terminal_scroll.get(&tab.id).unwrap_or(&0),
-                            focused
-                                && self.palette.is_none()
-                                && matches!(
-                                    self.terminal_pool
-                                        .as_ref()
-                                        .and_then(|pool| pool.dock_mode(&t.id)),
-                                    Some(super::super::terminal_control::Mode::Local)
-                                        | Some(super::super::terminal_control::Mode::Offered)
-                                ),
+                let session_id = navigator_session_id(&row.item);
+                let checked = session_id.is_some_and(|session| selected_sessions.contains(session));
+                let active = session_id.is_some_and(|session| {
+                    active_session.as_deref() == Some(session)
+                        && navigator_branch(&row.item).is_none_or(|branch| branch == active_branch)
+                });
+                let prefix = if multi_select {
+                    if checked {
+                        "☑ "
+                    } else {
+                        "☐ "
+                    }
+                } else if active {
+                    "› "
+                } else {
+                    "  "
+                };
+                let notification = session_id.is_some_and(|session| completed.contains(session));
+                let running = session_id.is_some_and(|session| {
+                    in_progress.contains(session)
+                        || (active_session.as_deref() == Some(session) && self.snapshot.busy)
+                });
+                let marker_width = if running {
+                    3
+                } else if notification {
+                    1
+                } else {
+                    0
+                };
+                let title_budget = usize::from(
+                    rect.width
+                        .saturating_sub(marker_width)
+                        .saturating_sub(u16::from(marker_width > 0)),
+                );
+                let title = truncate_cells(
+                    &format!("{prefix}{}", aw_workspace::editor::display(&row.label)),
+                    title_budget,
+                );
+                let title_width = UnicodeWidthStr::width(title.as_str()) as u16;
+                let gap = rect
+                    .width
+                    .saturating_sub(title_width)
+                    .saturating_sub(marker_width);
+                let selected_style = selected == Some(visible_start + offset);
+                let title_style = if selected_style {
+                    palette.selected_style()
+                } else {
+                    Style::default()
+                        .fg(if matches!(row.item, NavigatorItem::UnsavedSession) {
+                            palette.muted
+                        } else {
+                            palette.accent
+                        })
+                        .add_modifier(Modifier::BOLD)
+                };
+                let notify_style = if selected_style {
+                    palette.selected_style()
+                } else {
+                    Style::default().fg(palette.success)
+                };
+                let progress_elapsed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                let mut first_spans = vec![
+                    Span::styled(title, title_style),
+                    Span::styled(" ".repeat(usize::from(gap)), title_style),
+                ];
+                if running {
+                    let (a, b, c) = crate::tui::agent_chrome::progress_indicator(progress_elapsed);
+                    let active_style = if selected_style {
+                        palette.selected_style()
+                    } else {
+                        Style::default().fg(palette.accent)
+                    };
+                    let inactive_style = if selected_style {
+                        palette.selected_style()
+                    } else {
+                        Style::default().fg(palette.faint)
+                    };
+                    for glyph in [a, b, c] {
+                        first_spans.push(Span::styled(
+                            glyph,
+                            if glyph == "▪" {
+                                active_style
+                            } else {
+                                inactive_style
+                            },
+                        ));
+                    }
+                } else if notification {
+                    first_spans.push(Span::styled("●", notify_style));
+                }
+                let first = Line::from(first_spans);
+
+                let detail = match session_id.and_then(|session| session_meta.get(session)) {
+                    Some((updated_at, turn_count, _)) => {
+                        let branch = navigator_branch(&row.item).unwrap_or("main");
+                        format!(
+                            "  {} · {} turn{} · {}",
+                            relative_age(*updated_at),
+                            turn_count,
+                            if *turn_count == 1 { "" } else { "s" },
+                            branch
+                        )
+                    }
+                    None => "  unsaved Agent".into(),
+                };
+                let detail = truncate_cells(&detail, usize::from(rect.width));
+                let detail_style = if selected_style {
+                    palette.selected_style()
+                } else {
+                    Style::default().fg(palette.muted)
+                };
+                let lines = if item_height > 1 {
+                    vec![first, Line::styled(detail, detail_style)]
+                } else {
+                    vec![first]
+                };
+                frame.render_widget(Paragraph::new(lines), rect);
+                self.hit(
+                    rect,
+                    Hit::NavigatorRow {
+                        pane: id,
+                        kind,
+                        row: visible_start + offset,
+                    },
+                );
+            }
+            draw_scroll_indicator(
+                frame,
+                rows,
+                items.len().saturating_mul(2),
+                usize::from(rows.height),
+                visible_start.saturating_mul(2),
+                palette,
+            );
+        } else {
+            let mut list_state = ListState::default();
+            list_state.select(selected);
+            frame.render_stateful_widget(
+                List::new(
+                    items
+                        .iter()
+                        .map(|row| {
+                            let style = match &row.item {
+                                NavigatorItem::Parent => Style::default().fg(palette.muted),
+                                NavigatorItem::File(entry) => match entry.kind {
+                                    EntryKind::Directory => Style::default()
+                                        .fg(palette.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                    EntryKind::File => Style::default().fg(palette.foreground),
+                                    EntryKind::Unsupported => Style::default().fg(palette.danger),
+                                },
+                                NavigatorItem::UnsavedSession => Style::default().fg(palette.muted),
+                                NavigatorItem::SessionRoot { .. } => Style::default()
+                                    .fg(palette.accent)
+                                    .add_modifier(Modifier::BOLD),
+                                NavigatorItem::SessionBranch { .. } => {
+                                    Style::default().fg(palette.accent)
+                                }
+                            };
+                            ListItem::new(aw_workspace::editor::display(&row.label)).style(style)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .highlight_style(palette.selected_style()),
+                rows,
+                &mut list_state,
+            );
+            let visible_start = list_state.offset();
+            draw_scroll_indicator(
+                frame,
+                rows,
+                items.len(),
+                usize::from(rows.height),
+                visible_start,
+                palette,
+            );
+            for (offset, _) in items
+                .iter()
+                .skip(visible_start)
+                .take(usize::from(rows.height))
+                .enumerate()
+            {
+                self.hit(
+                    Rect {
+                        x: rows.x,
+                        y: rows.y + offset as u16,
+                        width: rows.width,
+                        height: 1,
+                    },
+                    Hit::NavigatorRow {
+                        pane: id,
+                        kind,
+                        row: visible_start + offset,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn draw_tab(
+        &mut self,
+        frame: &mut Frame<'_>,
+        id: Id,
+        tab_id: Id,
+        content_area: Rect,
+    ) {
+        if content_area.is_empty() {
+            return;
+        }
+        let Some(tab) = self.layout.tabs.get(&tab_id).cloned() else {
+            return;
+        };
+        let palette = crate::tui::theme::palette_for(&self.ui_config);
+        let focused =
+            self.layout.focused == id && self.layout.active(id).is_some_and(|t| t.id == tab_id);
+        if let Target::Terminal { terminal } = &tab.target {
+            self.terminal_areas.insert(tab.id, content_area);
+            let area = content_area;
+            if let Some(t) = self.terminal_pool.as_ref().and_then(|p| p.get(terminal)) {
+                terminals::draw(
+                    frame,
+                    area,
+                    &t,
+                    *self.terminal_scroll.get(&tab.id).unwrap_or(&0),
+                    focused
+                        && self.palette.is_none()
+                        && matches!(
                             self.terminal_pool
                                 .as_ref()
                                 .and_then(|pool| pool.dock_mode(&t.id)),
-                        );
-                    } else {
-                        frame.render_widget(Paragraph::new("Terminal not live in this owner. Restoring a layout never launches a shell. Use terminal-start explicitly."),area);
-                    }
-                    return;
-                }
-                if matches!(tab.target, Target::Settings) {
-                    let area = content_area;
-                    let settings = self.settings.get_or_insert_with(SettingsState::default);
-                    settings.draw(frame, area, &self.ui_config);
-                    self.hit(area, Hit::Settings { group: id });
-                    return;
-                }
-                let composer =
-                    matches!(tab.target, Target::Conversation) && content_area.height >= 5;
-                let slash = if composer && focused && self.input {
-                    slash_matches(self.draft.text(), true)
-                } else {
-                    Vec::new()
-                };
-                let suggestion_rows = slash
-                    .len()
-                    .min(usize::from(self.ui_config.autocomplete_max_visible))
-                    as u16;
-                let suggestion_height = suggestion_rows;
-                let ch = if composer { 2 + suggestion_height } else { 0 };
-                let text_area = Rect {
-                    height: content_area.height.saturating_sub(ch),
-                    ..content_area
-                };
-                let conversation_content = if matches!(tab.target, Target::Conversation) {
-                    Some(self.conversation_view_lines(text_area.width))
-                } else {
-                    None
-                };
-                let plain_lines = if matches!(
-                    tab.target,
-                    Target::File { .. } | Target::Diff { .. } | Target::Conversation
-                ) {
-                    None
-                } else {
-                    Some(self.rendered_lines(tab.id, &tab.target, text_area.width))
-                };
-                let count = match &tab.target {
-                    Target::Conversation => conversation_content.as_ref().map_or(0, Vec::len),
-                    Target::File { scope_id, path } => {
-                        self.file_line_count(&FileKey::new(scope_id.clone(), path.clone()))
-                    }
-                    Target::Diff { review } => self.diff_line_count(review),
-                    _ => plain_lines.as_ref().map_or(0, |lines| lines.len()),
-                };
-                self.line_counts.insert(tab.id, count);
-                let follows_end = matches!(tab.target, Target::Conversation | Target::Activity);
-                let allow_overscroll =
-                    matches!(tab.target, Target::File { .. } | Target::Diff { .. });
-                let (start, scrollbar_start) = {
-                    let viewport = self.scroll.entry(tab.id).or_insert_with(|| {
-                        if follows_end {
-                            Viewport::following_end()
-                        } else {
-                            Viewport::default()
-                        }
-                    });
-                    viewport.configure(count, usize::from(text_area.height), allow_overscroll);
-                    (viewport.offset(), viewport.source_scrollbar_offset())
-                };
-                let visible_height = usize::from(text_area.height);
-                let padding = " ".repeat(usize::from(self.ui_config.workspace_output_padding));
-                let styled_slice = match &tab.target {
-                    Target::Conversation => conversation_content.map(|lines| {
-                        lines
-                            .into_iter()
-                            .skip(start)
-                            .take(visible_height)
-                            .collect::<Vec<_>>()
-                    }),
-                    Target::AgentView { .. } => Some(
-                        self.agent_view_lines(tab.id)
-                            .iter()
-                            .skip(start)
-                            .take(visible_height)
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                    ),
-                    Target::File { scope_id, path } => Some(self.file_view_slice(
-                        &FileKey::new(scope_id.clone(), path.clone()),
-                        start,
-                        visible_height,
-                    )),
-                    Target::Diff { review } => {
-                        Some(self.diff_view_slice(review, start, visible_height))
-                    }
-                    _ => None,
-                };
-                let visible = if let Some(lines) = styled_slice {
-                    lines
-                        .into_iter()
-                        .enumerate()
-                        .map(|(offset, mut line)| {
-                            if !matches!(
-                                tab.target,
-                                Target::Conversation | Target::AgentView { .. }
-                            ) && !padding.is_empty()
-                            {
-                                line.spans.insert(0, Span::raw(padding.clone()));
-                            }
-                            self.decorate_find_line(tab.id, start + offset, line)
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    plain_lines
-                        .expect("non-styled view has rendered text")
-                        .iter()
-                        .skip(start)
-                        .take(visible_height)
-                        .enumerate()
-                        .map(|(offset, line)| {
-                            let rendered = Line::styled(
-                                format!("{padding}{line}"),
-                                Style::default().fg(palette.foreground),
-                            );
-                            self.decorate_find_line(tab.id, start + offset, rendered)
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let horizontal = usize::from(*self.horizontal.get(&tab.id).unwrap_or(&0));
-                let selectable_lines = visible.iter().map(line_plain_text).collect::<Vec<_>>();
-                self.selectable_views.insert(
-                    tab.id,
-                    SelectableView {
-                        area: text_area,
-                        start_line: start,
-                        horizontal,
-                        lines: selectable_lines,
-                    },
+                            Some(super::super::terminal_control::Mode::Local)
+                                | Some(super::super::terminal_control::Mode::Offered)
+                        ),
+                    self.terminal_pool
+                        .as_ref()
+                        .and_then(|pool| pool.dock_mode(&t.id)),
                 );
+            } else {
+                frame.render_widget(Paragraph::new("Terminal not live in this owner. Restoring a layout never launches a shell. Use terminal-start explicitly."),area);
+            }
+            return;
+        }
+        if matches!(tab.target, Target::Settings) {
+            let area = content_area;
+            let settings = self.settings.get_or_insert_with(SettingsState::default);
+            settings.draw(frame, area, &self.ui_config);
+            self.hit(area, Hit::Settings { group: id });
+            return;
+        }
+        let composer = matches!(tab.target, Target::Conversation) && content_area.height >= 5;
+        let slash = if composer && focused && self.input {
+            slash_matches(self.draft.text(), true)
+        } else {
+            Vec::new()
+        };
+        let live = self.snapshot.busy.then(|| {
+            self.snapshot
+                .turn_started
+                .map_or(Duration::ZERO, |started| started.elapsed())
+        });
+        let draft = composer.then(|| {
+            crate::tui::composer::Draft::new(&self.draft, content_area, &self.ui_config, true)
+        });
+        let editor_height = draft.as_ref().map_or(0, |d| {
+            (d.rows() + 2 + u16::from(live.is_some())).min(content_area.height - 1)
+        });
+        let suggestion_height = slash
+            .len()
+            .min(usize::from(self.ui_config.autocomplete_max_visible))
+            .min(usize::from(
+                content_area.height.saturating_sub(editor_height + 1),
+            )) as u16;
+        let ch = editor_height + suggestion_height;
+        let mut text_area = Rect {
+            height: content_area.height.saturating_sub(ch),
+            ..content_area
+        };
+        if !self.chrome.activity_visible && matches!(tab.target, Target::Conversation) {
+            let rail = Rect {
+                height: text_area.height / 3,
+                ..text_area
+            };
+            let used = self.draw_agent_sidecar(frame, rail);
+            chrome::take_rows(&mut text_area, used);
+        }
+        let conversation_content = if matches!(tab.target, Target::Conversation) {
+            Some(self.conversation_view_lines(text_area.width))
+        } else {
+            None
+        };
+        let plain_lines = if matches!(
+            tab.target,
+            Target::File { .. } | Target::Diff { .. } | Target::Conversation
+        ) {
+            None
+        } else {
+            Some(self.rendered_lines(tab.id, &tab.target, text_area.width))
+        };
+        let count = match &tab.target {
+            Target::Conversation => conversation_content.as_ref().map_or(0, Vec::len),
+            Target::File { scope_id, path } => {
+                self.file_line_count(&FileKey::new(scope_id.clone(), path.clone()))
+            }
+            Target::Diff { review } => self.diff_line_count(review),
+            _ => plain_lines.as_ref().map_or(0, |lines| lines.len()),
+        };
+        self.line_counts.insert(tab.id, count);
+        let follows_end = matches!(tab.target, Target::Conversation | Target::Activity);
+        let allow_overscroll = matches!(tab.target, Target::File { .. } | Target::Diff { .. });
+        let (start, scrollbar_start) = {
+            let viewport = self.scroll.entry(tab.id).or_insert_with(|| {
+                if follows_end {
+                    Viewport::following_end()
+                } else {
+                    Viewport::default()
+                }
+            });
+            self.reading.entry(tab.id).or_default().project(
+                viewport,
+                text_area,
+                count,
+                allow_overscroll,
+                conversation_content.as_deref(),
+            );
+            (viewport.offset(), viewport.source_scrollbar_offset())
+        };
+        let visible_height = usize::from(text_area.height);
+        let padding = " ".repeat(usize::from(self.ui_config.workspace_output_padding));
+        let styled_slice = match &tab.target {
+            Target::Conversation => conversation_content.map(|lines| {
+                lines
+                    .into_iter()
+                    .skip(start)
+                    .take(visible_height)
+                    .collect::<Vec<_>>()
+            }),
+            Target::AgentView { .. } => Some(
+                self.agent_view_lines(tab.id)
+                    .iter()
+                    .skip(start)
+                    .take(visible_height)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+            Target::File { scope_id, path } => Some(self.file_view_slice(
+                &FileKey::new(scope_id.clone(), path.clone()),
+                start,
+                visible_height,
+            )),
+            Target::Diff { review } => Some(self.diff_view_slice(review, start, visible_height)),
+            _ => None,
+        };
+        let visible = if let Some(lines) = styled_slice {
+            lines
+                .into_iter()
+                .enumerate()
+                .map(|(offset, mut line)| {
+                    if !matches!(tab.target, Target::Conversation | Target::AgentView { .. })
+                        && !padding.is_empty()
+                    {
+                        line.spans.insert(0, Span::raw(padding.clone()));
+                    }
+                    self.decorate_find_line(tab.id, start + offset, line)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            plain_lines
+                .expect("non-styled view has rendered text")
+                .iter()
+                .skip(start)
+                .take(visible_height)
+                .enumerate()
+                .map(|(offset, line)| {
+                    let rendered = Line::styled(
+                        format!("{padding}{line}"),
+                        Style::default().fg(palette.foreground),
+                    );
+                    self.decorate_find_line(tab.id, start + offset, rendered)
+                })
+                .collect::<Vec<_>>()
+        };
+        let horizontal = usize::from(*self.horizontal.get(&tab.id).unwrap_or(&0));
+        let selectable_lines = visible.iter().map(line_plain_text).collect::<Vec<_>>();
+        self.selectable_views.insert(
+            tab.id,
+            SelectableView {
+                area: text_area,
+                start_line: start,
+                horizontal,
+                lines: selectable_lines,
+            },
+        );
+        self.hit(
+            text_area,
+            Hit::TextView {
+                group: id,
+                tab: tab.id,
+            },
+        );
+        frame.render_widget(
+            Paragraph::new(visible).scroll((0, horizontal as u16)),
+            text_area,
+        );
+        draw_scroll_indicator(
+            frame,
+            text_area,
+            count,
+            usize::from(text_area.height),
+            scrollbar_start,
+            palette,
+        );
+        self.draw_text_selection(frame, tab.id, palette.selected_style());
+        if let Some(draft) = draft {
+            let popup = Rect {
+                y: text_area.bottom(),
+                height: suggestion_height,
+                ..content_area
+            };
+            let start = crate::tui::composer::draw_slash(
+                frame,
+                popup,
+                &slash,
+                self.composer.selected,
+                &self.ui_config,
+                true,
+            );
+            for index in 0..suggestion_height {
                 self.hit(
-                    text_area,
-                    Hit::TextView {
+                    Rect {
+                        y: popup.y + index,
+                        height: 1,
+                        ..popup
+                    },
+                    Hit::SlashRow {
                         group: id,
-                        tab: tab.id,
+                        row: start + usize::from(index),
                     },
                 );
-                frame.render_widget(
-                    Paragraph::new(visible).scroll((0, horizontal as u16)),
-                    text_area,
-                );
-                draw_scroll_indicator(
-                    frame,
-                    text_area,
-                    count,
-                    usize::from(text_area.height),
-                    scrollbar_start,
-                    palette,
-                );
-                self.draw_text_selection(frame, tab.id, palette.selected_style());
-                if matches!(tab.target, Target::Conversation) {
-                    self.draw_agent_sidecar(frame, text_area);
-                }
-                if composer {
-                    let rect = Rect {
-                        y: inner.y + inner.height - ch,
-                        height: ch,
-                        ..inner
-                    };
-                    let mut composer_y = rect.y;
-                    if suggestion_rows > 0 {
-                        let popup = Rect {
-                            height: suggestion_height,
-                            ..rect
-                        };
-                        let mut state = ListState::default();
-                        state.select(Some(
-                            self.composer.selected.min(slash.len().saturating_sub(1)),
-                        ));
-                        let rows = slash
-                            .iter()
-                            .take(usize::from(suggestion_rows))
-                            .map(|spec| {
-                                ListItem::new(Line::from(vec![
-                                    ratatui::text::Span::styled(
-                                        spec.usage,
-                                        palette.menu_usage_style(),
-                                    ),
-                                    ratatui::text::Span::styled("  ", palette.menu_style()),
-                                    ratatui::text::Span::styled(
-                                        spec.description,
-                                        palette.menu_description_style(),
-                                    ),
-                                ]))
-                            })
-                            .collect::<Vec<_>>();
-                        frame.render_stateful_widget(
-                            List::new(rows)
-                                .style(palette.menu_style())
-                                .highlight_style(palette.menu_selected_style()),
-                            popup,
-                            &mut state,
-                        );
-                        for index in 0..usize::from(suggestion_rows) {
-                            self.hit(
-                                Rect {
-                                    x: popup.x,
-                                    y: popup.y.saturating_add(index as u16),
-                                    width: popup.width,
-                                    height: 1,
-                                },
-                                Hit::SlashRow {
-                                    group: id,
-                                    row: index,
-                                },
-                            );
-                        }
-                        composer_y = composer_y.saturating_add(suggestion_height);
-                    }
-                    let composer_rect = Rect {
-                        y: composer_y,
-                        height: rect.height.saturating_sub(suggestion_height),
-                        ..rect
-                    };
-                    let block = Block::default()
-                        .borders(Borders::TOP)
-                        .border_style(Style::default().fg(palette.muted));
-                    let mut text_rect = block.inner(composer_rect);
-                    frame.render_widget(block, composer_rect);
-                    if self.snapshot.busy {
-                        let elapsed = self
-                            .snapshot
-                            .turn_started
-                            .map_or(Duration::ZERO, |started| started.elapsed());
-                        frame.render_widget(
-                            Paragraph::new(crate::tui::agent_chrome::activity_border_line(
-                                composer_rect.width,
-                                elapsed,
-                                palette.muted,
-                                self.ui_config.theme,
-                            )),
-                            Rect {
-                                height: 1,
-                                ..composer_rect
-                            },
-                        );
-                    }
-                    self.hit(composer_rect, Hit::Composer(id));
-                    let padding = u16::from(self.ui_config.workspace_editor_padding_x)
-                        .min(text_rect.width / 2);
-                    text_rect.x = text_rect.x.saturating_add(padding);
-                    text_rect.width = text_rect.width.saturating_sub(padding.saturating_mul(2));
-                    text_rect.height = text_rect.height.min(1);
-                    let edit = self.draft.view(text_rect.width, text_rect.height);
-                    if self.draft.is_empty() {
-                        let placeholder = crate::tui::agent_chrome::composer_placeholder(
-                            text_rect.width,
-                            self.snapshot.busy,
-                            self.input,
-                        );
-                        frame.render_widget(
-                            Paragraph::new(placeholder)
-                                .wrap(ratatui::widgets::Wrap { trim: false })
-                                .style(Style::default().fg(palette.muted)),
-                            text_rect,
-                        );
-                    } else {
-                        frame.render_widget(Paragraph::new(edit.lines.join("\n")), text_rect);
-                    }
-                    if focused && self.input && self.palette.is_none() {
-                        self.can_submit = text_rect.width > 0 && text_rect.height > 0;
-                        frame.set_cursor_position((
-                            text_rect.x + edit.cursor_x,
-                            text_rect.y + edit.cursor_y,
-                        ));
-                    }
-                }
+            }
+            let editor = Rect {
+                y: popup.bottom(),
+                height: editor_height,
+                ..content_area
+            };
+            let editing = focused && self.input;
+            let options = crate::tui::composer::Options {
+                workspace: true,
+                editing,
+                elapsed: live,
+                slash: suggestion_height != 0,
+                recall: !self.snapshot.turns.is_empty(),
+            };
+            self.hit(editor, Hit::Composer(id));
+            let cursor = crate::tui::composer::draw(frame, editor, draft, &self.ui_config, options);
+            if let Some(position) = cursor.filter(|_| editing && self.palette.is_none()) {
+                self.can_submit = true;
+                frame.set_cursor_position(position);
             }
         }
     }

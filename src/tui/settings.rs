@@ -1,8 +1,9 @@
+use super::palette::menu;
 use aw::config::{StatusItem, StatusLineConfig, StatusRegion, ThemeMode, TuiMode, UiConfig};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    layout::Rect,
-    style::{Modifier, Style},
+    layout::{Margin, Rect},
+    style::Style,
     text::{Line, Span},
     widgets::{Paragraph, Wrap},
     Frame,
@@ -47,7 +48,7 @@ pub enum SettingsInput {
 }
 
 fn on_off(value: bool) -> String {
-    if value { "on" } else { "off" }.into()
+    if value { "On" } else { "Off" }.into()
 }
 
 fn status_enabled(ui: &UiConfig, item: StatusItem) -> bool {
@@ -103,31 +104,33 @@ fn rows(ui: &UiConfig) -> Vec<Row> {
         Row {
             key: SettingKey::ProviderSetup,
             label: "Provider & model…",
-            value: "open".into(),
-            description: "Add or change the persisted provider/model profile. Secrets stay in env/SecretStore.",
+            value: "Open".into(),
+            description: "Set up a provider and model. Secrets stay in the environment or SecretStore.",
         },
         Row {
             key: SettingKey::Theme,
             label: "Theme",
             value: match ui.theme {
-                ThemeMode::System => "system",
-                ThemeMode::Light => "light",
-                ThemeMode::Dark => "dark",
+                ThemeMode::System => "System",
+                ThemeMode::Light => "Light",
+                ThemeMode::Dark => "Dark",
             }
             .into(),
-            description: "System follows terminal/browser appearance by default; Light/Dark force an aw palette.",
+            description: "System uses terminal colors. Light and Dark use the aw palette.",
         },
         Row {
             key: SettingKey::TuiMode,
-            label: "TUI mode",
+            label: "Presentation",
             value: match ui.tui_mode {
-                TuiMode::Scrollback => "scrollback",
-                TuiMode::Inline => "inline",
-                TuiMode::Fullscreen => "fullscreen",
-            }
-            .into(),
-            description:
-                "Agent presentation: terminal scrollback, owned primary screen, or owned alternate screen.",
+                TuiMode::Fullscreen => "Fullscreen",
+                TuiMode::Compat => "Compat",
+                TuiMode::Inline => "Inline",
+                TuiMode::Scrollback => "Scrollback",
+            }.into(),
+            description: match ui.tui_mode {
+                TuiMode::Inline | TuiMode::Scrollback => "Legacy Agent TUI mode. Change to Fullscreen or use /tui to choose a legacy mode.",
+                _ => "Agent TUI mode. Fullscreen uses the alternate screen. Compat keeps terminal scrollback.",
+            },
         },
         Row {
             key: SettingKey::AgentEditorPadding,
@@ -155,15 +158,15 @@ fn rows(ui: &UiConfig) -> Vec<Row> {
         },
         Row {
             key: SettingKey::Autocomplete,
-            label: "Autocomplete max items",
-            value: ui.autocomplete_max_visible.to_string(),
-            description: "Maximum visible slash-command suggestions (3–20).",
+            label: "Command suggestions",
+            value: format!("{} rows", ui.autocomplete_max_visible),
+            description: "Maximum visible slash-command autocomplete suggestions (3–20).",
         },
         Row {
             key: SettingKey::Performance,
             label: "Performance stats",
             value: on_off(ui.show_performance),
-            description: "Show built-in monochrome throughput/token timing after completed turns.",
+            description: "Show throughput and token timing after completed turns.",
         },
         Row {
             key: SettingKey::Ttft,
@@ -181,13 +184,13 @@ fn rows(ui: &UiConfig) -> Vec<Row> {
             key: SettingKey::Thinking,
             label: "Thinking activity",
             value: on_off(ui.show_thinking),
-            description: "Show compact thinking activity/timing labels. Provider-private reasoning text remains private.",
+            description: "Show thinking activity and timing, not provider-private reasoning.",
         },
         Row {
             key: SettingKey::ToolCalls,
             label: "Tool call details",
             value: on_off(ui.show_tool_calls),
-            description: "Expand typed tool calls/results. Off collapses current and future activity to compact labels.",
+            description: "Expand tool calls and results. Off collapses current and future activity to labels.",
         },
         Row {
             key: SettingKey::Status(StatusItem::Model),
@@ -258,6 +261,91 @@ fn rows(ui: &UiConfig) -> Vec<Row> {
     ]
 }
 
+impl Row {
+    fn section(&self) -> &'static str {
+        match self.key {
+            SettingKey::ProviderSetup => "Provider & model",
+            SettingKey::WorkspaceEditorPadding | SettingKey::WorkspaceOutputPadding => "Workspace",
+            SettingKey::AgentEditorPadding
+            | SettingKey::AgentOutputPadding
+            | SettingKey::Thinking
+            | SettingKey::ToolCalls => "Agent",
+            SettingKey::Status(_) => "Status",
+            _ => "Terminal",
+        }
+    }
+
+    fn options(&self) -> &'static [&'static str] {
+        match self.key {
+            SettingKey::ProviderSetup => &[],
+            SettingKey::Theme => &["System", "Light", "Dark"],
+            SettingKey::TuiMode => &["Fullscreen", "Compat"],
+            SettingKey::AgentEditorPadding
+            | SettingKey::AgentOutputPadding
+            | SettingKey::WorkspaceEditorPadding
+            | SettingKey::WorkspaceOutputPadding => &["0", "1", "2", "3"],
+            SettingKey::Autocomplete => &[
+                "3 rows", "5 rows", "7 rows", "10 rows", "15 rows", "20 rows",
+            ],
+            _ => &["On", "Off"],
+        }
+    }
+}
+
+/// Drawing and mouse activation must agree even between spaced rows and after scrolling.
+struct SettingsLayout {
+    area: Rect,
+    list: Rect,
+    stride: u16,
+    details: Rect,
+}
+
+impl SettingsLayout {
+    fn new(area: Rect) -> Self {
+        let area = area.inner(Margin::new(
+            if area.width >= 60 {
+                2
+            } else {
+                u16::from(area.width >= 32)
+            },
+            u16::from(area.height >= 28),
+        ));
+        let h = area.height;
+        let top = u16::from(h >= 2) + u16::from(h >= 10);
+        let bottom = u16::from(h >= 3) + u16::from(h >= 12);
+        let notes = match h {
+            0..=4 => 0,
+            5..=7 => 1,
+            8..=11 => 2,
+            _ => 3,
+        };
+        let list = Rect {
+            y: area.y + top,
+            height: h - top - bottom - notes - u16::from(h >= 10),
+            ..area
+        };
+        let details = Rect {
+            y: area.bottom() - bottom - notes,
+            height: notes,
+            ..area
+        };
+        Self {
+            area,
+            list,
+            stride: if h >= 26 { 2 } else { 1 },
+            details,
+        }
+    }
+
+    fn rows(&self, len: usize, selected: usize) -> impl Iterator<Item = (Rect, usize)> {
+        let window = menu::window(len, selected, self.list.height.div_ceil(self.stride));
+        self.list
+            .rows()
+            .step_by(usize::from(self.stride))
+            .zip(window)
+    }
+}
+
 impl SettingsState {
     fn filtered(&self, ui: &UiConfig) -> Vec<Row> {
         let query = self.filter.to_ascii_lowercase();
@@ -288,9 +376,8 @@ impl SettingsState {
             }
             SettingKey::TuiMode => {
                 ui.tui_mode = match ui.tui_mode {
-                    TuiMode::Scrollback => TuiMode::Inline,
-                    TuiMode::Inline => TuiMode::Fullscreen,
-                    TuiMode::Fullscreen => TuiMode::Scrollback,
+                    TuiMode::Fullscreen => TuiMode::Compat,
+                    TuiMode::Compat | TuiMode::Inline | TuiMode::Scrollback => TuiMode::Fullscreen,
                 }
             }
             SettingKey::AgentEditorPadding => ui.editor_padding_x = (ui.editor_padding_x + 1) % 4,
@@ -322,23 +409,14 @@ impl SettingsState {
     pub fn click(&mut self, area: Rect, y: u16, ui: &mut UiConfig) -> SettingsInput {
         let visible = self.filtered(ui);
         self.clamp(visible.len());
-        let max_rows = area.height.saturating_sub(7) as usize;
-        if max_rows == 0 || y < area.y.saturating_add(2) {
-            return SettingsInput::Handled;
-        }
-        let offset = usize::from(y.saturating_sub(area.y.saturating_add(2)));
-        if offset >= max_rows {
-            return SettingsInput::Handled;
-        }
-        let start = if self.selected >= max_rows {
-            self.selected + 1 - max_rows
-        } else {
-            0
-        };
-        let index = start.saturating_add(offset);
-        let Some(row) = visible.get(index) else {
+        let layout = SettingsLayout::new(area);
+        let Some((_, index)) = layout
+            .rows(visible.len(), self.selected)
+            .find(|(rect, _)| rect.y == y)
+        else {
             return SettingsInput::Handled;
         };
+        let row = &visible[index];
         self.selected = index;
         if row.key == SettingKey::ProviderSetup {
             return SettingsInput::ProviderSetup;
@@ -396,78 +474,138 @@ impl SettingsState {
         let palette = crate::tui::theme::palette_for(ui);
         let visible = self.filtered(ui);
         self.clamp(visible.len());
-        let max_rows = area.height.saturating_sub(7) as usize;
-        let start = if self.selected >= max_rows && max_rows > 0 {
-            self.selected + 1 - max_rows
-        } else {
-            0
-        };
-        let shown = visible
-            .iter()
-            .skip(start)
-            .take(max_rows)
-            .collect::<Vec<_>>();
-        let mut lines = Vec::new();
-        let heading = if self.filter.is_empty() {
-            "Settings".to_owned()
-        } else {
-            format!("Settings · search: {}", self.filter)
-        };
-        lines.push(Line::from(Span::styled(
-            heading,
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
-        for (offset, row) in shown.iter().enumerate() {
-            let index = start + offset;
+        if area.is_empty() {
+            return;
+        }
+        frame.buffer_mut().set_style(area, palette.base_style());
+        let layout = SettingsLayout::new(area);
+        let area = layout.area;
+        let current = visible.get(self.selected);
+        if area.height >= 2 {
+            let mut title = vec![Span::styled("Settings", palette.markdown_strong_style())];
+            if self.filter.is_empty() {
+                if let Some(row) = current {
+                    title.extend([
+                        Span::styled("  /  ", palette.faint),
+                        Span::styled(row.section(), palette.user_marker_style()),
+                    ]);
+                }
+            } else {
+                if area.width < 26 {
+                    title.clear();
+                }
+                if !title.is_empty() {
+                    title.push(Span::raw("  "));
+                }
+                title.push(Span::styled(palette.prompt_marker(), palette.accent));
+                let used = title.iter().map(Span::width).sum::<usize>() as u16;
+                let query = aw_editor::display(&self.filter);
+                let suffix = menu::tail(&query, usize::from(area.width.saturating_sub(used)));
+                title.push(Span::styled(suffix.to_owned(), palette.foreground));
+            }
+            let count = format!(
+                "{} / {}",
+                (self.selected + 1).min(visible.len()),
+                visible.len()
+            );
+            menu::heading(
+                frame,
+                menu::row(area, 0),
+                Line::from(title),
+                &count,
+                palette,
+            );
+        }
+        if current.is_none() {
+            frame.render_widget(
+                Line::styled("No matching settings", palette.muted),
+                layout.list,
+            );
+        }
+        let column = area.width.saturating_sub(10).max(area.width / 2).min(35);
+        for (rect, index) in layout.rows(visible.len(), self.selected) {
+            let row = &visible[index];
             let selected = index == self.selected;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if selected { "→ " } else { "  " },
-                    Style::default().fg(if selected {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    }),
-                ),
-                Span::styled(
-                    format!("{:<30}", row.label),
-                    Style::default().fg(if selected {
-                        palette.accent
-                    } else {
-                        palette.foreground
-                    }),
-                ),
-                Span::styled(
-                    format!("[{}]", row.value),
-                    Style::default().fg(if selected {
-                        palette.accent
-                    } else {
-                        palette.faint
-                    }),
-                ),
-            ]));
+            let style = if selected {
+                palette.user_marker_style()
+            } else {
+                palette.text_style()
+            };
+            let label = if area.width < 36 {
+                match row.key {
+                    SettingKey::AgentEditorPadding => "Agent input",
+                    SettingKey::AgentOutputPadding => "Agent output",
+                    SettingKey::WorkspaceEditorPadding => "WS input",
+                    SettingKey::WorkspaceOutputPadding => "WS output",
+                    SettingKey::Autocomplete => "Suggestions",
+                    SettingKey::ProviderSetup => "Provider…",
+                    _ => row.label.strip_prefix("Status · ").unwrap_or(row.label),
+                }
+            } else {
+                row.label
+            };
+            menu::choice(
+                frame,
+                rect,
+                palette,
+                selected,
+                label,
+                column,
+                Span::styled(row.value.as_str(), style),
+            );
         }
-        lines.push(Line::from(format!(
-            "({}/{})",
-            self.selected.saturating_add(1).min(visible.len()),
-            visible.len()
-        )));
-        if let Some(row) = visible.get(self.selected) {
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                row.description,
-                Style::default().fg(palette.muted),
-            )));
+        if let Some(row) = current {
+            let mut details = layout.details;
+            if details.height >= 2 && !row.options().is_empty() {
+                let mut options = Vec::new();
+                for &option in row.options() {
+                    if !options.is_empty() {
+                        options.push(Span::styled("  ·  ", palette.faint));
+                    }
+                    let style = if option == row.value {
+                        palette.user_marker_style()
+                    } else {
+                        Style::default().fg(palette.muted)
+                    };
+                    options.push(Span::styled(option, style));
+                }
+                let options = Line::from(options);
+                if options.width() <= usize::from(details.width) {
+                    frame.render_widget(options, menu::row(details, 0));
+                    details.y += 1;
+                    details.height -= 1;
+                }
+            }
+            frame.render_widget(
+                Paragraph::new(row.description)
+                    .style(Style::default().fg(palette.muted))
+                    .wrap(Wrap { trim: true }),
+                details,
+            );
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Type to search · ↑↓ navigate · Enter/Space change · Esc close",
-            Style::default().fg(palette.muted),
-        )));
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        if area.height >= 3 {
+            let change = if current.is_some_and(|row| row.key == SettingKey::ProviderSetup) {
+                "open"
+            } else {
+                "change"
+            };
+            let enter = if area.width >= 44 {
+                "Enter/Space"
+            } else {
+                "Enter"
+            };
+            let search = if self.filter.is_empty() {
+                ("Type", "to search")
+            } else {
+                ("Ctrl+U", "clear")
+            };
+            menu::hints(
+                frame,
+                menu::row(area, area.height - 1),
+                palette,
+                &[("↑↓", "move"), (enter, change), ("Esc", "back"), search],
+            );
+        }
     }
 }
 
@@ -492,15 +630,97 @@ mod tests {
     }
 
     #[test]
-    fn tui_mode_cycles_scrollback_inline_fullscreen_without_workspace_coupling() {
+    fn presentation_cycles_primary_modes_and_respects_explicit_legacy_modes() {
         let mut ui = UiConfig::default();
-        assert_eq!(ui.tui_mode, TuiMode::Inline);
-        SettingsState::change(&mut ui, SettingKey::TuiMode);
         assert_eq!(ui.tui_mode, TuiMode::Fullscreen);
-        SettingsState::change(&mut ui, SettingKey::TuiMode);
-        assert_eq!(ui.tui_mode, TuiMode::Scrollback);
-        SettingsState::change(&mut ui, SettingKey::TuiMode);
-        assert_eq!(ui.tui_mode, TuiMode::Inline);
+        let mut settings = SettingsState {
+            filter: "tui".into(),
+            ..Default::default()
+        };
+        for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+            settings.handle(KeyEvent::new(key, KeyModifiers::NONE), &mut ui);
+            assert_eq!(
+                ui.tui_mode,
+                if key == KeyCode::Enter {
+                    TuiMode::Compat
+                } else {
+                    TuiMode::Fullscreen
+                }
+            );
+        }
+        for legacy in [TuiMode::Scrollback, TuiMode::Inline] {
+            ui.tui_mode = legacy;
+            assert_eq!(settings.filtered(&ui)[0].value, format!("{legacy:?}"));
+            assert_eq!(ui.tui_mode, legacy);
+            SettingsState::change(&mut ui, SettingKey::TuiMode);
+            assert_eq!(ui.tui_mode, TuiMode::Fullscreen);
+        }
+    }
+
+    #[test]
+    fn filtered_presentation_keeps_its_value_visible_in_a_short_pane() {
+        let mut settings = SettingsState::default();
+        let mut ui = UiConfig {
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        for ch in "presentation".chars() {
+            settings.handle(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut ui,
+            );
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 5)).unwrap();
+        terminal
+            .draw(|frame| settings.draw(frame, Rect::new(2, 1, 26, 3), &ui))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (2..28).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        assert!(text.starts_with("› Presentation"));
+        assert!(text.ends_with("Fullscreen"));
+        settings.handle(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut ui,
+        );
+        assert!(settings.filter.is_empty());
+        assert_eq!(settings.selected, 0);
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn clicks_follow_scrolled_settings_rows_and_ignore_spacing() {
+        let mut settings = SettingsState {
+            selected: usize::MAX,
+            ..Default::default()
+        };
+        let mut ui = UiConfig {
+            theme: ThemeMode::Light,
+            ..Default::default()
+        };
+        let area = Rect::new(2, 1, 70, 28);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(74, 30)).unwrap();
+        terminal
+            .draw(|frame| settings.draw(frame, area, &ui))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let y = (area.y..area.bottom())
+            .find(|&y| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("› Status · state")
+            })
+            .unwrap();
+        let before = ui.clone();
+        settings.click(area, y - 1, &mut ui);
+        assert_eq!(ui, before);
+        settings.click(area, y, &mut ui);
+        assert_ne!(
+            status_enabled(&ui, StatusItem::State),
+            status_enabled(&before, StatusItem::State)
+        );
     }
 
     #[test]

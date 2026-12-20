@@ -243,9 +243,11 @@ pub struct StatusLineConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TuiMode {
+    Fullscreen,
+    Compat,
+    // Explicit legacy modes; never reinterpret a saved presentation.
     Scrollback,
     Inline,
-    Fullscreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,7 +391,7 @@ fn previous_default_status_lines() -> Vec<StatusLineConfig> {
     ]
 }
 
-fn default_status_lines() -> Vec<StatusLineConfig> {
+fn two_row_status_lines() -> Vec<StatusLineConfig> {
     let first = StatusLineConfig {
         region: StatusRegion::BelowComposer,
         items: vec![StatusItem::Directory, StatusItem::Agent],
@@ -414,6 +416,22 @@ fn default_status_lines() -> Vec<StatusLineConfig> {
     ]
 }
 
+fn default_status_lines() -> Vec<StatusLineConfig> {
+    use StatusItem::{Agent, Directory, Effort, Model, Provider, SessionTps, State, Tools};
+    vec![
+        StatusLineConfig {
+            region: StatusRegion::BelowComposer,
+            items: vec![Directory, Agent, Tools, State],
+            right_items: vec![SessionTps, Provider, Model, Effort],
+        },
+        StatusLineConfig {
+            region: StatusRegion::FullscreenStatus,
+            items: vec![Agent, Tools, Model, Effort],
+            right_items: vec![SessionTps, State],
+        },
+    ]
+}
+
 impl<'de> Deserialize<'de> for UiConfig {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -429,7 +447,8 @@ impl<'de> Deserialize<'de> for UiConfig {
         let status_lines = match (wire.status_lines, wire.status_line) {
             (Some(lines), None)
                 if lines == legacy_agent_status_lines()
-                    || lines == previous_default_status_lines() =>
+                    || lines == previous_default_status_lines()
+                    || lines == two_row_status_lines() =>
             {
                 defaults.status_lines.clone()
             }
@@ -471,11 +490,9 @@ impl<'de> Deserialize<'de> for UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            // Agent modes keep persistent status above the composer so the
-            // prompt is the final default active row group. Fullscreen keeps
-            // its dedicated compact status projection.
+            // One footer below the Agent composer or across Workspace.
             status_lines: default_status_lines(),
-            tui_mode: TuiMode::Inline,
+            tui_mode: TuiMode::Fullscreen,
             theme: ThemeMode::System,
             theme_accent: None,
             editor_padding_x: 0,
@@ -1774,6 +1791,7 @@ show_waterfall=false
         assert_eq!(cfg.ui.tui_mode, TuiMode::Inline);
         assert_eq!(cfg.ui.theme, ThemeMode::Light);
         for (value, expected) in [
+            ("compat", TuiMode::Compat),
             ("scrollback", TuiMode::Scrollback),
             ("inline", TuiMode::Inline),
             ("fullscreen", TuiMode::Fullscreen),
@@ -1837,7 +1855,7 @@ status_lines=[{region='below-composer',items=['branch']}]
     }
 
     #[test]
-    fn exact_legacy_default_status_layout_migrates_to_current_two_row_default() {
+    fn exact_legacy_default_status_layouts_migrate_to_one_footer() {
         let legacy = "[ui]\nstatus_lines=[{region='below-composer',items=['directory','branch']},{region='below-composer',items=['model','profile','state']},{region='below-composer',items=['tools','session']},{region='fullscreen-status',items=['model','directory','branch','profile','tools']}]\n";
         let parsed = parse(legacy, None).unwrap();
         assert_eq!(parsed.ui.status_lines, UiConfig::default().status_lines);
@@ -1848,7 +1866,12 @@ status_lines=[{region='below-composer',items=['branch']}]
                 .iter()
                 .filter(|line| line.region == StatusRegion::BelowComposer)
                 .count(),
-            2
+            1
+        );
+        let two_rows = "[ui]\nstatus_lines=[{region='below-composer',items=['directory','agent'],right_items=['tools','state']},{region='below-composer',items=['session-tps'],right_items=['model','provider','effort']},{region='fullscreen-status',items=['directory','agent'],right_items=['tools','state']},{region='fullscreen-status',items=['session-tps'],right_items=['model','provider','effort']}]\n";
+        assert_eq!(
+            parse(two_rows, None).unwrap().ui.status_lines,
+            UiConfig::default().status_lines
         );
 
         let previous = "[ui]\nstatus_lines=[{region='above-composer',items=['model','directory','branch','profile','tools','state']},{region='fullscreen-status',items=['model','directory','branch','profile','tools']}]\n";

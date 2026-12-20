@@ -1,14 +1,18 @@
-use super::editor::{edit_key, is_plain_enter, EditMode};
+use super::{
+    editor::{edit_key, is_plain_enter, EditMode},
+    theme::Palette,
+};
 use crate::tui::commands::{canonical_slash_name, cycle_selection};
 use aw_editor::Editor;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    layout::Rect,
+    layout::{Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Category {
@@ -69,15 +73,13 @@ impl Category {
         }
     }
 
-    pub(crate) const fn color(self) -> Color {
+    /// ANSI markers for mixed results on a terminal-owned canvas.
+    pub(crate) fn color(self) -> Color {
+        let colors = super::theme::palette(aw::config::ThemeMode::System);
         match self {
-            Self::Actions => Color::LightBlue,
-            Self::Windows => Color::LightYellow,
-            Self::Files => Color::LightGreen,
-            Self::Sessions => Color::LightMagenta,
-            Self::Terminals => Color::LightCyan,
-            Self::Commands => Color::LightRed,
-            Self::Agents => Color::LightBlue,
+            Self::Actions | Self::Windows | Self::Commands => colors.muted,
+            Self::Files | Self::Terminals => colors.code,
+            Self::Agents | Self::Sessions => colors.branch,
         }
     }
 }
@@ -354,6 +356,302 @@ pub(crate) struct Geometry {
     pub(crate) cursor: Option<(u16, u16)>,
 }
 
+/// Shared single-line controls. Each caller owns its input, selection and effects.
+pub(super) mod menu {
+    use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    /// Bounded, borderless page for stand-alone choosers.
+    pub(crate) fn page(frame: &mut Frame<'_>, colors: Palette, height: u16) -> Rect {
+        let area = frame.area();
+        frame.buffer_mut().set_style(area, colors.base_style());
+        let x = if area.width >= 60 {
+            3
+        } else {
+            u16::from(area.width >= 26)
+        };
+        let y = u16::from(area.height >= 12);
+        let width = (area.width - 2 * x).min(100);
+        let height = (area.height - 2 * y).min(height);
+        Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        )
+    }
+
+    pub(crate) fn row(area: Rect, offset: u16) -> Rect {
+        Rect::new(
+            area.x,
+            area.y + offset.min(area.height),
+            area.width,
+            u16::from(offset < area.height),
+        )
+    }
+
+    pub(crate) fn window(len: usize, selected: usize, height: u16) -> std::ops::Range<usize> {
+        let count = usize::from(height).min(len);
+        let start = selected.saturating_sub(count / 2).min(len - count);
+        start..start + count
+    }
+
+    pub(crate) fn heading(
+        frame: &mut Frame<'_>,
+        area: Rect,
+        title: Line<'_>,
+        right: &str,
+        colors: Palette,
+    ) {
+        let fits = title.width() + 3 + right.width() <= usize::from(area.width);
+        frame.render_widget(title, area);
+        if fits {
+            frame.render_widget(
+                Line::from(Span::styled(right, colors.muted)).right_aligned(),
+                area,
+            );
+        }
+    }
+
+    pub(crate) fn tail(text: &str, width: usize) -> &str {
+        let mut start = text.len();
+        let mut cells = 0;
+        for (offset, grapheme) in text.grapheme_indices(true).rev() {
+            cells += grapheme.width();
+            if cells > width {
+                break;
+            }
+            start = offset;
+        }
+        &text[start..]
+    }
+
+    /// Keep the caret in view without wrapping a long query onto an empty row.
+    pub(crate) fn field(
+        frame: &mut Frame<'_>,
+        area: Rect,
+        colors: Palette,
+        editor: &Editor,
+        placeholder: &str,
+        prefix: Option<char>,
+    ) -> Option<(u16, u16)> {
+        if area.is_empty() {
+            return None;
+        }
+        let marker = if area.width >= 4 {
+            colors.prompt_marker()
+        } else {
+            ""
+        };
+        let width = usize::from(area.width) - marker.width();
+        let (left, right) = editor.text().split_at(editor.cursor());
+        let left = aw_editor::display(left).replace('\n', " ");
+        let visible = tail(&left, width - 1);
+        let cells = visible.width();
+        let mut line = vec![Span::styled(marker, colors.user_marker_style())];
+        if editor.is_empty() {
+            line.push(Span::styled(placeholder, colors.editor_muted));
+        } else {
+            let mut text = visible;
+            if let Some(ch) =
+                prefix.filter(|&ch| left.len() == visible.len() && text.starts_with(ch))
+            {
+                line.push(Span::styled(ch.to_string(), colors.branch));
+                text = &text[ch.len_utf8()..];
+            }
+            line.push(Span::raw(text));
+            line.push(Span::raw(aw_editor::display(right).replace('\n', " ")));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(line)).style(colors.editor_style()),
+            area,
+        );
+        let caret = (area.x + marker.width() as u16 + cells as u16, area.y);
+        frame.set_cursor_position(caret);
+        Some(caret)
+    }
+
+    pub(crate) fn hints(frame: &mut Frame<'_>, area: Rect, colors: Palette, keys: &[(&str, &str)]) {
+        let mut spans = Vec::new();
+        let mut used = 0;
+        let gap = if area.width >= 50 { "    " } else { "  " };
+        let key_label = |key| match key {
+            "↑↓" if colors.plain() => "Up/Down",
+            "Alt+1–7" if colors.plain() => "Alt+1-7",
+            other => other,
+        };
+        let compact = keys
+            .iter()
+            .take(3)
+            .map(|&(key, action)| key_label(key).width() + 1 + action.width() + gap.len())
+            .sum::<usize>()
+            .saturating_sub(gap.len())
+            > usize::from(area.width);
+        for &(key, action) in keys.iter().take(if compact { 3 } else { keys.len() }) {
+            let key = key_label(key);
+            let space = if used == 0 { "" } else { gap };
+            used += space.len() + key.width() + if compact { 0 } else { 1 + action.width() };
+            if used > usize::from(area.width) {
+                break;
+            }
+            spans.extend([Span::raw(space), Span::styled(key, colors.foreground)]);
+            if !compact {
+                spans.push(Span::styled(format!(" {action}"), colors.muted));
+            }
+        }
+        frame.render_widget(Line::from(spans), area);
+    }
+
+    /// Session and provider model lists reserve a real query and selection row
+    /// before allocating the title, note, and key hints.
+    pub(crate) fn search_page(
+        frame: &mut Frame<'_>,
+        area: Rect,
+        colors: Palette,
+        title: (Line<'_>, &str),
+        input: (&Editor, &str),
+        note: &str,
+        keys: &[(&str, &str)],
+    ) -> Rect {
+        if area.is_empty() {
+            return area;
+        }
+        let gap = u16::from(area.height >= 10);
+        let header = u16::from(area.height >= 4);
+        let footer = u16::from(area.height >= 3);
+        let preview = u16::from(area.height >= 7);
+        if header != 0 {
+            heading(frame, row(area, 0), title.0, title.1, colors);
+        }
+        field(
+            frame,
+            row(area, header + gap),
+            colors,
+            input.0,
+            input.1,
+            None,
+        );
+        let top = header + 1 + 2 * gap;
+        let list = Rect {
+            y: area.y + top,
+            height: area.height - top - preview - footer - 2 * gap,
+            ..area
+        };
+        if preview != 0 {
+            cell(
+                frame,
+                row(area, top + list.height + gap),
+                note,
+                Style::default().fg(colors.muted),
+            );
+        }
+        if footer != 0 {
+            hints(frame, row(area, area.height - 1), colors, keys);
+        }
+        list
+    }
+
+    /// Clip individual columns, never the whole row (which would hide the value).
+    pub(crate) fn cell(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
+        if area.is_empty() {
+            return;
+        }
+        let mut text = aw_editor::display(text).replace('\n', " ");
+        if text.width() > usize::from(area.width) && area.width > 1 {
+            text = crate::tui::agent_chrome::truncate_cells(&text, usize::from(area.width) - 1);
+            text.push('…');
+        }
+        frame.render_widget(Line::styled(text, style), area);
+    }
+
+    pub(crate) fn choice(
+        frame: &mut Frame<'_>,
+        area: Rect,
+        colors: Palette,
+        selected: bool,
+        label: &str,
+        column: u16,
+        detail: Span<'_>,
+    ) {
+        let marker = 2.min(area.width.saturating_sub(1));
+        if selected {
+            frame.buffer_mut().set_style(area, colors.selected_style());
+            if marker > 0 {
+                frame.render_widget(
+                    Span::styled(colors.prompt_marker(), colors.user_marker_style()),
+                    area,
+                );
+            }
+        }
+        let mut label_area = Rect::new(area.x + marker, area.y, area.width - marker, area.height);
+        if column > marker + 1 && column < area.width && !detail.content.is_empty() {
+            label_area.width = column - marker - 1;
+            cell(
+                frame,
+                Rect::new(area.x + column, area.y, area.width - column, area.height),
+                &detail.content,
+                detail.style,
+            );
+        }
+        cell(
+            frame,
+            label_area,
+            label,
+            if selected {
+                Style::default()
+            } else {
+                colors.text_style()
+            },
+        );
+    }
+}
+
+fn categories(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    colors: Palette,
+    active: Option<Category>,
+    geometry: &mut Geometry,
+) {
+    let count = Category::ALL.len() as u16;
+    if area.width < count {
+        return;
+    }
+    let full_width: u16 = Category::ALL
+        .iter()
+        .map(|c| c.label().len() as u16 + 2)
+        .sum();
+    let full = area.width >= full_width + (count - 1) * 2;
+    let extra = active.map_or(0, |c| c.label().len() as u16 + 1);
+    let expand = area.width >= count * 2 - 1 + extra;
+    let used = if full {
+        full_width
+    } else if expand {
+        count + extra
+    } else {
+        count
+    };
+    let gap = ((area.width - used) / (count - 1)).min(3);
+    let mut x = area.x;
+    for category in Category::ALL {
+        let current = active == Some(category);
+        let label = if full || (current && expand) {
+            format!("{} {}", category.prefix(), category.label())
+        } else {
+            category.prefix().to_string()
+        };
+        let rect = Rect::new(x, area.y, label.len() as u16, 1);
+        let style = if current {
+            colors.user_marker_style()
+        } else {
+            Style::default().fg(colors.muted)
+        };
+        frame.render_widget(Span::styled(label, style), rect);
+        geometry.categories.push((rect, category));
+        x = rect.right().saturating_add(gap);
+    }
+}
+
 /// Draw only inside the caller's owned viewport. Painted rectangles are also
 /// the mouse targets; the adapter retains all command and navigation authority.
 pub(crate) fn draw(
@@ -363,150 +661,203 @@ pub(crate) fn draw(
     rows: &[Row<'_>],
     ui: &aw::config::UiConfig,
     empty: &str,
+    hint: Option<&str>,
 ) -> Geometry {
     let mut geometry = Geometry::default();
+    if area.is_empty() {
+        return geometry;
+    }
     let colors = super::theme::palette_for(ui);
-    let width = area
-        .width
-        .saturating_sub(if area.width > 12 { 4 } else { 0 })
-        .min(104);
-    let height = area
-        .height
-        .saturating_sub(if area.height > 12 { 4 } else { 0 })
-        .min(24);
+    let width = if area.width >= 52 {
+        (area.width - 6).min(92)
+    } else {
+        area.width
+    };
+    let height = area.height.min(13 + rows.len().clamp(1, 11) as u16);
     let rect = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
         width,
         height,
     );
+    frame
+        .buffer_mut()
+        .set_style(area, Style::default().add_modifier(Modifier::DIM));
     frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .style(colors.menu_style())
-        .border_style(Style::default().fg(colors.muted))
-        .title(" Command Palette ");
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-    if inner.width < 2 || inner.height < 2 {
-        return geometry;
+    let block = if width >= 34 && height >= 10 && !colors.plain() {
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(colors.faint))
+    } else {
+        Block::default()
     }
-    let input = state.editor.view(inner.width.saturating_sub(2), 1);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("› ", Style::default().fg(colors.accent)),
-            Span::raw(input.lines.join("")),
-        ])),
-        Rect { height: 1, ..inner },
-    );
-    geometry.cursor = Some((
-        inner
-            .x
-            .saturating_add(2)
-            .saturating_add(input.cursor_x)
-            .min(inner.right().saturating_sub(1)),
-        inner.y,
+    .style(colors.menu_style());
+    let inner = block.inner(rect).inner(Margin::new(
+        if width >= 52 {
+            2
+        } else {
+            u16::from(width >= 24)
+        },
+        0,
     ));
-    if let Some(cursor) = geometry.cursor {
-        frame.set_cursor_position(cursor);
-    }
-    if inner.height < 5 {
-        return geometry;
-    }
-    let full_width: usize = Category::ALL
-        .iter()
-        .map(|category| category.label().len() + 3)
-        .sum();
-    let full = full_width <= usize::from(inner.width);
-    let active = parse(state.text()).category;
-    let mut x = inner.x;
-    for category in Category::ALL {
-        let label = if full {
-            format!("{} {} ", category.prefix(), category.label())
-        } else {
-            format!(" {} ", category.prefix())
-        };
-        let width = (label.len() as u16).min(inner.right().saturating_sub(x));
-        if width == 0 {
-            break;
-        }
-        let rect = Rect::new(x, inner.y + 2, width, 1);
-        let style = if active == Some(category) {
-            colors.menu_selected_style().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(colors.muted)
-        };
-        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
-        geometry.categories.push((rect, category));
-        x += width;
-    }
+    frame.render_widget(block, rect);
+    let h = inner.height;
+    let roomy = u16::from(h >= 15 || (h >= 12 && rows.len() <= usize::from(h - 11)));
+    let header = u16::from(h >= 5);
+    let input_y = header + roomy;
+    let tabs = u16::from(h >= 6 && inner.width >= Category::ALL.len() as u16);
+    let list_y = input_y + 1 + roomy + tabs + roomy;
+    let footer = u16::from(h >= 4);
+    let detail = if rows.is_empty() {
+        0
+    } else if h >= 11 {
+        2
+    } else {
+        u16::from(h >= 8)
+    };
     let list = Rect {
-        y: inner.y + 4,
-        height: inner.height.saturating_sub(5),
+        y: inner.y + list_y,
+        height: h - list_y - footer - detail - 2 * roomy,
         ..inner
     };
-    let capacity = usize::from(list.height);
     let selected = state.selected(rows.len());
-    let start = selected.map_or(0, |index| (index + 1).saturating_sub(capacity));
-    let end = start.saturating_add(capacity).min(rows.len());
+    let active = parse(state.text()).category;
+    if header != 0 {
+        let count = match selected {
+            Some(i) => format!("{} / {}", i + 1, rows.len()),
+            None => format!("{} results", rows.len()),
+        };
+        let right = if inner.width >= 46 {
+            format!("{count}    Esc close")
+        } else {
+            count
+        };
+        menu::heading(
+            frame,
+            menu::row(inner, 0),
+            Line::styled("Command Palette", colors.markdown_strong_style()),
+            &right,
+            colors,
+        );
+    }
+    geometry.cursor = menu::field(
+        frame,
+        menu::row(inner, input_y),
+        colors,
+        &state.editor,
+        "Search…",
+        active.map(Category::prefix),
+    );
+    if tabs != 0 {
+        categories(
+            frame,
+            menu::row(inner, input_y + 1 + roomy),
+            colors,
+            active,
+            &mut geometry,
+        );
+    }
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new(empty).style(Style::default().fg(colors.muted)),
+            Paragraph::new(empty)
+                .style(Style::default().fg(colors.muted))
+                .wrap(Wrap { trim: true }),
             list,
         );
-    } else if capacity > 0 {
-        let items = rows[start..end]
+    }
+    let visible = menu::window(rows.len(), selected.unwrap_or_default(), list.height);
+    let shortcut = if list.width >= 56
+        && rows[visible.clone()]
             .iter()
-            .map(|row| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("{} ", row.category.prefix()),
-                        Style::default().fg(row.category.color()),
-                    ),
-                    Span::styled(
-                        row.label,
-                        Style::default()
-                            .fg(colors.foreground)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("  {}", row.shortcut),
-                        Style::default().fg(colors.muted),
-                    ),
-                    Span::styled(
-                        format!("  — {}", row.description),
-                        Style::default().fg(colors.faint),
-                    ),
-                ]))
-            })
-            .collect::<Vec<_>>();
-        let mut selection = ListState::default().with_selected(selected.map(|index| index - start));
-        frame.render_stateful_widget(
-            List::new(items)
-                .style(colors.menu_style())
-                .highlight_style(colors.menu_selected_style()),
-            list,
-            &mut selection,
+            .any(|row| !row.shortcut.is_empty())
+    {
+        16
+    } else {
+        0
+    };
+    let width = list.width - shortcut;
+    let column = if width >= 34 {
+        (width * 2 / 5).min(30)
+    } else {
+        0
+    };
+    for (rect, index) in list.rows().zip(visible) {
+        let row = &rows[index];
+        let current = selected == Some(index);
+        let content = Rect { width, ..rect };
+        let mixed;
+        let label = if active.is_none() && row.category != Category::Commands {
+            mixed = format!("{} {}", row.category.prefix(), row.label);
+            &mixed
+        } else {
+            row.label
+        };
+        menu::choice(
+            frame,
+            content,
+            colors,
+            current,
+            label,
+            column,
+            Span::styled(row.description, colors.muted),
         );
-        for (offset, index) in (start..end).enumerate() {
-            geometry.rows.push((
-                Rect::new(list.x, list.y + offset as u16, list.width, 1),
-                index,
+        if active.is_none()
+            && colors.background == Color::Reset
+            && !colors.plain()
+            && !current
+            && rect.width >= 4
+        {
+            frame.render_widget(
+                Span::styled(row.category.prefix().to_string(), row.category.color()),
+                Rect::new(rect.x + 2, rect.y, 1, 1),
+            );
+        }
+        if shortcut != 0 {
+            let key = Rect::new(content.right(), rect.y, shortcut, 1);
+            if current {
+                frame.buffer_mut().set_style(key, colors.selected_style());
+            }
+            menu::cell(frame, key, row.shortcut, Style::default().fg(colors.muted));
+        }
+        geometry.rows.push((rect, index));
+    }
+    if let Some(row) = selected.filter(|_| detail > 0).map(|i| &rows[i]) {
+        let area = Rect {
+            y: list.bottom() + roomy,
+            height: detail,
+            ..inner
+        };
+        let mut lines = Vec::new();
+        if let Some(hint) = hint.filter(|s| detail > 1 && s.width() + 2 <= usize::from(area.width))
+        {
+            lines.push(Line::from(vec![
+                Span::styled(if colors.plain() { "> " } else { "↗ " }, colors.accent),
+                Span::styled(hint, colors.foreground),
+            ]));
+        } else if detail > 1 && shortcut == 0 && !row.shortcut.is_empty() {
+            lines.push(Line::styled(
+                aw_editor::display(row.shortcut),
+                colors.accent,
             ));
         }
+        lines.push(Line::styled(
+            aw_editor::display(row.description),
+            colors.muted,
+        ));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
     }
-    frame.render_widget(
-        Paragraph::new(format!(
-            "{} results · ↑↓ choose · Enter open · Alt1–7 category · Esc close",
-            rows.len()
-        ))
-        .style(Style::default().fg(colors.muted)),
-        Rect {
-            y: inner.bottom() - 1,
-            height: 1,
-            ..inner
-        },
-    );
+    if footer != 0 {
+        let mut keys = vec![
+            ("↑↓", "move"),
+            ("Enter", "select"),
+            ("Esc", "close"),
+            ("Alt+1–7", "category"),
+        ];
+        if selected.is_some_and(|i| rows[i].category == Category::Commands) {
+            keys.push(("Tab", "complete"));
+        }
+        menu::hints(frame, menu::row(inner, h - 1), colors, &keys);
+    }
     geometry
 }
 
@@ -651,7 +1002,16 @@ pub(crate) fn draw_minimal(
         Some(Category::Terminals) => "Terminal navigation is available in Workspace",
         _ => "No matching commands or current Agent",
     };
-    draw(frame, area, state, &rows, ui, empty)
+    let hint = state
+        .selected(rows.len())
+        .and_then(|i| match rows[i].category {
+            Category::Agents | Category::Sessions => Some("Return to this Agent’s composer"),
+            Category::Commands => {
+                super::commands::exact_slash_command(rows[i].label, false).map(|spec| spec.usage)
+            }
+            _ => None,
+        });
+    draw(frame, area, state, &rows, ui, empty, hint)
 }
 
 pub(crate) enum MinimalInput {
@@ -967,6 +1327,38 @@ mod behavior_tests {
     }
 
     #[test]
+    fn compact_palette_keeps_active_scope_and_selected_identity_visible() {
+        let ui = aw::config::UiConfig {
+            theme: aw::config::ThemeMode::Dark,
+            ..Default::default()
+        };
+        let colors = super::super::theme::palette_for(&ui);
+        let mut state = State::default();
+        state.set("&work").unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(72, 21)).unwrap();
+        let mut hits = Geometry::default();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                hits = draw_minimal(frame, area, &state, &context(), &ui);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = |y| (0..72).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        let (x, y) = hits.cursor.unwrap();
+        assert!(line(y).contains("› &work"));
+        assert_eq!(buffer[(x, y)].bg, colors.editor_background);
+        assert_eq!(hits.categories.len(), 7);
+        assert!(line(hits.categories[6].0.y).contains("& Agents"));
+        let (row, index) = hits.rows[0];
+        assert_eq!(index, 0);
+        assert!(line(row.y).contains("› work · session-17"));
+        assert_eq!(buffer[(row.x, row.y)].bg, colors.selection_background);
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(!buffer[(row.x, row.y)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
     fn palette_paint_and_hits_stay_inside_owned_viewport_at_all_sizes() {
         let mut state = State::default();
         state.set("界e\u{301}👨‍👩‍👧‍👦").unwrap();
@@ -992,6 +1384,7 @@ mod behavior_tests {
                         &rows,
                         &Default::default(),
                         "Unavailable",
+                        None,
                     )
                 })
                 .unwrap();
@@ -1007,8 +1400,10 @@ mod behavior_tests {
                     .collect::<String>();
                 assert!(text.contains(category.prefix()));
             }
-            if width >= 80 {
+            if width >= 7 {
                 assert_eq!(geometry.categories.len(), 7);
+            }
+            if height >= 2 {
                 assert_eq!(geometry.rows.last().map(|(_, index)| *index), Some(29));
             }
             if let Some((x, y)) = geometry.cursor {

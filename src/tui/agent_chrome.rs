@@ -1,6 +1,6 @@
 use super::{
     agent_resources::LoadedResourceSummary, extensions, markdown, performance::PerformanceStats,
-    status::StatusContext,
+    status::StatusContext, theme::Palette,
 };
 use aw_ui_extension::Slot;
 use ratatui::{
@@ -84,34 +84,12 @@ pub fn header_lines(
     if mode == HeaderMode::Hidden {
         return out;
     }
-    if mode == HeaderMode::Full {
-        out.push(Line::from(vec![Span::styled(
-            format!("aw v{}", env!("CARGO_PKG_VERSION")),
-            p.user_marker_style(),
-        )]));
-        out.push(Line::styled(
-            "Esc close · Ctrl+C clear/exit · F1 palette · / commands",
-            Style::default().fg(p.muted),
-        ));
-        out.push(Line::styled(
-            "aw can explain its own features and loaded resources.",
-            Style::default().fg(p.muted),
-        ));
-        out.push(Line::default());
-    }
     const MAX_SECTION_ITEMS: usize = 8;
     let context = header.resources.context();
     let skills = header.resources.skills();
-    // A minimal embedded Agent shouldn't start with two empty status cards.
-    // Never suppress loaded Context/Skills or the explicit Full header.
-    if mode != HeaderMode::Full && context.is_empty() && skills.is_empty() {
-        return out;
-    }
-    if mode == HeaderMode::Full || !context.is_empty() {
+    if !context.is_empty() {
         out.push(Line::styled("[Context]", p.markdown_heading_style()));
-        if context.is_empty() {
-            out.push(Line::styled("  none loaded", Style::default().fg(p.muted)));
-        } else if context.len() <= MAX_SECTION_ITEMS {
+        if context.len() <= MAX_SECTION_ITEMS {
             out.extend(context.iter().map(|v| {
                 Line::styled(
                     format!("  {}", aw::presentation::safe_text(&v.label())),
@@ -141,42 +119,94 @@ pub fn header_lines(
         }
         out.push(Line::default());
     }
-    if mode == HeaderMode::Full || !skills.is_empty() {
+    if !skills.is_empty() {
         out.push(Line::styled("[Skills]", p.markdown_heading_style()));
-        if skills.is_empty() {
-            out.push(Line::styled("  none loaded", Style::default().fg(p.muted)));
-        } else {
-            out.extend(skills.iter().take(MAX_SECTION_ITEMS).map(|v| {
-                Line::styled(
-                    format!("  {}", aw::presentation::safe_text(&v.label())),
-                    p.text_style(),
-                )
-            }));
-            if skills.len() > MAX_SECTION_ITEMS {
-                out.push(Line::styled(
-                    format!(
-                        "  … {} more loaded skills",
-                        skills.len() - MAX_SECTION_ITEMS
-                    ),
-                    Style::default().fg(p.muted),
-                ));
-            }
+        out.extend(skills.iter().take(MAX_SECTION_ITEMS).map(|v| {
+            Line::styled(
+                format!("  {}", aw::presentation::safe_text(&v.label())),
+                p.text_style(),
+            )
+        }));
+        if skills.len() > MAX_SECTION_ITEMS {
+            out.push(Line::styled(
+                format!(
+                    "  … {} more loaded skills",
+                    skills.len() - MAX_SECTION_ITEMS
+                ),
+                Style::default().fg(p.muted),
+            ));
         }
         out.push(Line::default());
     }
     out
 }
 
-pub fn prompt_lines(prompt: &str, ui: &aw::config::UiConfig, width: usize) -> Vec<Line<'static>> {
-    let palette = super::theme::palette_for(ui);
-    let style = palette.user_prompt_style();
-    let safe = aw::presentation::safe_text(prompt);
-    let width = width.max(1);
-    let mut body = Vec::new();
-    for source in safe.split('\n') {
-        body.extend(wrap_cells(source, width));
+// Keep two cells for text even beside a wide grapheme on narrow terminals.
+fn body_width(width: usize) -> usize {
+    if width >= 4 {
+        width - 2
+    } else {
+        width.max(1)
     }
-    filled_block(body, style, width)
+}
+
+fn marked(mut rows: Vec<Line<'static>>, marker: Span<'static>, width: usize) -> Vec<Line<'static>> {
+    if width >= 4 {
+        let mut first = Some(marker);
+        for row in &mut rows {
+            if row.width() > 0 {
+                row.spans
+                    .insert(0, first.take().unwrap_or_else(|| Span::raw("  ")));
+            }
+        }
+    }
+    rows
+}
+
+fn plain_rows(text: &str, style: Style, marker: Span<'static>, width: usize) -> Vec<Line<'static>> {
+    let safe = aw::presentation::safe_text(text).replace('\t', "    ");
+    let rows = safe
+        .split('\n')
+        .flat_map(|line| wrap_cells(line, body_width(width)))
+        .map(|line| Line::from(Span::styled(line, style)))
+        .collect();
+    marked(rows, marker, width)
+}
+
+pub fn prompt_lines(prompt: &str, ui: &aw::config::UiConfig, width: usize) -> Vec<Line<'static>> {
+    let p = super::theme::palette_for(ui);
+    plain_rows(
+        prompt,
+        p.user_prompt_style(),
+        Span::styled(p.prompt_marker(), p.user_marker_style()),
+        width,
+    )
+}
+
+/// Ignore synthetic padding and rules when restoring a passage after reflow.
+pub(crate) fn passage_units(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .flat_map(|span| span.content.chars())
+        .filter(|c| !c.is_whitespace() && *c != '─')
+        .count()
+}
+
+/// Recognize only the provider's concrete configuration diagnostic. This is
+/// a presentation hint, never evidence about dispatch, billing or retry safety.
+pub(crate) fn missing_key(turn: &aw::conversation::Turn) -> Option<&str> {
+    if turn.outcome != aw::conversation::Outcome::Failed || turn.needs_reconciliation {
+        return None;
+    }
+    let name = turn
+        .error
+        .as_deref()?
+        .strip_prefix("configuration: set the environment variable ")?
+        .strip_suffix(" before sending")?;
+    (!name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    .then_some(name)
 }
 
 pub fn turn_lines(
@@ -190,115 +220,97 @@ pub fn turn_lines(
     let mut lines = Vec::new();
     let thinking = stats.first_token.unwrap_or(stats.elapsed);
     let render_markdown = |text: &str| {
-        if highlight_code {
-            markdown::render(text, p, ui.theme, width)
+        let rows = if highlight_code {
+            markdown::render(text, p, ui.theme, body_width(width))
         } else {
-            markdown::render_plain(text, p, ui.theme, width)
-        }
+            markdown::render_plain(text, p, ui.theme, body_width(width))
+        };
+        marked(
+            rows,
+            Span::styled(p.assistant_marker(), p.text_style()),
+            width,
+        )
     };
     if !thinking.is_zero() {
-        lines.push(Line::styled(
-            if ui.show_thinking {
-                format!("Thinking {:.1}s", thinking.as_secs_f64())
-            } else {
-                "Thinking · hidden".into()
-            },
+        let label = if ui.show_thinking {
+            format!("Thinking {:.1}s", thinking.as_secs_f64())
+        } else {
+            "Thinking · hidden".into()
+        };
+        lines.extend(plain_rows(
+            &label,
             p.thinking_style(),
+            Span::styled("· ", Style::default().fg(p.muted)),
+            width,
         ));
-        lines.push(Line::default());
     }
     let record_for = |id: &str| turn.tool_records.iter().find(|r| r.call.id == id);
-    let trace = turn.context_messages.iter().skip(1).collect::<Vec<_>>();
     let fallback = aw::presentation::settled_answer_fallback(turn);
     let mut assistant = false;
-    for m in trace {
+    let mut prose = false;
+    for m in turn.context_messages.iter().skip(1) {
         match m.role {
             aw_agent_core::Role::Assistant => {
                 if !m.content.trim().is_empty() {
                     assistant = true;
+                    prose = true;
+                    paragraph_break(&mut lines);
                     lines.extend(render_markdown(&m.content));
                 }
                 for call in &m.tool_calls {
-                    let rec = record_for(&call.id);
-                    let style = p.tool_style(aw::presentation::tool_tone(rec));
-                    lines.push(Line::default());
-                    if ui.show_tool_calls {
-                        lines.extend(filled_block(
-                            vec![rec.map_or_else(
-                                || {
-                                    format!(
-                                        "{} · unknown",
-                                        aw::presentation::safe_text(&format!(
-                                            "{}  {}",
-                                            call.name, call.arguments
-                                        ))
-                                    )
-                                },
-                                |record| {
-                                    format!(
-                                        "{} · {}",
-                                        aw::presentation::tool_title(record),
-                                        factual_tool_status(record)
-                                    )
-                                },
-                            )],
-                            style,
-                            width,
-                        ));
-                    } else {
-                        let status = rec.map(factual_tool_status).unwrap_or("unknown");
-                        lines.extend(filled_block(
-                            vec![format!("tool {} · {status} · hidden", call.name)],
-                            style,
-                            width,
-                        ));
+                    if prose {
+                        paragraph_break(&mut lines);
+                        prose = false;
                     }
+                    lines.extend(tool_heading(call, record_for(&call.id), ui, p, width));
                 }
             }
             aw_agent_core::Role::Tool if ui.show_tool_calls => {
-                let rec = m.tool_call_id.as_deref().and_then(record_for);
-                let style = p.tool_style(aw::presentation::tool_tone(rec));
-                let safe = aw::presentation::safe_text(&m.content);
-                let all = safe.lines().collect::<Vec<_>>();
-                const MAX: usize = 12;
-                let mut block = Vec::new();
-                if all.len() > MAX {
-                    block.push(format!("… ({} earlier lines omitted)", all.len() - MAX));
-                }
-                block.extend(
-                    all.iter()
-                        .skip(all.len().saturating_sub(MAX))
-                        .map(|line| (*line).to_owned()),
-                );
-                lines.extend(filled_block(block, style, width));
+                lines.extend(tool_output(&m.content, p, width));
             }
             _ => {}
         }
     }
     append_authored_tool_lines(&mut lines, turn, ui, p, width);
     if let Some(f) = fallback {
-        if assistant {
-            lines.push(Line::default());
-        }
+        paragraph_break(&mut lines);
         lines.extend(render_markdown(&f));
         assistant = true;
     }
     if turn.outcome != aw::conversation::Outcome::Completed {
-        if assistant {
-            lines.push(Line::default());
-        }
-        let d = turn
+        paragraph_break(&mut lines);
+        let detail = turn
             .error
             .as_deref()
             .unwrap_or("model turn did not complete with visible output");
-        lines.push(Line::styled(
-            format!("! {}", aw::presentation::safe_text(d)),
-            p.error_style(),
-        ));
+        if let Some(name) = missing_key(turn) {
+            lines.extend(plain_rows(
+                &format!("Missing {name}."),
+                p.text_style(),
+                Span::styled("! ", p.error_style()),
+                width,
+            ));
+            lines.extend(plain_rows(
+                "Set it in your shell and restart aw, or switch providers in /settings.",
+                Style::default().fg(p.muted),
+                Span::raw("  "),
+                width,
+            ));
+        } else {
+            lines.extend(plain_rows(
+                detail,
+                p.text_style(),
+                Span::styled("! ", p.error_style()),
+                width,
+            ));
+        }
     } else if !assistant {
-        lines.push(Line::styled(
-            "! completed turn contained no visible assistant output",
-            p.error_style(),
+        paragraph_break(&mut lines);
+        lines.extend(plain_rows(
+            "completed turn contained no visible assistant output",
+            p.text_style(),
+            Span::styled("! ", p.error_style()),
+            width,
         ));
     }
     let perf = extensions::project(Slot::AfterTurn, ui, &StatusContext::default(), Some(stats));
@@ -310,6 +322,7 @@ pub fn turn_lines(
     lines
 }
 
+#[cfg(feature = "workspace")]
 pub fn progress_indicator(
     elapsed: std::time::Duration,
 ) -> (&'static str, &'static str, &'static str) {
@@ -331,53 +344,53 @@ fn elapsed_label(elapsed: std::time::Duration) -> String {
     }
 }
 
-/// Pi-inspired activity embedded in the composer's top rule rather than
-/// consuming a separate transcript/status row. The tiny three-box animation
-/// is intentionally shared with background Session activity.
 pub fn activity_border_line(
     width: u16,
     elapsed: std::time::Duration,
-    border_color: ratatui::style::Color,
+    _border_color: ratatui::style::Color,
     theme: aw::config::ThemeMode,
 ) -> Line<'static> {
+    activity_line(width, elapsed, super::theme::palette(theme))
+}
+
+pub(super) fn activity_line(width: u16, elapsed: std::time::Duration, p: Palette) -> Line<'static> {
     let width = usize::from(width);
     if width == 0 {
         return Line::default();
     }
-    let palette = super::theme::palette(theme);
-    let active = Style::default().fg(palette.accent);
-    let inactive = Style::default().fg(palette.faint);
-    let border = Style::default().fg(border_color);
-    let muted = Style::default().fg(palette.muted);
-    let (a, b, c) = progress_indicator(elapsed);
-    let elapsed = elapsed_label(elapsed);
-
-    if width < 7 {
-        return Line::styled("─".repeat(width), border);
-    }
-
-    let mut spans = vec![
-        Span::styled("── ", border),
-        Span::styled(a, if a == "▪" { active } else { inactive }),
-        Span::styled(b, if b == "▪" { active } else { inactive }),
-        Span::styled(c, if c == "▪" { active } else { inactive }),
-    ];
-    let mut used = 6usize;
-
-    if width >= 18 {
-        spans.push(Span::styled(" working", muted));
-        used += 8;
-    }
-
-    let right_width = elapsed.len().saturating_add(1);
-    if width >= used.saturating_add(right_width).saturating_add(2) {
-        let fill = width.saturating_sub(used).saturating_sub(right_width);
-        spans.push(Span::styled("─".repeat(fill), border));
-        spans.push(Span::styled(format!(" {elapsed}"), muted));
+    let glyphs = if p.plain() {
+        ["-", "\\", "|", "/"]
     } else {
-        spans.push(Span::styled("─".repeat(width.saturating_sub(used)), border));
+        ["◒", "◐", "◓", "◑"]
+    };
+    let glyph = glyphs[(elapsed.as_millis() / 260 % 4) as usize];
+    let muted = Style::default().fg(p.muted);
+    let key = Style::default().fg(p.tool_neutral_foreground);
+    let mut line = Line::from(Span::styled(glyph, p.user_marker_style()));
+    let time = format!("  {}", elapsed_label(elapsed));
+    if width >= 9 + time.len() {
+        line.spans.push(Span::styled(" Working", p.text_style()));
     }
-    Line::from(spans)
+    if line.width() + time.len() <= width {
+        line.spans.push(Span::styled(time, muted));
+    }
+    for (shortcut, action) in [("Ctrl+C", " cancel"), ("F7", " tool details")] {
+        if line.width() + 5 + shortcut.len() + action.len() > width {
+            break;
+        }
+        line.spans.extend([
+            Span::styled(if p.plain() { "  |  " } else { "  ·  " }, muted),
+            Span::styled(shortcut, key),
+            Span::styled(action, muted),
+        ]);
+    }
+    let gap = width.saturating_sub(line.width() + "F1 palette".len());
+    if gap >= 3 {
+        line.spans.push(Span::raw(" ".repeat(gap)));
+        line.spans
+            .extend([Span::styled("F1", key), Span::styled(" palette", muted)]);
+    }
+    line
 }
 
 #[cfg(feature = "workspace")]
@@ -410,17 +423,131 @@ pub fn auxiliary_lines(
 
 /// Text is the authoritative outcome, even in monochrome/16-color terminals.
 /// A misleading "succeeded" tool status with an error output is a failure.
-fn factual_tool_status(record: &aw_agent_core::ToolRecord) -> &'static str {
-    if record.output.as_ref().is_some_and(|output| output.is_error) {
-        return "failed";
-    }
+pub(super) fn factual_tool_status(record: &aw_agent_core::ToolRecord) -> &'static str {
+    use aw_agent_core::ToolStatus::*;
     match record.status {
-        aw_agent_core::ToolStatus::Running => "running",
-        aw_agent_core::ToolStatus::Succeeded => "succeeded",
-        aw_agent_core::ToolStatus::Failed => "failed",
-        aw_agent_core::ToolStatus::Denied => "denied",
-        aw_agent_core::ToolStatus::Interrupted => "interrupted",
+        Denied => "denied",
+        Interrupted => "interrupted",
+        Failed => "failed",
+        _ if record.output.as_ref().is_some_and(|output| output.is_error) => "failed",
+        Running => "running",
+        Succeeded => "succeeded",
     }
+}
+
+fn paragraph_break(lines: &mut Vec<Line<'static>>) {
+    if lines.last().is_some_and(|line| line.width() > 0) {
+        lines.push(Line::default());
+    }
+}
+
+fn tool_heading(
+    call: &aw_agent_core::ToolCall,
+    record: Option<&aw_agent_core::ToolRecord>,
+    ui: &aw::config::UiConfig,
+    p: Palette,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let status = record.map(factual_tool_status).unwrap_or("unknown");
+    let tone = aw::presentation::tool_tone(record);
+    let quiet = Style::default().fg(p.muted);
+    let title = if ui.show_tool_calls {
+        record.map_or_else(
+            || aw::presentation::safe_text(&format!("{}  {}", call.name, call.arguments)),
+            aw::presentation::tool_title,
+        )
+    } else {
+        let label = record
+            .map(aw::presentation::tool_label)
+            .unwrap_or_else(|| call.name.as_str().into());
+        format!("tool {}", aw::presentation::safe_text(&label))
+    }
+    .replace(['\n', '\t'], " ");
+    // Only use a past-tense verb for a confirmed, successful stock-shaped call.
+    let verb = if ui.show_tool_calls
+        && status == "succeeded"
+        && record.is_some_and(|r| r.authored.is_none())
+    {
+        match call.name.as_str() {
+            "bash" => title.strip_prefix("$ ").map(|s| ("Ran ", s)),
+            "read" => title.strip_prefix("read  ").map(|s| ("Read ", s)),
+            "edit" => title.strip_prefix("edit  ").map(|s| ("Edited ", s)),
+            "write" => title.strip_prefix("write  ").map(|s| ("Wrote ", s)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut spans = Vec::new();
+    if let Some((label, target)) = verb {
+        spans.push(Span::styled(
+            label,
+            Style::default().fg(p.tool_neutral_foreground),
+        ));
+        spans.push(Span::styled(target.to_owned(), quiet));
+    } else {
+        spans.push(Span::styled(title, quiet));
+    }
+    if p.plain() {
+        spans.push(Span::styled(format!("  [{status}]"), p.tool_style(tone)));
+    } else {
+        spans.push(Span::styled(" · ", Style::default().fg(p.faint)));
+        spans.push(Span::styled(status, p.tool_style(tone)));
+    }
+    if !ui.show_tool_calls {
+        spans.push(Span::styled(
+            if p.plain() { " [hidden]" } else { " · hidden" },
+            quiet,
+        ));
+    }
+    let marker = Span::styled(if p.plain() { "  " } else { "· " }, quiet);
+    if spans.iter().map(Span::width).sum::<usize>() <= body_width(width) {
+        return marked(vec![Line::from(spans)], marker, width);
+    }
+    markdown::wrap_with_prefix(vec![marker], spans, width, true)
+}
+
+fn tool_output(content: &str, p: Palette, width: usize) -> Vec<Line<'static>> {
+    const MAX: usize = 12;
+    let safe = aw::presentation::safe_text(content).replace('\t', "    ");
+    let inset = if width >= 6 { 4 } else { 0 };
+    let mut rows = std::collections::VecDeque::with_capacity(MAX);
+    let mut omitted = 0;
+    for line in safe.lines() {
+        for row in wrap_cells(line, width.saturating_sub(inset)) {
+            if rows.len() == MAX {
+                rows.pop_front();
+                omitted += 1;
+            }
+            rows.push_back(row);
+        }
+    }
+    if omitted > 0 {
+        rows.push_front(truncate_cells(
+            &format!("… ({omitted} earlier rows omitted)"),
+            width.saturating_sub(inset),
+        ));
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let prefix = if inset == 0 {
+                ""
+            } else if i == 0 {
+                if p.plain() {
+                    "  ` "
+                } else {
+                    "  └ "
+                }
+            } else {
+                "    "
+            };
+            Line::from(vec![
+                Span::styled(prefix, Style::default().fg(p.faint)),
+                Span::styled(row, Style::default().fg(p.tool_neutral_foreground)),
+            ])
+        })
+        .collect()
 }
 
 /// Authored receipts have no provider Tool message. Both terminal views retain
@@ -432,12 +559,15 @@ pub(super) fn append_authored_tool_lines(
     p: super::theme::Palette,
     width: usize,
 ) {
-    for record in turn
+    let mut records = turn
         .tool_records
         .iter()
         .filter(|record| record.authored.is_some())
-    {
-        lines.push(Line::default());
+        .peekable();
+    if records.peek().is_some() {
+        paragraph_break(lines);
+    }
+    for record in records {
         lines.extend(factual_tool_lines(record, ui, p, width));
     }
 }
@@ -448,30 +578,13 @@ fn factual_tool_lines(
     p: super::theme::Palette,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let style = p.tool_style(aw::presentation::tool_tone(Some(record)));
-    let mut block = Vec::new();
+    let mut lines = tool_heading(&record.call, Some(record), ui, p, width);
     if ui.show_tool_calls {
-        block.push(format!(
-            "{} · {}",
-            aw::presentation::tool_title(record),
-            factual_tool_status(record)
-        ));
         if let Some(output) = &record.output {
-            block.extend(
-                aw::presentation::safe_text(&output.content)
-                    .lines()
-                    .take(12)
-                    .map(str::to_owned),
-            );
+            lines.extend(tool_output(&output.content, p, width));
         }
-    } else {
-        block.push(format!(
-            "tool {} · {} · hidden",
-            aw::presentation::safe_text(&aw::presentation::tool_label(record)),
-            factual_tool_status(record)
-        ));
     }
-    filled_block(block, style, width)
+    lines
 }
 
 pub fn live_lines(
@@ -482,14 +595,17 @@ pub fn live_lines(
     let p = super::theme::palette_for(ui);
     let mut lines = Vec::new();
     if !live.answer.is_empty() {
-        lines.extend(
-            aw::presentation::safe_text(live.answer)
-                .lines()
-                .map(|line| Line::styled(line.to_owned(), p.text_style())),
-        );
+        lines.extend(plain_rows(
+            live.answer,
+            p.text_style(),
+            Span::styled(p.assistant_marker(), p.text_style()),
+            width,
+        ));
+    }
+    if !live.tools.is_empty() {
+        paragraph_break(&mut lines);
     }
     for record in live.tools {
-        lines.push(Line::default());
         lines.extend(factual_tool_lines(record, ui, p, width));
     }
     lines
@@ -508,9 +624,14 @@ pub fn transcript_lines(state: TranscriptProjection<'_>) -> Vec<Line<'static>> {
         last_performance,
         highlight_code,
     } = state;
-    let padding = usize::from(padding_x).min(width / 2);
+    let padding = usize::from(padding_x).min(width.saturating_sub(2) / 2);
     let content_width = width.saturating_sub(padding.saturating_mul(2)).max(1);
-    let mut out = header_lines(header, header_mode, ui);
+    // Resource inspection is explicit, never a startup banner in an Agent pane.
+    let mut out = if header_mode == HeaderMode::Full {
+        header_lines(header, header_mode, ui)
+    } else {
+        Vec::new()
+    };
     let mut hist = ui.clone();
     hist.show_performance = false;
     hist.show_ttft = false;
@@ -596,7 +717,7 @@ fn wrap_cells(text: &str, max: usize) -> Vec<String> {
     lines
 }
 
-fn truncate_cells(text: &str, max: usize) -> String {
+pub(super) fn truncate_cells(text: &str, max: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
     if max == 0 {
@@ -615,38 +736,24 @@ fn truncate_cells(text: &str, max: usize) -> String {
     out
 }
 
-pub fn composer_placeholder(width: u16, busy: bool, editing: bool) -> String {
-    let full = if busy {
-        "Ask anything…  next turn · owner busy · / commands"
-    } else if editing {
-        "Ask anything…  / for commands"
+pub fn composer_placeholder(width: u16, busy: bool, _editing: bool) -> String {
+    let text = if busy {
+        "Draft the next message…"
     } else {
-        "Ask anything…  i edit · / commands"
+        "Ask anything…"
     };
-    if width < 18 {
-        "Ask anything…".into()
-    } else if width < 42 {
-        "Ask anything…  / commands".into()
-    } else {
-        truncate_cells(full, usize::from(width))
-    }
+    truncate_cells(text, usize::from(width))
 }
 
-#[cfg(all(test, feature = "workspace"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "workspace")]
     fn plain(lines: &[Line<'_>]) -> String {
-        lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect::<Vec<_>>()
-            .join("\n")
+        markdown::plain_lines(lines).join("\n")
     }
     #[cfg(feature = "workspace")]
     #[test]
-    fn full_and_embedded_headers_share_resources_but_only_full_has_outer_product_help() {
+    fn provenance_is_available_on_request_but_not_a_transcript_banner() {
         let ui = aw::config::UiConfig::default();
         let mut resources =
             super::super::agent_resources::LoadedResourceSummary::with_system_prompt(
@@ -665,24 +772,33 @@ mod tests {
             assert!(full.contains(token));
             assert!(embedded.contains(token));
         }
-        assert!(full.contains("[Skills]") && full.contains("none loaded"));
-        assert!(!embedded.contains("[Skills]") && !embedded.contains("none loaded"));
-        assert!(full.contains("F1 palette"));
-        assert!(!full.contains("F1 help"));
-        assert!(full.contains("aw v"));
-        assert!(full.contains("/ commands"));
-        assert!(!embedded.contains("aw v"));
-        assert!(!embedded.contains("/ commands"));
+        assert!(!full.contains("[Skills]") && !full.contains("none loaded"));
+        assert!(!full.contains("F1 palette") && !full.contains("aw v"));
+        for header_mode in [HeaderMode::Embedded, HeaderMode::Hidden] {
+            let lines = transcript_lines(TranscriptProjection {
+                header: &h,
+                header_mode,
+                turns: &[],
+                pending: None,
+                live: None,
+                ui: &ui,
+                width: 80,
+                padding_x: 0,
+                last_performance: None,
+                highlight_code: false,
+            });
+            assert!(lines.is_empty());
+        }
     }
 
+    #[cfg(feature = "workspace")]
     #[test]
     fn embedded_header_is_quiet_when_empty_and_never_hides_loaded_resources() {
         let ui = aw::config::UiConfig::default();
         let none = AgentHeader::default();
         assert!(header_lines(&none, HeaderMode::Embedded, &ui).is_empty());
         assert!(header_lines(&none, HeaderMode::Hidden, &ui).is_empty());
-        let explicit_full = plain(&header_lines(&none, HeaderMode::Full, &ui));
-        assert!(explicit_full.contains("[Context]") && explicit_full.contains("[Skills]"));
+        assert!(header_lines(&none, HeaderMode::Full, &ui).is_empty());
 
         let mut resources = super::super::agent_resources::LoadedResourceSummary::default();
         resources.add_skill("review", "./SKILL.md", 100);
@@ -732,6 +848,9 @@ mod tests {
                 Some(ToolOutput::error("not a success")),
             ),
         ];
+        let monochrome =
+            factual_tool_lines(&records[1], &Default::default(), Palette::default(), 60);
+        assert_eq!(plain(&monochrome), "  finished  [succeeded]");
         for mode in [
             aw::config::ThemeMode::System,
             aw::config::ThemeMode::Light,
@@ -745,7 +864,10 @@ mod tests {
                 answer: "",
                 tools: &records,
             };
-            let full = plain(&live_lines(&view, &ui, 80));
+            let rows = live_lines(&view, &ui, 80);
+            assert_eq!(rows.len(), records.len() + 1);
+            let full = plain(&rows);
+            assert!(full.ends_with("  └ not a success"));
             for label in [
                 "inflight · running",
                 "finished · succeeded",
@@ -834,54 +956,36 @@ mod tests {
     }
 
     #[test]
-    fn user_prompt_is_a_full_width_muted_band_without_marker() {
+    fn prompt_and_assistant_share_a_hanging_gutter_without_bands() {
         let ui = aw::config::UiConfig {
             theme: aw::config::ThemeMode::Dark,
             ..aw::config::UiConfig::default()
         };
         let palette = super::super::theme::palette_for(&ui);
         let lines = prompt_lines("hello", &ui, 20);
-        assert_eq!(lines.len(), 3);
-        assert!(lines.iter().all(|line| line.width() == 20));
-        let text = lines[1]
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
-        assert!(text.starts_with("hello"));
-        assert!(
-            !text.starts_with(' '),
-            "padding=0 must not invent a horizontal inset"
-        );
-        assert!(!text.contains('›'));
-        assert!(lines
-            .iter()
-            .all(|line| line.style.bg == Some(palette.user_prompt_background)));
-        assert!(lines[0]
-            .spans
-            .iter()
-            .all(|span| span.content.trim().is_empty()));
-        assert!(lines[2]
-            .spans
-            .iter()
-            .all(|span| span.content.trim().is_empty()));
+        assert_eq!(plain(&lines), "› hello");
+        assert_eq!(lines[0].spans[0].style.fg, Some(palette.accent));
+        assert_eq!(lines[0].spans[1].style.bg, Some(palette.background));
+        assert!(lines[0].spans[1]
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD));
+        let live = LiveProjection {
+            answer: "**raw**\n🐦here",
+            tools: &[],
+        };
+        assert_eq!(plain(&live_lines(&live, &ui, 12)), "• **raw**\n  🐦here");
     }
 
     #[test]
-    fn user_prompt_band_wraps_without_dropping_prompt_text() {
+    fn user_prompt_wraps_without_dropping_prompt_text() {
         let ui = aw::config::UiConfig {
             theme: aw::config::ThemeMode::Dark,
             ..aw::config::UiConfig::default()
         };
-        let lines = prompt_lines("abcdefghij", &ui, 6);
-        assert_eq!(lines.len(), 4);
-        let reconstructed = lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .map(|span| span.content.trim().to_owned())
-            .collect::<String>();
-        assert_eq!(reconstructed, "abcdefghij");
-        assert!(lines.iter().all(|line| line.width() == 6));
+        let lines = prompt_lines("abc🐦defghij", &ui, 6);
+        assert_eq!(plain(&lines), "› abc\n  🐦de\n  fghi\n  j");
+        assert!(lines.iter().all(|line| line.width() <= 6));
     }
 
     #[test]
@@ -916,28 +1020,27 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>();
-        assert!(visible.starts_with("  hello"));
-        assert!(visible.ends_with("  "));
-        assert_eq!(prompt.width(), 20);
+        assert_eq!(visible, "  › hello  ");
+        assert!(prompt.width() <= 20);
     }
 
     #[test]
-    fn activity_border_uses_three_box_animation_and_right_aligned_elapsed_time() {
-        let line = activity_border_line(
-            40,
-            std::time::Duration::from_secs(65),
-            ratatui::style::Color::Gray,
-            aw::config::ThemeMode::Dark,
-        );
-        let text = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
-        assert_eq!(line.width(), 40);
-        assert!(text.contains('▪'));
-        assert!(text.matches('▫').count() >= 2);
-        assert!(text.contains("working"));
-        assert!(text.ends_with("1m 05s"));
+    fn activity_prioritizes_elapsed_and_cancel_before_optional_hints() {
+        let render = |width| {
+            activity_border_line(
+                width,
+                std::time::Duration::from_secs(65),
+                ratatui::style::Color::Gray,
+                aw::config::ThemeMode::Dark,
+            )
+        };
+        let line = render(80);
+        let text = plain(&[line]);
+        assert!(text.contains("Working  1m 05s  ·  Ctrl+C cancel  ·  F7 tool details"));
+        assert!(text.ends_with("F1 palette"));
+        assert!(!text.contains('─'));
+        for width in 0..80 {
+            assert!(render(width).width() <= usize::from(width));
+        }
     }
 }

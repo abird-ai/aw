@@ -118,8 +118,8 @@ pub(super) fn rows(input: Projection<'_>) -> Vec<Row> {
         out.push(Row {
             label: format!(
                 "{}{} {}",
-                if active { "*" } else { " " },
-                if collapsed { ">" } else { "v" },
+                if active { "◆" } else { " " },
+                if collapsed { "▸" } else { "▾" },
                 session.title
             ),
             target: Target::Root {
@@ -241,16 +241,16 @@ fn push_branch_tree(
                     continue;
                 }
                 let connector = if index + 1 == branches.len() {
-                    "`-"
+                    "└─"
                 } else {
-                    "|-"
+                    "├─"
                 };
                 let active = self.active_session && self.active_branch == branch.id;
                 self.out.push(Row {
                     label: format!(
                         "  {}{connector} {}{}",
                         "  ".repeat(depth),
-                        if active { "* " } else { "" },
+                        if active { "◆ " } else { "" },
                         branch.name
                     ),
                     target: Target::Branch {
@@ -413,7 +413,7 @@ fn push_subagents(
         };
         out.push(Row {
             label: format!(
-                "{} `- {}{} {} · d{} · {}",
+                "{} └─ {}{} {} · d{} · {}",
                 "  ".repeat(depth),
                 if child_active {
                     "*"
@@ -442,7 +442,7 @@ fn push_subagents(
             {
                 out.push(Row {
                     label: format!(
-                        "{}   `- {}{}",
+                        "{}   └─ {}{}",
                         "  ".repeat(depth),
                         if child_active && input.active_branch == branch.id {
                             "* "

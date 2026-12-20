@@ -1034,23 +1034,6 @@ enum AppModeArg {
     Workspace,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum TuiModeArg {
-    Scrollback,
-    Inline,
-    Fullscreen,
-}
-
-impl From<TuiModeArg> for config::TuiMode {
-    fn from(value: TuiModeArg) -> Self {
-        match value {
-            TuiModeArg::Scrollback => Self::Scrollback,
-            TuiModeArg::Inline => Self::Inline,
-            TuiModeArg::Fullscreen => Self::Fullscreen,
-        }
-    }
-}
-
 #[derive(clap::Args, Debug)]
 #[cfg_attr(target_os = "linux", command(mut_arg("bash_sandbox", |arg| arg.requires("print"))))]
 struct RootRunCliArgs {
@@ -1080,7 +1063,7 @@ struct RootRunCliArgs {
     /// Native application mode. Agent is the default; Workspace opens the richer multi-pane UI.
     #[arg(long, value_enum, default_value_t = AppModeArg::Agent)]
     mode: AppModeArg,
-    /// Agent presentation mode. Scrollback is append-oriented; Inline owns the primary screen; Fullscreen owns the alternate screen.
+    /// Agent presentation: fullscreen (default) or append-only compat.
     #[arg(long = "tui-mode", value_enum)]
     tui_mode: Option<TuiModeArg>,
     #[command(flatten)]
@@ -3083,7 +3066,11 @@ fn run_agent_with_shell_containment(
         &loaded_skills,
     )?;
 
+    let mut screen = tui::terminal_session::AppScreen::default();
+    let mode = args.tui_mode_override.unwrap_or(file_config.ui.tui_mode);
     let should_onboard = profile.model.is_none()
+        && (wants_workspace || mode != config::TuiMode::Compat)
+        && args.output != aw::headless::Output::Jsonl
         && startup.is_none()
         && !args.rpc_stdio
         && !mcp_stdio
@@ -3096,6 +3083,7 @@ fn run_agent_with_shell_containment(
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
     if should_onboard {
+        screen.fullscreen(wants_workspace || mode == config::TuiMode::Fullscreen)?;
         let mut discover_models =
             |profile: &Profile| runtime()?.block_on(aw::discovery::discover_models(profile));
         match tui::onboarding::run_with_discovery(&file_config, &mut discover_models)? {
@@ -3992,6 +3980,7 @@ fn run_agent_with_shell_containment(
     {
         host.bash_sandbox = bash_sandbox;
     }
+    host.shell_return.custom_store = args.state_dir.is_some() || args.config.is_some();
     host.next_turn_options = turn_options;
     host.pre_dispatch_retries = args.pre_dispatch_retries;
     host.project = project;
@@ -4223,12 +4212,13 @@ fn run_agent_with_shell_containment(
     };
     #[cfg(feature = "workspace")]
     if wants_workspace {
+        screen.fullscreen(true)?;
         let returned =
             run_workspace_with_provider_setup(host, &mut profiles, initial.take(), String::new())?;
         if returned.quit {
-            return Ok(0);
+            return returned.host.finish_tui(screen);
         }
-        return interactive(returned.host, profiles, None, returned.draft);
+        return interactive(returned.host, profiles, None, returned.draft, screen);
     }
     let piped = !io::stdin().is_terminal();
     #[cfg(feature = "prompt-media")]
@@ -4280,7 +4270,7 @@ fn run_agent_with_shell_containment(
             );
         }
         host.ensure(false, &prompt)?;
-        host.describe()?;
+        host.describe(&mut Default::default())?;
         if host.next_turn_options.output_schema().is_some() {
             let turn = host.prompt_with(prompt, aw::CancellationToken::new(), |_| Ok(()))?;
             if turn.outcome == Outcome::Completed {
@@ -4292,7 +4282,7 @@ fn run_agent_with_shell_containment(
         writeln!(io::stdout())?;
         return result.map(|turn| report(&turn));
     }
-    interactive(host, profiles, initial, String::new())
+    interactive(host, profiles, initial, String::new(), screen)
 }
 #[cfg(feature = "pipelines")]
 fn run_schedule_due(args: ScheduleRunDueCliArgs) -> Result<u8> {
@@ -4568,6 +4558,7 @@ enum TitleEdit {
 }
 
 struct Host {
+    shell_return: tui::shell_return::ShellReturn,
     settings: Settings,
     loaded_resources: tui::agent_resources::LoadedResourceSummary,
     ui: config::UiConfig,
@@ -6599,6 +6590,7 @@ impl Host {
         let config_persistence =
             crate::config_persistence::Service::new(config_path.clone(), file_config.clone());
         Self {
+            shell_return: Default::default(),
             settings,
             loaded_resources,
             ui,
@@ -7909,30 +7901,30 @@ impl Host {
             }
         }
     }
-    fn describe(&self) -> Result<()> {
+    fn describe(&self, feedback: &mut tui::feedback::Feedback) -> Result<()> {
         if let Some(p) = &self.persistent {
             let snapshot = p.agent_snapshot()?;
-            eprintln!(
+            feedback.line(format_args!(
                 "Agent {} · sqlite · {} · rev {}",
                 snapshot.canonical_ref,
                 terminal::safe_text(&snapshot.title),
                 snapshot.rev,
-            );
+            ));
             return Ok(());
         }
         #[cfg(feature = "jsonl")]
         if let Some(p) = &self.jsonl_persistent {
             let b = p.branch()?;
             let view = p.view()?;
-            eprintln!(
+            feedback.line(format_args!(
                 "saved session {} · jsonl · {} · branch {}",
                 p.session_id(),
                 terminal::safe_text(&view.session.title),
                 terminal::safe_text(&b.name),
-            );
+            ));
             return Ok(());
         }
-        eprintln!("memory only; restart loses history and interruption receipts");
+        feedback.line(format_args!("memory only; restart loses history and interruption receipts"));
         Ok(())
     }
     fn stored(&self) -> Result<&PersistentSession> {
@@ -8017,7 +8009,7 @@ impl Host {
                 ));
             }
         }
-        self.describe()
+        Ok(())
     }
 
     #[cfg(feature = "jsonl")]
@@ -8037,7 +8029,7 @@ impl Host {
         .list(&actor)
     }
 
-    fn choose_resume_session(&mut self) -> Result<Option<String>> {
+    fn choose_resume_session(&mut self, feedback: &mut tui::feedback::Feedback) -> Result<Option<String>> {
         let rows = match self.store_backend {
             resources_cli::SessionStoreBackendArg::Sqlite => {
                 let actor = sessions::actor(&self.context, false)?;
@@ -8064,13 +8056,18 @@ impl Host {
             })
             .collect::<Vec<_>>();
         if choices.is_empty() {
-            eprintln!("No saved Sessions.");
+            feedback.line(format_args!("No saved Sessions."));
             return Ok(None);
         }
         tui::picker::choose("Resume Session", &choices, self.ui.theme)
     }
 
+    #[cfg(test)]
     fn command(&mut self, line: &str) -> Result<bool> {
+        self.command_with(line, &mut Default::default())
+    }
+
+    fn command_with(&mut self, line: &str, feedback: &mut tui::feedback::Feedback) -> Result<bool> {
         let (raw_verb, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let canonical =
             crate::tui::commands::canonical_slash_name(raw_verb.trim_start_matches('/'))
@@ -8086,16 +8083,16 @@ impl Host {
                     } else {
                         project.skills.keys().collect::<Vec<_>>()
                     };
-                    eprintln!(
+                    feedback.line(format_args!(
                         "Approved {verb} resources: {}",
                         values
                             .iter()
                             .map(|name| terminal::safe_text(name))
                             .collect::<Vec<_>>()
                             .join(", ")
-                    );
+                    ));
                 } else {
-                    eprintln!("No source-pinned project selected; use --resources-project.");
+                    feedback.line(format_args!("No source-pinned project selected; use --resources-project."));
                 }
             }
             _ if verb.starts_with("/skill:") => {
@@ -8104,6 +8101,7 @@ impl Host {
                 let prior = self.resources.template.take();
                 let result = self.prompt(prompt);
                 self.resources.template = prior;
+                self.remember_turn(&result, self.ui.tui_mode);
                 result?;
             }
             _ if verb.starts_with("/prompt:") => {
@@ -8114,29 +8112,30 @@ impl Host {
                 let previous = self.resources.template.take();
                 let result = self.prompt(prompt);
                 self.resources.template = previous;
+                self.remember_turn(&result, self.ui.tui_mode);
                 result?;
             }
-            "/status" => self.describe()?,
+            "/status" => self.describe(feedback)?,
             "/think" => {
                 if rest.is_empty() {
-                    eprintln!(
+                    feedback.line(format_args!(
                         "Thinking effort: {}",
                         self.settings
                             .profile
                             .selected_reasoning_effort()
                             .map_or("provider default", |effort| effort.label())
-                    );
+                    ));
                 } else {
                     let effort = config::ReasoningEffort::parse(rest).ok_or_else(|| {
                         Error::Config("/think instant|low|med|high|xhigh|max".into())
                     })?;
                     self.set_reasoning_effort(effort)?;
-                    eprintln!("Thinking effort: {}", effort.label());
+                    feedback.line(format_args!("Thinking effort: {}", effort.label()));
                 }
             }
             "/theme" => {
                 if rest.is_empty() {
-                    eprintln!(
+                    feedback.line(format_args!(
                         "Theme: {} · approved named themes: {}",
                         match self.ui.theme {
                             config::ThemeMode::System => "auto",
@@ -8147,7 +8146,7 @@ impl Host {
                             || "none".into(),
                             |p| p.themes.keys().cloned().collect::<Vec<_>>().join(", ")
                         ),
-                    );
+                    ));
                 } else {
                     let (theme, accent) = match rest {
                         "auto" | "system" => (config::ThemeMode::System, None),
@@ -8170,35 +8169,35 @@ impl Host {
                     ui.theme_accent = accent;
                     ui.validate()?;
                     self.apply_ui(ui)?;
-                    eprintln!("Theme: {}", terminal::safe_text(rest));
+                    feedback.line(format_args!("Theme: {}", terminal::safe_text(rest)));
                 }
             }
             "/title-generate" => {
                 if !rest.is_empty() {
                     return Err(Error::Config("/title-generate takes no arguments".into()));
                 }
-                eprintln!("Generating Agent title…");
+                feedback.line(format_args!("Generating Agent title…"));
                 let expected = self.stored()?.agent_snapshot()?;
                 let title = self.edit_title(&expected, TitleEdit::Generate)?;
-                eprintln!("Agent: {}", terminal::safe_text(&title));
+                feedback.line(format_args!("Agent: {}", terminal::safe_text(&title)));
             }
             "/btw" => {
                 if rest.is_empty() {
                     return Err(Error::Config("/btw QUESTION".into()));
                 }
-                eprintln!("BTW · working · tool-free and not added to Agent history");
+                feedback.line(format_args!("BTW · working · tool-free and not added to Agent history"));
                 let prompt = aw::presentation::side_prompt(rest);
                 let answer = self.side_inference(&prompt)?;
-                eprintln!(
+                feedback.line(format_args!(
                     "\nBTW · not added to Agent history\n{}\n",
                     terminal::safe_text(&answer)
-                );
+                ));
             }
-            "/keymap" => eprintln!("{}", tui::commands::INLINE_KEYMAP),
+            "/keymap" => feedback.line(format_args!("{}", tui::commands::INLINE_KEYMAP)),
             "/context-flow" => {
                 let command:aw::context_flow::Command=serde_json::from_str(rest).map_err(|_|Error::Config("/context-flow {typed JSON command}; see .agents/docs/CONTEXT-FLOW-IMPLEMENTATION.md".into()))?;
                 let result = self.context_action(command, interrupt())?;
-                print_json(&result)?;
+                feedback.json(&result)?;
             }
             "/agent-get" | "/agent-list" | "/agent-access-list" | "/agent-inputs-list" => {
                 let p = self.stored()?;
@@ -8216,14 +8215,14 @@ impl Host {
                     let cursor = (!rest.is_empty()).then_some(rest);
                     let limit = resources_cli::DEFAULT_PAGE;
                     let items = agents.list(&context, None, cursor, limit)?;
-                    print_json(&agent_page_value(origin.project_ref(), &items, limit))?;
+                    feedback.json(&agent_page_value(origin.project_ref(), &items, limit))?;
                 } else if verb == "/agent-inputs-list" {
                     let target = if rest.is_empty() { "." } else { rest };
-                    print_json(&service.drafts().plan(&context, target)?)?;
+                    feedback.json(&service.drafts().plan(&context, target)?)?;
                 } else if verb == "/agent-access-list" {
                     let target = if rest.is_empty() { "." } else { rest };
                     let detail = agents.access_list_with_audience(&context, target)?;
-                    print_json(&agent_access_inspection_value(&detail))?;
+                    feedback.json(&agent_access_inspection_value(&detail))?;
                 } else {
                     let mut args = rest.split_whitespace().peekable();
                     let summaries = args.next_if_eq(&"--summaries").is_some();
@@ -8236,11 +8235,11 @@ impl Host {
                     } else {
                         agent_snapshot_value(&agents.get(&context, target)?)
                     };
-                    print_json(&value)?;
+                    feedback.json(&value)?;
                 }
             }
             "/session" if self.store_backend == resources_cli::SessionStoreBackendArg::Jsonl => {
-                self.describe()?
+                self.describe(feedback)?
             }
             "/session" => {
                 return Err(Error::Config(
@@ -8273,11 +8272,11 @@ impl Host {
                         ));
                     }
                 };
-                eprintln!("Agent: {}", terminal::safe_text(&title));
+                feedback.line(format_args!("Agent: {}", terminal::safe_text(&title)));
             }
             #[cfg(feature = "jsonl")]
             "/sessions" if self.store_backend == resources_cli::SessionStoreBackendArg::Jsonl => {
-                print_json(&self.jsonl_histories()?)?;
+                feedback.json(&self.jsonl_histories()?)?;
             }
             "/sessions" => {
                 return Err(Error::Config(
@@ -8286,11 +8285,11 @@ impl Host {
             }
             "/branches" => match self.store_backend {
                 resources_cli::SessionStoreBackendArg::Sqlite => {
-                    print_json(&self.stored()?.branches()?)?
+                    feedback.json(&self.stored()?.branches()?)?
                 }
                 resources_cli::SessionStoreBackendArg::Jsonl => {
                     #[cfg(feature = "jsonl")]
-                    print_json(&self.jsonl_stored()?.branches()?)?;
+                    feedback.json(&self.jsonl_stored()?.branches()?)?;
                     #[cfg(not(feature = "jsonl"))]
                     return Err(Error::Config(
                         "this build does not include the jsonl session backend".into(),
@@ -8300,7 +8299,7 @@ impl Host {
             "/tree" => match self.store_backend {
                 resources_cli::SessionStoreBackendArg::Sqlite => {
                     let p = self.stored()?;
-                    print_json(
+                    feedback.json(
                         &serde_json::json!({"branches":p.branches()?,"nodes":p.store.tree(&p.actor,p.handle.session_id())?}),
                     )?;
                 }
@@ -8309,7 +8308,7 @@ impl Host {
                     {
                         let p = self.jsonl_stored()?;
                         let view = p.view()?;
-                        print_json(&serde_json::json!({
+                        feedback.json(&serde_json::json!({
                             "branches": p.branches()?,
                             "history": view.history,
                             "note": "JSONL stores one linear main branch per file; fork creates a new Session file"
@@ -8323,26 +8322,26 @@ impl Host {
             },
             "/context" => {
                 if let Some(p) = &self.persistent {
-                    print_json(&p.context()?)?;
+                    feedback.json(&p.context()?)?;
                 } else if self.has_persistence() {
                     return Err(Error::Denied(
                         "selected session backend does not provide checkpoint/context-flow capability",
                     ));
                 } else {
-                    eprintln!("No saved active context yet.");
+                    feedback.line(format_args!("No saved active context yet."));
                 }
             }
             "/usage" => {
                 let p = self.stored().map_err(|_| {
                     Error::Denied("usage accounting requires the SQLite store capability")
                 })?;
-                print_json(&p.store.usage(&p.actor, p.handle.session_id())?)?;
+                feedback.json(&p.store.usage(&p.actor, p.handle.session_id())?)?;
             }
             "/switch" => match self.store_backend {
                 resources_cli::SessionStoreBackendArg::Sqlite => {
                     let p = self.stored()?.switch_branch(rest)?;
                     self.replace(p)?;
-                    self.describe()?;
+                    self.describe(feedback)?;
                 }
                 resources_cli::SessionStoreBackendArg::Jsonl => {
                     #[cfg(feature = "jsonl")]
@@ -8355,7 +8354,7 @@ impl Host {
                         let current = self.jsonl_stored()?.clone();
                         let id = current.session_id().to_owned();
                         self.replace_jsonl(current.open_session(&id, "main")?)?;
-                        self.describe()?;
+                        self.describe(feedback)?;
                     }
                     #[cfg(not(feature = "jsonl"))]
                     return Err(Error::Config(
@@ -8365,13 +8364,18 @@ impl Host {
             },
             "/resume" => {
                 if rest.is_empty() {
-                    if let Some(id) = self.choose_resume_session()? {
+                    if self.ui.tui_mode == config::TuiMode::Compat {
+                        return Err(Error::Config("use /resume SESSION [BRANCH]".into()));
+                    }
+                    if let Some(id) = self.choose_resume_session(feedback)? {
                         self.resume_session(&id, "main")?;
+                        self.describe(feedback)?;
                     }
                 } else {
                     let (id, branch) = tui::commands::parse_resume_args(rest)
                         .ok_or_else(|| Error::Config("/resume SESSION [BRANCH]".into()))?;
                     self.resume_session(id, branch)?;
+                    self.describe(feedback)?;
                 }
             }
             "/fork" => {
@@ -8394,7 +8398,7 @@ impl Host {
                         ));
                     }
                 }
-                self.describe()?;
+                self.describe(feedback)?;
             }
             "/checkpoint" => {
                 if !matches!(
@@ -8407,12 +8411,12 @@ impl Host {
                 }
                 let p = self.stored()?.checkpoint(rest)?;
                 self.replace(p)?;
-                eprintln!("Explicit summary saved. Original nodes remain; future context starts at this checkpoint.");
+                feedback.line(format_args!("Explicit summary saved. Original nodes remain; future context starts at this checkpoint."));
             }
             "/export" => match self.store_backend {
                 resources_cli::SessionStoreBackendArg::Sqlite => {
                     self.stored()?.export(Path::new(rest))?;
-                    eprintln!("Export written as a new private file. Inspect before sharing.");
+                    feedback.line(format_args!("Export written as a new private file. Inspect before sharing."));
                 }
                 resources_cli::SessionStoreBackendArg::Jsonl => {
                     #[cfg(feature = "jsonl")]
@@ -8437,7 +8441,7 @@ impl Host {
                             .open(path)?;
                         file.write_all(&bytes)?;
                         file.sync_all()?;
-                        eprintln!("Portable aw JSONL export written. Inspect before sharing.");
+                        feedback.line(format_args!("Portable aw JSONL export written. Inspect before sharing."));
                     }
                     #[cfg(not(feature = "jsonl"))]
                     return Err(Error::Config(
@@ -8455,7 +8459,7 @@ impl Host {
                     ));
                 }
                 self.stored()?.store.backup(Path::new(rest))?;
-                eprintln!("Private SQLite snapshot created.");
+                feedback.line(format_args!("Private SQLite snapshot created."));
             }
             "/acknowledge" => {
                 let note = if rest.is_empty() {
@@ -8473,12 +8477,12 @@ impl Host {
                             let journal = p.cursor.journal();
                             runtime()?.block_on(journal.acknowledge(note.into()))?;
                         } else {
-                            eprintln!("No active session to acknowledge.");
+                            feedback.line(format_args!("No active session to acknowledge."));
                             return Ok(true);
                         }
                         #[cfg(not(feature = "jsonl"))]
                         {
-                            eprintln!("No active session to acknowledge.");
+                            feedback.line(format_args!("No active session to acknowledge."));
                             return Ok(true);
                         }
                     }
@@ -8505,7 +8509,7 @@ impl Host {
                         p.apply(a)?;
                     }
                 }
-                eprintln!("Inspection recorded; no files restored, tools replayed, or permissions expanded.");
+                feedback.line(format_args!("Inspection recorded; no files restored, tools replayed, or permissions expanded."));
             }
             _ => return Ok(false),
         }
@@ -9256,27 +9260,12 @@ fn run_workspace_with_provider_setup(
     }
 }
 
-fn sync_agent_presenter(
-    presenter: &mut Option<tui::inline::AgentPresenter>,
-    mode: config::TuiMode,
-) -> Result<()> {
-    if presenter
-        .as_ref()
-        .is_some_and(|current| current.mode() == mode)
-    {
-        return Ok(());
-    }
-    *presenter = None;
-    *presenter = Some(tui::inline::AgentPresenter::enter(mode)?);
-    tui::terminal_session::maybe_test_panic_after_terminal_enter();
-    Ok(())
-}
-
 fn interactive(
     mut host: Host,
     mut profiles: BTreeMap<String, Profile>,
     initial: Option<String>,
     mut draft: String,
+    mut screen: tui::terminal_session::AppScreen,
 ) -> Result<u8> {
     // Restore bounded input recall from this exact authorized Session.
     // No secondary unmanaged plaintext history database is created.
@@ -9296,19 +9285,15 @@ fn interactive(
         .unwrap_or_default();
     history.reverse();
     let mut next = initial;
-    if host.has_persistence() {
-        eprintln!(
-            "Resumed saved conversation. /status for details · /tui fullscreen for full screen."
-        );
-    }
-    if host.tools.mode == aw::ToolMode::Trusted {
-        eprintln!("WARNING: bash has your OS permissions; this is not a sandbox.");
-    }
     let mut preserved_editor: Option<aw_editor::Editor> = None;
     let mut presenter = None;
-    sync_agent_presenter(&mut presenter, host.ui.tui_mode)?;
+    let mut feedback = tui::feedback::Feedback::default();
+    feedback.set_fullscreen(host.ui.tui_mode == config::TuiMode::Fullscreen);
+    if host.tools.mode == aw::ToolMode::Trusted {
+        feedback.line(format_args!("Trusted shell · commands have your OS permissions. This is not a sandbox."));
+    }
     loop {
-        sync_agent_presenter(&mut presenter, host.ui.tui_mode)?;
+        sync_agent_presenter(&mut presenter, &mut screen, &mut feedback, &host.ui)?;
         let mut palette_command = false;
         let line = match next.take() {
             Some(s) => s,
@@ -9376,8 +9361,7 @@ fn interactive(
                         if ui != current_ui {
                             host.apply_ui(ui)?;
                         }
-                        host.flush_config()?;
-                        return Ok(0);
+                        break;
                     }
                     tui::inline::ReadOutcome::PaletteCommand {
                         command,
@@ -9430,30 +9414,20 @@ fn interactive(
         }
         remember_interactive_input(&mut history, &line);
         if let Some(request) = tui::commands::tui_request(&line) {
-            let request = match request {
-                Ok(request) => request,
+            presenter = None;
+            let target = match request {
+                Ok(tui::commands::TuiRequest::Switch(target)) => target,
+                Ok(tui::commands::TuiRequest::Show) => {
+                    feedback.show_tui_mode(host.ui.tui_mode);
+                    continue;
+                }
                 Err(usage) => {
-                    eprintln!("aw: {usage}");
+                    feedback.line(format_args!("aw: {usage}"));
                     if !palette_command {
                         draft = line;
                     }
                     continue;
                 }
-            };
-            let target = match request {
-                tui::commands::TuiRequest::Show => {
-                    eprintln!(
-                        "TUI: {} · {}",
-                        match host.ui.tui_mode {
-                            config::TuiMode::Scrollback => "scrollback",
-                            config::TuiMode::Inline => "inline",
-                            config::TuiMode::Fullscreen => "fullscreen",
-                        },
-                        tui::commands::TUI_USAGE
-                    );
-                    continue;
-                }
-                tui::commands::TuiRequest::Switch(target) => target,
             };
             if let Some(mode) = target.agent_mode() {
                 let mut ui = host.ui.clone();
@@ -9461,9 +9435,9 @@ fn interactive(
                 host.apply_ui(ui)?;
                 continue;
             }
-            presenter = None;
             #[cfg(feature = "workspace")]
             {
+                screen.fullscreen(true)?;
                 let returned = run_workspace_with_provider_setup(
                     host,
                     &mut profiles,
@@ -9473,28 +9447,24 @@ fn interactive(
                 host = returned.host;
                 draft = returned.draft;
                 if returned.quit {
-                    host.flush_config()?;
-                    return Ok(0);
+                    break;
                 }
                 continue;
             }
             #[cfg(not(feature = "workspace"))]
             {
-                eprintln!("Workspace support disabled in this build.");
+                feedback.line(format_args!("Workspace support disabled in this build."));
                 continue;
             }
         }
         if line.trim_start().starts_with('/') && !line.trim_start().starts_with("//") {
-            // Typed slash/status commands may intentionally print JSON or
-            // diagnostics. Release any owned Agent screen first so those
-            // bytes become ordinary terminal output rather than punching
-            // through a Ratatui-owned frame.
+            // Pickers and diagnostics borrow the same alternate buffer.
             presenter = None;
-            match host.command(&line) {
+            match host.command_with(&line, &mut feedback) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(e) => {
-                    eprintln!("aw: {}", terminal::safe_text(&e.to_string()));
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&e.to_string())));
                     if !palette_command {
                         draft = line.clone();
                     }
@@ -9504,8 +9474,8 @@ fn interactive(
         }
         let prompt = match terminal::parse_input(&line) {
             Input::Help => {
-                eprintln!("{}", tui::commands::slash_help(false));
-                eprintln!("{HELP_FOOTER}");
+                feedback.line(format_args!("{}", tui::commands::slash_help(false)));
+                feedback.line(format_args!("{HELP_FOOTER}"));
                 continue;
             }
             Input::Quit => break,
@@ -9537,29 +9507,29 @@ fn interactive(
                     }
                 };
                 if let Err(e) = result {
-                    eprintln!("aw: {e}");
+                    feedback.line(format_args!("aw: {e}"));
                     continue;
                 }
                 history.clear();
                 host.last_performance = None;
                 host.session_performance.clear();
-                host.describe()?;
+                host.describe(&mut feedback)?;
                 continue;
             }
             Input::Title(_) => {
-                eprintln!("Use /title TITLE to name the current durable Agent.");
+                feedback.line(format_args!("Use /title TITLE to name the current durable Agent."));
                 continue;
             }
             Input::History => {
                 if host.agent.is_none() && host.has_persistence() {
                     if let Err(e) = host.ensure(false, "Resumed session") {
-                        eprintln!("aw: {e}");
+                        feedback.line(format_args!("aw: {e}"));
                         continue;
                     }
                 }
                 if let Some(a) = &host.agent {
                     for t in a.turns() {
-                        println!(
+                        feedback.line(format_args!(
                             "\n#{} {:?} · {} / {}\nYou: {}\naw: {}",
                             t.id,
                             t.outcome,
@@ -9567,38 +9537,38 @@ fn interactive(
                             terminal::safe_text(&t.model),
                             terminal::safe_text(&t.prompt),
                             terminal::safe_text(&t.answer)
-                        );
+                        ));
                     }
                 }
                 continue;
             }
             Input::Models(input) => {
-                if let Err(error) = model_cli::session_models(&host.settings, input) {
-                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                if let Err(error) = model_cli::session_models(&host.settings, input, &mut feedback) {
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                 }
                 continue;
             }
             Input::ModelPolicy(input) => {
-                if let Err(error) = host.model_policy_command(input) {
-                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                if let Err(error) = host.model_policy_command(input, &mut feedback) {
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                 }
                 continue;
             }
             Input::Compaction(method) => {
-                let command = compaction_cli::Command::Interactive(method);
+                let command = compaction_cli::Command::Interactive(method, &mut feedback);
                 if let Err(error) = host.ensure(false, "Session compaction")
                     .and_then(|_| host.configure_compaction(command)) {
-                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                 }
                 continue;
             }
             Input::Model(None) => {
-                eprintln!(
+                feedback.line(format_args!(
                     "next model: {}",
                     terminal::safe_text(
                         host.settings.profile.model.as_deref().unwrap_or("not set")
                     )
-                );
+                ));
                 continue;
             }
             Input::Model(Some(model)) => {
@@ -9610,7 +9580,7 @@ fn interactive(
                     Ok(())
                 });
                 if let Err(e) = res {
-                    eprintln!("aw: {e}");
+                    feedback.line(format_args!("aw: {e}"));
                     if !palette_command {
                         draft = line.clone();
                     }
@@ -9619,15 +9589,15 @@ fn interactive(
             }
             Input::Profile(None) => {
                 for name in profiles.keys() {
-                    eprintln!("{}", terminal::safe_text(name));
+                    feedback.line(format_args!("{}", terminal::safe_text(name)));
                 }
                 continue;
             }
             Input::Profile(Some(name)) => {
                 if host.agent.as_ref().is_some_and(Agent::needs_reconciliation) {
-                    eprintln!(
+                    feedback.line(format_args!(
                         "Inspect and acknowledge uncertain effects before switching profile."
-                    );
+                    ));
                     continue;
                 }
                 if let Some(p) = profiles.get(name) {
@@ -9636,7 +9606,7 @@ fn interactive(
                     if let Err(error) = model_cli::apply_startup(&mut next, None, None, true)
                         .and_then(|_| next.validate())
                     {
-                        eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                        feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                         continue;
                     }
                     host.settings.profile = next;
@@ -9648,9 +9618,9 @@ fn interactive(
                         host.jsonl_persistent = None;
                     }
                     history.clear();
-                    eprintln!("Next prompt creates a new session; old context is not disclosed to the new endpoint.");
+                    feedback.line(format_args!("Next prompt creates a new session; old context is not disclosed to the new endpoint."));
                 } else {
-                    eprintln!("Unknown current profile.");
+                    feedback.line(format_args!("Unknown current profile."));
                     if !palette_command {
                         draft = line.clone();
                     }
@@ -9660,7 +9630,7 @@ fn interactive(
             Input::Retry => {
                 if host.agent.is_none() && host.has_persistence() {
                     if let Err(e) = host.ensure(false, "Resumed session") {
-                        eprintln!("aw: {e}");
+                        feedback.line(format_args!("aw: {e}"));
                         continue;
                     }
                 }
@@ -9687,7 +9657,7 @@ fn interactive(
                                 let new = match p.fork(&retry_name, Some(&op.origin_head)) {
                                     Ok(v) => v,
                                     Err(e) => {
-                                        eprintln!("aw: cannot create exact retry branch: {e}");
+                                        feedback.line(format_args!("aw: cannot create exact retry branch: {e}"));
                                         continue;
                                     }
                                 };
@@ -9695,25 +9665,25 @@ fn interactive(
                                 let op_id = op.id.clone();
                                 let attempt = op.attempts + 1;
                                 if let Err(e) = host.replace(new) {
-                                    eprintln!("aw: {e}");
+                                    feedback.line(format_args!("aw: {e}"));
                                     continue;
                                 }
-                                eprintln!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {}.",attempt);
+                                feedback.line(format_args!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {}.",attempt));
                                 host.next_retry_operation = Some(op_id);
                                 prompt
                             }
                             Err(e) => {
-                                eprintln!("aw: {e}");
+                                feedback.line(format_args!("aw: {e}"));
                                 continue;
                             }
                         },
                         None => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
                             Some(s) => {
-                                eprintln!("Explicit retry: a new provider request may be billed.");
+                                feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
                                 s.to_owned()
                             }
                             None => {
-                                eprintln!("No safely retryable failed attempt.");
+                                feedback.line(format_args!("No safely retryable failed attempt."));
                                 continue;
                             }
                         },
@@ -9722,16 +9692,16 @@ fn interactive(
                     match host.agent.as_ref().and_then(Agent::retryable_prompt) {
                         Some(s) => s.to_owned(),
                         None => {
-                            eprintln!("No safely retryable failed attempt.");
+                            feedback.line(format_args!("No safely retryable failed attempt."));
                             continue;
                         }
                     }
                 }
             }
             Input::Unknown => {
-                eprintln!(
+                feedback.line(format_args!(
                     "Unknown command; type / to search commands, or // to send a leading slash."
-                );
+                ));
                 if !palette_command {
                     draft = line.clone();
                 }
@@ -9739,12 +9709,17 @@ fn interactive(
             }
             Input::Prompt(p) => p.to_owned(),
         };
+        // /retry resolves to a real prompt after a command temporarily released its view.
+        if presenter.is_none() {
+            sync_agent_presenter(&mut presenter, &mut screen, &mut feedback, &host.ui)?;
+        }
         if prompt.len() > config::MAX_PROMPT_BYTES {
+            host.shell_return.not_sent();
             let message = "prompt exceeds 128 KiB; no request sent";
             if let Some(owned) = presenter.as_mut() {
                 owned.set_notice(message);
             } else {
-                eprintln!("{message}");
+                feedback.line(format_args!("{message}"));
             }
             if !palette_command {
                 draft = line.clone();
@@ -9752,6 +9727,13 @@ fn interactive(
             continue;
         }
         if host.settings.profile.model.is_none() {
+            host.shell_return.not_sent();
+            if host.ui.tui_mode == config::TuiMode::Compat {
+                if let Some(view) = presenter.as_mut() {
+                    view.set_notice("aw: no model selected · use /model MODEL or /profile PROFILE. Not sent.");
+                }
+                continue;
+            }
             if !palette_command {
                 draft = line.clone();
             }
@@ -9762,11 +9744,12 @@ fn interactive(
             continue;
         }
         if let Err(e) = host.ensure(false, &prompt) {
+            host.shell_return.not_sent();
             let message = format!("aw: {}", terminal::safe_text(&e.to_string()));
             if let Some(owned) = presenter.as_mut() {
                 owned.set_notice(message);
             } else {
-                eprintln!("{message}");
+                feedback.line(format_args!("{message}"));
             }
             if !palette_command {
                 draft = line.clone();
@@ -9826,6 +9809,7 @@ fn interactive(
                     })
                 },
             )?;
+        host.remember_turn(&stream.turn, current_ui.tui_mode);
         if stream.ui != current_ui {
             host.apply_ui(stream.ui)?;
         }
@@ -9838,8 +9822,8 @@ fn interactive(
                 .set_notice(format!("aw: {}", terminal::safe_text(&e.to_string())));
         }
     }
-    host.flush_config()?;
-    Ok(0)
+    drop(presenter);
+    host.finish_tui(screen)
 }
 fn main() -> ExitCode {
     tui::terminal_session::install_emergency_restore_hooks();
@@ -12167,6 +12151,7 @@ mod phase54_cli_tests {
         assert!(cli.run.tui_mode.is_none());
 
         for (value, expected) in [
+            ("compat", TuiModeArg::Compat),
             ("scrollback", TuiModeArg::Scrollback),
             ("inline", TuiModeArg::Inline),
             ("fullscreen", TuiModeArg::Fullscreen),

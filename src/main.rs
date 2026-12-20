@@ -9,6 +9,51 @@ mod skills;
 #[cfg(test)]
 mod test_support;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TuiModeArg {
+    Fullscreen,
+    Compat,
+    #[value(hide = true)]
+    Scrollback,
+    #[value(hide = true)]
+    Inline,
+}
+
+impl From<TuiModeArg> for aw::config::TuiMode {
+    fn from(value: TuiModeArg) -> Self {
+        match value {
+            TuiModeArg::Fullscreen => Self::Fullscreen,
+            TuiModeArg::Compat => Self::Compat,
+            TuiModeArg::Scrollback => Self::Scrollback,
+            TuiModeArg::Inline => Self::Inline,
+        }
+    }
+}
+
+fn sync_agent_presenter(
+    presenter: &mut Option<tui::inline::AgentPresenter>,
+    screen: &mut tui::terminal_session::AppScreen,
+    feedback: &mut tui::feedback::Feedback,
+    ui: &aw::config::UiConfig,
+) -> aw::Result<()> {
+    let mode = ui.tui_mode;
+    if presenter.as_ref().is_some_and(|p| p.mode() != mode) {
+        *presenter = None;
+    }
+    let fullscreen = mode == aw::config::TuiMode::Fullscreen;
+    screen.fullscreen(fullscreen)?;
+    feedback.set_fullscreen(fullscreen);
+    let notice = feedback.present(ui.theme)?;
+    if presenter.is_none() {
+        *presenter = Some(tui::inline::AgentPresenter::enter(mode)?);
+        tui::terminal_session::maybe_test_panic_after_terminal_enter();
+    }
+    if let (Some(view), Some(notice)) = (presenter, notice) {
+        view.set_notice(notice);
+    }
+    Ok(())
+}
+
 const SYSTEM: &str = concat!(
     "You are aw, a helpful assistant. Use only capabilities and tools explicitly advertised by the current host; when none are supplied you can only converse. ",
     "Do not claim file access, execution, editing or browsing without its actual tool result. ",

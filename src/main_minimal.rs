@@ -31,23 +31,6 @@ enum AppModeArg {
     Workspace,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum TuiModeArg {
-    Scrollback,
-    Inline,
-    Fullscreen,
-}
-
-impl From<TuiModeArg> for config::TuiMode {
-    fn from(value: TuiModeArg) -> Self {
-        match value {
-            TuiModeArg::Scrollback => Self::Scrollback,
-            TuiModeArg::Inline => Self::Inline,
-            TuiModeArg::Fullscreen => Self::Fullscreen,
-        }
-    }
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "aw",
@@ -232,7 +215,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = AppModeArg::Agent)]
     #[arg(help_heading = "Interface & output")]
     mode: AppModeArg,
-    /// Agent presentation mode.
+    /// Agent presentation: fullscreen (default) or append-only compat.
     #[arg(long = "tui-mode", value_enum)]
     #[arg(help_heading = "Interface & output")]
     tui_mode: Option<TuiModeArg>,
@@ -258,6 +241,7 @@ struct Cli {
 }
 
 struct Host {
+    shell_return: tui::shell_return::ShellReturn,
     settings: Settings,
     loaded_resources: tui::agent_resources::LoadedResourceSummary,
     ui: config::UiConfig,
@@ -933,12 +917,17 @@ fn run() -> Result<u8> {
     let loaded_skills = skills::load(&file_skills, &file_config.skills)?;
 
 
+    let mut screen = tui::terminal_session::AppScreen::default();
+    let mode = args.tui_mode.map(Into::into).unwrap_or(file_config.ui.tui_mode);
     let should_onboard = profile.model.is_none()
+        && mode != config::TuiMode::Compat
+        && !args.rpc_stdio && args.output != aw::headless::Output::Jsonl
         && args.prompt.is_empty()
         && !args.print
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
     if should_onboard {
+        screen.fullscreen(mode == config::TuiMode::Fullscreen)?;
         let mut discover_models = |profile: &Profile| {
             runtime()?.block_on(aw::discovery::discover_models(profile))
         };
@@ -1098,6 +1087,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         _ => None,
     };
     let mut host = Host {
+        shell_return: Default::default(),
         settings,
         loaded_resources,
         ui: file_config.ui.clone(),
@@ -1150,6 +1140,8 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
             host.switch_session(minimal_sessions::Selection::Latest)?;
         }
     }
+    #[cfg(feature = "jsonl")]
+    { host.shell_return.custom_store = args.state_dir.is_some() || args.config.is_some(); }
     if let Some(mode) = args.tui_mode {
         host.ui.tui_mode = mode.into();
     }
@@ -1208,26 +1200,14 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         return Ok(report(&turn));
     }
 
-    interactive(host, profiles, initial)
-}
-
-fn sync_agent_presenter(
-    presenter: &mut Option<tui::inline::AgentPresenter>,
-    mode: config::TuiMode,
-) -> Result<()> {
-    if presenter.as_ref().is_some_and(|current| current.mode() == mode) {
-        return Ok(());
-    }
-    *presenter = None;
-    *presenter = Some(tui::inline::AgentPresenter::enter(mode)?);
-    tui::terminal_session::maybe_test_panic_after_terminal_enter();
-    Ok(())
+    interactive(host, profiles, initial, screen)
 }
 
 fn interactive(
     mut host: Host,
     mut profiles: BTreeMap<String, Profile>,
     mut next: Option<String>,
+    mut screen: tui::terminal_session::AppScreen,
 ) -> Result<u8> {
     // Reuse the durable Session's already private complete user prompts;
     // no parallel plaintext history file, extra filesystem watch or service.
@@ -1238,15 +1218,15 @@ fn interactive(
     history.reverse();
     let mut draft = String::new();
 
-    if host.tools.mode == aw::ToolMode::Trusted {
-        eprintln!("WARNING: trusted shell tools execute with your OS permissions.");
-    }
     let mut preserved_editor: Option<aw_editor::Editor> = None;
     let mut presenter = None;
-    sync_agent_presenter(&mut presenter, host.ui.tui_mode)?;
-
+    let mut feedback = tui::feedback::Feedback::default();
+    feedback.set_fullscreen(host.ui.tui_mode == config::TuiMode::Fullscreen);
+    if host.tools.mode == aw::ToolMode::Trusted {
+        feedback.line(format_args!("Trusted shell · commands have your OS permissions. This is not a sandbox."));
+    }
     loop {
-        sync_agent_presenter(&mut presenter, host.ui.tui_mode)?;
+        sync_agent_presenter(&mut presenter, &mut screen, &mut feedback, &host.ui)?;
         let mut palette_command = false;
         let line = match next.take() {
             Some(value) => value,
@@ -1311,8 +1291,7 @@ fn interactive(
                         if ui != current_ui {
                             host.apply_ui(ui)?;
                         }
-                        host.flush_config()?;
-                        return Ok(0);
+                        break;
                     }
                     tui::inline::ReadOutcome::PaletteCommand { command, draft: original, ui } => {
                         if ui != current_ui { host.apply_ui(ui)?; }
@@ -1358,9 +1337,9 @@ fn interactive(
                                 history.clear();
                             }
                             tui::onboarding::OnboardingOutcome::ChatGptPlan { .. } => {
-                                eprintln!(
+                                feedback.line(format_args!(
                                     "ChatGPT subscription sign-in requires an oidc/durable build."
-                                );
+                                ));
                             }
                             tui::onboarding::OnboardingOutcome::Skip => {}
                         }
@@ -1375,18 +1354,29 @@ fn interactive(
         }
         remember(&mut history, &line);
 
-        if let Some(request)=tui::commands::tui_request(&line) {
-            let request=match request { Ok(request)=>request,Err(usage)=>{eprintln!("aw: {usage}");if !palette_command { draft=line; }continue;} };
-            let target=match request {
-                tui::commands::TuiRequest::Show=>{
-                    eprintln!("TUI: {} · {}",match host.ui.tui_mode { config::TuiMode::Scrollback=>"scrollback",config::TuiMode::Inline=>"inline",config::TuiMode::Fullscreen=>"fullscreen" },tui::commands::TUI_USAGE);
+        if let Some(request) = tui::commands::tui_request(&line) {
+            presenter = None;
+            let target = match request {
+                Ok(tui::commands::TuiRequest::Switch(target)) => target,
+                Ok(tui::commands::TuiRequest::Show) => {
+                    feedback.show_tui_mode(host.ui.tui_mode);
                     continue;
                 }
-                tui::commands::TuiRequest::Switch(target)=>target,
+                Err(usage) => {
+                    feedback.line(format_args!("aw: {usage}"));
+                    if !palette_command {
+                        draft = line;
+                    }
+                    continue;
+                }
             };
-            if let Some(mode)=target.agent_mode() { let mut ui=host.ui.clone();ui.tui_mode=mode;host.apply_ui(ui)?;continue; }
-            presenter=None;
-            eprintln!("Workspace application is disabled in this minimal build.");
+            if let Some(mode) = target.agent_mode() {
+                let mut ui = host.ui.clone();
+                ui.tui_mode = mode;
+                host.apply_ui(ui)?;
+                continue;
+            }
+            feedback.line(format_args!("Workspace application is disabled in this minimal build."));
             continue;
         }
 
@@ -1404,10 +1394,10 @@ fn interactive(
                     if let Some(p)=&host.project {
                         let names=if verb=="/prompt" {p.templates.keys().collect::<Vec<_>>()}
                             else {p.skills.keys().collect::<Vec<_>>()};
-                        eprintln!("Approved {verb} names: {}",names.iter().map(|name|
-                            terminal::safe_text(name)).collect::<Vec<_>>().join(", "));
+                        feedback.line(format_args!("Approved {verb} names: {}",names.iter().map(|name|
+                            terminal::safe_text(name)).collect::<Vec<_>>().join(", ")));
                     } else {
-                        eprintln!("Explicit --resources-project is required for named project resources.");
+                        feedback.line(format_args!("Explicit --resources-project is required for named project resources."));
                     }
                     continue;
                 }
@@ -1418,10 +1408,11 @@ fn interactive(
                             let prior=host.resources.template.take();
                             let result=host.prompt(prompt,output_event);
                             host.resources.template=prior;
+                            host.remember_turn(&result, host.ui.tui_mode);
                             let turn=result?;
-                            eprintln!("aw: {}",terminal::safe_text(&turn.answer));
+                            feedback.line(format_args!("aw: {}",terminal::safe_text(&turn.answer)));
                         }
-                        Err(error)=>eprintln!("aw: {error}"),
+                        Err(error)=>feedback.line(format_args!("aw: {error}")),
                     }
                     continue;
                 }
@@ -1434,38 +1425,39 @@ fn interactive(
                             let prior = host.resources.template.take();
                             let result = host.prompt(prompt, output_event);
                             host.resources.template = prior;
+                            host.remember_turn(&result, host.ui.tui_mode);
                             let turn = result?;
-                            eprintln!("aw: {}", terminal::safe_text(&turn.answer));
+                            feedback.line(format_args!("aw: {}", terminal::safe_text(&turn.answer)));
                         }
-                        Err(error) => eprintln!("aw: {error}"),
+                        Err(error) => feedback.line(format_args!("aw: {error}")),
                     }
                     continue;
                 }
                 "/think" => {
                     if rest.is_empty() {
-                        eprintln!(
+                        feedback.line(format_args!(
                             "Thinking effort: {}",
                             host.settings
                                 .profile
                                 .selected_reasoning_effort()
                                 .map_or("provider default", |effort| effort.label())
-                        );
+                        ));
                     } else if let Some(effort) = config::ReasoningEffort::parse(rest) {
                         if let Err(error) = host.set_reasoning_effort(effort) {
-                            eprintln!("aw: {error}");
+                            feedback.line(format_args!("aw: {error}"));
                             if !palette_command { draft = line; }
                         } else {
-                            eprintln!("Thinking effort: {}", effort.label());
+                            feedback.line(format_args!("Thinking effort: {}", effort.label()));
                         }
                     } else {
-                        eprintln!("aw: /think instant|low|med|high|xhigh|max");
+                        feedback.line(format_args!("aw: /think instant|low|med|high|xhigh|max"));
                         if !palette_command { draft = line; }
                     }
                     continue;
                 }
                 "/theme" => {
                     if rest.is_empty() {
-                        eprintln!(
+                        feedback.line(format_args!(
                             "Theme: {} · approved named themes: {}",
                             match host.ui.theme {
                                 config::ThemeMode::System => "auto",
@@ -1476,7 +1468,7 @@ fn interactive(
                                 || "none".into(),
                                 |p|p.themes.keys().cloned().collect::<Vec<_>>().join(", ")
                             ),
-                        );
+                        ));
                         continue;
                     }
                     let (base,accent) = match rest {
@@ -1496,7 +1488,7 @@ fn interactive(
                     ui.theme_accent=accent;
                     ui.validate()?;
                     host.apply_ui(ui)?;
-                    eprintln!("Theme: {}",terminal::safe_text(rest));
+                    feedback.line(format_args!("Theme: {}",terminal::safe_text(rest)));
                     continue;
                 }
                 #[cfg(feature = "jsonl")]
@@ -1507,7 +1499,7 @@ fn interactive(
                         minimal_sessions::Selection::Exact(rest)
                     };
                     if let Err(error) = host.switch_session(selection) {
-                        eprintln!("aw: {error}");
+                        feedback.line(format_args!("aw: {error}"));
                         if !palette_command { draft = line; }
                     }
                     continue;
@@ -1515,11 +1507,11 @@ fn interactive(
                 #[cfg(feature = "jsonl")]
                 "/compact" => {
                     if !rest.is_empty() {
-                        eprintln!("aw: /compact takes no arguments; uses the authorized current Session and model");
+                        feedback.line(format_args!("aw: /compact takes no arguments; uses the authorized current Session and model"));
                     } else {
                         match host.compact() {
-                            Ok(id) => eprintln!("Compacted active context through turn {id}; immutable JSONL history preserved."),
-                            Err(error) => eprintln!("aw: {error}"),
+                            Ok(id) => feedback.line(format_args!("Compacted active context through turn {id}; immutable JSONL history preserved.")),
+                            Err(error) => feedback.line(format_args!("aw: {error}")),
                         }
                     }
                     continue;
@@ -1527,13 +1519,13 @@ fn interactive(
                 #[cfg(feature = "jsonl")]
                 "/acknowledge" => {
                     if rest.is_empty() {
-                        eprintln!("Inspect the actual effects first, then /acknowledge INSPECTION_NOTE.");
+                        feedback.line(format_args!("Inspect the actual effects first, then /acknowledge INSPECTION_NOTE."));
                     } else if let Some(agent) = host.agent.as_mut() {
                         if !agent.needs_reconciliation() {
-                            eprintln!("No unresolved effects in this Session.");
+                            feedback.line(format_args!("No unresolved effects in this Session."));
                         } else {
                             host.runtime.block_on(agent.acknowledge_reconciliation(rest.to_owned()))?;
-                            eprintln!("Recorded explicit inspection acknowledgement.");
+                            feedback.line(format_args!("Recorded explicit inspection acknowledgement."));
                         }
                     }
                     continue;
@@ -1542,23 +1534,23 @@ fn interactive(
                 "/sessions" => {
                     if let Some(sessions) = &host.sessions {
                         for session in sessions.list()? {
-                            eprintln!("{} · {}", terminal::safe_text(&session.id),
-                                terminal::safe_text(&session.title));
+                            feedback.line(format_args!("{} · {}", terminal::safe_text(&session.id),
+                                terminal::safe_text(&session.title)));
                         }
                     } else {
-                        eprintln!("Sessions are disabled by --state-memory-only.");
+                        feedback.line(format_args!("Sessions are disabled by --state-memory-only."));
                     }
                     continue;
                 }
                 #[cfg(not(feature = "jsonl"))]
                 "/resume" => {
-                    eprintln!("aw: /resume requires the lightweight JSONL or full durable build");
+                    feedback.line(format_args!("aw: /resume requires the lightweight JSONL or full durable build"));
                     continue;
                 }
                 "/btw" | "/title-generate" | "/fork" => {
-                    eprintln!(
+                    feedback.line(format_args!(
                         "aw: {verb} requires the durable build so provider effects/session state can be journaled safely"
-                    );
+                    ));
                     continue;
                 }
                 _ => {}
@@ -1567,9 +1559,9 @@ fn interactive(
 
         let prompt = match terminal::parse_input(&line) {
             Input::Help => {
-                eprintln!("{}", tui::commands::slash_help(false));
-                eprintln!("{}", tui::commands::INLINE_KEYMAP);
-                eprintln!("{HELP_FOOTER}");
+                feedback.line(format_args!("{}", tui::commands::slash_help(false)));
+                feedback.line(format_args!("{}", tui::commands::INLINE_KEYMAP));
+                feedback.line(format_args!("{HELP_FOOTER}"));
                 continue;
             }
             Input::Quit => break,
@@ -1581,7 +1573,7 @@ fn interactive(
             Input::History => {
                 if let Some(agent) = &host.agent {
                     for turn in agent.turns() {
-                    println!(
+                    feedback.line(format_args!(
                         "
 #{} {:?} · {} / {}
 You: {}
@@ -1592,7 +1584,7 @@ aw: {}",
                         terminal::safe_text(&turn.model),
                         terminal::safe_text(&turn.prompt),
                         terminal::safe_text(&turn.answer)
-                    );
+                    ));
                     }
                 }
                 continue;
@@ -1603,45 +1595,45 @@ aw: {}",
                     if let Some(title) = title {
                         sessions.set_title(title)?;
                     } else {
-                        eprintln!("Use /title TITLE to set the JSONL Session title.");
+                        feedback.line(format_args!("Use /title TITLE to set the JSONL Session title."));
                     }
                     continue;
                 }
                 let _ = title;
-                eprintln!("Session titles require a persistent JSONL Session.");
+                feedback.line(format_args!("Session titles require a persistent JSONL Session."));
                 continue;
             }
             Input::Retry => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
                 Some(prompt) => {
-                    eprintln!("Explicit retry: a new provider request may be billed.");
+                    feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
                     prompt.to_owned()
                 }
                 None => {
-                    eprintln!("No safely retryable failed attempt.");
+                    feedback.line(format_args!("No safely retryable failed attempt."));
                     continue;
                 }
             },
             Input::Models(input) => {
-                if let Err(error) = model_cli::session_models(&host.settings, input) {
-                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                if let Err(error) = model_cli::session_models(&host.settings, input, &mut feedback) {
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                 }
                 continue;
             }
             Input::ModelPolicy(input) => {
-                if let Err(error) = host.model_policy_command(input) {
-                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                if let Err(error) = host.model_policy_command(input, &mut feedback) {
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                 }
                 continue;
             }
             Input::Compaction(method) => {
-                let command = compaction_cli::Command::Interactive(method);
+                let command = compaction_cli::Command::Interactive(method, &mut feedback);
                 if let Err(error) = host.configure_compaction(command) {
-                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                 }
                 continue;
             }
             Input::Model(None) => {
-                eprintln!(
+                feedback.line(format_args!(
                     "next model: {}",
                     terminal::safe_text(
                         host.settings
@@ -1650,19 +1642,19 @@ aw: {}",
                             .as_deref()
                             .unwrap_or("not set")
                     )
-                );
+                ));
                 continue;
             }
             Input::Model(Some(model)) => {
                 match config::validate_model(model) {
                     Ok(()) => {
                         if let Err(error) = host.change_model(model) {
-                            eprintln!("aw: {error}");
+                            feedback.line(format_args!("aw: {error}"));
                             if !palette_command { draft = line; }
                         }
                     }
                     Err(error) => {
-                        eprintln!("aw: {error}");
+                        feedback.line(format_args!("aw: {error}"));
                         if !palette_command { draft = line; }
                     }
                 }
@@ -1670,7 +1662,7 @@ aw: {}",
             }
             Input::Profile(None) => {
                 for name in profiles.keys() {
-                    eprintln!("{}", terminal::safe_text(name));
+                    feedback.line(format_args!("{}", terminal::safe_text(name)));
                 }
                 continue;
             }
@@ -1680,22 +1672,22 @@ aw: {}",
                     .as_ref()
                     .is_some_and(Agent::needs_reconciliation)
                 {
-                    eprintln!("Inspect uncertain effects before switching profile.");
+                    feedback.line(format_args!("Inspect uncertain effects before switching profile."));
                     continue;
                 }
                 let Some(mut profile) = profiles.get(name).cloned() else {
-                    eprintln!("Unknown profile.");
+                    feedback.line(format_args!("Unknown profile."));
                     if !palette_command { draft = line; }
                     continue;
                 };
                 if let Err(error) = model_cli::apply_startup(&mut profile, None, None, true)
                     .and_then(|_| profile.validate())
                 {
-                    eprintln!("aw: {}", terminal::safe_text(&error.to_string()));
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
                     continue;
                 }
                 if profile.model.is_none() {
-                    eprintln!("Profile has no model; set /model or use --model-id.");
+                    feedback.line(format_args!("Profile has no model; set /model or use --model-id."));
                     if !palette_command { draft = line; }
                     continue;
                 }
@@ -1707,28 +1699,40 @@ aw: {}",
                     host.switch_session(minimal_sessions::Selection::New)?;
                 }
                 history.clear();
-                eprintln!("Started a fresh context for the new provider/profile.");
+                feedback.line(format_args!("Started a fresh context for the new provider/profile."));
                 continue;
             }
             Input::Unknown => {
-                eprintln!("Unknown command; type /help, or // to send a leading slash.");
+                feedback.line(format_args!("Unknown command; type /help, or // to send a leading slash."));
                 if !palette_command { draft = line; }
                 continue;
             }
             Input::Prompt(prompt) => prompt.to_owned(),
         };
 
+        // /retry resolves to a real prompt after a command temporarily released its view.
+        if presenter.is_none() {
+            sync_agent_presenter(&mut presenter, &mut screen, &mut feedback, &host.ui)?;
+        }
         if prompt.len() > config::MAX_PROMPT_BYTES {
+            host.shell_return.not_sent();
             let message = "prompt exceeds 128 KiB; no request sent";
             if let Some(presenter) = presenter.as_mut() {
                 presenter.set_notice(message);
             } else {
-                eprintln!("{message}");
+                feedback.line(format_args!("{message}"));
             }
             if !palette_command { draft = line; }
             continue;
         }
         if host.settings.profile.model.is_none() {
+            host.shell_return.not_sent();
+            if host.ui.tui_mode == config::TuiMode::Compat {
+                if let Some(view) = presenter.as_mut() {
+                    view.set_notice("aw: no model selected · use /model MODEL or /profile PROFILE. Not sent.");
+                }
+                continue;
+            }
             if !palette_command { draft = line; }
             presenter = None;
             let mut discover_models = |profile: &Profile| {
@@ -1743,7 +1747,7 @@ aw: {}",
                     history.clear();
                 }
                 tui::onboarding::OnboardingOutcome::ChatGptPlan { .. } => {
-                    eprintln!("ChatGPT subscription sign-in requires an oidc/durable build.");
+                    feedback.line(format_args!("ChatGPT subscription sign-in requires an oidc/durable build."));
                 }
                 tui::onboarding::OnboardingOutcome::Skip => {}
             }
@@ -1801,15 +1805,13 @@ aw: {}",
                 &prompt_for_ui,
                 current_ui.clone(),
                 |events, cancel| {
-                    host.prompt(prompt, |event| {
+                    host.prompt_with_cancel(prompt, cancel, |event| {
                         let _ = events.send(event.clone());
-                        if cancel.is_cancelled() {
-                            return Err(Error::Cancelled);
-                        }
                         Ok(())
                     })
                 },
             )?;
+        host.remember_turn(&stream.turn, current_ui.tui_mode);
         if stream.ui != current_ui {
             host.apply_ui(stream.ui)?;
         }
@@ -1826,8 +1828,8 @@ aw: {}",
         }
     }
 
-    host.flush_config()?;
-    Ok(0)
+    drop(presenter);
+    host.finish_tui(screen)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -1904,11 +1906,12 @@ mod phase54_minimal_cli_tests {
     }
 
     #[test]
-    fn minimal_cli_exposes_agent_mode_and_three_tui_modes() {
+    fn minimal_cli_exposes_agent_modes() {
         let cli = Cli::try_parse_from(["aw"]).unwrap();
         assert_eq!(cli.mode, AppModeArg::Agent);
         assert!(cli.tui_mode.is_none());
         for (value, expected) in [
+            ("compat", TuiModeArg::Compat),
             ("scrollback", TuiModeArg::Scrollback),
             ("inline", TuiModeArg::Inline),
             ("fullscreen", TuiModeArg::Fullscreen),

@@ -1,25 +1,18 @@
 use super::{
     commands::cycle_selection,
     editor::{edit_key, EditMode},
-    inline::inline_terminal,
+    palette::menu,
     terminal_session::{Surface, TerminalSession},
 };
 use aw::{Error, Result};
 use aw_editor::Editor;
-use crossterm::{
-    cursor::{MoveTo, MoveToColumn},
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{size as terminal_size, Clear as TerminalClear, ClearType},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    backend::CrosstermBackend,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
-    Frame,
+    Frame, Terminal,
 };
-use std::io::{self, Write};
+use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -36,91 +29,55 @@ pub fn choose(
     if choices.is_empty() {
         return Ok(None);
     }
-    let _session = TerminalSession::enter(Surface::Scrollback)?;
-    let (_, physical_height) = terminal_size()?;
-    let height = (choices.len() as u16)
-        .saturating_add(6)
-        .clamp(7, 17)
-        .min(physical_height.saturating_sub(1).max(1));
-    let mut terminal = inline_terminal(height)?;
+    let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut query = Editor::default();
     let mut selected = 0usize;
-    let result = (|| -> Result<Option<String>> {
-        loop {
-            let filtered = filtered_indices(choices, query.text());
-            if filtered.is_empty() {
-                selected = 0;
-            } else {
-                selected = selected.min(filtered.len() - 1);
-            }
-            terminal.draw(|frame| {
-                draw(
-                    frame,
-                    title,
-                    choices,
-                    &filtered,
-                    selected,
-                    query.text(),
-                    theme,
-                )
-            })?;
-            match event::read()? {
-                Event::Key(key)
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    match key.code {
-                        KeyCode::Esc => return Ok(None),
-                        KeyCode::Enter => {
-                            if let Some(index) = filtered.get(selected).copied() {
-                                return Ok(Some(choices[index].id.clone()));
-                            }
-                        }
-                        KeyCode::Up => {
-                            selected = cycle_selection(selected, filtered.len(), false);
-                        }
-                        KeyCode::Down => {
-                            selected = cycle_selection(selected, filtered.len(), true);
-                        }
-                        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            selected = cycle_selection(selected, filtered.len(), false);
-                        }
-                        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            selected = cycle_selection(selected, filtered.len(), true);
-                        }
-                        _ => {
-                            edit_key(&mut query, key, EditMode::SingleLine)
-                                .map_err(|error| Error::Config(error.to_string()))?;
-                            selected = 0;
+    let palette = super::theme::palette_for(&aw::config::UiConfig {
+        theme,
+        ..Default::default()
+    });
+    loop {
+        let filtered = filtered_indices(choices, query.text());
+        selected = selected.min(filtered.len().saturating_sub(1));
+        terminal.draw(|frame| draw(frame, title, choices, &filtered, selected, &query, palette))?;
+        match event::read()? {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                match key.code {
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Enter => {
+                        if let Some(index) = filtered.get(selected).copied() {
+                            return Ok(Some(choices[index].id.clone()));
                         }
                     }
+                    KeyCode::Up => {
+                        selected = cycle_selection(selected, filtered.len(), false);
+                    }
+                    KeyCode::Down => {
+                        selected = cycle_selection(selected, filtered.len(), true);
+                    }
+                    KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        selected = cycle_selection(selected, filtered.len(), false);
+                    }
+                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        selected = cycle_selection(selected, filtered.len(), true);
+                    }
+                    _ => {
+                        edit_key(&mut query, key, EditMode::SingleLine)
+                            .map_err(|error| Error::Config(error.to_string()))?;
+                        selected = 0;
+                    }
                 }
-                Event::Paste(text) => {
-                    query
-                        .insert(&text)
-                        .map_err(|error| Error::Config(error.to_string()))?;
-                    selected = 0;
-                }
-                Event::Resize(width, physical_height) => {
-                    let area = terminal.get_frame().area();
-                    let next = height.min(physical_height.saturating_sub(1).max(1));
-                    terminal.resize(Rect::new(0, area.y, width.max(1), next))?;
-                }
-                _ => {}
             }
+            Event::Paste(text) => {
+                query
+                    .insert(&text)
+                    .map_err(|error| Error::Config(error.to_string()))?;
+                selected = 0;
+            }
+            _ => {}
         }
-    })();
-
-    let origin = terminal.get_frame().area().y;
-    let _ = terminal.draw(|frame| frame.render_widget(Clear, frame.area()));
-    let mut stdout = io::stdout();
-    let _ = execute!(
-        stdout,
-        MoveTo(0, origin),
-        TerminalClear(ClearType::FromCursorDown),
-        MoveToColumn(0)
-    );
-    let _ = stdout.flush();
-    result
+    }
 }
 
 fn filtered_indices(choices: &[Choice], query: &str) -> Vec<usize> {
@@ -144,93 +101,91 @@ fn draw(
     choices: &[Choice],
     filtered: &[usize],
     selected: usize,
-    query: &str,
-    theme: aw::config::ThemeMode,
+    query: &Editor,
+    palette: super::theme::Palette,
 ) {
-    let palette = super::theme::palette(theme);
-    let area = frame.area();
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(palette.accent));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(
-                    title.to_owned(),
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("  {} saved", choices.len()),
-                    Style::default().fg(palette.muted),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("› ", Style::default().fg(palette.accent)),
-                Span::raw(query.to_owned()),
-            ]),
-        ]),
-        chunks[0],
+    let area = menu::page(frame, palette, 9 + choices.len().clamp(3, 14) as u16);
+    let count = format!("{} / {} saved", filtered.len(), choices.len());
+    let note = filtered.get(selected).map_or("", |&i| {
+        if area.width >= 32 {
+            choices[i].id.as_str()
+        } else {
+            choices[i].detail.as_str()
+        }
+    });
+    let list = menu::search_page(
+        frame,
+        area,
+        palette,
+        (Line::styled(title, palette.markdown_strong_style()), &count),
+        (query, "Filter sessions…"),
+        note,
+        &[
+            ("↑↓", "move"),
+            ("Enter", "resume"),
+            ("Esc", "cancel"),
+            ("Type", "to filter"),
+        ],
     );
-
     if filtered.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                "No matching Sessions",
-                Style::default().fg(palette.muted),
-            )),
-            chunks[1],
-        );
-    } else {
-        let rows = filtered
-            .iter()
-            .map(|index| {
-                let choice = &choices[*index];
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        choice.label.clone(),
-                        Style::default().fg(palette.foreground),
-                    ),
-                    Span::styled(
-                        format!("  {}", choice.detail),
-                        Style::default().fg(palette.muted),
-                    ),
-                ]))
-            })
-            .collect::<Vec<_>>();
-        let mut state = ListState::default();
-        state.select(Some(selected.min(filtered.len() - 1)));
-        frame.render_stateful_widget(
-            List::new(rows).highlight_style(palette.selected_style()),
-            chunks[1],
-            &mut state,
+        frame.render_widget(Line::styled("No matching Sessions", palette.muted), list);
+    }
+    let visible = menu::window(filtered.len(), selected, list.height);
+    for (rect, index) in list.rows().zip(visible) {
+        let choice = &choices[filtered[index]];
+        let column = if area.width >= 32 { area.width / 2 } else { 0 };
+        menu::choice(
+            frame,
+            rect,
+            palette,
+            index == selected,
+            &choice.label,
+            column,
+            Span::styled(choice.detail.as_str(), palette.muted),
         );
     }
-    frame.render_widget(
-        Paragraph::new(Line::styled(
-            "type to filter · ↑↓ select · Enter resume · Esc cancel",
-            Style::default().fg(palette.faint),
-        )),
-        chunks[2],
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_resume_page_keeps_filtered_selection_and_its_directory_visible() {
+        let choices: Vec<_> = (0..24)
+            .map(|i| Choice {
+                id: format!("session-{i}"),
+                label: format!("Draft {i}"),
+                detail: format!("/repo/{i}"),
+            })
+            .collect();
+        let mut query = Editor::default();
+        query.set("draft").unwrap();
+        let filtered = filtered_indices(&choices, query.text());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(25, 7)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    "Resume Session",
+                    &choices,
+                    &filtered,
+                    23,
+                    &query,
+                    super::super::theme::palette(aw::config::ThemeMode::Dark),
+                )
+            })
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.contains("› Draft 23"));
+        assert!(text.contains("/repo/23"));
+    }
 
     #[test]
     fn filter_matches_title_detail_and_id() {

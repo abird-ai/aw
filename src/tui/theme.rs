@@ -2,21 +2,24 @@ use aw::config::ThemeMode;
 use ratatui::style::{Color, Modifier, Style};
 use std::io::IsTerminal;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Palette {
     pub background: Color,
-    #[cfg(feature = "workspace")]
     pub surface: Color,
     pub foreground: Color,
     pub muted: Color,
     pub faint: Color,
     pub accent: Color,
     pub accent_foreground: Color,
+    pub editor_background: Color,
+    pub editor_foreground: Color,
+    pub editor_muted: Color,
+    pub code: Color,
+    pub branch: Color,
     pub user_prompt_foreground: Color,
     pub user_prompt_background: Color,
     #[cfg(feature = "workspace")]
     pub success: Color,
-    #[cfg(feature = "workspace")]
     pub warning: Color,
     #[cfg(feature = "workspace")]
     pub danger: Color,
@@ -31,6 +34,26 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub(super) fn plain(self) -> bool {
+        self.accent == Color::Reset
+    }
+
+    pub(super) fn prompt_marker(self) -> &'static str {
+        if self.plain() {
+            "> "
+        } else {
+            "› "
+        }
+    }
+
+    pub(super) fn assistant_marker(self) -> &'static str {
+        if self.plain() {
+            "* "
+        } else {
+            "• "
+        }
+    }
+
     pub fn base_style(self) -> Style {
         Style::default().fg(self.foreground).bg(self.background)
     }
@@ -49,11 +72,18 @@ impl Palette {
         Style::default()
             .fg(self.user_prompt_foreground)
             .bg(self.user_prompt_background)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn editor_style(self) -> Style {
+        Style::default()
+            .fg(self.editor_foreground)
+            .bg(self.editor_background)
     }
 
     #[cfg(feature = "workspace")]
     pub fn tab_active_style(self) -> Style {
-        self.user_prompt_style().add_modifier(Modifier::BOLD)
+        self.user_marker_style().bg(self.selection_background)
     }
 
     pub fn thinking_style(self) -> Style {
@@ -83,24 +113,19 @@ impl Palette {
     }
 
     pub fn menu_style(self) -> Style {
-        Style::default()
-            .fg(self.tool_neutral_foreground)
-            .bg(self.tool_neutral_background)
+        self.base_style().bg(self.surface)
     }
 
     pub fn menu_usage_style(self) -> Style {
-        self.menu_style().add_modifier(Modifier::BOLD)
+        self.text_style()
     }
 
     pub fn menu_description_style(self) -> Style {
-        self.menu_style().fg(self.muted)
+        Style::default().fg(self.muted)
     }
 
     pub fn menu_selected_style(self) -> Style {
-        Style::default()
-            .fg(self.accent_foreground)
-            .bg(self.accent)
-            .add_modifier(Modifier::BOLD)
+        self.selected_style().fg(self.accent_foreground)
     }
 
     pub fn markdown_heading_style(self) -> Style {
@@ -118,9 +143,11 @@ impl Palette {
     }
 
     pub fn markdown_code_style(self) -> Style {
-        Style::default()
-            .fg(self.tool_neutral_foreground)
-            .bg(self.tool_neutral_background)
+        Style::default().fg(self.code)
+    }
+
+    pub fn code_block_style(self) -> Style {
+        self.editor_style()
     }
 
     pub fn markdown_quote_style(self) -> Style {
@@ -172,22 +199,24 @@ impl Palette {
 pub fn palette(mode: ThemeMode) -> Palette {
     match mode {
         ThemeMode::System => Palette {
-            // The terminal owns the base palette. Semantic surfaces use named
-            // ANSI colors so the terminal theme, not a COLORFGBG guess, decides
-            // their actual RGB values.
+            // Never guess the contrast of a terminal-owned canvas. Use a
+            // matched foreground/background pair only inside the editor.
             background: Color::Reset,
-            #[cfg(feature = "workspace")]
             surface: Color::Reset,
             foreground: Color::Reset,
-            muted: Color::DarkGray,
-            faint: Color::Gray,
+            muted: Color::Reset,
+            faint: Color::DarkGray,
             accent: Color::Cyan,
-            accent_foreground: Color::Black,
-            user_prompt_foreground: Color::White,
-            user_prompt_background: Color::Blue,
+            accent_foreground: Color::Reset,
+            editor_background: Color::Black,
+            editor_foreground: Color::White,
+            editor_muted: Color::Gray,
+            code: Color::Cyan,
+            branch: Color::Magenta,
+            user_prompt_foreground: Color::Reset,
+            user_prompt_background: Color::Reset,
             #[cfg(feature = "workspace")]
             success: Color::Green,
-            #[cfg(feature = "workspace")]
             warning: Color::Yellow,
             #[cfg(feature = "workspace")]
             danger: Color::Red,
@@ -195,62 +224,68 @@ pub fn palette(mode: ThemeMode) -> Palette {
             selection_background: Color::Reset,
             tool_foreground: Color::Green,
             tool_background: Color::Reset,
-            tool_neutral_foreground: Color::DarkGray,
+            tool_neutral_foreground: Color::Reset,
             tool_neutral_background: Color::Reset,
             tool_error_foreground: Color::Red,
             tool_error_background: Color::Reset,
         },
         ThemeMode::Light => Palette {
-            background: Color::Rgb(252, 252, 251),
+            background: Color::Rgb(250, 250, 248),
+            surface: Color::Rgb(239, 241, 240),
+            foreground: Color::Rgb(29, 41, 45),
+            muted: Color::Rgb(88, 100, 108),
+            faint: Color::Rgb(101, 112, 119),
+            accent: Color::Rgb(8, 107, 96),
+            accent_foreground: Color::Rgb(29, 41, 45),
+            editor_background: Color::Rgb(233, 236, 236),
+            editor_foreground: Color::Rgb(29, 41, 45),
+            editor_muted: Color::Rgb(88, 100, 108),
+            code: Color::Rgb(35, 86, 138),
+            branch: Color::Rgb(113, 89, 164),
+            user_prompt_foreground: Color::Rgb(29, 41, 45),
+            user_prompt_background: Color::Rgb(250, 250, 248),
             #[cfg(feature = "workspace")]
-            surface: Color::Rgb(244, 245, 242),
-            foreground: Color::Rgb(36, 39, 37),
-            muted: Color::Rgb(105, 113, 109),
-            faint: Color::Rgb(102, 112, 104),
-            accent: Color::Rgb(56, 104, 199),
-            accent_foreground: Color::White,
-            user_prompt_foreground: Color::Rgb(42, 55, 69),
-            user_prompt_background: Color::Rgb(232, 240, 249),
+            success: Color::Rgb(39, 105, 70),
+            warning: Color::Rgb(140, 84, 11),
             #[cfg(feature = "workspace")]
-            success: Color::Rgb(60, 134, 97),
-            #[cfg(feature = "workspace")]
-            warning: Color::Rgb(138, 93, 36),
-            #[cfg(feature = "workspace")]
-            danger: Color::Rgb(170, 79, 72),
-            selection_foreground: Color::Rgb(36, 39, 37),
-            selection_background: Color::Rgb(223, 232, 226),
-            tool_foreground: Color::Rgb(53, 105, 73),
-            tool_background: Color::Rgb(231, 243, 235),
-            tool_neutral_foreground: Color::Rgb(88, 96, 91),
-            tool_neutral_background: Color::Rgb(239, 241, 239),
-            tool_error_foreground: Color::Rgb(145, 65, 65),
-            tool_error_background: Color::Rgb(250, 235, 235),
+            danger: Color::Rgb(172, 56, 52),
+            selection_foreground: Color::Rgb(29, 41, 45),
+            selection_background: Color::Rgb(220, 236, 231),
+            tool_foreground: Color::Rgb(39, 105, 70),
+            tool_background: Color::Rgb(250, 250, 248),
+            tool_neutral_foreground: Color::Rgb(59, 76, 84),
+            tool_neutral_background: Color::Rgb(250, 250, 248),
+            tool_error_foreground: Color::Rgb(172, 56, 52),
+            tool_error_background: Color::Rgb(250, 250, 248),
         },
         ThemeMode::Dark => Palette {
-            background: Color::Rgb(24, 28, 26),
+            background: Color::Rgb(24, 25, 27),
+            surface: Color::Rgb(29, 31, 34),
+            foreground: Color::Rgb(230, 231, 230),
+            muted: Color::Rgb(164, 168, 175),
+            faint: Color::Rgb(142, 148, 157),
+            accent: Color::Rgb(140, 222, 202),
+            accent_foreground: Color::Rgb(230, 231, 230),
+            editor_background: Color::Rgb(38, 41, 44),
+            editor_foreground: Color::Rgb(230, 231, 230),
+            editor_muted: Color::Rgb(164, 168, 175),
+            code: Color::Rgb(172, 205, 246),
+            branch: Color::Rgb(195, 179, 238),
+            user_prompt_foreground: Color::Rgb(230, 231, 230),
+            user_prompt_background: Color::Rgb(24, 25, 27),
             #[cfg(feature = "workspace")]
-            surface: Color::Rgb(31, 36, 33),
-            foreground: Color::Rgb(237, 241, 238),
-            muted: Color::Rgb(164, 173, 167),
-            faint: Color::Rgb(146, 156, 149),
-            accent: Color::Rgb(110, 168, 254),
-            accent_foreground: Color::Rgb(18, 24, 21),
-            user_prompt_foreground: Color::Rgb(224, 234, 244),
-            user_prompt_background: Color::Rgb(31, 44, 58),
+            success: Color::Rgb(155, 203, 165),
+            warning: Color::Rgb(226, 188, 130),
             #[cfg(feature = "workspace")]
-            success: Color::Rgb(114, 201, 152),
-            #[cfg(feature = "workspace")]
-            warning: Color::Rgb(224, 179, 110),
-            #[cfg(feature = "workspace")]
-            danger: Color::Rgb(240, 138, 138),
-            selection_foreground: Color::Rgb(237, 241, 238),
-            selection_background: Color::Rgb(49, 64, 56),
-            tool_foreground: Color::Rgb(194, 213, 199),
-            tool_background: Color::Rgb(35, 48, 39),
-            tool_neutral_foreground: Color::Rgb(188, 196, 191),
-            tool_neutral_background: Color::Rgb(43, 48, 45),
-            tool_error_foreground: Color::Rgb(244, 184, 188),
-            tool_error_background: Color::Rgb(58, 38, 41),
+            danger: Color::Rgb(252, 145, 131),
+            selection_foreground: Color::Rgb(230, 231, 230),
+            selection_background: Color::Rgb(38, 53, 51),
+            tool_foreground: Color::Rgb(155, 203, 165),
+            tool_background: Color::Rgb(24, 25, 27),
+            tool_neutral_foreground: Color::Rgb(190, 194, 198),
+            tool_neutral_background: Color::Rgb(24, 25, 27),
+            tool_error_foreground: Color::Rgb(252, 145, 131),
+            tool_error_background: Color::Rgb(24, 25, 27),
         },
     }
 }
@@ -303,6 +338,15 @@ fn limited_color(value: Color, depth: ColorDepth) -> Color {
     match depth {
         ColorDepth::TrueColor => value,
         ColorDepth::Ansi256 => {
+            // The 6×6×6 cube collapses both neutral editor/canvas pairs.
+            if r.max(g).max(b) - r.min(g).min(b) <= 18 {
+                let gray = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
+                return Color::Indexed(match gray {
+                    0..=3 => 16,
+                    247.. => 231,
+                    _ => 232 + (gray - 3) / 10,
+                });
+            }
             let cube = |channel: u8| -> u8 {
                 if channel < 48 {
                     0
@@ -350,24 +394,56 @@ fn limited_color(value: Color, depth: ColorDepth) -> Color {
 
 impl Palette {
     fn limited(self, depth: ColorDepth, mode: ThemeMode) -> Self {
-        if depth == ColorDepth::TrueColor || mode == ThemeMode::System {
+        let map = |color| limited_color(color, depth);
+        if mode == ThemeMode::System {
+            let mut system = self;
+            system.accent = map(self.accent);
+            let hint = std::env::var("COLORFGBG").ok();
+            let light = colorfgbg_prefers_light(hint.as_deref());
+            if depth != ColorDepth::Ansi16 {
+                let pair = palette(if light {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                });
+                system.editor_background = map(pair.editor_background);
+                system.editor_foreground = map(pair.editor_foreground);
+                system.editor_muted = map(pair.editor_muted);
+                if light || hint.as_deref().is_some_and(|s| s.ends_with(";0")) {
+                    system.muted = system.editor_muted;
+                    system.faint = map(pair.faint);
+                    system.tool_neutral_foreground = map(pair.tool_neutral_foreground);
+                    if self.accent == Color::Cyan {
+                        system.accent = map(pair.accent);
+                    }
+                }
+            } else if light {
+                system.editor_background = Color::White;
+                system.editor_foreground = Color::Black;
+                system.editor_muted = Color::Black;
+            }
+            return system;
+        }
+        if depth == ColorDepth::TrueColor {
             return self;
         }
-        let map = |color| limited_color(color, depth);
         let mut projected = Self {
             background: map(self.background),
-            #[cfg(feature = "workspace")]
             surface: map(self.surface),
             foreground: map(self.foreground),
             muted: map(self.muted),
             faint: map(self.faint),
             accent: map(self.accent),
             accent_foreground: map(self.accent_foreground),
+            editor_background: map(self.editor_background),
+            editor_foreground: map(self.editor_foreground),
+            editor_muted: map(self.editor_muted),
+            code: map(self.code),
+            branch: map(self.branch),
             user_prompt_foreground: map(self.user_prompt_foreground),
             user_prompt_background: map(self.user_prompt_background),
             #[cfg(feature = "workspace")]
             success: map(self.success),
-            #[cfg(feature = "workspace")]
             warning: map(self.warning),
             #[cfg(feature = "workspace")]
             danger: map(self.danger),
@@ -389,6 +465,23 @@ impl Palette {
             projected.background = if dark { Color::Black } else { Color::White };
             projected.muted = if dark { Color::Gray } else { Color::Black };
             projected.faint = projected.muted;
+            projected.user_prompt_foreground = projected.foreground;
+            projected.user_prompt_background = projected.background;
+            projected.editor_foreground = projected.foreground;
+            projected.editor_muted = projected.foreground;
+            projected.editor_background = if dark { Color::DarkGray } else { Color::Gray };
+            projected.selection_foreground = projected.foreground;
+            projected.accent_foreground = projected.foreground;
+            projected.selection_background = projected.editor_background;
+            projected.code = if dark { Color::LightCyan } else { Color::Blue };
+            projected.branch = if dark {
+                Color::LightMagenta
+            } else {
+                Color::Magenta
+            };
+            if self.accent == palette(mode).accent {
+                projected.accent = if dark { Color::LightCyan } else { Color::Cyan };
+            }
             // Never collapse success and failure into one nearest-gray ANSI
             // code. Factual status words remain the primary distinction.
             projected.tool_foreground = if dark {
@@ -398,15 +491,15 @@ impl Palette {
             };
             projected.tool_error_foreground = if dark { Color::LightRed } else { Color::Red };
             projected.tool_neutral_foreground = projected.muted;
+            projected.warning = if dark {
+                Color::LightYellow
+            } else {
+                Color::Yellow
+            };
             #[cfg(feature = "workspace")]
             {
                 projected.success = projected.tool_foreground;
                 projected.danger = projected.tool_error_foreground;
-                projected.warning = if dark {
-                    Color::LightYellow
-                } else {
-                    Color::Yellow
-                };
             }
         }
         projected
@@ -416,6 +509,14 @@ impl Palette {
 /// Apply only already parsed/validated semantic accent metadata. A project
 /// palette cannot inject terminal commands or modify status/color authority.
 pub fn palette_for(ui: &aw::config::UiConfig) -> Palette {
+    if ui.theme == ThemeMode::System
+        && ui.theme_accent.is_none()
+        && std::io::stdout().is_terminal()
+        && (std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+            || std::env::var("TERM").is_ok_and(|value| value == "dumb"))
+    {
+        return Palette::default();
+    }
     let mut resolved = palette(ui.theme);
     if let Some(hex) = &ui.theme_accent {
         // UiConfig::validate and the project theme parser enforce #RRGGBB.
@@ -433,9 +534,7 @@ pub fn palette_for(ui: &aw::config::UiConfig) -> Palette {
     resolved.limited(terminal_depth(), ui.theme)
 }
 
-/// Best-effort terminal-background hint used only for syntax theme selection.
-/// System rendering itself leaves foreground/background as `Reset`, so the
-/// terminal remains authoritative even when this hint is absent or wrong.
+/// Match the paired code/editor surface without changing the terminal canvas.
 #[cfg(feature = "workspace")]
 pub fn effective_syntax_theme(mode: ThemeMode) -> ThemeMode {
     match mode {
@@ -450,7 +549,6 @@ pub fn effective_syntax_theme(mode: ThemeMode) -> ThemeMode {
     }
 }
 
-#[cfg(feature = "workspace")]
 fn colorfgbg_prefers_light(value: Option<&str>) -> bool {
     let Some(background) = value
         .and_then(|value| value.rsplit([';', ':']).next())
@@ -487,7 +585,7 @@ mod tests {
         let palette = palette(ThemeMode::System);
         assert_eq!(palette.background, Color::Reset);
         assert_eq!(palette.foreground, Color::Reset);
-        assert_eq!(palette.user_prompt_background, Color::Blue);
+        assert_eq!(palette.user_prompt_background, Color::Reset);
         assert_eq!(palette.tool_background, Color::Reset);
         assert_eq!(palette.tool_neutral_background, Color::Reset);
         assert_eq!(palette.tool_error_background, Color::Reset);
@@ -505,8 +603,10 @@ mod tests {
             assert_eq!(full.foreground, rgb.foreground);
             assert!(matches!(full.foreground, Color::Rgb(_, _, _)));
             let indexed = rgb.limited(ColorDepth::Ansi256, mode);
-            assert!(matches!(indexed.foreground, Color::Indexed(16..=231)));
-            assert!(matches!(indexed.background, Color::Indexed(16..=231)));
+            assert!(matches!(indexed.foreground, Color::Indexed(16..)));
+            assert!(matches!(indexed.background, Color::Indexed(16..)));
+            assert_ne!(indexed.background, indexed.editor_background);
+            assert_ne!(indexed.editor_muted, indexed.editor_background);
             assert_ne!(indexed.foreground, indexed.background);
             let basic = rgb.limited(ColorDepth::Ansi16, mode);
             assert_eq!(
@@ -536,7 +636,9 @@ mod tests {
             let selected = system.limited(depth, ThemeMode::System);
             assert_eq!(selected.foreground, Color::Reset);
             assert_eq!(selected.background, Color::Reset);
-            assert_eq!(selected.user_prompt_background, Color::Blue);
+            assert_eq!(selected.user_prompt_background, Color::Reset);
+            assert_ne!(selected.editor_foreground, selected.editor_background);
+            assert_ne!(selected.editor_muted, selected.editor_background);
         }
         assert_eq!(
             limited_color(Color::Reset, ColorDepth::Ansi16),
@@ -551,16 +653,16 @@ mod tests {
             let success = palette.tool_style(aw::presentation::ToolTone::Success);
             let failure = palette.tool_style(aw::presentation::ToolTone::Failure);
             let neutral = palette.tool_style(aw::presentation::ToolTone::Neutral);
-            assert_ne!(success.bg, failure.bg);
-            assert_ne!(success.bg, neutral.bg);
-            assert_ne!(failure.bg, neutral.bg);
+            assert_ne!(success.fg, failure.fg);
+            assert_ne!(success.fg, neutral.fg);
+            assert_ne!(failure.fg, neutral.fg);
+            for style in [success, failure, neutral, palette.user_prompt_style()] {
+                assert_eq!(style.bg, Some(palette.background));
+            }
             let selected = palette.menu_selected_style();
-            assert_eq!(selected.bg, Some(palette.accent));
+            assert_eq!(selected.bg, Some(palette.selection_background));
             assert_eq!(selected.fg, Some(palette.accent_foreground));
-            assert_eq!(
-                palette.menu_style().bg,
-                Some(palette.tool_neutral_background)
-            );
+            assert_eq!(palette.menu_style().bg, Some(palette.surface));
             #[cfg(feature = "workspace")]
             {
                 assert_ne!(palette.scrollbar_track(), palette.scrollbar_thumb());

@@ -1,9 +1,11 @@
 pub mod agent_chrome;
 pub mod agent_resources;
 pub mod commands;
+mod compat;
 pub(crate) mod composer;
 pub mod editor;
 pub mod extensions;
+pub(crate) mod feedback;
 pub mod inline;
 pub mod markdown;
 pub mod onboarding;
@@ -12,6 +14,7 @@ pub mod performance;
 #[cfg(feature = "durable")]
 pub(crate) mod picker;
 pub mod settings;
+pub(crate) mod shell_return;
 pub mod status;
 #[cfg(feature = "workspace")]
 pub mod syntax;

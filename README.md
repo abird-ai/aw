@@ -26,6 +26,12 @@ On first launch, choose a provider and model. Work with local inference, hosted
 APIs or a configured ZeroGravity endpoint. Run `aw --provider-list-profiles`
 to see [provider presets](crates/aw-providers/README.md#choose-a-provider) and saved profiles offline.
 
+The Agent opens fullscreen. Press `F1` for commands, `PgUp` to read earlier
+messages, or `/workspace` to review changes alongside the conversation.
+`/minimal` returns to Agent. `/quit` restores the shell and may print a short
+result. Use `AW_TUI_RETURN=silent aw` to leave nothing behind, or
+`aw --tui-mode compat` for an append-only terminal. [Terminal controls](.agents/docs/CLI.md#native-terminal-modes)
+
 ```sh
 aw -C . --tools-mode read-only "Explain this repository"
 aw --output-print "Explain Rust ownership"

@@ -17,7 +17,8 @@ mod ux_v15_native {
             None,
         )]);
         match scene {
-            "agent" => {}
+            "review" => {}
+            "agent" => ui.chrome.review = None,
             "activity" => ui.open(Target::Activity),
             "settings" => ui.open(Target::Settings),
             "sessions-tree" => ui.open(Target::SessionTree),
@@ -87,6 +88,239 @@ mod ux_v15_native {
             .join("\n")
     }
 
+    fn paint(ui: &mut Ui, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        text(terminal.backend().buffer())
+    }
+
+    fn click(ui: &mut Ui, target: Control) {
+        let region = ui
+            .hit_regions
+            .iter()
+            .find(|region| matches!(region.hit, Hit::Control(control) if control == target))
+            .expect("visible control");
+        let hit = ui
+            .hit_regions
+            .iter()
+            .rev()
+            .find(|item| rect_contains(item.area, (region.area.x, region.area.y)))
+            .unwrap();
+        assert!(
+            matches!(hit.hit, Hit::Control(control) if control == target),
+            "obscured {target:?}"
+        );
+        ui.activate_control(target);
+    }
+
+    #[test]
+    fn review_reflows_exact_tabs_preserving_draft_focus_and_terminal_geometry() {
+        let mut ui = model();
+        let group = ui.group();
+        let agent = ui.layout.active(group).unwrap().id;
+        ui.apply(Action::Open {
+            group,
+            target: Target::Diff {
+                review: "fixture-review".into(),
+            },
+            pinned: false,
+        });
+        let diff = ui.layout.active(group).unwrap().id;
+        ui.open(Target::Terminal {
+            terminal: "fixture-terminal".into(),
+        });
+        let pty = ui.layout.active(group).unwrap().id;
+        ui.activate_control(Control::Slot(group, ReviewSlot::Agent));
+        ui.draft.left();
+        let draft = ui.draft.clone();
+        let layout = ui.layout.clone();
+        let wide = paint(&mut ui, 160, 45);
+        assert!(wide.contains("Review no longer cached"));
+        assert!(wide.contains("Terminal not live in this owner"));
+        let agent_area = ui.selectable_views[&agent].area;
+        let diff_area = ui.selectable_views[&diff].area;
+        let terminal = ui.terminal_areas[&pty];
+        assert_eq!(agent_area.right() + 1, diff_area.x);
+        assert_eq!(terminal.x, agent_area.x);
+        assert_eq!(terminal.right(), diff_area.right());
+        assert!(terminal.y > diff_area.bottom());
+        assert_eq!(
+            ui.terminal_sizes()["fixture-terminal"],
+            (terminal.height - 1, terminal.width)
+        );
+        ui.scroll_hit(Some(Hit::Control(Control::FocusTab(pty))), false);
+        assert_eq!(ui.terminal_scroll[&pty], WHEEL_ROWS);
+        assert!(ui.input && ui.can_submit);
+        click(&mut ui, Control::ZoomTab(agent));
+        let maximized = paint(&mut ui, 160, 45);
+        assert!(maximized.contains("Restore") && maximized.contains("Projects"));
+        assert!(ui.terminal_sizes().is_empty());
+        assert!(!ui.selectable_views.contains_key(&diff));
+        click(&mut ui, Control::ZoomTab(agent));
+        let medium = paint(&mut ui, 105, 32);
+        assert!(medium.contains("Projects") && medium.contains("2 panes hidden"));
+        assert_eq!(ui.layout, layout);
+        assert!(ui.terminal_sizes().is_empty());
+        click(&mut ui, Control::Slot(group, ReviewSlot::Diff));
+        let narrow = paint(&mut ui, 80, 24);
+        assert!(!narrow.contains("Projects"));
+        assert!(narrow.contains("Review no longer cached"));
+        assert_eq!(ui.layout.active(group).unwrap().id, diff);
+        assert!(!ui.can_submit && !ui.selectable_views.contains_key(&agent));
+        click(&mut ui, Control::Slot(group, ReviewSlot::Tests));
+        paint(&mut ui, 80, 24);
+        assert_eq!(ui.terminal_sizes()["fixture-terminal"].1, 80);
+        assert_eq!(ui.layout.active(group).unwrap().id, pty);
+        click(&mut ui, Control::Slot(group, ReviewSlot::Agent));
+        paint(&mut ui, 160, 45);
+        assert_eq!(ui.terminal_areas[&pty], terminal);
+        assert_eq!(ui.selectable_views[&agent].area, agent_area);
+        assert_eq!(ui.terminal_scroll[&pty], WHEEL_ROWS);
+        assert_eq!(ui.layout, layout);
+        assert_eq!(ui.draft, draft);
+        assert!(ui.input && ui.can_submit);
+        assert!(ui.terminal_pool.is_none() && !ui.terminal_pending && ui.jobs.is_empty());
+    }
+
+    #[test]
+    fn reading_anchor_survives_rewrap_full_page_clamp_and_composer_growth() {
+        let mut ui = model();
+        let agent = ui.layout.active(ui.group()).unwrap().id;
+        let answer = (0..700)
+            .map(|n| format!("word{n:04}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        ui.snapshot.turns = Arc::new(vec![turn_with_trace(
+            "Read this",
+            &answer,
+            aw::conversation::Outcome::Completed,
+            None,
+            Some(&answer),
+        )]);
+        paint(&mut ui, 160, 45);
+        assert!(ui.scroll[&agent].is_following_end());
+        ui.scroll_home();
+        ui.scroll_by(40);
+        paint(&mut ui, 160, 45);
+        let top = ui.selectable_views[&agent].lines[0].clone();
+        let word = top
+            .split_whitespace()
+            .find(|s| s.starts_with("word"))
+            .unwrap();
+        click(&mut ui, Control::ZoomTab(agent));
+        paint(&mut ui, 160, 35);
+        assert!(ui.selectable_views[&agent].lines[0].contains(word));
+        assert!(ui.scroll[&agent].offset() < 40);
+        paint(&mut ui, 200, 100);
+        assert_eq!(ui.scroll[&agent].offset(), 0, "the whole passage fits");
+        ui.draft.set("first\nsecond\n").unwrap();
+        ui.snapshot.busy = true;
+        click(&mut ui, Control::ZoomTab(agent));
+        paint(&mut ui, 160, 45);
+        assert_eq!(ui.selectable_views[&agent].lines[0], top);
+        assert_eq!(ui.scroll[&agent].offset(), 40);
+        let composer = ui
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.hit, Hit::Composer(_)))
+            .unwrap()
+            .area;
+        assert_eq!(composer.height, 3 + 2 + 1);
+        ui.scroll_end();
+        paint(&mut ui, 80, 24);
+        assert!(ui.scroll[&agent].is_following_end());
+        assert!(ui.selectable_views[&agent]
+            .lines
+            .join(" ")
+            .contains("word0699"));
+    }
+
+    #[test]
+    fn review_breakout_pins_only_the_preview_and_returns_to_the_agent() {
+        let mut ui = model();
+        let group = ui.group();
+        let agent = ui.layout.active(group).unwrap().id;
+        ui.apply(Action::Open {
+            group,
+            target: Target::Diff {
+                review: "selected".into(),
+            },
+            pinned: false,
+        });
+        let diff = ui.layout.active(group).unwrap().id;
+        let count = ui.layout.tabs.len();
+        paint(&mut ui, 160, 45);
+        let choice = ui.palette_items("!Review");
+        assert!(choice.iter().any(
+            |item| matches!(item.target, PaletteTarget::Control(Control::Review(id)) if id == group)
+        ));
+        assert!(ui.palette_items(">resize").iter().any(|item| matches!(
+            item.target,
+            PaletteTarget::Control(Control::Resize(Split::Terminal, _))
+        )));
+        click(&mut ui, Control::OpenTab(diff));
+        assert!(ui.layout.tabs[&diff].pinned && !ui.reviewing(group));
+        assert_eq!(ui.layout.tabs.len(), count);
+        ui.apply(Action::CloseTab { group, tab: diff });
+        assert!(ui.reviewing(group));
+        assert_eq!(ui.layout.active(group).unwrap().id, agent);
+        assert!(ui.jobs.is_empty() && ui.git.reviews.is_empty());
+    }
+
+    #[test]
+    fn review_drag_targets_the_painted_divider_and_empty_actions_only_offer_work() {
+        let mut ui = model();
+        let layout = ui.layout.clone();
+        let wide = paint(&mut ui, 160, 45);
+        assert!(wide.contains("Browse Git changes") && wide.contains("Start a terminal…"));
+        for split in [Split::Documents, Split::Terminal, Split::Sidebar] {
+            let (start, span, axis) = ui
+                .hit_regions
+                .iter()
+                .find_map(|region| match region.hit {
+                    Hit::Divider {
+                        split: actual,
+                        span,
+                        axis,
+                    } if split == actual => Some((
+                        if axis == Axis::Columns {
+                            region.area.x
+                        } else {
+                            region.area.y
+                        },
+                        span,
+                        axis,
+                    )),
+                    _ => None,
+                })
+                .unwrap();
+            ui.resize_drag = Some(ResizeDrag {
+                split,
+                axis,
+                start,
+                span,
+                applied: 0,
+            });
+            ui.resize_to(start + 2);
+            ui.resize_drag = None;
+            paint(&mut ui, 80, 24);
+            paint(&mut ui, 160, 45);
+            let after = ui.hit_regions.iter().find(|region| matches!(region.hit, Hit::Divider { split: actual, .. } if actual == split)).unwrap().area;
+            assert_eq!(
+                if axis == Axis::Columns {
+                    after.x
+                } else {
+                    after.y
+                },
+                start + 2
+            );
+        }
+        click(&mut ui, Control::StartPicker);
+        assert_eq!(ui.palette.as_ref().unwrap().text(), ">terminal-start");
+        assert!(!ui.terminal_pending && ui.terminal_pool.is_none() && ui.jobs.is_empty());
+        assert_eq!(ui.layout, layout);
+    }
+
     #[test]
     fn ux_v15_native_gallery_preserves_identity_and_resize_state() {
         let output = std::env::var_os("AW_UX_NATIVE_OUTPUT").map(PathBuf::from);
@@ -100,6 +334,7 @@ mod ux_v15_native {
             ("system", aw::config::ThemeMode::System),
         ] {
             for scene in [
+                "review",
                 "agent",
                 "activity",
                 "settings",
@@ -191,7 +426,7 @@ mod ux_v15_native {
                 assert!(Arc::ptr_eq(&ui.snapshot.turns, &turns));
             }
         }
-        assert_eq!(manifest.len(), 135);
+        assert_eq!(manifest.len(), 150);
         if let Some(path) = &output {
             std::fs::write(
                 path.join("manifest.json"),

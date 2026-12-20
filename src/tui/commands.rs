@@ -36,6 +36,7 @@ pub struct SlashCommand {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TuiTarget {
+    Compat,
     Scrollback,
     Inline,
     Fullscreen,
@@ -49,6 +50,7 @@ pub enum TuiRequest {
 impl TuiTarget {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "compat" => Some(Self::Compat),
             "scrollback" => Some(Self::Scrollback),
             "inline" => Some(Self::Inline),
             "fullscreen" => Some(Self::Fullscreen),
@@ -58,6 +60,7 @@ impl TuiTarget {
     }
     pub fn agent_mode(self) -> Option<aw::config::TuiMode> {
         match self {
+            Self::Compat => Some(aw::config::TuiMode::Compat),
             Self::Scrollback => Some(aw::config::TuiMode::Scrollback),
             Self::Inline => Some(aw::config::TuiMode::Inline),
             Self::Fullscreen => Some(aw::config::TuiMode::Fullscreen),
@@ -65,7 +68,7 @@ impl TuiTarget {
         }
     }
 }
-pub const TUI_USAGE: &str = "/tui scrollback|inline|fullscreen|workspace";
+pub const TUI_USAGE: &str = "/tui fullscreen|compat|workspace";
 pub fn tui_request(line: &str) -> Option<Result<TuiRequest, &'static str>> {
     let trimmed = line.trim();
     if trimmed == "/workspace" {
@@ -92,35 +95,35 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "prompt",
         usage: "/prompt or /prompt:NAME [INPUT]",
-        description: "list approved named project prompt templates or run one with explicit input",
+        description: "List approved prompts",
         surface: CommandSurface::Agent,
         supports_inline_args: true,
     },
     SlashCommand {
         name: "skill",
         usage: "/skill or /skill:NAME [TASK]",
-        description: "list approved project skills or admit one into the next user request",
+        description: "List approved skills",
         surface: CommandSurface::Agent,
         supports_inline_args: true,
     },
     SlashCommand {
         name: "model",
         usage: "/model [MODEL]",
-        description: "show or choose the model for the next turn",
+        description: "Choose a model for the next turn",
         surface: CommandSurface::Both,
         supports_inline_args: true,
     },
     SlashCommand {
         name: "models",
         usage: "/models [refresh]",
-        description: "list models in scope; refresh explicitly contacts this provider",
+        description: "List models in scope; refresh contacts the provider",
         surface: CommandSurface::Agent,
         supports_inline_args: true,
     },
     SlashCommand {
         name: "model-policy",
         usage: "/model-policy [JSON|default]",
-        description: "inspect, replace or clear this Session’s model settings",
+        description: "Review or change model settings",
         surface: CommandSurface::Agent,
         supports_inline_args: true,
     },
@@ -1097,7 +1100,8 @@ Tab          complete selected slash command
 Ctrl+P/N     previous/next prompt history
 Ctrl+Shift+P open unified command palette, preserving the draft
 o (Sessions) open selected branch as a read-only Agent view; Enter activates
-F1           command palette; /keymap prints the full keymap
+F1           command palette; /keymap opens this guide
+PgUp/PgDn    read conversation · End returns to latest (fullscreen)
 F6/F7        toggle thinking activity / tool details during live work
 Ctrl+A/E     line start/end · Ctrl+B/F left/right
 Ctrl/Alt+←/→ move by word · Alt+B/F move by word
@@ -1126,6 +1130,9 @@ Workspace
   Ctrl+Shift+Tab      previous tab
   Ctrl+W              close current non-terminal view
   Ctrl+\\\\             split active editor right
+  Ctrl+K R            toggle Review layout
+  Ctrl+K A / D / T    focus Agent / Diff / terminal
+  Ctrl+K Z            maximize or restore the focused pane
   Ctrl+R              refresh focused view
   Esc                 leave composer / close palette
   i                   edit focused Agent
@@ -1238,6 +1245,7 @@ mod tests {
 
     #[test]
     fn tui_modes_are_values_not_parallel_slash_commands() {
+        assert_eq!(TuiTarget::parse("compat"), Some(TuiTarget::Compat));
         assert_eq!(TuiTarget::parse("scrollback"), Some(TuiTarget::Scrollback));
         assert_eq!(TuiTarget::parse("inline"), Some(TuiTarget::Inline));
         assert_eq!(TuiTarget::parse("fullscreen"), Some(TuiTarget::Fullscreen));

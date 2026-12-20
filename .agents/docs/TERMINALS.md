@@ -32,11 +32,24 @@ persistent-broker limitation below records its pre-migration checkpoint.
 
 ## Current TUI integration amendment
 
-The current inline/fullscreen TUI is compile/test/PTY-smoke validated; the older “authored source only” wording below is historical. Embedded PTYs still own ordinary terminal keys. The Conversation-only **F6/F7** thinking/tool visibility toggles are intentionally handled only when a Conversation is focused and therefore are **not intercepted from a focused child terminal**. Tool-result coloring described in the current TUI is aw-owned transcript chrome, not passthrough of child/model escape sequences.
+The [native surfaces](WORKSPACE.md#native-surfaces) share a scoped alternate
+buffer (`AppScreen`). Onboarding, Agent, Workspace and transient pickers can
+borrow it in succession. A view owns raw mode, paste, mouse and keyboard
+flags only while active. Returning a view restores those flags, not the shell.
+A clean final exit restores the shell before rendering a bounded
+[receipt](CLI.md#native-terminal-modes). Panic and shutdown cleanup never
+render results. tmux keyboard enhancements require positive support from tmux,
+not a marker inherited from the outer terminal.
 
-Agent **Scrollback** uses one persistent aw presenter with a dynamically sized Ratatui `Viewport::Inline` scratch terminal plus `insert_before`, so settled prompt/model/tool output enters true terminal scrollback exactly once above transient editing chrome. Agent **Inline** also uses Ratatui `Viewport::Inline` on normal CPR-capable terminals, but with a different policy: loaded historical rows may leave the active viewport without being re-emitted, and only newly settled runtime turns evicted after actual physical saturation are committed with `insert_before`; live/composer/status rows never become settled history. A CPR-less compatibility path uses a bounded fixed-bottom viewport and deliberately never advances overflow history as if a commit succeeded. Agent **Fullscreen** owns the alternate screen. Workspace separately uses the alternate screen and may host retained PTY resources inside tabs. None of these presentations forwards model/tool ANSI as host actions, and hiding/collapsing tool display does not stop or replay a tool.
-
-Post-Phase-58 resize/exit hardening clears the old physical Scrollback scratch footprint with `Clear(FromCursorDown)` before rebuilding its Inline viewport, because Ratatui 0.30 has no public mutable Inline-height/anchor API. Owned Inline dynamically recreates its Inline viewport only when required geometry/physical size changes; after real saturation it remains bottom-anchored and can commit only settled runtime-turn overflow. Both presenters publish/retain exact physical boundaries so the shared `TerminalSession` restores the invoking shell adjacent to aw content rather than at the terminal bottom. `TerminalSession` also owns raw mode, cursor visibility, bracketed paste, alternate-screen state, signal/panic restoration and opportunistic keyboard-enhancement push/pop. On a direct known-capable terminal, Kitty-style modifier reporting may be enabled directly. Once tmux is the immediate terminal peer, only tmux's positive capability report is authoritative; inherited outer-terminal markers such as `KITTY_WINDOW_ID` or `WEZTERM_PANE` never bypass an unsupported tmux transport.
+- Fullscreen resize reflows aw's visible conversation; it never replays text
+  onto the primary screen or issues an erase-scrollback command. Terminal
+  emulator scrollback retention and native reflow remain emulator policy.
+- Compat uses line input with bracketed paste, no inline viewport. Only the
+  two explicitly selected legacy modes use Ratatui inline viewports.
+- Embedded PTYs keep their terminal input, grid and output draining. Only a
+  visible, valid size from the controlling view can resize one. Conversation
+  F6/F7 are not intercepted from a focused terminal. Tool-result colors are
+  aw-owned presentation, never passthrough of model or child escapes.
 
 **Historical Phase 5 note (superseded):** `aw-terminal` owns a real PTY,
 child process and bounded screen; it is not a coloured log view.

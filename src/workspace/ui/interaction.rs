@@ -8,14 +8,7 @@ impl Ui {
         let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned() else {
             return false;
         };
-        let step = self
-            .hit_regions
-            .iter()
-            .rev()
-            .find(|region| matches!(region.hit, Hit::Pane(id) if id == pane))
-            .map_or(10, |region| {
-                usize::from(region.area.height).saturating_sub(4).max(1)
-            });
+        let step = self.hit_regions.iter().filter(|region| matches!(region.hit, Hit::NavigatorRow { pane: id, kind: k, .. } if id == pane && k == kind)).count().saturating_sub(1).max(1);
         if kind == Navigator::Git {
             let state = self.git.panes.entry(pane).or_default();
             state.selected = if down {
@@ -87,9 +80,11 @@ impl Ui {
                 .collect();
         }
         let width = self
-            .rendered
+            .selectable_views
             .get(&tab)
-            .map_or(120, |rendered| rendered.width);
+            .map(|view| view.area.width)
+            .or_else(|| self.rendered.get(&tab).map(|rendered| rendered.width))
+            .unwrap_or(120);
         self.rendered_lines(tab, &target, width).as_ref().clone()
     }
 
@@ -481,7 +476,113 @@ impl Ui {
         }
     }
 
+    fn focus_tab(&mut self, tab: Id) {
+        let Some(group) = self.layout.group_for(tab) else {
+            return;
+        };
+        self.apply(Action::Select { group, tab });
+        self.input = matches!(
+            self.layout.active(group).map(|tab| &tab.target),
+            Some(Target::Conversation)
+        );
+    }
+
+    fn picker(&mut self, query: &str) {
+        self.open_palette();
+        if let Some(palette) = &mut self.palette {
+            let _ = palette.set(query);
+        }
+    }
+
+    pub(super) fn activate_control(&mut self, control: Control) {
+        self.last_tab_click = None;
+        match control {
+            Control::Review(group) => {
+                let Some(agent) = self.review_tab(group, ReviewSlot::Agent) else {
+                    return;
+                };
+                self.chrome.review = Some(group);
+                self.maximized = false;
+                self.chrome.zoom_return = None;
+                if !self.reviewing(group) || self.layout.focused != group {
+                    self.focus_tab(agent);
+                }
+            }
+            Control::Slot(group, slot) => {
+                if let Some(tab) = self.review_tab(group, slot) {
+                    self.chrome.review = Some(group);
+                    self.focus_tab(tab);
+                } else {
+                    match slot {
+                        ReviewSlot::Agent => self.open(Target::Conversation),
+                        ReviewSlot::Diff => {
+                            self.activate_control(Control::Navigator(Navigator::Git))
+                        }
+                        ReviewSlot::Tests => self.activate_control(Control::Terminals),
+                    }
+                }
+            }
+            Control::FocusTab(tab) => self.focus_tab(tab),
+            Control::ZoomTab(tab) => {
+                if let Some(group) = self.layout.group_for(tab) {
+                    let current = self.layout.active(self.layout.focused).map(|t| t.id);
+                    if current != Some(tab) {
+                        let editing = self.input;
+                        self.focus_tab(tab);
+                        self.chrome.zoom_return = current.map(|id| (id, editing));
+                    }
+                    self.toggle_maximize(group);
+                }
+            }
+            Control::OpenTab(tab) => {
+                // Pin in place: no duplicated buffer or second resource read.
+                if let Some(group) = self.layout.group_for(tab) {
+                    self.apply(Action::Pin { tab, pinned: true });
+                    if self.reviewing(group) {
+                        self.chrome.breakout = Some((group, tab));
+                        self.chrome.review = None;
+                    }
+                    self.maximized = false;
+                    self.chrome.zoom_return = None;
+                    self.focus_tab(tab);
+                }
+            }
+            Control::Resize(split, delta) => self.chrome.resize(split, delta),
+            Control::Projects(pane) => {
+                self.apply(Action::Focus(pane));
+                self.set_navigator(Navigator::Sessions);
+            }
+            Control::Recents(pane) => {
+                self.focus_navigator_kind(pane, Navigator::Sessions);
+                self.chrome.recents = Some(pane);
+                self.chrome.recent_index = 0;
+            }
+            Control::Activity => self.open(Target::Activity),
+            Control::Navigator(kind) => self.set_navigator(kind),
+            Control::Palette => self.open_palette(),
+            Control::Terminals => {
+                if self
+                    .terminal_pool
+                    .as_ref()
+                    .is_some_and(|pool| !pool.all().is_empty())
+                {
+                    self.picker("$");
+                } else {
+                    self.picker(">terminal-start");
+                }
+            }
+            Control::StartPicker => self.picker(">terminal-start"),
+            Control::Explorer => self.focus_explorer(),
+            Control::Main => self.focus_main(),
+        }
+    }
+
     pub(super) fn select_or_close_tab(&mut self, group: Id, tab: Id, now: Instant) {
+        if self.chrome.review == Some(group) {
+            self.chrome.review = None;
+        }
+        self.maximized = false;
+        self.chrome.zoom_return = None;
         let double = self.last_tab_click.is_some_and(|(g, t, at)| {
             g == group && t == tab && now.duration_since(at) <= Duration::from_millis(450)
         });
@@ -513,60 +614,35 @@ impl Ui {
 
     pub(super) fn scroll_hit(&mut self, hit: Option<Hit>, down: bool) {
         match hit {
-            Some(Hit::Pane(pane)) => {
-                self.apply(Action::Focus(pane));
-                match self.layout.panes.get(&pane).cloned() {
-                    Some(Pane::Navigator { kind }) => {
-                        if kind == Navigator::Git {
-                            let state = self.git.panes.entry(pane).or_default();
-                            state.selected = if down {
-                                state.selected.saturating_add(WHEEL_ROWS)
-                            } else {
-                                state.selected.saturating_sub(WHEEL_ROWS)
-                            };
-                        } else {
-                            let state = self.nav.entry((pane, kind)).or_default();
-                            state.selected = if down {
-                                state.selected.saturating_add(WHEEL_ROWS)
-                            } else {
-                                state.selected.saturating_sub(WHEEL_ROWS)
-                            };
-                        }
-                    }
-                    Some(Pane::Group { .. }) => self.scroll_by(if down {
-                        WHEEL_ROWS as isize
-                    } else {
-                        -(WHEEL_ROWS as isize)
-                    }),
-                    None => {}
+            Some(
+                Hit::NavigatorRow { pane, kind, .. }
+                | Hit::NavigatorDisplay { pane, kind, .. }
+                | Hit::NavigatorKind { pane, kind },
+            ) => self.scroll_navigator(pane, kind, down),
+            Some(Hit::SessionScope { pane, .. } | Hit::SessionMultiSelect { pane }) => {
+                self.scroll_navigator(pane, Navigator::Sessions, down)
+            }
+            Some(Hit::TextView { tab, .. } | Hit::Control(Control::FocusTab(tab))) => {
+                self.scroll_tab(tab, down)
+            }
+            Some(Hit::Composer(group)) => {
+                if let Some(agent) = self.review_tab(group, ReviewSlot::Agent) {
+                    self.scroll_tab(agent, down);
                 }
             }
-            Some(Hit::NavigatorRow { pane, .. })
-            | Some(Hit::NavigatorKind { pane, .. })
-            | Some(Hit::NavigatorDisplay { pane, .. })
-            | Some(Hit::SessionScope { pane, .. })
-            | Some(Hit::SessionMultiSelect { pane })
-            | Some(Hit::GitMode { pane, .. })
-            | Some(Hit::GitDisplay { pane, .. }) => {
-                self.apply(Action::Focus(pane));
-                if let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned() {
-                    if kind == Navigator::Git {
-                        let state = self.git.panes.entry(pane).or_default();
-                        state.selected = if down {
-                            state.selected.saturating_add(WHEEL_ROWS)
-                        } else {
-                            state.selected.saturating_sub(WHEEL_ROWS)
-                        };
-                    } else {
-                        let state = self.nav.entry((pane, kind)).or_default();
-                        state.selected = if down {
-                            state.selected.saturating_add(WHEEL_ROWS)
-                        } else {
-                            state.selected.saturating_sub(WHEEL_ROWS)
-                        };
-                    }
-                }
-            }
+            Some(
+                Hit::Pane(pane)
+                | Hit::GitMode { pane, .. }
+                | Hit::GitDisplay { pane, .. }
+                | Hit::GroupTab { group: pane, .. }
+                | Hit::SlashRow { group: pane, .. },
+            ) => match self.layout.panes.get(&pane) {
+                Some(Pane::Navigator { kind }) => self.scroll_navigator(pane, *kind, down),
+                Some(Pane::Group {
+                    active: Some(tab), ..
+                }) => self.scroll_tab(*tab, down),
+                _ => {}
+            },
             Some(Hit::Settings { group }) => {
                 self.apply(Action::Focus(group));
                 if let Some(settings) = self.settings.as_mut() {
@@ -577,22 +653,67 @@ impl Ui {
                     let _ = settings.handle(key, &mut self.ui_config);
                 }
             }
-            Some(Hit::GroupTab { group, .. })
-            | Some(Hit::Composer(group))
-            | Some(Hit::SlashRow { group, .. }) => {
-                self.apply(Action::Focus(group));
-                self.scroll_by(if down {
+            _ => {}
+        }
+    }
+
+    fn scroll_navigator(&mut self, pane: Id, kind: Navigator, down: bool) {
+        let selected = if kind == Navigator::Git {
+            &mut self.git.panes.entry(pane).or_default().selected
+        } else {
+            &mut self.nav.entry((pane, kind)).or_default().selected
+        };
+        *selected = if down {
+            selected.saturating_add(WHEEL_ROWS)
+        } else {
+            selected.saturating_sub(WHEEL_ROWS)
+        };
+    }
+
+    // A wheel over a sibling must never transfer keyboard input to its PTY.
+    fn scroll_tab(&mut self, tab: Id, down: bool) {
+        let Some(target) = self.layout.tabs.get(&tab).map(|tab| tab.target.clone()) else {
+            return;
+        };
+        if matches!(target, Target::Terminal { .. }) {
+            let offset = self.terminal_scroll.entry(tab).or_default();
+            *offset = if down {
+                offset.saturating_sub(WHEEL_ROWS)
+            } else {
+                offset
+                    .saturating_add(WHEEL_ROWS)
+                    .min(aw_terminal::SCROLLBACK)
+            };
+        } else {
+            self.configure_active_viewport(tab, &target)
+                .scroll(if down {
                     WHEEL_ROWS as isize
                 } else {
                     -(WHEEL_ROWS as isize)
                 });
-            }
-            _ => self.scroll_by(if down {
-                WHEEL_ROWS as isize
-            } else {
-                -(WHEEL_ROWS as isize)
-            }),
         }
+    }
+
+    pub(super) fn resize_to(&mut self, current: u16) {
+        let Some(mut drag) = self.resize_drag else {
+            return;
+        };
+        let movement = i32::from(current) - i32::from(drag.start);
+        let total = (movement * 10_000 / i32::from(drag.span.max(1))).clamp(-10_000, 10_000) as i16;
+        let delta = total - drag.applied;
+        if delta == 0 {
+            return;
+        }
+        match drag.split {
+            Split::Layout(first, second) => self.apply(Action::ResizeBetween {
+                first,
+                second,
+                delta,
+            }),
+            split => self.chrome.resize(split, delta),
+        }
+        drag.applied = total;
+        self.resize_drag = Some(drag);
     }
 
     pub(super) fn mouse(&mut self, event: MouseEvent, worker: &Worker, browser: &Browser) {
@@ -609,26 +730,12 @@ impl Ui {
         }
         match event.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(mut drag) = self.resize_drag {
+                if let Some(drag) = self.resize_drag {
                     let current = match drag.axis {
                         Axis::Columns => event.column,
                         Axis::Rows => event.row,
                     };
-                    let movement = i32::from(current) - i32::from(drag.last);
-                    if movement != 0 {
-                        let step = (10_000i32 / i32::from(drag.span.max(20))).max(40);
-                        let delta = movement
-                            .saturating_mul(step)
-                            .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
-                            as i16;
-                        self.apply(Action::ResizeBetween {
-                            first: drag.first,
-                            second: drag.second,
-                            delta,
-                        });
-                        drag.last = current;
-                        self.resize_drag = Some(drag);
-                    }
+                    self.resize_to(current);
                     return;
                 }
                 if self.selection_dragging {
@@ -743,41 +850,13 @@ impl Ui {
             self.selection_moved = false;
         }
         match hit {
-            Hit::Divider {
-                first,
-                second,
-                axis,
-            } => {
-                let pane_areas = self
-                    .hit_regions
-                    .iter()
-                    .filter_map(|region| match region.hit {
-                        Hit::Pane(id) if id == first || id == second => Some(region.area),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                let span = if pane_areas.len() == 2 {
-                    match axis {
-                        Axis::Columns => pane_areas
-                            .iter()
-                            .map(|rect| rect.width)
-                            .fold(0u16, u16::saturating_add),
-                        Axis::Rows => pane_areas
-                            .iter()
-                            .map(|rect| rect.height)
-                            .fold(0u16, u16::saturating_add),
-                    }
-                } else {
-                    match axis {
-                        Axis::Columns => area.width.max(40),
-                        Axis::Rows => area.height.max(20),
-                    }
-                };
+            Hit::Control(control) => self.activate_control(control),
+            Hit::Divider { split, axis, span } => {
                 self.resize_drag = Some(ResizeDrag {
-                    first,
-                    second,
+                    split,
                     axis,
-                    last: match axis {
+                    applied: 0,
+                    start: match axis {
                         Axis::Columns => event.column,
                         Axis::Rows => event.row,
                     },
@@ -799,21 +878,23 @@ impl Ui {
                     self.owner(worker, Command::Refresh, false);
                 }
             }
-            Hit::NavigatorDisplay { pane, display } => {
-                self.apply(Action::Focus(pane));
-                if let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned() {
-                    self.set_navigator_display(browser, pane, kind, display);
-                }
+            Hit::NavigatorDisplay {
+                pane,
+                display,
+                kind,
+            } => {
+                self.focus_navigator_kind(pane, kind);
+                self.set_navigator_display(browser, pane, kind, display);
             }
             Hit::SessionScope { pane, scope } => {
-                self.apply(Action::Focus(pane));
+                self.focus_navigator_kind(pane, Navigator::Sessions);
                 let state = self.nav.entry((pane, Navigator::Sessions)).or_default();
                 state.session_scope = scope;
                 state.selected = 0;
                 state.selected_sessions.clear();
             }
             Hit::SessionMultiSelect { pane } => {
-                self.apply(Action::Focus(pane));
+                self.focus_navigator_kind(pane, Navigator::Sessions);
                 let state = self.nav.entry((pane, Navigator::Sessions)).or_default();
                 state.multi_select = !state.multi_select;
                 if !state.multi_select {
@@ -833,9 +914,10 @@ impl Ui {
                     nav.set_display(display);
                 }
             }
-            Hit::NavigatorRow { pane, row } => {
-                self.apply(Action::Focus(pane));
-                if let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned() {
+            Hit::NavigatorRow { pane, kind, row } => {
+                self.focus_navigator_kind(pane, kind);
+                if matches!(self.layout.panes.get(&pane), Some(Pane::Navigator { kind: current }) if *current == kind)
+                {
                     if kind == Navigator::Git {
                         self.git.panes.entry(pane).or_default().selected = row;
                     } else {
@@ -877,7 +959,7 @@ impl Ui {
                 }
             }
             Hit::TextView { group, tab } => {
-                self.apply(Action::Focus(group));
+                self.apply(Action::Select { group, tab });
                 self.input = false;
                 if let Some(point) = self.text_point_for(tab, event.column, event.row) {
                     self.text_selection = Some(TextSelection {
@@ -893,8 +975,9 @@ impl Ui {
                 self.select_or_close_tab(group, tab, Instant::now());
             }
             Hit::Composer(group) => {
-                self.apply(Action::Focus(group));
-                self.input = true;
+                if let Some(tab) = self.review_tab(group, ReviewSlot::Agent) {
+                    self.focus_tab(tab);
+                }
             }
             Hit::SlashRow { group, row } => {
                 self.apply(Action::Focus(group));
@@ -961,6 +1044,15 @@ impl Ui {
         }
     }
 
+    fn focus_navigator_kind(&mut self, pane: Id, kind: Navigator) {
+        self.apply(Action::Focus(pane));
+        self.input = false;
+        if !matches!(self.layout.panes.get(&pane), Some(Pane::Navigator { kind: current }) if *current == kind)
+        {
+            self.set_navigator(kind);
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent, worker: &Worker, browser: &Browser) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -1023,6 +1115,26 @@ impl Ui {
         if let Some(started) = self.chord.take() {
             if chord_is_live(started) {
                 match key.code {
+                    KeyCode::Char('r' | 'R') => {
+                        let group = self.group();
+                        if self.reviewing(group) {
+                            self.chrome.review = None;
+                            self.maximized = false;
+                            self.chrome.zoom_return = None;
+                        } else {
+                            self.activate_control(Control::Review(group));
+                        }
+                        self.notice.clear();
+                    }
+                    KeyCode::Char(c @ ('a' | 'A' | 'd' | 'D' | 't' | 'T')) => {
+                        let slot = match c.to_ascii_lowercase() {
+                            'a' => ReviewSlot::Agent,
+                            'd' => ReviewSlot::Diff,
+                            _ => ReviewSlot::Tests,
+                        };
+                        self.notice.clear();
+                        self.activate_control(Control::Slot(self.group(), slot));
+                    }
                     KeyCode::Char('z') | KeyCode::Char('Z') => {
                         self.toggle_maximize(self.layout.focused);
                         self.notice.clear();
@@ -1147,7 +1259,9 @@ impl Ui {
 
         if is_ctrl_char(&key, 'k') {
             self.chord = Some(Instant::now());
-            self.notice = "Ctrl+K…  Z maximize · S save layout".into();
+            self.notice =
+                "Ctrl+K…  R Review · A Agent · D Diff · T Terminal · Z maximize · S save layout"
+                    .into();
             return;
         }
 
@@ -1188,6 +1302,34 @@ impl Ui {
             }
         }
 
+        let pane = self.layout.focused;
+        if self.chrome.recents == Some(pane)
+            && matches!(
+                self.layout.panes.get(&pane),
+                Some(Pane::Navigator {
+                    kind: Navigator::Sessions
+                })
+            )
+        {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.chrome.recent_index = self.chrome.recent_index.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.chrome.recent_index = (self.chrome.recent_index + 1)
+                        .min(self.chrome.recent.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if let Some(&tab) = self.chrome.recent.get(self.chrome.recent_index) {
+                        self.focus_tab(tab);
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('r') => self.chrome.recents = None,
+                KeyCode::Tab => self.focus_main(),
+                _ => {}
+            }
+            return;
+        }
         if !self.input && key.modifiers.is_empty() {
             if let KeyCode::Char('/') = key.code {
                 self.start_search();
@@ -1230,8 +1372,21 @@ impl Ui {
                 return;
             }
             KeyCode::Tab if !self.input => {
-                if let Err(e) = self.layout.focus_next() {
+                let mut next = self.layout.focus_next();
+                if next.is_ok()
+                    && self.explorer_placement == ExplorerPlacement::Hidden
+                    && self.explorer_pane() == Some(self.layout.focused)
+                {
+                    next = self.layout.focus_next();
+                }
+                if let Err(e) = next {
                     self.notice = e.to_string();
+                } else {
+                    self.maximized = false;
+                    self.chrome.zoom_return = None;
+                    self.chrome.recents = None;
+                    self.layout_generation = self.layout_generation.wrapping_add(1);
+                    self.reconcile_layout_state();
                 }
                 return;
             }
@@ -1270,6 +1425,9 @@ impl Ui {
                 KeyCode::Down | KeyCode::Char('j') => {
                     let n = self.nav.entry((pane, kind)).or_default();
                     n.selected = n.selected.saturating_add(1);
+                }
+                KeyCode::Char('r') if kind == Navigator::Sessions => {
+                    self.activate_control(Control::Recents(pane))
                 }
                 KeyCode::Char('o') if kind == Navigator::Sessions => {
                     self.open_selected_agent_view()
@@ -1603,6 +1761,8 @@ impl Ui {
     }
 
     pub(super) fn configure_active_viewport(&mut self, tab: Id, target: &Target) -> &mut Viewport {
+        // Even Home on a temporarily clamped first row is new reading intent.
+        self.reading.remove(&tab);
         let total = self.line_counts.get(&tab).copied().unwrap_or(0);
         let height = self
             .selectable_views
@@ -1683,6 +1843,7 @@ impl Ui {
         });
         viewport.configure(total, height, allow_overscroll);
         viewport.jump_to(row, SCROLLOFF_ROWS);
+        self.reading.remove(&tab);
     }
 
     pub(super) fn scroll_home(&mut self) {

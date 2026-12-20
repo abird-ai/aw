@@ -318,12 +318,11 @@ impl Ui {
             "explorer-right" => self.set_explorer_placement(ExplorerPlacement::Right),
             "explorer-hide" => self.set_explorer_placement(ExplorerPlacement::Hidden),
             "explorer-show" => {
-                let placement = if self.explorer_placement == ExplorerPlacement::Hidden {
-                    ExplorerPlacement::Left
+                if self.explorer_pane().is_some() {
+                    self.reveal_explorer();
                 } else {
-                    self.explorer_placement
-                };
-                self.set_explorer_placement(placement);
+                    self.set_explorer_placement(ExplorerPlacement::Left);
+                }
             }
             "pin" => {
                 if let Some(t) = self.layout.active(pane) {
@@ -606,9 +605,10 @@ impl Ui {
             return true;
         }
         match &item.target {
-            PaletteTarget::File(_) | PaletteTarget::Window { .. } | PaletteTarget::Terminal(_) => {
-                true
-            }
+            PaletteTarget::Control(_)
+            | PaletteTarget::File(_)
+            | PaletteTarget::Window { .. }
+            | PaletteTarget::Terminal(_) => true,
             PaletteTarget::Session { session, branch } => {
                 self.snapshot.session.as_deref() == Some(session.as_str())
                     && self.snapshot.branch_id.as_deref() == Some(branch.as_str())
@@ -682,6 +682,7 @@ impl Ui {
             return;
         }
         match item.target {
+            PaletteTarget::Control(control) => self.activate_control(control),
             PaletteTarget::Command(command) => {
                 let _ = self.command(command.trim_end(), worker, browser);
             }

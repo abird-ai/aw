@@ -37,7 +37,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
     Frame, Terminal,
 };
 use std::{
@@ -55,11 +55,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod agent_views;
 mod async_work;
+mod chrome;
 mod commands;
 mod files_views;
 mod git_views;
 mod interaction;
 mod render;
+
+use chrome::{Chrome, Control, ReviewSlot, Split};
 
 const KEY_CHORD_TIMEOUT: Duration = Duration::from_millis(1500);
 const LIST_VIEW_ICON: &str = "≡";
@@ -83,6 +86,8 @@ fn relative_age(updated_at_micros: i64) -> String {
 
 const HELP: &str = "The workspace uses familiar VS Code/Helix-style navigation and the same slash-command registry as inline mode.
 
+Ctrl+K then R toggles Review. Ctrl+K then A, D or T focuses Agent, Diff or Terminal. Empty panes lead to Git or the terminal picker; they never launch a command.
+F1 → Review also works from a terminal. Drag a divider or use F1 → Resize. In Sessions, r toggles Recents.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,23 +159,63 @@ struct NavState {
 #[derive(Clone, Debug)]
 enum Hit {
     Pane(Id),
-    NavigatorKind { pane: Id, kind: Navigator },
-    NavigatorDisplay { pane: Id, display: NavDisplay },
-    SessionScope { pane: Id, scope: SessionScope },
-    SessionMultiSelect { pane: Id },
-    GitMode { pane: Id, mode: git::Mode },
-    GitDisplay { pane: Id, display: git::Display },
-    NavigatorRow { pane: Id, row: usize },
-    GroupTab { group: Id, tab: Id },
+    Control(Control),
+    NavigatorKind {
+        pane: Id,
+        kind: Navigator,
+    },
+    NavigatorDisplay {
+        pane: Id,
+        kind: Navigator,
+        display: NavDisplay,
+    },
+    SessionScope {
+        pane: Id,
+        scope: SessionScope,
+    },
+    SessionMultiSelect {
+        pane: Id,
+    },
+    GitMode {
+        pane: Id,
+        mode: git::Mode,
+    },
+    GitDisplay {
+        pane: Id,
+        display: git::Display,
+    },
+    NavigatorRow {
+        pane: Id,
+        kind: Navigator,
+        row: usize,
+    },
+    GroupTab {
+        group: Id,
+        tab: Id,
+    },
     MaximizePane(Id),
     Composer(Id),
-    SlashRow { group: Id, row: usize },
-    Settings { group: Id },
+    SlashRow {
+        group: Id,
+        row: usize,
+    },
+    Settings {
+        group: Id,
+    },
     PaletteCategory(PaletteCategory),
     PaletteRow(usize),
-    TextView { group: Id, tab: Id },
-    AgentSession { session: String },
-    Divider { first: Id, second: Id, axis: Axis },
+    TextView {
+        group: Id,
+        tab: Id,
+    },
+    AgentSession {
+        session: String,
+    },
+    Divider {
+        split: Split,
+        axis: Axis,
+        span: u16,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +226,7 @@ struct HitRegion {
 
 #[derive(Clone, Debug)]
 enum PaletteTarget {
+    Control(Control),
     Command(String),
     Slash(String),
     File(FileKey),
@@ -260,15 +306,19 @@ fn draw_segmented_control<T: Copy + PartialEq>(
     if area.width == 0 || area.height == 0 || items.is_empty() {
         return (Vec::new(), 0);
     }
-    const DIVIDER: &str = " · ";
-    let divider_width = UnicodeWidthStr::width(DIVIDER) as u16;
-    let needed = items
-        .iter()
-        .map(|(_, label)| UnicodeWidthStr::width(*label) as u16)
-        .sum::<u16>()
-        .saturating_add(divider_width.saturating_mul(items.len().saturating_sub(1) as u16));
+    let labels = items.iter().map(|(_, label)| label.width()).sum::<usize>();
+    let gaps = items.len().saturating_sub(1);
+    let divider = if labels + 3 * gaps > usize::from(area.width)
+        && labels + gaps <= usize::from(area.width)
+    {
+        " "
+    } else {
+        " · "
+    };
+    let divider_width = divider.width() as u16;
+    let needed = labels + gaps * usize::from(divider_width);
     let mut hits = Vec::new();
-    if needed <= area.width {
+    if needed <= usize::from(area.width) {
         let mut x = area.x;
         for (index, (value, label)) in items.iter().enumerate() {
             let width = (UnicodeWidthStr::width(*label) as u16)
@@ -295,7 +345,7 @@ fn draw_segmented_control<T: Copy + PartialEq>(
             if index + 1 < items.len() && x < area.x.saturating_add(area.width) {
                 let width = divider_width.min(area.x.saturating_add(area.width).saturating_sub(x));
                 frame.render_widget(
-                    Paragraph::new(Span::styled(DIVIDER, Style::default().fg(inactive_color))),
+                    Paragraph::new(Span::styled(divider, Style::default().fg(inactive_color))),
                     Rect {
                         x,
                         y: area.y,
@@ -392,11 +442,11 @@ fn draw_scroll_indicator(
 
 #[derive(Clone, Copy, Debug)]
 struct ResizeDrag {
-    first: Id,
-    second: Id,
+    split: Split,
     axis: Axis,
-    last: u16,
+    start: u16,
     span: u16,
+    applied: i16,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct TextPoint {
@@ -717,6 +767,7 @@ pub struct Ui {
     shell: PathBuf,
     terminal_pending: bool,
     terminal_scroll: BTreeMap<Id, usize>,
+    terminal_areas: BTreeMap<Id, Rect>,
     rendered: BTreeMap<Id, Rendered>,
     file_revision: u64,
     snapshot: Snapshot,
@@ -743,6 +794,7 @@ pub struct Ui {
     jobs: BTreeMap<u64, Job>,
     ticket: u64,
     scroll: BTreeMap<Id, Viewport>,
+    reading: BTreeMap<Id, render::ReadingPosition>,
     horizontal: BTreeMap<Id, u16>,
     line_counts: BTreeMap<Id, usize>,
     last_group: Id,
@@ -754,6 +806,7 @@ pub struct Ui {
     terminal_return: Option<(Id, Option<Id>)>,
     notice: String,
     maximized: bool,
+    chrome: Chrome,
     explorer_placement: ExplorerPlacement,
     search: Option<SearchState>,
     find: BTreeMap<Id, FindState>,
@@ -841,6 +894,7 @@ impl Ui {
         };
         let (background_tx, background_rx) = tokio::sync::mpsc::channel(64);
         let mut ui = Self {
+            chrome: Chrome::new(&layout),
             layout,
             draft: editor,
             layout_file,
@@ -852,6 +906,7 @@ impl Ui {
             shell: PathBuf::from("/bin/bash"),
             terminal_pending: false,
             terminal_scroll: BTreeMap::new(),
+            terminal_areas: BTreeMap::new(),
             root,
             file_scopes,
             #[cfg(all(feature = "net", feature = "surfaces"))]
@@ -889,6 +944,7 @@ impl Ui {
             jobs: BTreeMap::new(),
             ticket: 0,
             scroll: BTreeMap::new(),
+            reading: BTreeMap::new(),
             horizontal: BTreeMap::new(),
             line_counts: BTreeMap::new(),
             last_group,
@@ -975,7 +1031,27 @@ impl Ui {
         ]
     }
 
+    fn reveal_explorer(&mut self) {
+        if self.explorer_placement == ExplorerPlacement::Hidden {
+            // Hiding never moves the rail; reveal it on its original side.
+            self.explorer_placement = if self.explorer_pane().is_some()
+                && matches!(
+                    self.layout
+                        .ordered_panes()
+                        .first()
+                        .and_then(|id| self.layout.panes.get(id)),
+                    Some(Pane::Group { .. })
+                ) {
+                ExplorerPlacement::Right
+            } else {
+                ExplorerPlacement::Left
+            };
+        }
+    }
+
     fn focus_explorer(&mut self) {
+        self.reveal_explorer();
+        self.chrome.recents = None;
         let owned_navigator = self.owned_navigator();
         if let Some(pane) = owned_navigator.or_else(|| {
             self.layout
@@ -1044,6 +1120,16 @@ impl Ui {
     fn toggle_maximize(&mut self, pane: Id) {
         if self.maximized {
             self.maximized = false;
+            if let Some((tab, editing)) = self.chrome.zoom_return.take() {
+                if self.layout.group_for(tab) == Some(pane) {
+                    self.apply(Action::Select { group: pane, tab });
+                    self.input = editing
+                        && matches!(
+                            self.layout.active(pane).map(|t| &t.target),
+                            Some(Target::Conversation)
+                        );
+                }
+            }
         } else if self.layout.panes.contains_key(&pane) {
             if self.layout.focused != pane {
                 self.input = false;
@@ -1096,9 +1182,9 @@ impl Ui {
                             height: y1 - y0,
                         },
                         Hit::Divider {
-                            first,
-                            second,
+                            split: Split::Layout(first, second),
                             axis: Axis::Columns,
+                            span: a.area.width.saturating_add(b.area.width),
                         },
                     );
                 }
@@ -1118,9 +1204,9 @@ impl Ui {
                             height: 1,
                         },
                         Hit::Divider {
-                            first,
-                            second,
+                            split: Split::Layout(first, second),
                             axis: Axis::Rows,
+                            span: a.area.height.saturating_add(b.area.height),
                         },
                     );
                 }
@@ -1285,7 +1371,7 @@ impl Ui {
             }];
         }
 
-        let mut items = Vec::new();
+        let mut items = self.chrome_choices(parsed.category, query);
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if include(PaletteCategory::Actions) && !query.is_empty() {
             for target in self
@@ -1646,6 +1732,7 @@ impl Ui {
     }
 
     fn reconcile_layout_state(&mut self) {
+        self.chrome.reconcile(&self.layout);
         self.reconcile_file_views();
         self.reconcile_agent_views();
         let groups = self.layout.groups();
@@ -1668,6 +1755,7 @@ impl Ui {
         }
         self.scroll
             .retain(|id, _| self.layout.tabs.contains_key(id));
+        self.reading.retain(|id, _| self.scroll.contains_key(id));
         self.horizontal
             .retain(|id, _| self.layout.tabs.contains_key(id));
         self.line_counts
@@ -1710,8 +1798,32 @@ impl Ui {
     }
 
     fn apply(&mut self, a: Action) {
+        let previous = self.layout.focused;
+        let tab = self.layout.active(previous).map(|t| t.id);
+        let return_to_review = matches!(&a, Action::CloseTab { group, tab: closing }
+            if *group == previous && tab == Some(*closing) && self.chrome.breakout == Some((*group, *closing)));
         match self.layout.apply(a) {
-            Ok(()) => self.layout_generation = self.layout_generation.wrapping_add(1),
+            Ok(()) => {
+                if return_to_review {
+                    if let Some(agent) = self.review_tab(previous, ReviewSlot::Agent) {
+                        self.chrome.review = Some(previous);
+                        let _ = self.layout.apply(Action::Select {
+                            group: previous,
+                            tab: agent,
+                        });
+                    }
+                }
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+                let current = self.layout.active(self.layout.focused);
+                if previous != self.layout.focused || tab != current.map(|t| t.id) {
+                    self.can_submit = false;
+                    self.maximized = false;
+                    self.chrome.zoom_return = None;
+                    if !matches!(current.map(|t| &t.target), Some(Target::Conversation)) {
+                        self.input = false;
+                    }
+                }
+            }
             Err(e) => self.notice = e.to_string(),
         }
         self.reconcile_layout_state();
@@ -1750,15 +1862,6 @@ impl Ui {
         match display {
             git::Display::List => LIST_VIEW_ICON,
             git::Display::Tree => TREE_VIEW_ICON,
-        }
-    }
-
-    fn navigator_color(&self, kind: Navigator) -> Color {
-        let palette = crate::tui::theme::palette_for(&self.ui_config);
-        match kind {
-            Navigator::Sessions => palette.accent,
-            Navigator::Files => palette.success,
-            Navigator::Git => palette.warning,
         }
     }
 
@@ -1923,12 +2026,39 @@ impl Ui {
                     Side::Right
                 };
                 if let Some(pane) = self.explorer_pane() {
-                    if pane != group {
+                    // Showing a folded rail is not a new 50/50 split. Mirror
+                    // the user's ratio when moving a simple rail across.
+                    let rail = match &self.layout.root {
+                        aw_workspace::Node::Split {
+                            axis: Axis::Columns,
+                            first,
+                            second,
+                            ratio,
+                        } if self.layout.panes.len() == 2 => {
+                            if matches!(**first, aw_workspace::Node::Pane { id } if id == pane) {
+                                Some((Side::Left, *ratio))
+                            } else if matches!(**second, aw_workspace::Node::Pane { id } if id == pane)
+                            {
+                                Some((Side::Right, 10_000 - *ratio))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if pane != group && rail.is_none_or(|(current, _)| current != side) {
                         self.apply(Action::MovePane {
                             pane,
                             beside: group,
                             side,
                         });
+                        if let Some((_, width)) = rail {
+                            self.apply(Action::ResizeBetween {
+                                first: pane,
+                                second: group,
+                                delta: width as i16 - 5000,
+                            });
+                        }
                     }
                 } else {
                     self.apply(Action::AddNavigator {
@@ -1957,9 +2087,10 @@ impl Ui {
     }
 
     fn set_navigator(&mut self, kind: Navigator) {
-        if self.explorer_placement == ExplorerPlacement::Hidden {
-            self.set_explorer_placement(ExplorerPlacement::Left);
+        if kind == Navigator::Sessions {
+            self.chrome.recents = None;
         }
+        self.reveal_explorer();
         let pane = if matches!(
             self.layout.panes.get(&self.layout.focused),
             Some(Pane::Navigator { .. })
@@ -2336,7 +2467,7 @@ pub async fn event_loop(
                 if let Some(p)=&mut ui.palette{if let Err(e)=p.paste(&text){ui.notice=e.to_string();}else{let query=p.text().to_owned();ui.sync_palette_file_search(browser,&query);}}
                 else if ui.terminal_paste(&text){}
                 else if ui.input&&matches!(ui.layout.active(ui.layout.focused).map(|t|&t.target),Some(Target::Conversation)){if let Err(e)=ui.draft.insert(&text){ui.notice=e.to_string();}else{ui.composer.reset_after_external_edit();}}
-            },Some(Ok(Event::Mouse(mouse)))=>ui.mouse(mouse,worker,browser),Some(Ok(Event::Resize(..)))=>{ui.can_submit=false;},Some(Ok(_))=>{},Some(Err(e))=>return Err(e.into()),None=>return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"terminal event stream closed")))}dirty=true;},
+            },Some(Ok(Event::Mouse(mouse)))=>ui.mouse(mouse,worker,browser),Some(Ok(Event::Resize(..)))=>{ui.can_submit=false;ui.resize_drag=None;ui.hit_regions.clear();},Some(Ok(_))=>{},Some(Err(e))=>return Err(e.into()),None=>return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"terminal event stream closed")))}dirty=true;},
             changed=watch.changed()=>{if changed.is_err(){return Err(Error::Storage("workspace owner disconnected"));}ui.snapshot=worker.projection.snapshot();ui.expire_agent_views();
                 if ui.snapshot.rejected_revision!=ui.recovery_seen{
                     ui.recovery_seen=ui.snapshot.rejected_revision;
@@ -2873,8 +3004,7 @@ mod render_tests {
         )
         .unwrap();
         let text = ui.conversation_lines(100).join("\n");
-        assert!(text.contains("hello"));
-        assert!(!text.contains("› hello"));
+        assert_eq!(text.matches("› hello").count(), 1);
         assert!(text.contains("VISIBLE ANSWER"));
         assert!(!text.contains("completed turn contained no visible assistant output"));
     }
@@ -2982,7 +3112,7 @@ mod render_tests {
     }
 
     #[test]
-    fn fullscreen_tool_strip_uses_shared_tone_across_the_agent_width() {
+    fn fullscreen_tool_summary_uses_shared_semantic_status_without_a_band() {
         let mut snapshot = projection();
         snapshot.pending_prompt = "run it".into();
         snapshot.live_tools = vec![tool_record(aw_agent_core::ToolStatus::Succeeded, false)];
@@ -3014,15 +3144,18 @@ mod render_tests {
                 (area.x..area.x.saturating_add(area.width))
                     .map(|x| buffer[(x, *y)].symbol())
                     .collect::<String>()
-                    .contains("$ echo hello")
+                    .contains("Ran echo hello · succeeded")
             })
             .expect("tool row");
-        let probe_x = area.x.saturating_add(area.width / 2);
-        assert_eq!(buffer[(probe_x, tool_y)].bg, palette.tool_background);
+        let status_x = (area.x..area.right())
+            .find(|x| buffer[(*x, tool_y)].symbol() == "s")
+            .unwrap();
+        assert_eq!(buffer[(status_x, tool_y)].fg, palette.tool_foreground);
+        assert_eq!(buffer[(area.right() - 1, tool_y)].bg, palette.background);
     }
 
     #[test]
-    fn user_prompt_uses_pi_like_muted_filled_background_without_marker() {
+    fn user_prompt_uses_shared_accent_marker_and_unboxed_text() {
         let mut snapshot = projection();
         snapshot.turns = Arc::new(vec![turn_with_trace(
             "hello",
@@ -3052,15 +3185,15 @@ mod render_tests {
             let row = (0..buffer.area.width)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect::<String>();
-            if row.contains(" hello") {
-                assert!(!row.contains("› hello"));
+            if row.contains("› hello") {
                 saw_prompt = true;
                 let prompt_x = (0..buffer.area.width)
                     .find(|x| buffer[(*x, y)].symbol() == "h")
                     .expect("prompt text cell");
-                assert_eq!(buffer[(prompt_x, y)].bg, palette.user_prompt_background);
-                let filled_x = prompt_x.saturating_add(12).min(buffer.area.width - 1);
-                assert_eq!(buffer[(filled_x, y)].bg, palette.user_prompt_background);
+                assert_eq!(buffer[(prompt_x - 2, y)].fg, palette.accent);
+                assert_eq!(buffer[(prompt_x, y)].fg, palette.user_prompt_foreground);
+                assert!(buffer[(prompt_x, y)].modifier.contains(Modifier::BOLD));
+                assert_eq!(buffer[(prompt_x + 12, y)].bg, palette.background);
                 break;
             }
         }
@@ -3157,7 +3290,7 @@ mod render_tests {
     }
 
     #[test]
-    fn workspace_chrome_is_minimal_and_agent_tab_uses_embedded_shared_header() {
+    fn workspace_chrome_keeps_resource_provenance_in_help_not_in_the_transcript() {
         let mut ui = model();
         ui.snapshot.loaded_resources =
             crate::tui::agent_resources::LoadedResourceSummary::with_system_prompt(
@@ -3203,15 +3336,23 @@ mod render_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
+        assert!(!text.contains("[Context]"));
+        assert!(!text.contains("aw v0.15.0"));
+        assert!(!text.contains("/ commands"));
+        ui.open(Target::Help);
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
         assert!(text.contains("[Context]"));
         assert!(text.contains("system prompt · config · 128 B"));
         assert!(text.contains("instructions · ./AGENTS.md · 42 B"));
-        // Embedded Agent chrome hides empty optional sections, but must keep
-        // admitted instructions and built-in/loaded Context provenance.
         assert!(!text.contains("[Skills]"));
         assert!(!text.contains("none loaded"));
-        assert!(!text.contains("aw v0.15.0"));
-        assert!(!text.contains("/ commands"));
     }
 
     #[test]
@@ -3475,11 +3616,14 @@ mod render_tests {
         let cells = (selected.x..selected.x.saturating_add(selected.width))
             .map(|x| &buffer[(x, selected.y)])
             .collect::<Vec<_>>();
-        assert!(cells.iter().any(|cell| cell.bg == palette.accent));
-        assert!(cells
+        let marker = cells
             .iter()
-            .filter(|cell| cell.bg == palette.accent)
-            .all(|cell| cell.fg == palette.accent_foreground));
+            .position(|cell| cell.symbol() == "▸")
+            .expect("selected slash row");
+        assert_eq!(cells[marker].fg, palette.accent);
+        assert_eq!(cells[marker + 2].symbol(), "/");
+        assert_eq!(cells[marker + 2].fg, palette.accent);
+        assert!(cells[marker + 2].modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -3520,19 +3664,19 @@ mod render_tests {
                     .then_some(region.area)
             })
             .unwrap();
-        assert_eq!(composer.height, 2);
+        assert_eq!(composer.height, 3);
         let buffer = terminal.backend().buffer();
         let row = (composer.x..composer.x.saturating_add(composer.width))
             .map(|x| buffer[(x, composer.y + 1)].symbol())
             .collect::<String>();
-        assert!(row.contains("Ask anything…"));
-        assert!(row.contains("/ for commands"));
+        assert!(row.contains("› Ask anything…"));
+        assert!(row.contains("/ commands"));
         let first_placeholder = (composer.x..composer.x.saturating_add(composer.width))
             .find(|x| buffer[(*x, composer.y + 1)].symbol() == "A")
             .unwrap();
         let placeholder_cell = &buffer[(first_placeholder, composer.y + 1)];
         let palette = crate::tui::theme::palette_for(&ui.ui_config);
-        assert_eq!(placeholder_cell.fg, palette.muted);
+        assert_eq!(placeholder_cell.fg, palette.editor_muted);
         assert!(!placeholder_cell.modifier.contains(Modifier::DIM));
         let all = buffer
             .content
@@ -3557,7 +3701,7 @@ mod render_tests {
             .iter()
             .find_map(|region| matches!(region.hit, Hit::Composer(_)).then_some(region.area))
             .unwrap();
-        assert_eq!(composer.height, 2);
+        assert_eq!(composer.height, 3);
         let buffer = terminal.backend().buffer();
         let row = (composer.x..composer.x.saturating_add(composer.width))
             .map(|x| buffer[(x, composer.y + 1)].symbol())
@@ -3732,7 +3876,7 @@ mod render_tests {
         );
         assert!(
             !text.contains("Thinking"),
-            "live thinking/progress belongs in the composer border, not a transcript row"
+            "live thinking/progress belongs above the editor, not in the transcript"
         );
         assert!(text.contains("tool bash"));
         assert!(text.contains("hidden"));
@@ -4772,7 +4916,7 @@ mod render_tests {
             .insert((explorer, Navigator::Sessions), NavState::default());
         let user_rows = ui.session_rows(explorer);
         assert!(user_rows.iter().any(|row| row.label.contains("User work")));
-        assert!(user_rows.iter().any(|row| row.label.contains("`- feature")));
+        assert!(user_rows.iter().any(|row| row.label.contains("└─ feature")));
         assert!(!user_rows
             .iter()
             .any(|row| row.label.contains("Autonomous run")));
@@ -4801,8 +4945,19 @@ mod render_tests {
             .collect::<String>();
         assert!(text.contains("User"));
         assert!(text.contains("Autonomous"));
-        assert!(text.contains("/tmp"));
+        // The title owns project + branch; Help retains the exact browsing root.
+        let title = (0..120)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect::<String>();
+        assert!(
+            title.contains("aw  /  tmp") && title.contains("◆ main"),
+            "{title}"
+        );
         assert!(!text.contains("cwd /tmp"));
+        assert!(ui
+            .content_lines(&Target::Help, 120)
+            .iter()
+            .any(|line| line.contains("Explicit human browsing root: /tmp")));
     }
 
     #[test]
@@ -5252,7 +5407,7 @@ mod render_tests {
     }
 
     #[test]
-    fn composer_uses_outer_pane_bottom_as_its_bottom_boundary() {
+    fn composer_fills_the_bottom_of_its_pane_with_the_shared_editor_surface() {
         let mut ui = model();
         let group = ui.group();
         let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
@@ -5278,15 +5433,13 @@ mod render_tests {
         let top = (composer.x..composer.x.saturating_add(composer.width))
             .map(|x| buffer[(x, composer.y)].symbol())
             .collect::<String>();
-        assert!(!top.contains("Message"));
-        assert!(
-            top.chars().filter(|c| *c == '─').count()
-                >= usize::from(composer.width.saturating_sub(1))
-        );
-        assert_eq!(
-            composer.height, 2,
-            "fullscreen Agent composer is one editable row plus its top rule"
-        );
+        assert!(top.trim().is_empty());
+        assert_eq!(composer.height, 3, "one editable row plus two padded rows");
+        let palette = crate::tui::theme::palette_for(&ui.ui_config);
+        for y in composer.y..composer.bottom() {
+            assert!((composer.x..composer.right())
+                .all(|x| buffer[(x, y)].bg == palette.editor_background));
+        }
         let edit = (composer.x..composer.x.saturating_add(composer.width))
             .map(|x| buffer[(x, composer.y + 1)].symbol())
             .collect::<String>();
@@ -5409,21 +5562,26 @@ mod render_tests {
     }
 
     #[test]
-    fn explorer_category_hits_share_one_row_when_narrow() {
+    fn focused_explorer_dock_hits_share_one_row_when_narrow() {
         let mut ui = model();
         let explorer = ui.explorer_pane().unwrap();
+        ui.set_navigator(Navigator::Files);
         let mut terminal = Terminal::new(TestBackend::new(80, 28)).unwrap();
         terminal.draw(|f| ui.draw(f)).unwrap();
         let mut hits = ui
             .hit_regions
             .iter()
             .filter_map(|region| match region.hit {
-                Hit::NavigatorKind { pane, kind } if pane == explorer => Some((kind, region.area)),
+                Hit::NavigatorKind { pane, kind }
+                    if pane == explorer && kind != Navigator::Sessions =>
+                {
+                    Some((kind, region.area))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
         hits.sort_by_key(|(_, area)| area.y);
-        assert!(!hits.is_empty());
+        assert_eq!(hits.len(), 2, "Git and Files both stay accessible");
         assert_eq!(
             hits.iter()
                 .map(|(_, area)| area.y)
@@ -5502,7 +5660,10 @@ mod render_tests {
             .find(|region| matches!(region.hit, Hit::MaximizePane(id) if id == group))
             .expect("restore control");
         assert_eq!(control.area.height, 1);
-        assert!(control.area.width <= 2);
+        let label = (control.area.x..control.area.right())
+            .map(|x| terminal.backend().buffer()[(x, control.area.y)].symbol())
+            .collect::<String>();
+        assert_eq!(label, "Restore");
         ui.toggle_maximize(group);
         assert!(!ui.maximized);
         assert_eq!(ui.layout, layout);

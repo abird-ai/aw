@@ -259,14 +259,19 @@ fn profile(scope: &Scope) -> Result<(String, Profile, Cache)> {
     };
     Ok((id.to_owned(), selected, cache))
 }
-pub(crate) fn session_models(settings: &config::Settings, input: Option<&str>) -> Result<()> {
+pub(crate) fn session_models(
+    settings: &config::Settings,
+    input: Option<&str>,
+    feedback: &mut crate::tui::feedback::Feedback,
+) -> Result<()> {
     let cache = Cache::default_user()?.for_connection(&settings.profile_name)?;
     let view = match input {
         None => cache.view(&settings.profile)?,
         Some("refresh") => runtime()?.block_on(cache.refresh(&settings.profile))?,
         _ => return Err(Error::Config("use /models or /models refresh".into())),
     };
-    fmt_models(&settings.profile_name, &view, false)
+    fmt_model_lines(&settings.profile_name, &view, |args| feedback.line(args));
+    Ok(())
 }
 
 fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
@@ -276,9 +281,14 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
             "fetched_at":view.fetched_at, "fresh":view.fresh, "models":view.models
         });
         println!("{}", result);
-        return Ok(());
+    } else {
+        fmt_model_lines(name, view, |args| println!("{args}"));
     }
-    println!(
+    Ok(())
+}
+
+fn fmt_model_lines(name: &str, view: &View, mut line: impl FnMut(std::fmt::Arguments<'_>)) {
+    line(format_args!(
         "{} · {} · {}",
         terminal::safe_text(name),
         terminal::safe_text(&view.provider),
@@ -289,11 +299,15 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
         } else {
             "stale cache (offline)"
         },
-    );
+    ));
     if view.models.is_empty() {
-        println!("no models recorded; run aw model refresh to discover explicitly");
+        line(format_args!(
+            "no models recorded; run aw model refresh to discover explicitly"
+        ));
     } else {
-        println!("reference candidates and discovered metadata are not account permission grants");
+        line(format_args!(
+            "reference candidates and discovered metadata are not account permission grants"
+        ));
     }
     for m in &view.models {
         let context = m
@@ -319,7 +333,7 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
                 PriceOrigin::ProviderReported => "provider-reported price",
             })
             .unwrap_or("unknown price");
-        println!(
+        line(format_args!(
             "{}\tcontext {}\tinput {}\toutput {}\t{}\t{}",
             terminal::safe_text(&m.info.id),
             context,
@@ -332,9 +346,8 @@ fn fmt_models(name: &str, view: &View, json: bool) -> Result<()> {
                 aw::catalog::ModelOrigin::Configured => "configured",
                 aw::catalog::ModelOrigin::ProviderDiscovery => "provider-discovered",
             },
-        );
+        ));
     }
-    Ok(())
 }
 fn print_single(name: &str, profile: &Profile, detail: &ModelDetail, scope: &Scope) -> Result<()> {
     let model = &detail.model;

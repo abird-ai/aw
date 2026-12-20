@@ -45,9 +45,7 @@ fn cells_to_line(cells: &[Cell]) -> Line<'static> {
     for cell in cells {
         if let Some(last) = spans.last_mut() {
             if last.style == cell.style {
-                let mut text = last.content.clone().into_owned();
-                text.push_str(&cell.text);
-                last.content = text.into();
+                last.content.to_mut().push_str(&cell.text);
                 continue;
             }
         }
@@ -129,7 +127,7 @@ fn soft_wrap_cells(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
                 break;
             }
         }
-        if end < cells.len() {
+        if end < cells.len() && !cells[end].text.chars().all(char::is_whitespace) {
             if let Some(space) = last_space.filter(|space| *space > start) {
                 end = space;
             }
@@ -152,16 +150,20 @@ fn soft_wrap_cells(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
     rows
 }
 
-fn wrap_with_prefix(
+pub(super) fn wrap_with_prefix(
     prefix: Vec<Span<'static>>,
     content: Vec<Span<'static>>,
     width: usize,
     preserve_spaces: bool,
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let prefix_cells = cells(prefix);
-    let prefix_width = prefix_cells.iter().map(cell_width).sum::<usize>();
-    let available = width.saturating_sub(prefix_width).max(1);
+    let mut prefix_cells = cells(prefix);
+    let mut prefix_width = prefix_cells.iter().map(cell_width).sum::<usize>();
+    if prefix_width >= width {
+        prefix_cells.clear();
+        prefix_width = 0;
+    }
+    let available = width - prefix_width;
     let content_cells = cells(content);
     let wrapped = if preserve_spaces {
         hard_wrap_cells(&content_cells, available)
@@ -485,7 +487,7 @@ fn render_code_block(
     syntax_enabled: bool,
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let code_style = palette.markdown_code_style();
+    let code_style = palette.code_block_style();
     let language = bounded_language(language);
     let mut out = Vec::new();
 
@@ -504,7 +506,7 @@ fn render_code_block(
     }
 
     let code = source.join("\n");
-    let highlighted = syntax_enabled
+    let highlighted = (syntax_enabled && !palette.plain())
         .then(|| code_source_spans(language, &code, theme_mode))
         .flatten();
     for (index, raw) in source.iter().enumerate() {
@@ -516,7 +518,7 @@ fn render_code_block(
                     .iter()
                     .cloned()
                     .map(|mut span| {
-                        span.style = span.style.bg(palette.tool_neutral_background);
+                        span.style = span.style.bg(palette.editor_background);
                         span
                     })
                     .collect::<Vec<_>>()
@@ -528,7 +530,7 @@ fn render_code_block(
     }
 
     if source.is_empty() {
-        out.push(fill_line(Line::styled("  ", code_style), code_style, width));
+        out.push(Line::styled(" ".repeat(width), code_style));
     }
     out
 }
@@ -781,6 +783,19 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_is_ink_only_and_a_word_that_fits_stays_on_the_row() {
+        let mode = ThemeMode::Dark;
+        let palette = super::super::theme::palette(mode);
+        let lines = render_plain("Use `code` here", palette, mode, 8);
+        assert_eq!(plain_lines(&lines), ["Use code", "here"]);
+        let code = &lines[0].spans[1];
+        assert_eq!(code.style.fg, Some(palette.code));
+        assert_eq!(code.style.bg, None);
+        let tiny = render_plain("- item\n> quote\n```\nx\n```", palette, mode, 2);
+        assert!(tiny.iter().all(|line| line.width() <= 2));
+    }
+
+    #[test]
     fn tiny_width_never_emits_a_wider_indivisible_grapheme() {
         let mode = aw::config::ThemeMode::Dark;
         let palette = super::super::theme::palette(mode);
@@ -832,7 +847,7 @@ mod tests {
         assert!(code
             .spans
             .iter()
-            .all(|span| span.style.bg == Some(palette.tool_neutral_background)));
+            .all(|span| span.style.bg == Some(palette.editor_background)));
         let foregrounds = code
             .spans
             .iter()
@@ -910,7 +925,7 @@ mod tests {
         assert!(code
             .spans
             .iter()
-            .all(|span| span.style.bg == Some(palette.tool_neutral_background)));
+            .all(|span| span.style.bg == Some(palette.editor_background)));
     }
 
     #[test]
@@ -928,6 +943,6 @@ mod tests {
         assert!(code
             .spans
             .iter()
-            .all(|span| span.style.bg == Some(palette.tool_neutral_background)));
+            .all(|span| span.style.bg == Some(palette.editor_background)));
     }
 }

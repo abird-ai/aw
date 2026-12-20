@@ -883,10 +883,12 @@ Remote servers require verified HTTPS; --mcp-auth-env old=ENV_NAME references an
 
 ## Current native mode grammar (Phase 54 foundation + post-Phase59 command hardening)
 
+### Native terminal modes
+
 Application mode and Agent presentation are independent:
 
 ```text
-aw [--ui-mode agent|workspace] [--tui-mode scrollback|inline|fullscreen] [RUN OPTIONS] [PROMPT...]
+aw [--ui-mode agent|workspace] [--tui-mode fullscreen|compat] [RUN OPTIONS] [PROMPT...]
 
 aw workspace                 # open full native Workspace
 aw w                         # alias for aw workspace
@@ -894,18 +896,37 @@ aw workspace open NAME       # explicit named Workspace
 aw workspace list|create|show|archive|writer-* ...
 ```
 
-`--ui-mode` defaults to `agent`. `--tui-mode` applies only to Agent mode and defaults from `[ui].tui_mode`, whose default is `inline`.
+`--ui-mode` defaults to `agent`. The Agent presentation defaults to `[ui].tui_mode`
+(`fullscreen` if absent). An explicit CLI mode overrides that choice at startup.
 
-Agent TUI modes:
+- **Fullscreen** uses the alternate buffer. `PgUp`/`PgDn` or the wheel read the
+  transcript. `End` returns to live output when scrolled up. Resize keeps the
+  reading position and draft. `/` opens completion; `F1` opens the palette.
+  Long command output opens in a transient reader: `/` to find, `n`/`N` to
+  move between matches, `Esc` to close. It is not added to the conversation.
+- **Compat** is line-oriented, without an alternate screen, cursor-position
+  queries or a redrawable transcript. Enter submits, Backspace edits, Ctrl+U
+  or Ctrl+C clears the line and Ctrl+D on an empty line exits. Use `/model`,
+  `/profile`, `/resume ID` or `/tui fullscreen` rather than graphical pickers.
+- `/tui` shows the Agent mode. `/tui fullscreen` and `/tui compat` change it.
+  Saved `inline` and `scrollback` modes and explicit CLI or `/tui` selections
+  still work as legacy modes. They are not auto-migrated or in the Settings cycle.
+- `/workspace` or `/tui workspace` opens [Workspace](WORKSPACE.md) on the same
+  Host. `/minimal` returns to Agent. Minimal builds have no Workspace.
 
-- `scrollback` — append-oriented terminal history with one persistent bounded inline viewport;
-- `inline` — aw owns/redraws the visible primary screen; no alternate screen;
-- `fullscreen` — same Agent renderer on the alternate screen.
+On a clean final exit after a foreground prompt, `AW_TUI_RETURN` controls what
+is appended to the invoking shell:
 
-Workspace is a distinct multi-pane fullscreen application, not `TuiMode::Fullscreen`. Interactive presentation switching is now one typed command: `/tui scrollback|inline|fullscreen|workspace`. `/tui` with no value reports the current Agent presentation plus that usage. `/workspace` remains the direct shortcut for `/tui workspace`. The old standalone `/scrollback`, `/inline`, `/fullscreen`, and `/agent` slash commands are no longer registered. Inside Workspace, `/minimal` is the one return-to-Agent command and preserves the configured Agent `tui_mode` instead of changing it. The persisted `[ui].tui_mode` remains only the three Agent physical presentations; `workspace` is a `TuiTarget` application destination, not a fourth persisted Agent renderer mode.
+- `summary` (local default): outcome, optionally a whole short answer and an
+  exact resume command if available and it fits. At most four rows at exit
+  width. No extra inference. Compat doesn't repeat its answer. Custom state
+  or configuration paths suppress the suggested command.
+- `status` (default with `SSH_CONNECTION`): no answer or Session identifiers.
+- `silent`: nothing. Use for private work. Short answers can contain sensitive
+  information; summary filtering is not a redaction guarantee.
 
-The minimal build accepts `--ui-mode=agent` and all three Agent TUI modes; `--ui-mode=workspace` fails explicitly because that build omits the Workspace application.
-
+Opening and closing without a prompt, switching views, resizing and unwinding
+an error do not produce a receipt. Print, JSONL and RPC output are separate.
 
 ## Phase 61 / 66 skill registry and portable bundles
 
@@ -947,15 +968,15 @@ The provider-bound system envelope contains the selected **skill name and conten
 
 ## Phase 55 terminal exit semantics
 
-Interactive Agent input uses a real bounded idle double-Ctrl+C contract in all three Agent TUI modes. With an idle/empty editor, the first Ctrl+C arms a one-second quit window and shows `Ctrl+C again to quit`; the second press inside that window exits cleanly through the typed run-loop outcome. A delayed second press re-arms instead of exiting. Ctrl+C while a model/tool turn is live remains cooperative cancellation, and embedded Workspace terminal Ctrl+C remains owned by the child PTY.
+Fullscreen and the legacy interactive Agent modes use a bounded idle double-Ctrl+C contract. With an idle/empty editor, the first Ctrl+C arms a one-second quit window and shows `Ctrl+C again to quit`; the second press inside that window exits cleanly through the typed run-loop outcome. A delayed second press re-arms instead of exiting. Ctrl+C while a model/tool turn is live remains cooperative cancellation, and embedded Workspace terminal Ctrl+C remains owned by the child PTY.
 
 `/quit`, double Ctrl+C, normal errors, Rust panic unwinding and catchable Unix SIGHUP/SIGTERM/SIGQUIT all use the shared native terminal restore seam. This restores raw mode/cursor/paste/mouse/alternate-screen state best-effort before returning control. SIGKILL/power-loss restoration is not claimable.
 
 Workspace keeps Alt+1..9 positional selection but no longer renders numbered tab/navigator prefixes or an `Explorer` pane title.
 
-## Phase 57 Agent flow and Scrollback exit
+## Legacy Agent flow and Scrollback exit
 
-`--tui-mode=inline` and `--tui-mode=scrollback` now use natural vertical flow: short Agent content is followed immediately by status/transient rows and the composer, with unused terminal rows below; after content fills the terminal the composer remains bottom-pinned while history scrolls above. Fullscreen retains full-screen ownership. Default status lives above the composer; custom BelowComposer rows remain opt-in.
+`--tui-mode=inline` and `--tui-mode=scrollback` now use natural vertical flow: short Agent content is followed immediately by status/transient rows and the composer, with unused terminal rows below; after content fills the terminal the composer remains bottom-pinned while history scrolls above. Fullscreen retains full-screen ownership. The stock Agent status row is below the composer; custom layouts remain configurable.
 
 In Scrollback mode `/quit` is committed visibly before the transient inline viewport is collapsed, so the invoking shell resumes immediately after aw's final committed line. Idle double Ctrl+C still exits without inventing a prompt. All terminal-mode restoration continues through the shared Phase-55 terminal lifecycle.
 
