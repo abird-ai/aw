@@ -385,6 +385,8 @@ struct SettingsView {
 #[serde(deny_unknown_fields)]
 struct SettingsProfileCommand {
     name: String,
+    #[serde(default)]
+    create_only: bool,
     kind: config::ProviderKind,
     base_url: String,
     default_model: Option<String>,
@@ -2377,22 +2379,18 @@ fn publish_local_file_config(
     )
     .map_err(api_error)?;
     settings.file_config = committed;
-    settings.profiles = config::builtins();
-    settings
-        .profiles
-        .extend(settings.file_config.profiles.clone());
+    settings.profiles = settings.file_config.connections();
     Ok(())
 }
 
 fn settings_projection(settings: &LocalSettingsState) -> SettingsView {
-    let builtins = config::builtins();
     let mut profiles = settings
         .profiles
         .iter()
         .map(|(name, profile)| SettingsProfileView {
             name: name.clone(),
             profile: profile.clone(),
-            builtin: builtins.contains_key(name)
+            builtin: config::Preset::named(name).is_some()
                 && !settings.file_config.profiles.contains_key(name),
             is_default: settings.file_config.default_profile.as_deref() == Some(name.as_str()),
         })
@@ -2539,9 +2537,7 @@ async fn settings_chatgpt_start(State(app): State<AppState>) -> ApiResult<Json<s
             })
             .map_err(api_error)?;
             settings.file_config = committed;
-            let configured_profiles = settings.file_config.profiles.clone();
-            settings.profiles = config::builtins();
-            settings.profiles.extend(configured_profiles);
+            settings.profiles = settings.file_config.connections();
             let referenced_connectors = settings
                 .file_config
                 .profiles
@@ -2971,22 +2967,27 @@ async fn settings_profile(
     let _admission = app.0.session.admission.lock().await;
     settings_idle(&app)?;
     let name = command.name.clone();
-    {
-        let settings = local_settings_guard(&app)?;
-        if settings
-            .file_config
-            .profiles
-            .get(&name)
-            .is_some_and(|profile| profile.oauth_connector.is_some())
-        {
+    let (idle_timeout, profile) = {
+        let mut settings = local_settings_guard(&app)?;
+        let existing = settings.file_config.profiles.get(&name);
+        if command.create_only && existing.is_some() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "A saved profile already uses that name. Choose another name.",
+            ));
+        }
+        if existing.is_some_and(|profile| profile.oauth_connector.is_some()) {
             return Err(ApiError(
                 StatusCode::CONFLICT,
                 "OAuth-backed ChatGPT profiles must be managed through ChatGPT account controls",
             ));
         }
-    }
-    let (idle_timeout, profile) = {
-        let mut settings = local_settings_guard(&app)?;
+        let (token_field, include_usage) = settings
+            .profiles
+            .get(&name)
+            .filter(|p| p.kind == command.kind && p.base_url == command.base_url)
+            .map(|p| (p.token_field, p.include_usage))
+            .unwrap_or_else(|| config::Preset::wire_defaults(command.kind, &command.base_url));
         let (next, profile) = config::apply_profile_update(
             &settings.file_config,
             config::ProfileUpdate {
@@ -2999,8 +3000,8 @@ async fn settings_profile(
                 oauth_connector: None,
                 oauth_host_id: None,
                 allow_insecure_http: command.allow_insecure_http,
-                token_field: config::TokenField::MaxTokens,
-                include_usage: false,
+                token_field,
+                include_usage,
                 make_default: command.make_default,
             },
         )
@@ -4950,6 +4951,19 @@ mod tests {
         let body = to_bytes(settings.into_body(), 1024 * 1024).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["local_single_user"], true);
+        let profiles = value["profiles"].as_array().unwrap();
+        let preset = |name: &str| {
+            profiles
+                .iter()
+                .find(|p| p["name"] == name && p["builtin"] == true)
+                .unwrap()
+        };
+        assert_eq!(
+            preset("ollama-cloud")["profile"]["api_key_env"],
+            "OLLAMA_API_KEY"
+        );
+        assert!(preset("ollama")["profile"]["api_key_env"].is_null());
+        assert_eq!(preset("zerogravity")["profile"]["kind"], "openai-text");
 
         let pair = router
             .oneshot(request(
@@ -5159,6 +5173,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let duplicate = router.clone().oneshot(request(
+            "POST","/api/settings/profile",
+            serde_json::json!({"name":"local-test","kind":"ollama","base_url":"http://127.0.0.1:11435",
+                "default_model":"other-model","create_only":true}),None,
+        )).await.unwrap();
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
         let session = router
             .oneshot(request(
                 "GET",
@@ -7075,7 +7095,8 @@ mod tests {
         assert!(app.contains("FilesNavigator"));
         assert!(app.contains("ChatGPT subscription"));
         assert!(app.contains("openai-responses"));
-        assert!(app.contains("Ollama Cloud"));
+        assert!(app.contains("Saved profiles & provider presets"));
+        assert!(app.contains("Add another connection"));
         assert!(app.contains("Presentation"));
         assert!(app.contains("Status rows"));
         assert!(app.contains("status_lines"));

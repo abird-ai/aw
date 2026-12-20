@@ -1328,6 +1328,7 @@ function Settings(props) {
   });
   const [state, setState] = createSignal(null);
   const [selected, setSelected] = createSignal("");
+  let connectionName;
   const [draft, setDraft] = createSignal({
     name: "",
     kind: "ollama",
@@ -1456,23 +1457,34 @@ function Settings(props) {
       models: (p.models || []).join("\n"),
       api_key_env: p.api_key_env || "",
       allow_insecure_http: Boolean(p.allow_insecure_http),
-      make_default: Boolean(entry.is_default),
+      make_default: Boolean(entry.is_default || (entry.builtin && !value.default_profile)),
     });
   }
 
-  function preset(kind) {
-    if (kind === "ollama-cloud") {
-      setDraft({ name: "ollama-cloud", kind: "ollama", base_url: "https://ollama.com", default_model: "", models: "", api_key_env: "OLLAMA_API_KEY", allow_insecure_http: false, make_default: true });
-    }
-    if (kind === "local") {
-      setDraft({ name: "ollama", kind: "ollama", base_url: "http://127.0.0.1:11434", default_model: "", models: "", api_key_env: "", allow_insecure_http: false, make_default: true });
-    }
-    if (kind === "chat") {
-      setDraft({ name: "openai-compatible", kind: "openai", base_url: "https://api.openai.com/v1", default_model: "", models: "", api_key_env: "OPENAI_API_KEY", allow_insecure_http: false, make_default: true });
-    }
-    if (kind === "responses") {
-      setDraft({ name: "responses-compatible", kind: "openai-responses", base_url: "https://api.openai.com/v1", default_model: "", models: "", api_key_env: "OPENAI_API_KEY", allow_insecure_http: false, make_default: true });
-    }
+  function changeDestination(kind, base_url) {
+    setDraft({
+      ...draft(), kind, base_url, api_key_env: "", allow_insecure_http: false,
+      default_model: "", models: "",
+    });
+  }
+
+  function anotherConnection() {
+    // Reuse only the API and address. Models and credentials need a fresh choice.
+    const { name, kind, base_url } = draft();
+    const taken = new Set(state().profiles.map(profile => profile.name));
+    let suffix = 2;
+    while (taken.has(name + "-" + suffix)) suffix++;
+    customProfile(kind, name + "-" + suffix, base_url);
+    connectionName?.select();
+  }
+
+  function customProfile(kind, name, base_url = "") {
+    setSelected("");
+    setError("");
+    setDraft({
+      name, kind, base_url, default_model: "", models: "", api_key_env: "",
+      allow_insecure_http: false, make_default: !state()?.default_profile,
+    });
   }
 
   async function save(event) {
@@ -1481,6 +1493,7 @@ function Settings(props) {
     try {
       const body = {
         ...draft(),
+        create_only: selected() !== draft().name || Boolean(selectedProfile()?.builtin),
         default_model: draft().default_model.trim() || null,
         models: draft().models.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
         api_key_env: draft().api_key_env.trim() || null,
@@ -1642,15 +1655,15 @@ function Settings(props) {
               <strong>ChatGPT subscription</strong>
               <span>Continue with ChatGPT using the supported OAuth + Responses flow. Tokens stay in local SecretStore.</span>
             </button>
-            <button class="provider-card" onClick={() => preset("ollama-cloud")}>
-              <strong>Ollama Cloud</strong>
-              <span>Guided native Ollama endpoint with an environment-reference credential.</span>
+            <button class="provider-card" onClick={() => customProfile("azure", "azure")}>
+              <strong>Azure OpenAI</strong>
+              <span>Use a resource origin and a deployment name.</span>
             </button>
-            <button class="provider-card" onClick={() => preset("chat")}>
+            <button class="provider-card" onClick={() => customProfile("openai", "openai-compatible")}>
               <strong>Chat Completions compatible</strong>
               <span>Custom endpoint using the OpenAI-compatible streaming chat wire format.</span>
             </button>
-            <button class="provider-card" onClick={() => preset("responses")}>
+            <button class="provider-card" onClick={() => customProfile("openai-responses", "responses-compatible")}>
               <strong>Responses API compatible</strong>
               <span>Custom endpoint using the streaming OpenAI Responses wire format.</span>
             </button>
@@ -1686,18 +1699,24 @@ function Settings(props) {
             </div>
           </Show>
 
-          <div class="profile-list">
-            <For each={state()?.profiles || []}>
-              {profile => (
-                <button
-                  class={"profile-chip " + (selected() === profile.name ? "active" : "")}
-                  onClick={() => { setSelected(profile.name); fill(profile.name); }}
-                >
-                  {profile.name}{profile.is_default ? " · default" : ""}
-                </button>
-              )}
-            </For>
-          </div>
+          <label class="field profile-list">
+            <span>Saved profiles & provider presets</span>
+            <select value={selected()} onChange={event => {
+              const name = event.currentTarget.value;
+              setSelected(name);
+              setError("");
+              fill(name);
+            }}>
+              <option value="" disabled>New profile</option>
+              <For each={[false, true]}>{builtin => (
+                <optgroup label={builtin ? "Provider presets" : "Saved profiles"}>
+                  <For each={state()?.profiles?.filter(p => p.builtin === builtin) || []}>
+                    {p => <option value={p.name}>{p.name}{p.builtin && p.profile.kind === "openai-text" ? " · text only" : ""}{p.is_default ? " · default" : ""}</option>}
+                  </For>
+                </optgroup>
+              )}</For>
+            </select>
+          </label>
 
           <Show
             when={!oauthSelected()}
@@ -1716,35 +1735,49 @@ function Settings(props) {
               </div>
             }
           >
-            <form onSubmit={save}>
+            <form aria-label="Provider connection" onSubmit={save}>
+              <Show when={selectedProfile()}>
+                <div class="row">
+                  <button class="quiet" type="button" onClick={anotherConnection}>Add another connection</button>
+                  <span class="settings-note">Reuse the API and address with a separate name, models and key.</span>
+                </div>
+              </Show>
               <div class="settings-grid">
                 <label class="field">
                   <span>Profile name</span>
-                  <input value={draft().name} onInput={event => setDraft({ ...draft(), name: event.currentTarget.value })} />
+                  <input ref={connectionName} required maxlength="128" value={draft().name} onInput={event => setDraft({ ...draft(), name: event.currentTarget.value })} />
                 </label>
                 <label class="field">
-                  <span>Provider</span>
-                  <select value={draft().kind} onChange={event => setDraft({ ...draft(), kind: event.currentTarget.value })}>
+                  <span>API</span>
+                  <select value={draft().kind} onChange={event => changeDestination(event.currentTarget.value, "")}>
                     <option value="ollama">Ollama</option>
+                    <option value="anthropic">Anthropic Messages</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="azure">Azure OpenAI</option>
                     <option value="openai">Chat Completions</option>
+                    <option value="openai-text">Chat Completions · deterministic text only</option>
                     <option value="openai-responses">Responses API</option>
                   </select>
                 </label>
                 <label class="field settings-wide">
-                  <span>Base URL</span>
-                  <input value={draft().base_url} onInput={event => setDraft({ ...draft(), base_url: event.currentTarget.value })} />
+                  <span>{draft().kind === "azure" ? "Resource origin" : "Base URL"}</span>
+                  <input type="url" required value={draft().base_url} onInput={event => changeDestination(draft().kind, event.currentTarget.value)}
+                    placeholder={draft().kind === "azure" ? "https://RESOURCE.openai.azure.com" : "API base URL"} />
+                  <Show when={draft().kind === "ollama" || draft().kind.startsWith("openai")}>
+                    <small class="settings-note">{draft().kind === "ollama" ? "Use the server root, without /api/chat." : "Use the inference API prefix, including /v1 when required."}</small>
+                  </Show>
                 </label>
                 <label class="field settings-wide">
-                  <span>Default model</span>
-                  <input value={draft().default_model} onInput={event => setDraft({ ...draft(), default_model: event.currentTarget.value })} placeholder="Explicit model ID" />
+                  <span>{draft().kind === "azure" ? "Deployment name" : "Default model"}</span>
+                  <input required={draft().make_default || state()?.default_profile === draft().name} value={draft().default_model} onInput={event => setDraft({ ...draft(), default_model: event.currentTarget.value })} placeholder={draft().kind === "azure" ? "Deployment name" : "Explicit model ID"} />
                 </label>
                 <label class="field settings-wide">
-                  <span>Additional models · one per line</span>
+                  <span>Additional {draft().kind === "azure" ? "deployments" : "models"} · one per line</span>
                   <textarea rows="3" value={draft().models} onInput={event => setDraft({ ...draft(), models: event.currentTarget.value })} />
                 </label>
                 <label class="field settings-wide">
                   <span>API-key environment variable</span>
-                  <input value={draft().api_key_env} onInput={event => setDraft({ ...draft(), api_key_env: event.currentTarget.value })} placeholder="Secret value is never saved here" />
+                  <input autocapitalize="none" spellcheck={false} value={draft().api_key_env} onInput={event => setDraft({ ...draft(), api_key_env: event.currentTarget.value })} placeholder="Secret value is never saved here" />
                 </label>
               </div>
               <div class="row">

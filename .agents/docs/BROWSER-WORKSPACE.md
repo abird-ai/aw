@@ -77,6 +77,22 @@ Files/Git reads, a 4 MiB reply limit and an 8 MiB Files/Git snapshot cache bound
 work and retention. Hidden views retain editor state; closed or denied editors explicitly
 scrub it before destruction.
 
+## Choose a provider
+
+In `aw web`, open **Settings → Saved profiles & provider presets**. Choose
+the API and region and enter the model ID. If a key is needed, enter only
+its environment-variable **name**. The key must be available to the owner
+process; do not paste it into the browser.
+Changing the API or base URL clears the key reference, model choices and
+non-loopback HTTP permission. Editing the same connection keeps file-only
+settings such as custom CA and token limits. Azure OpenAI uses a resource
+origin and deployment name. [Profiles and limits](../../crates/aw-providers/README.md#choose-a-provider).
+
+For a second server or account, select a profile and click **Add another connection**.
+Only the API and address carry over. Give it a distinct name, confirm the
+inference URL and choose its model and optional key reference. Leave the
+default unchecked to keep your current selection. See [runtime URLs and limits](../../crates/aw-providers/README.md#connect-local-runtimes).
+
 ## Recover a prompt, steer it, queue a follow-up or stop its run
 
 For ordinary private prompts the composer saves one opaque request UUID in tab storage before sending. If acceptance is uncertain, **Check receipt** looks up the original under the current actor's access to its Session. A settled receipt can open its original Session and branch from a different active Agent. Opening the original is explicit. A lookup does not run the model.
