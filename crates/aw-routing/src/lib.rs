@@ -173,11 +173,17 @@ pub fn validate_strategy(strategy: &RoutingStrategyDefinition) -> Result<()> {
     Ok(())
 }
 
-pub fn strategy_sha256(strategy: &RoutingStrategyDefinition) -> Result<String> {
+/// Compact strategy JSON and the SHA-256 of those exact bytes.
+pub fn strategy_json_with_digest(strategy: &RoutingStrategyDefinition) -> Result<(String, String)> {
     validate_strategy(strategy)?;
-    let encoded = serde_json::to_vec(strategy)
+    let json = serde_json::to_string(strategy)
         .map_err(|_| RoutingError::Strategy("strategy encoding failed"))?;
-    Ok(format!("{:x}", Sha256::digest(encoded)))
+    let digest = format!("{:x}", Sha256::digest(json.as_bytes()));
+    Ok((json, digest))
+}
+
+pub fn strategy_sha256(strategy: &RoutingStrategyDefinition) -> Result<String> {
+    strategy_json_with_digest(strategy).map(|(_, digest)| digest)
 }
 
 pub fn candidate_options(
@@ -353,7 +359,11 @@ mod tests {
         let a = routed(RoutingMode::RouteOnce);
         let mut b = a.clone();
         b.mode = RoutingMode::RouteEachPrompt;
-        assert_ne!(strategy_sha256(&a).unwrap(), strategy_sha256(&b).unwrap());
+        let (json, digest) = strategy_json_with_digest(&a).unwrap();
+        let bytes = serde_json::to_vec(&a).unwrap();
+        assert_eq!(json.as_bytes(), bytes);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(bytes)));
+        assert_ne!(digest, strategy_sha256(&b).unwrap());
     }
 
     #[test]

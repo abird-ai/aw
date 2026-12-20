@@ -5,7 +5,7 @@ use aw_agent_core::{
     RoutingInput, RoutingJournal, RoutingResult,
 };
 use aw_routing::{
-    strategy_sha256, target as strategy_target, validate_strategy, RoutingMode,
+    strategy_json_with_digest, target as strategy_target, validate_strategy, RoutingMode,
     RoutingStrategyDefinition,
 };
 use rusqlite::{OptionalExtension, Transaction};
@@ -213,60 +213,46 @@ fn digest(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn strategy_row(
-    c: &Connection,
-    selector: &str,
-    revision: Option<&str>,
-) -> Result<RoutingStrategyRevisionInfo> {
-    let row: Option<(String, String, i64, String, String, String, String, i64)> = if let Some(
-        revision,
-    ) = revision
-    {
-        db(c.query_row(
-                "SELECT s.id,r.revision_id,r.revision_no,s.name,s.owner_user_id,r.definition_sha256,r.definition_json,r.created_at
-                 FROM routing_strategies s JOIN routing_strategy_revisions r ON r.strategy_id=s.id
-                 WHERE (s.id=?1 OR s.name=?1) AND (r.revision_id=?2 OR CAST(r.revision_no AS TEXT)=?2)
-                   AND s.status='active'",
-                params![selector, revision],
-                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
-            ).optional())?
-    } else {
-        db(c.query_row(
-                "SELECT s.id,r.revision_id,r.revision_no,s.name,s.owner_user_id,r.definition_sha256,r.definition_json,r.created_at
-                 FROM routing_strategies s JOIN routing_strategy_revisions r ON r.strategy_id=s.id
-                 WHERE (s.id=?1 OR s.name=?1) AND s.status='active'
-                 ORDER BY r.revision_no DESC LIMIT 1",
-                [selector],
-                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
-            ).optional())?
-    };
-    let Some((
-        strategy_id,
-        revision_id,
-        revision_no,
-        name,
-        owner_user_id,
-        digest,
-        body,
-        created_at,
-    )) = row
-    else {
-        return Err(Error::Denied(
-            "routing strategy unavailable or not permitted",
-        ));
-    };
-    let definition: RoutingStrategyDefinition = decode(&body)?;
+fn decode_strategy(row: &rusqlite::Row<'_>) -> Result<RoutingStrategyRevisionInfo> {
+    // The list's left join must not silently omit a strategy with no revision.
+    let revision_id = db(row.get::<_, Option<String>>(1))?.ok_or(Error::Denied(
+        "routing strategy unavailable or not permitted",
+    ))?;
+    let body = db(row.get_ref(6))?
+        .as_str()
+        .map_err(|_| Error::Storage("invalid routing strategy definition"))?;
+    let definition = decode(body)?;
     routing_error(validate_strategy(&definition))?;
     Ok(RoutingStrategyRevisionInfo {
-        strategy_id,
+        strategy_id: db(row.get(0))?,
         revision_id,
-        revision_no: revision_no as u64,
-        name,
-        owner_user_id,
-        definition_sha256: digest,
+        revision_no: db(row.get(2))?,
+        name: db(row.get(3))?,
+        owner_user_id: db(row.get(4))?,
+        definition_sha256: db(row.get(5))?,
         definition,
-        created_at,
+        created_at: db(row.get(7))?,
     })
+}
+
+fn strategy_row(
+    c: &Connection,
+    strategy_id: &str,
+    revision: Option<&str>,
+) -> Result<RoutingStrategyRevisionInfo> {
+    let mut query = db(c.prepare_cached(
+        "SELECT s.id,r.revision_id,r.revision_no,s.name,s.owner_user_id,
+                r.definition_sha256,r.definition_json,r.created_at
+         FROM routing_strategies s JOIN routing_strategy_revisions r ON r.strategy_id=s.id
+         WHERE s.id=?1 AND s.status='active'
+           AND (?2 IS NULL OR r.revision_id=?2 OR CAST(r.revision_no AS TEXT)=?2)
+         ORDER BY r.revision_no DESC LIMIT 1",
+    ))?;
+    let mut rows = db(query.query(params![strategy_id, revision]))?;
+    let row = db(rows.next())?.ok_or(Error::Denied(
+        "routing strategy unavailable or not permitted",
+    ))?;
+    decode_strategy(row)
 }
 
 pub(crate) fn routing_target_destination_fingerprint(
@@ -283,40 +269,15 @@ pub(crate) fn strategy_revision_row(
     c: &Connection,
     revision_id: &str,
 ) -> Result<RoutingStrategyRevisionInfo> {
-    let row: Option<(String, String, i64, String, String, String, String, i64)> = db(c
-        .query_row(
-            "SELECT s.id,r.revision_id,r.revision_no,s.name,s.owner_user_id,r.definition_sha256,r.definition_json,r.created_at
-             FROM routing_strategies s JOIN routing_strategy_revisions r ON r.strategy_id=s.id
-             WHERE r.revision_id=?1 AND s.status='active'",
-            [revision_id],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
-        )
-        .optional())?;
-    let Some((
-        strategy_id,
-        revision_id,
-        revision_no,
-        name,
-        owner_user_id,
-        digest,
-        body,
-        created_at,
-    )) = row
-    else {
-        return Err(Error::Denied("routing strategy revision unavailable"));
-    };
-    let definition: RoutingStrategyDefinition = decode(&body)?;
-    routing_error(validate_strategy(&definition))?;
-    Ok(RoutingStrategyRevisionInfo {
-        strategy_id,
-        revision_id,
-        revision_no: revision_no as u64,
-        name,
-        owner_user_id,
-        definition_sha256: digest,
-        definition,
-        created_at,
-    })
+    let mut query = db(c.prepare_cached(
+        "SELECT s.id,r.revision_id,r.revision_no,s.name,s.owner_user_id,
+                r.definition_sha256,r.definition_json,r.created_at
+         FROM routing_strategies s JOIN routing_strategy_revisions r ON r.strategy_id=s.id
+         WHERE r.revision_id=?1 AND s.status='active'",
+    ))?;
+    let mut rows = db(query.query([revision_id]))?;
+    let row = db(rows.next())?.ok_or(Error::Denied("routing strategy revision unavailable"))?;
+    decode_strategy(row)
 }
 
 fn strategy_row_owned(
@@ -341,28 +302,33 @@ fn strategy_row_owned(
     )
 }
 
-fn binding_row(c: &Connection, id: &str) -> Result<RoutingBindingInfo> {
-    let row: Option<(String, String, String, Option<String>, Option<String>, String, i64, String)> = db(c
-        .query_row(
-            "SELECT strategy_id,revision_id,scope_kind,scope_user_id,scope_session_id,role,revision,status FROM routing_bindings WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)),
-        )
-        .optional())?;
-    let Some((strategy_id, revision_id, scope, user, session, role, revision, status)) = row else {
-        return Err(Error::Denied("routing binding unavailable"));
-    };
+fn decode_binding(row: &rusqlite::Row<'_>) -> Result<RoutingBindingInfo> {
+    let scope = db(row.get_ref(3))?
+        .as_str()
+        .map_err(|_| Error::Storage("invalid routing binding scope"))?;
     Ok(RoutingBindingInfo {
-        id: id.into(),
-        strategy_id,
-        revision_id,
-        scope: scope_from(&scope)?,
-        scope_user_id: user,
-        scope_session_id: session,
-        role,
-        revision: revision as u64,
-        status,
+        id: db(row.get(0))?,
+        strategy_id: db(row.get(1))?,
+        revision_id: db(row.get(2))?,
+        scope: scope_from(scope)?,
+        scope_user_id: db(row.get(4))?,
+        scope_session_id: db(row.get(5))?,
+        role: db(row.get(6))?,
+        revision: db(row.get(7))?,
+        status: db(row.get(8))?,
     })
+}
+
+fn write_binding(
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
+    conflict: &'static str,
+) -> Result<RoutingBindingInfo> {
+    let mut query = db(tx.prepare_cached(sql))?;
+    let mut rows = db(query.query(params))?;
+    let row = db(rows.next())?.ok_or(Error::Conflict(conflict))?;
+    decode_binding(row)
 }
 
 pub(crate) fn operation_row(c: &Connection, id: &str) -> Result<RoutingOperationInfo> {
@@ -822,7 +788,7 @@ impl SessionStore {
         actor: &PrincipalId,
         definition: RoutingStrategyDefinition,
     ) -> Result<RoutingStrategyRevisionInfo> {
-        routing_error(validate_strategy(&definition))?;
+        let (body, digest) = routing_error(strategy_json_with_digest(&definition))?;
         if definition
             .candidates
             .iter()
@@ -833,67 +799,70 @@ impl SessionStore {
                 "routing strategies must pin each configured destination before persistence".into(),
             ));
         }
-        let digest = routing_error(strategy_sha256(&definition))?;
-        let body = json(&definition)?;
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let user = ensure_user_for_principal(&tx, actor)?;
-        let existing: Option<String> = db(tx
+        let existing: Option<(String, Option<String>)> = db(tx
             .query_row(
-                "SELECT id FROM routing_strategies WHERE owner_user_id=?1 AND name=?2 AND status='active'",
-                params![user, definition.name],
-                |r| r.get(0),
+                "SELECT s.id,r.revision_id FROM routing_strategies s
+                 LEFT JOIN routing_strategy_revisions r
+                   ON r.strategy_id=s.id AND r.definition_sha256=?3
+                 WHERE s.owner_user_id=?1 AND s.name=?2 AND s.status='active'",
+                params![user, definition.name, digest],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional())?;
-        let strategy_id = if let Some(id) = existing {
-            id
-        } else {
-            let count: i64 =
-                db(tx.query_row("SELECT count(*) FROM routing_strategies", [], |r| r.get(0)))?;
-            if count >= MAX_ROUTING_STRATEGIES {
-                return Err(Error::Limit("routing strategy limit reached"));
+        let (strategy_id, revision_no) = match existing {
+            Some((_, Some(revision_id))) => {
+                let original = strategy_revision_row(&tx, &revision_id)?;
+                db(tx.commit())?;
+                return Ok(original);
             }
-            let id = id("route")?;
-            db(tx.execute(
-                "INSERT INTO routing_strategies(id,owner_user_id,name,status,created_at) VALUES(?1,?2,?3,'active',?4)",
-                params![id,user,definition.name,now()],
-            ))?;
-            id
+            Some((strategy_id, None)) => {
+                let (count, next): (i64, u64) = db(tx.query_row(
+                    "SELECT count(*),coalesce(max(revision_no),0)+1
+                     FROM routing_strategy_revisions WHERE strategy_id=?1",
+                    [&strategy_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ))?;
+                if count >= MAX_ROUTING_REVISIONS {
+                    return Err(Error::Limit("routing strategy revision limit reached"));
+                }
+                (strategy_id, next)
+            }
+            None => {
+                let count: i64 =
+                    db(tx.query_row("SELECT count(*) FROM routing_strategies", [], |r| r.get(0)))?;
+                if count >= MAX_ROUTING_STRATEGIES {
+                    return Err(Error::Limit("routing strategy limit reached"));
+                }
+                let id = id("route")?;
+                db(tx.execute(
+                    "INSERT INTO routing_strategies(id,owner_user_id,name,status,created_at)
+                     VALUES(?1,?2,?3,'active',?4)",
+                    params![id, user, definition.name, now()],
+                ))?;
+                (id, 1)
+            }
         };
-        if let Some(revision_id) = db(tx
-            .query_row(
-                "SELECT revision_id FROM routing_strategy_revisions WHERE strategy_id=?1 AND definition_sha256=?2",
-                params![strategy_id,digest],
-                |r| r.get::<_,String>(0),
-            )
-            .optional())?
-        {
-            let out = strategy_row(&tx, &strategy_id, Some(&revision_id))?;
-            db(tx.commit())?;
-            return Ok(out);
-        }
-        let count: i64 = db(tx.query_row(
-            "SELECT count(*) FROM routing_strategy_revisions WHERE strategy_id=?1",
-            [&strategy_id],
-            |r| r.get(0),
-        ))?;
-        if count >= MAX_ROUTING_REVISIONS {
-            return Err(Error::Limit("routing strategy revision limit reached"));
-        }
-        let revision_no: i64 = db(tx.query_row(
-            "SELECT coalesce(max(revision_no),0)+1 FROM routing_strategy_revisions WHERE strategy_id=?1",
-            [&strategy_id],
-            |r| r.get(0),
-        ))?;
         let revision_id = id("rrev")?;
+        let created_at = now();
         db(tx.execute(
             "INSERT INTO routing_strategy_revisions(revision_id,strategy_id,revision_no,definition_sha256,definition_json,created_by_user_id,created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![revision_id,strategy_id,revision_no,digest,body,user,now()],
+            params![revision_id, strategy_id, revision_no, digest, body, user, created_at],
         ))?;
-        let out = strategy_row(&tx, &strategy_id, Some(&revision_id))?;
         db(tx.commit())?;
-        Ok(out)
+        Ok(RoutingStrategyRevisionInfo {
+            strategy_id,
+            revision_id,
+            revision_no,
+            name: definition.name.clone(),
+            owner_user_id: user,
+            definition_sha256: digest,
+            definition,
+            created_at,
+        })
     }
 
     pub fn routing_strategy(
@@ -913,12 +882,22 @@ impl SessionStore {
     ) -> Result<Vec<RoutingStrategyRevisionInfo>> {
         let c = self.connection()?;
         let user = ensure_user_for_principal(&c, actor)?;
-        let mut q = db(c.prepare(
-            "SELECT id FROM routing_strategies WHERE owner_user_id=?1 AND status='active' ORDER BY name,id LIMIT 1024",
+        let mut query = db(c.prepare_cached(
+            "SELECT s.id,r.revision_id,r.revision_no,s.name,s.owner_user_id,
+                    r.definition_sha256,r.definition_json,r.created_at
+             FROM routing_strategies s
+             LEFT JOIN routing_strategy_revisions r ON r.strategy_id=s.id
+               AND r.revision_no=(SELECT max(revision_no) FROM routing_strategy_revisions
+                                  WHERE strategy_id=s.id)
+             WHERE s.owner_user_id=?1 AND s.status='active'
+             ORDER BY s.name,s.id LIMIT ?2",
         ))?;
-        let ids = db(db(q.query_map([user], |r| r.get::<_, String>(0)))?
-            .collect::<rusqlite::Result<Vec<_>>>())?;
-        ids.iter().map(|id| strategy_row(&c, id, None)).collect()
+        let mut rows = db(query.query(params![user, MAX_ROUTING_STRATEGIES]))?;
+        let mut strategies = Vec::new();
+        while let Some(row) = db(rows.next())? {
+            strategies.push(decode_strategy(row)?);
+        }
+        Ok(strategies)
     }
 
     pub fn routing_bind(
@@ -942,17 +921,12 @@ impl SessionStore {
         }
         let (scope_user, scope_session) = match scope {
             RoutingBindingScope::User => {
-                let target = if scope_id == "self" {
-                    user.clone()
-                } else {
-                    scope_id.into()
-                };
-                if target != user {
+                if scope_id != "self" && scope_id != user {
                     return Err(Error::Denied(
                         "Phase 40 user routing bindings are owner-self only",
                     ));
                 }
-                (Some(target), None)
+                (Some(user.as_str()), None)
             }
             RoutingBindingScope::Session => {
                 let session = session_in(&tx, scope_id)?;
@@ -964,24 +938,27 @@ impl SessionStore {
                 (None, Some(session.id))
             }
         };
-        let active: i64 = db(tx.query_row(
-            "SELECT count(*) FROM routing_bindings WHERE role=?1 AND status='active' AND ((scope_kind='user' AND scope_user_id=?2) OR (scope_kind='session' AND scope_session_id=?3))",
-            params![role,scope_user,scope_session],
-            |r| r.get(0),
-        ))?;
-        if active != 0 {
-            return Err(Error::Conflict(
-                "an active routing binding already owns this scope/role",
-            ));
-        }
-        let id = id("rbind")?;
-        let at = now();
-        db(tx.execute(
-            "INSERT INTO routing_bindings(id,strategy_id,revision_id,scope_kind,scope_user_id,scope_session_id,role,revision,status,created_by_user_id,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,1,'active',?8,?9,?9)",
-            params![id,strategy.strategy_id,strategy.revision_id,scope.as_str(),scope_user,scope_session,role,user,at],
-        ))?;
-        let out = binding_row(&tx, &id)?;
+        let out = write_binding(
+            &tx,
+            "INSERT INTO routing_bindings(id,strategy_id,revision_id,scope_kind,scope_user_id,scope_session_id,
+                                          role,revision,status,created_by_user_id,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,1,'active',?8,?9,?9)
+             ON CONFLICT(scope_user_id,role) WHERE scope_kind='user' AND status='active' DO NOTHING
+             ON CONFLICT(scope_session_id,role) WHERE scope_kind='session' AND status='active' DO NOTHING
+             RETURNING id,strategy_id,revision_id,scope_kind,scope_user_id,scope_session_id,role,revision,status",
+            params![
+                id("rbind")?,
+                strategy.strategy_id,
+                strategy.revision_id,
+                scope.as_str(),
+                scope_user,
+                scope_session,
+                role,
+                user,
+                now()
+            ],
+            "an active routing binding already owns this scope/role",
+        )?;
         db(tx.commit())?;
         Ok(out)
     }
@@ -989,12 +966,16 @@ impl SessionStore {
     pub fn routing_bindings(&self, actor: &PrincipalId) -> Result<Vec<RoutingBindingInfo>> {
         let c = self.connection()?;
         let user = ensure_user_for_principal(&c, actor)?;
-        let mut q = db(c.prepare(
-            "SELECT id FROM routing_bindings WHERE created_by_user_id=?1 ORDER BY created_at,id LIMIT 4096",
+        let mut query = db(c.prepare_cached(
+            "SELECT id,strategy_id,revision_id,scope_kind,scope_user_id,scope_session_id,role,revision,status
+             FROM routing_bindings WHERE created_by_user_id=?1 ORDER BY created_at,id LIMIT 4096",
         ))?;
-        let ids = db(db(q.query_map([user], |r| r.get::<_, String>(0)))?
-            .collect::<rusqlite::Result<Vec<_>>>())?;
-        ids.iter().map(|id| binding_row(&c, id)).collect()
+        let mut rows = db(query.query([user]))?;
+        let mut bindings = Vec::new();
+        while let Some(row) = db(rows.next())? {
+            bindings.push(decode_binding(row)?);
+        }
+        Ok(bindings)
     }
 
     pub fn routing_binding_set(
@@ -1008,29 +989,33 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let user = ensure_user_for_principal(&tx, actor)?;
-        let current = binding_row(&tx, binding_id)?;
-        let creator: String = db(tx.query_row(
-            "SELECT created_by_user_id FROM routing_bindings WHERE id=?1",
-            [binding_id],
-            |r| r.get(0),
-        ))?;
-        if creator != user || current.revision != expected_revision {
+        let (revision, is_creator, strategy_id, role): (u64, bool, String, String) = db(tx
+            .query_row(
+                "SELECT revision,created_by_user_id=?2,strategy_id,role FROM routing_bindings WHERE id=?1",
+                params![binding_id, user],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional())?
+        .ok_or(Error::Denied("routing binding unavailable"))?;
+        if !is_creator || revision != expected_revision {
             return Err(Error::Conflict("routing binding revision/owner changed"));
         }
         let next_revision = if let Some(revision_id) = revision_id {
-            let strategy = strategy_row_owned(&tx, &user, &current.strategy_id, Some(revision_id))?;
-            if strategy.definition.role != current.role {
+            let strategy = strategy_row_owned(&tx, &user, &strategy_id, Some(revision_id))?;
+            if strategy.definition.role != role {
                 return Err(Error::Conflict(
                     "replacement routing revision has another role",
                 ));
             }
-            strategy.revision_id
+            Some(strategy.revision_id)
         } else {
-            current.revision_id.clone()
+            None
         };
-        let changed = db(tx.execute(
-            "UPDATE routing_bindings SET revision_id=?1,status=?2,revision=revision+1,updated_at=?3
-             WHERE id=?4 AND revision=?5 AND created_by_user_id=?6",
+        let out = write_binding(
+            &tx,
+            "UPDATE routing_bindings SET revision_id=coalesce(?1,revision_id),status=?2,revision=revision+1,updated_at=?3
+             WHERE id=?4 AND revision=?5 AND created_by_user_id=?6
+             RETURNING id,strategy_id,revision_id,scope_kind,scope_user_id,scope_session_id,role,revision,status",
             params![
                 next_revision,
                 if enabled { "active" } else { "disabled" },
@@ -1039,11 +1024,8 @@ impl SessionStore {
                 expected_revision,
                 user
             ],
-        ))?;
-        if changed != 1 {
-            return Err(Error::Conflict("routing binding CAS lost"));
-        }
-        let out = binding_row(&tx, binding_id)?;
+            "routing binding CAS lost",
+        )?;
         db(tx.commit())?;
         Ok(out)
     }
@@ -1077,24 +1059,22 @@ impl SessionStore {
                 "--route-revision requires an explicit route strategy".into(),
             ));
         }
-        let binding_id: Option<String> = db(c
-            .query_row(
-                "SELECT id FROM routing_bindings WHERE scope_kind='session' AND scope_session_id=?1 AND role=?2 AND status='active' ORDER BY updated_at DESC,id LIMIT 1",
-                params![session,role],
-                |r| r.get(0),
-            )
-            .optional())?
-            .or(db(c
-                .query_row(
-                    "SELECT id FROM routing_bindings WHERE scope_kind='user' AND scope_user_id=?1 AND role=?2 AND status='active' ORDER BY updated_at DESC,id LIMIT 1",
-                    params![user,role],
-                    |r| r.get(0),
-                )
-                .optional())?);
-        let Some(binding_id) = binding_id else {
+        // Each partial unique index yields at most one row. COALESCE skips
+        // the user lookup on a Session hit; rowid stays inside this statement.
+        let mut query = db(c.prepare_cached(
+            "SELECT id,strategy_id,revision_id,scope_kind,scope_user_id,scope_session_id,role,revision,status
+             FROM routing_bindings WHERE rowid=coalesce(
+               (SELECT rowid FROM routing_bindings
+                WHERE scope_kind='session' AND scope_session_id=?1 AND role=?3 AND status='active'),
+               (SELECT rowid FROM routing_bindings
+                WHERE scope_kind='user' AND scope_user_id=?2 AND role=?3 AND status='active')
+             )",
+        ))?;
+        let mut rows = db(query.query(params![session, user, role]))?;
+        let Some(row) = db(rows.next())? else {
             return Ok(None);
         };
-        let binding = binding_row(&c, &binding_id)?;
+        let binding = decode_binding(row)?;
         let strategy = strategy_row(&c, &binding.strategy_id, Some(&binding.revision_id))?;
         if strategy.definition.role != role {
             return Err(Error::Storage("routing binding/strategy role mismatch"));
@@ -2520,14 +2500,46 @@ mod tests {
     }
 
     #[test]
-    fn session_binding_precedes_user_binding_but_affinity_stays_per_actor() {
+    fn strategy_list_returns_latest_owned_revisions_in_name_order() {
+        let store = SessionStore::in_memory().unwrap();
+        let actor = PrincipalId::new("unix:1000").unwrap();
+        let worker = store
+            .routing_strategy_define(&actor, worker_strategy(RoutingMode::Fixed))
+            .unwrap();
+        let original = store
+            .routing_strategy_define(&actor, strategy(RoutingMode::Fixed))
+            .unwrap();
+        let latest = store
+            .routing_strategy_define(&actor, strategy(RoutingMode::RouteOnce))
+            .unwrap();
+        assert_eq!(latest.revision_no, 2);
+        assert_eq!(
+            store
+                .routing_strategy_define(&actor, original.definition.clone())
+                .unwrap(),
+            original
+        );
+
+        let other = PrincipalId::new("unix:1001").unwrap();
+        assert!(store.routing_strategies(&other).unwrap().is_empty());
+        assert_eq!(store.routing_strategies(&actor).unwrap(), [latest, worker]);
+        assert_eq!(
+            store
+                .routing_strategy(&actor, &original.name, Some("1"))
+                .unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn session_binding_precedes_user_binding_until_disabled() {
         let store = SessionStore::in_memory().unwrap();
         let actor = PrincipalId::new("unix:1000").unwrap();
         let (session, branch) = store.create(&actor, "route", binding()).unwrap();
         let first = store
             .routing_strategy_define(&actor, strategy(RoutingMode::Fixed))
             .unwrap();
-        store
+        let user_binding = store
             .routing_bind(
                 &actor,
                 &first.strategy_id,
@@ -2541,8 +2553,8 @@ mod tests {
         other.name = "session-route".into();
         other.fixed_target = Some("deep".into());
         let second = store.routing_strategy_define(&actor, other).unwrap();
-        store
-            .routing_bind(
+        let bind_session = || {
+            store.routing_bind(
                 &actor,
                 &second.strategy_id,
                 Some(&second.revision_id),
@@ -2550,12 +2562,54 @@ mod tests {
                 &session.id,
                 "main",
             )
+        };
+        let session_binding = bind_session().unwrap();
+        assert!(matches!(bind_session(), Err(Error::Conflict(_))));
+        let resolve = || {
+            store
+                .routing_resolve(&actor, None, None, &session.id, &branch.id, "main")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(resolve().strategy, second);
+        let set = |caller, revision, enabled| {
+            store.routing_binding_set(caller, &session_binding.id, revision, enabled, None)
+        };
+        let disabled = set(&actor, session_binding.revision, false).unwrap();
+        assert_eq!(disabled.revision, session_binding.revision + 1);
+        assert_eq!(disabled.revision_id, second.revision_id);
+        let other = PrincipalId::new("unix:1001").unwrap();
+        assert!(matches!(
+            set(&actor, session_binding.revision, true),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            set(&other, disabled.revision, true),
+            Err(Error::Conflict(_))
+        ));
+        let latest = store
+            .routing_strategy_define(&actor, strategy(RoutingMode::RouteOnce))
             .unwrap();
-        let resolved = store
-            .routing_resolve(&actor, None, None, &session.id, &branch.id, "main")
-            .unwrap()
+        let fallback = resolve();
+        assert_eq!(fallback.strategy, first);
+        assert_eq!(fallback.binding.as_ref(), Some(&user_binding));
+
+        let listed = store.routing_bindings(&actor).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains(&disabled) && listed.contains(&user_binding));
+        assert!(store.routing_bindings(&other).unwrap().is_empty());
+
+        let updated = store
+            .routing_binding_set(
+                &actor,
+                &user_binding.id,
+                user_binding.revision,
+                true,
+                Some("2"),
+            )
             .unwrap();
-        assert_eq!(resolved.strategy.strategy_id, second.strategy_id);
+        assert_eq!(updated.revision_id, latest.revision_id);
+        assert_eq!(resolve().strategy, latest);
     }
 
     #[test]

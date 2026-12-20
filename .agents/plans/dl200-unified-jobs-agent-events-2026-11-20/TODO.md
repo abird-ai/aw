@@ -11,6 +11,29 @@ production grants and physical cleanup approvals remain independent.
 See the Linux workspace, SDK, package and [dotlink](#dotlink-candidate-check)
 results below. Preserve live v54 delivery, replay and disclosure.
 
+**Architecture review — stop the optimization pass here.** No blocking
+split in ownership found in the paths traced. Build the next approved
+feature on the [existing owners](README.md#concrete-crate-ownership):
+
+- The Agent drives the Turn; TurnJournal records intent and receipts.
+  Chat and delegation share route consumption, not their admission checks.
+- Direct and Graph filesystem calls share parsing and execution. Keep
+  ambient and named-source authority separate. `aw-process` owns child
+  lifetime; Job settlement alone cannot release a Sandbox claim.
+- Reads, subscriptions and Handlers share EventScan. Agent Input decides
+  admission; Queue projects the accepted fact. Host Views and extension
+  State recheck access after callbacks. No second queue or recovery ledger.
+
+**Next:** trace one real consumer through admission, effect and recovery.
+Change the shared owner only if the consumer would duplicate policy or
+custody, bypass a lifetime or replay check, or inherit unbounded work.
+Cover that boundary with an existing integration test where possible,
+then stop. The wider harness and §10.4 remain paused.
+
+**Later, on demand:** pinned-revision SQL in `routing_resolve`, other
+module-local query, allocation and serialization tuning. Revisit against
+a measured workload or a concrete defect, not as prerequisites.
+
 **Post-qualification cleanup:** direct and Graph filesystem
 tools share the strict `aw-tools` parser and executor. No fallback for old
 [arguments](../../docs/TOOLS.md#filesystem-conventions). New CLI grants
@@ -91,6 +114,18 @@ respect smaller format caps. No storage, grant, replay or disclosure migration.
 - Combined cleanup: formatting, 8 release-output and 171 Node tests passed.
   `cargo check --workspace --offline --locked --tests --bins` passed;
   the full Rust test run below predates cleanup.
+- Store lists the latest active strategy revisions and the creator's
+  bindings in one query per list. Lists and single rows share decoders.
+  Binding writes use `RETURNING`; the active scope/role indexes reject
+  duplicates and updates check creator and revision before replacement.
+  Binding resolution checks the Session index first and probes the user
+  index only on a miss. Disabled bindings remain visible to their creator.
+  Publication hashes the same validated JSON it inserts. Republishing an
+  older definition returns its original revision without changing the latest.
+  Routing library (5 tests) and Store routing with pipelines (11) passed,
+  plus format, strict library Clippy and the CLI check. After binding
+  changes, `cargo check --workspace --offline --locked --tests --bins`
+  passed (compilation only).
 
 **Phase 3 checkpoint ([SPEC §18](SPEC.md#18-host-checkpoint-api),
 [§25.4](SPEC.md#254-logical-sandbox-resource)):** the Store now fences
