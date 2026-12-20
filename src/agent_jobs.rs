@@ -636,7 +636,7 @@ impl Router {
         drop(owners);
         drop(replaced);
         if let Err(error) =
-            self.reconcile_owner_inputs(canonical, &live, mode != OwnerInstall::DriverIfAbsent)
+            self.project_translated_inputs(canonical, &live, mode != OwnerInstall::DriverIfAbsent)
         {
             // Never remove a racing replacement, even with the very same Service.
             self.clear_registration(canonical, |live| {
@@ -715,7 +715,7 @@ impl Router {
         if wake.is_some() {
             // Reconcile only the original owner. Nothing has been published
             // and startup never signals pending work.
-            self.reconcile_owner_inputs(canonical, &original, false)?;
+            self.project_translated_inputs(canonical, &original, false)?;
         }
         let mut owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
         let live = owners
@@ -968,50 +968,6 @@ impl Router {
             .map_err(|_| Error::Storage("Agent jobs owner registry poisoned"))?
             .get(canonical_agent_ref)
             .cloned())
-    }
-
-    fn reconcile_legacy_event_inputs(
-        &self,
-        canonical_agent_ref: &str,
-        signal: bool,
-    ) -> Result<usize> {
-        let Some(live) = self.live_owner_optional(canonical_agent_ref)? else {
-            return Ok(0);
-        };
-        self.reconcile_owner_inputs(canonical_agent_ref, &live, signal)
-    }
-
-    fn reconcile_owner_inputs(
-        &self,
-        canonical_agent_ref: &str,
-        live: &LiveOwner,
-        signal: bool,
-    ) -> Result<usize> {
-        let (owner, _, _, _, writer_epoch) = live.owner.bound_peer_scope();
-        let inputs =
-            self.store
-                .pending_translated_event_wakes(owner, canonical_agent_ref, writer_epoch)?;
-        let mut pending = 0usize;
-        for input in &inputs {
-            self.require_event_recipient(canonical_agent_ref, live)?;
-            match live.owner.admit_ready_event_input(input) {
-                Ok((view, _)) if view.state == aw_store::QueueState::Pending => {
-                    pending += 1;
-                }
-                Ok(_) => {}
-                Err(Error::Limit(_)) => break,
-                Err(error) => return Err(error),
-            }
-        }
-        if signal && pending != 0 {
-            if let Some(wake) = live.wake.as_ref() {
-                self.require_event_recipient(canonical_agent_ref, live)?;
-                for _ in 0..pending {
-                    wake.wake()?;
-                }
-            }
-        }
-        Ok(pending)
     }
 
     pub fn clear_live_owner(&self, canonical_agent_ref: &str) -> Result<()> {
@@ -3405,39 +3361,7 @@ impl AgentJobRouter for Router {
                 ));
             }
             let binding = self.binding_for_agent_ref(resolved.agent_ref())?;
-            // Restart/recovery seam: accepted compatibility EventInputs are
-            // durable before ActorQueue projection. Reconcile the current live
-            // Agent on every factual source wake without inventing a worker.
-            let mut first_error = self
-                .reconcile_legacy_event_inputs(canonical_agent_ref, true)
-                .err();
-            self.notify_event_subscribers();
-
-            // Post-cutover v36 rules are exact DL-200 subscriptions. Drive only
-            // those compatibility subjects from this existing source-transition
-            // wake point; generic Event subscriptions keep their normal lower
-            // scheduler seam.
-            let targets = self.store.translated_event_wake_rules_for_agent(
-                &binding.session_id,
-                &binding.branch_id,
-                4096,
-            )?;
-            // Rules are ordered by recipient. Project accepted Inputs once
-            // per owner, even if another rule changed during catch-up.
-            for rules in targets.chunk_by(|a, b| a.recipient_ref == b.recipient_ref) {
-                for rule in rules {
-                    if let Err(error) = self.store.catch_up_translated_event_wake(rule, 16) {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                if let Err(error) =
-                    self.reconcile_legacy_event_inputs(&rules[0].recipient_ref, true)
-                {
-                    first_error.get_or_insert(error);
-                }
-            }
-            self.publish_revision(&binding)?;
-            first_error.map_or(Ok(()), Err)
+            self.reconcile_source_events(canonical_agent_ref, &binding)
         })
     }
 
@@ -4085,6 +4009,17 @@ mod tests {
             .deliver_event_wake_window(&rule, 32, service.bound_peer_scope().4)
             .unwrap();
         assert_eq!(accepted.accepted, 1);
+        // A native delivery ID and sender do not authorize translated bytes.
+        assert!(matches!(
+            service.admit_ready_event_input(&aw_store::EventReadyInput {
+                delivery_id: accepted.ready_inputs[0].clone(),
+                source_ref: source.clone(),
+                payload: format!("job event source={source} rev=1"),
+            }),
+            Err(Error::Denied(
+                "Queue projection differs from original EventInput"
+            ))
+        ));
         assert!(store.actor_queue_list(&actor, &s.id).unwrap().is_empty());
         let restarted = attach();
         let select_restarted = || restarted.select_event_wake(&actor, &recipient);

@@ -6,8 +6,8 @@
 //! capability. This module does not manufacture that capability.
 
 use crate::{
-    agent_owner, db, event_authority, event_source, history_owner, now, Error, PrincipalId, Result,
-    SessionHandle, SessionStore,
+    agent_owner, db, event_authority, event_source, history_owner, now, AgentStateOrigin, Error,
+    PrincipalId, Result, SessionHandle, SessionStore,
 };
 use aw_agent_core::{EventKey, EventPayload, EventSchemaRef, EventTypeRegistryReader};
 use rusqlite::{params, TransactionBehavior};
@@ -40,8 +40,14 @@ pub enum EventPublishOutcome {
 }
 
 enum Origin<'a> {
-    Host(&'a PrincipalId, &'a str),
+    Host(&'a PrincipalId, AgentStateOrigin<'a>),
     Turn(agent_owner::AgentKey<'a>, u64),
+}
+
+struct HostSource {
+    session: String,
+    branch: String,
+    writer_epoch: u64,
 }
 
 pub(crate) fn encode_typed<T: EventPayload>(value: &T) -> Result<serde_json::Value> {
@@ -59,9 +65,13 @@ impl SessionStore {
         event: &str,
         data: Option<&serde_json::Value>,
     ) -> Result<EventPublishOutcome> {
-        self.publish_event(Origin::Host(actor, agent_ref), event, data, None, |tx| {
-            db(tx.commit())
-        })
+        self.publish_event(
+            Origin::Host(actor, agent_ref.into()),
+            event,
+            data,
+            None,
+            |tx| db(tx.commit()),
+        )
     }
 
     pub fn events_publish_typed<T: EventPayload>(
@@ -72,7 +82,7 @@ impl SessionStore {
         agent_ref: &str,
         value: &T,
     ) -> Result<EventPublishOutcome> {
-        self.publish_typed(Origin::Host(actor, agent_ref), registry, key, value)
+        self.publish_typed(Origin::Host(actor, agent_ref.into()), registry, key, value)
     }
 
     fn publish_typed<T: EventPayload>(
@@ -82,7 +92,18 @@ impl SessionStore {
         key: &EventKey<T>,
         value: &T,
     ) -> Result<EventPublishOutcome> {
-        registry.revalidate(key)?;
+        registry.check_registered(key)?;
+        let origin = match origin {
+            Origin::Host(actor, origin) => {
+                let source = self.read_agent_snapshot(|tx| host_source_in(tx, actor, origin))?;
+                Origin::Host(
+                    actor,
+                    AgentStateOrigin::new(origin.reference, Some(source.writer_epoch)),
+                )
+            }
+            // Turn publication already checks the writer recorded by its original Run.
+            turn => turn,
+        };
         let data = encode_typed(value)?;
         self.publish_event(
             origin,
@@ -104,8 +125,8 @@ impl SessionStore {
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (result, _) = match origin {
-            Origin::Host(actor, agent_ref) => {
-                Self::publish_host_event_in(&tx, actor, agent_ref, event, data, schema)?
+            Origin::Host(actor, origin) => {
+                Self::publish_host_event_in(&tx, actor, origin, event, data, schema)?
             }
             Origin::Turn(agent, turn) => {
                 Self::publish_turn_event_in(&tx, agent, None, turn, event, data, schema)?
@@ -121,33 +142,57 @@ impl SessionStore {
     pub(crate) fn publish_host_event_in(
         tx: &rusqlite::Connection,
         actor: &PrincipalId,
-        agent_ref: &str,
+        origin: AgentStateOrigin<'_>,
         event: &str,
         data: Option<&serde_json::Value>,
         schema: Option<&EventSchemaRef>,
     ) -> Result<(EventPublishOutcome, String)> {
-        let (session, branch) = agent_owner::key_for_ref(tx, agent_ref)?;
-        let agent = agent_owner::AgentKey::new(&session, &branch);
-        let (lifecycle, _) = agent_owner::lifecycle(tx, agent)?;
-        if lifecycle != "open" {
-            return Err(Error::Conflict(
-                "custom Event publication requires an open Agent",
-            ));
-        }
-        agent_owner::authorize_permission(tx, actor, agent, agent_owner::AgentPermission::Control)?;
-        crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
-        let canonical = agent_owner::canonical_ref(tx, agent)?;
-        if canonical != agent_ref {
-            return Err(Error::Denied(
-                "custom Event source must be one exact canonical Agent",
-            ));
-        }
+        let HostSource {
+            session, branch, ..
+        } = host_source_in(tx, actor, origin)?;
         let manifest = history_owner::event_publication_manifest_for_agent(tx, &session, &branch)?;
         let outcome = event_source::emit_custom_event(
-            tx, agent_ref, actor, None, event, data, schema, &manifest,
+            tx,
+            origin.reference,
+            actor,
+            None,
+            event,
+            data,
+            schema,
+            &manifest,
         )?;
         Ok((project_outcome(outcome, None, schema.cloned()), manifest))
     }
+}
+
+fn host_source_in(
+    tx: &rusqlite::Connection,
+    actor: &PrincipalId,
+    origin: AgentStateOrigin<'_>,
+) -> Result<HostSource> {
+    let (session, branch) = agent_owner::key_for_ref(tx, origin.reference)?;
+    let agent = agent_owner::AgentKey::new(&session, &branch);
+    let (lifecycle, _) = agent_owner::lifecycle(tx, agent)?;
+    if lifecycle != "open" {
+        return Err(Error::Conflict(
+            "custom Event publication requires an open Agent",
+        ));
+    }
+    agent_owner::authorize_permission(tx, actor, agent, agent_owner::AgentPermission::Control)?;
+    let writer = crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
+    if let Some(epoch) = origin.writer_epoch {
+        writer.require_epoch(epoch)?;
+    }
+    if agent_owner::canonical_ref(tx, agent)? != origin.reference {
+        return Err(Error::Denied(
+            "custom Event source must be one exact canonical Agent",
+        ));
+    }
+    Ok(HostSource {
+        session,
+        branch,
+        writer_epoch: writer.writer_epoch,
+    })
 }
 
 impl SessionStore {

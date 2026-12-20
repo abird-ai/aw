@@ -624,7 +624,7 @@ impl SessionHandle {
         }
         let branch = self.branch()?;
         let connection = self.store.connection()?;
-        crate::event_causal::event_input_scope_for_turn(
+        crate::event_input::event_input_scope_for_turn(
             &connection,
             &delivery_id,
             &self.session,
@@ -1278,7 +1278,7 @@ impl SessionHandle {
         let mut event_causal = event_input
             .as_deref()
             .map(|delivery_id| {
-                crate::event_causal::event_input_scope_for_turn(
+                crate::event_input::event_input_scope_for_turn(
                     &tx,
                     delivery_id,
                     &self.session,

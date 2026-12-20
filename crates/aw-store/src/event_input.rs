@@ -5,8 +5,8 @@
 
 use crate::{
     agent_owner, db,
-    event_authority::{self, EventEnvelope, EventSourceEvidence},
-    event_causal,
+    event_authority::{self, EventEnvelope, EventInputSource},
+    event_causal::{self, CausalScope},
     event_placement::{self, EventSelectorPlacement},
     event_scan::{EventAuthorization, EventCandidate},
     event_subscription::{self, StoredSubscription},
@@ -14,11 +14,12 @@ use crate::{
     store_scope::StoreScope,
     Error, PrincipalId, Result,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Row};
 use sha2::{Digest as _, Sha256};
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Write as _};
 
 const MAX_CAUSAL_DELIVERIES: u64 = 256;
+pub(super) const LEGACY_DELIVERY_ID_PREFIX: &str = "edi_";
 
 pub(crate) fn native_queue_payload(
     subject: &str,
@@ -43,49 +44,212 @@ pub(crate) fn queue_sender(source: &str) -> String {
     format!("event-input:{:x}", Sha256::digest(source.as_bytes()))
 }
 
+// One projection for exact Input reads and the bounded translated wake scan.
+// Only mode and legacy generation come from the sidecar, not source ownership.
+macro_rules! legacy_input_columns {
+    () => {
+        "l.mode,i.source_ref,i.event_rev,i.recipient_ref,l.legacy_generation,
+         s.delivery_cutover_rev,l.recipient_ref=i.recipient_ref,
+         (l.source_ref=i.source_ref AND l.event_rev=i.event_rev)"
+    };
+}
+pub(super) const LEGACY_INPUT_COLUMNS: usize = 8;
+const INPUT_SOURCE_COLUMN: usize = 1;
+const INPUT_REVISION_COLUMN: usize = 2;
+
+// Exact reads share the recipient, consumption and v54 overlap gates.
+// The journal never reads payloads.
+const INPUT_PROJECTION: usize = LEGACY_INPUT_COLUMNS + 1;
+macro_rules! unbound_input_sql {
+    ($projection:literal) => {
+        concat!(
+            "SELECT ",
+            legacy_input_columns!(),
+            ",i.causal_hop,",
+            $projection,
+            " FROM agent_event_inputs i
+              LEFT JOIN event_legacy_input_compat l ON l.delivery_id=i.delivery_id
+              LEFT JOIN event_sources_current s ON l.mode='queue' AND s.source_ref=i.source_ref
+              WHERE i.delivery_id=?1 AND i.recipient_session_id=?2 AND i.recipient_branch_id=?3
+                AND NOT EXISTS(SELECT 1 FROM runs WHERE event_input_delivery_id=?1)"
+        )
+    };
+}
+
+pub(super) const PENDING_TRANSLATED_INPUT_SQL: &str = concat!(
+    "SELECT ",
+    legacy_input_columns!(),
+    ",i.delivery_id
+     FROM agent_event_inputs i
+     JOIN event_legacy_input_compat l ON l.delivery_id=i.delivery_id
+     LEFT JOIN event_sources_current s ON s.source_ref=i.source_ref
+     WHERE i.recipient_ref=?1 AND i.recipient_session_id=?2 AND i.recipient_branch_id=?3
+       AND l.mode='queue'
+       AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.event_input_delivery_id=i.delivery_id)
+     ORDER BY i.created_at,i.event_rev,i.delivery_id LIMIT ?4"
+);
+
+pub(super) struct LegacyInput<'a> {
+    pub(super) source: &'a str,
+    pub(super) revision: u64,
+    pub(super) recipient: &'a str,
+    pub(super) generation: u64,
+    pub(super) cutover: Option<u64>,
+}
+
+impl<'a> LegacyInput<'a> {
+    pub(super) fn read(row: &'a Row<'_>, delivery_id: &str) -> Result<Option<Self>> {
+        if db(row.get_ref(0))? == ValueRef::Null {
+            return Ok(None);
+        }
+        if !db(row.get::<_, bool>(6))? {
+            return Err(Error::Storage("legacy EventInput recipient mismatch"));
+        }
+        if !db(row.get::<_, bool>(7))? {
+            return Err(Error::Storage("legacy EventInput source revision mismatch"));
+        }
+        let text = |column| {
+            db(row.get_ref(column))?
+                .as_str()
+                .map_err(|_| Error::Storage("invalid legacy EventInput identity"))
+        };
+        let mode = text(0)?;
+        let source = text(INPUT_SOURCE_COLUMN)?;
+        let revision = db(row.get(INPUT_REVISION_COLUMN))?;
+        let recipient = text(3)?;
+        let generation = db(row.get(4))?;
+        let digest = legacy_delivery_digest(source, revision, recipient, generation, mode);
+        let mut expected = [0; LEGACY_DELIVERY_ID_PREFIX.len() + 64];
+        write!(&mut expected[..], "{LEGACY_DELIVERY_ID_PREFIX}{digest:x}")
+            .expect("fixed-width legacy EventInput ID");
+        if expected.as_slice() != delivery_id.as_bytes() {
+            return Err(Error::Storage(
+                "legacy EventInput delivery identity mismatch",
+            ));
+        }
+        Ok(Some(Self {
+            source,
+            revision,
+            recipient,
+            generation,
+            cutover: if mode == "queue" {
+                Some(db(row.get(5))?)
+            } else {
+                None
+            },
+        }))
+    }
+}
+
+enum InputQueueMode {
+    Native,
+    Translated,
+    LegacyHint,
+}
+
+fn read_unbound_input<R>(
+    c: &Connection,
+    delivery_id: &str,
+    recipient: agent_owner::AgentKey<'_>,
+    sql: &str,
+    read: impl FnOnce(&Row<'_>, u64, InputQueueMode) -> Result<R>,
+) -> Result<R> {
+    let mut query = db(c.prepare_cached(sql))?;
+    let mut rows = db(query.query(params![delivery_id, recipient.session, recipient.branch]))?;
+    let Some(row) = db(rows.next())? else {
+        return Err(Error::Conflict(
+            "EventInput is unavailable, belongs to another Agent, or is already bound",
+        ));
+    };
+    let hop: u64 = db(row.get(LEGACY_INPUT_COLUMNS))?;
+    let mode = match LegacyInput::read(row, delivery_id)? {
+        None => InputQueueMode::Native,
+        Some(legacy) => match legacy.cutover {
+            Some(cutover) => {
+                if legacy.revision < cutover {
+                    crate::event_cutover::require_unique_delivery(
+                        c,
+                        legacy.source,
+                        legacy.revision,
+                        legacy.recipient,
+                        recipient,
+                        legacy.generation,
+                    )?;
+                }
+                InputQueueMode::Translated
+            }
+            None => InputQueueMode::LegacyHint,
+        },
+    };
+    if hop > 16 {
+        return Err(Error::Storage("EventInput causal hop exceeds v1 bound"));
+    }
+    read(row, hop, mode)
+}
+
+pub(crate) fn event_input_scope_for_turn(
+    c: &Connection,
+    delivery_id: &str,
+    session: &str,
+    branch: &str,
+) -> Result<CausalScope> {
+    read_unbound_input(
+        c,
+        delivery_id,
+        agent_owner::AgentKey::new(session, branch),
+        unbound_input_sql!("i.causal_root"),
+        |row, parent_event_hop, _| {
+            Ok(CausalScope {
+                root: db(row.get(INPUT_PROJECTION))?,
+                parent_event_hop,
+            })
+        },
+    )
+}
+
 /// Reconstruct only the original payload, not an alternate delivery or disclosure grant.
 pub(crate) fn require_queue_projection(
     c: &Connection,
     request: &crate::ActorQueueRequest,
     matches_payload: impl FnOnce(&str) -> bool,
 ) -> Result<()> {
-    event_causal::event_input_scope_for_turn(
+    read_unbound_input(
         c,
         &request.request_id,
-        &request.session_id,
-        &request.branch_id,
-    )?;
-    let (source, revision, subject, data, mode) = db(c.query_row(
-        "SELECT i.source_ref,i.event_rev,i.subject,i.data_json,l.mode
-         FROM agent_event_inputs i LEFT JOIN event_legacy_input_compat l USING(delivery_id)
-         WHERE i.delivery_id=?1",
-        [&request.request_id],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
+        agent_owner::AgentKey::new(&request.session_id, &request.branch_id),
+        unbound_input_sql!("i.subject,i.data_json"),
+        |row, _, mode| {
+            let text = |column| {
+                db(row.get_ref(column))?
+                    .as_str()
+                    .map_err(|_| Error::Storage("invalid EventInput Queue identity"))
+            };
+            let source = text(INPUT_SOURCE_COLUMN)?;
+            let revision = db(row.get(INPUT_REVISION_COLUMN))?;
+            let denied = Error::Denied("Queue projection differs from original EventInput");
+            if request.target != crate::QueueTarget::Auto
+                || request.priority != 0
+                || request.sender != queue_sender(source)
+            {
+                return Err(denied);
+            }
+            let payload = match mode {
+                InputQueueMode::Native => {
+                    let subject = text(INPUT_PROJECTION)?;
+                    let data = db(row.get_ref(INPUT_PROJECTION + 1))?
+                        .as_str_or_null()
+                        .map_err(|_| Error::Storage("invalid EventInput metadata"))?;
+                    native_queue_payload(subject, source, revision, data)?
+                }
+                InputQueueMode::Translated => translated_queue_payload(source, revision),
+                InputQueueMode::LegacyHint => return Err(denied),
+            };
+            if !matches_payload(&payload) {
+                return Err(denied);
+            }
+            Ok(())
         },
-    ))?;
-    let denied = Error::Denied("Queue projection differs from original EventInput");
-    if request.target != crate::QueueTarget::Auto
-        || request.priority != 0
-        || request.sender != queue_sender(&source)
-    {
-        return Err(denied);
-    }
-    let payload = match mode.as_deref() {
-        None => native_queue_payload(&subject, &source, revision, data.as_deref())?,
-        Some("queue") => translated_queue_payload(&source, revision),
-        Some(_) => return Err(denied),
-    };
-    if !matches_payload(&payload) {
-        return Err(denied);
-    }
-    Ok(())
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +275,7 @@ pub(crate) fn admit_subscription_candidate(
     connection: &Connection,
     expected: &StoredSubscription,
     candidate: &EventCandidate,
-    preliminary_source: &EventSourceEvidence,
+    preliminary_source: &EventInputSource,
     preliminary_envelope: &EventEnvelope,
     route: DeliveryRoute<'_>,
 ) -> Result<EventInputAdmission> {
@@ -175,18 +339,14 @@ pub(crate) fn admit_subscription_candidate(
         }
     }
 
-    match event_placement::snapshot(connection, &creator, &placement) {
-        Ok(Some(_)) => {}
+    let placement_snapshot = match event_placement::admit_if_local(connection, &creator, &placement)
+    {
+        Ok(Some(snapshot)) => snapshot,
         Ok(None) => return Ok(EventInputAdmission::PlacementStale),
-        Err(Error::Conflict(_)) => return Ok(EventInputAdmission::AuthorizationUnavailable),
-        Err(other) => return Err(other),
-    }
-    match event_placement::admit(connection, &creator, &placement) {
-        Ok(_) => {}
         Err(Error::Denied(_)) => return Ok(EventInputAdmission::ProvenDenied),
         Err(Error::Conflict(_)) => return Ok(EventInputAdmission::AuthorizationUnavailable),
         Err(other) => return Err(other),
-    }
+    };
 
     let Some((recipient_session, recipient_branch)) =
         agent_owner::key_for_ref_optional(connection, &current.recipient_ref)?
@@ -218,10 +378,11 @@ pub(crate) fn admit_subscription_candidate(
 
     let mut source_cache =
         HashMap::<String, EventAuthorization<agent_owner::AgentAccessEvidence>>::new();
-    let source_evidence = match event_authority::source_visibility(
+    let source_evidence = match event_authority::input_source_visibility(
         connection,
         &creator,
         &placement,
+        &placement_snapshot,
         &candidate.source,
         &mut source_cache,
     )? {
@@ -229,7 +390,7 @@ pub(crate) fn admit_subscription_candidate(
         EventAuthorization::Deny => return Ok(EventInputAdmission::ProvenDenied),
         EventAuthorization::Unknown => return Ok(EventInputAdmission::AuthorizationUnavailable),
     };
-    if source_evidence.agent_ref == current.recipient_ref
+    if matches!(&source_evidence, EventInputSource::Agent(source) if source.agent_ref == current.recipient_ref)
         && !crate::source_wake_matches_in(
             connection,
             &candidate.source.reference,
@@ -253,16 +414,16 @@ pub(crate) fn admit_subscription_candidate(
     if compare_preliminary && source_evidence != *preliminary_source {
         return Ok(EventInputAdmission::AuthorizationUnavailable);
     }
-    let source_agent_ref = source_evidence.agent_ref;
-    let source_access = source_evidence.access;
 
+    // The scan and this transaction recheck share the same immutable
+    // candidate. Validate its data again without copying it into evidence.
     let preliminary_current = event_authority::candidate_envelope(candidate)?;
     if preliminary_current != *preliminary_envelope {
         return Ok(EventInputAdmission::AuthorizationUnavailable);
     }
 
     let canonical;
-    let candidate = if let Some(legacy) = legacy {
+    let (candidate, envelope) = if let Some(legacy) = legacy {
         let concrete = aw_tools::event_subject::EventSubject::parse(&candidate.subject)
             .map_err(|_| Error::Storage("legacy Event compatibility subject is invalid"))?;
         if candidate.source.reference != legacy.source_ref
@@ -284,25 +445,29 @@ pub(crate) fn admit_subscription_candidate(
         .ok_or(Error::Storage(
             "legacy Event compatibility revision has no canonical projected Event",
         ))?;
-        &canonical
+        // Only the compatibility route can substitute a different Event.
+        let storage_source = match event_authority::input_source_visibility(
+            connection,
+            &creator,
+            &placement,
+            &placement_snapshot,
+            &canonical.source,
+            &mut source_cache,
+        )? {
+            EventAuthorization::Allow(evidence) => evidence,
+            EventAuthorization::Deny => return Ok(EventInputAdmission::ProvenDenied),
+            EventAuthorization::Unknown => {
+                return Ok(EventInputAdmission::AuthorizationUnavailable)
+            }
+        };
+        if storage_source != source_evidence {
+            return Ok(EventInputAdmission::AuthorizationUnavailable);
+        }
+        (&canonical, event_authority::candidate_envelope(&canonical)?)
     } else {
-        candidate
+        (candidate, preliminary_current)
     };
-    let storage_source = match event_authority::source_visibility(
-        connection,
-        &creator,
-        &placement,
-        &candidate.source,
-        &mut source_cache,
-    )? {
-        EventAuthorization::Allow(evidence) => evidence,
-        EventAuthorization::Deny => return Ok(EventInputAdmission::ProvenDenied),
-        EventAuthorization::Unknown => return Ok(EventInputAdmission::AuthorizationUnavailable),
-    };
-    if storage_source.agent_ref != source_agent_ref || storage_source.access != source_access {
-        return Ok(EventInputAdmission::AuthorizationUnavailable);
-    }
-    let envelope = match event_authority::candidate_authority(connection, &creator, candidate)? {
+    let envelope = match event_authority::authorize_envelope(connection, &creator, envelope)? {
         EventAuthorization::Allow(envelope) => envelope,
         EventAuthorization::Deny => return Ok(EventInputAdmission::ProvenDenied),
         EventAuthorization::Unknown => return Ok(EventInputAdmission::AuthorizationUnavailable),
@@ -310,7 +475,7 @@ pub(crate) fn admit_subscription_candidate(
     let audience = match crate::history_owner::authorize_event_delivery(
         connection,
         &creator,
-        &source_agent_ref,
+        source_evidence.reference(),
         &current.recipient_ref,
         envelope.disclosure_manifest.as_deref(),
     )? {
@@ -322,9 +487,9 @@ pub(crate) fn admit_subscription_candidate(
             return Ok(EventInputAdmission::AuthorizationUnavailable)
         }
     };
-    let retained_manifest = crate::history_owner::event_input_manifest(
+    let retained_manifest = crate::history_owner::retained_event_input_manifest(
         connection,
-        &source_agent_ref,
+        &source_evidence,
         envelope.disclosure_manifest.as_deref(),
     )?;
 
@@ -333,12 +498,6 @@ pub(crate) fn admit_subscription_candidate(
     let (subject, generation) = match legacy {
         Some(rule) => (&candidate.subject, rule.legacy_generation),
         None => (&current.subject, current.generation),
-    };
-    let same_input = |(recipient, pattern, epoch, event): &(String, String, u64, String)| {
-        recipient == &current.recipient_ref
-            && pattern == subject
-            && *epoch == generation
-            && event == &candidate.event_id
     };
     let mut translated_id = None;
     if let Some(rule) = translation {
@@ -349,13 +508,17 @@ pub(crate) fn admit_subscription_candidate(
             rule.legacy_generation,
             &rule.mode,
         );
-        if let Some(existing) = existing_delivery(connection, &id)? {
-            let compatible: bool = db(connection.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM event_legacy_input_compat
-                      WHERE delivery_id=?1 AND source_ref=?2 AND event_rev=?3
-                        AND recipient_ref=?4 AND legacy_generation=?5 AND mode=?6
-                 )",
+        let mut lookup = db(connection.prepare_cached(
+            "SELECT COALESCE(l.source_ref=?2 AND l.event_rev=?3 AND l.recipient_ref=?4
+                             AND l.legacy_generation=?5 AND l.mode=?6, 0)
+                       AND i.source_ref=?2 AND i.event_rev=?3 AND i.recipient_ref=?4,
+                    i.subscription_subject=?7 AND i.subscription_generation=?8 AND i.event_id=?9
+             FROM agent_event_inputs i
+             LEFT JOIN event_legacy_input_compat l ON l.delivery_id=i.delivery_id
+             WHERE i.delivery_id=?1",
+        ))?;
+        let existing = db(lookup
+            .query_row(
                 params![
                     id,
                     rule.source_ref,
@@ -363,17 +526,22 @@ pub(crate) fn admit_subscription_candidate(
                     current.recipient_ref,
                     rule.legacy_generation,
                     rule.mode,
+                    subject,
+                    generation,
+                    candidate.event_id,
                 ],
-                |row| row.get(0),
-            ))?;
-            if !compatible {
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional())?;
+        if let Some((same_delivery, same_selection)) = existing {
+            if !same_delivery {
                 return Err(Error::Storage(
                     "legacy Event compatibility delivery identity collision",
                 ));
             }
             // Older openers could record a different scanning subject.
             // Preserve that receipt; only an exact Input also covers native.
-            if legacy.is_some() || same_input(&existing) {
+            if legacy.is_some() || same_selection {
                 return Ok(EventInputAdmission::Deduplicated { delivery_id: id });
             }
         }
@@ -387,8 +555,24 @@ pub(crate) fn admit_subscription_candidate(
         generation,
         &candidate.event_id,
     );
-    if let Some(existing) = existing_delivery(connection, &native_id)? {
-        if !same_input(&existing) {
+    let existing = db(db(connection.prepare_cached(
+        "SELECT recipient_ref=?2 AND subscription_subject=?3
+                AND subscription_generation=?4 AND event_id=?5
+         FROM agent_event_inputs WHERE delivery_id=?1",
+    ))?
+    .query_row(
+        params![
+            native_id,
+            current.recipient_ref,
+            subject,
+            generation,
+            candidate.event_id
+        ],
+        |row| row.get::<_, bool>(0),
+    )
+    .optional())?;
+    if let Some(same_selection) = existing {
+        if !same_selection {
             return Err(Error::Storage(
                 "deterministic Event delivery identity collision",
             ));
@@ -402,8 +586,8 @@ pub(crate) fn admit_subscription_candidate(
 
     let causal_root = envelope
         .causal_root
-        .clone()
-        .unwrap_or_else(|| candidate.event_id.clone());
+        .as_deref()
+        .unwrap_or(&candidate.event_id);
     if causal_root.is_empty() || causal_root.len() > 256 {
         return Err(Error::Storage("invalid EventInput causal root"));
     }
@@ -450,26 +634,38 @@ pub(crate) fn admit_subscription_candidate(
     if next_count == MAX_CAUSAL_DELIVERIES {
         event_causal::record_exhausted_attention(
             connection,
-            &causal_root,
+            causal_root,
             "delivery_limit",
             &creator,
             &recipient_session,
         )?;
     }
 
-    let data_json = envelope.data.as_ref().map(json).transpose()?;
+    let data_json = event_authority::candidate_data(candidate)
+        .map(json)
+        .transpose()?;
     let schema_json = envelope.schema.as_ref().map(json).transpose()?;
-    db(connection.execute(
-        "INSERT INTO agent_event_inputs(
+    const INSERT_INPUT: &str = "INSERT INTO agent_event_inputs(
              delivery_id,recipient_session_id,recipient_branch_id,recipient_ref,
              subscription_subject,subscription_generation,event_id,event_position,
-             source_ref,source_agent_ref,subject,event_rev,source_actor,source_turn,
+             source_ref,source_scope_ref,subject,event_rev,source_actor,source_turn,
              causal_root,causal_hop,data_json,created_by,source_access_generation,
              recipient_access_generation,created_at,disclosure_manifest,event_schema_json
          ) VALUES(
              ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23
-         )",
-        params![
+         )";
+    // Bridge is invoked only inside the original v54 migration, before the
+    // column rename. Runtime translations use the current schema.
+    let bridge_sql;
+    let insert_input = if matches!(route, DeliveryRoute::Bridge(_)) {
+        bridge_sql = INSERT_INPUT.replace("source_scope_ref", "source_agent_ref");
+        &bridge_sql
+    } else {
+        INSERT_INPUT
+    };
+    let agent_provenance = matches!(source_evidence, EventInputSource::Agent(_));
+    db(
+        db(connection.prepare_cached(insert_input))?.execute(params![
             delivery_id,
             recipient_session,
             recipient_branch,
@@ -479,22 +675,22 @@ pub(crate) fn admit_subscription_candidate(
             candidate.event_id,
             candidate.position.get(),
             candidate.source.reference,
-            source_agent_ref,
+            source_evidence.reference(),
             candidate.subject,
             candidate.event_rev,
-            envelope.actor,
-            envelope.turn,
+            envelope.actor.filter(|_| agent_provenance),
+            envelope.turn.filter(|_| agent_provenance),
             causal_root,
             envelope.causal_hop,
             data_json,
             creator.as_str(),
-            source_access.access_generation.as_slice(),
+            source_evidence.generation().as_slice(),
             recipient_access.access_generation.as_slice(),
             now(),
             retained_manifest,
             schema_json,
-        ],
-    ))?;
+        ]),
+    )?;
     if let Some(legacy) = legacy {
         db(connection.execute(
             "INSERT INTO event_legacy_input_compat(
@@ -545,7 +741,7 @@ fn canonical_legacy_candidate(
     event_rev: u64,
     recipient_ref: &str,
 ) -> Result<Option<EventCandidate>> {
-    let mut query = db(connection.prepare(
+    let mut query = db(connection.prepare_cached(
         "SELECT event_name,c.subject
          FROM event_legacy_subscription_compat c
          JOIN event_subscriptions_current s USING(recipient_ref,subject)
@@ -560,25 +756,27 @@ fn canonical_legacy_candidate(
              ELSE 3
          END,event_name",
     ))?;
-    let rows = db(query.query_map(
-        params![
-            rule.source_ref,
-            recipient_ref,
-            rule.legacy_generation,
-            rule.mode,
-            rule.legacy_created_by,
-            rule.legacy_authority_ref,
-            rule.cutover_rev
-        ],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    ))?;
-    for row in rows {
-        let (event_name, subject) = db(row)?;
+    let mut rows = db(query.query(params![
+        rule.source_ref,
+        recipient_ref,
+        rule.legacy_generation,
+        rule.mode,
+        rule.legacy_created_by,
+        rule.legacy_authority_ref,
+        rule.cutover_rev,
+    ]))?;
+    while let Some(row) = db(rows.next())? {
+        let text = |column: usize| {
+            db(row.get_ref(column))?
+                .as_str()
+                .map_err(|_| Error::Storage("invalid translated Event selector"))
+        };
+        let (event_name, subject) = (text(0)?, text(1)?);
         if let Some(candidate) = crate::event_scan::candidate_by_source_revision_name(
             connection,
             &rule.source_ref,
             event_rev,
-            &event_name,
+            event_name,
         )? {
             if candidate.subject != subject {
                 return Err(Error::Storage("translated Event subject changed"));
@@ -593,12 +791,14 @@ pub(crate) fn legacy_compat(
     connection: &Connection,
     subscription: &StoredSubscription,
 ) -> Result<Option<LegacySubscriptionCompat>> {
-    db(connection
+    let mut lookup = db(connection.prepare_cached(
+        "SELECT source_ref,event_name,legacy_generation,mode,cutover_rev,
+                shadow_existing,legacy_created_by,legacy_authority_ref
+         FROM event_legacy_subscription_compat
+         WHERE recipient_ref=?1 AND subject=?2 AND (shadow_existing OR legacy_generation=?3)",
+    ))?;
+    db(lookup
         .query_row(
-            "SELECT source_ref,event_name,legacy_generation,mode,cutover_rev,
-                    shadow_existing,legacy_created_by,legacy_authority_ref
-             FROM event_legacy_subscription_compat
-             WHERE recipient_ref=?1 AND subject=?2 AND (shadow_existing OR legacy_generation=?3)",
             params![
                 subscription.recipient_ref,
                 subscription.subject,
@@ -627,6 +827,23 @@ fn legacy_delivery_id(
     legacy_generation: u64,
     mode: &str,
 ) -> String {
+    let digest = legacy_delivery_digest(
+        source_ref,
+        event_rev,
+        recipient_ref,
+        legacy_generation,
+        mode,
+    );
+    format!("{LEGACY_DELIVERY_ID_PREFIX}{digest:x}")
+}
+
+fn legacy_delivery_digest(
+    source_ref: &str,
+    event_rev: u64,
+    recipient_ref: &str,
+    legacy_generation: u64,
+    mode: &str,
+) -> sha2::digest::Output<Sha256> {
     let mut hash = Sha256::new();
     hash.update(b"aw-legacy-event-delivery-v1\0");
     for part in [
@@ -639,7 +856,7 @@ fn legacy_delivery_id(
     }
     hash.update(event_rev.to_be_bytes());
     hash.update(legacy_generation.to_be_bytes());
-    format!("edi_{:x}", hash.finalize())
+    hash.finalize()
 }
 
 fn delivery_id(recipient_ref: &str, subject: &str, generation: u64, event_id: &str) -> String {
@@ -655,18 +872,4 @@ fn delivery_id(recipient_ref: &str, subject: &str, generation: u64, event_id: &s
     }
     hash.update(generation.to_be_bytes());
     format!("edi_{:x}", hash.finalize())
-}
-
-fn existing_delivery(
-    connection: &Connection,
-    delivery_id: &str,
-) -> Result<Option<(String, String, u64, String)>> {
-    db(connection
-        .query_row(
-            "SELECT recipient_ref,subscription_subject,subscription_generation,event_id
-             FROM agent_event_inputs WHERE delivery_id=?1",
-            [delivery_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional())
 }

@@ -2268,7 +2268,7 @@ mod tests {
             type Context<'a> = ();
             type Input = ();
             type Output = ();
-            async fn run<'a>(&'a self, _: (), _: ()) -> Result<()> {
+            async fn run(&self, _: (), _: ()) -> Result<()> {
                 unreachable!("Store must not invoke an Action")
             }
         }

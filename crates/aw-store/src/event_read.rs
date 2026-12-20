@@ -15,6 +15,7 @@ use crate::{
         self, EventAuthorization, EventCandidate, EventPlacement, EventScanFence, EventScanResult,
         EventSourceKind, MAX_EVENT_SCAN_ROWS,
     },
+    history_owner::{self, DisclosureAuthorization},
     now,
     store_scope::StorePos,
     Error, PrincipalId, Result, SessionStore,
@@ -24,7 +25,7 @@ use aw_tools::event_subject::EventPattern;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const MAX_VISIBLE_EVENTS: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,8 +77,15 @@ pub struct TypedEvent<T> {
     pub data: T,
 }
 
+struct TypedPageRow {
+    id: String,
+    schema: Option<EventSchemaRef>,
+    data: Option<serde_json::Value>,
+    manifest: Option<String>,
+}
+
 /// Optional Host gate for a typed read. The request check is not an
-/// authorization callback: the original Store transaction owns disclosure.
+/// authorization callback: the original Store owns disclosure.
 #[derive(Clone, Copy)]
 pub struct TypedEventCaller<'a> {
     actor: &'a PrincipalId,
@@ -299,12 +307,12 @@ impl SessionStore {
         budget: &mut PageBudget,
     ) -> Result<EventReadOutcome<TypedEvent<T>>> {
         caller.check()?;
-        registry.revalidate(key)?;
+        registry.check_registered(key)?;
         let schema = key.schema();
         let subject =
             aw_tools::event_subject::EventSubject::from_resource_ref(agent.as_str(), key.event())
                 .map_err(|_| Error::Denied("invalid typed Event subject"))?;
-        let outcome = self.events_page_scoped(
+        let outcome = self.events_page_projected(
             caller.actor,
             ReadScope {
                 origin: caller.origin,
@@ -313,22 +321,54 @@ impl SessionStore {
             subject.as_str(),
             after,
             budget,
+            |mut event, envelope| TypedPageRow {
+                data: event_authority::take_read_data(&mut event),
+                id: event.event_id,
+                schema: envelope.schema,
+                manifest: envelope.disclosure_manifest,
+            },
         )?;
-        // Native decoding may run application code; no Store or registry writer lock here.
+        // Decode outside Store and registry locks. A decoder can change the
+        // authority under which the rest of the page was read.
         Ok(match outcome {
             EventReadOutcome::Page(page) => {
-                let events = page
-                    .events
-                    .into_iter()
-                    .map(|e| {
+                let mut events = Vec::with_capacity(page.events.len());
+                let mut manifests = BTreeSet::new();
+                let mut failure = None;
+                for row in page.events {
+                    caller.check()?;
+                    if !events.is_empty() {
+                        if !self.typed_page_visible(caller, agent, row.manifest.as_deref())? {
+                            return Ok(EventReadOutcome::AuthorizationUnavailable);
+                        }
                         caller.check()?;
-                        Ok(TypedEvent {
-                            data: registry.decode(key, e.schema.as_ref(), e.data.as_ref())?,
-                            id: e.id,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                registry.revalidate(key)?;
+                    }
+                    if let Some(manifest) = row.manifest {
+                        manifests.insert(manifest);
+                    }
+                    match registry.decode_owned(key, row.schema.as_ref(), row.data) {
+                        Ok(data) => events.push(TypedEvent { data, id: row.id }),
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                caller.check()?;
+                if (!events.is_empty() || failure.is_some())
+                    && !self.typed_page_visible(
+                        caller,
+                        agent,
+                        manifests.iter().map(String::as_str),
+                    )?
+                {
+                    return Ok(EventReadOutcome::AuthorizationUnavailable);
+                }
+                caller.check()?;
+                registry.check_registered(key)?;
+                if let Some(error) = failure {
+                    return Err(error);
+                }
                 EventReadOutcome::Page(EventReadPage {
                     next: page.next,
                     events,
@@ -342,6 +382,34 @@ impl SessionStore {
         })
     }
 
+    fn typed_page_visible<'a>(
+        &self,
+        caller: TypedEventCaller<'_>,
+        agent: &aw_control::AgentRef,
+        manifests: impl IntoIterator<Item = &'a str>,
+    ) -> Result<bool> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction())?;
+        if let Some(origin) = caller.origin {
+            crate::host_operation::authorized_origin_in(&tx, caller.actor, origin)?;
+        }
+        if !matches!(
+            event_authority::authorize_agent_ref(&tx, caller.actor, agent.as_str())?,
+            EventAuthorization::Allow(_)
+        ) {
+            return Ok(false);
+        }
+        for manifest in manifests {
+            if !matches!(
+                history_owner::authorize_event_manifest_reader(&tx, caller.actor, manifest)?,
+                DisclosureAuthorization::Allow { .. }
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn events_page_scoped(
         &self,
         actor: &PrincipalId,
@@ -350,6 +418,18 @@ impl SessionStore {
         after: EventReadAfter,
         budget: &mut PageBudget,
     ) -> Result<EventReadOutcome> {
+        self.events_page_projected(actor, scope, subject, after, budget, project_event)
+    }
+
+    fn events_page_projected<E>(
+        &self,
+        actor: &PrincipalId,
+        scope: ReadScope<'_>,
+        subject: &str,
+        after: EventReadAfter,
+        budget: &mut PageBudget,
+        project: impl FnMut(EventCandidate, EventEnvelope) -> E,
+    ) -> Result<EventReadOutcome<E>> {
         if !(1..=MAX_VISIBLE_EVENTS).contains(&budget.limit) {
             return Err(Error::Limit("Event read limit must be 1..256"));
         }
@@ -375,7 +455,7 @@ impl SessionStore {
                 position
             }
         };
-        read_page(&tx, actor, &window, position, budget)
+        read_page(&tx, actor, &window, position, budget, project)
     }
 }
 
@@ -395,7 +475,7 @@ fn read_scope<'a>(
 ) -> Result<ReadWindow<'a>> {
     let pattern = EventPattern::parse_absolute(subject)
         .map_err(|_| Error::Denied("invalid Event subject pattern"))?;
-    let placement = EventSelectorPlacement::for_read(&pattern)?;
+    let placement = EventSelectorPlacement::for_native(&pattern)?;
     if let Some(origin) = scope.origin {
         crate::host_operation::authorized_origin_in(tx, actor, origin)?;
         if let EventSelectorPlacement::Sandbox { reference } = &placement {
@@ -441,13 +521,14 @@ pub(crate) fn starting_checkpoint(
     window.codec.seal(window.tail)
 }
 
-fn read_page(
+fn read_page<E>(
     tx: &Transaction<'_>,
     actor: &PrincipalId,
     window: &ReadWindow<'_>,
     mut position: StorePos,
     budget: &mut PageBudget,
-) -> Result<EventReadOutcome> {
+    mut project: impl FnMut(EventCandidate, EventEnvelope) -> E,
+) -> Result<EventReadOutcome<E>> {
     let placement = &window.placement;
     let Some(placement_snapshot) = event_placement::snapshot(tx, actor, placement)? else {
         return Ok(EventReadOutcome::CheckpointStale);
@@ -460,6 +541,8 @@ fn read_page(
     let mut authority_cache =
         HashMap::<String, EventAuthorization<agent_owner::AgentAccessEvidence>>::new();
     let mut visible_evidence = HashMap::<String, agent_owner::AgentAccessEvidence>::new();
+    // One read snapshot and caller. Native decoding and later wakes reauthorize.
+    let mut manifests = HashMap::<String, EventAuthorization<()>>::new();
 
     while events.len() < budget.limit && budget.scan_left > 0 {
         let result = event_scan::scan_events(
@@ -478,30 +561,24 @@ fn read_page(
                 }
             },
             |source| {
-                // The metadata owner authorized this exact source, not an Agent.
-                if let EventPlacementSnapshot::Metadata { kind, visible } = placement_snapshot {
-                    return Ok(
-                        if visible
-                            && source.kind == kind
-                            && source.reference == placement.reference()
-                        {
-                            EventAuthorization::Allow(None)
-                        } else {
-                            EventAuthorization::Deny
-                        },
-                    );
-                }
-                Ok(event_authority::source_visibility(
+                event_authority::observer_source_visibility(
                     tx,
                     actor,
                     placement,
+                    &placement_snapshot,
                     source,
                     &mut authority_cache,
-                )?
-                .map(Some))
+                )
             },
             |candidate, _source_evidence| {
-                event_authority::candidate_authority(tx, actor, candidate)
+                event_authority::candidate_envelope(candidate)?.authorize_manifest(|manifest| {
+                    if let Some(known) = manifests.get(manifest) {
+                        return Ok(known.clone());
+                    }
+                    let result = event_authority::manifest_authority(tx, actor, manifest)?;
+                    manifests.insert(manifest.to_owned(), result.clone());
+                    Ok(result)
+                })
             },
         )?;
         match result {
@@ -520,14 +597,14 @@ fn read_page(
                         .entry(source.agent_ref)
                         .or_insert(source.access);
                 }
+                position = event.position;
                 if window
                     .scope
                     .schema
                     .is_none_or(|schema| candidate_evidence.schema.as_ref() == Some(schema))
                 {
-                    events.push(project_event(&event, candidate_evidence));
+                    events.push(project(event, candidate_evidence));
                 }
-                position = event.position;
             }
             EventScanResult::ProvenSkip {
                 through,
@@ -570,12 +647,15 @@ fn read_page(
     }))
 }
 
-pub(crate) fn project_event(candidate: &EventCandidate, envelope: EventEnvelope) -> EventReadEvent {
+pub(crate) fn project_event(
+    mut candidate: EventCandidate,
+    envelope: EventEnvelope,
+) -> EventReadEvent {
     EventReadEvent {
-        id: candidate.event_id.clone(),
-        subject: candidate.subject.clone(),
+        data: event_authority::take_read_data(&mut candidate),
+        id: candidate.event_id,
+        subject: candidate.subject,
         event_rev: candidate.event_rev,
-        data: envelope.data,
         // Metadata access does not disclose the editor's login.
         actor: envelope.actor.filter(|_| {
             !matches!(

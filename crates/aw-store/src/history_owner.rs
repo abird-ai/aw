@@ -10,7 +10,7 @@ use crate::{
     SessionBinding, SessionStore,
 };
 use aw_tools::execution_ref::{ExecutionRef, ExecutionSegment};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -452,6 +452,33 @@ pub(crate) fn event_input_manifest(
 ) -> Result<String> {
     let evidence = json(&serde_json::json!({"source_agent_ref":source_agent_ref}))?;
     let root = authority_root(connection, "agent_source", source_agent_ref, &evidence)?;
+    event_input_source_manifest(connection, root, event_manifest)
+}
+
+pub(crate) fn retained_event_input_manifest(
+    connection: &Connection,
+    source: &crate::event_authority::EventInputSource,
+    event_manifest: Option<&str>,
+) -> Result<String> {
+    use crate::event_authority::EventInputSource;
+    match source {
+        EventInputSource::Agent(source) => {
+            event_input_manifest(connection, &source.agent_ref, event_manifest)
+        }
+        EventInputSource::Metadata { placement, .. } => {
+            let reference = placement.reference();
+            let evidence = json(&serde_json::json!({"source_ref": reference}))?;
+            let root = authority_root(connection, "metadata_event_source", reference, &evidence)?;
+            event_input_source_manifest(connection, root, event_manifest)
+        }
+    }
+}
+
+fn event_input_source_manifest(
+    connection: &Connection,
+    root: String,
+    event_manifest: Option<&str>,
+) -> Result<String> {
     let source_manifest = manifest_from_entries(
         connection,
         &BTreeSet::from([ManifestEntry {
@@ -1363,31 +1390,37 @@ fn manifest_authority_roots_checked(
     ))?;
     while let Some(node) = pending.pop_last() {
         checkpoint()?;
-        let kind: String = db(nodes.query_row([&node], |row| row.get(0)))?;
-        let query = match kind.as_str() {
-            "leaf" => &mut leaves,
-            "branch" => &mut branches,
-            _ => return Err(Error::Storage("unknown disclosure manifest node kind")),
-        };
-        let rows = db(query.query_map(params![node, MANIFEST_FANOUT + 1], |row| {
-            row.get::<_, String>(0)
-        }))?;
+        let leaf = db(nodes.query_row([&node], |row| {
+            Ok(match row.get_ref(0)? {
+                ValueRef::Text(b"leaf") => Some(true),
+                ValueRef::Text(b"branch") => Some(false),
+                _ => None,
+            })
+        }))?
+        .ok_or(Error::Storage("unknown disclosure manifest node kind"))?;
+        let query = if leaf { &mut leaves } else { &mut branches };
+        let mut rows = db(query.query(params![node, MANIFEST_FANOUT + 1]))?;
         visited.insert(node);
-        for (index, row) in rows.enumerate() {
+        for index in 0..=MANIFEST_FANOUT {
+            let Some(row) = db(rows.next())? else { break };
             if index == MANIFEST_FANOUT {
                 return Err(Error::Storage("disclosure manifest fanout corrupted"));
             }
-            let entry = db(row)?;
-            if kind == "leaf" {
-                roots.insert(entry);
-                if roots.len() > MAX_MANIFEST_INPUTS {
-                    return Err(Error::Limit("disclosure authority root bound exceeded"));
+            let entry = db(row.get_ref(0))?
+                .as_str()
+                .map_err(|_| Error::Storage("invalid disclosure manifest link"))?;
+            if leaf {
+                if !roots.contains(entry) {
+                    if roots.len() == MAX_MANIFEST_INPUTS {
+                        return Err(Error::Limit("disclosure authority root bound exceeded"));
+                    }
+                    roots.insert(entry.to_owned());
                 }
-            } else if !visited.contains(&entry) {
-                pending.insert(entry);
-                if visited.len() + pending.len() > MAX_MANIFEST_WALK_NODES {
+            } else if !visited.contains(entry) && !pending.contains(entry) {
+                if visited.len() + pending.len() == MAX_MANIFEST_WALK_NODES {
                     return Err(Error::Limit("disclosure manifest walk bound exceeded"));
                 }
+                pending.insert(entry.to_owned());
             }
         }
     }
@@ -1603,6 +1636,7 @@ enum Requirement {
     Private(Ceiling),
     Source(Ceiling),
     Agent(String),
+    Metadata(crate::event_placement::EventSelectorPlacement),
     Session { digest: String, session: String },
     Materialized(String),
     Unknown,
@@ -1640,6 +1674,10 @@ fn decode_requirements(
         requirements.push(match kind.as_str() {
             source::KIND | source::CONTEXT_KIND => Requirement::Source(crate::decode(&evidence)?),
             "agent_source" => Requirement::Agent(key),
+            "metadata_event_source" => Requirement::Metadata(
+                crate::event_placement::EventSelectorPlacement::metadata_ref(&key)
+                    .ok_or(Error::Storage("invalid metadata Event disclosure root"))?,
+            ),
             "legacy_session" => Requirement::Session {
                 digest,
                 session: key,
@@ -1672,7 +1710,7 @@ fn validate_manifest_expansion(
 }
 
 /// Accepted Inputs constrain a new viewer before there is even a Turn.
-/// A prior grant covers its exact prompts, not later Inputs to the same Agent.
+/// Only exact prompt coverage counts; a sealed result isn't an Input grant.
 fn validate_input_expansion(
     connection: &Connection,
     actor: &PrincipalId,
@@ -1682,24 +1720,28 @@ fn validate_input_expansion(
     covered_grant: Option<&str>,
 ) -> Result<()> {
     let mut query = db(connection.prepare_cached(
-        "WITH covered AS (
-             SELECT r.session_id,r.branch_id,r.turn_id,r.event_input_delivery_id
+        "WITH covered_span AS (
+             SELECT b.local_span_id
              FROM history_grants g JOIN history_bases b ON b.base_id=g.base_id
-             JOIN history_span_nodes n ON n.span_id=b.local_span_id
-             JOIN runs r ON r.prompt_node=n.node_id WHERE g.grant_id=?5
+             WHERE g.grant_id=?5
          )
          SELECT i.disclosure_manifest FROM agent_event_inputs i
          WHERE i.recipient_session_id=?1 AND i.recipient_branch_id=?2
            AND NOT EXISTS(SELECT 1 FROM agent_event_input_audience a
                WHERE a.delivery_id=i.delivery_id AND a.principal_kind=?3 AND a.principal_handle=?4)
-           AND NOT EXISTS(SELECT 1 FROM covered c WHERE c.event_input_delivery_id=i.delivery_id)
+           AND (?5 IS NULL OR NOT EXISTS(SELECT 1 FROM history_span_nodes n
+               WHERE n.span_id=(SELECT local_span_id FROM covered_span)
+                 AND n.node_id=(SELECT r.prompt_node FROM runs r
+                                WHERE r.event_input_delivery_id=i.delivery_id)))
          UNION
          SELECT i.manifest_digest FROM legacy_event_input_compat i
          WHERE i.session_id=?1 AND i.branch_id=?2
            AND NOT EXISTS(SELECT 1 FROM legacy_event_input_compat_audience a
                WHERE a.input_request_id=i.input_request_id AND a.principal_kind=?3 AND a.principal_handle=?4)
-           AND NOT EXISTS(SELECT 1 FROM covered c
-               WHERE c.session_id=?1 AND c.branch_id=?2 AND c.turn_id=i.turn_id)
+           AND (?5 IS NULL OR NOT EXISTS(SELECT 1 FROM history_span_nodes n
+               WHERE n.span_id=(SELECT local_span_id FROM covered_span)
+                 AND n.node_id=(SELECT r.prompt_node FROM runs r
+                                WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=i.turn_id)))
          LIMIT ?6",
     ))?;
     let rows = db(query.query_map(
@@ -1742,6 +1784,7 @@ impl Requirement {
             Self::Agent(key) => {
                 validate_agent_source_expansion(connection, actor, key, kind, handle)
             }
+            Self::Metadata(placement) => authorize_metadata_principal(connection, placement, kind, handle),
             Self::Session { digest, session } => {
                 if prior_sessions.is_some_and(|roots| roots.contains(digest)) {
                     return Ok(());
@@ -1756,6 +1799,23 @@ impl Requirement {
             )),
         }
     }
+}
+
+// Metadata cannot be delegated via Agent Share or a mutable group ACL.
+// Check each named viewer directly with the resource owner.
+fn authorize_metadata_principal(
+    connection: &Connection,
+    placement: &crate::event_placement::EventSelectorPlacement,
+    kind: &str,
+    handle: &str,
+) -> Result<()> {
+    if kind != "user" {
+        return Err(Error::Denied(
+            "metadata Event audience requires exact users",
+        ));
+    }
+    let viewer = crate::stable_user_principal(handle)?;
+    crate::event_placement::admit(connection, &viewer, placement).map(|_| ())
 }
 
 fn materialized_policy_state(
@@ -1826,7 +1886,7 @@ fn authorize_manifest_reader_in(
         && roots.iter().any(|(_, kind, _, _)| {
             !matches!(
                 kind.as_str(),
-                source::KIND | source::CONTEXT_KIND | "agent_source"
+                source::KIND | source::CONTEXT_KIND | "agent_source" | "metadata_event_source"
             )
         })
     {
@@ -1860,6 +1920,23 @@ fn authorize_manifest_reader_in(
                         Err(error) => return Err(error),
                     },
                     None => return Ok(DisclosureAuthorization::Unknown),
+                }
+            }
+            Requirement::Metadata(placement) => {
+                match crate::event_authority::metadata_access_generation(
+                    connection, actor, &placement,
+                )? {
+                    crate::event_scan::EventAuthorization::Allow(access) => {
+                        if let Some(hash) = generation.as_deref_mut() {
+                            hash.update(access);
+                        }
+                    }
+                    crate::event_scan::EventAuthorization::Deny => {
+                        return Ok(DisclosureAuthorization::Deny)
+                    }
+                    crate::event_scan::EventAuthorization::Unknown => {
+                        return Ok(DisclosureAuthorization::Unknown)
+                    }
                 }
             }
             Requirement::Session { session, .. } => {
@@ -1902,78 +1979,122 @@ fn authorize_manifest_reader_in(
 pub(crate) fn authorize_event_delivery(
     connection: &Connection,
     actor: &PrincipalId,
-    source_agent_ref: &str,
+    source_scope_ref: &str,
     recipient_agent_ref: &str,
     manifest: Option<&str>,
 ) -> Result<DisclosureAuthorization> {
-    let Some((source_session, source_branch)) =
-        agent_owner::key_for_ref_optional(connection, source_agent_ref)?
-    else {
-        return Ok(DisclosureAuthorization::Unknown);
-    };
     let Some((recipient_session, recipient_branch)) =
         agent_owner::key_for_ref_optional(connection, recipient_agent_ref)?
     else {
         return Ok(DisclosureAuthorization::Deny);
     };
-    let source_agent = agent_owner::AgentKey::new(&source_session, &source_branch);
     let recipient_agent = agent_owner::AgentKey::new(&recipient_session, &recipient_branch);
-    let source_audience = current_agent_audience(connection, source_agent)?;
     let recipient_audience = current_agent_audience(connection, recipient_agent)?;
-
-    if recipient_audience
-        .iter()
-        .any(|principal| !source_audience.contains(principal))
+    if let Some(blocked) =
+        event_source_audience_block_in(connection, actor, source_scope_ref, &recipient_audience)?
     {
-        match agent_owner::authorize_permission(
-            connection,
-            actor,
-            source_agent,
-            agent_owner::AgentPermission::Share,
-        ) {
-            Ok(_) => {}
-            Err(Error::Denied(_)) => return Ok(DisclosureAuthorization::Deny),
-            Err(Error::Conflict(_)) => return Ok(DisclosureAuthorization::Unknown),
-            Err(error) => return Err(error),
+        return Ok(blocked);
+    }
+    Ok(event_manifest_block_in(
+        connection,
+        actor,
+        &recipient_session,
+        &recipient_audience,
+        manifest,
+    )?
+    .unwrap_or_else(|| DisclosureAuthorization::Allow {
+        audience: recipient_audience.into_iter().collect(),
+    }))
+}
+
+/// Check whether this source can reach the recipient's current audience.
+/// Reuse only in the same snapshot, with the same caller and audience.
+pub(crate) fn event_source_audience_block_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    source_scope_ref: &str,
+    recipient_audience: &BTreeSet<(String, String)>,
+) -> Result<Option<DisclosureAuthorization>> {
+    if let Some(placement) =
+        crate::event_placement::EventSelectorPlacement::metadata_ref(source_scope_ref)
+    {
+        for (kind, handle) in recipient_audience {
+            if let Some(decision) = classify_disclosure_check(authorize_metadata_principal(
+                connection, &placement, kind, handle,
+            ))? {
+                return Ok(Some(decision));
+            }
+        }
+    } else {
+        let Some((source_session, source_branch)) =
+            agent_owner::key_for_ref_optional(connection, source_scope_ref)?
+        else {
+            return Ok(Some(DisclosureAuthorization::Unknown));
+        };
+        let source_agent = agent_owner::AgentKey::new(&source_session, &source_branch);
+        let source_audience = current_agent_audience(connection, source_agent)?;
+        if recipient_audience
+            .iter()
+            .any(|principal| !source_audience.contains(principal))
+        {
+            match agent_owner::authorize_permission(
+                connection,
+                actor,
+                source_agent,
+                agent_owner::AgentPermission::Share,
+            ) {
+                Ok(_) => {}
+                Err(Error::Denied(_)) => return Ok(Some(DisclosureAuthorization::Deny)),
+                Err(Error::Conflict(_)) => return Ok(Some(DisclosureAuthorization::Unknown)),
+                Err(error) => return Err(error),
+            }
         }
     }
+    Ok(None)
+}
 
+/// Check the exact Event's retained requirements independently of its source.
+pub(crate) fn event_manifest_block_in(
+    connection: &Connection,
+    actor: &PrincipalId,
+    recipient_session: &str,
+    recipient_audience: &BTreeSet<(String, String)>,
+    manifest: Option<&str>,
+) -> Result<Option<DisclosureAuthorization>> {
     if let Some(manifest) = manifest {
         for root in requirements(connection, manifest)? {
             match &root {
                 Requirement::Materialized(key) => {
                     let Some((status, _, _)) = materialized_policy_state(connection, key)? else {
-                        return Ok(DisclosureAuthorization::Deny);
+                        return Ok(Some(DisclosureAuthorization::Deny));
                     };
                     // No release contract for the whole recipient audience.
-                    return Ok(if status == "active" {
+                    return Ok(Some(if status == "active" {
                         DisclosureAuthorization::Unknown
                     } else {
                         DisclosureAuthorization::Deny
-                    });
+                    }));
                 }
-                Requirement::Unknown => return Ok(DisclosureAuthorization::Unknown),
+                Requirement::Unknown => return Ok(Some(DisclosureAuthorization::Unknown)),
                 _ => {}
             }
-            for (kind, handle) in &recipient_audience {
+            for (kind, handle) in recipient_audience {
                 let check = root
                     .authorize_principal(connection, actor, kind, handle, None)
                     .and_then(|()| match root {
                         Requirement::Source(_) => {
-                            source::require_private_audience(connection, &recipient_session, handle)
+                            source::require_private_audience(connection, recipient_session, handle)
                         }
                         _ => Ok(()),
                     });
                 if let Some(decision) = classify_disclosure_check(check)? {
-                    return Ok(decision);
+                    return Ok(Some(decision));
                 }
             }
         }
     }
 
-    Ok(DisclosureAuthorization::Allow {
-        audience: recipient_audience.into_iter().collect(),
-    })
+    Ok(None)
 }
 
 fn direct_acl_rows(
@@ -3032,8 +3153,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn full_agent_access_mints_and_reuses_history_disclosure_grants() {
+    #[tokio::test]
+    async fn full_agent_access_mints_and_reuses_history_disclosure_grants() {
         let store = SessionStore::in_memory().unwrap();
         let owner = PrincipalId::new("internal:fixture:access-owner").unwrap();
         let manager = PrincipalId::new("internal:fixture:access-manager").unwrap();
@@ -3239,7 +3360,7 @@ mod tests {
         let rev = store
             .agent_public_revision(&owner, &session.id, &branch.id)
             .unwrap();
-        let restore = |actor| {
+        let restore = |actor, rev| {
             store.agent_access_set(
                 actor,
                 &session.id,
@@ -3253,9 +3374,32 @@ mod tests {
             grant(&manager, &bob_ref, rev),
             Err(Error::Denied(_))
         ));
-        assert!(matches!(restore(&manager), Err(Error::Denied(_))));
-        restore(&owner).expect("current source Share covers the new Input");
-        assert_eq!(grant_pointer().as_deref(), Some(second_grant.as_str()));
+        assert!(matches!(restore(&manager, rev), Err(Error::Denied(_))));
+
+        // Sealing the result for a different viewer does not authorize Bob
+        // for the Input accepted while he was absent.
+        let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        journal.bind_event_input(&run.ready_inputs[0]).unwrap();
+        start_turn(&journal, &owner, 1).await;
+        finish_turn(&journal, &owner, 1).await;
+        let rev = store
+            .agent_public_revision(&owner, &session.id, &branch.id)
+            .unwrap();
+        let rev = store
+            .agent_access_set(
+                &owner,
+                &session.id,
+                &branch.id,
+                &newcomer_ref,
+                Some(crate::AgentPermissions::VIEW_ONLY),
+                rev,
+            )
+            .unwrap();
+        let newer_grant = grant_pointer().unwrap();
+        assert_ne!(newer_grant, second_grant);
+        assert!(matches!(restore(&manager, rev), Err(Error::Denied(_))));
+        restore(&owner, rev).expect("current source Share covers the Input");
+        assert_eq!(grant_pointer().as_deref(), Some(newer_grant.as_str()));
     }
 
     #[test]
@@ -3864,12 +4008,22 @@ mod tests {
         assert_eq!(connection.total_changes() - before, 3);
         let roots = manifest_authority_roots_requiring(
             &connection,
-            vec![union.clone()],
-            &BTreeSet::from([first.clone(), delta]),
+            vec![union.clone(), first.clone()],
+            &BTreeSet::from([first.clone(), delta.clone()]),
         )
         .unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].1, source::KIND);
+        assert!(matches!(
+            manifest_authority_roots_requiring(
+                &connection,
+                vec![first.clone()],
+                &BTreeSet::from([delta]),
+            ),
+            Err(Error::Storage(
+                "context manifest lost its original inherited closure"
+            ))
+        ));
         let mut reachable = connection
             .prepare(
                 "WITH RECURSIVE nodes(digest) AS (

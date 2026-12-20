@@ -12,13 +12,13 @@ use crate::{
     Error, PrincipalId, Result, SessionParticipationAction,
 };
 use aw_control::{PrincipalRef, SandboxRef};
-use aw_tools::event_subject::{EventPattern, EventSubject};
+use aw_tools::event_subject::EventPattern;
 use rusqlite::Connection;
 use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EventSelectorPlacement {
-    /// Exact metadata only. Neither kind is a persisted delivery route.
+    /// Exact built-in metadata source.
     Group {
         reference: PrincipalRef,
     },
@@ -42,26 +42,40 @@ pub(crate) enum EventSelectorPlacement {
 }
 
 impl EventSelectorPlacement {
-    pub(crate) fn for_read(pattern: &EventPattern) -> Result<Self> {
+    /// Native Event consumers share the exact metadata placement proof.
+    pub(crate) fn for_native(pattern: &EventPattern) -> Result<Self> {
         Self::from_pattern(pattern).or_else(|error| {
-            let Some(subject) = EventSubject::parse(pattern.as_str())
-                .ok()
-                .filter(|subject| subject.event_name() == "changed")
-            else {
-                return Err(error);
-            };
-            let source = subject.source_ref();
-            if let Ok(reference) = SandboxRef::new(source) {
-                Ok(Self::Sandbox { reference })
-            } else {
-                PrincipalRef::new(source)
-                    .map(|reference| Self::Group { reference })
-                    .map_err(|_| error)
-            }
+            pattern
+                .exact_metadata_change_ref()
+                .and_then(|reference| Self::metadata_ref(&reference))
+                .ok_or(error)
         })
     }
 
-    /// Only placement kinds supported by persisted consumers.
+    pub(crate) fn metadata_ref(source: &str) -> Option<Self> {
+        if let Ok(reference) = SandboxRef::new(source) {
+            Some(Self::Sandbox { reference })
+        } else {
+            PrincipalRef::new(source)
+                .ok()
+                .map(|reference| Self::Group { reference })
+        }
+    }
+
+    pub(crate) fn metadata_domain(&self) -> Result<Option<&str>> {
+        match self {
+            Self::Group { reference } => {
+                principal_groups::principal_coordinates(reference.as_str())
+                    .map(|(domain, _)| Some(domain))
+            }
+            Self::Sandbox { reference } => {
+                project_coordinates(reference.project_ref()).map(|(domain, _, _)| Some(domain))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Agent-subtree selectors, including every selector captured at v54.
     pub(crate) fn from_pattern(pattern: &EventPattern) -> Result<Self> {
         if let Some(reference) = pattern.exact_agent_ref() {
             return Ok(Self::Agent { reference });
@@ -105,6 +119,9 @@ impl EventSelectorPlacement {
         match kind {
             "agent" => Ok(Self::Agent { reference }),
             "project" => Ok(Self::Project { reference }),
+            "group" | "sandbox" => Self::metadata_ref(&reference)
+                .filter(|placement| placement.kind() == kind)
+                .ok_or(Error::Storage("invalid stored metadata Event placement")),
             "universe" => {
                 let pattern = EventPattern::parse_absolute(&reference)
                     .map_err(|_| Error::Storage("invalid stored Event universe pattern"))?;
@@ -203,76 +220,26 @@ pub(crate) fn admit(
     actor: &PrincipalId,
     placement: &EventSelectorPlacement,
 ) -> Result<EventPlacementSnapshot> {
-    match placement {
-        EventSelectorPlacement::Group { .. } | EventSelectorPlacement::Sandbox { .. } => {
-            match snapshot(connection, actor, placement)? {
-                Some(current @ EventPlacementSnapshot::Metadata { visible: true, .. }) => {
-                    Ok(current)
-                }
-                _ => Err(Error::Denied(
-                    "Event selector unavailable or not authorized",
-                )),
-            }
+    admit_if_local(connection, actor, placement)?.ok_or_else(|| {
+        if matches!(placement, EventSelectorPlacement::Universe { .. }) {
+            Error::Denied("Event selector spans an unavailable Event store")
+        } else {
+            unavailable()
         }
-        EventSelectorPlacement::Agent { reference } => {
-            let Some((session, branch)) = agent_owner::key_for_ref_optional(connection, reference)?
-            else {
-                return Err(Error::Denied(
-                    "Event selector unavailable or not authorized",
-                ));
-            };
-            agent_owner::authorize_access(
-                connection,
-                actor,
-                agent_owner::AgentKey::new(&session, &branch),
-                SessionParticipationAction::View,
-            )
-            .map_err(|error| match error {
-                Error::Denied(_) => Error::Denied("Event selector unavailable or not authorized"),
-                other => other,
-            })?;
-            Ok(EventPlacementSnapshot::Agent { session, branch })
-        }
-        EventSelectorPlacement::Project { reference } => {
-            let (domain, _identity, workspace) = project_coordinates(reference)?;
-            let Some(current) =
-                resources::active_local_hosted_workspace_exact_in(connection, workspace)?
-            else {
-                return Err(Error::Denied(
-                    "Event selector unavailable or not authorized",
-                ));
-            };
-            if current.domain_id != domain
-                || !resources::has_active_domain_membership(connection, actor, domain)?
-            {
-                return Err(Error::Denied(
-                    "Event selector unavailable or not authorized",
-                ));
-            }
-            Ok(EventPlacementSnapshot::Project {
-                domain: domain.to_owned(),
-                workspace: workspace.to_owned(),
-            })
-        }
-        EventSelectorPlacement::Universe { domain, .. } => {
-            let domains = resources::authorized_event_domain_placements(
-                connection,
-                actor,
-                domain.as_deref(),
-            )?;
-            if domain.is_some() && domains.is_empty() {
-                return Err(Error::Denied(
-                    "Event selector unavailable or not authorized",
-                ));
-            }
-            if !universe_is_local(connection, &domains)? {
-                return Err(Error::Denied(
-                    "Event selector spans an unavailable Event store",
-                ));
-            }
-            Ok(EventPlacementSnapshot::Universe)
-        }
-    }
+    })
+}
+
+/// Reauthorize in one snapshot. `None` is stale placement, not a denied scan.
+pub(crate) fn admit_if_local(
+    connection: &Connection,
+    actor: &PrincipalId,
+    placement: &EventSelectorPlacement,
+) -> Result<Option<EventPlacementSnapshot>> {
+    resolve(connection, actor, placement, true)
+}
+
+fn unavailable() -> Error {
+    Error::Denied("Event selector unavailable or not authorized")
 }
 
 /// Current structural/completeness snapshot under the caller's current Domain
@@ -283,7 +250,16 @@ pub(crate) fn snapshot(
     actor: &PrincipalId,
     placement: &EventSelectorPlacement,
 ) -> Result<Option<EventPlacementSnapshot>> {
-    match placement {
+    resolve(connection, actor, placement, false)
+}
+
+fn resolve(
+    connection: &Connection,
+    actor: &PrincipalId,
+    placement: &EventSelectorPlacement,
+    require_authority: bool,
+) -> Result<Option<EventPlacementSnapshot>> {
+    let current = match placement {
         EventSelectorPlacement::Group { reference } => metadata_snapshot(
             connection,
             EventSourceKind::Principal,
@@ -304,18 +280,40 @@ pub(crate) fn snapshot(
             metadata_snapshot(connection, EventSourceKind::Sandbox, owner)
         }
         EventSelectorPlacement::Agent { reference } => {
-            Ok(agent_owner::key_for_ref_optional(connection, reference)?
-                .map(|(session, branch)| EventPlacementSnapshot::Agent { session, branch }))
+            let Some((session, branch)) = agent_owner::key_for_ref_optional(connection, reference)?
+            else {
+                return Ok(None);
+            };
+            if require_authority {
+                agent_owner::authorize_access(
+                    connection,
+                    actor,
+                    agent_owner::AgentKey::new(&session, &branch),
+                    SessionParticipationAction::View,
+                )
+                .map_err(|error| match error {
+                    Error::Denied(_) => unavailable(),
+                    other => other,
+                })?;
+            }
+            Ok(Some(EventPlacementSnapshot::Agent { session, branch }))
         }
         EventSelectorPlacement::Project { reference } => {
             let (domain, _identity, workspace) = project_coordinates(reference)?;
-            let current = resources::active_local_hosted_workspace_exact_in(connection, workspace)?;
-            Ok(current
-                .filter(|current| current.domain_id == domain)
-                .map(|_| EventPlacementSnapshot::Project {
-                    domain: domain.to_owned(),
-                    workspace: workspace.to_owned(),
-                }))
+            let local = resources::active_local_hosted_workspace_exact_in(connection, workspace)?
+                .is_some_and(|current| current.domain_id == domain);
+            if !local {
+                return Ok(None);
+            }
+            if require_authority
+                && !resources::has_active_domain_membership(connection, actor, domain)?
+            {
+                return Err(unavailable());
+            }
+            Ok(Some(EventPlacementSnapshot::Project {
+                domain: domain.to_owned(),
+                workspace: workspace.to_owned(),
+            }))
         }
         EventSelectorPlacement::Universe { domain, .. } => {
             let domains = resources::authorized_event_domain_placements(
@@ -323,12 +321,24 @@ pub(crate) fn snapshot(
                 actor,
                 domain.as_deref(),
             )?;
+            if require_authority && domain.is_some() && domains.is_empty() {
+                return Err(unavailable());
+            }
             Ok(
                 universe_is_local(connection, &domains)?
                     .then_some(EventPlacementSnapshot::Universe),
             )
         }
+    }?;
+    if require_authority
+        && matches!(
+            current,
+            Some(EventPlacementSnapshot::Metadata { visible: false, .. })
+        )
+    {
+        return Err(unavailable());
     }
+    Ok(current)
 }
 
 // Revocation hides unread rows. Only a visible remote authority
@@ -408,6 +418,7 @@ mod tests {
     };
     use aw_agent_core::EventHandlerRegistry;
     use aw_store_api::SessionBackend as _;
+    use aw_tools::event_subject::EventSubject;
     use std::path::PathBuf;
 
     fn binding() -> SessionBinding {
@@ -424,6 +435,12 @@ mod tests {
     #[tokio::test]
     async fn authorized_same_store_universe_is_complete_and_remote_scope_stales_all_consumers() {
         let store = SessionStore::in_memory().unwrap();
+        // Exercise an actual v78 cursor and pending receipt through the schema upgrade.
+        {
+            let mut connection = store.inner.conn.lock().unwrap();
+            *connection = Connection::open_in_memory().unwrap();
+            crate::initialize_through(&mut connection, 78).unwrap();
+        }
         let actor = PrincipalId::new("local").unwrap();
         let (session, branch) = store.create(&actor, "universe source", binding()).unwrap();
         let agent_binding = store
@@ -488,6 +505,14 @@ mod tests {
             .events_subscribe(&actor, pattern, &agent_ref, true)
             .unwrap();
         assert!(subscription.changed);
+        let once = EventSubject::from_resource_ref(&second_agent_ref, "#ready").unwrap();
+        {
+            let mut c = store.connection().unwrap();
+            let tx = c.transaction().unwrap();
+            SessionStore::subscribe_events_in(&tx, &actor, once.as_str(), &agent_ref, true, true)
+                .unwrap();
+            tx.commit().unwrap();
+        }
 
         let registry = EventHandlerRegistry::new();
         let handler_key = registry
@@ -543,14 +568,6 @@ mod tests {
             ]
         );
 
-        let subscription_run = store
-            .deliver_current_event_for_test(&agent_ref, pattern, 16)
-            .unwrap();
-        assert!(!subscription_run.lagged);
-        assert_eq!(subscription_run.accepted, 1);
-        assert_eq!(subscription_run.skipped, 1);
-        assert_eq!(subscription_run.ready_inputs.len(), 1);
-
         let delivery = |expected_scope: &str| {
             let EventHandlerPoll::Delivery(delivery) =
                 store.events_handler_poll(&handler, &authority).unwrap()
@@ -598,12 +615,6 @@ mod tests {
                 .unwrap(),
             EventReadOutcome::Page(_)
         ));
-        assert!(
-            !store
-                .deliver_current_event_for_test(&agent_ref, pattern, 16)
-                .unwrap()
-                .lagged
-        );
         assert_eq!(delivery("second-domain"), second);
         assert!(ack(&second.receipt).unwrap().advanced);
         store
@@ -615,8 +626,32 @@ mod tests {
             )
             .unwrap();
         let outstanding = delivery("still-local");
+        {
+            let mut connection = store.inner.conn.lock().unwrap();
+            crate::initialize_through(&mut connection, 79).unwrap();
+            crate::initialize(&mut connection).unwrap();
+        }
+        assert_eq!(delivery("still-local"), outstanding);
+        let once_run = store
+            .deliver_current_event_for_test(&agent_ref, once.as_str(), 16)
+            .unwrap();
+        assert_eq!(once_run.accepted, 1);
+        assert_eq!(
+            store
+                .deliver_current_event_for_test(&agent_ref, once.as_str(), 16)
+                .unwrap()
+                .accepted,
+            0
+        );
+        let subscription_run = store
+            .deliver_current_event_for_test(&agent_ref, pattern, 16)
+            .unwrap();
+        assert!(!subscription_run.lagged);
+        assert_eq!(subscription_run.accepted, 1);
+        assert_eq!(subscription_run.skipped, 2);
+        assert_eq!(subscription_run.ready_inputs.len(), 1);
 
-        // Metadata placement is exact and read-only even for a manager of both endpoints.
+        // Every native consumer uses the same exact metadata selector.
         let group = store
             .create_principal_group(&actor, Some(&second_domain.id), "reviewers", &[])
             .unwrap();
@@ -650,23 +685,107 @@ mod tests {
             let baseline = store
                 .events_read_page(&actor, subject.as_str(), EventReadAfter::Now, 1)
                 .unwrap();
-            assert!(matches!(
-                store.events_subscribe(&actor, subject.as_str(), &second_agent_ref, true),
-                Err(Error::Denied(_))
-            ));
+            assert!(
+                store
+                    .events_subscribe(&actor, subject.as_str(), &second_agent_ref, true)
+                    .unwrap()
+                    .changed
+            );
             let key = registry
                 .register("fixture", name, subject.as_str(), 1, ())
                 .unwrap();
-            assert!(matches!(
-                store.events_handler_activate(
-                    &key.descriptor(),
-                    &authority,
-                    EventHandlerStart::Now
-                ),
-                Err(Error::Denied(_))
-            ));
-            (subject, crate::event_read::tests::page(baseline).next)
+            let handler = key.descriptor();
+            assert!(
+                store
+                    .events_handler_activate(&handler, &authority, EventHandlerStart::Now)
+                    .unwrap()
+                    .changed
+            );
+            (
+                subject,
+                crate::event_read::tests::page(baseline).next,
+                handler,
+            )
         });
+        let group = store
+            .edit_principal_group(
+                &actor,
+                Some(&second_domain.id),
+                &group.principal_handle,
+                None,
+                Some(std::slice::from_ref(&actor)),
+                group.rev,
+            )
+            .unwrap();
+        let group_pattern = metadata[0].0.as_str();
+        let run = store
+            .deliver_current_event_for_test(&second_agent_ref, group_pattern, 16)
+            .unwrap();
+        assert_eq!(run.accepted, 1);
+        let rule = store
+            .event_wake_rules(&actor, &second_agent_ref, None, 8)
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.subject == group_pattern)
+            .unwrap();
+        let epoch = {
+            let c = store.connection().unwrap();
+            crate::workspace_writer::workspace_writer_for_session(&c, &second_session.id)
+                .unwrap()
+                .writer_epoch
+        };
+        let recover = || {
+            let mut projected = Vec::new();
+            store
+                .reconcile_event_wake(
+                    &actor,
+                    &rule,
+                    16,
+                    epoch,
+                    || Ok(()),
+                    |input| {
+                        assert_eq!(input.source_ref, group.reference);
+                        projected.push(input.delivery_id.clone());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            projected
+        };
+        assert_eq!(recover(), run.ready_inputs);
+        let group_handler = &metadata[0].2;
+        let poll_group = || {
+            store
+                .events_handler_poll(group_handler, &authority)
+                .unwrap()
+        };
+        let EventHandlerPoll::Delivery(group_delivery) = poll_group() else {
+            panic!("expected exact Group invalidation");
+        };
+        assert_eq!(group_delivery.event.subject, metadata[0].0.as_str());
+        assert_eq!(group_delivery.event.actor, None);
+        let membership = |status| {
+            let c = store.connection().unwrap();
+            let user = crate::user_for_principal(&c, &actor).unwrap().unwrap();
+            c.execute(
+                "UPDATE domain_memberships SET status=?1 WHERE domain_id=?2 AND user_id=?3",
+                rusqlite::params![status, second_domain.id, user],
+            )
+            .unwrap();
+        };
+        membership("revoked");
+        assert_eq!(poll_group(), EventHandlerPoll::Blocked);
+        assert!(matches!(
+            store.events_handler_ack(group_handler, &authority, &group_delivery.receipt),
+            Err(Error::Conflict(
+                "EventHandler authority unavailable before ACK"
+            ))
+        ));
+        membership("active");
+        assert_eq!(
+            poll_group(),
+            EventHandlerPoll::Delivery(group_delivery.clone())
+        );
 
         // Once one Domain actually authorized for this actor moves to another
         // Event authority store, every ordered consumer must reject the partial
@@ -682,13 +801,22 @@ mod tests {
                 .unwrap();
         }
 
-        for (subject, cursor) in metadata {
+        assert!(recover().is_empty());
+        assert!(matches!(
+            store.events_handler_ack(group_handler, &authority, &group_delivery.receipt),
+            Err(Error::Conflict("EventHandler became stale before ACK"))
+        ));
+        for (subject, cursor, handler) in metadata {
             let read = |after| store.events_read_page(&actor, subject.as_str(), after, 1);
             assert_eq!(
                 read(EventReadAfter::Checkpoint(cursor)).unwrap(),
                 EventReadOutcome::CheckpointStale
             );
             assert!(matches!(read(EventReadAfter::Now), Err(Error::Denied(_))));
+            assert_eq!(
+                store.events_handler_poll(&handler, &authority).unwrap(),
+                EventHandlerPoll::Lagged
+            );
         }
         assert!(matches!(
             store.edit_principal_group(

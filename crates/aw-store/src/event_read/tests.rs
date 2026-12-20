@@ -97,11 +97,13 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
     let origin = create_agent(&store, &actor, &dir.0);
     let subject =
         aw_tools::event_subject::EventSubject::from_resource_ref(&origin, "#ready").unwrap();
-    for _ in 0..2 {
-        store
-            .events_publish(&actor, &origin, "#ready", None)
-            .unwrap();
-    }
+    let payload = serde_json::json!({"ready":["first", "second"]});
+    store
+        .events_publish(&actor, &origin, "#ready", Some(&payload))
+        .unwrap();
+    store
+        .events_publish(&actor, &origin, "#ready", None)
+        .unwrap();
     let read = |store: &SessionStore, after| {
         store
             .events_page_scoped(
@@ -119,6 +121,7 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
     let start = EventReadAfter::Checkpoint(history.next);
     let lost = page(read(&store, start.clone()));
     assert_eq!(lost.events.len(), 1);
+    assert_eq!(lost.events[0].data, Some(payload));
     drop(store);
 
     let reopened = SessionStore::open(&dir.0).unwrap();
@@ -126,6 +129,7 @@ fn checkpoints_replay_retained_pages_across_restart_and_enforce_scope() {
     assert_eq!(retried.events, lost.events);
     let next = page(read(&reopened, EventReadAfter::Checkpoint(retried.next)));
     assert_eq!(next.events.len(), 1);
+    assert_eq!(next.events[0].data, None);
     assert_ne!(next.events[0].id, retried.events[0].id);
     assert!(page(read(&reopened, EventReadAfter::Checkpoint(next.next)))
         .events
@@ -362,9 +366,30 @@ async fn typed_wait_ignores_manual_wakes_and_rechecks_the_key_at_timeout() {
 #[test]
 fn typed_pages_replay_only_the_selected_schema_under_current_agent_access() {
     use aw_agent_core::EventTypeRegistry;
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Serialize)]
     struct Count {
         n: u32,
+    }
+
+    type DecodeAction = Box<dyn FnOnce() -> std::result::Result<(), &'static str>>;
+    thread_local! {
+        static ON_DECODE: RefCell<Option<DecodeAction>> = const { RefCell::new(None) };
+    }
+
+    impl<'de> Deserialize<'de> for Count {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+            #[derive(Deserialize)]
+            struct Payload {
+                n: u32,
+            }
+            let Payload { n } = Payload::deserialize(de)?;
+            if let Some(action) = ON_DECODE.take() {
+                action().map_err(serde::de::Error::custom)?;
+            }
+            Ok(Self { n })
+        }
     }
 
     let dir = Fixture(std::env::temp_dir().join(crate::id("aw-typed-event-page").unwrap()));
@@ -412,24 +437,80 @@ fn typed_pages_replay_only_the_selected_schema_under_current_agent_access() {
     let raw = page(ordinary(raw_start));
     assert_eq!(raw.events.len(), 2);
     assert_eq!(first.events[0].id, raw.events[1].id);
-    let other = PrincipalId::new("other").unwrap();
+    let viewer = PrincipalId::new("internal:fixture:typed-page-viewer").unwrap();
+    let read_viewer =
+        |after| store.events_read_typed_page(&reader, &key, &viewer, &agent, after, 1);
     assert!(matches!(
-        store.events_read_typed_page(&reader, &key, &other, &agent, EventReadAfter::Now, 1),
+        read_viewer(EventReadAfter::Now),
         Err(Error::Denied(_))
     ));
+    let group = store
+        .create_principal_group(&actor, None, "Readers", std::slice::from_ref(&viewer))
+        .unwrap();
+    let grant = {
+        let (store, actor, agent) = (store.clone(), actor.clone(), agent.clone());
+        move |allow: bool| {
+            store
+                .agent_access_set_ref(
+                    &actor,
+                    agent.as_str(),
+                    &group.reference,
+                    allow.then_some(crate::AgentPermissions::VIEW_ONLY),
+                    store.agent_get(&actor, agent.as_str()).unwrap().rev,
+                )
+                .unwrap();
+        }
+    };
+    grant(true);
+    let viewer_start = checkpoint(page(read_viewer(EventReadAfter::Earliest).unwrap()).next);
+    for result in [Ok(()), Err("fixture codec refusal")] {
+        let revoke = grant.clone();
+        ON_DECODE.set(Some(Box::new(move || {
+            revoke(false);
+            result
+        })));
+        assert_eq!(
+            read_viewer(viewer_start.clone()).unwrap(),
+            EventReadOutcome::AuthorizationUnavailable
+        );
+        grant(true);
+    }
+    assert_eq!(
+        page(read_viewer(viewer_start).unwrap()).events,
+        first.events
+    );
+    drop(grant);
     drop(store);
     let store = SessionStore::open(&dir.0).unwrap();
-    registry.remove(&key, None).unwrap();
-    let compatible = registry.register::<Count>("example", "count", 1).unwrap();
+    let withdraw = registry.clone();
+    let retiring = key.clone();
+    ON_DECODE.set(Some(Box::new(move || {
+        withdraw.remove(&retiring, None).unwrap();
+        Ok(())
+    })));
     assert!(matches!(
         read(&store, &key, start.clone()),
         Err(Error::Denied("EventType handle is stale"))
     ));
+    let compatible = registry.register::<Count>("example", "count", 1).unwrap();
     assert_eq!(
         page(read(&store, &compatible, start.clone()).unwrap()).events,
         first.events
     );
-    registry.remove(&compatible, None).unwrap();
+    let withdraw = registry.clone();
+    let retiring = compatible.clone();
+    ON_DECODE.set(Some(Box::new(move || {
+        withdraw.remove(&retiring, None).unwrap();
+        Err("fixture codec refusal")
+    })));
+    assert!(matches!(
+        reader.decode_owned(
+            &compatible,
+            Some(&compatible.schema()),
+            Some(serde_json::json!({"n": 7})),
+        ),
+        Err(Error::Denied("EventType handle is stale"))
+    ));
     let wrong_type = registry.register::<String>("example", "count", 1).unwrap();
     assert!(matches!(
         store.events_read_typed_page(&reader, &wrong_type, &actor, &agent, start.clone(), 1),

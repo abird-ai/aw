@@ -9,9 +9,9 @@ use crate::{
     event_placement::{self, EventSelectorPlacement},
     event_projection, event_retention,
     event_scan::{self, EventAuthorization, EventScanFence, EventScanResult, MAX_EVENT_SCAN_ROWS},
-    now,
+    history_owner, now,
     store_scope::{StorePos, StoreScope},
-    Error, PrincipalId, Result, SessionStore,
+    Error, MetadataCaller, PrincipalId, Result, SessionStore,
 };
 use aw_tools::event_subject::EventPattern;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -20,6 +20,13 @@ use std::collections::HashMap;
 
 const HOST_AUTHORITY_REF: &str = "host:events.subscribe";
 pub(crate) const DIRECTORY_WATCH_AUTHORITY: &str = "host:directory-watch-input";
+
+// Snapshot-local source checks; each Input still owns its generation and manifest.
+struct WakeSourceReadiness {
+    generation: EventAuthorization<[u8; 32]>,
+    metadata: bool,
+    audience_allowed: Option<bool>,
+}
 
 enum Delivery<'a> {
     // Absent epoch: original v54 translation only, not attached recovery.
@@ -229,7 +236,7 @@ impl SessionStore {
     ) -> Result<EventSubscriptionUpdate> {
         let pattern = EventPattern::parse_absolute(subject)
             .map_err(|_| Error::Denied("invalid Event subscription subject"))?;
-        let placement = EventSelectorPlacement::from_pattern(&pattern)?;
+        let placement = EventSelectorPlacement::for_native(&pattern)?;
 
         let (recipient_session, recipient_branch) = agent_owner::key_for_ref(tx, recipient_ref)?;
         let recipient = agent_owner::AgentKey::new(&recipient_session, &recipient_branch);
@@ -237,11 +244,36 @@ impl SessionStore {
         crate::workspace_writer::require_workspace_writer_for_session(tx, &recipient_session)?;
 
         if enabled {
+            if authority == DIRECTORY_WATCH_AUTHORITY {
+                crate::resources::project::require_active_agent_project(tx, recipient)?;
+            }
             let (lifecycle, _) = agent_owner::lifecycle(tx, recipient)?;
             if lifecycle != "open" {
                 return Err(Error::Conflict("Event subscription recipient must be open"));
             }
-            event_placement::admit(tx, actor, &placement)?;
+            let snapshot = event_placement::admit(tx, actor, &placement)?;
+            if let event_placement::EventPlacementSnapshot::Metadata { .. } = snapshot {
+                use crate::history_owner::DisclosureAuthorization;
+                match crate::history_owner::authorize_event_delivery(
+                    tx,
+                    actor,
+                    placement.reference(),
+                    recipient_ref,
+                    None,
+                )? {
+                    DisclosureAuthorization::Allow { .. } => {}
+                    DisclosureAuthorization::Deny => {
+                        return Err(Error::Denied(
+                            "metadata Event recipient audience is not authorized",
+                        ))
+                    }
+                    DisclosureAuthorization::Unknown => {
+                        return Err(Error::Conflict(
+                            "metadata Event recipient audience is unavailable",
+                        ))
+                    }
+                }
+            }
         }
 
         let existing = subscription_row(tx, recipient_ref, pattern.as_str())?;
@@ -429,11 +461,11 @@ impl SessionStore {
     }
 
     /// Management-only bounded inspection. after is the exact subject from the
-    /// previous page, matching the crate's existing canonical-key paging style;
-    /// disabled tombstones and private scan/baseline positions stay hidden.
-    pub fn events_subscriptions_list(
+    /// previous page; disabled tombstones and private scan/baseline positions
+    /// stay hidden. A bound caller's origin is authorized in the same snapshot.
+    pub fn events_subscriptions_list<'a>(
         &self,
-        actor: &PrincipalId,
+        caller: impl Into<MetadataCaller<'a>>,
         recipient_ref: &str,
         after: Option<&str>,
         limit: usize,
@@ -441,44 +473,45 @@ impl SessionStore {
         if limit == 0 || limit > 256 {
             return Err(Error::Limit("invalid Event subscription list limit"));
         }
-        let connection = self.connection()?;
-        let (session, branch) = agent_owner::key_for_ref(&connection, recipient_ref)?;
-        let recipient = agent_owner::AgentKey::new(&session, &branch);
-        authorize_management(&connection, actor, recipient)?;
+        caller.into().read(self, |tx, actor| {
+            let (session, branch) = agent_owner::key_for_ref(tx, recipient_ref)?;
+            let recipient = agent_owner::AgentKey::new(&session, &branch);
+            authorize_management(tx, actor, recipient)?;
 
-        if let Some(subject) = after {
-            let exists: bool = db(connection.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM event_subscriptions_current
-                     WHERE recipient_ref=?1 AND subject=?2
-                       AND state IN ('active','lagged')
-                 )",
-                params![recipient_ref, subject],
-                |row| row.get(0),
-            ))?;
-            if !exists {
-                return Err(Error::Denied(
-                    "Event subscription list cursor is unavailable",
-                ));
+            if let Some(subject) = after {
+                let exists: bool = db(tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM event_subscriptions_current
+                         WHERE recipient_ref=?1 AND subject=?2
+                           AND state IN ('active','lagged')
+                     )",
+                    params![recipient_ref, subject],
+                    |row| row.get(0),
+                ))?;
+                if !exists {
+                    return Err(Error::Denied(
+                        "Event subscription list cursor is unavailable",
+                    ));
+                }
             }
-        }
 
-        let mut query = db(connection.prepare(
-            "SELECT s.subject,s.generation,s.state,s.created_by,s.authority_ref,s.created_at,
-                    EXISTS(SELECT 1 FROM event_one_shot_subscriptions o
-                           WHERE (o.recipient_ref,o.subject,o.generation)=(s.recipient_ref,s.subject,s.generation))
-             FROM event_subscriptions_current s
-             WHERE recipient_ref=?1 AND state IN ('active','lagged')
-               AND (?2 IS NULL OR subject>?2)
-             ORDER BY subject
-             LIMIT ?3",
-        ))?;
-        let rows = db(
-            query.query_map(params![recipient_ref, after, limit as i64], |row| {
-                subscription_view(recipient_ref, row)
-            }),
-        )?;
-        db(rows.collect())
+            let mut query = db(tx.prepare_cached(
+                "SELECT s.subject,s.generation,s.state,s.created_by,s.authority_ref,s.created_at,
+                        EXISTS(SELECT 1 FROM event_one_shot_subscriptions o
+                               WHERE (o.recipient_ref,o.subject,o.generation)=(s.recipient_ref,s.subject,s.generation))
+                 FROM event_subscriptions_current s
+                 WHERE recipient_ref=?1 AND state IN ('active','lagged')
+                   AND (?2 IS NULL OR subject>?2)
+                 ORDER BY subject
+                 LIMIT ?3",
+            ))?;
+            let rows = db(
+                query.query_map(params![recipient_ref, after, limit as i64], |row| {
+                    subscription_view(recipient_ref, row)
+                }),
+            )?;
+            db(rows.collect())
+        })
     }
 
     /// Bounded scheduler page. A fulfilled one-shot retains the authority of its
@@ -568,7 +601,7 @@ impl SessionStore {
         )?;
 
         let mut query = db(tx.prepare_cached(
-            "SELECT i.delivery_id,i.event_position,i.source_ref,i.source_agent_ref,i.subject,
+            "SELECT i.delivery_id,i.event_position,i.source_ref,i.source_scope_ref,i.subject,
                     i.event_rev,i.data_json,i.disclosure_manifest,i.source_access_generation
              FROM agent_event_inputs i
              WHERE i.recipient_ref=?1 AND i.subscription_subject=?2 AND i.subscription_generation=?3
@@ -585,83 +618,127 @@ impl SessionStore {
                AND NOT EXISTS(SELECT 1 FROM event_legacy_input_compat l WHERE l.delivery_id=i.delivery_id)
              ORDER BY i.event_position LIMIT ?7"
         ))?;
-        let rows = db(query.query_map(
-            params![
-                rule.recipient_ref,
-                rule.subject,
-                rule.generation,
-                rule.authority_ref,
-                actor.as_str(),
-                after,
-                limit as i64,
-                recipient_access.access_generation.as_slice(),
-                through,
-                session,
-                branch
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, u64>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Vec<u8>>(8)?,
-                ))
-            },
-        ))?;
-        let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-        let next =
-            (rows.len() == limit).then(|| rows.last().expect("full nonempty bounded page").1);
-        let mut inputs = Vec::with_capacity(rows.len());
-        for (
-            delivery_id,
-            _,
-            source_ref,
-            source_agent_ref,
-            subject,
-            event_rev,
-            data,
-            manifest,
-            source_generation,
-        ) in rows
-        {
-            let EventAuthorization::Allow(source) =
-                event_authority::authorize_agent_ref(&tx, actor, &source_agent_ref)?
-            else {
+        let mut rows = db(query.query(params![
+            rule.recipient_ref,
+            rule.subject,
+            rule.generation,
+            rule.authority_ref,
+            actor.as_str(),
+            after,
+            limit as i64,
+            recipient_access.access_generation.as_slice(),
+            through,
+            session,
+            branch
+        ]))?;
+        let (mut scanned, mut last) = (0, after);
+        let mut inputs = Vec::new();
+        let mut recipient_audience = None;
+        let mut sources = HashMap::new();
+        // Only within this page's Store snapshot, caller and recipient audience.
+        let mut manifests = HashMap::<String, bool>::new();
+        while let Some(row) = db(rows.next())? {
+            scanned += 1;
+            last = db(row.get(1))?;
+            let source_column = |column| {
+                db(row.get_ref(column))?
+                    .as_str()
+                    .map_err(|_| Error::Storage("invalid EventInput source"))
+            };
+            let source_ref = source_column(2)?;
+            let source_scope = source_column(3)?;
+            if !sources.contains_key(source_scope) {
+                let placement = EventSelectorPlacement::metadata_ref(source_scope);
+                let generation = match &placement {
+                    Some(placement) => {
+                        event_authority::metadata_access_generation(&tx, actor, placement)?
+                    }
+                    None => event_authority::authorize_agent_ref(&tx, actor, source_scope)?
+                        .map(|source| source.access_generation),
+                };
+                sources.insert(
+                    source_scope.to_owned(),
+                    WakeSourceReadiness {
+                        generation,
+                        metadata: placement.is_some(),
+                        audience_allowed: None,
+                    },
+                );
+            }
+            let source = sources
+                .get_mut(source_scope)
+                .expect("cached EventInput source");
+            if source.metadata && source_ref != source_scope {
+                return Err(Error::Storage(
+                    "metadata EventInput escaped its exact source",
+                ));
+            }
+            let EventAuthorization::Allow(generation) = &source.generation else {
                 continue;
             };
-            if source.access_generation.as_slice() != source_generation.as_slice() {
+            let original_generation = db(row.get_ref(8))?
+                .as_blob()
+                .map_err(|_| Error::Storage("invalid EventInput source generation"))?;
+            if generation.as_slice() != original_generation {
                 continue;
             }
-            if !matches!(
-                crate::history_owner::authorize_event_delivery(
-                    &tx,
-                    actor,
-                    &source_agent_ref,
-                    &rule.recipient_ref,
-                    manifest.as_deref()
-                )?,
-                crate::history_owner::DisclosureAuthorization::Allow { .. }
-            ) {
+            let audience = match &recipient_audience {
+                Some(audience) => audience,
+                None => recipient_audience
+                    .insert(history_owner::current_agent_audience(&tx, recipient)?),
+            };
+            let audience_allowed = match source.audience_allowed {
+                Some(allowed) => allowed,
+                None => *source.audience_allowed.insert(
+                    history_owner::event_source_audience_block_in(
+                        &tx,
+                        actor,
+                        source_scope,
+                        audience,
+                    )?
+                    .is_none(),
+                ),
+            };
+            if !audience_allowed {
                 continue;
             }
-            let payload = event_input::native_queue_payload(
-                &subject,
-                &source_ref,
-                event_rev,
-                data.as_deref(),
-            )?;
+            if let Some(manifest) = db(row.get_ref(7))?
+                .as_str_or_null()
+                .map_err(|_| Error::Storage("invalid EventInput disclosure manifest"))?
+            {
+                let allowed = match manifests.get(manifest) {
+                    Some(&allowed) => allowed,
+                    None => {
+                        let allowed = history_owner::event_manifest_block_in(
+                            &tx,
+                            actor,
+                            recipient.session,
+                            audience,
+                            Some(manifest),
+                        )?
+                        .is_none();
+                        manifests.insert(manifest.to_owned(), allowed);
+                        allowed
+                    }
+                };
+                if !allowed {
+                    continue;
+                }
+            }
+            let subject: String = db(row.get(4))?;
+            let data: Option<String> = db(row.get(6))?;
             inputs.push(EventReadyInput {
-                delivery_id,
-                source_ref,
-                payload,
+                delivery_id: db(row.get(0))?,
+                source_ref: source_ref.to_owned(),
+                payload: event_input::native_queue_payload(
+                    &subject,
+                    source_ref,
+                    db(row.get(5))?,
+                    data.as_deref(),
+                )?,
             });
         }
-        Ok((inputs, next))
+        Ok((inputs, (scanned == limit).then_some(last)))
     }
 
     /// Accept one bounded subscription window under the selected rule and
@@ -915,7 +992,7 @@ impl SessionStore {
             &subscription.placement_kind,
             subscription.placement_ref.clone(),
         )?;
-        let parsed_placement = EventSelectorPlacement::from_pattern(&pattern)?;
+        let parsed_placement = EventSelectorPlacement::for_native(&pattern)?;
         if parsed_placement != placement {
             return Err(Error::Storage(
                 "Event subscription pattern disagrees with stored placement",
@@ -957,6 +1034,20 @@ impl SessionStore {
             }
             Err(other) => return Err(other),
         };
+        if watch_rule {
+            // The watch belongs to its issuing Agent. Its marker may predate withdrawal.
+            let event_placement::EventPlacementSnapshot::Agent { session, branch } =
+                &placement_snapshot
+            else {
+                return Err(Error::Storage(
+                    "directory watch requires exact Agent placement",
+                ));
+            };
+            crate::resources::project::require_active_agent_project(
+                tx,
+                agent_owner::AgentKey::new(session, branch),
+            )?;
+        }
         let start = StorePos::new(subscription.scan_position);
         if event_retention::expired_now(tx, start)? {
             lag_subscription_in(tx, &subscription, "retention_overtook_scan")?;
@@ -992,10 +1083,11 @@ impl SessionStore {
                 remaining,
                 || event_placement::state(tx, &creator, &placement, &placement_snapshot),
                 |source| {
-                    event_authority::source_visibility(
+                    event_authority::input_source_visibility(
                         tx,
                         &creator,
                         &placement,
+                        &placement_snapshot,
                         source,
                         &mut authority_cache,
                     )
@@ -1310,7 +1402,7 @@ pub(crate) fn subscription_row(
             authority_ref,
         )| {
             if !matches!(state.as_str(), "active" | "lagged" | "disabled")
-                || !matches!(placement_kind.as_str(), "agent" | "project" | "universe")
+                || !matches!(placement_kind.as_str(), "agent" | "project" | "universe" | "group" | "sandbox")
             {
                 return Err(Error::Storage("invalid Event subscription state"));
             }
@@ -1521,6 +1613,47 @@ mod tests {
         assert_eq!(pending.len(), 9);
         assert!(pending.starts_with(&replay));
         assert!(scan()?.ready_inputs.is_empty());
+        // The repeated projections exercise one retained manifest in a page,
+        // not simply nine independent grants with the same recipient.
+        let manifests: u64 = db(store.connection()?.query_row(
+            "SELECT COUNT(DISTINCT disclosure_manifest) FROM agent_event_inputs WHERE recipient_ref=?1",
+            [&recipient],
+            |row| row.get(0),
+        ))?;
+        assert_eq!(manifests, 1);
+
+        // With a new source ACL generation, older Inputs remain accepted but
+        // can't be projected. A full hidden page must not hide current Inputs.
+        let viewers = store.create_principal_group(&actor, None, "Other viewers", &[])?;
+        let (source_session, source_branch) = {
+            let c = store.connection()?;
+            agent_owner::key_for_ref(&c, &source)?
+        };
+        store.agent_access_set(
+            &actor,
+            &source_session,
+            &source_branch,
+            &viewers.reference,
+            Some(crate::AgentPermissions::VIEW_ONLY),
+            store.agent_public_revision(&actor, &source_session, &source_branch)?,
+        )?;
+        publish()?;
+        publish()?;
+        let fresh = store.deliver_event_wake_window(&rule, 16, epoch)?;
+        assert_eq!(fresh.accepted, 2);
+        let mut after_change = Vec::new();
+        store.reconcile_event_wake(
+            &actor,
+            &rule,
+            2,
+            epoch,
+            || Ok(()),
+            |input| {
+                after_change.push(input.delivery_id.clone());
+                Ok(())
+            },
+        )?;
+        assert_eq!(after_change, fresh.ready_inputs);
         Ok(())
     }
 }

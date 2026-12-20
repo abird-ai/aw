@@ -11,7 +11,7 @@ use crate::{
     Error, Result,
 };
 use aw_tools::event_subject::EventPattern;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, Row};
 use sha2::{Digest as _, Sha256};
 
 pub(crate) const MAX_EVENT_SCAN_ROWS: usize = 4096;
@@ -158,6 +158,66 @@ struct IndexedEvent {
     event_rev: u64,
 }
 
+macro_rules! indexed_event_sql {
+    ($window:literal) => {
+        concat!(
+            "SELECT commit_position,event_id,subject,source_ref,source_kind,
+                    domain_handle,identity_handle,project_handle,sandbox_handle,agent_handle,
+                    turn_handle,job_handle,node_coordinate,event_rev
+             FROM event_projection_index ",
+            $window
+        )
+    };
+}
+
+impl IndexedEvent {
+    fn read(row: &Row<'_>, matches: impl FnOnce(&str) -> bool) -> Result<(StorePos, Option<Self>)> {
+        let invalid = || Error::Storage("invalid Event projection row");
+        let value = |column| row.get_ref(column).map_err(|_| invalid());
+        let text = |column| value(column)?.as_str().map_err(|_| invalid());
+        let optional = |column| value(column)?.as_str_or_null().map_err(|_| invalid());
+        // Even a nonmatch must be a well-formed projection row before it can
+        // advance private progress. Own identities only on a selector match.
+        let position = StorePos::new(row.get(0).map_err(|_| invalid())?);
+        let event_id = text(1)?;
+        let subject = text(2)?;
+        let reference = text(3)?;
+        let kind = EventSourceKind::parse(
+            value(4)?
+                .as_str()
+                .map_err(|_| Error::Storage("invalid Event projection source kind"))?,
+        )?;
+        let domain = text(5)?;
+        let identity = optional(6)?;
+        let project = optional(7)?;
+        let sandbox = optional(8)?;
+        let agent = optional(9)?;
+        let turn = optional(10)?;
+        let job = optional(11)?;
+        let node = row.get(12).map_err(|_| invalid())?;
+        let event_rev = row.get(13).map_err(|_| invalid())?;
+        let candidate = matches(subject).then(|| Self {
+            position,
+            event_id: event_id.to_owned(),
+            subject: subject.to_owned(),
+            source: EventSource {
+                reference: reference.to_owned(),
+                kind,
+                domain: domain.to_owned(),
+                identity: identity.map(str::to_owned),
+                project: project.map(str::to_owned),
+                sandbox: sandbox.map(str::to_owned),
+                agent: agent.map(str::to_owned),
+                turn: turn.map(str::to_owned),
+                job: job.map(str::to_owned),
+                node,
+            },
+            event_rev,
+        });
+        Ok((position, candidate))
+    }
+}
+
 enum FenceState {
     Current(EventProjectionSnapshot),
     Blocked,
@@ -212,77 +272,20 @@ where
         cut.clamp(after, projection.indexed_through)
     });
 
-    let mut query = db(connection.prepare(
-        "SELECT
-             commit_position,event_id,subject,source_ref,source_kind,
-             domain_handle,identity_handle,project_handle,sandbox_handle,agent_handle,
-             turn_handle,job_handle,node_coordinate,event_rev
-         FROM event_projection_index
-         WHERE commit_position>?1 AND commit_position<=?2
-         ORDER BY commit_position
-         LIMIT ?3",
-    ))?;
+    let mut query = db(connection.prepare_cached(indexed_event_sql!(
+        "WHERE commit_position>?1 AND commit_position<=?2 ORDER BY commit_position LIMIT ?3"
+    )))?;
     let mut rows = db(query.query(params![after.get(), through.get(), scan_limit as i64]))?;
 
     let mut examined = 0usize;
     let mut last_proven = after;
     while let Some(row) = db(rows.next())? {
         examined += 1;
-        let indexed = IndexedEvent {
-            position: StorePos::new(
-                row.get(0)
-                    .map_err(|_| Error::Storage("invalid Event projection commit position"))?,
-            ),
-            event_id: row
-                .get(1)
-                .map_err(|_| Error::Storage("invalid Event projection event id"))?,
-            subject: row
-                .get(2)
-                .map_err(|_| Error::Storage("invalid Event projection subject"))?,
-            source: EventSource {
-                reference: row
-                    .get(3)
-                    .map_err(|_| Error::Storage("invalid Event projection source ref"))?,
-                kind: EventSourceKind::parse(
-                    row.get_ref(4)
-                        .map_err(|_| Error::Storage("invalid Event projection source kind"))?
-                        .as_str()
-                        .map_err(|_| Error::Storage("invalid Event projection source kind"))?,
-                )?,
-                domain: row
-                    .get(5)
-                    .map_err(|_| Error::Storage("invalid Event projection Domain"))?,
-                identity: row
-                    .get(6)
-                    .map_err(|_| Error::Storage("invalid Event projection Principal"))?,
-                project: row
-                    .get(7)
-                    .map_err(|_| Error::Storage("invalid Event projection Project"))?,
-                sandbox: row
-                    .get(8)
-                    .map_err(|_| Error::Storage("invalid Event projection Sandbox"))?,
-                agent: row
-                    .get(9)
-                    .map_err(|_| Error::Storage("invalid Event projection Agent"))?,
-                turn: row
-                    .get(10)
-                    .map_err(|_| Error::Storage("invalid Event projection Turn"))?,
-                job: row
-                    .get(11)
-                    .map_err(|_| Error::Storage("invalid Event projection Job"))?,
-                node: row
-                    .get(12)
-                    .map_err(|_| Error::Storage("invalid Event projection Node"))?,
-            },
-            event_rev: row
-                .get(13)
-                .map_err(|_| Error::Storage("invalid Event projection event revision"))?,
-        };
-
-        if !pattern.matches_canonical(&indexed.subject) {
-            last_proven = indexed.position;
+        let (position, indexed) = IndexedEvent::read(row, |s| pattern.matches_canonical(s))?;
+        let Some(indexed) = indexed else {
+            last_proven = position;
             continue;
-        }
+        };
 
         let source_evidence = match source_visibility(&indexed.source)? {
             EventAuthorization::Deny => {
@@ -335,62 +338,21 @@ pub(crate) fn candidate_by_source_revision_name(
     event_rev: u64,
     event_name: &str,
 ) -> Result<Option<EventCandidate>> {
-    let mut query = db(connection.prepare(
-        "SELECT
-             commit_position,event_id,subject,source_ref,source_kind,
-             domain_handle,identity_handle,project_handle,sandbox_handle,agent_handle,
-             turn_handle,job_handle,node_coordinate,event_rev
-         FROM event_projection_index
-         WHERE source_ref=?1 AND event_rev=?2 AND event_name=?3
-         ORDER BY commit_position LIMIT 2",
-    ))?;
-    let rows = db(
-        query.query_map(params![source_ref, event_rev, event_name], |row| {
-            Ok((
-                row.get::<_, u64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, Option<u32>>(12)?,
-                row.get::<_, u64>(13)?,
-            ))
-        }),
-    )?;
-    let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    let Some(row) = rows.first() else {
+    let mut query = db(connection.prepare_cached(indexed_event_sql!(
+        "WHERE source_ref=?1 AND event_rev=?2 AND event_name=?3 ORDER BY commit_position LIMIT 2"
+    )))?;
+    let mut rows = db(query.query(params![source_ref, event_rev, event_name]))?;
+    let Some(row) = db(rows.next())? else {
         return Ok(None);
     };
-    if rows.len() != 1 {
+    let (_, Some(indexed)) = IndexedEvent::read(row, |_| true)? else {
+        unreachable!("unfiltered exact Event projection")
+    };
+    if db(rows.next())?.is_some() {
         return Err(Error::Storage(
             "legacy Event bridge found duplicate projected source revision/name",
         ));
     }
-    let indexed = IndexedEvent {
-        position: StorePos::new(row.0),
-        event_id: row.1.clone(),
-        subject: row.2.clone(),
-        source: EventSource {
-            reference: row.3.clone(),
-            kind: EventSourceKind::parse(&row.4)?,
-            domain: row.5.clone(),
-            identity: row.6.clone(),
-            project: row.7.clone(),
-            sandbox: row.8.clone(),
-            agent: row.9.clone(),
-            turn: row.10.clone(),
-            job: row.11.clone(),
-            node: row.12,
-        },
-        event_rev: row.13,
-    };
     load_candidate(connection, indexed).map(Some)
 }
 
@@ -417,25 +379,21 @@ where
 }
 
 fn load_candidate(connection: &Connection, indexed: IndexedEvent) -> Result<EventCandidate> {
-    let row: Option<(String, Option<String>, String)> = db(connection
-        .query_row(
-            "SELECT event_id,actor,payload_json
-             FROM commit_log WHERE seq=?1",
-            [indexed.position.get()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional())?;
-    let Some((event_id, actor, payload)) = row else {
+    let mut query = db(connection
+        .prepare_cached("SELECT event_id,actor,payload_json FROM commit_log WHERE seq=?1"))?;
+    let mut rows = db(query.query([indexed.position.get()]))?;
+    let Some(row) = db(rows.next())? else {
         return Err(Error::Storage(
             "Event projection references a missing immutable commit row",
         ));
     };
-    if event_id != indexed.event_id {
+    if db(row.get_ref(0))? != ValueRef::Text(indexed.event_id.as_bytes()) {
         return Err(Error::Storage(
             "Event projection identity disagrees with immutable commit row",
         ));
     }
-    let payload = serde_json::from_str(&payload)
+    let payload = db(row.get_ref(2))?
+        .as_str()
         .map_err(|_| Error::Storage("cannot decode immutable Event payload"))?;
     Ok(EventCandidate {
         position: indexed.position,
@@ -443,8 +401,9 @@ fn load_candidate(connection: &Connection, indexed: IndexedEvent) -> Result<Even
         subject: indexed.subject,
         source: indexed.source,
         event_rev: indexed.event_rev,
-        actor,
-        payload,
+        actor: db(row.get(1))?,
+        payload: serde_json::from_str(payload)
+            .map_err(|_| Error::Storage("cannot decode immutable Event payload"))?,
     })
 }
 
@@ -610,6 +569,19 @@ mod tests {
         assert_eq!(candidate.actor, None);
         assert_eq!(candidate.payload["tag"], "blocked");
 
+        let exact = candidate_by_source_revision_name(
+            &connection,
+            &candidate.source.reference,
+            candidate.event_rev,
+            "changed",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(exact.position, candidate.position);
+        assert_eq!(exact.event_id, candidate.event_id);
+        assert_eq!(exact.source, candidate.source);
+        assert_eq!(exact.payload, candidate.payload);
+
         let placement_unknown = scan_events(
             &connection,
             &fence,
@@ -628,22 +600,24 @@ mod tests {
         assert!(matches!(placement_unknown, EventScanResult::BlockedUnknown));
 
         let no_match = EventPattern::parse_absolute("d:acme.i:alice.p:other.>").unwrap();
-        let no_match_end = scan_events(
-            &connection,
-            &fence,
-            floor,
-            &no_match,
-            MAX_EVENT_SCAN_ROWS,
-            || Ok(EventPlacement::Current),
-            |_| -> Result<EventAuthorization<()>> {
-                panic!("nonmatch must skip before source authorization")
-            },
-            |_, _| -> Result<EventAuthorization<()>> {
-                panic!("nonmatch must skip before candidate authorization")
-            },
-        )
-        .unwrap();
-        let EventScanResult::End { through: end, .. } = no_match_end else {
+        let scan_nonmatches = |c: &Connection| {
+            scan_events(
+                c,
+                &fence,
+                floor,
+                &no_match,
+                MAX_EVENT_SCAN_ROWS,
+                || Ok(EventPlacement::Current),
+                |_| -> Result<EventAuthorization<()>> {
+                    panic!("nonmatch must skip before source authorization")
+                },
+                |_, _| -> Result<EventAuthorization<()>> {
+                    panic!("nonmatch must skip before candidate authorization")
+                },
+            )
+        };
+        let EventScanResult::End { through: end, .. } = scan_nonmatches(&connection).unwrap()
+        else {
             panic!("fully scanned nonmatches must end at the safe projection watermark");
         };
         assert_eq!(
@@ -652,6 +626,23 @@ mod tests {
                 .unwrap()
                 .indexed_through
         );
+        {
+            let tx = connection.transaction().unwrap();
+            tx.execute(
+                "UPDATE event_projection_index SET domain_handle=CAST(X'FF' AS TEXT)
+                 WHERE commit_position=?1",
+                [nonmatch.get()],
+            )
+            .unwrap();
+            // Isolate malformed-row decoding from dirty-index refusal below.
+            tx.execute("UPDATE event_projection_state SET dirty=0", [])
+                .unwrap();
+            assert!(matches!(
+                scan_nonmatches(&tx),
+                Err(Error::Storage("invalid Event projection row"))
+            ));
+            tx.rollback().unwrap();
+        }
 
         let later = emit(
             &mut connection,
@@ -681,6 +672,25 @@ mod tests {
         .unwrap();
         assert!(matches!(stale, EventScanResult::Stale));
         assert!(later > candidate.position);
+
+        emit(
+            &mut connection,
+            &candidate.source.reference,
+            "changed",
+            candidate.event_rev,
+            "duplicate",
+        );
+        assert!(matches!(
+            candidate_by_source_revision_name(
+                &connection,
+                &candidate.source.reference,
+                candidate.event_rev,
+                "changed",
+            ),
+            Err(Error::Storage(
+                "legacy Event bridge found duplicate projected source revision/name"
+            ))
+        ));
 
         connection
             .execute(

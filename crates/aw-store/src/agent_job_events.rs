@@ -3,16 +3,14 @@
 //! fixtures still construct, update or ACK the old source books.
 
 use crate::{
-    agent_binding_in, agent_owner, audit, db, now, session_in, Error, PrincipalId, Result,
+    agent_owner, audit, db, now, session_record_in, Error, PrincipalId, Result,
     SessionParticipationAction, SessionStore,
 };
-use aw_store_api::AgentBindingInfo;
 use aw_tools::job_event::JobEventKind;
-#[cfg(test)]
-use aw_tools::job_event::{EventRuleSet, JobEventDelivery, SourceEventBook, SubscriptionUpdate};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
+
 #[cfg(test)]
-use std::collections::BTreeSet;
+pub(crate) mod v53;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentJobWakeAdmission {
@@ -71,171 +69,6 @@ impl AgentJobWakeAdmission {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-struct SourceState {
-    book: SourceEventBook,
-    last_result_turn: u64,
-    settled: bool,
-    pending: Vec<JobEventDelivery>,
-}
-
-fn source_ref(binding: &AgentBindingInfo, turn: Option<u64>) -> String {
-    let root = binding.canonical_ref();
-    match turn {
-        Some(turn) => format!("{root}/t:{turn}"),
-        None => root,
-    }
-}
-
-#[cfg(test)]
-fn latest_attached_turn(c: &rusqlite::Connection, session: &str, branch: &str) -> Result<u64> {
-    db(c.query_row(
-        "SELECT COALESCE(MAX(turn_id),0) FROM runs
-         WHERE session_id=?1 AND branch_id=?2
-           AND status<>'running' AND attach_status='attached'",
-        params![session, branch],
-        |row| row.get(0),
-    ))
-}
-
-#[cfg(test)]
-fn turn_is_attached(
-    c: &rusqlite::Connection,
-    session: &str,
-    branch: &str,
-    turn: u64,
-) -> Result<bool> {
-    db(c.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM runs
-            WHERE session_id=?1 AND branch_id=?2 AND turn_id=?3
-              AND status<>'running' AND attach_status='attached'
-         )",
-        params![session, branch, turn],
-        |row| row.get(0),
-    ))
-}
-
-#[cfg(test)]
-fn row(c: &rusqlite::Connection, source: &str) -> Result<Option<SourceState>> {
-    let encoded: Option<(String, u64, i64, String)> = db(c
-        .query_row(
-            "SELECT event_book_json,last_result_turn,settled,pending_deliveries_json
-             FROM agent_job_event_sources WHERE source_ref=?1",
-            [source],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional())?;
-    encoded
-        .map(|(book, last_result_turn, settled, pending)| {
-            let book: SourceEventBook = serde_json::from_str(&book)
-                .map_err(|_| Error::Storage("cannot decode Agent Job event source state"))?;
-            book.validate().map_err(Error::Storage)?;
-            let pending: Vec<JobEventDelivery> = serde_json::from_str(&pending)
-                .map_err(|_| Error::Storage("cannot decode pending Agent Job events"))?;
-            for delivery in &pending {
-                delivery.validate().map_err(Error::Storage)?;
-                if delivery.source_ref != source {
-                    return Err(Error::Storage(
-                        "pending Agent Job event belongs to another source",
-                    ));
-                }
-            }
-            Ok(SourceState {
-                book,
-                last_result_turn,
-                settled: settled != 0,
-                pending,
-            })
-        })
-        .transpose()
-}
-
-#[cfg(test)]
-pub(crate) fn advance_legacy_revision_without_delivery_in(
-    c: &rusqlite::Connection,
-    source_ref: &str,
-    expected_revision: u64,
-) -> Result<()> {
-    if crate::event_source::delivery_cutover_revision(c, source_ref)?.is_some() {
-        return Ok(());
-    }
-    let encoded: Option<String> = db(c
-        .query_row(
-            "SELECT event_book_json FROM agent_job_event_sources WHERE source_ref=?1",
-            [source_ref],
-            |row| row.get(0),
-        )
-        .optional())?;
-    let Some(encoded) = encoded else {
-        return Ok(());
-    };
-    let mut book: SourceEventBook = serde_json::from_str(&encoded)
-        .map_err(|_| Error::Storage("cannot decode Agent Job event source state"))?;
-    book.validate().map_err(Error::Storage)?;
-    let revision = book
-        .advance_revision_without_delivery()
-        .map_err(Error::Storage)?;
-    if revision != expected_revision {
-        return Err(Error::Storage(
-            "legacy and DL-200 source Event revisions diverged",
-        ));
-    }
-    let encoded = serde_json::to_string(&book)
-        .map_err(|_| Error::Storage("cannot encode Agent Job event source state"))?;
-    let changed = db(c.execute(
-        "UPDATE agent_job_event_sources
-         SET event_book_json=?1,updated_at=?2
-         WHERE source_ref=?3",
-        params![encoded, now(), source_ref],
-    ))?;
-    if changed != 1 {
-        return Err(Error::Storage(
-            "Agent Job event source disappeared during revision alignment",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn save(
-    c: &rusqlite::Connection,
-    binding: &AgentBindingInfo,
-    turn: Option<u64>,
-    state: &SourceState,
-) -> Result<()> {
-    let source = source_ref(binding, turn);
-    let book = serde_json::to_string(&state.book)
-        .map_err(|_| Error::Storage("cannot encode Agent Job event source state"))?;
-    let pending = serde_json::to_string(&state.pending)
-        .map_err(|_| Error::Storage("cannot encode pending Agent Job events"))?;
-    db(c.execute(
-        "INSERT INTO agent_job_event_sources(
-            source_ref,session_id,branch_id,turn_id,event_book_json,
-            last_result_turn,settled,pending_deliveries_json,updated_at
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-         ON CONFLICT(source_ref) DO UPDATE SET
-            event_book_json=excluded.event_book_json,
-            last_result_turn=excluded.last_result_turn,
-            settled=excluded.settled,
-            pending_deliveries_json=excluded.pending_deliveries_json,
-            updated_at=excluded.updated_at",
-        params![
-            source,
-            binding.session_id,
-            binding.branch_id,
-            turn,
-            book,
-            state.last_result_turn,
-            i64::from(state.settled),
-            pending,
-            now(),
-        ],
-    ))?;
-    Ok(())
-}
-
 pub(crate) fn retire_recipient_in(c: &rusqlite::Connection, recipient_ref: &str) -> Result<usize> {
     db(c.execute(
         "DELETE FROM agent_job_wake_admissions WHERE recipient_ref=?1",
@@ -243,119 +76,11 @@ pub(crate) fn retire_recipient_in(c: &rusqlite::Connection, recipient_ref: &str)
     ))
 }
 
-#[cfg(test)]
-fn retire_legacy_recipient(c: &rusqlite::Connection, recipient_ref: &str) -> Result<usize> {
-    let mut query = db(c.prepare(
-        "SELECT source_ref,session_id,branch_id,event_book_json,pending_deliveries_json
-         FROM agent_job_event_sources ORDER BY source_ref",
-    ))?;
-    let rows = db(query.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    }))?;
-    let rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    drop(query);
-
-    let mut affected_agents = BTreeSet::new();
-    let mut changed_sources = 0usize;
-    for (source, session, branch, encoded_book, encoded_pending) in rows {
-        let mut book: SourceEventBook = serde_json::from_str(&encoded_book)
-            .map_err(|_| Error::Storage("cannot decode Agent Job event source state"))?;
-        book.validate().map_err(Error::Storage)?;
-        let mut pending: Vec<JobEventDelivery> = serde_json::from_str(&encoded_pending)
-            .map_err(|_| Error::Storage("cannot decode pending Agent Job events"))?;
-        for delivery in &pending {
-            delivery.validate().map_err(Error::Storage)?;
-            if delivery.source_ref != source {
-                return Err(Error::Storage(
-                    "pending Agent Job event belongs to another source",
-                ));
-            }
-        }
-
-        let retired = book
-            .retire_recipient(recipient_ref)
-            .map_err(Error::Storage)?;
-        let before_pending = pending.len();
-        pending.retain(|delivery| delivery.recipient_ref != recipient_ref);
-        if !retired.changed && pending.len() == before_pending {
-            continue;
-        }
-
-        let book = serde_json::to_string(&book)
-            .map_err(|_| Error::Storage("cannot encode Agent Job event source state"))?;
-        let pending = serde_json::to_string(&pending)
-            .map_err(|_| Error::Storage("cannot encode pending Agent Job events"))?;
-        let changed = db(c.execute(
-            "UPDATE agent_job_event_sources
-             SET event_book_json=?1,pending_deliveries_json=?2,updated_at=?3
-             WHERE source_ref=?4",
-            params![book, pending, now(), source],
-        ))?;
-        if changed != 1 {
-            return Err(Error::Storage(
-                "Agent Job event source disappeared during recipient retirement",
-            ));
-        }
-        affected_agents.insert((session, branch));
-        changed_sources += 1;
-    }
-
-    retire_recipient_in(c, recipient_ref)?;
-    for (session, branch) in affected_agents {
-        agent_owner::changed(c, agent_owner::AgentKey::new(&session, &branch))?;
-    }
-    Ok(changed_sources)
-}
-
-#[cfg(test)]
-fn agent_is_settled(c: &rusqlite::Connection, session: &str) -> Result<bool> {
-    let state: Option<String> = db(c
-        .query_row(
-            "SELECT state FROM subagent_sessions
-             WHERE child_session_id=?1
-             ORDER BY created_at DESC LIMIT 1",
-            [session],
-            |row| row.get(0),
-        )
-        .optional())?;
-    Ok(state.is_some_and(|state| state != "running"))
-}
-
-#[cfg(test)]
-fn initial_state(
-    c: &rusqlite::Connection,
-    binding: &AgentBindingInfo,
-    turn: Option<u64>,
-) -> Result<SourceState> {
-    let turn_settled = turn
-        .map(|turn| turn_is_attached(c, &binding.session_id, &binding.branch_id, turn))
-        .transpose()?
-        .unwrap_or(false);
-    let source = source_ref(binding, turn);
-    let next_event_rev = crate::event_source::next_event_revision(c, &source)?;
-    Ok(SourceState {
-        book: SourceEventBook::from_next_event_revision(next_event_rev).map_err(Error::Storage)?,
-        last_result_turn: match turn {
-            Some(turn) if turn_settled => turn,
-            Some(_) => 0,
-            None => latest_attached_turn(c, &binding.session_id, &binding.branch_id)?,
-        },
-        settled: match turn {
-            Some(_) => turn_settled,
-            None => agent_is_settled(c, &binding.session_id)?,
-        },
-        pending: Vec::new(),
-    })
-}
-
 enum Source {
-    Agent,
+    Agent {
+        result_turn: Option<u64>,
+        settle: bool,
+    },
     Turn(u64),
     Terminal {
         scope: crate::event_causal::DescendantEventScope,
@@ -365,64 +90,69 @@ enum Source {
 
 fn commit_source(
     c: &rusqlite::Connection,
-    binding: &AgentBindingInfo,
+    agent: agent_owner::AgentKey<'_>,
+    source: &str,
     target: Source,
     events: &[JobEventKind],
-    result_turn: Option<u64>,
-    settle: bool,
     actor: &PrincipalId,
 ) -> Result<()> {
     use crate::event_source::{self, SystemEvent, SystemOrigin};
-    let (turn, origin, lifecycle) = match target {
-        Source::Agent => (None, SystemOrigin::Source(actor, result_turn), None),
-        Source::Turn(turn) => (Some(turn), SystemOrigin::Source(actor, Some(turn)), None),
+    let (turn, result_turn, settle, origin, lifecycle) = match target {
+        Source::Agent {
+            result_turn,
+            settle,
+        } => (
+            None,
+            result_turn,
+            settle,
+            SystemOrigin::Source(actor, result_turn),
+            None,
+        ),
+        Source::Turn(turn) => (
+            Some(turn),
+            Some(turn),
+            true,
+            SystemOrigin::Source(actor, Some(turn)),
+            None,
+        ),
         Source::Terminal { scope, changed } => (
             None,
+            None,
+            true,
             SystemOrigin::Scoped(Some(actor), scope),
             changed.then(|| agent_owner::Change::Lifecycle.data()),
         ),
     };
-    let source = source_ref(binding, turn);
     // Only migrated sources carry a pre-existing result/settlement watermark.
     // Keep that fence, not a second subscription or delivery owner.
-    let progress = db(c
-        .query_row(
-            "SELECT j.last_result_turn,j.settled,s.delivery_cutover_rev,
+    let mut lookup = db(c.prepare_cached(
+        "SELECT j.last_result_turn,j.settled,s.delivery_cutover_rev,
                 j.pending_deliveries_json='[]'
          FROM agent_job_event_sources j
          LEFT JOIN event_sources_current s USING(source_ref) WHERE j.source_ref=?1",
-            [&source],
-            |r| {
-                Ok((
-                    r.get::<_, u64>(0)?,
-                    r.get::<_, bool>(1)?,
-                    r.get::<_, Option<u64>>(2)?,
-                    r.get::<_, bool>(3)?,
-                ))
-            },
-        )
+    ))?;
+    let progress = db(lookup
+        .query_row([source], |r| {
+            Ok((
+                r.get::<_, u64>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<u64>>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })
         .optional())?;
-    #[cfg(test)]
-    let mut fixture_revision = None;
     if let Some((last, settled, cutover, drained)) = progress {
         if result_turn.is_some_and(|turn| turn <= last) || settle && settled {
             // A historical Job watermark cannot suppress a new Agent transition.
             if let Some(data) = lifecycle {
-                event_source::emit_changed(c, &source, origin, &data)?;
+                event_source::emit_changed(c, source, origin, &data)?;
             }
             return Ok(());
         }
         match cutover {
             Some(_) if drained => {}
             #[cfg(test)]
-            None if crate::event_source::legacy_delivery_admission_open(c, &source)? => {
-                let mut state = row(c, &source)?.expect("fixture source");
-                state
-                    .pending
-                    .extend(state.book.commit(&source, events).map_err(Error::Storage)?);
-                save(c, binding, turn, &state)?;
-                fixture_revision = Some(state.book.current_event_revision());
-            }
+            None if event_source::legacy_delivery_admission_open(c, source)? => {}
             _ => {
                 return Err(Error::Storage(
                     "Agent Job Event delivery cutover incomplete",
@@ -430,23 +160,23 @@ fn commit_source(
             }
         }
     }
-    let system_events = events
-        .iter()
-        .map(|event| SystemEvent::new(event.as_str()))
-        .chain(lifecycle.as_ref().map(|data| SystemEvent {
-            name: "changed",
-            data: Some(data),
-        }))
-        .collect::<Vec<_>>();
-    #[cfg(not(test))]
-    let event_revision = event_source::emit_from(c, &source, origin, &system_events)?;
-    #[cfg(test)]
-    let event_revision = match fixture_revision {
-        Some(revision) => {
-            event_source::emit_from_legacy_fixture(c, &source, origin, &system_events, revision)?
-        }
-        None => event_source::emit_from(c, &source, origin, &system_events)?,
+    // Agent result, Turn result + settlement, or Agent settlement + lifecycle.
+    let system_events: &[SystemEvent<'_>] = match (events, lifecycle.as_ref()) {
+        ([one], None) => &[SystemEvent::new(one.as_str())],
+        ([first, second], None) => &[
+            SystemEvent::new(first.as_str()),
+            SystemEvent::new(second.as_str()),
+        ],
+        ([one], Some(data)) => &[
+            SystemEvent::new(one.as_str()),
+            SystemEvent {
+                name: "changed",
+                data: Some(data),
+            },
+        ],
+        _ => return Err(Error::Storage("invalid Agent Job event transition")),
     };
+    let event_revision = event_source::emit_from(c, source, origin, system_events)?;
 
     if progress.is_some() {
         db(c.execute(
@@ -457,7 +187,7 @@ fn commit_source(
         ))?;
         audit(
             c,
-            &binding.session_id,
+            agent.session,
             actor,
             "agent.job.event",
             serde_json::json!({
@@ -465,7 +195,7 @@ fn commit_source(
                 "turn_id": turn,
                 "result_turn": result_turn,
                 "event_rev": event_revision,
-                "events": events.iter().map(|event| event.as_str()).collect::<Vec<_>>(),
+                "events": events,
             }),
         )?;
     }
@@ -479,24 +209,27 @@ pub(crate) fn commit_turn_settled_in(
     turn: u64,
     actor: &PrincipalId,
 ) -> Result<()> {
-    let owner = session_in(c, session)?.owner;
-    let binding = agent_binding_in(c, &owner, session, branch)?;
+    let owner = session_record_in(c, session)?.owner;
+    let agent = agent_owner::AgentKey::new(session, branch);
+    agent_owner::authorize_access(c, &owner, agent, SessionParticipationAction::View)?;
+    let root = agent_owner::canonical_ref(c, agent)?;
     commit_source(
         c,
-        &binding,
-        Source::Agent,
+        agent,
+        &root,
+        Source::Agent {
+            result_turn: Some(turn),
+            settle: false,
+        },
         &[JobEventKind::Result],
-        Some(turn),
-        false,
         actor,
     )?;
     commit_source(
         c,
-        &binding,
+        agent,
+        &format!("{root}/t:{turn}"),
         Source::Turn(turn),
         &[JobEventKind::Result, JobEventKind::Settled],
-        Some(turn),
-        true,
         actor,
     )
 }
@@ -504,18 +237,18 @@ pub(crate) fn commit_turn_settled_in(
 pub(crate) fn commit_agent_settled_in(
     c: &rusqlite::Connection,
     child: agent_owner::AgentKey<'_>,
+    child_ref: &str,
     actor: &PrincipalId,
     scope: crate::event_causal::DescendantEventScope,
     changed: bool,
 ) -> Result<()> {
-    let binding = agent_binding_in(c, actor, child.session, child.branch)?;
+    agent_owner::authorize_access(c, actor, child, SessionParticipationAction::View)?;
     commit_source(
         c,
-        &binding,
+        child,
+        child_ref,
         Source::Terminal { scope, changed },
         &[JobEventKind::Settled],
-        None,
-        true,
         actor,
     )
 }
@@ -667,205 +400,41 @@ impl SessionStore {
         let connection = self.connection()?;
         wake_admission_in(&connection, authority_ref)
     }
-
-    // Constructs historical source books for cutover and migration fixtures.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn replace_agent_job_subscription(
-        &self,
-        actor: &PrincipalId,
-        session: &str,
-        branch: &str,
-        turn: Option<u64>,
-        expected_revision: Option<u64>,
-        recipient_ref: &str,
-        recipient_authority_ref: &str,
-        rules: EventRuleSet,
-        capacity: usize,
-    ) -> Result<(String, SubscriptionUpdate)> {
-        if capacity == 0 || capacity > 8_192 {
-            return Err(Error::Limit("invalid Agent Job subscription capacity"));
-        }
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let binding = agent_binding_in(&tx, actor, session, branch)?;
-        agent_owner::authorize_access(
-            &tx,
-            actor,
-            agent_owner::AgentKey::new(session, &binding.branch_id),
-            SessionParticipationAction::Control,
-        )?;
-        if let Some(expected) = expected_revision {
-            if agent_owner::revision(&tx, agent_owner::AgentKey::new(session, &binding.branch_id))?
-                != expected
-            {
-                return Err(Error::Conflict("stale Agent revision"));
-            }
-        }
-        if let Some(turn) = turn {
-            let exists: bool = db(tx.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM runs
-                    WHERE session_id=?1 AND branch_id=?2 AND turn_id=?3
-                 )",
-                params![session, branch, turn],
-                |row| row.get(0),
-            ))?;
-            if !exists {
-                return Err(Error::Denied("Turn subscription source is unavailable"));
-            }
-        }
-        let source = source_ref(&binding, turn);
-        if !crate::event_source::legacy_delivery_admission_open(&tx, &source)? && !rules.is_empty()
-        {
-            return Err(Error::Denied(
-                "legacy Job Event subscription admission is closed after DL-200 cutover",
-            ));
-        }
-        let existing = row(&tx, &source)?;
-        if existing.is_none() && rules.is_empty() {
-            db(tx.commit())?;
-            return Ok((
-                source,
-                SubscriptionUpdate {
-                    generation: 0,
-                    changed: false,
-                    active: false,
-                },
-            ));
-        }
-        let mut state = match existing {
-            Some(state) => state,
-            None => initial_state(&tx, &binding, turn)?,
-        };
-        if state.settled && !rules.is_empty() {
-            return Err(Error::Conflict(
-                "Agent Job subscription source is already settled",
-            ));
-        }
-        if state.book.generation_for(recipient_ref).is_none()
-            && !rules.is_empty()
-            && state.book.subscription_count() >= capacity
-        {
-            return Err(Error::Limit("Agent Job subscription capacity exhausted"));
-        }
-        let update = state
-            .book
-            .replace(recipient_ref, recipient_authority_ref, rules)
-            .map_err(Error::Denied)?;
-        if update.changed {
-            save(&tx, &binding, turn, &state)?;
-            audit(
-                &tx,
-                session,
-                actor,
-                "agent.job.subscription",
-                serde_json::json!({
-                    "source_ref": source,
-                    "recipient_ref": recipient_ref,
-                    "generation": update.generation,
-                    "active": update.active,
-                }),
-            )?;
-            agent_owner::changed(&tx, agent_owner::AgentKey::new(session, &binding.branch_id))?;
-        }
-        db(tx.commit())?;
-        Ok((source, update))
-    }
-
-    #[cfg(test)]
-    fn pending_agent_job_events(
-        &self,
-        actor: &PrincipalId,
-        session: &str,
-        branch: &str,
-    ) -> Result<Vec<JobEventDelivery>> {
-        let connection = self.connection()?;
-        let binding = agent_binding_in(&connection, actor, session, branch)?;
-        let root = binding.canonical_ref();
-        let mut query = db(connection.prepare(
-            "SELECT source_ref,pending_deliveries_json
-             FROM agent_job_event_sources
-             WHERE session_id=?1 AND branch_id=?2 AND pending_deliveries_json<>'[]'
-             ORDER BY CASE WHEN source_ref=?3 THEN 0 ELSE 1 END, source_ref",
-        ))?;
-        let rows = db(query.query_map(params![session, branch, root], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (source, encoded) = db(row)?;
-            let deliveries: Vec<JobEventDelivery> = serde_json::from_str(&encoded)
-                .map_err(|_| Error::Storage("cannot decode pending Agent Job events"))?;
-            for delivery in deliveries {
-                delivery.validate().map_err(Error::Storage)?;
-                if delivery.source_ref != source {
-                    return Err(Error::Storage(
-                        "pending Agent Job event belongs to another source",
-                    ));
-                }
-                out.push(delivery);
-            }
-        }
-        Ok(out)
-    }
-
-    #[cfg(test)]
-    fn ack_agent_job_event(
-        &self,
-        actor: &PrincipalId,
-        session: &str,
-        branch: &str,
-        delivery: &JobEventDelivery,
-    ) -> Result<()> {
-        delivery.validate().map_err(Error::Denied)?;
-        let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let binding = agent_binding_in(&tx, actor, session, branch)?;
-        let root = binding.canonical_ref();
-        if delivery.source_ref != root
-            && !delivery
-                .source_ref
-                .strip_prefix(&format!("{root}/t:"))
-                .is_some_and(|turn| {
-                    turn.parse::<u64>()
-                        .ok()
-                        .is_some_and(|value| value != 0 && value.to_string() == turn)
-                })
-        {
-            return Err(Error::Denied(
-                "Agent Job event ACK belongs to another source",
-            ));
-        }
-        let Some(mut state) = row(&tx, &delivery.source_ref)? else {
-            db(tx.commit())?;
-            return Ok(());
-        };
-        let before = state.pending.len();
-        state.pending.retain(|candidate| candidate != delivery);
-        if state.pending.len() != before {
-            let turn = delivery
-                .source_ref
-                .strip_prefix(&format!("{root}/t:"))
-                .and_then(|value| value.parse::<u64>().ok());
-            save(&tx, &binding, turn, &state)?;
-        }
-        db(tx.commit())?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_binding_in;
     use aw_agent_core::{
         Agent, AgentOptions, CompletionFuture, DeltaSink, EventTypeRegistry, Message, Outcome,
         Provider, Turn, TurnJournal, TurnStart,
     };
-    use aw_store_api::SessionBinding;
-    use aw_tools::job_event::{EventRule, JobWakeMode};
+    use aw_store_api::{AgentBindingInfo, SessionBinding};
+    use aw_tools::job_event::{EventRule, EventRuleSet, JobWakeMode, SourceEventBook};
     use sha2::{Digest as _, Sha256};
     use std::{path::PathBuf, sync::Arc};
+
+    fn publish_fixture(
+        c: &rusqlite::Connection,
+        binding: &AgentBindingInfo,
+        events: &[JobEventKind],
+        result_turn: Option<u64>,
+        settle: bool,
+        actor: &PrincipalId,
+    ) -> Result<()> {
+        commit_source(
+            c,
+            agent_owner::AgentKey::new(&binding.session_id, &binding.branch_id),
+            &binding.canonical_ref(),
+            Source::Agent {
+                result_turn,
+                settle,
+            },
+            events,
+            actor,
+        )
+    }
 
     struct UnusedProvider;
 
@@ -1866,7 +1435,7 @@ mod tests {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        assert_eq!(retire_legacy_recipient(&tx, recipient).unwrap(), 2);
+        assert_eq!(v53::retire_recipient(&tx, recipient).unwrap(), 2);
         tx.commit().unwrap();
         drop(connection);
         assert!(store
@@ -1952,6 +1521,41 @@ mod tests {
         crate::migrate_custom_events(&mut connection).unwrap();
         crate::migrate_event_handlers(&mut connection).unwrap();
         crate::migrate_event_universe_placement(&mut connection).unwrap();
+        // The nested Turn sorts after the Agent root. An invalid later book
+        // cannot leave the earlier source cut over or the Store at v54.
+        let turn_book: String = connection
+            .query_row(
+                "SELECT event_book_json FROM agent_job_event_sources WHERE source_ref=?1",
+                [&turn_ref],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let set_turn_book = |c: &rusqlite::Connection, book: &str| {
+            assert_eq!(
+                c.execute(
+                    "UPDATE agent_job_event_sources SET event_book_json=?1 WHERE source_ref=?2",
+                    params![book, turn_ref],
+                )
+                .unwrap(),
+                1,
+            );
+        };
+        set_turn_book(&connection, "{}");
+        assert!(matches!(
+            crate::migrate_event_delivery_cutover(&mut connection),
+            Err(Error::Storage("cannot decode legacy Event source book"))
+        ));
+        assert_eq!(
+            crate::event_source::delivery_cutover_revision(&connection, &root).unwrap(),
+            None,
+        );
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            53,
+        );
+        set_turn_book(&connection, &turn_book);
         crate::migrate_event_delivery_cutover(&mut connection).unwrap();
         assert_eq!(
             connection
@@ -2289,10 +1893,9 @@ mod tests {
                 .unwrap();
             let source =
                 agent_binding_in(&tx, &actor, &source_session.id, &source_branch.id).unwrap();
-            commit_source(
+            publish_fixture(
                 &tx,
                 &source,
-                Source::Agent,
                 &[JobEventKind::Result, JobEventKind::Settled],
                 None,
                 false,
@@ -2300,10 +1903,9 @@ mod tests {
             )
             .unwrap();
             // Rev 1 lost its ACK after queue acceptance. Rev 2 really is pending.
-            commit_source(
+            publish_fixture(
                 &tx,
                 &source,
-                Source::Agent,
                 &[JobEventKind::Result, JobEventKind::Settled],
                 None,
                 false,
@@ -2357,16 +1959,7 @@ mod tests {
             let mut connection = store.connection().unwrap();
             let tx = connection.transaction().unwrap();
             let source = agent_binding_in(&tx, &actor, &retired.id, &branch.id).unwrap();
-            commit_source(
-                &tx,
-                &source,
-                Source::Agent,
-                &[JobEventKind::Result],
-                None,
-                false,
-                &actor,
-            )
-            .unwrap();
+            publish_fixture(&tx, &source, &[JobEventKind::Result], None, false, &actor).unwrap();
             tx.commit().unwrap();
         }
         replace(EventRuleSet::default());
@@ -2377,6 +1970,22 @@ mod tests {
                 .len(),
             1
         );
+
+        if rearm {
+            // The latest fact still matches the accepted Input, but cannot
+            // make its source disclosure dependency point at another Agent.
+            let other_source = {
+                let connection = store.connection().unwrap();
+                agent_binding_in(&connection, &actor, &retired.id, &branch.id)
+                    .unwrap()
+                    .canonical_ref()
+            };
+            let mut later = queue_fact.clone();
+            later.revision += 1;
+            later.request.sender =
+                format!("job-event:{:x}", Sha256::digest(other_source.as_bytes()));
+            record_legacy(&later);
+        }
 
         // Let the exclusive opener run the real v53 → current migrations.
         drop(store);
@@ -2636,10 +2245,9 @@ mod tests {
                 .unwrap();
             let source =
                 agent_binding_in(&tx, &actor, &source_session.id, &source_branch.id).unwrap();
-            commit_source(
+            publish_fixture(
                 &tx,
                 &source,
-                Source::Agent,
                 &[JobEventKind::Result, JobEventKind::Settled],
                 last.then_some(1),
                 last,
@@ -2677,7 +2285,10 @@ mod tests {
             assert_eq!(result.ready_inputs.len(), expected);
             let pending = compat_inputs(&reopened);
             let wake = pending.iter().find(|w| w.event_rev == rev).unwrap();
-            assert_eq!(settled.ready_inputs, [wake.delivery_id.clone()]);
+            assert_eq!(
+                settled.ready_inputs,
+                std::slice::from_ref(&wake.delivery_id)
+            );
             assert!(result.ready_inputs.contains(&wake.delivery_id));
             let (name, rule, generation, cost): (String, String, u64, usize) = reopened
                 .connection()
@@ -2696,6 +2307,29 @@ mod tests {
                 (&name, &rule, generation, cost),
                 (&result_subject, &result_subject, 1, expected)
             );
+            if rearm {
+                let native = result
+                    .ready_inputs
+                    .iter()
+                    .find(|id| *id != &wake.delivery_id)
+                    .unwrap();
+                let (subject, generation, translated): (String, u64, bool) = reopened
+                    .connection()
+                    .unwrap()
+                    .query_row(
+                        "SELECT subscription_subject,subscription_generation,
+                                EXISTS(SELECT 1 FROM event_legacy_input_compat c
+                                       WHERE c.delivery_id=i.delivery_id)
+                         FROM agent_event_inputs i WHERE i.delivery_id=?1",
+                        [native],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (&subject, generation, translated),
+                    (&result_subject, native_generation, false)
+                );
+            }
             assert!(reopened
                 .deliver_current_event_for_test(&recipient_ref, first, 16)
                 .unwrap()
@@ -2789,7 +2423,7 @@ mod tests {
                 writer_epoch,
                 || Ok(()),
                 |input| {
-                    native.push(input.delivery_id.clone());
+                    native.push(input.clone());
                     Ok(())
                 },
             )
@@ -2797,7 +2431,7 @@ mod tests {
         assert_eq!(native.len(), if rearm { 2 } else { 0 });
         assert!(native
             .iter()
-            .all(|id| ready.iter().all(|w| id != &w.delivery_id)));
+            .all(|input| ready.iter().all(|w| input.delivery_id != w.delivery_id)));
         let attention = previous
             .iter()
             .find(|r| r.subject.ends_with(".e:attention"))
@@ -2845,6 +2479,21 @@ mod tests {
                     .map(CompatInput::projection)
                     .collect::<Vec<_>>()
             );
+            for (input, translated) in native.iter().zip(&projected[1..]) {
+                assert_eq!(input.source_ref, translated.source_ref);
+                assert!(matches!(
+                    store.actor_queue_admit_event_input(
+                        &actor,
+                        request(input),
+                        &translated.payload
+                    ),
+                    Err(Error::Denied(
+                        "Queue projection differs from original EventInput"
+                    ))
+                ));
+                assert!(enqueue(&store, input).unwrap().1);
+                discard(&store, input);
+            }
             let first = projected.first().unwrap();
             assert!(matches!(
                 store.actor_queue_enqueue_minted(&actor, request(first), &first.payload),
@@ -2974,8 +2623,7 @@ mod tests {
                 for kind in std::iter::once(JobEventKind::Attention)
                     .chain(std::iter::repeat_n(JobEventKind::Result, 30))
                 {
-                    commit_source(&tx, &source, Source::Agent, &[kind], None, false, &actor)
-                        .unwrap();
+                    publish_fixture(&tx, &source, &[kind], None, false, &actor).unwrap();
                 }
                 tx.commit().unwrap();
             }
@@ -3034,10 +2682,9 @@ mod tests {
             assert_eq!(changed.generation, Some(2));
             let source =
                 agent_binding_in(&tx, &actor, &source_session.id, &source_branch.id).unwrap();
-            commit_source(
+            publish_fixture(
                 &tx,
                 &source,
-                Source::Agent,
                 &[JobEventKind::Result],
                 Some(2),
                 false,
@@ -3056,7 +2703,7 @@ mod tests {
             assert!(!fresh);
             assert_eq!(replayed.state, crate::QueueState::Deleted);
             assert!(matches!(
-                crate::event_causal::event_input_scope_for_turn(
+                crate::event_input::event_input_scope_for_turn(
                     &store.connection().unwrap(),
                     &bridged[0].delivery_id,
                     &recipient_session.id,
@@ -3103,18 +2750,50 @@ mod tests {
             // The older bridge can overlap original Queue custody, but it
             // cannot start a second Turn after restart.
             assert_eq!(window(&store).first(), Some(&bridged[0].projection()));
+            let legacy_id = crate::job_event_queue_id(&source_ref, 2, &recipient_ref, 1);
             {
-                let connection = store.connection().unwrap();
+                let payload = format!("job event source={source_ref} rev=2");
+                let custody = crate::actor_queue::mint_prepared_queue_custody(
+                    &recipient_session.id,
+                    &legacy_id,
+                    &payload,
+                )
+                .unwrap();
+                custody
+                    .write(&store.local_secret_store().unwrap(), &payload)
+                    .unwrap();
+                let mut connection = store.connection().unwrap();
                 let mut original = queue_fact.clone();
-                original.request.request_id =
-                    crate::job_event_queue_id(&source_ref, 2, &recipient_ref, 1);
+                original.request.request_id = legacy_id.clone();
                 original.request.message_id = 2;
-                original.payload_sha256 = crate::actor_queue::hash_payload(
-                    format!("job event source={source_ref} rev=2").as_bytes(),
-                );
-                original.revision = 1;
+                original.payload_sha256 = custody.payload_sha256;
+                original.payload_ref = custody.payload_ref;
                 original.claim = None;
                 original.state = crate::QueueState::Pending;
+
+                // A decodable, matching later revision is not the original receipt.
+                let tx = connection.transaction().unwrap();
+                original.revision = 2;
+                audit(
+                    &tx,
+                    &recipient_session.id,
+                    &actor,
+                    "actor.queue",
+                    serde_json::to_value(&original).unwrap(),
+                )
+                .unwrap();
+                let projected = bridged[0].projection();
+                assert!(matches!(
+                    crate::event_input::require_queue_projection(
+                        &tx,
+                        &request(&projected),
+                        |body| { body == projected.payload }
+                    ),
+                    Err(Error::Storage("invalid original Queue custody"))
+                ));
+                tx.rollback().unwrap();
+
+                original.revision = 1;
                 audit(
                     &connection,
                     &recipient_session.id,
@@ -3132,19 +2811,125 @@ mod tests {
             assert!(remaining
                 .iter()
                 .all(|wake| wake.delivery_id != bridged[0].delivery_id));
+            store
+                .actor_queue_delete(&actor, &recipient_session.id, &legacy_id, writer_epoch)
+                .unwrap();
+            assert_eq!(window(&store), remaining);
+            let projected = bridged[0].projection();
             assert!(matches!(
-                enqueue(&store, &bridged[0].projection()),
+                enqueue(&store, &projected),
                 Err(Error::Conflict(
                     "legacy Job wake already has queue custody; inspect original Input"
                 ))
             ));
-            assert!(matches!(
-                crate::event_causal::event_input_scope_for_turn(
-                    &store.connection().unwrap(),
-                    &bridged[0].delivery_id,
+            {
+                let mut connection = store.connection().unwrap();
+                let read_scope = |c: &rusqlite::Connection| {
+                    crate::event_input::event_input_scope_for_turn(
+                        c,
+                        &projected.delivery_id,
+                        &recipient_session.id,
+                        &recipient_branch.id,
+                    )
+                };
+                assert!(matches!(
+                    read_scope(&connection),
+                    Err(Error::Conflict(
+                        "legacy Job wake already has queue custody; inspect original Input"
+                    ))
+                ));
+
+                // A mismatched sidecar must not seek custody in another Agent.
+                let tx = connection.transaction().unwrap();
+                tx.execute(
+                    "UPDATE event_legacy_input_compat SET recipient_ref=?1 WHERE delivery_id=?2",
+                    params![source_ref, projected.delivery_id],
+                )
+                .unwrap();
+                assert!(matches!(
+                    read_scope(&tx),
+                    Err(Error::Storage("legacy EventInput recipient mismatch"))
+                ));
+                assert!(matches!(
+                    crate::event_input::require_queue_projection(
+                        &tx,
+                        &request(&projected),
+                        |body| { body == projected.payload }
+                    ),
+                    Err(Error::Storage("legacy EventInput recipient mismatch"))
+                ));
+                tx.rollback().unwrap();
+
+                // The exact legacy generation is part of the original delivery ID.
+                let tx = connection.transaction().unwrap();
+                tx.execute(
+                    "UPDATE event_legacy_input_compat SET legacy_generation=legacy_generation+1
+                     WHERE delivery_id=?1",
+                    [&projected.delivery_id],
+                )
+                .unwrap();
+                assert!(matches!(
+                    read_scope(&tx),
+                    Err(Error::Storage(
+                        "legacy EventInput delivery identity mismatch"
+                    ))
+                ));
+                tx.rollback().unwrap();
+
+                // Moving only the sidecar revision cannot turn a bridged wake
+                // into a post-cutover delivery and skip original Queue custody.
+                connection
+                    .execute(
+                        "UPDATE event_legacy_input_compat SET event_rev=event_rev+1000
+                     WHERE delivery_id=?1",
+                        [&projected.delivery_id],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    read_scope(&connection),
+                    Err(Error::Storage("legacy EventInput source revision mismatch"))
+                ));
+                drop(connection);
+                assert!(matches!(
+                    store.pending_translated_event_wakes(&actor, &recipient_ref, writer_epoch),
+                    Err(Error::Storage("legacy EventInput source revision mismatch"))
+                ));
+                store
+                    .connection()
+                    .unwrap()
+                    .execute(
+                        "UPDATE event_legacy_input_compat SET event_rev=?1 WHERE delivery_id=?2",
+                        params![bridged[0].event_rev, projected.delivery_id],
+                    )
+                    .unwrap();
+            }
+            // A later disposition cannot replace the first continuation's
+            // provenance, even when it decodes as a valid Queue fact.
+            {
+                let connection = store.connection().unwrap();
+                let mut later = crate::actor_queue::fact_by_id_in(
+                    &connection,
                     &recipient_session.id,
-                    &recipient_branch.id,
-                ),
+                    &legacy_id,
+                    crate::actor_queue::QueueEnd::Current,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(later.state, crate::QueueState::Deleted);
+                later.request.sender = "other".into();
+                later.revision += 1;
+                audit(
+                    &connection,
+                    &recipient_session.id,
+                    &actor,
+                    "actor.queue",
+                    serde_json::to_value(later).unwrap(),
+                )
+                .unwrap();
+            }
+            assert_eq!(window(&store), remaining);
+            assert!(matches!(
+                enqueue(&store, &projected),
                 Err(Error::Conflict(
                     "legacy Job wake already has queue custody; inspect original Input"
                 ))
@@ -3235,7 +3020,33 @@ mod tests {
             (i64::MAX, 1)
         );
 
+        drop(connection);
+        {
+            let mut connection = store.connection().unwrap();
+            let tx = connection.transaction().unwrap();
+            // The true original user is still present. A second row is
+            // ambiguous, not a substitute or an extra authorized audience.
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO legacy_event_input_compat_audience(
+                         input_request_id, ordinal, domain_handle, principal_kind, principal_handle
+                     ) SELECT input_request_id, 1, domain_handle, 'user', ?1
+                       FROM legacy_event_input_compat_audience
+                       WHERE input_request_id=?2 AND ordinal=0",
+                    params![legacy_viewer_handle, input_id],
+                )
+                .unwrap(),
+                1
+            );
+            assert!(matches!(
+                crate::event_cutover::validate_audiences(&tx),
+                Err(Error::Storage("ambiguous legacy Event Input audience"))
+            ));
+            tx.rollback().unwrap();
+        }
+
         // Simulate a prior opener that resolved the Runtime address as a user.
+        let connection = store.connection().unwrap();
         connection
             .execute(
                 "UPDATE legacy_event_input_compat_audience SET principal_handle=?1

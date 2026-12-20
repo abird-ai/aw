@@ -101,7 +101,9 @@ fn close_child_in(
     let actor = Some(actor);
     if let ChildClose::Job(owner) = close {
         let scope = lifecycle_scope(c, child, actor)?;
-        crate::agent_job_events::commit_agent_settled_in(c, child, owner, scope, changed)?;
+        crate::agent_job_events::commit_agent_settled_in(
+            c, child, &child_ref, owner, scope, changed,
+        )?;
     } else if changed {
         emit_lifecycle_in(c, &child_ref, child, actor)?;
     }

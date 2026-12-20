@@ -137,6 +137,7 @@ fn contextualize_pattern(current_agent_ref: &str, value: &str) -> Result<String>
     if pattern.exact_agent_ref().is_none()
         && pattern.wildcard_agent_project_ref().is_none()
         && pattern.wildcard_project_agent_universe().is_none()
+        && pattern.exact_metadata_change_ref().is_none()
     {
         return Err(Error::Denied(
             "model Event subscription selector has no supported single-store placement shape",
@@ -220,6 +221,13 @@ mod tests {
             contextualize_pattern(current, "d:*.i:*.p:*.a:*.e:#ready").unwrap(),
             "d:*.i:*.p:*.a:*.e:#ready"
         );
+        assert_eq!(
+            contextualize_pattern(current, "i:reviewers.e:changed").unwrap(),
+            "d:acme.i:reviewers.e:changed"
+        );
+        let sandbox = "d:acme.i:alice.p:core.s:sandbox.e:changed";
+        assert_eq!(contextualize_pattern(current, sandbox).unwrap(), sandbox);
+        assert!(contextualize_pattern(current, "i:*.e:changed").is_err());
         assert!(contextualize_pattern(current, "d:*.i:*.p:core.a:*.e:#ready").is_err());
     }
 
@@ -278,6 +286,21 @@ mod tests {
         assert_eq!(subscribed["enabled"], true);
         let subject = EventSubject::from_resource_ref(&canonical, "#ready").unwrap();
         assert_eq!(subscribed["subject"], subject.as_str());
+        let group = store
+            .create_principal_group(&actor, Some(&agent.domain_handle), "reviewers", &[])
+            .unwrap();
+        let change = EventSubject::from_resource_ref(&group.reference, "changed").unwrap();
+        let metadata = EventRouter::subscribe(
+            &router,
+            &ctx,
+            change.as_str(),
+            true,
+            true,
+            Some(&aw_control::OperationKey::new("arm-group").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(metadata["subject"], change.as_str());
+        assert_eq!(metadata["recipient_ref"], canonical);
         assert!(EventRouter::subscribe(
             &router,
             &ctx,

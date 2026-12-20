@@ -822,6 +822,27 @@ impl SessionStore {
         })
     }
 
+    /// Recheck exact active Principal metadata without reading display data or a roster.
+    pub fn require_principal_metadata_view<'a>(
+        &self,
+        caller: impl Into<resources::MetadataCaller<'a>>,
+        reference: &PrincipalRef,
+    ) -> Result<()> {
+        let (domain, handle) = principal_coordinates(reference.as_str())?;
+        caller.into().read(self, |tx, actor| {
+            exact_scope(tx, actor, domain)?;
+            let mut query = db(tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM domain_principals
+                 WHERE domain_id=?1 AND principal_handle=?2 AND status='active')",
+            ))?;
+            let active: bool = db(query.query_row(params![domain, handle], |row| row.get(0)))?;
+            if !active {
+                return Err(Error::Denied("principal unavailable"));
+            }
+            Ok(())
+        })
+    }
+
     /// Owner/admin summaries in stable handle order. Names are mutable.
     pub fn group_list<'a>(
         &self,

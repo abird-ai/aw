@@ -2,11 +2,12 @@
 use super::*;
 use crate::{AgentLifecycle, WeakSessionStore};
 use aw_agent_core::{
+    cancellation::blocking::{self, Window},
     CancellationToken, EventKey, EventPayload, EventTypeRegistry, EventTypeRegistryReader,
 };
 use aw_control::{AgentRef, OperationKey};
 use serde_json::Value;
-use tokio::{sync::oneshot, time::Instant};
+use tokio::time::Instant;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,17 +52,18 @@ impl Source {
         origin: crate::AgentStateOrigin<'_>,
     ) -> Result<Self> {
         let agent = origin.reference;
-        let source = crate::agent_host::snapshot_in(tx, actor, agent)?;
+        let authority = crate::turn_observation::authorize_read_in(tx, actor, agent, agent)?;
+        let (source, active) = crate::agent_host::exact_snapshot_in(tx, actor, agent, &authority)?;
         if !source.caller_permissions.control
             || source.lifecycle != AgentLifecycle::Open
-            || source.active_turn.is_some()
+            || !matches!(active, crate::agent_host::ActiveTurn::Idle)
         {
             return Err(Error::Denied(
                 "host Event needs control of an idle open Agent",
             ));
         }
-        let (session, _) = agent_owner::key_for_ref(tx, agent)?;
-        let writer = crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
+        let writer =
+            crate::workspace_writer::require_workspace_writer_for_session(tx, &authority.session)?;
         if let Some(epoch) = origin.writer_epoch {
             writer.require_epoch(epoch)?;
         }
@@ -136,11 +138,7 @@ impl SessionStore {
         deadline: Option<Instant>,
         cancel: Option<&CancellationToken>,
     ) -> Result<(String, bool)> {
-        let window = Window {
-            deadline,
-            cancel,
-            reply: None,
-        };
+        let window = Window::new(deadline, cancel);
         window.check()?;
         let prepared = self.prepare_keyed_event(
             caller,
@@ -191,7 +189,7 @@ impl SessionStore {
             Source::current(tx, caller, agent).map(Selection::Fresh)
         })?;
         let reader = registry.reader()?;
-        reader.revalidate(key)?;
+        reader.check_registered(key)?;
         let version = key
             .component_version()
             .ok_or(Error::Denied("host Event requires a pinned type"))?;
@@ -265,49 +263,23 @@ impl PreparedEventPublication {
         &self.data
     }
 
-    /// A dropped wait can race commit. Inspect the same operation key.
+    /// Bound the wait while the Store is busy. A dropped or expired wait can
+    /// race commit; inspect the same operation key.
     pub async fn publish(self, deadline: Instant, cancel: &CancellationToken) -> Result<String> {
-        let cancel = cancel.clone();
-        let (sender, receiver) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            let call = Call {
-                prepared: &self,
-                window: Window {
-                    deadline: Some(deadline),
-                    cancel: Some(&cancel),
-                    reply: Some(&sender),
-                },
-            };
-            let result = call.publish().map(|(id, _)| id);
-            let _ = sender.send(result);
-        });
-        receiver.await.map_err(|_| {
-            Error::Storage("Event publication worker lost; inspect original operation")
-        })?
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Window<'a> {
-    deadline: Option<Instant>,
-    cancel: Option<&'a CancellationToken>,
-    reply: Option<&'a oneshot::Sender<Result<String>>>,
-}
-
-impl Window<'_> {
-    fn check(self) -> Result<()> {
-        if self.reply.is_some_and(oneshot::Sender::is_closed)
-            || self.cancel.is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(Error::Cancelled);
-        }
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Err(Error::Timeout);
-        }
-        Ok(())
+        blocking::run(
+            deadline,
+            cancel,
+            Error::Storage("Event publication worker lost; inspect original operation"),
+            move |window| {
+                Call {
+                    prepared: &self,
+                    window,
+                }
+                .publish()
+                .map(|(id, _)| id)
+            },
+        )
+        .await
     }
 }
 
@@ -363,7 +335,7 @@ impl<T: EventPayload> PublicationCall for Call<'_, T> {
     fn authorize(&self, tx: &Connection, replay: bool) -> Result<()> {
         self.window.check()?;
         let p = self.prepared;
-        p.reader.revalidate(&p.key)?;
+        p.reader.check_registered(&p.key)?;
         let current = match &p.selection {
             Selection::Fresh(source) => {
                 Source::current(tx, &p.caller, p.subject.source_ref().into())? == *source
@@ -389,7 +361,7 @@ impl<T: EventPayload> PublicationCall for Call<'_, T> {
         let (outcome, manifest) = SessionStore::publish_host_event_in(
             tx,
             &p.caller,
-            p.subject.source_ref(),
+            p.subject.source_ref().into(),
             p.key.event(),
             Some(&p.data),
             Some(&p.key.schema()),

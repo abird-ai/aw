@@ -4,7 +4,10 @@ use aw_agent_core::{
     Error, EventKey, EventPayload, EventTypeRegistry, EventTypeRegistryReader, Result,
 };
 use aw_control::{events::*, AgentRef, Disposition, OperationKey, OperationReceipt, OperationRef};
-pub use aw_store::{EventReadAfter, EventReadOutcome, EventReadPage, TypedEvent};
+pub use aw_store::{
+    EventReadAfter, EventReadOutcome, EventReadPage, EventSubscriptionState, EventSubscriptionView,
+    TypedEvent,
+};
 use aw_store::{SessionStore, TypedEventCaller};
 
 /// Host-owned automatic delivery. Durable publications and subscriptions
@@ -212,6 +215,25 @@ impl Events<'_> {
             *page = EventReadResult::AuthorizationUnavailable {};
         }
         Ok(())
+    }
+
+    /// List active or lagged rules. Resume after the last returned subject.
+    /// Requires origin View and recipient Control or Manage, not a live writer.
+    pub fn list_subscriptions<'a>(
+        &self,
+        call: impl Into<ScopedCall<'a>>,
+        recipient: &AgentRef,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EventSubscriptionView>> {
+        call.into().read(|origin| {
+            self.store.events_subscriptions_list(
+                origin.metadata_caller(),
+                recipient.as_str(),
+                after,
+                limit,
+            )
+        })
     }
 
     pub fn subscribe<'a>(

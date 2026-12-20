@@ -1,18 +1,20 @@
 //! Shared source-first DL-200 Event authority and envelope validation.
 //!
-//! Placement proves one Store; this module proves one concrete Agent source and
-//! validates the immutable Event envelope. Protected disclosure manifests remain
-//! Unknown until the real manifest/provider authorizer is composed.
+//! Placement proves one Store; this module checks scoped source visibility and
+//! validates the immutable Event envelope.
 
 use crate::{
-    agent_owner,
-    event_placement::EventSelectorPlacement,
+    agent_owner, db,
+    event_placement::{self, EventPlacementSnapshot, EventSelectorPlacement},
     event_projection,
     event_scan::{EventAuthorization, EventCandidate, EventSource},
+    store_scope::StoreScope,
     Error, PrincipalId, Result, SessionParticipationAction,
 };
 use aw_agent_core::EventSchemaRef;
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize as _;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,15 +23,52 @@ pub(crate) struct EventSourceEvidence {
     pub(crate) access: agent_owner::AgentAccessEvidence,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EventInputSource {
+    Agent(EventSourceEvidence),
+    Metadata {
+        placement: EventSelectorPlacement,
+        generation: [u8; 32],
+    },
+}
+
+impl EventInputSource {
+    pub(crate) fn reference(&self) -> &str {
+        match self {
+            Self::Agent(source) => &source.agent_ref,
+            Self::Metadata { placement, .. } => placement.reference(),
+        }
+    }
+
+    pub(crate) fn generation(&self) -> &[u8; 32] {
+        match self {
+            Self::Agent(source) => &source.access.access_generation,
+            Self::Metadata { generation, .. } => generation,
+        }
+    }
+}
+
+/// Validated metadata; data stays with the immutable scan candidate.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EventEnvelope {
-    pub(crate) data: Option<serde_json::Value>,
     pub(crate) actor: Option<String>,
     pub(crate) turn: Option<u64>,
     pub(crate) causal_root: Option<String>,
     pub(crate) causal_hop: u64,
     pub(crate) schema: Option<EventSchemaRef>,
     pub(crate) disclosure_manifest: Option<String>,
+}
+
+impl EventEnvelope {
+    pub(crate) fn authorize_manifest(
+        self,
+        check: impl FnOnce(&str) -> Result<EventAuthorization<()>>,
+    ) -> Result<EventAuthorization<Self>> {
+        let Some(manifest) = self.disclosure_manifest.as_deref() else {
+            return Ok(EventAuthorization::Allow(self));
+        };
+        Ok(check(manifest)?.map(|()| self))
+    }
 }
 
 pub(crate) fn authorize_agent_ref(
@@ -102,6 +141,115 @@ pub(crate) fn source_visibility(
     Ok(authority.map(|access| EventSourceEvidence { agent_ref, access }))
 }
 
+/// Read and Handler observability includes exact metadata. Metadata evidence
+/// does not stand in for an Agent disclosure source.
+pub(crate) fn observer_source_visibility(
+    connection: &Connection,
+    actor: &PrincipalId,
+    placement: &EventSelectorPlacement,
+    snapshot: &EventPlacementSnapshot,
+    source: &EventSource,
+    cache: &mut HashMap<String, EventAuthorization<agent_owner::AgentAccessEvidence>>,
+) -> Result<EventAuthorization<Option<EventSourceEvidence>>> {
+    if let EventPlacementSnapshot::Metadata { kind, visible } = snapshot {
+        return Ok(
+            if *visible && source.kind == *kind && source.reference == placement.reference() {
+                EventAuthorization::Allow(None)
+            } else {
+                EventAuthorization::Deny
+            },
+        );
+    }
+    source_visibility(connection, actor, placement, source, cache).map(|visible| visible.map(Some))
+}
+
+pub(crate) fn input_source_visibility(
+    connection: &Connection,
+    actor: &PrincipalId,
+    placement: &EventSelectorPlacement,
+    snapshot: &EventPlacementSnapshot,
+    source: &EventSource,
+    cache: &mut HashMap<String, EventAuthorization<agent_owner::AgentAccessEvidence>>,
+) -> Result<EventAuthorization<EventInputSource>> {
+    match observer_source_visibility(connection, actor, placement, snapshot, source, cache)? {
+        EventAuthorization::Allow(Some(agent)) => {
+            Ok(EventAuthorization::Allow(EventInputSource::Agent(agent)))
+        }
+        // Both the scan and admission resolve placement in this transaction.
+        // Allow(None) already checked the exact visible metadata source.
+        EventAuthorization::Allow(None) => Ok(visible_metadata_generation(
+            connection, actor, placement,
+        )?
+        .map(|generation| EventInputSource::Metadata {
+            placement: placement.clone(),
+            generation,
+        })),
+        EventAuthorization::Deny => Ok(EventAuthorization::Deny),
+        EventAuthorization::Unknown => Ok(EventAuthorization::Unknown),
+    }
+}
+
+/// Recovery and transitive readers must re-resolve the exact source owner.
+pub(crate) fn metadata_access_generation(
+    connection: &Connection,
+    actor: &PrincipalId,
+    placement: &EventSelectorPlacement,
+) -> Result<EventAuthorization<[u8; 32]>> {
+    match event_placement::admit(connection, actor, placement) {
+        Ok(EventPlacementSnapshot::Metadata { .. }) => {}
+        Ok(_) => return Err(Error::Storage("EventInput metadata placement expected")),
+        Err(Error::Denied(_)) => return Ok(EventAuthorization::Deny),
+        Err(Error::Conflict(_)) => return Ok(EventAuthorization::Unknown),
+        Err(other) => return Err(other),
+    }
+    visible_metadata_generation(connection, actor, placement)
+}
+
+fn visible_metadata_generation(
+    connection: &Connection,
+    actor: &PrincipalId,
+    placement: &EventSelectorPlacement,
+) -> Result<EventAuthorization<[u8; 32]>> {
+    let domain = placement
+        .metadata_domain()?
+        .ok_or(Error::Storage("EventInput metadata Domain expected"))?;
+    let Some(user) = crate::user_for_principal(connection, actor)? else {
+        return Ok(EventAuthorization::Deny);
+    };
+    let Some((user_epoch, domain_epoch, membership_revision, joined_at)) = db(connection
+        .query_row(
+            "SELECT u.security_epoch,d.security_epoch,m.policy_revision,m.joined_at
+         FROM domain_memberships m JOIN users u ON u.user_id=m.user_id
+         JOIN domains d ON d.domain_id=m.domain_id
+         WHERE m.domain_id=?1 AND m.user_id=?2 AND m.status='active'
+           AND u.status='active' AND d.status='active'",
+            params![domain, user],
+            |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional())?
+    else {
+        return Ok(EventAuthorization::Deny);
+    };
+    let scope = StoreScope::load(connection)?;
+    let mut hash = Sha256::new();
+    hash.update(b"aw-metadata-event-access-v1\0");
+    hash.update(placement.token(&scope));
+    hash.update(scope.restore_generation().to_be_bytes());
+    hash.update(user_epoch.to_be_bytes());
+    hash.update(domain_epoch.to_be_bytes());
+    hash.update(membership_revision.to_be_bytes());
+    hash.update(joined_at.to_be_bytes());
+    hash.update(user.as_bytes());
+    Ok(EventAuthorization::Allow(hash.finalize().into()))
+}
+
 pub(crate) fn candidate_envelope(candidate: &EventCandidate) -> Result<EventEnvelope> {
     let concrete = aw_tools::event_subject::EventSubject::parse(&candidate.subject)
         .map_err(|_| Error::Storage("Event projection subject is not canonical"))?;
@@ -128,7 +276,7 @@ pub(crate) fn candidate_envelope(candidate: &EventCandidate) -> Result<EventEnve
     let schema = marker
         .get("schema")
         .map(|value| {
-            serde_json::from_value::<EventSchemaRef>(value.clone())
+            EventSchemaRef::deserialize(value)
                 .map_err(|_| Error::Storage("invalid DL-200 Event schema identity"))
         })
         .transpose()?;
@@ -193,7 +341,6 @@ pub(crate) fn candidate_envelope(candidate: &EventCandidate) -> Result<EventEnve
         return Err(Error::Storage("invalid DL-200 Event causal root"));
     }
     Ok(EventEnvelope {
-        data: marker.get("data").cloned(),
         actor,
         turn,
         causal_root,
@@ -208,17 +355,46 @@ pub(crate) fn candidate_authority(
     actor: &PrincipalId,
     candidate: &EventCandidate,
 ) -> Result<EventAuthorization<EventEnvelope>> {
-    let envelope = candidate_envelope(candidate)?;
-    let Some(manifest) = envelope.disclosure_manifest.as_deref() else {
-        return Ok(EventAuthorization::Allow(envelope));
-    };
-    match crate::history_owner::authorize_event_manifest_reader(connection, actor, manifest)? {
-        crate::history_owner::DisclosureAuthorization::Allow { .. } => {
-            Ok(EventAuthorization::Allow(envelope))
-        }
-        crate::history_owner::DisclosureAuthorization::Deny => Ok(EventAuthorization::Deny),
-        crate::history_owner::DisclosureAuthorization::Unknown => Ok(EventAuthorization::Unknown),
-    }
+    authorize_envelope(connection, actor, candidate_envelope(candidate)?)
+}
+
+/// Borrow data from the same validated candidate for EventInput storage.
+pub(crate) fn candidate_data(candidate: &EventCandidate) -> Option<&serde_json::Value> {
+    candidate
+        .payload
+        .get(event_projection::EVENT_MARKER)?
+        .get("data")
+}
+
+/// Move validated data from the scan candidate being projected.
+pub(crate) fn take_read_data(candidate: &mut EventCandidate) -> Option<serde_json::Value> {
+    candidate
+        .payload
+        .get_mut(event_projection::EVENT_MARKER)?
+        .as_object_mut()?
+        .remove("data")
+}
+
+pub(crate) fn authorize_envelope(
+    connection: &Connection,
+    actor: &PrincipalId,
+    envelope: EventEnvelope,
+) -> Result<EventAuthorization<EventEnvelope>> {
+    envelope.authorize_manifest(|manifest| manifest_authority(connection, actor, manifest))
+}
+
+pub(crate) fn manifest_authority(
+    connection: &Connection,
+    actor: &PrincipalId,
+    manifest: &str,
+) -> Result<EventAuthorization<()>> {
+    use crate::history_owner::{authorize_event_manifest_reader, DisclosureAuthorization};
+    let decision = authorize_event_manifest_reader(connection, actor, manifest)?;
+    Ok(match decision {
+        DisclosureAuthorization::Allow { .. } => EventAuthorization::Allow(()),
+        DisclosureAuthorization::Deny => EventAuthorization::Deny,
+        DisclosureAuthorization::Unknown => EventAuthorization::Unknown,
+    })
 }
 
 pub(crate) fn validate_data(data: &serde_json::Value) -> Result<()> {

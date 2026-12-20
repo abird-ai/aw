@@ -6469,6 +6469,32 @@ async fn host_and_turn_typed_events_commit_only_the_original_live_registration()
         .host_published_event_id(actor, &source, &operation)?
         .is_none());
 
+    let reader = registry.reader()?;
+    let read = |after| store.events_read_typed_page(&reader, &key, actor, &source, after, 4);
+    let aw_store::EventReadOutcome::Page(baseline) = read(aw_store::EventReadAfter::Now)? else {
+        panic!("expected a typed Event baseline");
+    };
+    assert!(matches!(
+        store.events_publish_typed(
+            &reader,
+            &key,
+            actor,
+            &reference,
+            &Payload {
+                during_encode: Some(Box::new(handoff.clone()))
+            },
+        ),
+        Err(Error::Conflict(
+            "Workspace writer epoch changed; preserve the result and reload instead of rebasing"
+        ))
+    ));
+    let aw_store::EventReadOutcome::Page(after) =
+        read(aw_store::EventReadAfter::Checkpoint(baseline.next))?
+    else {
+        panic!("expected a typed Event page");
+    };
+    assert!(after.events.is_empty());
+
     let reenter = store.clone();
     let caller = actor.clone();
     let target = reference.clone();

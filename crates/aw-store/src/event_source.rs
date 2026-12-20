@@ -29,6 +29,44 @@ impl<'a> SystemEvent<'a> {
     }
 }
 
+fn event_envelope(
+    subject: String,
+    event_rev: u64,
+    actor: Option<&PrincipalId>,
+    turn: Option<u64>,
+    causal_root: Option<&str>,
+    causal_hop: u64,
+    data: Option<&serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert(
+        "version".into(),
+        event_projection::EVENT_MARKER_VERSION.into(),
+    );
+    envelope.insert("subject".into(), subject.into());
+    envelope.insert("event_rev".into(), event_rev.into());
+    envelope.insert("causal_hop".into(), causal_hop.into());
+    if let Some(actor) = actor {
+        envelope.insert("actor".into(), actor.as_str().into());
+    }
+    if let Some(turn) = turn {
+        envelope.insert("turn".into(), turn.into());
+    }
+    if let Some(root) = causal_root {
+        envelope.insert("causal_root".into(), root.into());
+    }
+    if let Some(data) = data {
+        envelope.insert("data".into(), data.clone());
+    }
+    envelope
+}
+
+fn marked_event(envelope: serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut payload = serde_json::Map::with_capacity(1);
+    payload.insert(event_projection::EVENT_MARKER.to_owned(), envelope.into());
+    payload.into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CustomEventEmission {
     pub(crate) id: String,
@@ -76,7 +114,7 @@ pub(crate) fn emit_custom_event(
     {
         return Err(Error::Storage("invalid custom Event disclosure manifest"));
     }
-    let subject = EventSubject::from_resource_ref(source_ref, name)
+    let subject = EventSubject::encode(source_ref, name)
         .map_err(|_| Error::Denied("invalid custom Event subject"))?;
     if let Some(data) = data {
         event_authority::validate_data(data)?;
@@ -95,50 +133,31 @@ pub(crate) fn emit_custom_event(
     let event_rev = reserve_revision(connection, source_ref, schema_version)?;
     #[cfg(test)]
     if schema_version < DELIVERY_CUTOVER_SCHEMA_VERSION {
-        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
-            connection, source_ref, event_rev,
-        )?;
+        crate::agent_job_events::v53::record_publication(connection, source_ref, event_rev, &[])?;
     }
     let causal = event_causal::descendant_event_scope(connection, source_ref, turn, actor)?;
-    if let event_causal::DescendantEventScope::Exhausted { root } = causal {
-        return Ok(CustomEventEmitOutcome::CausalExhausted { event_rev, root });
-    }
-    if let event_causal::DescendantEventScope::Inherited { root, event_hop } = &causal {
-        event_causal::observe_event_hop(connection, root, *event_hop)?;
-    }
-    let (causal_root, causal_hop) = match &causal {
+    let (causal_root, causal_hop) = match causal {
         event_causal::DescendantEventScope::Fresh => (None, 0),
         event_causal::DescendantEventScope::Inherited { root, event_hop } => {
-            (Some(root.clone()), *event_hop)
+            event_causal::observe_event_hop(connection, &root, event_hop)?;
+            (Some(root), event_hop)
         }
-        event_causal::DescendantEventScope::Exhausted { .. } => unreachable!(),
+        event_causal::DescendantEventScope::Exhausted { root } => {
+            return Ok(CustomEventEmitOutcome::CausalExhausted { event_rev, root });
+        }
     };
-
-    let mut envelope = serde_json::json!({
-        "version": event_projection::EVENT_MARKER_VERSION,
-        "subject": subject.as_str(),
-        "event_rev": event_rev,
-        "actor": actor.as_str(),
-        "causal_hop": causal_hop,
-        "disclosure_manifest": disclosure_manifest
-    });
-    let object = envelope
-        .as_object_mut()
-        .expect("Event envelope fixture is always an object");
-    if let Some(turn) = turn {
-        object.insert("turn".into(), serde_json::Value::from(turn));
-    }
-    if let Some(root) = causal_root.as_deref() {
-        object.insert(
-            "causal_root".into(),
-            serde_json::Value::String(root.to_owned()),
-        );
-    }
-    if let Some(data) = data {
-        object.insert("data".into(), data.clone());
-    }
+    let mut envelope = event_envelope(
+        subject.clone(),
+        event_rev,
+        Some(actor),
+        turn,
+        causal_root.as_deref(),
+        causal_hop,
+        data,
+    );
+    envelope.insert("disclosure_manifest".into(), disclosure_manifest.into());
     if let Some(schema) = schema {
-        object.insert(
+        envelope.insert(
             "schema".into(),
             serde_json::to_value(schema)
                 .map_err(|_| Error::Storage("cannot encode EventType schema identity"))?,
@@ -147,8 +166,6 @@ pub(crate) fn emit_custom_event(
 
     let txid = durability::tx_id()?;
     let entity_id = format!("{:x}", Sha256::digest(source_ref.as_bytes()));
-    let mut payload = serde_json::Map::with_capacity(1);
-    payload.insert(event_projection::EVENT_MARKER.to_owned(), envelope);
     let id = crate::id("ev")?;
     durability::commit_event_position_with_id(
         connection,
@@ -158,11 +175,11 @@ pub(crate) fn emit_custom_event(
         "event_source",
         &entity_id,
         Some(actor),
-        serde_json::Value::Object(payload),
+        marked_event(envelope),
     )?;
     Ok(CustomEventEmitOutcome::Published(CustomEventEmission {
         id,
-        subject: subject.as_str().to_owned(),
+        subject,
         event_rev,
         causal_root,
         causal_hop,
@@ -180,7 +197,7 @@ pub(crate) fn seed_legacy_sources(connection: &Connection) -> Result<()> {
     }))?;
     for row in rows {
         let (source_ref, encoded) = db(row)?;
-        EventSubject::from_resource_ref(&source_ref, "changed")
+        EventSubject::encode(&source_ref, "changed")
             .map_err(|_| Error::Storage("legacy Event source ref is not canonical"))?;
         let book: SourceEventBook = serde_json::from_str(&encoded)
             .map_err(|_| Error::Storage("cannot decode legacy Event source revision state"))?;
@@ -197,7 +214,7 @@ pub(crate) fn seed_legacy_sources(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn next_event_revision(connection: &Connection, source_ref: &str) -> Result<u64> {
-    EventSubject::from_resource_ref(source_ref, "changed")
+    EventSubject::encode(source_ref, "changed")
         .map_err(|_| Error::Storage("Event source ref is not canonical"))?;
     if schema_version(connection)? < STORE_SCHEMA_VERSION {
         return Ok(1);
@@ -251,41 +268,6 @@ pub(crate) fn emit_from(
     origin: SystemOrigin<'_>,
     events: &[SystemEvent<'_>],
 ) -> Result<Option<u64>> {
-    let emitted = emit_system_events(connection, source_ref, origin, events)?;
-    #[cfg(test)]
-    if let Some(revision) = emitted {
-        crate::agent_job_events::advance_legacy_revision_without_delivery_in(
-            connection, source_ref, revision,
-        )?;
-    }
-    Ok(emitted)
-}
-
-/// v53 fixture: the legacy book has already advanced. Verify alignment
-/// without advancing it again. Native publishers never take a legacy revision.
-#[cfg(test)]
-pub(crate) fn emit_from_legacy_fixture(
-    connection: &Connection,
-    source_ref: &str,
-    origin: SystemOrigin<'_>,
-    events: &[SystemEvent<'_>],
-    expected_revision: u64,
-) -> Result<Option<u64>> {
-    let emitted = emit_system_events(connection, source_ref, origin, events)?;
-    if emitted.is_some_and(|revision| revision != expected_revision) {
-        return Err(Error::Storage(
-            "legacy and DL-200 Event source revisions diverged",
-        ));
-    }
-    Ok(emitted)
-}
-
-fn emit_system_events(
-    connection: &Connection,
-    source_ref: &str,
-    origin: SystemOrigin<'_>,
-    events: &[SystemEvent<'_>],
-) -> Result<Option<u64>> {
     if events.is_empty() {
         return Ok(None);
     }
@@ -305,14 +287,17 @@ fn emit_system_events(
         return Err(Error::Storage("invalid Event Turn provenance"));
     }
 
+    let mut subjects = Vec::with_capacity(events.len());
     for (index, event) in events.iter().enumerate() {
         if event.name.starts_with('#') {
             return Err(Error::Denied(
                 "authoritative system Event emission cannot use a custom Event name",
             ));
         }
-        EventSubject::from_resource_ref(source_ref, event.name)
-            .map_err(|_| Error::Storage("invalid authoritative Event subject"))?;
+        subjects.push(
+            EventSubject::encode(source_ref, event.name)
+                .map_err(|_| Error::Storage("invalid authoritative Event subject"))?,
+        );
         if events[..index].iter().any(|prior| prior.name == event.name) {
             return Err(Error::Storage(
                 "duplicate Event name in one source transition",
@@ -324,6 +309,12 @@ fn emit_system_events(
     }
 
     let event_rev = reserve_revision(connection, source_ref, schema_version)?;
+    #[cfg(test)]
+    if schema_version < DELIVERY_CUTOVER_SCHEMA_VERSION {
+        crate::agent_job_events::v53::record_publication(
+            connection, source_ref, event_rev, events,
+        )?;
+    }
     let (actor, turn, causal) = match origin {
         SystemOrigin::Source(actor, turn) => (
             Some(actor),
@@ -332,50 +323,26 @@ fn emit_system_events(
         ),
         SystemOrigin::Scoped(actor, scope) => (actor, None, scope),
     };
-    if matches!(causal, event_causal::DescendantEventScope::Exhausted { .. }) {
-        return Ok(Some(event_rev));
-    }
-    if let event_causal::DescendantEventScope::Inherited { root, event_hop } = &causal {
-        event_causal::observe_event_hop(connection, root, *event_hop)?;
-    }
+    let (causal_root, causal_hop) = match &causal {
+        event_causal::DescendantEventScope::Fresh => (None, 0),
+        event_causal::DescendantEventScope::Inherited { root, event_hop } => {
+            event_causal::observe_event_hop(connection, root, *event_hop)?;
+            (Some(root.as_str()), *event_hop)
+        }
+        event_causal::DescendantEventScope::Exhausted { .. } => return Ok(Some(event_rev)),
+    };
     let txid = durability::tx_id()?;
     let entity_id = format!("{:x}", Sha256::digest(source_ref.as_bytes()));
-    for event in events {
-        let subject = EventSubject::from_resource_ref(source_ref, event.name)
-            .map_err(|_| Error::Storage("invalid authoritative Event subject"))?;
-        let (causal_root, causal_hop) = match &causal {
-            event_causal::DescendantEventScope::Fresh => (None, 0),
-            event_causal::DescendantEventScope::Inherited { root, event_hop } => {
-                (Some(root.as_str()), *event_hop)
-            }
-            event_causal::DescendantEventScope::Exhausted { .. } => unreachable!(),
-        };
-        let mut envelope = serde_json::json!({
-            "version": event_projection::EVENT_MARKER_VERSION,
-            "subject": subject.as_str(),
-            "event_rev": event_rev,
-            "causal_hop": causal_hop
-        });
-        let object = envelope
-            .as_object_mut()
-            .expect("Event envelope fixture is always an object");
-        if let Some(actor) = actor {
-            object.insert("actor".into(), serde_json::Value::from(actor.as_str()));
-        }
-        if let Some(turn) = turn {
-            object.insert("turn".into(), serde_json::Value::from(turn));
-        }
-        if let Some(root) = causal_root {
-            object.insert(
-                "causal_root".into(),
-                serde_json::Value::String(root.to_owned()),
-            );
-        }
-        if let Some(data) = event.data {
-            object.insert("data".into(), data.clone());
-        }
-        let mut payload = serde_json::Map::with_capacity(1);
-        payload.insert(event_projection::EVENT_MARKER.to_owned(), envelope);
+    for (event, subject) in events.iter().zip(subjects) {
+        let envelope = event_envelope(
+            subject,
+            event_rev,
+            actor,
+            turn,
+            causal_root,
+            causal_hop,
+            event.data,
+        );
         durability::commit_event(
             connection,
             &txid,
@@ -383,7 +350,7 @@ fn emit_system_events(
             "event_source",
             &entity_id,
             actor,
-            serde_json::Value::Object(payload),
+            marked_event(envelope),
         )?;
     }
     Ok(Some(event_rev))
@@ -394,8 +361,7 @@ pub(crate) fn legacy_delivery_admission_open(
     connection: &Connection,
     source_ref: &str,
 ) -> Result<bool> {
-    let version: i64 = db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-    if version >= DELIVERY_CUTOVER_SCHEMA_VERSION {
+    if schema_version(connection)? >= DELIVERY_CUTOVER_SCHEMA_VERSION {
         return Ok(false);
     }
     Ok(delivery_cutover_revision(connection, source_ref)?.is_none())

@@ -409,7 +409,7 @@ const PROMPT_CONTEXT_PROJECTION_SCHEMA: &str =
     include_str!("../migrations/069_prompt_context_projections.sql");
 const PROMPT_CONTEXT_PREFIX_SCHEMA: &str =
     include_str!("../migrations/070_prompt_context_prefixes.sql");
-const LATEST_SCHEMA_VERSION: i64 = 78;
+const LATEST_SCHEMA_VERSION: i64 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreMode {
@@ -3235,6 +3235,18 @@ fn initialize_through(c: &mut Connection, target: i64) -> Result<()> {
                 "agent-extension-state",
                 include_str!("../migrations/078_agent_extension_state.sql"),
             )?,
+            78 => migrate_source_schema(
+                c,
+                79,
+                "event-handler-metadata-placement",
+                include_str!("../migrations/079_event_handler_metadata_placement.sql"),
+            )?,
+            79 => migrate_source_schema(
+                c,
+                80,
+                "event-subscription-metadata-placement",
+                include_str!("../migrations/080_event_subscription_metadata_placement.sql"),
+            )?,
             _ => return Err(Error::Storage("missing Store migration")),
         }
         let migrated = db(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)))?;
@@ -5656,7 +5668,8 @@ fn seed_v1_session(
 #[cfg(test)]
 fn remove_post_v71_fixture_objects(c: &Connection) {
     c.execute_batch(
-        "DROP TABLE agent_extension_state_log;
+        "ALTER TABLE agent_event_inputs RENAME COLUMN source_scope_ref TO source_agent_ref;
+                     DROP TABLE agent_extension_state_log;
                      DROP TABLE IF EXISTS web_input_parts;
                      DROP TABLE IF EXISTS file_change_details;
                      DROP TABLE durable_source_cancellations;

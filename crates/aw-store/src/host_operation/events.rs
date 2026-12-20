@@ -204,7 +204,7 @@ impl<'a> Change<'a> {
                         SessionStore::publish_host_event_in(
                             tx,
                             caller,
-                            subject.source_ref(),
+                            subject.source_ref().into(),
                             subject.event_name(),
                             None,
                             None,
@@ -967,5 +967,48 @@ mod tests {
             .host_events_publish(&caller, &origin, "third", &publish)
             .unwrap();
         assert_eq!(third.event_rev.get(), second.event_rev.get() + 1);
+
+        // An expired publication returns even while the Store is busy. Join
+        // its worker before checking that the original operation stayed empty.
+        let types = aw_agent_core::EventTypeRegistry::new();
+        let event = types
+            .register::<serde_json::Value>(
+                "fixture",
+                "count",
+                aw_agent_core::ComponentVersion::new("native.1", 1).unwrap(),
+            )
+            .unwrap();
+        let key = aw_control::OperationKey::new("expired").unwrap();
+        let prepared = store
+            .prepare_event_publication(
+                &caller,
+                origin.as_str(),
+                key.clone(),
+                &types,
+                &event,
+                serde_json::json!({"n": 1}),
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let result = {
+            let _busy = store.connection().unwrap();
+            runtime.block_on(async {
+                use tokio::time::{timeout, Duration, Instant};
+                let cancel = aw_agent_core::CancellationToken::new();
+                let deadline = Instant::now() + Duration::from_millis(100);
+                timeout(Duration::from_secs(2), prepared.publish(deadline, &cancel)).await
+            })
+        };
+        drop(runtime);
+        assert!(matches!(result, Ok(Err(Error::Timeout))));
+        assert_eq!(
+            store
+                .host_published_event_id(&caller, &subscribe.recipient_ref, &key)
+                .unwrap(),
+            None
+        );
     }
 }

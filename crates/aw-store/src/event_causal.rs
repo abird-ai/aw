@@ -22,41 +22,6 @@ pub(crate) enum DescendantEventScope {
     Exhausted { root: String },
 }
 
-pub(crate) fn event_input_scope_for_turn(
-    connection: &Connection,
-    delivery_id: &str,
-    session: &str,
-    branch: &str,
-) -> Result<CausalScope> {
-    let row: Option<(String, u64)> = db(connection
-        .query_row(
-            "SELECT causal_root,causal_hop
-             FROM agent_event_inputs
-             WHERE delivery_id=?1
-               AND recipient_session_id=?2
-               AND recipient_branch_id=?3
-               AND NOT EXISTS(
-                   SELECT 1 FROM runs WHERE event_input_delivery_id=?1
-               )",
-            params![delivery_id, session, branch],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional())?;
-    let Some((root, parent_event_hop)) = row else {
-        return Err(Error::Conflict(
-            "EventInput is unavailable, belongs to another Agent, or is already bound",
-        ));
-    };
-    crate::event_cutover::require_unique_delivery(connection, delivery_id)?;
-    if parent_event_hop > 16 {
-        return Err(Error::Storage("EventInput causal hop exceeds v1 bound"));
-    }
-    Ok(CausalScope {
-        root,
-        parent_event_hop,
-    })
-}
-
 pub(crate) fn descendant_event_scope(
     connection: &Connection,
     source_ref: &str,

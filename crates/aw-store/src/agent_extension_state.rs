@@ -358,7 +358,8 @@ mod tests {
             v77.connection()
                 .unwrap()
                 .execute_batch(
-                    "DROP TABLE agent_extension_state_log;
+                    "ALTER TABLE agent_event_inputs RENAME COLUMN source_scope_ref TO source_agent_ref;
+                     DROP TABLE agent_extension_state_log;
                      UPDATE store_meta SET value='77' WHERE key='schema_epoch';
                      UPDATE schema_meta SET schema_epoch=77,activation_epoch=77;
                      UPDATE migration_lease SET current_epoch=77;

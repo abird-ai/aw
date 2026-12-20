@@ -22,7 +22,7 @@ use aw_tools::event_subject::EventPattern;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,11 +152,18 @@ pub struct EventHandlerAck {
     pub advanced: bool,
 }
 
+#[derive(Clone)]
+struct HandlerSelector {
+    pattern: EventPattern,
+    placement: EventSelectorPlacement,
+}
+
 /// One attached executor. No retained Store, service authority or registry
 /// ownership. Only attachment (not a prepared suspension) admits delivery.
 pub struct EventHandlerExecutor {
     target: EventHandlerSuspension,
     registration: EventHandlerFence,
+    selector: HandlerSelector,
 }
 
 impl EventHandlerExecutor {
@@ -226,6 +233,13 @@ impl<'a> Delivery<'a> {
         match self {
             Self::Administrative(definition) => definition,
             Self::Attached(executor, _) => &executor.target.definition,
+        }
+    }
+
+    fn selector(self) -> Result<Cow<'a, HandlerSelector>> {
+        match self {
+            Self::Administrative(definition) => validate_definition(definition).map(Cow::Owned),
+            Self::Attached(executor, _) => Ok(Cow::Borrowed(&executor.selector)),
         }
     }
 
@@ -336,7 +350,7 @@ impl SessionStore {
         start: EventHandlerStart,
     ) -> Result<EventHandlerActivation> {
         self.activate_handler(definition, authority, start, false, |tx, _| db(tx.commit()))
-            .map(|(activation, _)| activation)
+            .map(|(activation, ..)| activation)
     }
 
     /// Admit a newly selected executor; do not take over an active cursor or rebaseline
@@ -366,7 +380,7 @@ impl SessionStore {
     ) -> Result<(EventHandlerActivation, EventHandlerExecutor)> {
         let definition = key.descriptor();
         let registration = registry.registration_fence(key);
-        let (active, scope) =
+        let (active, scope, selector) =
             self.activate_handler(&definition, authority, start, true, |tx, state| {
                 registration.try_while_registered(&definition, || {
                     if state == EventHandlerState::Active {
@@ -389,6 +403,7 @@ impl SessionStore {
             EventHandlerExecutor {
                 target,
                 registration,
+                selector,
             },
         ))
     }
@@ -400,13 +415,14 @@ impl SessionStore {
         start: EventHandlerStart,
         fresh: bool,
         commit: impl FnOnce(rusqlite::Transaction<'_>, EventHandlerState) -> Result<()>,
-    ) -> Result<(EventHandlerActivation, StoreScope)> {
-        let (pattern, placement) = validate_definition(definition)?;
+    ) -> Result<(EventHandlerActivation, StoreScope, HandlerSelector)> {
+        let selector = validate_definition(definition)?;
+        let HandlerSelector { pattern, placement } = &selector;
         validate_authority(authority)?;
 
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let _placement_snapshot = event_placement::admit(&tx, &authority.principal, &placement)?;
+        let _placement_snapshot = event_placement::admit(&tx, &authority.principal, placement)?;
         let projection = crate::event_projection::snapshot(&tx)?;
         if !projection.usable {
             return Err(Error::Storage(
@@ -420,7 +436,7 @@ impl SessionStore {
             if current.schema_version != definition.schema_version
                 || current.pattern != definition.pattern
                 || current.selector_sha256 != selector_sha256
-                || !current.matches_placement(&placement)
+                || !current.matches_placement(placement)
             {
                 return Err(Error::Conflict(
                     "incompatible EventHandler requires explicit rebaseline",
@@ -439,7 +455,7 @@ impl SessionStore {
             }
             let mut activation = handler_activation(&current, false);
             if current.state == EventHandlerState::Lagged {
-                return Ok((activation, projection.scope));
+                return Ok((activation, projection.scope, selector));
             }
             let lag = if !same_scope {
                 Some("store_scope_stale")
@@ -477,7 +493,7 @@ impl SessionStore {
                 activation.changed = true;
             }
             commit(tx, activation.state)?;
-            return Ok((activation, projection.scope));
+            return Ok((activation, projection.scope, selector));
         }
 
         let baseline = handler_baseline(&tx, start, projection.indexed_through)?;
@@ -522,6 +538,7 @@ impl SessionStore {
                 changed: true,
             },
             projection.scope,
+            selector,
         ))
     }
 
@@ -531,7 +548,7 @@ impl SessionStore {
         authority: &EventHandlerAuthority,
         start: EventHandlerStart,
     ) -> Result<EventHandlerActivation> {
-        let (pattern, placement) = validate_definition(definition)?;
+        let HandlerSelector { pattern, placement } = validate_definition(definition)?;
         validate_authority(authority)?;
 
         let mut connection = self.connection()?;
@@ -693,7 +710,8 @@ impl SessionStore {
         delivery: Delivery<'_>,
         authority: &EventHandlerAuthority,
     ) -> Result<EventHandlerPoll> {
-        let (pattern, placement) = validate_definition(delivery.definition())?;
+        let selector = delivery.selector()?;
+        let HandlerSelector { pattern, placement } = selector.as_ref();
         validate_authority(authority)?;
         let mut connection = self.connection()?;
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -711,7 +729,7 @@ impl SessionStore {
         }
 
         let placement_snapshot =
-            match handler_placement_check(&tx, &current, &scope, &placement, authority)? {
+            match handler_placement_check(&tx, &current, &scope, placement, authority)? {
                 HandlerPlacementCheck::Current(snapshot) => snapshot,
                 HandlerPlacementCheck::Blocked => {
                     delivery.commit(tx, current.state)?;
@@ -736,8 +754,8 @@ impl SessionStore {
             &fence,
             current.scan_window(receipt.as_ref())?,
             authority,
-            &pattern,
-            &placement,
+            pattern,
+            placement,
             &placement_snapshot,
         )?;
         let poll = if let Some(receipt) = receipt {
@@ -749,7 +767,7 @@ impl SessionStore {
                     EventHandlerPoll::Delivery(Box::new(EventHandlerDelivery {
                         receipt: receipt.receipt_id,
                         event: event_read::project_event(
-                            &candidate.event,
+                            candidate.event,
                             candidate.candidate_evidence,
                         ),
                     }))
@@ -782,7 +800,7 @@ impl SessionStore {
                     EventHandlerPoll::Delivery(Box::new(EventHandlerDelivery {
                         receipt: receipt_id,
                         event: event_read::project_event(
-                            &candidate.event,
+                            candidate.event,
                             candidate.candidate_evidence,
                         ),
                     }))
@@ -830,7 +848,8 @@ impl SessionStore {
         receipt_id: &str,
         expired: impl FnOnce(&Connection, StorePos) -> Result<bool>,
     ) -> Result<EventHandlerAck> {
-        let (pattern, placement) = validate_definition(delivery.definition())?;
+        let selector = delivery.selector()?;
+        let HandlerSelector { pattern, placement } = selector.as_ref();
         validate_authority(authority)?;
         validate_receipt_id(receipt_id)?;
 
@@ -853,7 +872,7 @@ impl SessionStore {
         let window = current.scan_window(Some(&receipt))?;
 
         let placement_snapshot =
-            match handler_placement_check(&tx, &current, &scope, &placement, authority)? {
+            match handler_placement_check(&tx, &current, &scope, placement, authority)? {
                 HandlerPlacementCheck::Current(snapshot) => snapshot,
                 HandlerPlacementCheck::Blocked => {
                     return Err(Error::Conflict(
@@ -877,8 +896,8 @@ impl SessionStore {
             &fence,
             window,
             authority,
-            &pattern,
-            &placement,
+            pattern,
+            placement,
             &placement_snapshot,
         )? {
             EventScanResult::Candidate { candidate, .. }
@@ -929,9 +948,7 @@ impl SessionStore {
     }
 }
 
-fn validate_definition(
-    definition: &EventHandlerDescriptor,
-) -> Result<(EventPattern, EventSelectorPlacement)> {
+fn validate_definition(definition: &EventHandlerDescriptor) -> Result<HandlerSelector> {
     if definition.extension.is_empty()
         || definition.extension.len() > 48
         || definition.id.is_empty()
@@ -943,8 +960,8 @@ fn validate_definition(
     }
     let pattern = EventPattern::parse_absolute(&definition.pattern)
         .map_err(|_| Error::Denied("invalid EventHandler pattern"))?;
-    let placement = EventSelectorPlacement::from_pattern(&pattern)?;
-    Ok((pattern, placement))
+    let placement = EventSelectorPlacement::for_native(&pattern)?;
+    Ok(HandlerSelector { pattern, placement })
 }
 
 fn validate_authority(authority: &EventHandlerAuthority) -> Result<()> {
@@ -1026,17 +1043,9 @@ fn handler_placement_check(
     if !current.matches_scope(scope, &placement.token(scope)) {
         return Ok(HandlerPlacementCheck::Stale("store_scope_stale"));
     }
-    let structural = match event_placement::snapshot(connection, &authority.principal, placement) {
-        Ok(Some(snapshot)) => snapshot,
-        Ok(None) => return Ok(HandlerPlacementCheck::Stale("placement_stale")),
-        Err(Error::Conflict(_)) => return Ok(HandlerPlacementCheck::Blocked),
-        Err(other) => return Err(other),
-    };
-    match event_placement::admit(connection, &authority.principal, placement) {
-        Ok(admitted) if admitted == structural => Ok(HandlerPlacementCheck::Current(structural)),
-        Ok(_) => Err(Error::Storage(
-            "EventHandler placement authority disagrees with structural placement",
-        )),
+    match event_placement::admit_if_local(connection, &authority.principal, placement) {
+        Ok(Some(snapshot)) => Ok(HandlerPlacementCheck::Current(snapshot)),
+        Ok(None) => Ok(HandlerPlacementCheck::Stale("placement_stale")),
         Err(Error::Denied(_)) | Err(Error::Conflict(_)) => Ok(HandlerPlacementCheck::Blocked),
         Err(other) => Err(other),
     }
@@ -1050,7 +1059,7 @@ fn scan_handler_once(
     pattern: &EventPattern,
     placement: &EventSelectorPlacement,
     placement_snapshot: &EventPlacementSnapshot,
-) -> Result<EventScanResult<event_authority::EventSourceEvidence, event_authority::EventEnvelope>> {
+) -> Result<EventScanResult<(), event_authority::EventEnvelope>> {
     let mut authority_cache =
         HashMap::<String, EventAuthorization<agent_owner::AgentAccessEvidence>>::new();
     event_scan::scan_events(
@@ -1068,13 +1077,15 @@ fn scan_handler_once(
             )
         },
         |source| {
-            event_authority::source_visibility(
+            event_authority::observer_source_visibility(
                 connection,
                 &authority.principal,
                 placement,
+                placement_snapshot,
                 source,
                 &mut authority_cache,
             )
+            .map(|visible| visible.map(drop))
         },
         |candidate, _source_evidence| {
             event_authority::candidate_authority(connection, &authority.principal, candidate)
