@@ -22,6 +22,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const MAX_WIRE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ROWS: usize = 4096;
+const PRIVATE_INDEX_PREFIX: &str = "aw-capture-";
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Git I/O: {0}")]
@@ -38,9 +39,23 @@ pub enum Error {
     Stale,
     #[error("Git operation unavailable: {0}")]
     Unsupported(&'static str),
-    #[error("index update outcome is uncertain; inspect current Git status before a new action")]
+    #[error("Git mutation outcome is uncertain; inspect the repository before a new action")]
     MutationUnknown,
 }
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// A dangling link still occupies the path. An I/O failure is not absence.
+fn path_absent(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// Exact Git path bytes, separate from an escaped human label. Never a pathspec.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -350,6 +365,43 @@ impl Repository {
         parse_worktrees(&self.run(&["worktree", "list", "--porcelain", "-z"], None, false)?)
     }
 
+    // A registration can outlive its directory. Compare its recorded path
+    // as well as any live alias. Only one exact occupant may be returned.
+    fn isolated_worktree(&self, target: &Path) -> Result<Option<Worktree>> {
+        if overlaps(target, &self.common) || overlaps(target, &self.git_dir) {
+            return Err(Error::Unsupported("worktree overlaps Git administration"));
+        }
+        let admin = self.common.join("worktrees");
+        match std::fs::symlink_metadata(&admin) {
+            Ok(meta) if !meta.is_dir() || aw_platform::path_is_link_like(&admin)? => {
+                return Err(Error::Unsupported(
+                    "Git worktree administration is not a real directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let conflict = || Error::Unsupported("destination overlaps a registered Git worktree");
+        let mut exact = None;
+        for entry in self.worktrees()? {
+            if entry.path == target && exact.is_none() {
+                exact = Some(entry);
+                continue;
+            }
+            if overlaps(target, &entry.path) {
+                return Err(conflict());
+            }
+            match entry.path.canonicalize() {
+                Ok(path) if overlaps(target, &path) => return Err(conflict()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(exact)
+    }
+
     /// Resolve the exact committed HEAD that is safe to use as the base of a
     /// host-managed child worktree. Phase-42 callers deliberately refuse dirty
     /// parents rather than silently omitting staged/unstaged/untracked state.
@@ -374,15 +426,19 @@ impl Repository {
     /// Any failure after Git process entry is treated by the caller as an
     /// uncertain external effect; this function never retries.
     pub fn create_managed_worktree(&self, path: &Path, expected_head: &str) -> Result<Worktree> {
-        if !path.is_absolute() || path.exists() || !valid_object_id(expected_head) {
+        if !path.is_absolute() || !valid_object_id(expected_head) || !path_absent(path)? {
             return Err(Error::Invalid("invalid managed worktree target or object"));
         }
         let parent = path
             .parent()
             .ok_or(Error::Invalid("managed worktree target has no parent"))?;
-        let parent = parent.canonicalize()?;
-        if !parent.is_dir() {
-            return Err(Error::Invalid("managed worktree parent is not a directory"));
+        if parent.canonicalize()? != parent || !parent.is_dir() {
+            return Err(Error::Invalid(
+                "managed worktree requires a canonical parent directory",
+            ));
+        }
+        if self.isolated_worktree(path)?.is_some() {
+            return Err(Error::Stale);
         }
         let current = self.clean_head_for_managed_worktree()?;
         if current != expected_head {
@@ -399,7 +455,7 @@ impl Repository {
             return Err(Error::MutationUnknown);
         }
         let created = path.canonicalize().map_err(|_| Error::MutationUnknown)?;
-        if created.parent() != Some(parent.as_path()) {
+        if created != path {
             return Err(Error::MutationUnknown);
         }
         let child = Self::discover(&self.git, &created).map_err(|_| Error::MutationUnknown)?;
@@ -410,39 +466,77 @@ impl Repository {
         if child_status.head.as_deref() != Some(expected_head) || !child_status.changes.is_empty() {
             return Err(Error::MutationUnknown);
         }
-        self.worktrees()?
-            .into_iter()
-            .find(|worktree| {
+        self.isolated_worktree(&created)
+            .map_err(|_| Error::MutationUnknown)?
+            .filter(|worktree| {
                 !worktree.bare
                     && !worktree.prunable
-                    && worktree.path.canonicalize().ok().as_ref() == Some(&created)
+                    && worktree.detached
                     && worktree.head.as_deref() == Some(expected_head)
             })
             .ok_or(Error::MutationUnknown)
     }
 
-    /// Explicit host cleanup of one discovered managed worktree. Without
-    /// `discard`, dirty content is retained for human inspection.
+    // Git removes the entire worktree admin directory. Even explicit
+    // discard does not settle an index writer or another capture.
+    fn guard_worktree_removal(&self) -> Result<()> {
+        for (i, entry) in std::fs::read_dir(&self.git_dir)?.enumerate() {
+            if i >= MAX_ROWS {
+                return Err(Error::Limit("Git worktree administration entries"));
+            }
+            let name = entry?.file_name();
+            let bytes = name.as_encoded_bytes();
+            if bytes.eq_ignore_ascii_case(b"index.lock")
+                || bytes
+                    .get(..PRIVATE_INDEX_PREFIX.len())
+                    .is_some_and(|prefix| {
+                        prefix.eq_ignore_ascii_case(PRIVATE_INDEX_PREFIX.as_bytes())
+                    })
+            {
+                return Err(Error::Unsupported(
+                    "Git worktree has an index lock or private index artifacts",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit host cleanup at the original canonical checkout path.
+    /// Without `discard`, dirty content is retained for human inspection.
     pub fn remove_managed_worktree(&self, path: &Path, discard: bool) -> Result<()> {
-        let target = path.canonicalize()?;
-        let child = self.select_worktree(&target)?;
+        if path.canonicalize()? != path {
+            return Err(Error::Stale);
+        }
+        let entry = self.isolated_worktree(path)?.ok_or(Error::Stale)?;
+        if entry.bare || entry.prunable || entry.locked {
+            return Err(Error::Stale);
+        }
+        let child = self.open_registered_worktree(path)?;
+        if child.root != path {
+            return Err(Error::Stale);
+        }
         let status = child.status()?;
         if !discard && !status.changes.is_empty() {
             return Err(Error::Stale);
         }
+        child.guard_worktree_removal()?;
         let mut args = vec![OsString::from("worktree"), OsString::from("remove")];
         if discard {
             args.push(OsString::from("--force"));
         }
-        args.push(target.as_os_str().to_owned());
+        args.push(path.as_os_str().to_owned());
         if self.run_os(&args, None, false).is_err() {
             return Err(Error::MutationUnknown);
         }
-        let remains = self
-            .worktrees()?
-            .into_iter()
-            .any(|worktree| worktree.path.canonicalize().ok().as_ref() == Some(&target));
-        if remains || target.exists() {
+        // A failed inspection cannot cancel the caller's cleanup intent.
+        // A stale registration may name a path that no longer resolves.
+        if self
+            .isolated_worktree(path)
+            .map_err(|_| Error::MutationUnknown)?
+            .is_some()
+            || !path_absent(path).unwrap_or(false)
+            || !path_absent(&child.git_dir).unwrap_or(false)
+        {
             return Err(Error::MutationUnknown);
         }
         Ok(())
@@ -459,7 +553,11 @@ impl Repository {
                 "checkout was not discovered in this repository",
             ));
         }
-        let next = Self::discover(&self.git, &target)?;
+        self.open_registered_worktree(&target)
+    }
+
+    fn open_registered_worktree(&self, target: &Path) -> Result<Self> {
+        let next = Self::discover(&self.git, target)?;
         if next.common != self.common {
             return Err(Error::Invalid("repository changed during selection"));
         }

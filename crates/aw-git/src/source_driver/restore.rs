@@ -10,7 +10,7 @@ use super::{
     verify_retained, CapturePlan, GitSourceAnchor, GitSourceDriver, BINDING_SCHEMA,
     CAPTURE_RECOVERY_SCHEMA, DERIVE_RECOVERY_SCHEMA, RESTORE_RECOVERY_SCHEMA,
 };
-use crate::Repository;
+use crate::{overlaps, Repository};
 use aw_agent_core::{
     Error, ExternalEvidence, PreparedSourceOperation, RecoveryField, RecoveryFieldKind,
     RecoveryInspection, Result, SourceBinding, SourceName, SourceOperationKind,
@@ -486,17 +486,13 @@ pub(super) fn parent_stamp(target: &Path) -> Result<String> {
 }
 
 fn absent(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => Err(Error::Conflict(
+    if crate::path_absent(path)? {
+        Ok(())
+    } else {
+        Err(Error::Conflict(
             "Git restore destination already exists; inspect the Prepared operation",
-        )),
+        ))
     }
-}
-
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
 }
 
 pub(super) fn check_fresh(repo: &Repository, target: &Path) -> Result<()> {
@@ -507,50 +503,18 @@ pub(super) fn check_fresh(repo: &Repository, target: &Path) -> Result<()> {
 // Allow the exact target registration only after its original checkout
 // was independently verified in this same common repository.
 fn check_destination(repo: &Repository, target: &Path, exact_occupant: bool) -> Result<()> {
-    if overlaps(target, &repo.common) || overlaps(target, &repo.git_dir) {
-        return Err(Error::Denied(
-            "Git restore destination overlaps repository administration",
-        ));
-    }
-    let admin = repo.common.join("worktrees");
-    match fs::symlink_metadata(&admin) {
-        Ok(meta) if !meta.is_dir() || aw_platform::path_is_link_like(&admin)? => {
-            return Err(Error::Denied(
-                "Git worktree administration is not a real directory",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut occupant = exact_occupant;
-    for worktree in repo.worktrees().map_err(git_error)? {
-        if occupant && worktree.path == target {
-            occupant = false;
-            continue;
-        }
-        if overlaps(target, &worktree.path) {
-            return Err(Error::Denied(
-                "Git restore destination overlaps a registered worktree",
-            ));
-        }
-        match worktree.path.canonicalize() {
-            Ok(path) if overlaps(target, &path) => {
-                return Err(Error::Denied(
-                    "Git restore destination overlaps a registered worktree",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if occupant {
-        return Err(Error::Conflict(
+    match (
+        repo.isolated_worktree(target).map_err(git_error)?,
+        exact_occupant,
+    ) {
+        (None, true) => Err(Error::Conflict(
             "approved Git destination registration disappeared",
-        ));
+        )),
+        (Some(_), false) => Err(Error::Denied(
+            "Git restore destination overlaps a registered worktree",
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn lock_reason(prepared: &PreparedSourceOperation) -> String {
@@ -599,16 +563,13 @@ pub(super) fn validate_linked_worktree(
 ) -> Result<()> {
     check_linked_target(target)?;
     repo.validate_binding().map_err(git_error)?;
-    let mut registered = origin
-        .worktrees()
+    let entry = origin
+        .isolated_worktree(target)
         .map_err(git_error)?
-        .into_iter()
-        .filter(|w| w.path == *target);
-    let entry = registered.next().ok_or(Error::Conflict(
-        "Git restored worktree registration unavailable",
-    ))?;
-    if registered.next().is_some()
-        || entry.bare
+        .ok_or(Error::Conflict(
+            "Git restored worktree registration unavailable",
+        ))?;
+    if entry.bare
         || entry.prunable
         || !entry.locked
         || !entry.detached
@@ -830,7 +791,7 @@ pub(super) fn remove_verified_worktree(
     expected_parent: &str,
     prepared: &PreparedSourceOperation,
 ) -> Result<()> {
-    let admin = child.git_dir.clone();
+    child.guard_worktree_removal().map_err(git_error)?;
     // Keep the original lock marker until Git removes the worktree.
     // Git requires two force flags for a locked checkout (and a dirty
     // captured tree). The exact tree/index/marker checks above and the
@@ -848,7 +809,7 @@ pub(super) fn remove_verified_worktree(
     run_os(origin, &args, None, None).map_err(|_| {
         Error::Conflict("Git restore retirement uncertain; inspect original materialization")
     })?;
-    absent(&admin)?;
+    absent(&child.git_dir)?;
     require_released_at(origin, target, expected_parent, prepared)
 }
 
@@ -1276,7 +1237,6 @@ impl GitSourceDriver {
         }
         let child = restored_repo(&origin, plan, prepared)?;
         child.guard_managed_checkout().map_err(git_error)?;
-        PrivateIndexes::reconcile(&child, &prepared.descriptor.prepared_identity)?;
         absent(&child.git_dir.join("index.lock"))?;
         let untouched = match fs::symlink_metadata(child.git_dir.join("index")) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1297,6 +1257,7 @@ impl GitSourceDriver {
             verify_partial_restore(&child, &trees.base, trees.captured())?;
         }
         validate_restored_repo(&origin, &child, plan, prepared)?;
+        PrivateIndexes::reconcile(&child, &prepared.descriptor.prepared_identity)?;
         remove_verified_restore(&origin, &child, plan, prepared)
     }
 

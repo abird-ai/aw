@@ -1,7 +1,7 @@
 //! Read-only Git-relevant tree observation and private-index construction.
 //! The same observation is used for planning, capture and final revalidation.
 use super::{git_error, hash_part, head, is_oid, run, run_os};
-use crate::{ChangeGroup, RepoPath, Repository, MAX_WIRE_BYTES};
+use crate::{path_absent, ChangeGroup, RepoPath, Repository, MAX_WIRE_BYTES};
 use aw_agent_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -504,8 +504,10 @@ impl HandoffTrees {
             }
             let args = ["cat-file", "--batch-check=%(objecttype)"].map(OsString::from);
             let types = run_os(repo, &args, Some(&input), None)?;
-            if types.len() != objects.len() * 5
-                || types.chunks_exact(5).any(|kind| kind != b"blob\n")
+            let (kinds, tail) = types.as_chunks::<5>();
+            if !tail.is_empty()
+                || kinds.len() != objects.len()
+                || kinds.iter().any(|kind| kind != b"blob\n")
             {
                 return Err(Error::Conflict(
                     "Git handoff staged blob is missing or invalid",
@@ -965,14 +967,6 @@ impl IndexOwner {
     }
 }
 
-fn path_absent(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
-    }
-}
-
 pub(super) struct PrivateIndexes<'a> {
     repo: &'a Repository,
     prepared: &'a str,
@@ -982,7 +976,7 @@ pub(super) struct PrivateIndexes<'a> {
 
 impl<'a> PrivateIndexes<'a> {
     fn paths(repo: &Repository, prepared: &str) -> (PathBuf, PathBuf) {
-        let name = format!("aw-capture-{prepared}");
+        let name = format!("{}{prepared}", crate::PRIVATE_INDEX_PREFIX);
         (
             repo.git_dir.join(&name),
             repo.git_dir.join(format!("{name}.owner")),

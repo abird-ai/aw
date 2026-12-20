@@ -55,23 +55,39 @@ impl Fixture {
     fn repo(&self) -> Repository {
         Repository::discover(&self.git, &self.root).unwrap()
     }
-    #[cfg(feature = "source-driver")]
-    fn interrupt_private_index(&self, verb: &str) -> aw_git::source_driver::GitSourceDriver {
+    fn guarded_git(&self, guard: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        // A trusted fixture executable reports failure after real Git writes
-        // the original private index (or completes its checkout).
         let shell = std::env::var_os("AW_BASH")
             .map(PathBuf::from)
             .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/bin/sh"));
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let wrapper = self.parent.join("interrupt-git");
-        let git = quote(self.git.to_str().unwrap());
-        std::fs::write(&wrapper, format!(
-            "#!{}\ncase \"${{GIT_INDEX_FILE:-}}\" in\n  */aw-capture-*/index-1)\n    for arg do\n      if [ \"$arg\" = {} ]; then\n        {} \"$@\" || exit $?\n        exit 71\n      fi\n    done;;\nesac\nexec {} \"$@\"\n",
-            shell.display(), quote(verb), git, git,
-        )).unwrap();
+        let git = self.git.to_str().unwrap().replace('\'', "'\\''");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!{}\ngit='{git}'\n{guard}\nexec \"$git\" \"$@\"\n",
+                shell.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wrapper
+    }
+    #[cfg(feature = "source-driver")]
+    fn interrupt_private_index(&self, verb: &str) -> aw_git::source_driver::GitSourceDriver {
+        // Report failure after real Git writes the index or checks it out.
+        let wrapper = self.guarded_git(&format!(
+            r#"case "${{GIT_INDEX_FILE:-}}" in
+  */aw-capture-*/index-1)
+    for arg do
+      if [ "$arg" = "{verb}" ]; then
+        "$git" "$@" || exit $?
+        exit 71
+      fi
+    done;;
+esac"#
+        ));
         aw_git::source_driver::GitSourceDriver::new(wrapper).unwrap()
     }
     fn write(&self, p: &str, b: &[u8]) {
@@ -105,7 +121,7 @@ fn prepared_git_derive_reconciles_capture_only_without_retry() {
         SourceRecoveryInput,
     };
     use aw_git::source_driver::{GitRestoreLocation, GitSourceDriver};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     let f = Fixture::new();
     let driver = GitSourceDriver::new(&f.git).unwrap();
     let binding = driver
@@ -167,17 +183,13 @@ fn prepared_git_derive_reconciles_capture_only_without_retry() {
 
     // Refuse only worktree creation, after the actual capture succeeds.
     // No artificial record or synthetic anchor supplied by the test.
-    let shell = std::env::var_os("AW_BASH")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
-    let wrapper = f.parent.join("interrupt-derive");
-    let executable = format!("'{}'", f.git.to_str().unwrap().replace('\'', "'\\''"));
-    std::fs::write(&wrapper, format!(
-        "#!{}\nprevious=\nfor arg do\n  if [ \"$previous\" = worktree ] && [ \"$arg\" = add ]; then exit 71; fi\n  previous=$arg\ndone\nexec {} \"$@\"\n",
-        shell.display(), executable,
-    )).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let wrapper = f.guarded_git(
+        r#"previous=
+for arg do
+  if [ "$previous" = worktree ] && [ "$arg" = add ]; then exit 71; fi
+  previous=$arg
+done"#,
+    );
     let interrupted = GitSourceDriver::new(wrapper).unwrap();
     assert!(interrupted.execute_derive(&prepared).is_err());
     assert!(!f.run(&["for-each-ref", retention]).stdout.is_empty());
@@ -1483,8 +1495,13 @@ fn prepared_git_restore_materializes_exact_tree_without_exposing_synthetic_head(
         .is_err());
     let child = Repository::discover(&f.git, &abandoned_path).unwrap();
     let name = format!("aw-capture-{}", abandoned.descriptor.prepared_identity);
-    assert!(child.git_dir().join(&name).join("index-1").is_file());
-    assert!(child.git_dir().join(format!("{name}.owner")).is_file());
+    let index = child.git_dir().join(&name).join("index-1");
+    let marker = child.git_dir().join(format!("{name}.owner"));
+    let lock = child.git_dir().join("index.lock");
+    std::fs::write(&lock, b"busy").unwrap();
+    assert!(restarted.release_prepared_restore(&abandoned).is_err());
+    assert!(index.is_file() && marker.is_file());
+    std::fs::remove_file(lock).unwrap();
     assert!(matches!(
         restarted.inspect_restore(&abandoned).unwrap(),
         RecoveryInspection::Unknown
@@ -1554,6 +1571,14 @@ fn prepared_git_restore_materializes_exact_tree_without_exposing_synthetic_head(
     );
     std::fs::write(clean_path.join("a.txt"), b"one\ntwo\n").unwrap();
     let clean_repo = aw_git::Repository::discover(&f.git, &clean_path).unwrap();
+    // Git also removes the linked admin directory. Even an unmarked
+    // private index from a different operation must survive retirement.
+    let foreign = clean_repo.git_dir().join("aw-capture-other");
+    std::fs::create_dir(&foreign).unwrap();
+    assert!(restarted
+        .release_restored_materialization(&clean_plan, &restored_clean)
+        .is_err());
+    std::fs::remove_dir(foreign).unwrap();
     let gitdir = clean_repo.git_dir().join("gitdir");
     let registration = std::fs::read(&gitdir).unwrap();
     drop(clean_repo);
@@ -2015,12 +2040,40 @@ fn managed_worktree_is_exact_detached_head_and_cleanup_is_explicit() {
     assert_eq!(child.common_dir(), repo.common_dir());
     assert!(child.status().unwrap().changes.is_empty());
 
+    // An independent Git registration, not an AW child or Sandbox.
+    let nested = target.join("other");
+    assert!(matches!(
+        repo.create_managed_worktree(&nested, &base),
+        Err(Error::Unsupported(_))
+    ));
+    let path = nested.to_str().unwrap();
+    f.run(&["worktree", "add", "--detach", path, &base]);
+    assert!(matches!(
+        repo.remove_managed_worktree(&target, true),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(nested.join("a.txt").is_file());
+    f.run(&["worktree", "remove", path]);
+
     std::fs::write(target.join("a.txt"), b"child change\n").unwrap();
     assert!(matches!(
         repo.remove_managed_worktree(&target, false),
         Err(Error::Stale)
     ));
     assert!(target.exists());
+    let alias = managed_parent.join("alias");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    assert!(matches!(
+        repo.remove_managed_worktree(&alias, true),
+        Err(Error::Stale)
+    ));
+    let lock = child.git_dir().join("index.lock");
+    std::fs::write(&lock, b"busy").unwrap();
+    assert!(matches!(
+        repo.remove_managed_worktree(&target, true),
+        Err(Error::Unsupported(_))
+    ));
+    std::fs::remove_file(lock).unwrap();
     repo.remove_managed_worktree(&target, true).unwrap();
     assert!(!target.exists());
     assert!(!repo
@@ -2028,6 +2081,16 @@ fn managed_worktree_is_exact_detached_head_and_cleanup_is_explicit() {
         .unwrap()
         .iter()
         .any(|item| item.path == target));
+
+    // Git removed the checkout, but the follow-up inspection is unavailable.
+    repo.create_managed_worktree(&target, &base).unwrap();
+    let git = f.guarded_git(r#"[ -d "${0%/*}/managed/child" ] || exit 71"#);
+    let interrupted = Repository::discover(git, &f.root).unwrap();
+    assert!(matches!(
+        interrupted.remove_managed_worktree(&target, false),
+        Err(Error::MutationUnknown)
+    ));
+    assert!(!target.exists());
 }
 
 #[test]
