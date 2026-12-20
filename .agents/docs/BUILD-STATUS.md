@@ -66,9 +66,12 @@ On Linux, set `AW_GIT`, `AW_BASH` and `AW_NODE` to absolute executables.
 If personal Git settings require a signing agent, isolate the synthetic
 repositories with `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null`
 **on the test command only**. Do not give fixtures the signing agent.
-For the optional local dotlink stdio test, set `AW_DOTLINK_STDIO_TEST_BIN`
-to the absolute executable path. Without it, a passing test does not
-establish peer contact.
+For the opt-in dotlink stdio checks, set `AW_DOTLINK_STDIO_TEST_BIN` to an
+absolute executable path and run `cargo test -p aw-mcp --lib live_dotlink_stdio
+-- --ignored`. This runs media and read-credit checks against a peer offering
+`bread`, `batch`, and shared Jobs. For a peer that offers `bread` but not shared
+Jobs (such as dotlink 0.17.9), select `live_dotlink_stdio_preserves_typed_bread_media`
+instead. That result does not qualify shared Jobs.
 
 Linux owner fixtures exercise real pathname sockets. Use a short, absolute,
 writable `TMPDIR` with enough free space. The 100-byte limit includes the

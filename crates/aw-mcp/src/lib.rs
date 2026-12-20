@@ -1479,22 +1479,22 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn live_dotlink_stdio_preserves_typed_bread_media_and_job_read_credit() {
-        use rmcp::model::ResourceContents;
+    struct DotlinkScratch(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for DotlinkScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn live_dotlink_stdio() -> (DotlinkScratch, Arc<Connection>) {
         use std::os::unix::fs::PermissionsExt as _;
 
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let Some(dotlink) = std::env::var_os("AW_DOTLINK_STDIO_TEST_BIN") else {
-            return;
-        };
-        let dotlink = PathBuf::from(dotlink);
+        let dotlink = PathBuf::from(
+            std::env::var_os("AW_DOTLINK_STDIO_TEST_BIN").expect("set AW_DOTLINK_STDIO_TEST_BIN"),
+        );
         assert!(
             dotlink.is_absolute() && dotlink.is_file(),
             "dotlink test binary"
@@ -1508,7 +1508,7 @@ mod tests {
             u64::from_le_bytes(nonce)
         ));
         std::fs::create_dir_all(root.join("home")).unwrap();
-        let cleanup = Cleanup(root.clone());
+        let cleanup = DotlinkScratch(root.clone());
 
         let config = root.join("config.jsonc");
         let config_json = json!({
@@ -1568,8 +1568,16 @@ mod tests {
             pass_env: vec![],
         };
         std::fs::write(root.join("data.txt"), "abcdefghijklmnop").unwrap();
-        let conn = connect(&endpoint).await.unwrap();
+        (cleanup, connect(&endpoint).await.unwrap())
+    }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires AW_DOTLINK_STDIO_TEST_BIN with the bread MCP tool"]
+    async fn live_dotlink_stdio_preserves_typed_bread_media() {
+        use rmcp::model::ResourceContents;
+
+        let (_scratch, conn) = live_dotlink_stdio().await;
         for (path, expected) in [
             ("tiny.png", "image/png"),
             ("tiny.wav", "audio/wav"),
@@ -1618,9 +1626,14 @@ mod tests {
                 other => panic!("unexpected typed MCP result: {other:?}"),
             }
         }
+    }
 
-        // Real read-only Graph over the same stdio peer. A tail read must not
-        // release the unread prefix, even when it reaches the end of the node.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires AW_DOTLINK_STDIO_TEST_BIN with batch and the shared Jobs MCP tools"]
+    async fn live_dotlink_stdio_preserves_job_read_credit() {
+        let (_scratch, conn) = live_dotlink_stdio().await;
+        // A tail read cannot release the unread prefix, even at the end of a node.
         let call = async |name: &'static str, args: Value| {
             let response = conn
                 .peer
@@ -1631,7 +1644,7 @@ mod tests {
                         .with_arguments(args.as_object().unwrap().clone()),
                 )
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| panic!("dotlink {name}: {error}"));
             McpToolResult::try_from(response).unwrap()
         };
         let graph = call(
@@ -1667,9 +1680,6 @@ mod tests {
         assert!(call("jobs_ack", page(through)).await.is_error);
         assert_eq!(read(0).await, through);
         assert!(!call("jobs_ack", page(through)).await.is_error);
-
-        drop(conn);
-        drop(cleanup);
     }
 
     fn live_bridge_context() -> ToolContext {
