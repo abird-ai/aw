@@ -90,8 +90,64 @@ Stop the original owner and retain the private Store and artifact directory.
    Process routes are excluded. A missing release leaves the Run and
    Input unresolved.
 3. Check `source_effects`, `unclaimed_no_start`, `input` and `queue`.
-   Inspected does not mean the Turn succeeded. Repeating the command
-   does not rerun work. Resume only pending Inputs under fresh authority.
+   A proposal denied before execution counts toward neither total.
+   An admitted Graph counts individual nodes, including skipped nodes
+   with proof of no start. Inspected does not mean the Turn succeeded.
+   Repeating the command does not rerun work. Resume only pending Inputs
+   under fresh authority.
+
+### Release a recorded source Process
+
+Stop the original owner. If a fixed foreground Process on named sources
+recorded quiescence but missed its release, select **one** original effect:
+
+```sh
+aw source-process-release --state-dir DIR --agent-sandbox SANDBOX_REF \
+  --agent-driver LOCAL_ID [--agent-driver-extension EXTENSION_ID] \
+  [--agent-node N] AGENT_REF TURN CALL_ID
+```
+
+Use the original Sandbox driver's local ID. Omit `--agent-driver-extension`
+for a built-in driver. For a Graph, supply its constructor call ID and the
+one-based Process node. For a direct call, omit `--agent-node`. Use the original
+private Store and canonical refs. The local principal needs Agent View
+and Manage, Project authority and the original writer epoch. The Store
+checks the closed Run and complete bindings. A fresh release needs
+compatible SourceDrivers (for Git, the trusted Git executable), not a
+Process implementation.
+
+Check `scope: "source_effect_only"` and `outcome`: `not_started` or
+`settled`. Settled can include a failed command that changed sources.
+An exact retry reads the release. The command cannot inspect or launch a
+worker, accept a caller's proof, release an ambient layout claim or
+reconcile the Turn. Missing proof requires [independent recovery](SDK.md#release-a-recorded-process-effect).
+
+### Release one abandoned Process layout
+
+Stop the previous owner. Use the original private Store, canonical Job root
+(`/d:…/i:…/p:…/a:…/t:…/j:…`) and one-based node (1 for a standalone shell).
+
+```sh
+aw process-layout-release --state-dir DIR JOB_REF NODE
+```
+
+The default only releases an unarmed reservation. If the Job ref is
+ambiguous, supply the original `--agent-generation GENERATION`. Never
+guess or use the new router’s generation.
+
+**Manual override for an armed or legacy claim:** first independently verify
+that the command and all descendants can no longer use the layout. A stopped
+owner or a settled Job is not enough. If unsure, leave the claim in place.
+
+```sh
+aw process-layout-release --state-dir DIR --agent-confirm-quiescent JOB_REF NODE
+```
+
+Both paths require the original local Actor and writer epoch under the
+exclusive Store lock. The override also requires current Manage on that
+Agent and a live Project. It records the operator’s confirmation, not
+Process evidence. Neither command kills workers, settles or retries work,
+releases named-source effects, or clears another node’s claim.
 
 ### Reconcile a Process-capable source Turn
 
@@ -108,10 +164,14 @@ Project authority and the original active writer epoch. Only attached,
 direct owner Runs qualify. The command also accepts native Runs.
 `native-turn-reconcile` never falls back to it.
 
+Both commands can reconcile the original Turn while the Agent is
+`closing`, not after it is `closed`. Admission stays held. Retire any
+pending Inputs separately before finishing close.
+
 Each claimed effect needs a release against the original complete source
 bindings. If the Process proof was recorded but its release was lost,
-use the [Host’s recorded-only method](SDK.md#release-a-recorded-process-effect)
-first. Without proof, independent physical recovery is required. A stopped
+use [source-process-release](#release-a-recorded-source-process) first.
+Without proof, independent physical recovery is required. A stopped
 owner or child exit alone is not a release. An unclaimed intent counts
 only when its original route proves it could not have started.
 
@@ -173,9 +233,10 @@ ambient shell Jobs, including best-effort Jobs, check the configured root
 before resolving cwd and recheck before node preparation. Routed native
 and shell workers take the local layout pin only under their original
 finite Job's writer epoch. A writer transfer does not release an existing
-pin or let an old reservation take a new one. The spawn
-lane revalidates the original Tool grant and transfers the local layout pin
-to the managed Process. Initial stdin follows the same execution deadline
+pin or let an old reservation take a new one. The spawn lane rechecks the
+Tool grant, router registration, Job, writer epoch, Actor access generation
+and current Agent admission before transferring the local layout pin to
+the managed Process. Initial stdin follows the same execution deadline
 and stop signal as the rest of the run. An interrupted write may already
 have passed bytes; AW does not retry it. The pin blocks close even between
 Turns and lasts through teardown. It is not proof of descendant exit.
@@ -183,9 +244,8 @@ A routed Job with explicit closed-descendant policy skips before launch
 unless its original router supplies the layout claim. Once claimed,
 close waits for the original owner's no-start or permanent closed-scope
 emptiness record. Cancellation and Job settlement cannot release that claim. An
-abandoned claim survives restart; the trusted Store API can release the
-original reservation only if it never armed. There is no CLI override for
-armed or older claims. Close never removes files or certifies containment
+abandoned claim survives restart. Use [offline layout recovery](#release-one-abandoned-process-layout)
+for that claim only. Close never removes files or certifies containment
 or retention. Historical unkeyed closes have no replay receipt.
 
 After writer transfer, reconnect before starting any new Sandbox or
@@ -326,12 +386,12 @@ captured sources.
 
 ## Retire a checkpoint
 
-`--agent-checkpoint-delete` enables logical retirement only. A new
-`checkpoint_delete` requires Manage on the source Agent, a live Project
-and the original stdio writer epoch. Reconnect after writer transfer.
-Retirement and replay also require View of the bound Agent. An exact
-retry can recover the original receipt without writer authority;
-loss of disclosure returns only `prior_invocation`.
+`--agent-checkpoint-delete` enables logical retirement only. It grants
+no authority. A new `checkpoint_delete` requires current Manage on the
+source Agent, a live Project and the original stdio writer epoch.
+Reconnect after writer transfer. Retirement and replay also require View
+of the bound Agent. An exact retry can recover the original receipt without
+writer authority; loss of disclosure returns only `prior_invocation`.
 
 For explicit Git cleanup, use `--agent-checkpoint-retention-approval FILE`
 and `checkpoint_retention_reconcile` with the retired checkpoint ID.
@@ -506,26 +566,23 @@ Canonical options, full and JSONL-minimal unless noted:
 
 ---
 
-## Latest tools CLI — one --tools-* namespace (2026-10-10)
+## Local tool grants and scheduling
 
-Use --tools-mode off|read-only|workspace|trusted (OFF by default), --tools-allow, --tools-root and --tools-bash. Scheduling is model-directed by default: the model sets parallel:true on independent read or trusted Bash calls, and omits/sets false for dependent/serial work. Resource controls never create grants.
+`--tools-mode off|read-only|rw|full` sets the ceiling (default `off`).
+Use `rw` instead of `workspace` and `full` instead of `trusted` in new
+commands. The saved child mode labels have not changed. `--tools-allow`
+narrows access; `--tools-root` sets the local root. See the
+[tool catalog](TOOLS.md#current-native-tool-surface--shared-awdotlink-semantics)
+and [filesystem argument changes](TOOLS.md#filesystem-conventions).
 
-    aw --tools-mode read-only --tools-parallel model --tools-parallel-limit 16 --output-print "Inspect"
-    aw --tools-mode trusted --tools-bash /absolute/path/bash --tools-parallel model --output-print "Run independent checks"
-    aw --tools-mode trusted --tools-bash /absolute/path/bash --tools-parallel off --output-print "Run serially"
-    aw --tools-parallel-limit 16 --tools-parallel-read-limit 8 --tools-parallel-bash-limit 2 --output-print "Constrain scheduling"
+    aw --tools-mode read-only --tools-allow find,grep,read --output-print "Inspect"
+    aw --tools-mode rw --tools-allow read,edit --output-print "Revise the title"
+    aw --tools-mode full --tools-bash /absolute/path/bash --tools-parallel off --output-print "Run checks serially"
 
-Native filesystem tools now comprise `ls`, `grep`, `read`, `bread` (read-only)
-and `write`, `edit`, `patch`, `bwrite`, `bedit` (workspace/trusted).
-`ls --pattern`-style tool arguments subsume the former model-facing `find`
-tool; this is unrelated to workspace/UI Find. `write` now permits bounded
-atomic create/replace, optional create_only and expected_sha256 preconditions,
-and preserves unchanged files. Only explicitly marked
-`parallel:true` read calls can overlap; mutations remain serialized and
-cooperatively lock their workspace. Trusted Unix `--tools-bash` and Windows `--tools-powershell` select
-an absolute trusted executable, not a sandbox. The shell tool supports
-`dir`, `stdin`, `timeout_secs` and `max_output_bytes` bounded by AW.
-Native Windows validation is pending.
+`--tools-parallel model` (default) allows explicit `parallel:true` on independent
+direct reads and permitted shell calls. Writes remain barriers. Resource limits
+never grant access. `--tools-bash` and `--tools-powershell` select trusted
+executables, not sandboxes.
 
 ### Run Bash in a Linux sandbox
 
@@ -646,6 +703,12 @@ aw --state-memory-only                              # deliberately memory-only
 ```
 
 Bare `--no-default-features` remains memory-only. The full default remains unchanged. Cargo features are additive, so `--no-default-features` is required alongside `--features minimal` to omit the full product. In the lightweight build, `--state-dir` changes the JSONL root; `/new` creates a new file-backed Session, `/resume ID` switches after compatibility checks, `/sessions` lists, `/title TITLE` changes title, and `/acknowledge INSPECTION_NOTE` records explicit inspection of unresolved effects. `--state-memory-only` cannot be combined with saved-Session selection.
+
+Both minimal and full (`--state-backend jsonl`) check other logs owned by
+the same caller before creating or activating a JSONL Session. Unresolved
+work at the same tool root blocks a sibling. Select the original Session
+by ID to inspect the effect or apply a settled summary without paying again.
+Listing a Session does not clear it for execution.
 
 Reduced builds omit full-product services; they still use the same Agent and current provider/tool protocols. An API-key adapter does not imply consumer subscription sign-in. Further parity or platform claims require their own tests.
 
@@ -883,7 +946,7 @@ The canonical run flags are:
 | `-a, --account-id ACCOUNT` | Override the permitted provider account. |
 | `--tools-mode MODE` | Override the local filesystem/shell tool grant/profile for this run. |
 | `--subagent-enabled` | Explicitly permit bounded durable child-Agent inference through the canonical `agent` tool. Separate from local file-tool grants. |
-| `--subagent-tools MODE` | Host-selected child file tools: `off` (default), `read-only`, or `workspace`; non-off requires `--subagent-enabled` and an isolated clean Git worktree. `trusted` is rejected for children. |
+| `--subagent-tools MODE` | Host-selected child file tools: `off` (default), `read-only`, or `rw`; non-off requires `--subagent-enabled` and an isolated clean Git worktree. `full` is rejected for children. |
 | `--subagent-max-created N` | Root-turn child-allocation cap; default 32, hard max 32. |
 | `--subagent-max-active N` | Root-turn concurrent child cap; default 4, hard max 4 and cannot exceed max-created. |
 | `--subagent-max-model-attempts N` | Root-turn child provider-attempt cap; default 64, hard max 256. |
@@ -907,7 +970,7 @@ aw -p coding "implement the parser"
 aw -p coding -m qwen3.5 "implement the parser"
 aw --agent-ref AGENT_REF "continue with the implementation"
 aw --subagent-enabled "delegate bounded research when useful"
-aw --subagent-enabled --subagent-tools workspace "delegate an isolated edit when useful"
+aw --subagent-enabled --subagent-tools rw "delegate an isolated edit when useful"
 aw --subagent-enabled --subagent-route worker-route "delegate to permitted worker targets"
 ```
 
@@ -958,7 +1021,7 @@ The current binary implements these primary resource verbs (use each namespace's
 ```text
 workspace  list create show archive writer-show writer-events writer-failover
 project    list
-agent      list get
+agent      list get history
 session    list show tree
             # `aw session open ID` is a canonical top-level compatibility path
 
@@ -1076,6 +1139,32 @@ aw agent get --state-dir STATE AGENT_REF
   revision. These reads replace SQLite `/sessions`, `/session` and the
   full binary's root `--session-list`. JSONL keeps its own navigation.
 
+<a id="inspect-an-attached-agents-history"></a>
+
+### Inspect an Agent's history
+
+Use the exact `ref` from [Agent discovery](#discover-local-agents):
+
+```bash
+aw agent history --state-dir STATE AGENT_REF
+aw attach --server-socket PATH --attach-inspect AGENT_REF
+```
+
+The offline command needs exclusive access to the existing private SQLite
+Store. On a running private owner, use attach or `/inspect AGENT_REF`.
+Both require Agent View and backing history disclosure, and refuse a target
+with an active or unreconciled Run. Neither selects an Agent or starts work.
+The result omits backing Session/branch locators, invocation metadata and
+provider-context messages. Use `session show` for JSONL or an exact saved
+locator. On older running owners, use the legacy Session selector with
+`--session-branch BRANCH`; do not combine it with an Agent ref.
+
+To change the shared foreground Agent explicitly, use `/open AGENT_REF`
+with the private SQLite owner. The owner must be idle at your last viewed
+revision and able to start that exact Agent with its existing configuration.
+No prompt is sent. Other attachments see the new selection. Older owners
+still accept the explicit `/open SESSION [BRANCH]` form.
+
 ### Start a local Agent by ref
 
 Use the exact `ref` from [Agent discovery](#discover-local-agents).
@@ -1103,8 +1192,11 @@ aw agent --state-dir STATE --agent-ref AGENT_REF
 - Don't combine the ref with Session, branch, resume, Workspace, Domain,
   target, transfer or management options. For inspection without starting
   a runtime use `aw agent get`. JSONL and private recovery keep their own
-  selectors. An attached v1 saved prompt still needs its original
-  Session/branch pair, never the currently selected Agent.
+  selectors. [Migrate the saved locator](LOCAL-PROTOCOL.md#migrate-a-saved-prompt-locator-for-lookup)
+  against the original receipt, never the currently selected Agent. On a
+  supporting owner, use it for [exact observation](LOCAL-PROTOCOL.md#observe-through-the-saved-locator)
+  or [explicit resume](LOCAL-PROTOCOL.md#explicit-recovery-of-an-unstarted-saved-text-input).
+  Older owners still need the original Session/branch pair.
 
 ### Serve an existing Agent over MCP
 
@@ -1358,6 +1450,20 @@ aw subagent cleanup SUBAGENT_OR_BINDING_ID
 aw subagent cleanup SUBAGENT_OR_BINDING_ID --subagent-discard
 ```
 
+Cleanup is owner-only, never a model tool. Closing the child does not release
+a worker's layout. Cleanup checks the checkout root and the child's tool root
+and working directory for live Agents and unresolved custody. Close any
+other Sandbox inside the checkout and release its sources first. Git must
+also report a single unlocked registration at the original path, with no
+overlapping checkout in the same repository. `--subagent-discard` permits
+removing dirty work, not bypassing these checks. An index lock or leftover
+AW private index in the worktree administration directory blocks both modes.
+Reconcile it with its original owner before retrying.
+
+If Git cannot verify removal, inspect the checkout and its registration
+before taking further action. Pending or uncertain removal blocks new
+layouts inside the checkout. Cleanup never deletes child Session history.
+
 Phase-46 immutable team-template management:
 
 ```bash
@@ -1365,8 +1471,6 @@ aw team-template define FILE
 aw team-template list
 aw team-template show TEAM [--team-revision REV]
 ```
-
-Cleanup is owner-only, never a model tool, refuses running children, retains dirty work unless `--subagent-discard` is explicit, and never deletes child Session/history.
 
 Durable retry/recovery should normally surface through interactive hints rather than require users to manipulate attempt IDs manually.
 

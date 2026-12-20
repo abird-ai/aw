@@ -1,8 +1,9 @@
 # AW live programmable harness — comprehensive takeover, 10 December 2026
 
 **Project:** p/abird/aw · **Authoring:** dotlink---l5 ONLY · **Checkout:** /home/pvl/spaces/abird/src/aw, existing main.
-**Current transfer — 17 December 2026:** [DL-200 §10.3](#103-following-priority--dl-200-r6)
-is paused at 39/43. Start with [CURRENT_HANDOFF](CURRENT_HANDOFF.md).
+**Current transfer — 19 December 2026:** [DL-200 §10.3](#103-following-priority--dl-200-r6)
+is locally qualified (43/43). Start with [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
+[copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
 The 10 December Workspace order, published baseline and earlier next-step
 instructions below are historical, not a request to restart those checks.
 
@@ -21,9 +22,9 @@ The companion [complete history, original design catalog and pending-work index]
 3. Recheck the checkout and preserve newer work. The history companion, §8 and
    §10.2 document earlier checkpoints. The [Workspace TODO](../plans/workspace-views/TODO.md)
    records the qualified scope and remaining independent gates.
-4. Implementation is paused. Resume only with explicit approval for an unmet
-   condition in §10.3. Keep the wider harness and §10.4 paused. No new branch,
-   worktree, subagent, commit or push without separate approval.
+4. Continue unmet DL-200 conditions in §10.3 without routine scope pauses.
+   Keep the wider harness and §10.4 paused. No new branch, worktree, subagent,
+   commit or push without separate approval.
 
 ```sh
 cd /home/pvl/spaces/abird/src/aw
@@ -529,7 +530,7 @@ new plan activation is implied. The reserved UX subtree is outside this audit.
 | [Shared Toolset builder](../plans/ai-native-toolset-builder-2026-11-15/TODO.md) | 36/36 | Scoped complete; coordinator closeout remains |
 | [Shared runtime convergence](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md) | 128/135 | 128/128 nondeferred; seven deferred, not passed |
 | [Workspace views](../plans/workspace-views/TODO.md) | 235/240 | Selected reads and handoff checks qualified; independent custody and platform gates remain |
-| [DL-200 R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) | 39/43 | Paused; Phase 3 and its verification, 5–6 and 7 remain partial |
+| [DL-200 R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) | 43/43 | Approved scope qualified locally; uncommitted |
 | [Live programmable harness](../plans/live-programmable-harness-2026-11-28/TODO.md) | 578/627 | Paused except original shared prerequisites |
 | [Native tool output/grep](../plans/ai-native-tool-output-grep-2026-11-15/TODO.md) | 31/31 | All checked; formal coordinator reconciliation |
 | [Dotlink tool port](../plans/dotlink-tool-port/TODO.md) | 219/269 | Shared core cutover; older media/platform/sandbox gates need reconciliation |
@@ -717,7 +718,7 @@ it does not remove any implementation, acceptance gate or prior decision.
 | 1 | [Shared Toolset builder](../plans/ai-native-toolset-builder-2026-11-15/TODO.md) | 36/36 | Scoped complete; formal queue closeout pending coordinator |
 | 2 | [Shared runtime convergence](../plans/017-shared-runtime-convergence-2026-11-18/TODO.md) | 128/128 nondeferred; 128/135 total | Scoped Linux/shared complete; seven deferred, not passed |
 | 3 | [Workspace views](../plans/workspace-views/TODO.md) | 235/240 | Selected scope qualified; see owning TODO for remaining gates |
-| 4 | [DL-200](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) | 39/43 | Paused; resume at §10.3 when authorized |
+| 4 | [DL-200](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md) | 43/43 | Locally qualified; independent gates in §10.3 |
 | 5 | [Live programmable harness](../plans/live-programmable-harness-2026-11-28/TODO.md) | 578/627 | Paused except shared prerequisites in original owners |
 
 Ratios count recorded entries, not effort or whole-product acceptance. Codex
@@ -980,20 +981,27 @@ Prior progress 232/240; eight remaining entries, not eight independent projects.
 
 ### 10.3 Following priority — DL-200 R6
 
-**17 December checkpoint:** [current checkout and verification](CURRENT_HANDOFF.md)
+**19 December checkpoint (L5):** [current checkout and verification](CURRENT_HANDOFF.md)
 · [live TODO](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
 · [sealed R6](../plans/dl200-unified-jobs-agent-events-2026-11-20/SPEC.md)
 · [implementation requirements](../plans/dl200-unified-jobs-agent-events-2026-11-20/IMPLEMENTATION.md)
 · [shared foundations](../plans/live-programmable-harness-2026-11-28/FOUNDATIONS.md).
 
-This AW `main` checkpoint follows signed merge `736285e0`. No downstream
-repin or consolidated candidate run. 39/43 checked; three implementation
-rows (3, 5–6, 7) and the overlapping Phase 3 verification row remain partial.
-Paused pending separate authorization for the next substantive condition.
-The proposed scope is runtime/Process access to native v78 State. Event
-placement and armed Process recovery require independent decisions and proof.
-On resume, work by unmet acceptance condition across its owners and reuse
-existing fixtures.
+The DL-200 series follows `d2ba4427` on `main`. The live TODO owns
+current verification; no downstream repin. 43/43 checked for the approved
+local scope. [Linux ABI 3 isolation](SDK.md#run-an-abi-3-extension-in-a-linux-sandbox)
+passed with a host-selected read-only package and no host network. This
+does not qualify closed-descendant recovery. The final Linux workspace
+and native and portable x86_64 owner-copy runs passed. The
+[dotlink candidate check](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md#dotlink-candidate-check)
+passed with local consumer fixes on both the original pin and this AW
+checkout. No repin. The general continuation loop was cleared by request.
+Scoped runtime/Process State uses the v78 owner; v79 enables
+exact Group and Sandbox EventHandlers. v80 uses the original subscriptions
+and EventInput for the same exact metadata selectors, with retained source
+provenance and live audience checks. Bound Process Agent Views recheck
+the original caller's disclosure authority around callbacks. Keep live v54
+compatibility and the separate launcher gate for automatic armed recovery.
 
 - **Phase 4 — locally qualified:** native Get observes numeric Agent/Turn
   and Process/Graph revisions through the existing router and JobManager.
@@ -1005,8 +1013,8 @@ existing fixtures.
   dependencies at ACL expansion separately from committed prompt ancestry.
   Keep the v54 decoder for immutable digests, live translated rules and
   lower Queue/receipt and pause recovery. No guessed transitions, rekeying
-  or storage contraction. Remaining cleanup and cross-repo qualification
-  are distinct from the on-disk migration tests in `agent_job_events.rs`.
+  or storage contraction. The cross-repo gate is distinct from the
+  on-disk migration tests in `agent_job_events.rs`.
   Generic Event subscriptions no longer accept separately installed wake
   grants. The keyed Store write commits an exact live selection with the
   changed rule; existing subscriptions and Job constructor grants are intact.
@@ -1016,19 +1024,31 @@ existing fixtures.
   sends cannot take them. Historical custody and discard remain intact.
   [Actor receipts](SDK.md#inspect-a-bound-actor-receipt) now have one
   public projection. Bound reads check the selected facts once; signed
-  peer grants and independent Control remain separate. The attached v1
-  prompt's saved locator still needs a versioned migration before removal.
+  peer grants and independent Control remain separate. [Saved prompt
+  lookup](LOCAL-PROTOCOL.md#migrate-a-saved-prompt-locator-for-lookup) can
+  migrate a v1 locator to the original canonical Agent after receipt
+  verification. [Explicit resume](LOCAL-PROTOCOL.md#explicit-recovery-of-an-unstarted-saved-text-input)
+  uses that locator through the same original admission fence. [Exact
+  Follow](LOCAL-PROTOCOL.md#observe-through-the-saved-locator) binds it to the
+  admitted run on the original instance. [Canonical submission](LOCAL-PROTOCOL.md#submit-and-observe-an-exact-prompt)
+  uses the same locator on the already selected Actor and the same
+  receipt. Interactive recovery is lookup-only and rejects volatile
+  receipts from a replacement instance. Keep the v1 pair for older owners.
   [Local discovery](CLI.md#discover-local-agents) now pages caller-owned
   Projects and visible Agents. Offline and inline inspection reuse the
-  stdio projection. Keep exact private recovery locators and frozen
-  Agent handles. [SQLite titles](CLI.md#rename-a-local-agent) use the
-  selected Agent's revision, Manage and original live writer. Stale
+  stdio projection. [Attached history inspection](CLI.md#inspect-an-attached-agents-history)
+  uses the canonical Agent without selecting it. Explicit `/open AGENT_REF`
+  uses the original startup and idle revision checks, separate from reads
+  and submission. Keep exact private recovery locators and frozen Agent
+  handles. [SQLite titles](CLI.md#rename-a-local-agent) use the selected
+  Agent's revision, Manage and original live writer. Stale
   results cannot undo a newer edit. [Agent change Events](SDK.md#observe-agent-changes)
   publish one redacted invalidation for a direct ACL edit or staged
   Input batch, including Send. 24 focused tests passed.
   [Group membership Events](SDK.md#observe-a-group-membership-change)
   use exact Principal reads without Agent fanout. 20 focused tests
-  passed. Durable Principal placement needs a migration decision.
+  passed. Exact Group Handlers and [Agent Input subscriptions](SDK.md#subscribe-an-agent-to-metadata-changes)
+  use the original metadata authority, not Agent fanout.
   [Principal and group discovery](SDK.md#inspect-principals-and-groups)
   rechecks active Domain access and separate roster authority on each
   snapshot. 14 focused tests passed.
@@ -1075,7 +1095,12 @@ existing fixtures.
   derivation reserve both destination paths through publication or proven
   abandonment. New Unix reservations fence lexical aliases both before the
   destination exists and during first-source attachment to an empty Sandbox.
-  Recovery uses the exact originally recorded keys.
+  Recovery uses the exact originally recorded keys. Named-source attachment
+  and release, checkpoint capture and restore, and standalone Sandbox baseline
+  and derivation validate retained sources outside SQLite. The original
+  receipt and authority still fence the final Store check, with provider
+  guards held through publication where required. The focused Store, real
+  Git Host and legacy Queue/pause gate passed; see the live TODO.
   Routed native Graphs check the configured root before
   footprint reads and recheck under the original finite Job owner before
   the blocking worker. Direct Tools, finite workers and native file
@@ -1083,8 +1108,8 @@ existing fixtures.
   Routed ambient shell nodes share the check for cwd/footprint preparation
   and transfer the local pin to the managed Process through teardown. The
   original Tool grant still fences spawn. Closed-policy nodes also take
-  durable custody before spawn. Worker pins, Process claims, active Runs
-  and unresolved hazards fence lexical Session aliases without
+  durable custody before spawn. Unix live pins use indexed lexical paths;
+  Process claims, active Runs and unresolved hazards fence aliases without
   changing lease or Run keys. Structural Sandbox operations also check
   unresolved Actor Input/Control custody without requiring a live Run.
   Source Sandbox close also checks live Agents on those paths.
@@ -1125,8 +1150,10 @@ existing fixtures.
   Send. After a lost callback reply, the original Queue and locator
   verify the supplied Action and caller without dispatch or a new ledger.
   Stock CLI ABI 3 is discovery-only, not general dispatch or a launch grant.
-  Durable per-Agent State CAS (§25.6) needs a storage and migration decision;
-  process-local State is not a substitute.
+  Durable per-Agent State CAS (§25.6) uses the v78 Store. The
+  [scoped Action port](SDK.md#release-one-state-key-to-a-process-action) lends
+  one existing typed key. State reads recheck the same binding after native
+  decoding and projection. Process-local publishers remain separate.
   [Native Agent and Job Views](SDK.md#enrich-exact-agent-and-job-reads)
   run after the original authorized read or wait. Status never reads
   the answer. 19 focused tests and lean Core passed.
@@ -1155,7 +1182,8 @@ existing fixtures.
   tests and the service-only dependency check passed.
   [Sandbox change Events](SDK.md#observe-sandbox-changes) use exact
   Project authority and local placement. 19 focused tests and service-only
-  Host passed. No durable Sandbox route.
+  Host passed. v79 adds exact Sandbox Handler placement; v80 adds Agent
+  Input delivery through the original subscription owner.
   [Bound Agent creation](SDK.md#creation-after-writer-transfer) keeps
   original writer checks separate from factual publication replay.
   19 focused tests and service-only Host passed.
@@ -1187,16 +1215,19 @@ existing fixtures.
 exact layout aliases. Linux observers and routed direct/finite native
 workers pin the layout through their original worker lifetime. The original
 routed finite shell node records closed-profile custody before spawn;
-only exact no-start or permanent private-scope emptiness releases it.
-An abandoned claim survives restart. Exact unarmed reservations can release;
-no qualified live Linux closed backend, armed post-restart release, or
-broader ambient reclamation.
-See the [live TODO](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md).
+the runner releases it only on exact no-start or permanent private-scope
+emptiness. After restart, the default releases exact unarmed reservations
+only. [Manual release](CLI.md#release-one-abandoned-process-layout) of an
+armed or legacy claim records operator confirmation, not Process proof.
+Linux `DirectScope` refuses `ClosedDescendants`; the L5 service cgroup is not
+writable. Native Windows containment proof is unverified. Do not infer release
+from Job/Run status or widen ambient reclamation. Trusted named-source
+validation now runs outside SQLite with exact rechecks. Grant authority,
+transactional effect validation and recovery custody are unchanged.
 
 Keep lightweight cuts and the frozen 017 mount/config-v13 boundary. No new
-schema, real provider use, deployment or release by implication. Reserve
-broad qualification for the actual final candidate; downstream changes and
-publication require separate authorization.
+schema, real provider use, deployment or release by implication. Further
+downstream changes and publication require separate authorization.
 
 ### 10.4 Paused coding checkpoint — durable unanswered required question
 
