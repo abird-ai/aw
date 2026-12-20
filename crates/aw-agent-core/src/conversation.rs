@@ -58,6 +58,16 @@ impl Message {
             provider_context: None,
         }
     }
+    /// Exact public projection, including message IDs and tool envelopes.
+    /// Private continuations are never serialized.
+    pub fn public_digest(messages: &[Self]) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, messages)
+            .map_err(|_| Error::Protocol("invalid public message projection"))?;
+        Ok(digest.finalize().into())
+    }
+
     pub fn context_bytes(&self) -> usize {
         self.content
             .len()
@@ -430,6 +440,14 @@ impl Conversation {
             .map(|t| t.prompt.as_str())
     }
     pub(crate) fn public_messages(&self) -> Result<Vec<Message>> {
+        self.projected_messages(0, None)
+    }
+
+    pub(crate) fn projected_messages(
+        &self,
+        skip: usize,
+        outline: Option<String>,
+    ) -> Result<Vec<Message>> {
         if self.turns.len() >= MAX_ATTEMPTS {
             return Err(Error::Limit("in-memory turn limit reached; use /new"));
         }
@@ -447,13 +465,16 @@ impl Conversation {
             };
             messages.push(Message::text(1, Role::User, format!("{label}\n{summary}")));
         }
+        if let Some(text) = outline {
+            messages.push(Message::text(2, Role::User, text));
+        }
         let mut blocks = self.context_blocks.iter().peekable();
         for (slot, turn) in self.turns.iter().enumerate() {
             while blocks.peek().is_some_and(|b| b.before_turn == slot) {
                 let block = blocks.next().ok_or(Error::Protocol("context iterator"))?;
                 messages.push(block.message(2 + messages.len() as u64));
             }
-            if turn.outcome == Outcome::Completed {
+            if slot >= skip && turn.outcome == Outcome::Completed {
                 if turn.context_messages.is_empty() {
                     messages.push(Message::text(
                         turn.id * 1024,
@@ -486,13 +507,22 @@ impl Conversation {
     }
 
     pub fn messages_for(&self, prompt: &str) -> Result<Vec<Message>> {
+        self.projected_prompt(prompt, 0, None)
+    }
+
+    pub(crate) fn projected_prompt(
+        &self,
+        prompt: &str,
+        skip: usize,
+        outline: Option<String>,
+    ) -> Result<Vec<Message>> {
         if prompt.trim().is_empty() {
             return Err(Error::Config("prompt is empty".into()));
         }
         if prompt.len() > MAX_PROMPT_BYTES {
             return Err(Error::Limit("prompt exceeds 128 KiB"));
         }
-        let mut messages = self.public_messages()?;
+        let mut messages = self.projected_messages(skip, outline)?;
         messages.push(Message::text(self.next_id * 1024, Role::User, prompt));
         Self::check_message_budget(&messages)?;
         Ok(messages)

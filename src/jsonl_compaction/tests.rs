@@ -199,7 +199,16 @@ async fn compaction_is_not_a_session_or_storage_owner_switch() -> Result<()> {
     assert_eq!(agent.history_state().compacted_through, 0);
     assert_eq!(provider.0.load(Ordering::SeqCst), 4);
     let exact = store.open(&owner, &session.id, "main")?;
+    use aw_agent_core::compaction::live::{Menu, Method};
+    let menu = Menu::new("recent", |_| Ok(()))
+        .with("recent", Method::Recent { keep: 1 })?
+        .with("summary", Method::Summary)?;
+    let initial = agent.install_compaction(&payer, menu)?;
+    assert!(compact(&mut agent, &exact, &policy).await.is_err());
+    assert_eq!(provider.0.load(Ordering::SeqCst), 4);
+    let chosen = agent.select_compaction(&payer, &owner, initial.revision, Some("summary"))?;
     assert_eq!(compact(&mut agent, &exact, &policy).await?, 2);
+    assert_eq!(agent.compaction_choice(&payer)?, Some(chosen));
     assert_eq!(provider.0.load(Ordering::SeqCst), 5);
     drop((
         journal, bound, agent, twin, peer, exact, sibling, cursor, store,

@@ -393,6 +393,17 @@ impl ExtensionRegistrySnapshot {
         self.version.value.authoring.compactors.revision
     }
 
+    /// Pin the exact registered projector. The live menu separately grants
+    /// access to the Session prefix and its projection on every use.
+    pub fn compaction_method<C: Compactor>(
+        &self,
+        key: &CompactorHandle<C>,
+        policy: CompactionPolicy,
+    ) -> Result<crate::compaction::live::Method> {
+        let compactor: Arc<C> = self.version.value.authoring.compactors.get(&key.0)?;
+        Ok(crate::compaction::live::Method::Project { policy, compactor })
+    }
+
     /// The caller authorizes the input history and output audience. No callback
     /// runs on registration, on failed lookup, or before policy checks.
     pub fn preview_compaction<C: Compactor>(

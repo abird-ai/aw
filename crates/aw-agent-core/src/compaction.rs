@@ -11,6 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod live;
 mod preview;
 pub use preview::{CompactionPrefix, CompactionPreview, Compactor, PrefixTurn};
 

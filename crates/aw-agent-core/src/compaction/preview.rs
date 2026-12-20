@@ -45,7 +45,7 @@ impl CompactionPolicy {
     pub(crate) fn preview(
         &self,
         history: &HistoryState,
-        compactor: &impl Compactor,
+        compactor: &(impl Compactor + ?Sized),
     ) -> Result<CompactionPreview> {
         let (cutoff, evidence) = self.materialize_prefix(history)?;
         let through_turn = history.turns[cutoff].id - 1;

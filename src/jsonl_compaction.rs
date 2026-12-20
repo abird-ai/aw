@@ -65,6 +65,9 @@ pub async fn compact(
     let request_id = format!("r10_{}_{}", view.history.next_turn_id, at);
     let plan = CompactionPlan::prepare(&view.history, cursor.session_id(), &request_id, policy)?;
     let selected = agent.default_selection()?;
+    if !agent.summary_enabled(&selected)? {
+        return Err(Error::Denied("Session compaction is not set to summary"));
+    }
     if selected.identity().actor != view.session.owner
         || selected.identity().account_id != view.session.binding.profile_hint
     {

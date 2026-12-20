@@ -331,6 +331,7 @@ impl AgentBuilder {
         let binding_authority = self.binding_authority.clone();
         binding_authority.publish(&tools, &self.tool_policy)?;
         Ok(Agent {
+            compaction: Default::default(),
             conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider,
             options: self.options,
@@ -543,6 +544,7 @@ enum DefaultAccount {
 }
 
 pub struct Agent {
+    pub(crate) compaction: crate::compaction::live::Live,
     conversation: Arc<Conversation>,
     provider: Arc<dyn Provider>,
     options: AgentOptions,
@@ -954,6 +956,11 @@ impl Agent {
         system_prompt: &str,
         limits: aw_agent_kernel::envelope::Budget,
     ) -> Result<()> {
+        if !self.compaction.empty() {
+            return Err(Error::Denied(
+                "live compaction is not part of this frozen harness pin",
+            ));
+        }
         if self.journal.is_none() {
             return Err(Error::Denied(
                 "native harness installation requires its original Turn journal",
@@ -1055,6 +1062,7 @@ impl Agent {
             self.validate_context_program(program.as_ref())?;
         }
         Ok(Self {
+            compaction: Default::default(),
             conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider: self.provider.clone(),
             options: self.options.clone(),
@@ -1516,6 +1524,7 @@ impl Agent {
                 "use the persistent session controller to create a new conversation",
             ));
         }
+        self.compaction.clear()?;
         Arc::make_mut(&mut self.conversation).clear();
         self.last_portable_trace.clear();
         Ok(())
@@ -1523,6 +1532,15 @@ impl Agent {
     /// Next local Turn ID; observing it does not reserve admission.
     pub fn next_turn_id(&self) -> u64 {
         self.conversation.next_turn_id()
+    }
+
+    /// Compare a private projection against accepted context, never a
+    /// pending Turn, failed attachment or an uncommitted prompt hook.
+    pub fn accepted_context_digest(&self) -> Result<[u8; 32]> {
+        if self.needs_reconciliation() {
+            return Err(Error::Conflict("unsettled Agent history"));
+        }
+        Message::public_digest(&self.conversation.public_messages()?)
     }
 
     pub fn history_state(&self) -> HistoryState {
@@ -1568,6 +1586,13 @@ impl Agent {
 
     pub(crate) fn auxiliary_conversation(&self) -> &Conversation {
         &self.conversation
+    }
+
+    /// Non-authorizing native identity for a private provider projection.
+    pub fn journal_binding(&self) -> Option<crate::provider::JournalBinding> {
+        self.journal
+            .as_ref()
+            .map(crate::provider::JournalBinding::new)
     }
 
     pub fn is_journaled(&self) -> bool {
@@ -1736,10 +1761,30 @@ impl Agent {
                 ));
             }
         }
+        let replaced = previous_scope != next_scope
+            || self.journal_owner_incarnation()
+                != journal.as_ref().and_then(|j| j.owner_incarnation())
+            || match (&self.journal, &journal) {
+                // JSONL can return another handle to the same owner after a
+                // checkpoint. A private window always pins the exact object.
+                (Some(a), Some(b)) => {
+                    !Arc::ptr_eq(a, b)
+                        && (self.compaction.has_window()
+                            || previous_scope.is_none()
+                            || self.journal_owner_incarnation().is_none())
+                }
+                _ => true,
+            };
+        if replaced {
+            self.compaction.can_clear()?;
+        }
         if previous_scope != next_scope {
             for lifecycle in &self.scope_lifecycles {
                 lifecycle.replace_scope(previous_scope.as_ref(), next_scope.as_ref())?;
             }
+        }
+        if replaced {
+            self.compaction.clear()?;
         }
         self.conversation = Arc::new(restored);
         self.last_portable_trace.clear();
@@ -1786,8 +1831,21 @@ impl Agent {
             self.conversation.retryable_prompt()
         }
     }
+    /// A local host may replace a runtime profile only at a settled boundary.
+    /// This is not authority to edit accounts or move a frozen harness.
+    pub fn check_profile_change(&self) -> Result<()> {
+        self.require_unfrozen_harness()?;
+        if self.needs_reconciliation() {
+            return Err(Error::Denied(
+                "resolve outstanding effects before changing profiles",
+            ));
+        }
+        self.compaction.can_clear()
+    }
+
     pub fn set_model(&mut self, model: impl Into<String>) -> Result<()> {
         self.require_unfrozen_harness()?;
+        self.compaction.can_clear()?;
         let mut options = self.options.clone();
         options.model = model.into();
         options.validate()?;
@@ -1989,9 +2047,10 @@ impl Agent {
         };
         access.capture = prepared_context.capture;
 
+        let (skip, outline) = self.project_compaction(selected)?;
         let mut messages = match current_turn {
-            Some(_) => self.conversation.public_messages()?,
-            None => self.conversation.messages_for(input)?,
+            Some(_) => self.conversation.projected_messages(skip, outline)?,
+            None => self.conversation.projected_prompt(input, skip, outline)?,
         };
         self.conversation
             .check_retained_budget(input, self.options.max_output_bytes)?;
@@ -2540,10 +2599,14 @@ impl Agent {
                                 access.check(&mut selection_reader).await?;
                                 active_selection
                                     .provider()
-                                    .invoke_with_options(
-                                        &invocation_context,
+                                    .invoke_admitted(
+                                        crate::provider::AdmittedInvocation {
+                                            context: &invocation_context,
+                                            selected: &active_selection,
+                                            agent: self,
+                                            window: self.compaction_window(&active_selection)?,
+                                        },
                                         &messages,
-                                        &identity.model,
                                         &specs,
                                         &mut sink,
                                         options,
@@ -3829,6 +3892,22 @@ impl Agent {
             }
         }
         let turn = Arc::make_mut(&mut self.conversation).record(turn)?;
+        // Never replace the paid Turn with a projection failure. An
+        // unconfirmed private window cannot be used by the next request.
+        if turn.outcome == Outcome::Completed && !self.compaction.empty() {
+            if let (Ok(Some(window)), Some(last)) = (
+                self.compaction_window(&active_selection),
+                turn.invocations.last(),
+            ) {
+                if let Ok(digest) = self.accepted_context_digest() {
+                    window.committed(crate::compaction::live::CommittedTurn {
+                        turn_id: turn.id,
+                        ordinal: last.ordinal,
+                        digest,
+                    });
+                }
+            }
+        }
         let _ = notify(
             &self.events,
             &mut original_callback,

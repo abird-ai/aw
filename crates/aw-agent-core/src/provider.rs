@@ -125,11 +125,75 @@ pub type ModelFuture<'a> = Pin<Box<dyn Future<Output = Result<ModelReply>> + Sen
 pub type DeltaSink<'a> = dyn FnMut(&str) -> Result<()> + Send + 'a;
 pub type CompletionFuture<'a> = Pin<Box<dyn Future<Output = Result<CompletionMeta>> + Send + 'a>>;
 
+/// Native journal identity, not a journal handle or durable authority.
+pub struct JournalBinding(std::sync::Weak<dyn crate::TurnJournal>);
+
+impl JournalBinding {
+    pub(crate) fn new(journal: &std::sync::Arc<dyn crate::TurnJournal>) -> Self {
+        Self(std::sync::Arc::downgrade(journal))
+    }
+
+    pub fn same_journal(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+/// Borrowed evidence from the running Agent. A serialized InvocationContext
+/// alone cannot authorize retrieval of a native private continuation.
+pub struct AdmittedInvocation<'a> {
+    pub(crate) context: &'a InvocationContext,
+    pub(crate) selected: &'a crate::ProviderSelection,
+    pub(crate) agent: &'a crate::Agent,
+    pub(crate) window: Option<&'a dyn crate::compaction::live::Window>,
+}
+
+impl<'a> AdmittedInvocation<'a> {
+    /// Recheck after asynchronous setup and before sending the request.
+    pub fn revalidate(&self) -> Result<()> {
+        self.selected.revalidate()?;
+        self.agent.compaction_window(self.selected)?;
+        Ok(())
+    }
+
+    pub fn compaction_window(&self) -> Option<&'a dyn crate::compaction::live::Window> {
+        self.window
+    }
+
+    pub fn context(&self) -> &'a InvocationContext {
+        self.context
+    }
+
+    pub fn matches(
+        &self,
+        selection: &crate::ProviderSelection,
+        binding: &JournalBinding,
+        owner: Option<&str>,
+    ) -> bool {
+        self.selected.same_selection(selection)
+            && self.agent.journal_owner_incarnation() == owner
+            && self
+                .agent
+                .journal_binding()
+                .is_some_and(|b| binding.same_journal(&b))
+    }
+}
+
 /// A provider emits visible text only and returns explicit completion metadata.
 /// Implementations must observe callback errors, bound parsing/output buffering,
 /// and be cancellation-safe when their future is dropped. Dropping does not
 /// guarantee that a remote vendor stops computing or billing.
 pub trait Provider: Send + Sync {
+    /// Prepare a private, Session-owned window offline, never an effect.
+    fn open_compaction(
+        self: std::sync::Arc<Self>,
+        _config: &(dyn std::any::Any + Send + Sync),
+        _source: crate::compaction::live::WindowSource,
+    ) -> Result<Box<dyn crate::compaction::live::Window>> {
+        Err(Error::Unavailable(
+            "provider does not support this compaction method",
+        ))
+    }
+
     /// Explicit, local metadata read for one configured model. Never probe,
     /// invoke, load a model or create a continuation here. `None` means the
     /// optional facts are not supported, not that usage or elapsed time is zero.
@@ -181,6 +245,27 @@ pub trait Provider: Send + Sync {
             });
         }
         self.invoke(context, messages, model, tools, sink)
+    }
+
+    /// Original Agent dispatch only. Adapters without native private state
+    /// retain their existing invocation path, including remote transports.
+    fn invoke_admitted<'a>(
+        &'a self,
+        invocation: AdmittedInvocation<'a>,
+        messages: &'a [Message],
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        options: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        let context = invocation.context();
+        self.invoke_with_options(
+            context,
+            messages,
+            &context.identity.model,
+            tools,
+            sink,
+            options,
+        )
     }
 
     /// Opt-in protocol capability, not a claim that every configured model supports tools.
