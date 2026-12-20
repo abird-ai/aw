@@ -1,10 +1,10 @@
 //! Shared ABI 3 handshake, bounded callback dispatch and invocation-scoped settings.
 mod limits;
-use super::{discovery, model_read::Models, Client, Error, Io, Options, Result};
+use super::{discovery, model_read::Models, Client, Error, Io, ProcessLaunch, Result};
 use aw_agent_core::{CancellationToken, ExtensionRegistry, PrincipalId};
 use aw_control::process_extension::{
     self as wire, Answer, Body, Budget, Call, CheckedRequest, Declaration, Fault, HostCall, Invoke,
-    Port, PortCall, PublicSetting, Reply, Request, SettingsGetReply, Token,
+    PortCall, PublicSetting, Reply, Request, SettingsGetReply, Token,
 };
 use limits::Frame;
 use std::{
@@ -34,6 +34,8 @@ pub struct ScopedProcessInvocation<'a> {
     pub(super) models: Option<Models<'a>>,
     pub(super) tools: Option<super::tool_inspect::ToolRead<'a>>,
     pub(super) stop: Option<super::process_stop::Stop<'a>>,
+    #[cfg(feature = "store-state")]
+    pub(super) state: Option<super::state::StatePort<'a>>,
     #[cfg(feature = "native-ui")]
     pub(super) ui: Option<aw_agent_core::extension_registry::authoring::ui::Interaction<'a>>,
     #[cfg(feature = "store-events")]
@@ -49,6 +51,8 @@ impl<'a> From<ProcessInvocation<'a>> for ScopedProcessInvocation<'a> {
             models: None,
             tools: None,
             stop: None,
+            #[cfg(feature = "store-state")]
+            state: None,
             #[cfg(feature = "native-ui")]
             ui: None,
             #[cfg(feature = "store-events")]
@@ -94,7 +98,7 @@ pub(super) fn fault_frame(id: Token, error: Fault) -> Result<Vec<u8>> {
 
 pub(super) struct Callback {
     pub(super) client: Arc<Client>,
-    declaration: Declaration,
+    declaration: Arc<Declaration>,
     input: jsonschema::Validator,
     result: jsonschema::Validator,
 }
@@ -103,18 +107,19 @@ pub(super) struct Callback {
 /// publication. A fresh handshake never supplies native definitions.
 pub(super) struct Package<'a> {
     pub(super) id: String,
+    pub(super) sandboxed: bool,
     pub(super) inert: Option<super::SelectedInertDefinitions<'a>>,
 }
 
-pub(super) async fn prepare_callbacks(
+pub(super) async fn prepare_callbacks<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: ProcessLaunch<'_>,
     selected_owner: Option<&Token>,
-    definitions: &[Declaration],
+    definitions: impl IntoIterator<Item = &'a Declaration>,
     check_offer: impl FnOnce(&[Declaration]) -> Result<()>,
 ) -> Result<(Package<'static>, Vec<Callback>)> {
-    let mut specs = discovery::definition_specs(options)?;
+    let mut specs = launch.specs()?;
     if specs.len() != 1 {
         return Err(Error::Denied("select one pinned callback process"));
     }
@@ -132,7 +137,7 @@ pub(super) async fn prepare_callbacks(
         return Err(Error::Conflict("stale callback installation revision"));
     }
     let mut schemas = Vec::new();
-    let (io, manifest) = discovery::describe(&spec, definitions, check_offer, |input, result| {
+    let (io, manifest) = discovery::describe(spec, definitions, check_offer, |input, result| {
         schemas.push((input, result))
     })
     .await?;
@@ -143,14 +148,15 @@ pub(super) async fn prepare_callbacks(
         .zip(schemas)
         .map(|(declaration, (input, result))| Callback {
             client: client.clone(),
-            declaration,
+            declaration: Arc::new(declaration),
             input,
             result,
         })
         .collect();
     Ok((
         Package {
-            id: spec.id,
+            id: manifest.name.as_str().to_owned(),
+            sandboxed: launch.sandboxed(),
             inert: None,
         },
         callbacks,
@@ -163,6 +169,9 @@ impl Callback {
     }
     pub(super) fn declaration(&self) -> &Declaration {
         &self.declaration
+    }
+    pub(super) fn retain_declaration(&self) -> Arc<Declaration> {
+        self.declaration.clone()
     }
     pub(super) fn accepts(&self, input: &serde_json::Value) -> bool {
         self.input.is_valid(input)
@@ -238,6 +247,10 @@ impl Callback {
         if !standalone && call.stop.is_some() {
             return Err(Error::Denied("Process stop requires a standalone Action"));
         }
+        #[cfg(feature = "store-state")]
+        if !standalone && call.state.is_some() {
+            return Err(Error::Denied("Process State requires a standalone Action"));
+        }
         #[cfg(feature = "store-events")]
         if !standalone && call.publication.is_some() {
             return Err(Error::Denied(
@@ -277,10 +290,9 @@ impl Callback {
                 input,
             })),
         };
-        let request = request
-            .checked()
+        let (request, bytes) = request
+            .encode_checked()
             .map_err(|_| Error::Limit("invalid or oversized callback request"))?;
-        let bytes = discovery::frame(request.request())?;
         let deadline = ctx.deadline;
         let cancel = ctx.cancellation;
         let exchange = async {
@@ -289,14 +301,17 @@ impl Callback {
             frame.available()?;
             let mut sent = self.client.dispatch(&mut slot, id, deadline)?;
             let io = sent.connection()?;
+            // Nested host callbacks poll on this same task. Keep the drive
+            // state off the parent future at each depth, regardless of ports.
             let answer = frame
-                .run(self.drive(io, call, request, bytes, read))
+                .run(Box::pin(self.drive(io, call, request, bytes, read)))
                 .await?;
             let answer = match answer {
-                Ok(body) => Ok(decode(body)?),
-                Err(fault) => Err(fault),
+                Ok(body) => decode(body).map(Ok),
+                Err(fault) => Ok(Err(fault)),
             };
             frame.available()?;
+            let answer = answer?;
             // Preserve a correlated unknown outcome for inspection, but do not
             // admit another callback on the uncertain connection.
             sent.finished = !matches!(answer, Err(Fault::UnknownOutcome));
@@ -320,6 +335,8 @@ impl Callback {
             mut models,
             mut tools,
             mut stop,
+            #[cfg(feature = "store-state")]
+            state,
             #[cfg(feature = "native-ui")]
             mut ui,
             #[cfg(feature = "store-events")]
@@ -331,10 +348,16 @@ impl Callback {
         let Call::Host(HostCall::Invoke(invoke)) = &root.request().call else {
             unreachable!()
         };
+        if invoke.definition != self.declaration.definition {
+            return Err(Error::Protocol(
+                "callback differs from selected declaration",
+            ));
+        }
         let mut seen = BTreeSet::new();
+        let mut line = Vec::new();
         loop {
             Frame::check_live()?;
-            let line = io.exchange(&frame, ctx.deadline).await?;
+            io.exchange_into(&frame, ctx.deadline, &mut line).await?;
             #[derive(serde::Deserialize)]
             struct Header {
                 id: Token,
@@ -363,17 +386,23 @@ impl Callback {
                     "stale callback scope or duplicate nested request",
                 ));
             }
-            // Count refusals too; recheck every enclosing deadline before dispatch.
+            // Decode already checked the call shape. Declaration and budget
+            // alone grant nothing; each branch requires its scoped release.
             Frame::charge()?;
+            if !self.declaration.requested_ports.contains(&call.port()) {
+                frame = fault_frame(request.id, Fault::PermissionDenied)?;
+                continue;
+            }
             frame = match &call {
+                #[cfg(feature = "store-state")]
+                PortCall::StateGet { .. } | PortCall::StateAppend { .. } => match &state {
+                    Some(port) => port.reply(request.id, call, &ctx).await?,
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
                 #[cfg(feature = "native-ui")]
                 PortCall::UiNotify { .. }
                 | PortCall::UiConfirm { .. }
-                | PortCall::UiSelect { .. }
-                    if invoke
-                        .check_port(&call, &self.declaration, &[Port::Ui])
-                        .is_ok() =>
-                {
+                | PortCall::UiSelect { .. } => {
                     super::interaction::reply(ui.take(), request.id, call).await?
                 }
                 #[cfg(feature = "store-events")]
@@ -381,110 +410,65 @@ impl Callback {
                     invocation,
                     event,
                     data,
-                } if invoke
-                    .check_port(&call, &self.declaration, &[Port::EventsPublish])
-                    .is_ok() =>
-                {
-                    match publication.take() {
-                        Some(grant) => {
-                            grant
-                                .reply(request.id, invocation.clone(), event, data, &ctx)
-                                .await?
-                        }
-                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                } => match publication.take() {
+                    Some(grant) => {
+                        grant
+                            .reply(request.id, invocation.clone(), event, data, &ctx)
+                            .await?
                     }
-                }
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
                 #[cfg(feature = "store-events")]
                 PortCall::EventsRead {
                     invocation,
                     event,
                     after,
                     limit,
-                } if invoke
-                    .check_port(&call, &self.declaration, &[Port::EventsRead])
-                    .is_ok() =>
-                {
-                    match event_page.take_if(|page| page.permits(event, after, *limit)) {
-                        Some(page) => {
-                            page.reply(request.id, invocation.clone(), *limit, &ctx)
-                                .await?
-                        }
-                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                } => match event_page.take_if(|page| page.permits(event, after, *limit)) {
+                    Some(page) => {
+                        page.reply(request.id, invocation.clone(), *limit, &ctx)
+                            .await?
                     }
-                }
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
                 PortCall::ProcessControl {
                     invocation,
                     process,
                     action: wire::ProcessAction::Stop,
-                } if invoke
-                    .check_port(&call, &self.declaration, &[Port::ProcessControl])
-                    .is_ok() =>
-                {
-                    match stop.take() {
-                        Some(release) => release.reply(request.id, invocation, process).await?,
-                        None => fault_frame(request.id, Fault::PermissionDenied)?,
-                    }
-                }
+                } => match stop.take() {
+                    Some(release) => release.reply(request.id, invocation, process).await?,
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
                 PortCall::ToolsCall {
                     invocation,
                     tool,
                     arguments,
-                } if invoke
-                    .check_port(&call, &self.declaration, &[Port::ToolsCall])
-                    .is_ok() =>
-                {
-                    match read.take() {
-                        Some(release) => {
-                            release
-                                .reply(request.id, invocation, tool, arguments)
-                                .await?
-                        }
-                        None => fault_frame(request.id, Fault::PermissionDenied)?,
+                } => match read.take() {
+                    Some(release) => {
+                        release
+                            .reply(request.id, invocation, tool, arguments)
+                            .await?
                     }
-                }
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
                 PortCall::ToolsSetVisible {
                     invocation,
                     tools: requested,
-                } if invoke
-                    .check_port(&call, &self.declaration, &[Port::ToolsSetVisible])
-                    .is_ok() =>
-                {
-                    match &mut tools {
-                        Some(release) => release.restrict(request.id, invocation, requested)?,
-                        None => fault_frame(request.id, Fault::PermissionDenied)?,
-                    }
-                }
+                } => match &mut tools {
+                    Some(release) => release.restrict(request.id, invocation, requested)?,
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
                 PortCall::ToolsRegistered { .. }
                 | PortCall::ToolsCallable { .. }
-                | PortCall::ToolsVisible { .. }
-                    if invoke
-                        .check_port(&call, &self.declaration, &[Port::ToolsInspect])
-                        .is_ok() =>
-                {
-                    match &tools {
-                        Some(release) => release.reply(request.id, &call)?,
-                        None => fault_frame(request.id, Fault::PermissionDenied)?,
-                    }
-                }
-                PortCall::ModelsRead { .. } | PortCall::ModelsSelect { .. }
-                    if invoke
-                        .check_port(
-                            &call,
-                            &self.declaration,
-                            &[Port::ModelsRead, Port::ModelsSelect],
-                        )
-                        .is_ok() =>
-                {
-                    match &mut models {
-                        Some(models) => models.reply(request.id, &call)?,
-                        None => fault_frame(request.id, Fault::PermissionDenied)?,
-                    }
-                }
-                PortCall::SettingsGet { key, invocation }
-                    if invoke
-                        .check_port(&call, &self.declaration, &[Port::SettingsGet])
-                        .is_ok() =>
-                {
+                | PortCall::ToolsVisible { .. } => match &tools {
+                    Some(release) => release.reply(request.id, &call)?,
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
+                PortCall::ModelsRead { .. } | PortCall::ModelsSelect { .. } => match &mut models {
+                    Some(models) => models.reply(request.id, &call)?,
+                    None => fault_frame(request.id, Fault::PermissionDenied)?,
+                },
+                PortCall::SettingsGet { key, invocation } => {
                     match ctx.setting.filter(|s| s.key == *key) {
                         Some(setting) => discovery::frame(&Reply {
                             v: wire::ABI,

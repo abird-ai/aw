@@ -92,20 +92,21 @@ impl<'a> Models<'a> {
 
     pub(super) fn reply(&mut self, id: Token, call: &PortCall) -> Result<Vec<u8>> {
         let result = match (self, call) {
-            (Self::Read { current, names }, PortCall::ModelsRead { invocation }) => current
-                .try_while_authorized(|| {
-                    discovery::frame(&Reply {
-                        v: wire::ABI,
-                        id: id.clone(),
-                        ok: true,
-                        result: Some(ModelsReadReply {
-                            invocation: invocation.clone(),
-                            models: names.clone(),
-                            selected: Some(names[0].clone()),
-                        }),
-                        error: None,
-                    })
-                }),
+            (Self::Read { current, names }, PortCall::ModelsRead { invocation }) => {
+                // Prepare the reply without holding the account publication lock.
+                let frame = discovery::frame(&Reply {
+                    v: wire::ABI,
+                    id: id.clone(),
+                    ok: true,
+                    result: Some(ModelsReadReply {
+                        invocation: invocation.clone(),
+                        models: names.clone(),
+                        selected: Some(names[0].clone()),
+                    }),
+                    error: None,
+                });
+                current.try_while_authorized(|| frame)
+            }
             (Self::Select { current, target }, PortCall::ModelsSelect { invocation, model }) => {
                 let Some(target) = target
                     .take()

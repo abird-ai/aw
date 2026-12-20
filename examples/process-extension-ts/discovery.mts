@@ -146,12 +146,20 @@ export function prepareOffer(offer: DefinitionOffer) {
   return manifest;
 }
 
-export const MAX_REQUEST_ID = 0xffff_ffff_ffff_ffffn;
+export const MAX_U64 = 0xffff_ffff_ffff_ffffn;
+
+export function decimalU64(value: unknown): bigint {
+  check(typeof value === "string" && value.length > 0 && value.length <= 20 &&
+    !/[^0-9]/u.test(value) && (value.length === 1 || value[0] !== "0"));
+  const n = BigInt(value);
+  check(n <= MAX_U64);
+  return n;
+}
 
 export function hostId(id: unknown): bigint {
-  check(typeof id === "string" && /^h:[1-9][0-9]{0,19}$/u.test(id));
-  const n = BigInt(id.slice(2));
-  check(n <= MAX_REQUEST_ID);
+  check(typeof id === "string" && id.startsWith("h:"));
+  const n = decimalU64(id.slice(2));
+  check(n !== 0n);
   return n;
 }
 

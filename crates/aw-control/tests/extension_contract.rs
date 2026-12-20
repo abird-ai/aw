@@ -31,12 +31,16 @@ fn describe_and_invoke_are_correlated_not_activation_or_ctx_authority() {
     external["definitions"][0]["input_schema"] = json!({"$ref":"https://example.invalid/schema"});
     assert!(Reply::decode_for(&describe, &answer("h:1", &external)).is_err());
 
-    let invoke = request(
+    let mut invoke = request(
         json!({"v":3,"id":"h:2","method":"invoke","params":{"definition":def,"invocation":"scope-1","budget":{"remaining_ms":12000,"nested_calls":2,"depth":0},"input":{}}}),
     );
     // Reusing a checked request still correlates each frame and counts
     // the encoded result against the View ceiling, not just text content.
-    let checked = invoke.checked().unwrap();
+    let (checked, frame) = invoke.encode_checked().unwrap();
+    assert_eq!(
+        frame.strip_suffix(b"\n"),
+        Some(serde_json::to_vec(&invoke).unwrap().as_slice())
+    );
     let text = "x".repeat(32 * 1024 - 2);
     assert!(checked.decode_reply(&answer("h:1", &json!(text))).is_err());
     assert!(checked.decode_reply(&answer("h:2", &json!(text))).is_ok());
@@ -71,6 +75,21 @@ fn describe_and_invoke_are_correlated_not_activation_or_ctx_authority() {
         Answer::Returned(_)
     ));
     assert!(Reply::decode_for(&child, &answer("h:1", &json!("wrong peer"))).is_err());
+
+    // Backslashes take two bytes each in compact JSON, plus the string quotes.
+    let escaped = "\\".repeat(32 * 1024 - 1);
+    let Call::Host(HostCall::Invoke(i)) = &mut invoke.call else {
+        unreachable!()
+    };
+    i.input = aw_control::process_extension::Body::new(json!(escaped)).unwrap();
+    let (_, frame) = invoke.encode_checked().unwrap();
+    assert!(Request::decode(frame.strip_suffix(b"\n").unwrap()).is_ok());
+    let Call::Host(HostCall::Invoke(i)) = &mut invoke.call else {
+        unreachable!()
+    };
+    i.input = aw_control::process_extension::Body::new(json!(escaped + "\\")).unwrap();
+    assert!(invoke.encode_checked().is_err());
+    assert!(invoke.checked().is_err());
 }
 
 #[test]

@@ -137,6 +137,23 @@ async fn registered_inspection_releases_only_exact_pins_from_the_original_agent(
         );
     }
     let old = release(&["count"]).unwrap();
+    let source = aw_agent_core::ToolSource::new(
+        aw_agent_kernel::capability::SourceKind::Extension,
+        "metrics",
+        4,
+    )
+    .unwrap();
+    agent
+        .permit_registered_source_tool(actor.clone(), "count", &source)
+        .unwrap();
+    let while_granted = call()
+        .with_registered_tools(&actor, &agent, &["count"])
+        .unwrap();
+    agent
+        .revoke_registered_source_tool(&actor, "count", &source)
+        .unwrap();
+    assert_eq!(get(while_granted).await.unwrap().unwrap(), selected);
+
     drop(agent);
     let mut successor = make();
     assert_eq!(successor.actor(), &actor);

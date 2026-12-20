@@ -398,6 +398,7 @@ dependencies = [
  "aw-process",
  "aw-store",
  "aw-store-api",
+ "aw-tools",
  "clap",
  "getrandom 0.3.4",
  "jsonschema",

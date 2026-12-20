@@ -230,9 +230,13 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
         original.restart(&mut root, 1, &opts, epoch(7)).await,
         Err(Error::Denied(_))
     ));
+    let mut unlaunchable = opts.clone();
+    unlaunchable.processes[0] = "scribe=/dev/null/aw-fixture".into();
     assert!(matches!(
-        original.restart(&mut root, 1, &opts, epoch(8)).await,
-        Err(Error::Conflict(_))
+        original
+            .restart(&mut root, 1, &unlaunchable, epoch(8))
+            .await,
+        Err(Error::Conflict("Tool registration still has live bindings"))
     ));
     drop(agent);
     let mut changed = opts.clone();
@@ -290,6 +294,7 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
             .await?;
         assert_eq!(line.spans[0].text, "right-status: fresh");
     }
+    drop(original);
     current.view(&members.agent_views[0])?;
     let tone = ReleasedSetting {
         key: Token::new("tone").unwrap(),

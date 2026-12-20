@@ -1,5 +1,6 @@
-//! Explicitly selected, versioned process extensions. An external process is
-//! OS-user trusted code, NOT a sandbox. Discovery never grants hooks or tools.
+//! Explicitly selected, versioned process extensions. Options run OS-user
+//! trusted code. ABI 3 hosts can instead select a prepared Linux sandbox.
+//! Discovery never grants hooks or tools.
 //! The normal Agent owns all provider, effect-journal and authorization steps.
 #![forbid(unsafe_code)]
 
@@ -16,7 +17,7 @@ use aw_agent_kernel::{
     capability::SourceKind,
     hook_contract::{HookFlow, Stage},
 };
-use aw_control::bounded_json_size;
+use aw_control::{bounded_json_size, process_extension::encode_frame};
 use aw_process::{ContainmentRequirement, Process, ProtocolStdout, MAX_STDIN_WRITE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -46,8 +47,11 @@ mod event_page;
 mod handler;
 #[cfg(feature = "native-ui")]
 mod interaction;
+mod launch;
 mod model_read;
 mod process_stop;
+#[cfg(feature = "store-state")]
+mod state;
 mod tool_call;
 mod tool_inspect;
 pub use action::{ActionInvocation, ProcessAction};
@@ -65,6 +69,9 @@ pub use handler::{
     InstalledProcessCallbackSet, InstalledProcessCallbacks, InstalledProcessMembers,
     ProcessHandler, ProcessInstallation, SelectedProcessHandler, SelectedProcessMembers,
 };
+pub use launch::ProcessLaunch;
+#[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
+pub use launch::SandboxedExtension;
 
 const ABI: u32 = 2;
 const MAX_SERVERS: usize = 8;
@@ -125,6 +132,13 @@ pub struct Spec {
     program: PathBuf,
     args: Vec<String>,
     required_revision: Option<String>,
+}
+impl Spec {
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args).env_clear();
+        cmd
+    }
 }
 type Selection = BTreeSet<(String, String)>;
 
@@ -398,13 +412,6 @@ struct Response<'a> {
     result: Option<&'a RawValue>,
 }
 
-// Shared ABI 2/3 JSONL budget includes the terminator.
-fn encode_frame(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
-    let mut bytes = aw_agent_core::limits::bounded_json(value, MAX_FRAME - 1)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
 // The protocol reader has one waker slot. Share its idle readiness hint
 // across Handler waiters without retaining a task or reading concurrently.
 #[derive(Default)]
@@ -421,9 +428,7 @@ struct Io {
     reader: BufReader<ProtocolStdout>,
 }
 impl Io {
-    async fn spawn(spec: &Spec, deadline: tokio::time::Instant) -> Result<Self> {
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args).env_clear();
+    async fn spawn(cmd: Command, deadline: tokio::time::Instant) -> Result<Self> {
         let (process, stdout) = tokio::time::timeout_at(
             deadline,
             Process::spawn_protocol(cmd, ContainmentRequirement::BestAvailable),
@@ -438,7 +443,13 @@ impl Io {
     }
 
     // The caller owns the overall deadline and either owns or fences this connection.
-    async fn exchange(&mut self, bytes: &[u8], deadline: tokio::time::Instant) -> Result<Vec<u8>> {
+    async fn exchange_into(
+        &mut self,
+        bytes: &[u8],
+        deadline: tokio::time::Instant,
+        frame: &mut Vec<u8>,
+    ) -> Result<()> {
+        frame.clear();
         for chunk in bytes.chunks(MAX_STDIN_WRITE) {
             self.process
                 .write_until(chunk, deadline)
@@ -448,17 +459,16 @@ impl Io {
                     _ => Error::Transport("extension request write incomplete"),
                 })?;
         }
-        let mut frame = Vec::new();
         (&mut self.reader)
             .take(MAX_FRAME as u64)
-            .read_until(b'\n', &mut frame)
+            .read_until(b'\n', frame)
             .await?;
         if frame.pop() != Some(b'\n') {
             return Err(Error::Transport(
                 "missing or oversized extension response frame",
             ));
         }
-        Ok(frame)
+        Ok(())
     }
 
     // Probe once under the I/O lock, between top-level requests only. The
@@ -676,7 +686,10 @@ impl Client {
                 _ => Error::Protocol("cannot serialize extension request"),
             })?;
             let mut sent = self.dispatch(&mut io, id, deadline)?;
-            let frame = sent.connection()?.exchange(&bytes, deadline).await?;
+            let mut frame = Vec::new();
+            sent.connection()?
+                .exchange_into(&bytes, deadline, &mut frame)
+                .await?;
             let response: Response<'_> = serde_json::from_slice(&frame)
                 .map_err(|_| Error::Protocol("malformed extension response"))?;
             if response.v != ABI || response.id != id || !response.ok || response.result.is_none() {
@@ -696,7 +709,7 @@ impl Client {
 }
 async fn connect(spec: &Spec) -> Result<(Arc<Client>, CheckedManifest)> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
-    let conn = Arc::new(Client::new(Io::spawn(spec, deadline).await?, 1));
+    let conn = Arc::new(Client::new(Io::spawn(spec.command(), deadline).await?, 1));
     let manifest = conn
         .call_until("describe", &json!({}), deadline, |v| {
             decode_manifest(v, spec)
@@ -1151,7 +1164,7 @@ mod tests {
             args: vec!["-c".into(), "printf 'x'; IFS= read -r line".into()],
             required_revision: None,
         };
-        let mut io = Io::spawn(&spec, deadline).await.unwrap();
+        let mut io = Io::spawn(spec.command(), deadline).await.unwrap();
         // Synchronize on the unsolicited partial frame, not a scheduling delay.
         let bytes = tokio::time::timeout_at(deadline, io.reader.fill_buf())
             .await
@@ -1307,6 +1320,13 @@ mod tests {
                 .call("probe", &oversized, HANDSHAKE_TIMEOUT, probe_value)
                 .await,
             Err(Error::Limit("extension request exceeds frame budget"))
+        ));
+        let invalid_json_keys = BTreeMap::from([((0, 0), "")]);
+        assert!(matches!(
+            client
+                .call("probe", &invalid_json_keys, HANDSHAKE_TIMEOUT, probe_value)
+                .await,
+            Err(Error::Protocol("cannot serialize extension request"))
         ));
         assert!(matches!(
             client

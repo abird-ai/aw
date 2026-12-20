@@ -22,6 +22,8 @@ aw extension --extension-process "box=$node_bin" --extension-arg "box=$example" 
 
 ## Advertise a View (ABI 3, discovery only)
 
+The CLI examples run trusted code. A Rust host can instead [launch an ABI 3 package in a Linux sandbox](../../.agents/docs/SDK.md#run-an-abi-3-extension-in-a-linux-sandbox). Use package-relative imports and explicit `ctx.*` releases; the package is read-only and has no host network.
+
 [`review.mts`](review.mts) uses `serveViewOffer` from [`discovery.mts`](discovery.mts). It answers one `describe` for the exact name `review`, then closes. The example advertises `brief` and requests `state_read`; it cannot read State or run a View callback. The host validates the full offer, including both JSON Schemas. No ABI negotiation or fallback.
 
 ```sh
@@ -128,6 +130,18 @@ Run the Rust-to-Node example test offline:
 ```sh
 AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --test actions \
   typescript_action_uses_only_the_setting_released_by_the_native_host -- --exact --ignored
+```
+
+[`counter.mts`](counter.mts) (`counter=demo.1`) is a standalone Action for
+one released Agent State key. `{}` reads `count`; `{"seq":"0","count":8}`
+appends only to an absent key. The Rust host supplies the exact native
+binding and independently allows append. `ctx.state.get(key)` returns
+`{seq: bigint, value: unknown}`. `ctx.state.append(key, expectedSeq, value)`
+returns the new `bigint` sequence. A conflict does not retry or rebase.
+
+```sh
+AW_NODE="$(command -v node)" cargo test --locked --offline -p aw-extensions --features store-state \
+  --test actions typescript_action_uses_original_state_cas -- --ignored
 ```
 
 [`palette.mts`](palette.mts) (`palette=demo.1`) requests `ui` on three

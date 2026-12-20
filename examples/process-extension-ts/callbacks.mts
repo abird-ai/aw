@@ -2,12 +2,13 @@
 import { Buffer } from "node:buffer";
 import {
   answerDescribe,
+  decimalU64,
   type Definition,
   type DefinitionOffer,
   type DefinitionPin,
   hostId,
   type InertDefinition,
-  MAX_REQUEST_ID,
+  MAX_U64,
   prepareOffer,
   readPin,
   token,
@@ -39,6 +40,8 @@ const actionPorts = [
   "tools_call",
   "models_select",
   "process_control",
+  "state_read",
+  "state_append",
 ] as const;
 export type CallbackPort = CallbackReadPort | typeof actionPorts[number];
 function supports(role: string, ports: readonly unknown[]): boolean {
@@ -89,6 +92,10 @@ export type CallbackContext = CallbackClock & {
   };
   process: { stop(alias: string): Promise<string> };
   settings: { get(key: string): Promise<Scalar> };
+  state: {
+    get(key: string): Promise<{ seq: bigint; value: unknown }>;
+    append(key: string, expectedSeq: bigint, value: unknown): Promise<bigint>;
+  };
   models: { read(): Promise<ModelChoices>; select(model: string): Promise<void> };
   events: EventReadPort & {
     publish(pin: DefinitionPin<"event">, data: ObjectValue): Promise<string>;
@@ -397,7 +404,7 @@ async function drive(
       check(
         live && !pending && !broken && credit > 0 && performance.now() < end && ports.includes(port),
       );
-      check(childId < MAX_REQUEST_ID);
+      check(childId < MAX_U64);
       credit--;
       const id = `c:${++childId}`;
       refusal = undefined;
@@ -412,7 +419,10 @@ async function drive(
           fields(r, "v", "id", "ok", "error");
           check(
             r.error === "permission_denied" || r.error === "unavailable" ||
-              ((port === "events_read" || port === "tools_call") && r.error === "limit_exceeded"),
+              ((port === "events_read" || port === "tools_call" || port === "state_read" ||
+                port === "state_append") && r.error === "limit_exceeded") ||
+              ((port === "state_read" || port === "state_append") && r.error === "conflict") ||
+              (port === "state_append" && r.error === "invalid_argument"),
           );
           refusal = Object.freeze(new PortRefusal(r.error));
           throw refusal;
@@ -527,6 +537,29 @@ async function drive(
           });
         },
       },
+      state: {
+        get(name) {
+          const key = token(name);
+          return request("state_read", "ctx.state.get", { key }, (v) => {
+            const r = fields(v, "invocation", "key", "seq", "value");
+            const seq = decimalU64(r.seq);
+            check(r.key === key && (seq !== 0n || r.value === null));
+            checkValue(r.value, 64 * 1024, 32);
+            return { seq, value: r.value };
+          });
+        },
+        append(name, expectedSeq, value) {
+          const key = token(name);
+          check(typeof expectedSeq === "bigint" && expectedSeq >= 0n && expectedSeq < MAX_U64);
+          const params = { key, expected_seq: expectedSeq.toString(), value: resultBody(value, 64 * 1024) };
+          return request("state_append", "ctx.state.append", params, (v) => {
+            const r = fields(v, "invocation", "key", "seq");
+            const seq = decimalU64(r.seq);
+            check(r.key === key && seq === expectedSeq + 1n);
+            return seq;
+          });
+        },
+      },
       models: {
         select(name) {
           const model = token(name);
@@ -579,9 +612,10 @@ async function drive(
     await writeFrame({ v: 3, id: req.id, ok: true, result: output });
   }
 }
+type PortFault = "permission_denied" | "unavailable" | "limit_exceeded" | "conflict" | "invalid_argument";
 class PortRefusal extends Error {
-  readonly code: "permission_denied" | "unavailable" | "limit_exceeded";
-  constructor(code: "permission_denied" | "unavailable" | "limit_exceeded") {
+  readonly code: PortFault;
+  constructor(code: PortFault) {
     super(code);
     this.code = code;
   }

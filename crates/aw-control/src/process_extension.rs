@@ -3,7 +3,10 @@
 //! ABI 2 remains separate. Decoding is not installation or dispatch; the
 //! selected host adapter owns connection lifetime, invocation scope and grants.
 
-use crate::{bounded_json::encoded_size, ValidationError};
+use crate::{
+    bounded_json::{encoded_bytes, encoded_size},
+    ValidationError,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, num::NonZeroU32};
@@ -22,6 +25,15 @@ const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 
 type Result<T> = std::result::Result<T, ValidationError>;
+
+/// Frame a JSONL value for either Process Extension ABI. Includes the newline
+/// in the byte budget; `FileTooLarge` distinguishes a limit from serialization
+/// failure. The caller still owns validation of the message shape.
+pub fn encode_frame(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut frame = encoded_bytes(value, MAX_FRAME_BYTES - 1)?;
+    frame.push(b'\n');
+    Ok(frame)
+}
 
 /// Bounded protocol label; not an authenticated identity or access token.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -409,6 +421,11 @@ fn decode_line<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Result<T> {
             "expected one bounded extension JSONL frame without its terminator",
         ));
     }
+    // A derived struct can also accept a positional array. ABI 3 frames
+    // are objects, regardless of the request or reply DTO's Serde behavior.
+    if line.trim_ascii_start().first() != Some(&b'{') {
+        return Err(ValidationError("expected an extension frame object"));
+    }
     serde_json::from_slice(line).map_err(|_| ValidationError("invalid extension frame"))
 }
 impl Request {
@@ -418,6 +435,11 @@ impl Request {
         Ok(r)
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_call()?;
+        encoded_size(self, MAX_FRAME_BYTES - 1).map(|_| ())
+    }
+
+    fn validate_call(&self) -> Result<()> {
         if self.v != ABI || !valid_id(&self.id, matches!(self.call, Call::Host(_))) {
             return Err(ValidationError(
                 "unsupported extension ABI or wrong peer request ID",
@@ -439,13 +461,22 @@ impl Request {
             Call::Child(c) => c.validate()?,
             Call::Host(HostCall::Describe { .. }) => (),
         }
-        encoded_size(self, MAX_FRAME_BYTES - 1).map(|_| ())
+        Ok(())
     }
 
     /// Validate the request once and borrow it for reply correlation.
     pub fn checked(&self) -> Result<CheckedRequest<'_>> {
         self.validate()?;
         Ok(CheckedRequest(self))
+    }
+
+    /// Encode a complete bounded JSONL request and retain its reply correlation.
+    /// The frame's byte limit includes the newline.
+    pub fn encode_checked(&self) -> Result<(CheckedRequest<'_>, Vec<u8>)> {
+        self.validate_call()?;
+        let frame = encode_frame(self)
+            .map_err(|_| ValidationError("JSON encoding exceeds its byte bound"))?;
+        Ok((CheckedRequest(self), frame))
     }
 }
 

@@ -7,7 +7,7 @@ use super::{
     agent_members::{model_name, ProcessAgentHook, ProcessAgentView, ProcessTool},
     callback::{prepare_callbacks, Callback, Package},
     definitions::InertKeys,
-    Error, Options, ProcessAction, ProcessDefinitions, Result, ScopedProcessInvocation,
+    Error, ProcessAction, ProcessDefinitions, ProcessLaunch, Result, ScopedProcessInvocation,
 };
 use aw_agent_core::{
     extension_registry::{
@@ -30,12 +30,12 @@ pub struct ProcessHandler(Callback);
 
 /// Install the entire Action-only offer in the caller's original registry. A
 /// mixed offer is inspectable but never partially installed by this operation.
-pub async fn install_process_actions(
+pub async fn install_process_actions<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: impl Into<ProcessLaunch<'a>>,
 ) -> Result<Vec<ActionHandle<ProcessAction>>> {
-    let (members, ()) = Offer::action_only(registry, expected_revision, options)
+    let (members, ()) = Offer::action_only(registry, expected_revision, launch.into())
         .await?
         .publish(
             Target::Install(registry, &[]),
@@ -47,10 +47,10 @@ pub async fn install_process_actions(
 
 /// Install one exact Handler-only offer. The host supplies its selector and durable
 /// delivery schema; neither is inferred from the child's requested ports or interface version.
-pub async fn install_process_handler(
+pub async fn install_process_handler<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: impl Into<ProcessLaunch<'a>>,
     selected: &DefinitionRef,
     selector: &EventPattern,
     delivery_schema: NonZeroU32,
@@ -61,7 +61,7 @@ pub async fn install_process_handler(
         delivery_schema,
     };
     Ok(
-        install_process_callbacks(registry, expected_revision, options, &[], selection)
+        install_process_callbacks(registry, expected_revision, launch, &[], selection)
             .await?
             .handler,
     )
@@ -82,15 +82,15 @@ pub struct InstalledProcessCallbacks {
 
 /// Publish the exact selected set: one Handler and zero or more pinned Actions,
 /// sharing one validated connection. Nothing is invoked or activated here.
-pub async fn install_process_callbacks(
+pub async fn install_process_callbacks<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: impl Into<ProcessLaunch<'a>>,
     actions: &[DefinitionRef],
     handler: SelectedProcessHandler<'_>,
 ) -> Result<InstalledProcessCallbacks> {
     let mut installed =
-        install_process_callback_set(registry, expected_revision, options, actions, &[handler])
+        install_process_callback_set(registry, expected_revision, launch, actions, &[handler])
             .await?;
     Ok(InstalledProcessCallbacks {
         actions: installed.actions,
@@ -111,17 +111,17 @@ pub struct InstalledProcessCallbackSet {
 /// Publish one nonempty, exactly selected Action/Handler offer in the original
 /// registry. An Action-only offer needs no Handler. Each selected Handler keeps
 /// its own selector and delivery schema; all callbacks share the Process.
-pub async fn install_process_callback_set(
+pub async fn install_process_callback_set<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: impl Into<ProcessLaunch<'a>>,
     actions: &[DefinitionRef],
     handlers: &[SelectedProcessHandler<'_>],
 ) -> Result<InstalledProcessCallbackSet> {
     Ok(install_process_members(
         registry,
         expected_revision,
-        options,
+        launch,
         SelectedProcessMembers {
             actions,
             handlers,
@@ -156,13 +156,13 @@ pub struct InstalledProcessMembers {
 
 /// Publish a whole pinned Tool/Hook/View/Action/Handler set in one root generation.
 /// No ToolPolicy grant, Agent binding, port release or durable activation.
-pub async fn install_process_members(
+pub async fn install_process_members<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: impl Into<ProcessLaunch<'a>>,
     selection: SelectedProcessMembers<'_>,
 ) -> Result<InstalledProcessMembers> {
-    install_process_offer(registry, expected_revision, options, selection, &[], |_| {
+    install_process_offer(registry, expected_revision, launch, selection, &[], |_| {
         Ok(())
     })
     .await
@@ -172,22 +172,28 @@ pub async fn install_process_members(
 /// Publish the entire offer in one root transaction. In addition to member
 /// pins, select exact Resource/Event/State/Setting/UI declarations. Supply
 /// each host type, owner or presentation slot exactly once in 'register'.
-pub async fn install_process_offer<T>(
+pub async fn install_process_offer<'a, T>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: impl Into<ProcessLaunch<'a>>,
     selection: SelectedProcessMembers<'_>,
     definitions: &[Declaration],
     register: impl FnOnce(&mut ProcessDefinitions<'_, '_>) -> Result<T>,
 ) -> Result<(InstalledProcessMembers, T)> {
     let handlers = selection.handlers;
-    select_offer(registry, expected_revision, options, selection, definitions)
-        .await?
-        .publish(
-            Target::Install(registry, handlers),
-            expected_revision,
-            register,
-        )
+    select_offer(
+        registry,
+        expected_revision,
+        launch.into(),
+        selection,
+        definitions,
+    )
+    .await?
+    .publish(
+        Target::Install(registry, handlers),
+        expected_revision,
+        register,
+    )
 }
 
 struct Offer<'a> {
@@ -200,12 +206,12 @@ impl Offer<'static> {
     async fn action_only(
         registry: &ExtensionRegistry,
         expected_revision: u64,
-        options: &Options,
+        launch: ProcessLaunch<'_>,
     ) -> Result<Self> {
         let (extension, callbacks) = prepare_callbacks(
             registry,
             expected_revision,
-            options,
+            launch,
             None,
             &[],
             |declarations| {
@@ -233,7 +239,7 @@ impl Offer<'static> {
 async fn select_offer<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,
-    options: &Options,
+    launch: ProcessLaunch<'_>,
     selection: SelectedProcessMembers<'a>,
     definitions: &[Declaration],
 ) -> Result<Offer<'a>> {
@@ -259,9 +265,8 @@ async fn select_offer<'a>(
     {
         return Err(Error::Limit("too many selected callbacks"));
     }
-    let combined;
-    let definitions = if inert.is_some() {
-        if retained.is_empty()
+    if inert.is_some()
+        && (retained.is_empty()
             || retained.iter().any(|d| d.definition.role.callable())
             || definitions.iter().any(|d| d.definition.role != Role::Ui)
             || (pins.is_empty()
@@ -269,27 +274,14 @@ async fn select_offer<'a>(
                 && agent_views.is_empty()
                 && actions.is_empty()
                 && handlers.is_empty()
-                && definitions.is_empty())
-        {
-            return Err(Error::Denied(
-                "expected inert definitions alongside executable members",
-            ));
-        }
-        if definitions.is_empty() {
-            retained
-        } else {
-            aw_control::bounded_json_size(
-                &(retained, definitions),
-                aw_control::process_extension::MAX_MANIFEST_BYTES,
-            )
-            .map_err(|_| Error::Limit("selected definitions exceed manifest bound"))?;
-            combined = [retained, definitions].concat();
-            &combined
-        }
-    } else {
-        definitions
-    };
-    super::definitions::validate_selection(definitions)?;
+                && definitions.is_empty()))
+    {
+        return Err(Error::Denied(
+            "expected inert definitions alongside executable members",
+        ));
+    }
+    let definitions = retained.iter().chain(definitions);
+    super::definitions::validate_selection(definitions.clone())?;
     let mut wanted = BTreeMap::new();
     let mut hook_ids = std::collections::BTreeSet::new();
     for (pin, role) in actions
@@ -301,7 +293,7 @@ async fn select_offer<'a>(
         .chain(handlers.iter().map(|h| (h.definition, Role::EventHandler)))
         .chain(
             definitions
-                .iter()
+                .clone()
                 .map(|d| (&d.definition, d.definition.role)),
         )
     {
@@ -333,7 +325,7 @@ async fn select_offer<'a>(
     let (extension, callbacks) = prepare_callbacks(
         registry,
         expected_revision,
-        options,
+        launch,
         Some(owner),
         definitions,
         |declarations| {
@@ -351,10 +343,7 @@ async fn select_offer<'a>(
     .await?;
 
     Ok(Offer {
-        extension: Package {
-            id: extension.id,
-            inert,
-        },
+        extension: Package { inert, ..extension },
         callbacks,
         epoch: tools
             .filter(|(_, pins)| !pins.is_empty())
@@ -399,10 +388,12 @@ impl Offer<'_> {
         register: impl FnOnce(&mut ProcessDefinitions<'_, '_>) -> Result<T>,
     ) -> Result<(InstalledProcessMembers, T)> {
         let Self {
-            extension: Package {
-                id: extension,
-                inert,
-            },
+            extension:
+                Package {
+                    id: extension,
+                    inert,
+                    ..
+                },
             callbacks,
             epoch,
         } = self;
@@ -630,7 +621,7 @@ mod tests {
             "result_schema": {"type":"string"},
             "requested_ports": [],
         }]});
-        let options = Options {
+        let options = crate::Options {
             abi: Some(3),
             processes: vec!["demo=/bin/sh".into()],
             pins: vec!["demo=v1".into()],
@@ -641,7 +632,7 @@ mod tests {
             ..Default::default()
         };
         let registry = ExtensionRegistry::new();
-        let offer = Offer::action_only(&registry, 0, &options).await?;
+        let offer = Offer::action_only(&registry, 0, (&options).into()).await?;
         let peer = offer.callbacks[0].client.clone();
         let result = offer.publish(Target::Install(&registry, &[]), 0, |_| {
             // Drop the real connection after staging the executable, but before CAS.

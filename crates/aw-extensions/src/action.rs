@@ -172,6 +172,40 @@ impl ProcessAction {
         self.invoke(call, input).await
     }
 
+    /// Release one existing typed State binding of this extension to a standalone
+    /// Action. The host separately authorizes disclosure and, if selected, CAS
+    /// appends. State is not a Vault. Reread the original key after a lost reply.
+    #[cfg(feature = "store-state")]
+    pub async fn invoke_with_state<
+        'a,
+        T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+    >(
+        &self,
+        ctx: ProcessInvocation<'a>,
+        input: Body,
+        state: &'a Arc<aw_store::AgentExtensionState<T>>,
+        allow_append: bool,
+    ) -> Result<std::result::Result<Body, Fault>> {
+        let ports = &self.0.declaration().requested_ports;
+        if ctx.setting.is_some()
+            || ctx.nested_calls == 0
+            || ports.is_empty()
+            || !ports
+                .iter()
+                .all(|port| matches!(port, Port::StateRead | Port::StateAppend))
+            || (!allow_append && !ports.contains(&Port::StateRead))
+        {
+            return Err(Error::Denied("State requires an isolated Action port"));
+        }
+        let mut call = ScopedProcessInvocation::from(ctx);
+        call.state = Some(super::state::StatePort::new(
+            self.0.definition().owner.as_str(),
+            state,
+            allow_append,
+        )?);
+        self.invoke(call, input).await
+    }
+
     /// Release only the host-approved public payload, as both Action input and
     /// the single permitted Event body. Inspect the Store, not the Action's return,
     /// to establish publication. Never use for a Turn or a delivery reaction.

@@ -106,7 +106,21 @@ impl ExtensionRegistrySnapshot {
     pub fn tool_spec<T>(&self, key: &ExtensionToolKey<T>) -> Result<&ToolSpec> {
         Ok(&key.entry(&self.version.value.authoring.tools)?.spec)
     }
+
+    /// Reject a known pin beyond this catalog before preparing a replacement.
+    /// This is not a reservation; the root update must check again.
+    pub fn require_tool_unbound<T>(&self, key: &ExtensionToolKey<T>) -> Result<()> {
+        require_catalog_pins(key.entry(&self.version.value.authoring.tools)?, 1)
+    }
 }
+
+fn require_catalog_pins(entry: &Arc<RegisteredTool>, expected: usize) -> Result<()> {
+    if Arc::strong_count(entry) != expected {
+        return Err(Error::Conflict("Tool registration still has live bindings"));
+    }
+    Ok(())
+}
+
 impl ExtensionUpdate<'_> {
     /// Replace an exact, idle Tool from the original catalog. Removal followed
     /// by re-addition would allow a retired source epoch to keep its grants.
@@ -135,9 +149,7 @@ impl ExtensionUpdate<'_> {
             // A previous edit may have copied the catalog. Only the base
             // and that private candidate may hold the original entry.
             let pins = if Arc::ptr_eq(base, tools) { 1 } else { 2 };
-            if Arc::strong_count(original) != pins {
-                return Err(Error::Conflict("Tool registration still has live bindings"));
-            }
+            require_catalog_pins(original, pins)?;
             let catalog = Arc::make_mut(tools);
             catalog.tools.remove(key.name());
             catalog

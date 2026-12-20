@@ -216,28 +216,33 @@ impl<'a> ToolRead<'a> {
             } if *allowed == view => inspection.selection(),
             _ => return fault_frame(id, Fault::PermissionDenied),
         };
-        if let Err(e) = selection.revalidate() {
-            return match e {
-                Error::Denied(_) => fault_frame(id, Fault::PermissionDenied),
-                _ => fault_frame(id, Fault::Unavailable),
+        let projected = (|| {
+            selection.revalidate()?;
+            let tools = match self {
+                Self::Registered { tools, .. } => tools.clone(),
+                Self::Native {
+                    inspection, tools, ..
+                } => selection
+                    .names()
+                    .zip(tools.iter())
+                    .filter(|(name, _)| match view {
+                        ToolView::Registered => true,
+                        ToolView::Callable => inspection.is_callable(name),
+                        ToolView::Visible => inspection.is_visible(name),
+                    })
+                    .map(|(_, pin)| pin.clone())
+                    .collect(),
             };
+            let frame = reply(id.clone(), call.invocation(), view, tools);
+            // Probes and framing run without holding the live registry's read lock.
+            selection.revalidate()?;
+            Ok(frame)
+        })();
+        match projected {
+            Ok(frame) => frame,
+            Err(Error::Denied(_)) => fault_frame(id, Fault::PermissionDenied),
+            Err(_) => fault_frame(id, Fault::Unavailable),
         }
-        let tools = match self {
-            Self::Registered { tools, .. } => tools.clone(),
-            Self::Native {
-                inspection, tools, ..
-            } => selection
-                .names()
-                .zip(tools.iter())
-                .filter(|(name, _)| match view {
-                    ToolView::Registered => true,
-                    ToolView::Callable => inspection.is_callable(name),
-                    ToolView::Visible => inspection.is_visible(name),
-                })
-                .map(|(_, pin)| pin.clone())
-                .collect(),
-        };
-        reply(id, call.invocation(), view, tools)
     }
 }
 

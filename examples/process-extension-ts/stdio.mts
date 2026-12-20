@@ -48,9 +48,8 @@ export function checkValue(value: unknown, bytes: number, maxDepth: number) {
 }
 
 /** Capture plain JSON once. Don't silently omit values, round IDs or emit a different toJSON result. */
-export function resultBody(value: unknown) {
+export function resultBody(value: unknown, limit = 128 * 1024) {
   const charge = valueBudget(32);
-  const limit = 128 * 1024;
   let remaining = limit;
   function string(s: string) {
     remaining -= Buffer.byteLength(s);

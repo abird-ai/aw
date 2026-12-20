@@ -13,6 +13,9 @@ use tokio::time::Instant;
 
 #[path = "actions/registered.rs"]
 mod registered;
+#[cfg(feature = "store-state")]
+#[path = "actions/state.rs"]
+mod state;
 
 #[cfg(feature = "native-ui")]
 #[tokio::test]
@@ -197,19 +200,30 @@ async fn typed_declarations_and_executable_members_share_one_publication(
         semantics: Token::new("total").unwrap(),
     });
     defs[4].result_schema = input(json!({"type":"string"}));
+    defs.reverse(); // Member identity, not describe order, selects validators.
     let mut registry = ExtensionRegistry::new();
-    let mut changed = defs.clone();
-    changed[3].state.as_mut().unwrap().schema_version = 3.try_into().unwrap();
-    assert!(install_process_offer(
-        &registry,
-        0,
-        &opts,
-        members(),
-        &changed,
-        |_| -> aw_agent_core::Result<()> { panic!("owner selection must precede staging") }
-    )
-    .await
-    .is_err());
+    let mut changed = defs[1..].to_vec();
+    changed[0].state.as_mut().unwrap().schema_version = 3.try_into().unwrap();
+    let wrong_inert = SelectedInertDefinitions::new(&changed, |_| {
+        panic!("selected contracts must match before staging")
+    });
+    assert!(matches!(
+        ProcessInstallation::install_with_status(
+            &registry,
+            0,
+            &opts,
+            SelectedProcessMembers {
+                inert: Some(wrong_inert),
+                ..members()
+            },
+            &defs[0],
+            Slot::LeftStatus,
+        )
+        .await,
+        Err(Error::Denied(
+            "Process declaration differs from host contract"
+        ))
+    ));
     assert!(
         install_process_offer(&registry, 0, &opts, members(), &defs, |stage| {
             stage.event_type::<Greeted>("greeted")
@@ -218,7 +232,6 @@ async fn typed_declarations_and_executable_members_share_one_publication(
         .is_err()
     );
     assert_eq!(registry.revision()?, 0);
-    defs.reverse(); // Member identity, not describe order, selects validators.
     let owner = Arc::new(std::sync::atomic::AtomicU64::new(7));
     let mut keys = None;
     let inert = SelectedInertDefinitions::new(&defs[1..], |stage| {
@@ -378,8 +391,22 @@ impl aw_agent_core::Provider for NoInference {
 }
 
 fn options(other: &str) -> Options {
+    fixture_options(
+        other,
+        &[
+            "settings_get",
+            "models_select",
+            "models_read",
+            "tools_inspect",
+            "tools_set_visible",
+            "ui",
+        ],
+    )
+}
+
+fn fixture_options(other: &str, ports: &[&str]) -> Options {
     let decl = |role, id, ports: &[&str]| json!({"definition":{"owner":"demo","role":role,"id":id,"revision":"r1","contract_version":1},"input_schema":{"type":"string"},"result_schema":{"type":"string"},"requested_ports":ports});
-    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", &["settings_get", "models_select", "models_read", "tools_inspect", "tools_set_visible", "ui"]), decl(other,"plain",&[])]});
+    let manifest = json!({"name":"demo","revision":"v1","definitions":[decl("action", "read", ports), decl(other,"plain",&[])]});
     Options {
         abi: Some(3),
         processes: vec!["demo=/bin/sh".into()],
@@ -610,12 +637,117 @@ async fn installation_is_atomic_and_settings_are_released_for_one_selected_actio
     assert!(!actions[1].is_available());
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
 #[tokio::test]
-async fn exact_action_only_selection_compares_every_member_before_publication() {
+#[ignore = "requires AW_TEST_BWRAP, AW_TEST_BASH, AW_TEST_RUNTIME_DIRS and Linux namespaces"]
+async fn sandboxed_offer_keeps_the_package_and_ports_separate_across_restart(
+) -> aw_agent_core::Result<()> {
+    use aw_extensions::{
+        inspect_definitions, ProcessInstallation, SandboxedExtension, SelectedProcessMembers,
+    };
+    use aw_tools::{sandbox::SandboxPolicy, sandbox_linux::RuntimeDirectory};
+    use std::{env, fs, net::TcpListener, path::Path};
+
+    let launcher = fs::canonicalize(env::var_os("AW_TEST_BWRAP").unwrap()).unwrap();
+    let bash = fs::canonicalize(env::var_os("AW_TEST_BASH").unwrap()).unwrap();
+    let dirs = env::split_paths(&env::var_os("AW_TEST_RUNTIME_DIRS").unwrap()).collect::<Vec<_>>();
+    let runtime = dirs
+        .iter()
+        .map(|dir| RuntimeDirectory {
+            source: dir,
+            destination: dir,
+        })
+        .collect::<Vec<_>>();
+    let package = SandboxPolicy {
+        root: Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests")),
+        network: false,
+        writable_roots: &[],
+        allow_root_write: false,
+    };
+    let networked = SandboxPolicy {
+        network: true,
+        ..package
+    }
+    .validate()
+    .unwrap();
+    assert!(
+        SandboxedExtension::prepare("demo", "v1", &launcher, &networked, &runtime, &bash, &[])
+            .is_err()
+    );
+    let trusted = options("action");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let probe = r#"set -eu
+        [[ $PWD == /workspace && ! -v AW_TEST_BWRAP && ! -e $2 && ! -w action_peer.sh ]]
+        if (: >"/dev/tcp/127.0.0.1/$3") 2>/dev/null; then exit 1; fi
+        set -C; : > /tmp/first-launch
+        source ./action_peer.sh "$1"
+    "#;
+    let peer = SandboxedExtension::prepare(
+        "demo",
+        "v1",
+        &launcher,
+        &package.validate().unwrap(),
+        &runtime,
+        &bash,
+        &[
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            probe.into(),
+            "probe".into(),
+            trusted.child_args[1].strip_prefix("demo=").unwrap().into(),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
+            listener.local_addr().unwrap().port().to_string().into(),
+        ],
+    )?;
+    let mut registry = ExtensionRegistry::new();
+    let offer = inspect_definitions(&peer).await?.pop().unwrap();
+    let pins = action_pins();
+    assert_eq!(offer.definitions.len(), pins.len());
+    let original = ProcessInstallation::install(
+        &registry,
+        0,
+        &peer,
+        SelectedProcessMembers {
+            actions: &pins,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let cancel = CancellationToken::new();
+    let read = registry
+        .snapshot()?
+        .action(&original.members().callbacks.actions[0])?;
+    assert!(matches!(
+        read.run(ctx(&cancel, None), input("read")).await?,
+        Err(Fault::PermissionDenied)
+    ));
+    assert!(read
+        .run(ctx(&cancel, None), input("exit-without-reply"))
+        .await
+        .is_err());
+    drop(read);
+    assert!(original.retired()?);
+    assert!(matches!(
+        original.restart(&mut registry, 1, &trusted, None).await,
+        Err(Error::Denied(_))
+    ));
+    let fresh = original.restart(&mut registry, 1, &peer, None).await?;
+    let read = registry
+        .snapshot()?
+        .action(&fresh.members().callbacks.actions[0])?;
+    assert_eq!(
+        read.run(ctx(&cancel, Some(&tone())), input("read"))
+            .await?
+            .unwrap()
+            .get(),
+        "brief"
+    );
+    Ok(())
+}
+
+fn action_pins() -> [aw_control::process_extension::DefinitionRef; 2] {
     use aw_control::process_extension::{DefinitionRef, Role};
-    use aw_extensions::install_process_callback_set;
-    let registry = ExtensionRegistry::new();
-    let opts = options("action");
     let pin = |id| DefinitionRef {
         owner: Token::new("demo").unwrap(),
         role: Role::Action,
@@ -623,7 +755,16 @@ async fn exact_action_only_selection_compares_every_member_before_publication() 
         revision: Token::new("r1").unwrap(),
         contract_version: 1.try_into().unwrap(),
     };
-    let pins = [pin("plain"), pin("read")]; // reverse of the peer's offer
+    [pin("plain"), pin("read")] // reverse of the peer's offer
+}
+
+#[tokio::test]
+async fn exact_action_only_selection_compares_every_member_before_publication() {
+    use aw_control::process_extension::DefinitionRef;
+    use aw_extensions::install_process_callback_set;
+    let registry = ExtensionRegistry::new();
+    let opts = options("action");
+    let pins = action_pins();
     let install = |pins| install_process_callback_set(&registry, 0, &opts, pins, &[]);
     assert!(matches!(install(&[]).await, Err(Error::Denied(_))));
     let mut invalid = opts.clone();
@@ -730,19 +871,54 @@ async fn duplicate_nested_calls_excess_credit_and_invalid_result_retire_only_the
         Err(Error::Protocol("callback result fails host decoding"))
     ));
     assert!(!mismatch[1].is_available());
-    for (mode, limit) in [
-        ("duplicate", false),
-        ("over-budget", true),
-        ("bad-result", false),
-    ] {
+
+    struct CancelAndRefuse;
+    thread_local! {
+        static DECODER_CANCEL: std::cell::Cell<Option<CancellationToken>> =
+            const { std::cell::Cell::new(None) };
+    }
+    impl<'de> serde::Deserialize<'de> for CancelAndRefuse {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            let _: String = serde::Deserialize::deserialize(de)?;
+            DECODER_CANCEL.take().unwrap().cancel();
+            Err(serde::de::Error::custom("fixture decoder refusal"))
+        }
+    }
+    let cancelled = actions().await;
+    let cancel = CancellationToken::new();
+    DECODER_CANCEL.set(Some(cancel.clone()));
+    assert!(matches!(
+        cancelled[0]
+            .invoke_typed::<CancelAndRefuse>(
+                ctx(&cancel, Some(&released)),
+                input("read"),
+                &input(json!({"type":"string"})),
+            )
+            .await,
+        Err(Error::Cancelled)
+    ));
+    assert!(cancel.is_cancelled());
+    assert!(!cancelled[1].is_available());
+
+    for mode in ["duplicate", "over-budget", "bad-result"] {
         let actions = actions().await;
         let cancel = CancellationToken::new();
         let tone = tone();
-        let outcome = actions[0].run(ctx(&cancel, Some(&tone)), input(mode)).await;
-        assert!(if limit {
-            matches!(outcome, Err(Error::Limit(_)))
-        } else {
-            matches!(outcome, Err(Error::Protocol(_)))
+        // An undeclared port still consumes the one nested request credit.
+        let action = &actions[usize::from(mode == "over-budget")];
+        let outcome = action.run(ctx(&cancel, Some(&tone)), input(mode)).await;
+        assert!(match mode {
+            "duplicate" => matches!(
+                outcome,
+                Err(Error::Protocol(
+                    "stale callback scope or duplicate nested request"
+                ))
+            ),
+            "over-budget" => matches!(outcome, Err(Error::Limit(_))),
+            _ => matches!(
+                outcome,
+                Err(Error::Protocol("callback result fails selected schema"))
+            ),
         });
         assert!(!actions[1].is_available());
     }

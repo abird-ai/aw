@@ -368,6 +368,29 @@ if (process.argv[2] === "plain-child") {
     }
   });
 
+  test("State append preserves a wide CAS sequence and rejects a mismatched reply", () => {
+    const child = [fileURLToPath(new URL("counter.mts", import.meta.url))];
+    const wire = (value) => JSON.stringify({ v: 3, ...value }) + "\n";
+    const seq = "9007199254740993";
+    const calls = wire({ id: "h:1", method: "describe", params: { extension: "counter" } }) +
+      wire({ id: "h:2", method: "invoke", params: {
+        definition: { owner: "counter", role: "action", id: "count", revision: "v1", contract_version: 1 },
+        invocation: "scope", budget: { remaining_ms: 2000, depth: 0, nested_calls: 1 },
+        input: { seq, count: 8 },
+      } });
+    const append = { v: 3, id: "c:1", method: "ctx.state.append", params: {
+      invocation: "scope", key: "count", expected_seq: seq, value: 8,
+    } };
+    for (const [echo, outcome] of [
+      ["9007199254740994", { ok: true, result: "9007199254740994" }],
+      [seq, { ok: false, error: "unknown_outcome" }],
+    ]) {
+      const { replies } = run(calls + wire({ id: "c:1", ok: true,
+        result: { invocation: "scope", key: "count", seq: echo } }), child);
+      assert.deepEqual(replies.slice(1), [append, { v: 3, id: "h:2", ...outcome }]);
+    }
+  });
+
   test("typed Event reader captures the pin and refuses a partial or pending page", async () => {
     const pin = { owner: "meter", role: "event", id: "count", revision: "r1", contract_version: 1 };
     const reader = defineEventReader(pin, ({ n }) => {

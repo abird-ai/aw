@@ -2,7 +2,7 @@
 //! releases, in-flight inputs, bindings or durable activation are retained.
 use super::{
     prepare_callbacks, select_offer, Error, ExtensionRegistry, InstalledProcessMembers, Offer,
-    Options, Result, SelectedProcessMembers, Target,
+    ProcessLaunch, Result, SelectedProcessMembers, Target,
 };
 use crate::Client;
 #[cfg(feature = "native-ui")]
@@ -21,20 +21,22 @@ pub struct ProcessInstallation {
     #[cfg(feature = "native-ui")]
     status: Option<StatusKey<crate::ProcessStatus>>,
     client: Weak<Client>,
-    declarations: Arc<[Declaration]>,
+    declarations: Box<[Arc<Declaration>]>,
     epoch: Option<NonZeroU64>,
+    sandboxed: bool,
 }
 
 impl ProcessInstallation {
     /// Like `install_process_members`, retaining an immutable restart selection.
-    pub async fn install(
+    pub async fn install<'a>(
         registry: &ExtensionRegistry,
         expected_revision: u64,
-        options: &Options,
+        launch: impl Into<ProcessLaunch<'a>>,
         selection: SelectedProcessMembers<'_>,
     ) -> Result<Self> {
         let handlers = selection.handlers;
-        let offer = select_offer(registry, expected_revision, options, selection, &[]).await?;
+        let offer =
+            select_offer(registry, expected_revision, launch.into(), selection, &[]).await?;
         Self::publish(
             offer,
             Target::Install(registry, handlers),
@@ -47,10 +49,10 @@ impl ProcessInstallation {
     /// Select one exact UI declaration and host status slot alongside any
     /// executable siblings. No other host-bound definitions or Action bindings.
     #[cfg(feature = "native-ui")]
-    pub async fn install_with_status(
+    pub async fn install_with_status<'a>(
         registry: &ExtensionRegistry,
         expected_revision: u64,
-        options: &Options,
+        launch: impl Into<ProcessLaunch<'a>>,
         selection: SelectedProcessMembers<'_>,
         status: &Declaration,
         slot: Slot,
@@ -62,7 +64,7 @@ impl ProcessInstallation {
         let offer = select_offer(
             registry,
             expected_revision,
-            options,
+            launch.into(),
             selection,
             std::slice::from_ref(status),
         )
@@ -81,16 +83,16 @@ impl ProcessInstallation {
         expected_revision: u64,
         #[cfg(feature = "native-ui")] status: Option<(&str, Slot)>,
     ) -> Result<Self> {
-        let declarations = match &target {
-            Target::Install(..) => offer
-                .callbacks
-                .iter()
-                .map(|c| c.declaration().clone())
-                .collect(),
-            Target::Restart(_, previous) => previous.declarations.clone(),
-        };
+        // Describe already checked the exact contract. Retain declarations
+        // without copying their schemas or holding a callback or Process.
+        let declarations = offer
+            .callbacks
+            .iter()
+            .map(|c| c.retain_declaration())
+            .collect();
         let client = Arc::downgrade(&offer.callbacks[0].client);
         let epoch = offer.epoch;
+        let sandboxed = offer.extension.sandboxed;
         #[cfg(feature = "native-ui")]
         let (members, status) = offer.publish(target, expected_revision, |stage| {
             status.map(|(id, slot)| stage.status(id, slot)).transpose()
@@ -104,6 +106,7 @@ impl ProcessInstallation {
             client,
             declarations,
             epoch,
+            sandboxed,
         })
     }
 
@@ -149,9 +152,6 @@ impl ProcessInstallation {
         if let Some(status) = self.status() {
             snapshot.require_ui(status.key())?;
         }
-        for key in &self.members.tools {
-            snapshot.tool_spec(key)?;
-        }
         for key in &self.members.hooks {
             snapshot.hook_descriptor(key)?;
         }
@@ -170,28 +170,38 @@ impl ProcessInstallation {
         if !self.retired()? {
             return Err(Error::Conflict("selected callback process has not retired"));
         }
+        for key in &self.members.tools {
+            snapshot.require_tool_unbound(key)?;
+        }
         Ok(())
     }
 
     /// After inspecting uncertain effects and suspending attached Handlers,
     /// explicitly select a pinned peer. Require the original declarations in
     /// any order, and a strictly newer host epoch iff there are Tools. Release
-    /// native pins first. Success neither replays work nor grants or reattaches.
-    pub async fn restart(
+    /// native pins first. A sandboxed peer cannot restart on the trusted host.
+    /// Success neither replays work nor grants or reattaches.
+    pub async fn restart<'a>(
         &self,
         registry: &mut ExtensionRegistry,
         expected_revision: u64,
-        options: &Options,
+        launch: impl Into<ProcessLaunch<'a>>,
         epoch: Option<NonZeroU64>,
     ) -> Result<Self> {
+        let launch = launch.into();
+        if self.sandboxed && !launch.sandboxed() {
+            return Err(Error::Denied(
+                "cannot restart a sandboxed extension on the host",
+            ));
+        }
         self.preflight(registry, expected_revision, epoch)?;
         let owner = &self.declarations[0].definition.owner;
         let (extension, callbacks) = prepare_callbacks(
             registry,
             expected_revision,
-            options,
+            launch,
             Some(owner),
-            &self.declarations,
+            self.declarations.iter().map(Arc::as_ref),
             |declarations| {
                 // Describe already matched every original declaration.
                 if declarations.len() != self.declarations.len() {

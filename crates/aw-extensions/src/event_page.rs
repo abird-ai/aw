@@ -2,7 +2,10 @@
 use super::{
     callback::fault_frame, discovery, Error, ProcessInvocation, Result, ScopedProcessInvocation,
 };
-use aw_agent_core::{EventKey, EventTypeRegistry, EventTypeRegistryReader, PrincipalId};
+use aw_agent_core::{
+    cancellation::blocking::{self, Window},
+    EventKey, EventTypeRegistry, EventTypeRegistryReader, PrincipalId,
+};
 use aw_control::{
     events::EventCheckpoint,
     process_extension::{
@@ -119,7 +122,7 @@ impl ReleasedEventPage {
             return Err(Error::Limit("invalid released Event page limit"));
         }
         let reader = registry.reader()?;
-        reader.revalidate(key)?;
+        reader.check_registered(key)?;
         let definition = event_pin(key)?;
         let access = store.authorize_agent_access_ref(
             actor,
@@ -154,43 +157,53 @@ impl ReleasedEventPage {
         limit: u16,
         ctx: &ProcessInvocation<'_>,
     ) -> Result<Vec<u8>> {
-        let deadline = ctx.deadline;
-        let cancel = ctx.cancellation.clone();
-        // A cancelled worker can finish only a read. No cursor write, Process I/O or callback in it.
-        tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout);
-            }
-            match self.read(invocation, limit) {
-                Ok(result) => discovery::frame(&Reply {
-                    v: wire::ABI,
-                    id,
-                    ok: true,
-                    result: Some(result),
-                    error: None,
-                }),
-                Err(Error::Denied(_)) => fault_frame(id, Fault::PermissionDenied),
-                Err(Error::Limit(_)) => fault_frame(id, Fault::LimitExceeded),
-                Err(_) => fault_frame(id, Fault::Unavailable),
-            }
-        })
+        // Only a read and local framing. No cursor write, Process I/O or callback.
+        blocking::run(
+            ctx.deadline,
+            ctx.cancellation,
+            Error::Unavailable("Event page worker unavailable"),
+            move |window| {
+                let result = self.read_projected(invocation, limit, window, |result| {
+                    discovery::frame(&Reply {
+                        v: wire::ABI,
+                        id: id.clone(),
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    })
+                });
+                window.check()?;
+                match result {
+                    Ok(frame) => frame,
+                    Err(Error::Denied(_)) => fault_frame(id, Fault::PermissionDenied),
+                    Err(Error::Limit(_)) => fault_frame(id, Fault::LimitExceeded),
+                    Err(_) => fault_frame(id, Fault::Unavailable),
+                }
+            },
+        )
         .await
-        .map_err(|_| Error::Unavailable("Event page worker unavailable"))?
     }
 
-    fn read(&self, invocation: Token, limit: u16) -> Result<Body> {
+    fn read_projected<R>(
+        &self,
+        invocation: Token,
+        limit: u16,
+        window: Window<'_>,
+        project: impl FnOnce(Body) -> R,
+    ) -> Result<R> {
         let store = self
             .store
             .upgrade()
             .ok_or(Error::Unavailable("original Event page Store closed"))?;
         self.require_access(&store)?;
-        let result = self.read_body(&store, invocation, limit);
-        // In particular, do not release a row-count/size refusal under a later regrant.
+        window.check()?;
+        let body = self.read_body(&store, invocation, limit);
+        window.check()?;
+        let result = body.map(project);
+        // Neither the finished reply nor a row-count/size refusal belongs
+        // to a later grant or Event registration.
         self.require_access(&store)?;
-        self.reader.revalidate(&self.key)?;
+        self.reader.check_registered(&self.key)?;
         result
     }
 

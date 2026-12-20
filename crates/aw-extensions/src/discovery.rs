@@ -1,8 +1,11 @@
 //! One-shot ABI 3 discovery. No registry, callback or invocation scope.
 
-use super::{compile_schema, encode_frame, Error, Io, Options, Result, Spec, HANDSHAKE_TIMEOUT};
+use super::{
+    compile_schema, encode_frame, launch::DefinitionSpec, Error, Io, ProcessLaunch, Result,
+    HANDSHAKE_TIMEOUT,
+};
 use aw_control::process_extension::{
-    self as wire, Answer, Call, Declaration, HostCall, Manifest, Reply, Request, Token,
+    self as wire, Answer, Call, Declaration, HostCall, Manifest, Request, Token,
 };
 use tokio::time::{timeout_at, Instant};
 
@@ -10,24 +13,16 @@ pub const DEFINITION_ABI: u32 = wire::ABI as u32;
 
 /// Inspect every explicitly selected ABI 3 child. Returns only checked offers;
 /// discovery never installs a definition or authorizes a requested port.
-pub async fn inspect_definitions(options: &Options) -> Result<Vec<Manifest>> {
-    let specs = definition_specs(options)?;
+pub async fn inspect_definitions<'a>(
+    launch: impl Into<ProcessLaunch<'a>>,
+) -> Result<Vec<Manifest>> {
+    let specs = launch.into().specs()?;
     let mut offers = Vec::with_capacity(specs.len());
     for spec in specs {
-        let (_, manifest) = describe(&spec, &[], |_| Ok(()), |_, _| ()).await?;
+        let (_, manifest) = describe(spec, &[], |_| Ok(()), |_, _| ()).await?;
         offers.push(manifest);
     }
     Ok(offers)
-}
-
-pub(super) fn definition_specs(options: &Options) -> Result<Vec<Spec>> {
-    let (specs, tools, hooks) = options.parsed_for(DEFINITION_ABI)?;
-    if !tools.is_empty() || !hooks.is_empty() {
-        return Err(Error::Denied(
-            "extension discovery cannot grant tools or hooks",
-        ));
-    }
-    Ok(specs)
 }
 
 pub(super) fn frame<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -41,9 +36,9 @@ fn compile(decl: &Declaration) -> Result<(jsonschema::Validator, jsonschema::Val
     ))
 }
 
-pub(super) async fn describe(
-    spec: &Spec,
-    selected: &[Declaration],
+pub(super) async fn describe<'a>(
+    spec: DefinitionSpec,
+    selected: impl IntoIterator<Item = &'a Declaration>,
     check_offer: impl FnOnce(&[Declaration]) -> Result<()>,
     mut checked: impl FnMut(jsonschema::Validator, jsonschema::Validator),
 ) -> Result<(Io, Manifest)> {
@@ -51,15 +46,18 @@ pub(super) async fn describe(
         v: wire::ABI,
         id: Token::new("h:1").expect("constant host request ID"),
         call: Call::Host(HostCall::Describe {
-            extension: Token::new(spec.id.as_str())
+            extension: Token::new(spec.id)
                 .map_err(|_| Error::Denied("invalid selected extension ID"))?,
         }),
     };
-    let bytes = frame(&request)?;
+    let (request, bytes) = request
+        .encode_checked()
+        .map_err(|_| Error::Limit("cannot encode bounded extension frame"))?;
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     // A host-supplied contract can be rejected before starting any code.
     // Keep validators only for an exact echo, irrespective of offer order.
     let mut prepared = std::collections::BTreeMap::new();
+    let selected: Vec<_> = selected.into_iter().collect();
     if !selected.is_empty() {
         aw_control::bounded_json_size(&selected, wire::MAX_MANIFEST_BYTES)
             .map_err(|_| Error::Limit("selected definitions exceed manifest bound"))?;
@@ -72,14 +70,16 @@ pub(super) async fn describe(
             return Err(Error::Timeout);
         }
     }
-    let mut io = Io::spawn(spec, deadline).await?;
-    let frame = timeout_at(deadline, io.exchange(&bytes, deadline))
+    let mut io = Io::spawn(spec.command, deadline).await?;
+    let mut frame = Vec::new();
+    timeout_at(deadline, io.exchange_into(&bytes, deadline, &mut frame))
         .await
         .map_err(|_| Error::Timeout)??;
     if !io.reader.buffer().is_empty() {
         return Err(Error::Protocol("unsolicited extension output"));
     }
-    let Answer::Manifest(manifest) = Reply::decode_for(&request, &frame)
+    let Answer::Manifest(manifest) = request
+        .decode_reply(&frame)
         .map_err(|_| Error::Protocol("invalid ABI 3 describe reply"))?
     else {
         return Err(Error::Denied(
@@ -131,6 +131,7 @@ pub(super) async fn describe(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::Options;
     use serde_json::{json, Value};
 
     #[tokio::test]
@@ -155,6 +156,11 @@ mod tests {
         let selected = options(&frame);
         let offers = inspect_definitions(&selected).await.unwrap();
         assert_eq!(offers[0].definitions[0].definition.id.as_str(), "brief.v1");
+        let positional = json!([3, "h:1", true, &frame["result"]]);
+        assert!(matches!(
+            inspect_definitions(&options(&positional)).await,
+            Err(Error::Protocol("invalid ABI 3 describe reply"))
+        ));
         assert!(
             selected.parsed().is_err(),
             "not eligible for ABI 2 attachment"

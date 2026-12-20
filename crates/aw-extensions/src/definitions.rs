@@ -19,7 +19,9 @@ use aw_agent_core::extension_registry::authoring::{
 };
 
 /// Native restrictions beyond the discovery wire contract.
-pub(super) fn validate_selection(definitions: &[Declaration]) -> Result<()> {
+pub(super) fn validate_selection<'a>(
+    definitions: impl IntoIterator<Item = &'a Declaration>,
+) -> Result<()> {
     #[cfg(feature = "native-ui")]
     let (mut settings, mut status) = (0, false);
     for def in definitions {

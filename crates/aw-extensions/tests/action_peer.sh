@@ -21,11 +21,35 @@ while IFS= read -r root; do
         *'"input":"stale"'*) scope=$previous;;
         *'"input":"other"'*) key=private;;
         *'"input":"unknown"'*) printf '{"v":3,"id":"%s","ok":false,"error":"unknown_outcome"}\n' "$host"; continue;;
-        *'"input":"bad-result"'*) printf '{"v":3,"id":"%s","ok":true,"result":99}\n' "$host"; continue;;
     esac
     previous=$scope
     ask() { printf '{"v":3,"id":"%s","method":"ctx.settings.get","params":{"invocation":"%s","key":"%s"}}\n' "$reqid" "$scope" "$key"; }
     case $root in
+        *'"input":"state-'*)
+            method=get key=count seq=0 value=8
+            case $root in
+                *'"input":"state-other"'*) key=private;;
+                *'"input":"state-lost"'*) method=append; seq=1; value=9;;
+                *'"input":"state-invalid"'*) method=append; value='"not-a-counter"';;
+                *'"input":"state-append"'*) method=append;;
+            esac
+            if [ "$method" = append ]; then
+                printf '{"v":3,"id":"c:1","method":"ctx.state.append","params":{"invocation":"%s","key":"%s","value":%s,"expected_seq":"%s"}}\n' "$scope" "$key" "$value" "$seq"
+            else
+                printf '{"v":3,"id":"c:1","method":"ctx.state.get","params":{"invocation":"%s","key":"%s"}}\n' "$scope" "$key"
+            fi
+            IFS= read -r reply || exit 1
+            case "$root:$reply" in *'"input":"state-lost"'*'"seq":"2"'*) exit 0;; esac
+            case "$reply" in
+                *'"ok":false,"error":"permission_denied"'*) result=denied;;
+                *'"ok":false,"error":"conflict"'*) result=conflict;;
+                *'"ok":false,"error":"invalid_argument"'*) result=invalid;;
+                *'"ok":true'*'"key":"count","seq":"0","value":null'*) result=absent;;
+                *'"ok":true'*'"key":"count","seq":"1","value":8'*) result=present;;
+                *'"ok":true'*'"key":"count","seq":"1"}'*) result=appended;;
+                *) exit 1;;
+            esac
+            printf '{"v":3,"id":"%s","ok":true,"result":"%s"}\n' "$host" "$result"; continue;;
         *'"input":"review"'*)
             model=hidden
             for reqid in c:1 c:2; do
@@ -81,7 +105,12 @@ while IFS= read -r root; do
             printf '{"v":3,"id":"c:2","method":"ctx.tools.registered","params":{"invocation":"%s"}}\n' "$scope"
             IFS= read -r ignored; exit 1;;
         *'"input":"duplicate"'*) ask; IFS= read -r ignored; exit 1;;
-        *'"input":"over-budget"'*) reqid=c:2; ask; IFS= read -r ignored; exit 1;;
+        *'"input":"over-budget"'*)
+            case $reply in *'"id":"c:1","ok":false,"error":"permission_denied"'*) :;; *) exit 1;; esac
+            reqid=c:2; ask; IFS= read -r ignored; exit 1;;
+        *'"input":"bad-result"'*)
+            case $reply in *'"id":"c:1","ok":true'*) :;; *) exit 1;; esac
+            printf '{"v":3,"id":"%s","ok":true,"result":99}\n' "$host"; continue;;
     esac
     case $reply in
         *'"id":"c:1","ok":true'*'"invocation":"'"$scope"'","key":"tone","value":"brief"'*)
