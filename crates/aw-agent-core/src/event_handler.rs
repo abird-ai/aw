@@ -31,18 +31,31 @@ pub struct EventHandlerDescriptor {
     pub registration_revision: u64,
 }
 
+type HandlerIndex = Arc<(String, String)>;
+
+/// Exact registration identity without an implementation or publisher pin.
+#[derive(Debug)]
+struct HandlerRegistration {
+    index: HandlerIndex,
+    descriptor: EventHandlerDescriptor,
+    component: Option<ComponentVersion>,
+}
+
 #[derive(Debug)]
 pub struct EventHandlerKey<H> {
-    descriptor: EventHandlerDescriptor,
-    identity: Arc<Option<ComponentVersion>>,
+    registration: Arc<HandlerRegistration>,
+    // Keep the scalar accessors const.
+    schema_version: u32,
+    registration_revision: u64,
     implementation: PhantomData<fn() -> H>,
 }
 
 impl<H> Clone for EventHandlerKey<H> {
     fn clone(&self) -> Self {
         Self {
-            descriptor: self.descriptor.clone(),
-            identity: self.identity.clone(),
+            registration: self.registration.clone(),
+            schema_version: self.schema_version,
+            registration_revision: self.registration_revision,
             implementation: PhantomData,
         }
     }
@@ -50,54 +63,53 @@ impl<H> Clone for EventHandlerKey<H> {
 
 impl<H> PartialEq for EventHandlerKey<H> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.identity, &other.identity) && self.descriptor == other.descriptor
+        Arc::ptr_eq(&self.registration, &other.registration)
     }
 }
 impl<H> Eq for EventHandlerKey<H> {}
 
 impl<H> EventHandlerKey<H> {
     pub fn extension(&self) -> &str {
-        &self.descriptor.extension
+        &self.registration.descriptor.extension
     }
 
     pub fn id(&self) -> &str {
-        &self.descriptor.id
+        &self.registration.descriptor.id
     }
 
     pub fn pattern(&self) -> &str {
-        &self.descriptor.pattern
+        &self.registration.descriptor.pattern
     }
 
     pub const fn schema_version(&self) -> u32 {
-        self.descriptor.schema_version
+        self.schema_version
     }
 
     /// Stable native implementation, if supplied at registration.
     pub fn component_version(&self) -> Option<&ComponentVersion> {
-        self.identity.as_ref().as_ref()
+        self.registration.component.as_ref()
     }
 
     pub const fn registration_revision(&self) -> u64 {
-        self.descriptor.registration_revision
+        self.registration_revision
     }
 
     pub fn descriptor(&self) -> EventHandlerDescriptor {
-        self.descriptor.clone()
+        self.registration.descriptor.clone()
     }
 }
 
 #[derive(Clone)]
 struct EventHandlerEntry {
-    descriptor: EventHandlerDescriptor,
+    registration: Arc<HandlerRegistration>,
     type_id: TypeId,
-    identity: Arc<Option<ComponentVersion>>,
     implementation: Arc<dyn Any + Send + Sync>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct EventHandlerSnapshot {
     pub(crate) revision: u64,
-    entries: BTreeMap<(String, String), EventHandlerEntry>,
+    entries: BTreeMap<HandlerIndex, EventHandlerEntry>,
 }
 
 fn validate_pattern(value: &str) -> Result<()> {
@@ -117,12 +129,15 @@ pub(crate) fn validate_snapshot(snapshot: &EventHandlerSnapshot) -> Result<()> {
     if snapshot.entries.len() > MAX_EVENT_HANDLERS {
         return Err(Error::Limit("too many registered EventHandlers"));
     }
-    for ((extension, id), entry) in &snapshot.entries {
-        if &entry.descriptor.extension != extension
-            || &entry.descriptor.id != id
-            || entry.descriptor.schema_version == 0
-            || entry.descriptor.registration_revision == 0
-            || entry.descriptor.registration_revision > snapshot.revision
+    for (index, entry) in &snapshot.entries {
+        let (extension, id) = index.as_ref();
+        let descriptor = &entry.registration.descriptor;
+        if !Arc::ptr_eq(index, &entry.registration.index)
+            || &descriptor.extension != extension
+            || &descriptor.id != id
+            || descriptor.schema_version == 0
+            || descriptor.registration_revision == 0
+            || descriptor.registration_revision > snapshot.revision
         {
             return Err(Error::Config(
                 "invalid EventHandler registry snapshot".into(),
@@ -130,7 +145,7 @@ pub(crate) fn validate_snapshot(snapshot: &EventHandlerSnapshot) -> Result<()> {
         }
         registry::validate_extension_id(extension)?;
         registry::validate_local_id(id)?;
-        validate_pattern(&entry.descriptor.pattern)?;
+        validate_pattern(&descriptor.pattern)?;
     }
     Ok(())
 }
@@ -184,49 +199,50 @@ pub(crate) fn register_with_schema_in<H: Send + Sync + 'static>(
             "EventHandler schema version must be positive".into(),
         ));
     }
-    let extension = extension.to_owned();
-    let id = id.to_owned();
-    let pattern = pattern.to_owned();
-    if snapshot
-        .entries
-        .contains_key(&(extension.clone(), id.clone()))
-    {
+    let index = Arc::new((extension.to_owned(), id.to_owned()));
+    if snapshot.entries.contains_key(&index) {
         return Err(Error::Conflict("EventHandler is already registered"));
     }
     if snapshot.entries.len() >= MAX_EVENT_HANDLERS {
         return Err(Error::Limit("too many registered EventHandlers"));
     }
     let revision = next_revision(snapshot)?;
-    let identity = Arc::new(component);
-    let key = EventHandlerKey {
+    let registration = Arc::new(HandlerRegistration {
+        index: index.clone(),
         descriptor: EventHandlerDescriptor {
-            extension,
-            id,
-            pattern,
+            extension: extension.to_owned(),
+            id: id.to_owned(),
+            pattern: pattern.to_owned(),
             schema_version,
             registration_revision: revision,
         },
-        identity: identity.clone(),
-        implementation: PhantomData,
-    };
+        component,
+    });
     snapshot.entries.insert(
-        (key.descriptor.extension.clone(), key.descriptor.id.clone()),
+        index,
         EventHandlerEntry {
-            descriptor: key.descriptor(),
+            registration: registration.clone(),
             type_id: TypeId::of::<H>(),
-            identity,
             implementation: Arc::new(handler),
         },
     );
     snapshot.revision = revision;
-    Ok(key)
+    Ok(EventHandlerKey {
+        registration,
+        schema_version,
+        registration_revision: revision,
+        implementation: PhantomData,
+    })
 }
 
 pub(crate) fn descriptor_in<H: Send + Sync + 'static>(
     snapshot: &EventHandlerSnapshot,
     key: &EventHandlerKey<H>,
 ) -> Result<EventHandlerDescriptor> {
-    Ok(revalidate_snapshot(snapshot, key)?.descriptor.clone())
+    Ok(revalidate_snapshot(snapshot, key)?
+        .registration
+        .descriptor
+        .clone())
 }
 
 pub(crate) fn get_in<H: Send + Sync + 'static>(
@@ -244,7 +260,7 @@ pub(crate) fn list_in(snapshot: &EventHandlerSnapshot) -> Vec<EventHandlerDescri
     snapshot
         .entries
         .values()
-        .map(|entry| entry.descriptor.clone())
+        .map(|entry| entry.registration.descriptor.clone())
         .collect()
 }
 
@@ -270,9 +286,7 @@ pub(crate) fn remove_in<H: Send + Sync + 'static>(
 ) -> Result<()> {
     revalidate_snapshot(snapshot, key)?;
     snapshot.revision = next_revision(snapshot)?;
-    snapshot
-        .entries
-        .remove(&(key.descriptor.extension.clone(), key.descriptor.id.clone()));
+    snapshot.entries.remove(&key.registration.index);
     Ok(())
 }
 
@@ -365,7 +379,7 @@ impl EventHandlerRegistry {
 /// gone. Holds neither an implementation nor service or delivery authority.
 pub struct EventHandlerFence {
     publisher: std::sync::Weak<publication::Publisher<DefinitionSnapshot>>,
-    identity: Arc<Option<ComponentVersion>>,
+    registration: Arc<HandlerRegistration>,
     type_id: TypeId,
 }
 
@@ -382,10 +396,12 @@ impl EventHandlerFence {
             .try_with_latest(|current| {
                 require_registration(
                     &current.value.event_handlers,
-                    descriptor,
-                    &self.identity,
+                    &self.registration,
                     self.type_id,
                 )?;
+                if descriptor != &self.registration.descriptor {
+                    return Err(Error::Denied("EventHandler handle is stale"));
+                }
                 commit()
             })
     }
@@ -411,7 +427,7 @@ impl EventHandlerRegistryReader {
     ) -> EventHandlerFence {
         EventHandlerFence {
             publisher: self.fence.clone(),
-            identity: key.identity.clone(),
+            registration: key.registration.clone(),
             type_id: TypeId::of::<H>(),
         }
     }
@@ -424,7 +440,7 @@ impl EventHandlerRegistryReader {
         commit: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
         self.registration_fence(key)
-            .try_while_registered(&key.descriptor, commit)
+            .try_while_registered(&key.registration.descriptor, commit)
     }
 
     pub fn get<H: Send + Sync + 'static>(&self, key: &EventHandlerKey<H>) -> Result<Arc<H>> {
@@ -442,23 +458,19 @@ fn revalidate_snapshot<'a, H: Send + Sync + 'static>(
     snapshot: &'a EventHandlerSnapshot,
     key: &EventHandlerKey<H>,
 ) -> Result<&'a EventHandlerEntry> {
-    require_registration(snapshot, &key.descriptor, &key.identity, TypeId::of::<H>())
+    require_registration(snapshot, &key.registration, TypeId::of::<H>())
 }
 
 fn require_registration<'a>(
     snapshot: &'a EventHandlerSnapshot,
-    descriptor: &EventHandlerDescriptor,
-    identity: &Arc<Option<ComponentVersion>>,
+    registration: &Arc<HandlerRegistration>,
     type_id: TypeId,
 ) -> Result<&'a EventHandlerEntry> {
     let entry = snapshot
         .entries
-        .get(&(descriptor.extension.clone(), descriptor.id.clone()))
+        .get(&registration.index)
         .ok_or(Error::Denied("EventHandler handle is stale"))?;
-    if !Arc::ptr_eq(&entry.identity, identity)
-        || entry.type_id != type_id
-        || entry.descriptor != *descriptor
-    {
+    if !Arc::ptr_eq(&entry.registration, registration) || entry.type_id != type_id {
         return Err(Error::Denied("EventHandler handle is stale"));
     }
     Ok(entry)
@@ -490,6 +502,12 @@ mod tests {
         assert_eq!(key.registration_revision(), initial + 1);
 
         let reader = registry.reader().unwrap();
+        let descriptor = key.descriptor();
+        let fence = reader.registration_fence(&key);
+        assert_eq!(
+            fence.try_while_registered(&descriptor, || Ok(7)).unwrap(),
+            7
+        );
         assert_eq!(reader.get(&key).unwrap().as_ref(), &Indexer(7));
         let foreign = EventHandlerRegistry::new();
         let foreign_key = foreign
@@ -518,8 +536,14 @@ mod tests {
             )
             .unwrap();
         reader.descriptor(&key).unwrap();
+        assert!(matches!(
+            fence.try_while_registered(&other.descriptor(), || -> Result<()> {
+                panic!("a live sibling descriptor cannot replace the fence selection")
+            }),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
         registry.remove(&other, None).unwrap();
-        reader.descriptor(&key).unwrap();
+        fence.try_while_registered(&descriptor, || Ok(())).unwrap();
 
         let before_invalid = registry.revision().unwrap();
         assert!(registry
@@ -575,5 +599,11 @@ pattern",
             .unwrap();
         assert!(replacement.registration_revision() > key.registration_revision());
         assert!(reader.descriptor(&key).is_err());
+        assert!(matches!(
+            fence.try_while_registered(&descriptor, || -> Result<()> {
+                panic!("a reinstall cannot revive the retained fence")
+            }),
+            Err(Error::Denied("EventHandler handle is stale"))
+        ));
     }
 }

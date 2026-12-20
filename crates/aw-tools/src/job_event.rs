@@ -88,6 +88,11 @@ impl EventRuleSet {
         self.0.is_empty()
     }
 
+    fn is_canonical(&self) -> bool {
+        self.0.len() <= MAX_EVENT_RULES
+            && self.0.windows(2).all(|pair| pair[0].event < pair[1].event)
+    }
+
     pub fn get(&self, event: JobEventKind) -> Option<JobWakeMode> {
         self.0
             .binary_search_by_key(&event, |rule| rule.event)
@@ -112,17 +117,15 @@ pub struct JobEventDelivery {
     pub mode: JobWakeMode,
 }
 
+fn bounded_identity(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 2048 && value.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
 impl JobEventDelivery {
     pub fn validate(&self) -> Result<(), &'static str> {
-        let bounded = |value: &str| {
-            !value.is_empty()
-                && value.len() <= 2048
-                && value.is_ascii()
-                && !value.chars().any(char::is_control)
-        };
-        if !bounded(&self.source_ref)
-            || !bounded(&self.recipient_ref)
-            || !bounded(&self.recipient_authority_ref)
+        if !bounded_identity(&self.source_ref)
+            || !bounded_identity(&self.recipient_ref)
+            || !bounded_identity(&self.recipient_authority_ref)
             || self.event_rev == 0
             || self.subscription_generation == 0
         {
@@ -157,6 +160,14 @@ pub struct SourceEventSubscription {
     pub recipient_authority_ref: String,
     pub generation: u64,
     pub rules: EventRuleSet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceEventSubscriptionRef<'a> {
+    pub recipient_ref: &'a str,
+    pub recipient_authority_ref: &'a str,
+    pub generation: u64,
+    pub rules: &'a EventRuleSet,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,24 +215,16 @@ impl SourceEventBook {
 
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.subscriptions.values().any(|subscription| {
-            let canonical = EventRuleSet::new(subscription.rules.as_slice().iter().copied());
             subscription.generation == 0
                 || subscription.generation > self.next_generation
-                || match canonical {
-                    Ok(canonical) => canonical != subscription.rules,
-                    Err(_) => true,
-                }
+                || !subscription.rules.is_canonical()
         }) {
             return Err("invalid persisted Job event source state");
         }
         for (recipient_ref, subscription) in &self.subscriptions {
-            let bounded = |value: &str| {
-                !value.is_empty()
-                    && value.len() <= 2048
-                    && value.is_ascii()
-                    && !value.chars().any(char::is_control)
-            };
-            if !bounded(recipient_ref) || !bounded(&subscription.recipient_authority_ref) {
+            if !bounded_identity(recipient_ref)
+                || !bounded_identity(&subscription.recipient_authority_ref)
+            {
                 return Err("invalid persisted Job event recipient");
             }
         }
@@ -232,12 +235,24 @@ impl SourceEventBook {
         self.subscriptions.len()
     }
 
-    pub fn subscriptions(&self) -> impl ExactSizeIterator<Item = SourceEventSubscription> + '_ {
+    pub fn subscription_refs(
+        &self,
+    ) -> impl ExactSizeIterator<Item = SourceEventSubscriptionRef<'_>> {
         self.subscriptions
             .iter()
-            .map(|(recipient_ref, subscription)| SourceEventSubscription {
-                recipient_ref: recipient_ref.clone(),
-                recipient_authority_ref: subscription.recipient_authority_ref.clone(),
+            .map(|(recipient_ref, subscription)| SourceEventSubscriptionRef {
+                recipient_ref,
+                recipient_authority_ref: &subscription.recipient_authority_ref,
+                generation: subscription.generation,
+                rules: &subscription.rules,
+            })
+    }
+
+    pub fn subscriptions(&self) -> impl ExactSizeIterator<Item = SourceEventSubscription> + '_ {
+        self.subscription_refs()
+            .map(|subscription| SourceEventSubscription {
+                recipient_ref: subscription.recipient_ref.to_owned(),
+                recipient_authority_ref: subscription.recipient_authority_ref.to_owned(),
                 generation: subscription.generation,
                 rules: subscription.rules.clone(),
             })
@@ -249,15 +264,7 @@ impl SourceEventBook {
         recipient_authority_ref: &str,
         rules: EventRuleSet,
     ) -> Result<SubscriptionUpdate, &'static str> {
-        if recipient_ref.is_empty()
-            || recipient_ref.len() > 2048
-            || !recipient_ref.is_ascii()
-            || recipient_ref.chars().any(char::is_control)
-            || recipient_authority_ref.is_empty()
-            || recipient_authority_ref.len() > 2048
-            || !recipient_authority_ref.is_ascii()
-            || recipient_authority_ref.chars().any(char::is_control)
-        {
+        if !bounded_identity(recipient_ref) || !bounded_identity(recipient_authority_ref) {
             return Err("invalid Job event recipient admission");
         }
         if let Some(existing) = self.subscriptions.get(recipient_ref) {
@@ -312,11 +319,7 @@ impl SourceEventBook {
         &mut self,
         recipient_ref: &str,
     ) -> Result<SubscriptionUpdate, &'static str> {
-        if recipient_ref.is_empty()
-            || recipient_ref.len() > 2048
-            || !recipient_ref.is_ascii()
-            || recipient_ref.chars().any(char::is_control)
-        {
+        if !bounded_identity(recipient_ref) {
             return Err("invalid Job event recipient admission");
         }
         let Some(authority_ref) = self
@@ -438,9 +441,29 @@ mod tests {
         let restored: SourceEventBook = serde_json::from_str(&encoded).unwrap();
         restored.validate().unwrap();
         assert_eq!(restored, book);
+        let borrowed = restored.subscription_refs().next().unwrap();
+        let owned = restored.subscriptions().next().unwrap();
+        assert_eq!(borrowed.recipient_ref, owned.recipient_ref);
+        assert_eq!(
+            borrowed.recipient_authority_ref,
+            owned.recipient_authority_ref
+        );
+        assert_eq!(borrowed.generation, update.generation);
+        assert_eq!(borrowed.rules, &owned.rules);
         assert_eq!(
             restored.generation_for("/d:0/i:0/p:0/a:1"),
             Some(update.generation)
+        );
+
+        let mut noncanonical = serde_json::to_value(&book).unwrap();
+        noncanonical["subscriptions"][borrowed.recipient_ref]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let noncanonical: SourceEventBook = serde_json::from_value(noncanonical).unwrap();
+        assert_eq!(
+            noncanonical.validate(),
+            Err("invalid persisted Job event source state")
         );
     }
 

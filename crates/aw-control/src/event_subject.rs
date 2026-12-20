@@ -5,6 +5,7 @@
 //! authorization remain separate Event-layer concerns.
 
 use crate::execution_ref::{Handle, NodeCoordinate, MAX_REF_BYTES};
+use std::borrow::Cow;
 
 pub const MAX_EVENT_SUBJECT_BYTES: usize = 2048;
 pub const MAX_EVENT_NAME_BYTES: usize = 64;
@@ -76,33 +77,24 @@ impl EventSubject {
         let mut kind_count = 0usize;
         let mut source_ref = String::with_capacity(value.len().min(MAX_REF_BYTES));
         for token in source.split('.') {
-            let (kind, encoded) = token
+            let (prefix, encoded) = token
                 .split_once(':')
                 .ok_or(EventSubjectError::InvalidSyntax)?;
-            if kind.len() != 1 || encoded.is_empty() || encoded.contains(':') {
+            if prefix.len() != 1 || encoded.is_empty() || encoded.contains(':') {
                 return Err(EventSubjectError::InvalidSyntax);
             }
-            let kind = Kind::parse(kind)?;
+            let kind = Kind::parse(prefix)?;
             let slot = kinds
                 .get_mut(kind_count)
                 .ok_or(EventSubjectError::InvalidHierarchy)?;
             *slot = kind;
             kind_count += 1;
             source_ref.push('/');
-            source_ref.push(match kind {
-                Kind::Domain => 'd',
-                Kind::Identity => 'i',
-                Kind::Project => 'p',
-                Kind::Sandbox => 's',
-                Kind::Agent => 'a',
-                Kind::Turn => 't',
-                Kind::Job => 'j',
-                Kind::Node => 'n',
-            });
+            source_ref.push_str(prefix);
             source_ref.push(':');
             if kind == Kind::Node {
-                let coordinate = parse_node(encoded)?;
-                source_ref.push_str(&coordinate.to_string());
+                validate_node(encoded)?;
+                source_ref.push_str(encoded);
             } else {
                 source_ref.push_str(&decode_handle(encoded)?);
             }
@@ -123,6 +115,16 @@ impl EventSubject {
         resource_ref: &str,
         event_name: &str,
     ) -> Result<Self, EventSubjectError> {
+        Ok(Self {
+            raw: Self::encode(resource_ref, event_name)?,
+            source_ref: resource_ref.to_owned(),
+            event_name: event_name.to_owned(),
+        })
+    }
+
+    /// Validate and encode the canonical subject without retaining its
+    /// components. Use this when publishing only the wire spelling.
+    pub fn encode(resource_ref: &str, event_name: &str) -> Result<String, EventSubjectError> {
         validate_event_name(event_name)?;
         if resource_ref.is_empty()
             || resource_ref.len() > MAX_REF_BYTES
@@ -138,13 +140,13 @@ impl EventSubject {
         let mut kind_count = 0usize;
         let mut subject = String::with_capacity(resource_ref.len() + event_name.len() + 4);
         for segment in resource_ref[1..].split('/') {
-            let (kind, value) = segment
+            let (prefix, value) = segment
                 .split_once(':')
                 .ok_or(EventSubjectError::InvalidSyntax)?;
-            if kind.len() != 1 || value.is_empty() || value.contains(':') {
+            if prefix.len() != 1 || value.is_empty() || value.contains(':') {
                 return Err(EventSubjectError::InvalidSyntax);
             }
-            let kind = Kind::parse(kind)?;
+            let kind = Kind::parse(prefix)?;
             let slot = kinds
                 .get_mut(kind_count)
                 .ok_or(EventSubjectError::InvalidHierarchy)?;
@@ -153,24 +155,14 @@ impl EventSubject {
             if !subject.is_empty() {
                 subject.push('.');
             }
-            subject.push(match kind {
-                Kind::Domain => 'd',
-                Kind::Identity => 'i',
-                Kind::Project => 'p',
-                Kind::Sandbox => 's',
-                Kind::Agent => 'a',
-                Kind::Turn => 't',
-                Kind::Job => 'j',
-                Kind::Node => 'n',
-            });
+            subject.push_str(prefix);
             subject.push(':');
             if kind == Kind::Node {
-                let coordinate = parse_node(value)?;
-                subject.push_str(&coordinate.to_string());
+                validate_node(value)?;
+                subject.push_str(value);
             } else {
-                let handle =
-                    Handle::new(value.to_owned()).map_err(|_| EventSubjectError::InvalidHandle)?;
-                encode_handle(handle.as_str(), &mut subject);
+                Handle::validate(value).map_err(|_| EventSubjectError::InvalidHandle)?;
+                encode_handle(value, &mut subject);
             }
         }
         validate_hierarchy(&kinds[..kind_count])?;
@@ -179,7 +171,7 @@ impl EventSubject {
         if subject.len() > MAX_EVENT_SUBJECT_BYTES {
             return Err(EventSubjectError::TooLong);
         }
-        Self::parse(&subject)
+        Ok(subject)
     }
 
     pub fn as_str(&self) -> &str {
@@ -188,6 +180,14 @@ impl EventSubject {
 
     pub fn source_ref(&self) -> &str {
         &self.source_ref
+    }
+
+    /// Owning Agent prefix of a validated concrete source, if one exists.
+    /// This is syntax only, not placement or authority.
+    pub fn source_agent_ref(&self) -> Option<&str> {
+        let (project, agent) = self.source_ref.split_once("/a:")?;
+        let agent_len = agent.find('/').unwrap_or(agent.len());
+        Some(&self.source_ref[..project.len() + "/a:".len() + agent_len])
     }
 
     pub fn event_name(&self) -> &str {
@@ -283,7 +283,7 @@ impl EventPattern {
             kind_count += 1;
             if encoded != "*" {
                 if kind == Kind::Node {
-                    parse_node(encoded)?;
+                    validate_node(encoded)?;
                 } else {
                     decode_handle(encoded)?;
                 }
@@ -295,6 +295,17 @@ impl EventPattern {
 
     pub fn as_str(&self) -> &str {
         &self.raw
+    }
+
+    /// Exact built-in Principal/Sandbox invalidation. Kind and authority are
+    /// resolved by the Store; a Principal ref alone does not identify a Group.
+    pub fn exact_metadata_change_ref(&self) -> Option<String> {
+        if !self.raw.ends_with(".e:changed") {
+            return None;
+        }
+        let subject = EventSubject::parse(&self.raw).ok()?;
+        let (_, leaf) = subject.source_ref.rsplit_once('/')?;
+        (leaf.starts_with("i:") || leaf.starts_with("s:")).then_some(subject.source_ref)
     }
 
     /// Exact Agent root that wholly contains this selector, when one exists.
@@ -366,12 +377,12 @@ impl EventPattern {
         let domain = if domain == "*" {
             None
         } else {
-            Some(decode_handle(domain).ok()?)
+            Some(decode_handle(domain).ok()?.into_owned())
         };
         let identity = if identity == "*" {
             None
         } else {
-            Some(decode_handle(identity).ok()?)
+            Some(decode_handle(identity).ok()?.into_owned())
         };
         Some(EventAgentUniverse { domain, identity })
     }
@@ -419,7 +430,7 @@ fn validate_hierarchy(kinds: &[Kind]) -> Result<(), EventSubjectError> {
     }
 }
 
-fn parse_node(value: &str) -> Result<NodeCoordinate, EventSubjectError> {
+fn validate_node(value: &str) -> Result<(), EventSubjectError> {
     if value.len() > 1 && value.starts_with('0')
         || value.is_empty()
         || !value.bytes().all(|byte| byte.is_ascii_digit())
@@ -429,7 +440,9 @@ fn parse_node(value: &str) -> Result<NodeCoordinate, EventSubjectError> {
     let value = value
         .parse::<u32>()
         .map_err(|_| EventSubjectError::InvalidNodeCoordinate)?;
-    NodeCoordinate::new(value).map_err(|_| EventSubjectError::InvalidNodeCoordinate)
+    NodeCoordinate::new(value)
+        .map(|_| ())
+        .map_err(|_| EventSubjectError::InvalidNodeCoordinate)
 }
 
 fn encode_handle(value: &str, out: &mut String) {
@@ -442,30 +455,34 @@ fn encode_handle(value: &str, out: &mut String) {
     }
 }
 
-fn decode_handle(value: &str) -> Result<String, EventSubjectError> {
+fn decode_handle(value: &str) -> Result<Cow<'_, str>, EventSubjectError> {
     let bytes = value.as_bytes();
-    let mut decoded = String::with_capacity(value.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'%' => {
-                if bytes.get(index + 1..index + 3) != Some(b"2E") {
-                    return Err(EventSubjectError::NonCanonicalEncoding);
+    let decoded = if bytes.contains(&b'%') {
+        let mut decoded = String::with_capacity(value.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'%' => {
+                    if bytes.get(index + 1..index + 3) != Some(b"2E") {
+                        return Err(EventSubjectError::NonCanonicalEncoding);
+                    }
+                    decoded.push('.');
+                    index += 3;
                 }
-                decoded.push('.');
-                index += 3;
+                byte if byte.is_ascii() => {
+                    decoded.push(byte as char);
+                    index += 1;
+                }
+                _ => return Err(EventSubjectError::InvalidHandle),
             }
-            byte if byte.is_ascii() => {
-                decoded.push(byte as char);
-                index += 1;
-            }
-            _ => return Err(EventSubjectError::InvalidHandle),
         }
-    }
-    let handle = Handle::new(decoded.clone()).map_err(|_| EventSubjectError::InvalidHandle)?;
-    let mut canonical = String::with_capacity(value.len());
-    encode_handle(handle.as_str(), &mut canonical);
-    if canonical != value {
+        Cow::Owned(decoded)
+    } else {
+        Cow::Borrowed(value)
+    };
+    Handle::validate(&decoded).map_err(|_| EventSubjectError::InvalidHandle)?;
+    // Uppercase %2E is the only escape; raw dots are never handle data.
+    if bytes.contains(&b'.') {
         return Err(EventSubjectError::NonCanonicalEncoding);
     }
     Ok(decoded)
@@ -572,30 +589,52 @@ mod tests {
     #[test]
     fn concrete_subjects_round_trip_typed_resource_refs_and_encode_literal_dots() {
         let cases = [
-            ("/d:acme", "changed", "d:acme.e:changed"),
+            ("/d:acme", "changed", "d:acme.e:changed", None),
             (
                 "/d:acme/i:compiler-team",
                 "changed",
                 "d:acme.i:compiler-team.e:changed",
+                None,
             ),
             (
                 "/d:acme/i:alice/p:core/s:dev",
                 "changed",
                 "d:acme.i:alice.p:core.s:dev.e:changed",
+                None,
             ),
             (
-                "/d:acme/i:alice/p:foo.bar/a:2/t:7/j:test/n:4",
+                "/d:acme/i:alice/p:foo.bar/a:2",
+                "result",
+                "d:acme.i:alice.p:foo%2Ebar.a:2.e:result",
+                Some("/d:acme/i:alice/p:foo.bar/a:2"),
+            ),
+            (
+                "/d:acme/i:alice/p:foo.bar/a:2/t:7/j:test/n:4294967295",
                 "#ready",
-                "d:acme.i:alice.p:foo%2Ebar.a:2.t:7.j:test.n:4.e:#ready",
+                "d:acme.i:alice.p:foo%2Ebar.a:2.t:7.j:test.n:4294967295.e:#ready",
+                Some("/d:acme/i:alice/p:foo.bar/a:2"),
             ),
         ];
-        for (resource, event, subject) in cases {
+        for (resource, event, subject, agent) in cases {
             let projected = EventSubject::from_resource_ref(resource, event).unwrap();
             assert_eq!(projected.as_str(), subject);
             assert_eq!(projected.source_ref(), resource);
             assert_eq!(projected.event_name(), event);
+            assert_eq!(projected.source_agent_ref(), agent);
             assert_eq!(EventSubject::parse(subject).unwrap(), projected);
         }
+
+        for coordinate in ["0", "04", "4294967296"] {
+            let source = format!("/d:acme/i:alice/p:core/a:2/t:7/j:test/n:{coordinate}");
+            assert_eq!(
+                EventSubject::from_resource_ref(&source, "#ready"),
+                Err(EventSubjectError::InvalidNodeCoordinate)
+            );
+        }
+        assert_eq!(
+            EventSubject::from_resource_ref("/d:acme/i:alice/p:foo%2Ebar/a:2", "#ready"),
+            Err(EventSubjectError::InvalidHandle)
+        );
 
         for invalid in [
             "d:acme.p:core.e:changed",

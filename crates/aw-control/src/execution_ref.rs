@@ -23,7 +23,7 @@ impl Handle {
         Ok(Self(value))
     }
 
-    fn validate(value: &str) -> Result<(), RefError> {
+    pub(crate) fn validate(value: &str) -> Result<(), RefError> {
         let bytes = value.as_bytes();
         if bytes.is_empty()
             || bytes.len() > MAX_HANDLE_BYTES

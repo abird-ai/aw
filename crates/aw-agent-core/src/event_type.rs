@@ -9,12 +9,7 @@ use crate::{
     ComponentVersion, Error, Result, SchemaRegistration,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{
-    any::TypeId,
-    collections::{BTreeMap, BTreeSet},
-    marker::PhantomData,
-    sync::Arc,
-};
+use std::{any::TypeId, collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 const MAX_EVENT_TYPES: usize = 1024;
 
@@ -41,24 +36,19 @@ pub struct EventTypeDescriptor {
 
 #[derive(Debug)]
 pub struct EventKey<T> {
-    extension: String,
-    id: String,
-    event: String,
+    entry: Arc<EventTypeEntry>,
+    // Keep the scalar accessors const.
     schema_version: u32,
     registration_revision: u64,
-    registration: Arc<SchemaRegistration>,
     value: PhantomData<fn() -> T>,
 }
 
 impl<T> Clone for EventKey<T> {
     fn clone(&self) -> Self {
         Self {
-            extension: self.extension.clone(),
-            id: self.id.clone(),
-            event: self.event.clone(),
+            entry: self.entry.clone(),
             schema_version: self.schema_version,
             registration_revision: self.registration_revision,
-            registration: self.registration.clone(),
             value: PhantomData,
         }
     }
@@ -66,22 +56,22 @@ impl<T> Clone for EventKey<T> {
 
 impl<T> PartialEq for EventKey<T> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.registration, &other.registration)
+        Arc::ptr_eq(&self.entry, &other.entry)
     }
 }
 impl<T> Eq for EventKey<T> {}
 
 impl<T> EventKey<T> {
     pub fn extension(&self) -> &str {
-        &self.extension
+        &self.entry.descriptor.extension
     }
 
     pub fn id(&self) -> &str {
-        &self.id
+        &self.entry.descriptor.id
     }
 
     pub fn event(&self) -> &str {
-        &self.event
+        &self.entry.descriptor.event
     }
 
     pub const fn schema_version(&self) -> u32 {
@@ -90,7 +80,7 @@ impl<T> EventKey<T> {
 
     /// Stable native implementation, if supplied at registration.
     pub fn component_version(&self) -> Option<&ComponentVersion> {
-        self.registration.component_version()
+        self.entry.registration.component_version()
     }
 
     pub const fn registration_revision(&self) -> u64 {
@@ -99,41 +89,26 @@ impl<T> EventKey<T> {
 
     pub fn schema(&self) -> EventSchemaRef {
         EventSchemaRef {
-            extension: self.extension.clone(),
-            id: self.id.clone(),
+            extension: self.extension().to_owned(),
+            id: self.id().to_owned(),
             version: self.schema_version,
         }
     }
 }
 
-impl<T: EventPayload> EventKey<T> {
-    fn decode(
-        &self,
-        schema: Option<&EventSchemaRef>,
-        data: Option<&serde_json::Value>,
-    ) -> Result<T> {
-        if schema != Some(&self.schema()) {
-            return Err(Error::Denied(
-                "Event does not carry this typed schema identity",
-            ));
-        }
-        let data = data.ok_or(Error::Denied("typed Event has no payload"))?;
-        serde_json::from_value(data.clone())
-            .map_err(|_| Error::Denied("Event payload does not match registered Rust type"))
-    }
-}
-
-#[derive(Clone)]
+// Only immutable identity. Holding an Event key neither keeps a publisher
+// alive nor pins a Process, callback or current registry snapshot.
+#[derive(Debug)]
 struct EventTypeEntry {
     descriptor: EventTypeDescriptor,
     type_id: TypeId,
-    registration: Arc<SchemaRegistration>,
+    registration: SchemaRegistration,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct EventTypeSnapshot {
     pub(crate) revision: u64,
-    entries: BTreeMap<(String, String), EventTypeEntry>,
+    entries: BTreeMap<String, Arc<EventTypeEntry>>,
 }
 
 fn encode_extension_id(value: &str) -> String {
@@ -166,15 +141,13 @@ pub(crate) fn validate_snapshot(snapshot: &EventTypeSnapshot) -> Result<()> {
     if snapshot.entries.len() > MAX_EVENT_TYPES {
         return Err(Error::Limit("too many registered EventTypes"));
     }
-    let mut events = BTreeSet::new();
-    for ((extension, id), entry) in &snapshot.entries {
-        if &entry.descriptor.extension != extension
-            || &entry.descriptor.id != id
-            || entry.descriptor.schema_version == 0
-            || entry.descriptor.registration_revision == 0
-            || entry.descriptor.registration_revision > snapshot.revision
-            || entry.descriptor.event != wire_event(extension, id)?
-            || !events.insert(entry.descriptor.event.as_str())
+    for (event, entry) in &snapshot.entries {
+        let descriptor = &entry.descriptor;
+        if event != &descriptor.event
+            || descriptor.schema_version == 0
+            || descriptor.registration_revision == 0
+            || descriptor.registration_revision > snapshot.revision
+            || *event != wire_event(&descriptor.extension, &descriptor.id)?
         {
             return Err(Error::Config("invalid EventType registry snapshot".into()));
         }
@@ -211,21 +184,13 @@ pub(crate) fn register_in<T: EventPayload>(
         ));
     }
     let event = wire_event(extension, id)?;
-    let extension = extension.to_owned();
-    let id = id.to_owned();
-    if snapshot
-        .entries
-        .contains_key(&(extension.clone(), id.clone()))
-    {
-        return Err(Error::Conflict("EventType is already registered"));
-    }
-    if snapshot
-        .entries
-        .values()
-        .any(|entry| entry.descriptor.event == event)
-    {
+    if let Some(entry) = snapshot.entries.get(event.as_str()) {
         return Err(Error::Conflict(
-            "EventType wire event is already registered",
+            if entry.descriptor.extension == extension && entry.descriptor.id == id {
+                "EventType is already registered"
+            } else {
+                "EventType wire event is already registered"
+            },
         ));
     }
     if snapshot.entries.len() >= MAX_EVENT_TYPES {
@@ -235,30 +200,23 @@ pub(crate) fn register_in<T: EventPayload>(
         .revision
         .checked_add(1)
         .ok_or(Error::Limit("EventType registry revision exhausted"))?;
-    let registration = Arc::new(version);
-    let descriptor = EventTypeDescriptor {
-        extension: extension.clone(),
-        id: id.clone(),
-        event: event.clone(),
-        schema_version,
-        registration_revision: revision,
-    };
-    snapshot.entries.insert(
-        (extension.clone(), id.clone()),
-        EventTypeEntry {
-            descriptor,
-            type_id: TypeId::of::<T>(),
-            registration: registration.clone(),
+    let entry = Arc::new(EventTypeEntry {
+        descriptor: EventTypeDescriptor {
+            extension: extension.to_owned(),
+            id: id.to_owned(),
+            event: event.clone(),
+            schema_version,
+            registration_revision: revision,
         },
-    );
+        type_id: TypeId::of::<T>(),
+        registration: version,
+    });
+    snapshot.entries.insert(event, entry.clone());
     snapshot.revision = revision;
     Ok(EventKey {
-        extension,
-        id,
-        event,
+        entry,
         schema_version,
         registration_revision: revision,
-        registration,
         value: PhantomData,
     })
 }
@@ -272,9 +230,7 @@ pub(crate) fn remove_in<T: EventPayload>(
         .revision
         .checked_add(1)
         .ok_or(Error::Limit("EventType registry revision exhausted"))?;
-    snapshot
-        .entries
-        .remove(&(key.extension.clone(), key.id.clone()));
+    snapshot.entries.remove(key.event());
     Ok(())
 }
 
@@ -371,8 +327,21 @@ impl EventTypeRegistryReader {
     }
 
     pub fn revalidate<T: EventPayload>(&self, key: &EventKey<T>) -> Result<EventTypeDescriptor> {
+        self.project_registered(key, Clone::clone)
+    }
+
+    /// Check this exact registration without projecting an owned descriptor.
+    pub fn check_registered<T: EventPayload>(&self, key: &EventKey<T>) -> Result<()> {
+        self.project_registered(key, |_| ())
+    }
+
+    fn project_registered<T: EventPayload, R>(
+        &self,
+        key: &EventKey<T>,
+        project: impl FnOnce(&EventTypeDescriptor) -> R,
+    ) -> Result<R> {
         let snapshot = self.reader.snapshot()?;
-        revalidate_snapshot(&snapshot.value.event_types, key).cloned()
+        revalidate_snapshot(&snapshot.value.event_types, key).map(project)
     }
 
     /// Commit an already prepared Store publication while this exact registration is live.
@@ -399,10 +368,40 @@ impl EventTypeRegistryReader {
         schema: Option<&EventSchemaRef>,
         data: Option<&serde_json::Value>,
     ) -> Result<T> {
-        revalidate_snapshot(&self.reader.snapshot()?.value.event_types, key)?;
-        let decoded = key.decode(schema, data)?;
-        revalidate_snapshot(&self.reader.snapshot()?.value.event_types, key)?;
-        Ok(decoded)
+        self.decode_with(key, schema, || data.cloned())
+    }
+
+    /// Decode an owned, already disclosed payload under the same key checks.
+    pub fn decode_owned<T: EventPayload>(
+        &self,
+        key: &EventKey<T>,
+        schema: Option<&EventSchemaRef>,
+        data: Option<serde_json::Value>,
+    ) -> Result<T> {
+        self.decode_with(key, schema, || data)
+    }
+
+    fn decode_with<T: EventPayload>(
+        &self,
+        key: &EventKey<T>,
+        schema: Option<&EventSchemaRef>,
+        data: impl FnOnce() -> Option<serde_json::Value>,
+    ) -> Result<T> {
+        self.check_registered(key)?;
+        if !schema.is_some_and(|schema| {
+            schema.extension == key.extension()
+                && schema.id == key.id()
+                && schema.version == key.schema_version()
+        }) {
+            return Err(Error::Denied(
+                "Event does not carry this typed schema identity",
+            ));
+        }
+        let data = data().ok_or(Error::Denied("typed Event has no payload"))?;
+        let decoded = serde_json::from_value(data)
+            .map_err(|_| Error::Denied("Event payload does not match registered Rust type"));
+        self.check_registered(key)?;
+        decoded
     }
 
     pub fn list(&self) -> Result<Vec<EventTypeDescriptor>> {
@@ -412,11 +411,14 @@ impl EventTypeRegistryReader {
 }
 
 fn list_in(snapshot: &EventTypeSnapshot) -> Vec<EventTypeDescriptor> {
-    snapshot
+    let mut descriptors: Vec<_> = snapshot
         .entries
         .values()
         .map(|entry| entry.descriptor.clone())
-        .collect()
+        .collect();
+    // Listing is by definition identity, not the escaped wire token.
+    descriptors.sort_unstable_by(|a, b| (&a.extension, &a.id).cmp(&(&b.extension, &b.id)));
+    descriptors
 }
 
 pub(crate) fn revalidate_snapshot<'a, T: EventPayload>(
@@ -425,14 +427,9 @@ pub(crate) fn revalidate_snapshot<'a, T: EventPayload>(
 ) -> Result<&'a EventTypeDescriptor> {
     let entry = snapshot
         .entries
-        .get(&(key.extension.clone(), key.id.clone()))
+        .get(key.event())
         .ok_or(Error::Denied("EventType handle is stale"))?;
-    if entry.type_id != TypeId::of::<T>()
-        || entry.descriptor.event != key.event
-        || entry.descriptor.schema_version != key.schema_version
-        || entry.descriptor.registration_revision != key.registration_revision
-        || !Arc::ptr_eq(&entry.registration, &key.registration)
-    {
+    if entry.type_id != TypeId::of::<T>() || !Arc::ptr_eq(entry, &key.entry) {
         return Err(Error::Denied("EventType handle is stale"));
     }
     Ok(&entry.descriptor)
@@ -479,6 +476,8 @@ mod tests {
         let other = registry
             .register::<Different>("histate", "other", 3)
             .unwrap();
+        let retained = other.clone();
+        assert_eq!(other, retained);
         assert!(registry.revision().unwrap() > key.registration_revision());
         registry.revalidate(&key).unwrap();
         registry.revalidate(&other).unwrap();
@@ -498,9 +497,15 @@ mod tests {
             .register::<Different>("histate", "other", 3)
             .unwrap();
         assert!(replacement.registration_revision() > other.registration_revision());
-        assert!(registry.revalidate(&other).is_err());
+        assert_eq!(replacement.schema(), retained.schema());
+        assert!(registry.revalidate(&retained).is_err());
         registry.revalidate(&replacement).unwrap();
         let reader = registry.reader().unwrap();
+        assert!(matches!(
+            reader.check_registered(&retained),
+            Err(Error::Denied("EventType handle is stale"))
+        ));
+        reader.check_registered(&replacement).unwrap();
         drop(registry);
         assert!(matches!(
             reader.try_while_registered(&replacement, || -> Result<()> {
@@ -508,5 +513,45 @@ mod tests {
             }),
             Err(Error::Storage("EventType publisher closed"))
         ));
+    }
+
+    #[test]
+    fn wire_index_keeps_distinct_identity_order_and_rejects_aliases() {
+        let registry = EventTypeRegistry::new();
+        let dotted = registry.register::<u64>("meter.live", "temp", 1).unwrap();
+        let plain = registry.register::<u64>("meter", "temp", 1).unwrap();
+        assert!(dotted.event() < plain.event());
+        assert_eq!(
+            registry
+                .list()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.extension)
+                .collect::<Vec<_>>(),
+            ["meter", "meter.live"]
+        );
+
+        let revision = registry.revision().unwrap();
+        assert_eq!(wire_event("meter", "dlive_temp").unwrap(), dotted.event());
+        assert!(matches!(
+            registry.register::<u64>("meter", "dlive_temp", 1),
+            Err(Error::Conflict(
+                "EventType wire event is already registered"
+            ))
+        ));
+        assert!(matches!(
+            registry.register::<u64>("meter.live", "temp", 2),
+            Err(Error::Conflict("EventType is already registered"))
+        ));
+        assert_eq!(registry.revision().unwrap(), revision);
+        registry.revalidate(&dotted).unwrap();
+        registry.revalidate(&plain).unwrap();
+
+        registry.remove(&dotted, Some(revision)).unwrap();
+        let alias = registry.register::<u64>("meter", "dlive_temp", 1).unwrap();
+        assert_eq!(alias.event(), dotted.event());
+        assert!(registry.revalidate(&dotted).is_err());
+        registry.revalidate(&alias).unwrap();
+        registry.revalidate(&plain).unwrap();
     }
 }
