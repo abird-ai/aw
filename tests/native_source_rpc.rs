@@ -57,7 +57,13 @@ fn settled<'a>(events: &'a [Value], id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing settlement for {id}: {events:?}"))["data"]
 }
 
-fn fixture_provider(named: bool) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+fn fixture_provider(layout: &Layout) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+    let named = matches!(layout, Layout::Named);
+    let expected = if matches!(layout, Layout::Linked) {
+        11
+    } else {
+        12
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -70,7 +76,7 @@ fn fixture_provider(named: bool) -> (String, Arc<AtomicUsize>, thread::JoinHandl
         } else {
             ("tracked", "created")
         };
-        while counter.load(Ordering::SeqCst) < 12 {
+        while counter.load(Ordering::SeqCst) < expected {
             assert!(Instant::now() < deadline, "provider fixture deadline");
             let (mut socket, _) = match listener.accept() {
                 Ok(value) => value,
@@ -679,7 +685,7 @@ fn exercise_native_root_stdio(layout: Layout) {
         ]
     });
 
-    let (url, calls, provider) = fixture_provider(named);
+    let (url, calls, provider) = fixture_provider(&layout);
     let mut profile = config::builtins().remove("llama").unwrap();
     profile.base_url = url.clone();
     profile.api_key_env = None;
@@ -799,6 +805,7 @@ fn exercise_native_root_stdio(layout: Layout) {
                 .unwrap()
         };
         assert!(!inspect(&["agent", "get", &reference]).status.success());
+        assert!(!inspect(&["agent", "history", &reference]).status.success());
         let domain = &info.domain_handle;
         let group = store
             .create_principal_group(
@@ -978,6 +985,13 @@ fn exercise_native_root_stdio(layout: Layout) {
         assert_eq!(snapshot, found["items"][0]);
         assert_eq!(snapshot["rev"], before.rev);
         assert_eq!(snapshot["admission"], "held");
+        let history = read(&["agent", "history", &reference]);
+        assert_eq!(history["inspection_only"], true);
+        assert_eq!(history["agent_ref"], reference);
+        assert_eq!(history["title"], snapshot["title"]);
+        assert_eq!(history["history"]["turns"], json!([]));
+        assert!(history.get("session").is_none() && history.get("branch").is_none());
+        assert!(!inspect(&["agent", "history", &session]).status.success());
         // Even a manager at the exact revision needs an independently approved source.
         let reopen = inspect(&[
             "agent",
@@ -1551,6 +1565,16 @@ fn exercise_native_root_stdio(layout: Layout) {
     let native = "native-turn-reconcile";
     let source = "source-turn-reconcile";
     assert!(!reconcile(native, 99).status.success());
+    if !named {
+        // The denied background constructor had no intent. Count only the
+        // later foreground Graph's three releases and its one skipped node.
+        let settled = disposition(reconcile(native, 2));
+        assert_eq!(settled["source_effects"], 3);
+        assert_eq!(settled["unclaimed_no_start"], 1);
+        assert_eq!(settled["input"], "settled");
+        assert_eq!(settled["queue"], "settled");
+        assert_eq!(settled["changed"], false);
+    }
     let result = disposition(reconcile(native, 4));
     assert_eq!(result["source_effects"], 0);
     assert_eq!(result["unclaimed_no_start"], 0);
@@ -1743,6 +1767,24 @@ fn exercise_native_root_stdio(layout: Layout) {
         });
     }
     drop(store);
+    // Even with the exact driver and call, a native write is not a Process.
+    let denied = Command::new(env!("CARGO_BIN_EXE_aw"))
+        .env("AW_GIT", &executable)
+        .args(["source-process-release", "--state-dir"])
+        .arg(&state)
+        .arg("--agent-sandbox")
+        .arg(&sandbox.canonical_ref)
+        .args(["--agent-driver", "native-filesystem"])
+        .arg(&reference)
+        .args(["5", "write-recovery"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let reason = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        reason.contains("recorded Process differs from original source route"),
+        "{reason}"
+    );
     // A read release cannot clear the unresolved write or its Run.
     for command in [native, source] {
         assert!(!reconcile(command, 5).status.success());
@@ -1961,7 +2003,23 @@ fn exercise_native_root_stdio(layout: Layout) {
             |_| panic!("foreign driver cannot consume original release"),
         )
         .is_err());
-    let before_reconcile = store.agent_get(&manager, &reference).unwrap();
+    // The linked case closes instead of dispatching the pending successor.
+    let before_reconcile = if linked {
+        let closing = store
+            .agent_request_close(&manager, &reference, None)
+            .unwrap();
+        assert_eq!(closing.lifecycle, aw_store::AgentLifecycle::Closing);
+        assert_eq!(closing.admission, AgentAdmission::Held);
+        assert!(matches!(
+            store.agent_finish_close(&manager, &reference),
+            Err(aw::Error::Conflict(
+                "queue receiver has unresolved effect hazards"
+            ))
+        ));
+        closing
+    } else {
+        store.agent_get(&manager, &reference).unwrap()
+    };
     assert!(
         store
             .read_agent_branch_view(&owner, &session, &branch)
@@ -2019,44 +2077,62 @@ fn exercise_native_root_stdio(layout: Layout) {
             .state,
         aw_store::QueueState::Inspected
     );
-    assert_eq!(
-        store
-            .actor_queue_fact(&owner, &session, "fixture-sixth")
-            .unwrap()
-            .state,
-        aw_store::QueueState::Pending
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 11);
-    let grant = store.sandbox_grant_status(&manager, &reference).unwrap();
-    assert_eq!(grant.revision, 5);
-    drop(store);
-    approval["sandbox_rev"] = json!(after.rev);
-    fs::write(&approval_path, serde_json::to_vec(&approval).unwrap()).unwrap();
-    let next = frames(&invoke(
-        true,
-        Some(grant.revision),
-        None,
-        "read,write",
-        &[],
-        &[
-            frame("next-step", "actor_step", json!({})),
-            frame("next-idle", "actor_step", json!({})),
-        ],
-    ));
-    assert_eq!(
-        settled(&next, "next-step")["result"]["outcome"],
-        "completed"
-    );
-    assert_eq!(settled(&next, "next-idle")["status"], "idle");
-    provider.join().unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 12);
-    let store = SessionStore::open_with_sources(&state, registry, Default::default()).unwrap();
-    let view = store
-        .read_agent_branch_view(&owner, &session, &branch)
+    let pending = store
+        .actor_queue_fact(&owner, &session, "fixture-sixth")
         .unwrap();
-    assert_eq!(view.history.turns.len(), 6);
-    assert_eq!(view.history.turns[5].prompt, "next input only");
-    assert_eq!(json!(view.history.turns[..5]), json!(original.turns));
+    assert_eq!(pending.state, aw_store::QueueState::Pending);
+    assert_eq!(calls.load(Ordering::SeqCst), 11);
+    let store = if linked {
+        let current = store.agent_get(&manager, &reference).unwrap();
+        assert_eq!(current.lifecycle, aw_store::AgentLifecycle::Closing);
+        assert_eq!(current.admission, AgentAdmission::Held);
+        store
+            .actor_queue_delete(
+                &owner,
+                &session,
+                "fixture-sixth",
+                pending.request.writer_epoch,
+            )
+            .unwrap();
+        let closed = store.agent_finish_close(&manager, &reference).unwrap();
+        assert_eq!(closed.lifecycle, aw_store::AgentLifecycle::Closed);
+        assert!(store
+            .reconcile_source_turn(&manager, &reference, 5)
+            .is_err());
+        store
+    } else {
+        let grant = store.sandbox_grant_status(&manager, &reference).unwrap();
+        assert_eq!(grant.revision, 5);
+        drop(store);
+        approval["sandbox_rev"] = json!(after.rev);
+        fs::write(&approval_path, serde_json::to_vec(&approval).unwrap()).unwrap();
+        let next = frames(&invoke(
+            true,
+            Some(grant.revision),
+            None,
+            "read,write",
+            &[],
+            &[
+                frame("next-step", "actor_step", json!({})),
+                frame("next-idle", "actor_step", json!({})),
+            ],
+        ));
+        assert_eq!(
+            settled(&next, "next-step")["result"]["outcome"],
+            "completed"
+        );
+        assert_eq!(settled(&next, "next-idle")["status"], "idle");
+        assert_eq!(calls.load(Ordering::SeqCst), 12);
+        let store = SessionStore::open_with_sources(&state, registry, Default::default()).unwrap();
+        let view = store
+            .read_agent_branch_view(&owner, &session, &branch)
+            .unwrap();
+        assert_eq!(view.history.turns.len(), 6);
+        assert_eq!(view.history.turns[5].prompt, "next input only");
+        assert_eq!(json!(view.history.turns[..5]), json!(original.turns));
+        store
+    };
+    provider.join().unwrap();
     // The ordinary checkout already exercises a real durable source
     // claim. Reuse it to qualify private context transfer; linked Git
     // recovery has its own existing coverage.

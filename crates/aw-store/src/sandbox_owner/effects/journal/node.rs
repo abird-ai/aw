@@ -16,7 +16,7 @@ use aw_tools::{
     OperationId,
 };
 
-pub(super) fn original_graph(observed: &Observation) -> Result<Graph> {
+pub(super) fn original_graph(observed: &Observation) -> Result<(Graph, Option<OperationId>)> {
     let marker = observed
         .source
         .claim_route
@@ -43,11 +43,11 @@ pub(super) fn original_graph(observed: &Observation) -> Result<Graph> {
         },
     )
     .map_err(|_| Error::Denied("original fixed source Graph is invalid"))?;
-    graph_process(&graph)?;
-    Ok(graph)
+    let process = graph_process(&graph)?;
+    Ok((graph, process))
 }
 
-pub(super) fn graph_process(graph: &Graph) -> Result<Option<OperationId>> {
+fn graph_process(graph: &Graph) -> Result<Option<OperationId>> {
     let mut process = None;
     for step in graph.steps() {
         if step.tool.is_shell() {
@@ -92,7 +92,6 @@ fn original_task(c: &Connection, observed: &Observation) -> Result<TaskIdentity>
 
 fn require_binding(
     graph: &Graph,
-    graph_hash: [u8; 32],
     task: &TaskIdentity,
     binding: &NodeExecutionBinding,
 ) -> Result<()> {
@@ -100,7 +99,7 @@ fn require_binding(
         || binding.coordinate > graph.steps().len()
         || binding.running_sequence < 3
         || binding.plan_identity == [0; 32]
-        || binding.graph_hash != graph_hash
+        || binding.graph_hash != graph.fingerprint()
         || Job::task_run_binding(task, &binding.job_id, binding.graph_hash)
             != Ok(binding.run_binding)
     {
@@ -169,7 +168,7 @@ pub(in crate::sandbox_owner::effects) fn admit_in(
 ) -> Result<Intent> {
     let task = node.task();
     let observed = observe(tx, &request.agent_ref, task.turn_id, &task.call_id)?;
-    let graph = original_graph(&observed)?;
+    let (graph, _) = original_graph(&observed)?;
     let expected_task = original_task(tx, &observed)?;
     if !observed.active
         || observed.terminal.is_some()
@@ -191,7 +190,7 @@ pub(in crate::sandbox_owner::effects) fn admit_in(
             "Graph node requires its original constructor and peer authority",
         ));
     }
-    require_binding(&graph, graph.fingerprint(), task, node.binding())?;
+    require_binding(&graph, task, node.binding())?;
     let plan = node.plan();
     let step = &graph.steps()[node.binding().coordinate - 1];
     let (effect, marker) = effect_route(step.tool);
@@ -252,11 +251,10 @@ fn node_claim(
     c: &Connection,
     observed: &Observation,
     graph: &Graph,
-    graph_hash: [u8; 32],
     task: &TaskIdentity,
-    coordinate: usize,
+    effect_id: &str,
 ) -> Result<Option<Claim>> {
-    let Some(claim) = claim_in(c, &key(observed, coordinate))? else {
+    let Some(claim) = claim_in(c, effect_id)? else {
         return Ok(None);
     };
     let node = claim
@@ -264,16 +262,16 @@ fn node_claim(
         .node
         .as_ref()
         .ok_or(Error::Conflict("original Graph node identity missing"))?;
-    require_binding(graph, graph_hash, task, node)?;
-    if node.coordinate != coordinate
-        || claim.intent != intent_for(observed, node)
+    // claim_in matched the full key, including this coordinate.
+    require_binding(graph, task, node)?;
+    if claim.intent != intent_for(observed, node)
         || claim.store_generation != StoreScope::load(c)?.restore_generation()
     {
         return Err(Error::Conflict(
             "Graph source claim differs from original node",
         ));
     }
-    let (effect, marker) = effect_route(graph.steps()[coordinate - 1].tool);
+    let (effect, marker) = effect_route(graph.steps()[node.coordinate - 1].tool);
     let native_driver = DriverKey::builtin("native-filesystem")?;
     if (marker == ToolClaimRoute::NativeSourceV1 && claim.driver != native_driver)
         || (marker == ToolClaimRoute::ProcessSourceV1 && claim.driver == native_driver)
@@ -296,9 +294,9 @@ pub(super) fn recovery_claim_in(
     observed: &Observation,
     coordinate: usize,
 ) -> Result<(Claim, SandboxGraphNodeRecovery)> {
-    let graph = original_graph(observed)?;
+    let (graph, _) = original_graph(observed)?;
     let task = original_task(c, observed)?;
-    let claim = node_claim(c, observed, &graph, graph.fingerprint(), &task, coordinate)?
+    let claim = node_claim(c, observed, &graph, &task, &key(observed, coordinate))?
         .ok_or(Error::Conflict("original Graph node has no source custody"))?;
     let binding = claim
         .intent
@@ -313,28 +311,6 @@ pub(super) fn recovery_claim_in(
         arguments: step.arguments.clone(),
     };
     Ok((claim, node))
-}
-
-fn unclaimed(c: &Connection, effect_id: &str) -> Result<()> {
-    if fact_in::<SandboxEffectOutcome>(c, effect_id, QUIESCENT)?.is_some()
-        || fact_in::<Release>(c, effect_id, RELEASED)?.is_some()
-    {
-        return Err(Error::Conflict(
-            "unclaimed Graph node has contradictory proof",
-        ));
-    }
-    let leased: bool = db(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
-         WHERE scope_kind='execution' AND scope_key GLOB 'source-mutation:*' AND run_id=?1)",
-        [effect_id],
-        |row| row.get(0),
-    ))?;
-    if leased {
-        return Err(Error::Conflict(
-            "unclaimed Graph node has contradictory source custody",
-        ));
-    }
-    Ok(())
 }
 
 fn require_outcome_status(outcome: SandboxEffectOutcome, primary: Primary) -> Result<()> {
@@ -353,7 +329,16 @@ pub(super) fn released(
     observed: &Observation,
     claim: &Claim,
 ) -> Result<Option<SandboxEffectOutcome>> {
-    let Some(release) = fact_in::<Release>(c, &claim.intent.effect_id(), RELEASED)? else {
+    released_with(c, claim, || Ok(terminal_in(c, observed)?.0))
+}
+
+fn released_with(
+    c: &Connection,
+    claim: &Claim,
+    outer_terminal: impl FnOnce() -> Result<SandboxToolTerminalRef>,
+) -> Result<Option<SandboxEffectOutcome>> {
+    let effect_id = claim.intent.effect_id();
+    let Some(release) = fact_in::<Release>(c, &effect_id, RELEASED)? else {
         return Ok(None);
     };
     let node = claim
@@ -373,11 +358,10 @@ pub(super) fn released(
     } else {
         // Recovery may close source custody after original outer logical
         // closure, never invent a missing node terminal transition.
-        terminal_in(c, observed)?.0
+        outer_terminal()?
     };
     if release != Release::new(terminal, release.outcome)
-        || fact_in::<SandboxEffectOutcome>(c, &claim.intent.effect_id(), QUIESCENT)?
-            != Some(release.outcome)
+        || fact_in::<SandboxEffectOutcome>(c, &effect_id, QUIESCENT)? != Some(release.outcome)
     {
         return Err(Error::Conflict(
             "Graph source release differs from original proof",
@@ -389,99 +373,63 @@ pub(super) fn released(
 fn scan(
     c: &Connection,
     observed: &Observation,
-    mut visit: impl FnMut(usize, Option<&Claim>) -> Result<()>,
+    graph: &Graph,
+    mut visit: impl FnMut(&Claim) -> Result<()>,
 ) -> Result<(usize, usize)> {
-    let graph = original_graph(observed)?;
-    let graph_hash = graph.fingerprint();
     let task = original_task(c, observed)?;
-    let base = observed.intent.effect_id();
-    if claim_in(c, &base)?.is_some() {
-        return Err(Error::Conflict(
-            "Graph constructor has direct source custody",
-        ));
-    }
-    unclaimed(c, &base)?;
     let mut first: Option<NodeExecutionBinding> = None;
     let mut process_driver = None;
     let mut claimed = 0;
-    // Bound the entire namespace, rejecting out-of-graph claims.
-    let prefix = format!("{base}:*");
-    let stored: usize = db(c.query_row(
-        "SELECT COUNT(*) FROM commit_log WHERE entity_type='source_effect' AND kind=?1 AND entity_id GLOB ?2",
-        params![CLAIMED, prefix], |row| row.get(0),
-    ))?;
-    if stored > graph.steps().len() {
-        return Err(Error::Conflict("Graph contains unexpected source claims"));
-    }
-    for coordinate in 1..=graph.steps().len() {
-        let claim = node_claim(c, observed, &graph, graph_hash, &task, coordinate)?;
-        if let Some(claim) = &claim {
-            let node = claim.intent.node.as_ref().expect("validated node");
-            if first.as_ref().is_some_and(|old| !same_job(old, node)) {
-                return Err(Error::Conflict("Graph contains multiple original Jobs"));
-            }
-            if first.is_none() {
-                first = Some(node.clone());
-            }
-            if graph.steps()[coordinate - 1].tool.is_shell() {
-                if process_driver
-                    .as_ref()
-                    .is_some_and(|driver| driver != &claim.driver)
-                {
-                    return Err(Error::Conflict(
-                        "Graph contains multiple original Process drivers",
-                    ));
-                }
-                process_driver = Some(claim.driver.clone());
-            }
-            claimed += 1;
-        } else {
-            unclaimed(c, &key(observed, coordinate))?;
+    // Each distinct key must resolve to one canonical in-Graph claim.
+    // Only coordinates absent from the entire inventory count as no-start.
+    visit_custody_ids(c, &observed.intent.effect_id(), |id| {
+        let claim = node_claim(c, observed, graph, &task, id)?.ok_or(Error::Conflict(
+            "Graph source custody lacks its original claim",
+        ))?;
+        let node = claim.intent.node.as_ref().expect("validated node");
+        if first.as_ref().is_some_and(|old| !same_job(old, node)) {
+            return Err(Error::Conflict("Graph contains multiple original Jobs"));
         }
-        visit(coordinate, claim.as_ref())?;
-    }
-    if claimed != stored {
-        return Err(Error::Conflict(
-            "Graph has unexpected source custody coordinates",
-        ));
-    }
-    Ok((claimed, graph.steps().len() - claimed))
-}
-
-pub(super) fn require_unclaimed_graph(c: &Connection, observed: &Observation) -> Result<()> {
-    scan(c, observed, |_, claim| {
-        if claim.is_some() {
-            return Err(Error::Conflict("Graph source node has original custody"));
+        let shell = graph.steps()[node.coordinate - 1].tool.is_shell();
+        if shell
+            && process_driver
+                .as_ref()
+                .is_some_and(|driver| driver != &claim.driver)
+        {
+            return Err(Error::Conflict(
+                "Graph contains multiple original Process drivers",
+            ));
         }
+        visit(&claim)?;
+        if first.is_none() {
+            first = claim.intent.node;
+        }
+        if shell {
+            process_driver = Some(claim.driver);
+        }
+        claimed += 1;
         Ok(())
     })?;
-    if observed
-        .terminal
-        .as_ref()
-        .is_some_and(|(_, record)| record.status == ToolStatus::Succeeded)
-    {
-        return Err(Error::Conflict("unclaimed Graph cannot have succeeded"));
-    }
-    Ok(())
+    Ok((claimed, graph.steps().len() - claimed))
 }
 
 pub(super) fn require_graph_releases(
     c: &Connection,
     observed: &Observation,
+    graph: &Graph,
+    interrupted: &mut Option<InterruptedTurn>,
     verify: impl Fn(&Claim) -> Result<()>,
 ) -> Result<(usize, usize)> {
     if observed.active {
         return Err(Error::Denied("Graph Run is still active"));
     }
-    let (_, terminal) = terminal_in(c, observed)?;
-    let counts = scan(c, observed, |_, claim| {
-        if let Some(claim) = claim {
-            verify(claim)?;
-            if released(c, observed, claim)?.is_none() {
-                return Err(Error::Conflict(
-                    "original Graph node has no positive source release",
-                ));
-            }
+    let (outer_terminal, terminal) = terminal_in_with(c, observed, true, interrupted)?;
+    let counts = scan(c, observed, graph, |claim| {
+        verify(claim)?;
+        if released_with(c, claim, || Ok(outer_terminal.clone()))?.is_none() {
+            return Err(Error::Conflict(
+                "original Graph node has no positive source release",
+            ));
         }
         Ok(())
     })?;
@@ -496,11 +444,9 @@ pub(super) fn require_startup_claims(
     observed: &Observation,
     key: AgentKey<'_>,
 ) -> Result<()> {
-    let (claimed, _) = scan(c, observed, |_, claim| {
-        if let Some(claim) = claim {
-            require_current_sandbox_in(c, key, claim)?;
-        }
-        Ok(())
+    let (graph, _) = original_graph(observed)?;
+    let (claimed, _) = scan(c, observed, &graph, |claim| {
+        require_current_sandbox_in(c, key, claim)
     })?;
     if claimed == 0 {
         return Err(Error::Conflict("original Graph source custody missing"));
@@ -623,7 +569,7 @@ impl SessionStore {
             running.task().turn_id,
             &running.task().call_id,
         )?;
-        let graph = original_graph(&observed)?;
+        let (graph, _) = original_graph(&observed)?;
         let task = original_task(&tx, &observed)?;
         let binding = running.binding();
         if !observed.active || &observed.intent.actor != actor || &task != running.task() {
@@ -631,20 +577,13 @@ impl SessionStore {
                 "Graph node settlement differs from original active constructor",
             ));
         }
-        require_binding(&graph, graph.fingerprint(), &task, binding)?;
+        require_binding(&graph, &task, binding)?;
         let status = binding.settlement(transition).ok_or(Error::Conflict(
             "Graph terminal transition differs from original Running node",
         ))?;
-        let Some(claim) = node_claim(
-            &tx,
-            &observed,
-            &graph,
-            graph.fingerprint(),
-            &task,
-            binding.coordinate,
-        )?
-        else {
-            unclaimed(&tx, &key(&observed, binding.coordinate))?;
+        let effect_id = key(&observed, binding.coordinate);
+        let Some(claim) = node_claim(&tx, &observed, &graph, &task, &effect_id)? else {
+            require_no_custody(&tx, &effect_id)?;
             if !matches!(
                 status.primary,
                 Primary::Fail | Primary::Unknown | Primary::Skip

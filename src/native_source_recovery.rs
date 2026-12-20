@@ -1,4 +1,4 @@
-//! Offline native Git effect recovery and logical source Turn disposition.
+//! Offline native Git recovery, Process layout and effect release, and source Turn disposition.
 //! Only physical recovery takes an approval. For that step, the operator
 //! independently guarantees permanent native worker quiescence
 //! and original artifact namespace custody, excluding external writers,
@@ -10,7 +10,7 @@ use crate::git_maintenance::{
 };
 use crate::private_approval::ApprovalLease;
 use aw::{Error, PrincipalId, Result};
-use aw_agent_core::{validate_source_set_hard_limit, SourceAccess};
+use aw_agent_core::{validate_source_set_hard_limit, DriverKey, SourceAccess};
 use aw_git::source_driver::GitSourceLocation;
 use aw_host::{
     source_checkpoint::GitSourceFence,
@@ -19,6 +19,7 @@ use aw_host::{
 use aw_platform::DirectoryIdentity;
 use aw_store::{SandboxEffectOutcome, SandboxToolRecovery, SessionStore};
 use serde::Deserialize;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -227,11 +228,22 @@ pub(crate) fn run(path: &Path) -> Result<u8> {
     let approval = Approval::open(path, &manager)?;
     let store = aw::sessions::open_sqlite_owner(&approval.config.store_directory)?;
     let outcome = approval.recover(&store)?;
+    let c = &approval.config;
+    report(&c.agent, c.turn, &c.call, c.node, outcome)
+}
+
+fn report(
+    agent: &str,
+    turn: u64,
+    call: &str,
+    node: Option<usize>,
+    outcome: SandboxEffectOutcome,
+) -> Result<u8> {
     let mut result = serde_json::json!({
-        "ref": approval.config.agent, "turn": approval.config.turn, "call": approval.config.call,
+        "ref": agent, "turn": turn, "call": call,
         "outcome": outcome, "scope": "source_effect_only"
     });
-    if let Some(node) = approval.config.node {
+    if let Some(node) = node {
         result["node"] = serde_json::json!(node);
     }
     super::print_json(&result)?;
@@ -253,6 +265,81 @@ pub(crate) struct Turn {
     turn: u64,
 }
 
+fn open_owner(state_dir: &Path) -> Result<(SessionStore, PrincipalId)> {
+    require_existing_store(state_dir)?;
+    let manager = PrincipalId::new(aw_platform::local_principal()?)?;
+    Ok((aw::sessions::open_sqlite_owner(state_dir)?, manager))
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct LayoutRelease {
+    /// Existing private Store directory. Stop the previous owner first.
+    #[arg(long = "state-dir")]
+    state_dir: PathBuf,
+    /// Canonical Job root, including the original Agent and Turn.
+    job_ref: String,
+    /// One-based Process node (1 for a standalone shell).
+    node: std::num::NonZeroU32,
+    /// Original router generation. Required if the Job ref is ambiguous.
+    #[arg(long)]
+    generation: Option<String>,
+    /// Override the unarmed-only rule for an armed or legacy claim. Confirm
+    /// independently that the command and all descendants can no longer use
+    /// the layout. This command does not stop or inspect processes.
+    #[arg(long)]
+    confirm_quiescent: bool,
+}
+
+impl LayoutRelease {
+    pub(crate) fn run(self) -> Result<u8> {
+        use aw_store::FiniteLayoutRecovery;
+        use aw_tools::execution_ref::{ExecutionRef, ExecutionSegment};
+
+        let invalid = || Error::Protocol("expected a canonical finite Job root");
+        let parsed = ExecutionRef::parse(&self.job_ref).map_err(|_| invalid())?;
+        let resolved = parsed.resolve(None, None).map_err(|_| invalid())?;
+        if !parsed.is_canonical()
+            || !matches!(
+                resolved.suffix(),
+                [ExecutionSegment::Turn(_), ExecutionSegment::Job(_)]
+            )
+        {
+            return Err(invalid());
+        }
+        let (store, actor) = open_owner(&self.state_dir)?;
+        let agent = resolved.agent_ref();
+        let binding = store.agent_binding_by_handles(
+            &actor,
+            agent.domain.as_str(),
+            agent.identity.as_str(),
+            agent.project.as_str(),
+            agent.agent.as_str(),
+        )?;
+        let generation = match self.generation {
+            Some(generation) => generation,
+            None => store.finite_job_recovery_generation(&actor, &binding, &self.job_ref)?,
+        };
+        let recovery = if self.confirm_quiescent {
+            FiniteLayoutRecovery::OperatorConfirmedQuiescent
+        } else {
+            FiniteLayoutRecovery::Unarmed
+        };
+        store.release_finite_process_layout(
+            &actor,
+            &binding,
+            &generation,
+            &self.job_ref,
+            self.node.get(),
+            recovery,
+        )?;
+        super::print_json(&serde_json::json!({
+            "scope":"finite_process_layout_only", "status":"released",
+            "job":self.job_ref, "node":self.node, "operator_confirmed":self.confirm_quiescent
+        }))?;
+        Ok(0)
+    }
+}
+
 impl Turn {
     /// The command selects one Store method. Never retry under a broader scope.
     pub(crate) fn reconcile(
@@ -264,11 +351,51 @@ impl Turn {
             u64,
         ) -> Result<aw_store::SourceTurnReconciliation>,
     ) -> Result<u8> {
-        require_existing_store(&self.state_dir)?;
-        let manager = PrincipalId::new(aw_platform::local_principal()?)?;
-        let store = aw::sessions::open_sqlite_owner(&self.state_dir)?;
+        let (store, manager) = open_owner(&self.state_dir)?;
         let result = method(&store, &manager, &self.agent, self.turn)?;
         super::print_json(&result)?;
         Ok(0)
+    }
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct ProcessRelease {
+    #[command(flatten)]
+    target: Turn,
+    /// Original Process call ID or Graph constructor call ID.
+    call: String,
+    /// One-based Process node for a Graph. Omit for a direct call.
+    #[arg(long)]
+    node: Option<NonZeroUsize>,
+    /// Exact original Sandbox reference.
+    #[arg(long)]
+    sandbox: String,
+    /// Original Sandbox driver's local ID.
+    #[arg(long)]
+    driver: String,
+    /// Driver extension ID. Omit for a built-in driver.
+    #[arg(long)]
+    driver_extension: Option<String>,
+}
+
+impl ProcessRelease {
+    pub(crate) fn run(self) -> Result<u8> {
+        let driver = match self.driver_extension {
+            Some(extension) => DriverKey::extension(extension, self.driver)?,
+            None => DriverKey::builtin(self.driver)?,
+        };
+        let node = self.node.map(NonZeroUsize::get);
+        let target = self.target;
+        let (store, manager) = open_owner(&target.state_dir)?;
+        let outcome = store.sandbox_recover_recorded_process(
+            &manager,
+            &target.agent,
+            target.turn,
+            &self.call,
+            node,
+            &self.sandbox,
+            &driver,
+        )?;
+        report(&target.agent, target.turn, &self.call, node, outcome)
     }
 }

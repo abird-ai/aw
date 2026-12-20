@@ -4,6 +4,11 @@ use aw_agent_core::{tool::ToolBindingAuthority, Error, NamedSourceAccess, Result
 use aw_store::{SandboxEffectAuthority, SandboxGrantPolicy};
 use aw_tools_adapter::process::ContainmentRequirement;
 
+pub(crate) fn source_runtime() -> Result<tokio::runtime::Handle> {
+    tokio::runtime::Handle::try_current()
+        .map_err(|_| Error::Protocol("source execution requires a current Tokio runtime"))
+}
+
 /// Exact original journal coordinates, never a new operation identity.
 pub struct SourceToolRecoveryTarget<'a> {
     pub agent_ref: &'a str,

@@ -3,18 +3,21 @@
 use super::{SandboxEffectOutcome, SandboxEffectPlan, SandboxEffectRequest};
 use crate::{
     agent_owner::{self, AgentKey, AgentPermission},
-    db, durability, label,
+    db, durability,
+    journal::sequenced_journal_row,
+    label,
     store_scope::StoreScope,
     EffectiveSourceBinding, Error, Result, SessionStore, VersionedSourceBinding,
 };
 use aw_agent_core::{
-    tool::ToolBindingSnapshot, DriverKey, InvocationIdentity, JournalEntry, NamedSourceAccess,
-    Outcome, PrincipalId, SourceAccess, SourceSetLimit, ToolEffect, ToolRecord, ToolSourceEvidence,
-    ToolStatus, Turn,
+    journal::same_tool_intent, tool::ToolBindingSnapshot, DriverKey, InvocationIdentity,
+    JournalEntry, NamedSourceAccess, Outcome, PrincipalId, SourceAccess, SourceSetLimit,
+    ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus, Turn,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 pub(crate) const EFFECT_PREFIX: &str = "source-tool:";
 const ENTITY: &str = "source_effect";
@@ -54,6 +57,50 @@ struct Observation {
     writer_epoch: u64,
 }
 
+fn require_start(
+    record: &ToolRecord,
+    source: Option<ToolSourceEvidence>,
+) -> Result<ToolSourceEvidence> {
+    let source = source.ok_or(Error::Conflict(
+        "original ToolStarted lacks exact source provenance",
+    ))?;
+    label(&record.call.id, 128)?;
+    record.call.validate_envelope()?;
+    source.validate()?;
+    if record.authored.is_some()
+        || record.status != ToolStatus::Running
+        || record.output.is_some()
+        || !(matches!(
+            record.effect,
+            ToolEffect::Read | ToolEffect::Write | ToolEffect::Process
+        ) || (record.effect == ToolEffect::Control
+            && record.call.name == "batch"
+            && source
+                .claim_route
+                .is_some_and(aw_agent_core::tool::ToolClaimRoute::is_source_graph)))
+    {
+        return Err(Error::Conflict("invalid original source effect intent"));
+    }
+    Ok(source)
+}
+
+fn require_finish(
+    started_seq: u64,
+    started: &ToolRecord,
+    seq: u64,
+    finished: &ToolRecord,
+) -> Result<()> {
+    if seq <= started_seq
+        || !same_tool_intent(started, finished)
+        || matches!(finished.status, ToolStatus::Running | ToolStatus::Denied)
+    {
+        return Err(Error::Conflict(
+            "original ToolFinished does not match its unique intent",
+        ));
+    }
+    Ok(())
+}
+
 fn observe(c: &Connection, agent_ref: &str, turn_id: u64, call_id: &str) -> Result<Observation> {
     label(agent_ref, 2048)?;
     label(call_id, 128)?;
@@ -75,58 +122,29 @@ fn observe(c: &Connection, agent_ref: &str, turn_id: u64, call_id: &str) -> Resu
         .optional())?
     .ok_or(Error::Denied("original source effect Turn unavailable"))?;
     let mut query = db(c.prepare_cached(
-        "SELECT seq,kind,payload FROM run_events
+        "SELECT payload,seq,kind FROM run_events
          WHERE run_id=?1 AND kind IN ('tool_started','tool_finished','tool_denied')
            AND json_extract(payload,'$.record.call.id')=?2 ORDER BY seq LIMIT 3",
     ))?;
     let mut rows = db(query.query(params![run_id, call_id]))?;
     let start = db(rows.next())?.ok_or(Error::Conflict("original ToolStarted is missing"))?;
-    let started_seq: u64 = db(start.get(0))?;
-    let kind: String = db(start.get(1))?;
-    let JournalEntry::ToolStarted {
-        record,
-        source: Some(source),
-    } = crate::decode::<JournalEntry>(&db(start.get::<_, String>(2))?)?
+    let (started_seq, JournalEntry::ToolStarted { record, source }) = sequenced_journal_row(start)?
     else {
-        return Err(Error::Conflict(
-            "original ToolStarted lacks exact source provenance",
-        ));
+        return Err(Error::Conflict("original ToolStarted is missing"));
     };
-    record.call.validate_envelope()?;
-    source.validate()?;
-    if kind != "tool_started"
-        || record.call.id != call_id
-        || record.status != ToolStatus::Running
-        || record.output.is_some()
-        || !(matches!(
-            record.effect,
-            ToolEffect::Read | ToolEffect::Write | ToolEffect::Process
-        ) || (record.effect == ToolEffect::Control
-            && record.call.name == "batch"
-            && source
-                .claim_route
-                .is_some_and(aw_agent_core::tool::ToolClaimRoute::is_source_graph)))
-    {
+    if record.call.id != call_id {
         return Err(Error::Conflict("invalid original source effect intent"));
     }
+    let source = require_start(&record, source)?;
     let terminal = if let Some(row) = db(rows.next())? {
-        let seq: u64 = db(row.get(0))?;
-        let kind: String = db(row.get(1))?;
-        let JournalEntry::ToolFinished { record: finished } =
-            crate::decode::<JournalEntry>(&db(row.get::<_, String>(2))?)?
+        let (seq, JournalEntry::ToolFinished { record: finished }) = sequenced_journal_row(row)?
         else {
             return Err(Error::Conflict(
                 "original source effect journal is ambiguous",
             ));
         };
-        if kind != "tool_finished"
-            || seq <= started_seq
-            || finished.call != record.call
-            || finished.effect != record.effect
-            || finished.execution_site != record.execution_site
-            || matches!(finished.status, ToolStatus::Running | ToolStatus::Denied)
-            || db(rows.next())?.is_some()
-        {
+        require_finish(started_seq, &record, seq, &finished)?;
+        if db(rows.next())?.is_some() {
             return Err(Error::Conflict(
                 "original ToolFinished does not match its unique intent",
             ));
@@ -323,16 +341,18 @@ fn fact_in<T: serde::de::DeserializeOwned>(
     if db(row.get::<_, String>(0))? != StoreScope::load(c)?.id().as_str() {
         return Err(Error::Conflict("source effect belongs to another Store"));
     }
-    let encoded: String = db(row.get(1))?;
-    if db(rows.next())?.is_some() {
-        return Err(Error::Storage("duplicate source effect custody fact"));
-    }
+    let encoded = db(row.get_ref(1))?
+        .as_str()
+        .map_err(|_| Error::Storage("invalid source effect custody fact"))?;
     #[derive(Deserialize)]
     struct Payload<T> {
         sync_scope: String,
         fact: T,
     }
-    let payload: Payload<T> = crate::decode(&encoded)?;
+    let payload: Payload<T> = crate::decode(encoded)?;
+    if db(rows.next())?.is_some() {
+        return Err(Error::Storage("duplicate source effect custody fact"));
+    }
     if payload.sync_scope != "local" {
         return Err(Error::Storage("source effect custody must be local"));
     }
@@ -347,6 +367,41 @@ fn claim_in(c: &Connection, effect_id: &str) -> Result<Option<Claim>> {
         }
     }
     Ok(claim)
+}
+
+// The original start sequence owns its exact key and every node key.
+// Include standalone facts and leases: neither can be ignored as no-start.
+fn visit_custody_ids(
+    c: &Connection,
+    base: &str,
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut query = db(c.prepare_cached(
+        "SELECT entity_id FROM commit_log WHERE entity_type='source_effect' AND entity_id=?1
+         UNION
+         SELECT entity_id FROM commit_log WHERE entity_type='source_effect'
+           AND entity_id>=(?1||':') AND entity_id<(?1||';')
+         UNION
+         SELECT run_id FROM local_coordination_leases
+         WHERE scope_kind='execution' AND scope_key GLOB 'source-mutation:*'
+           AND (run_id=?1 OR (run_id>=(?1||':') AND run_id<(?1||';')))",
+    ))?;
+    let mut rows = db(query.query([base]))?;
+    while let Some(row) = db(rows.next())? {
+        let id = db(row.get_ref(0))?
+            .as_str()
+            .map_err(|_| Error::Storage("invalid source custody identity"))?;
+        visit(id)?;
+    }
+    Ok(())
+}
+
+fn require_no_custody(c: &Connection, effect_id: &str) -> Result<()> {
+    visit_custody_ids(c, effect_id, |_| {
+        Err(Error::Conflict(
+            "unclaimed intent has contradictory source custody",
+        ))
+    })
 }
 
 fn append_fact(
@@ -426,19 +481,36 @@ pub(super) fn claim_effect_in(
     append_fact(tx, &plan.effect_id, CLAIMED, &intent.actor, &claim)
 }
 
+// Two seeks on commit_log_by_entity for ToolStarted e: the direct key and
+// its ':' node range. Keep distinct claim rows, even for duplicate keys.
+macro_rules! source_claim_rows {
+    () => {
+        "(SELECT seq FROM commit_log
+          WHERE entity_type='source_effect' AND kind='source.effect.claimed'
+            AND entity_id='source-tool:'||e.seq
+          UNION ALL
+          SELECT seq FROM commit_log
+          WHERE entity_type='source_effect' AND kind='source.effect.claimed'
+            AND entity_id>='source-tool:'||e.seq||':' AND entity_id<'source-tool:'||e.seq||';')"
+    };
+}
+
 /// A terminal Run does not release direct Tool or Graph node custody.
 pub(crate) fn require_released_in(c: &Connection, agent: AgentKey<'_>) -> Result<()> {
     let pending: bool = db(c.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM runs r JOIN run_events e ON e.run_id=r.id AND e.kind='tool_started'
-            JOIN commit_log claim ON claim.entity_type=?3 AND claim.kind=?4
-              AND (claim.entity_id=('source-tool:'||e.seq)
-                OR (claim.entity_id>=('source-tool:'||e.seq||':')
-                    AND claim.entity_id<('source-tool:'||e.seq||';')))
-            WHERE r.session_id=?1 AND r.branch_id=?2
-              AND NOT EXISTS(SELECT 1 FROM commit_log release
-                WHERE release.entity_type=?3 AND release.entity_id=claim.entity_id AND release.kind=?5)
-         )", params![agent.session,agent.branch,ENTITY,CLAIMED,RELEASED], |row| row.get(0),
+        concat!(
+            "SELECT EXISTS(
+               SELECT 1 FROM runs r JOIN run_events e ON e.run_id=r.id AND e.kind='tool_started'
+               JOIN commit_log claim ON claim.seq IN ",
+            source_claim_rows!(),
+            " WHERE r.session_id=?1 AND r.branch_id=?2
+                AND NOT EXISTS(SELECT 1 FROM commit_log release
+                  WHERE release.entity_type=claim.entity_type AND release.entity_id=claim.entity_id
+                    AND release.kind=?3)
+             )"
+        ),
+        params![agent.session, agent.branch, RELEASED],
+        |row| row.get(0),
     ))?;
     if pending {
         return Err(Error::Conflict(
@@ -452,7 +524,7 @@ pub(crate) fn require_released_in(c: &Connection, agent: AgentKey<'_>) -> Result
 /// Run prompt is the causal boundary even before ToolFinished/Turn exists.
 pub(crate) fn history_disclosure_manifests(c: &Connection, head: &str) -> Result<Vec<String>> {
     const MAX: usize = 16_384;
-    let mut query = db(c.prepare_cached(
+    let mut query = db(c.prepare_cached(concat!(
         "WITH RECURSIVE ancestry(id,parent_id) AS (
             SELECT id,parent_id FROM nodes WHERE id=?1
             UNION ALL
@@ -460,14 +532,11 @@ pub(crate) fn history_disclosure_manifests(c: &Connection, head: &str) -> Result
          )
          SELECT e.run_id,e.seq,c.entity_id,c.payload_json
          FROM ancestry a JOIN runs r ON r.prompt_node=a.id
-         JOIN run_events e ON e.run_id=r.id AND e.kind='tool_started'
-         JOIN commit_log c ON c.entity_type='source_effect'
-           AND (c.entity_id=('source-tool:'||e.seq)
-                OR (c.entity_id>=('source-tool:'||e.seq||':')
-                    AND c.entity_id<('source-tool:'||e.seq||';')))
-           AND c.kind='source.effect.claimed'
-         ORDER BY e.seq,c.entity_id LIMIT ?2",
-    ))?;
+         CROSS JOIN run_events e ON e.run_id=r.id AND e.kind='tool_started'
+         JOIN commit_log c ON c.seq IN ",
+        source_claim_rows!(),
+        " ORDER BY e.seq,c.entity_id LIMIT ?2"
+    )))?;
     let mut rows = db(query.query(params![head, MAX + 1]))?;
     let mut manifests = Vec::new();
     let mut count = 0;
@@ -503,15 +572,20 @@ pub(crate) fn history_disclosure_manifests(c: &Connection, head: &str) -> Result
     Ok(manifests)
 }
 
-fn require_claim(c: &Connection, intent: &Intent) -> Result<Claim> {
-    let claim = claim_in(c, &intent.effect_id())?
-        .ok_or(Error::Conflict("original tool has no source custody"))?;
+fn original_claim_in(c: &Connection, intent: &Intent) -> Result<Option<Claim>> {
+    let Some(claim) = claim_in(c, &intent.effect_id())? else {
+        return Ok(None);
+    };
     if claim.intent != *intent
         || claim.store_generation != StoreScope::load(c)?.restore_generation()
     {
         return Err(Error::Conflict("source effect custody boundary changed"));
     }
-    Ok(claim)
+    Ok(Some(claim))
+}
+
+fn require_claim(c: &Connection, intent: &Intent) -> Result<Claim> {
+    original_claim_in(c, intent)?.ok_or(Error::Conflict("original tool has no source custody"))
 }
 
 /// The existing journal owns both forms of logical closure. An interrupted
@@ -525,21 +599,16 @@ pub enum SandboxToolTerminalRef {
     GraphNode(aw_tools::filesystem::job::Transition),
 }
 
-fn terminal_in(
-    c: &Connection,
-    observed: &Observation,
-) -> Result<(SandboxToolTerminalRef, ToolRecord)> {
-    terminal_in_with(c, observed, true)
+// Transaction-local projection shared only by open intents in one Run.
+struct InterruptedTurn {
+    run_id: String,
+    node_id: String,
+    turn_id: u64,
+    needs_reconciliation: bool,
+    records: Vec<ToolRecord>,
 }
 
-fn terminal_in_with(
-    c: &Connection,
-    observed: &Observation,
-    require_reconciliation: bool,
-) -> Result<(SandboxToolTerminalRef, ToolRecord)> {
-    if let Some((seq, record)) = &observed.terminal {
-        return Ok((SandboxToolTerminalRef::ToolFinished(*seq), record.clone()));
-    }
+fn interrupted_turn_in(c: &Connection, run_id: &str) -> Result<InterruptedTurn> {
     // A missing ToolFinished can only be closed by the original Run owner.
     // Require its settled, immutable Turn and exact Interrupted projection.
     // Never interpret a missing active branch pointer alone as closure.
@@ -550,7 +619,7 @@ fn terminal_in_with(
          WHERE r.id=?1 AND r.status IN ('failed','cancelled','incomplete','interrupted')
            AND r.ended_at IS NOT NULL AND r.final_node IS NOT NULL
            AND r.attach_status IN ('attached','conflict') AND b.active_run IS NOT r.id",
-            [&observed.intent.run_id],
+            [run_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional())?
@@ -563,8 +632,43 @@ fn terminal_in_with(
     }
     let turn: Turn = serde_json::from_value(node.payload)
         .map_err(|_| Error::Storage("invalid original settled Run Turn"))?;
-    if turn.id != observed.intent.turn_id
-        || turn.outcome == Outcome::Completed
+    if turn.outcome == Outcome::Completed {
+        return Err(Error::Conflict("original Turn was not interrupted"));
+    }
+    Ok(InterruptedTurn {
+        run_id: run_id.to_owned(),
+        node_id,
+        turn_id: turn.id,
+        needs_reconciliation: turn.needs_reconciliation,
+        records: turn.tool_records,
+    })
+}
+
+fn terminal_in<'a>(
+    c: &Connection,
+    observed: &'a Observation,
+) -> Result<(SandboxToolTerminalRef, Cow<'a, ToolRecord>)> {
+    terminal_in_with(c, observed, true, &mut None)
+}
+
+fn terminal_in_with<'a>(
+    c: &Connection,
+    observed: &'a Observation,
+    require_reconciliation: bool,
+    interrupted: &mut Option<InterruptedTurn>,
+) -> Result<(SandboxToolTerminalRef, Cow<'a, ToolRecord>)> {
+    if let Some((seq, record)) = &observed.terminal {
+        return Ok((
+            SandboxToolTerminalRef::ToolFinished(*seq),
+            Cow::Borrowed(record),
+        ));
+    }
+    let turn = match interrupted {
+        Some(turn) => turn,
+        None => interrupted.insert(interrupted_turn_in(c, &observed.intent.run_id)?),
+    };
+    if turn.run_id != observed.intent.run_id
+        || turn.turn_id != observed.intent.turn_id
         || (require_reconciliation && !turn.needs_reconciliation)
     {
         return Err(Error::Conflict(
@@ -572,15 +676,14 @@ fn terminal_in_with(
         ));
     }
     let mut matches = turn
-        .tool_records
-        .into_iter()
-        .filter(|record| record.call.id == observed.intent.call_id);
-    let record = matches.next().ok_or(Error::Conflict(
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.call.id == observed.intent.call_id);
+    let (index, record) = matches.next().ok_or(Error::Conflict(
         "original Turn lacks interrupted tool intent",
     ))?;
-    if record.call != observed.record.call
-        || record.effect != observed.record.effect
-        || record.execution_site != observed.record.execution_site
+    if !same_tool_intent(&observed.record, record)
         || record.status != ToolStatus::Interrupted
         || record.output.is_some()
         || matches.next().is_some()
@@ -589,7 +692,10 @@ fn terminal_in_with(
             "original Turn differs from interrupted tool intent",
         ));
     }
-    Ok((SandboxToolTerminalRef::InterruptedTurn(node_id), record))
+    Ok((
+        SandboxToolTerminalRef::InterruptedTurn(turn.node_id.clone()),
+        Cow::Owned(turn.records.swap_remove(index)),
+    ))
 }
 
 /// Retain only the original closure identity, never a second tool result.
@@ -642,6 +748,20 @@ pub(super) fn record_quiescence_in(
     append_fact(tx, &intent.effect_id(), QUIESCENT, actor, &outcome)
 }
 
+// An independent inspection can release directly, but cannot contradict
+// an existing worker outcome or a successful original tool.
+fn matches_direct_outcome(
+    c: &Connection,
+    effect_id: &str,
+    outcome: SandboxEffectOutcome,
+    record: &ToolRecord,
+) -> Result<bool> {
+    Ok(outcome != SandboxEffectOutcome::Unknown
+        && !(outcome == SandboxEffectOutcome::NotStarted && record.status == ToolStatus::Succeeded)
+        && fact_in::<SandboxEffectOutcome>(c, effect_id, QUIESCENT)?
+            .is_none_or(|prior| prior == outcome))
+}
+
 pub(super) fn release_in(
     tx: &Transaction<'_>,
     intent: &Intent,
@@ -663,11 +783,9 @@ pub(super) fn release_in(
         return Err(Error::Conflict("original source effect intent changed"));
     }
     let (terminal, record) = terminal_in(tx, &observed)?;
-    if outcome == SandboxEffectOutcome::Unknown
-        || fact_in::<SandboxEffectOutcome>(tx, &intent.effect_id(), QUIESCENT)?
-            .is_some_and(|prior| prior != outcome)
-        || (outcome == SandboxEffectOutcome::NotStarted && record.status == ToolStatus::Succeeded)
-        || fact_in::<Release>(tx, &intent.effect_id(), RELEASED)?.is_some()
+    let effect_id = intent.effect_id();
+    if !matches_direct_outcome(tx, &effect_id, outcome, &record)?
+        || fact_in::<Release>(tx, &effect_id, RELEASED)?.is_some()
     {
         return Err(Error::Conflict(
             "invalid or already settled source custody release",
@@ -675,7 +793,7 @@ pub(super) fn release_in(
     }
     append_fact(
         tx,
-        &intent.effect_id(),
+        &effect_id,
         RELEASED,
         actor,
         &Release::new(terminal, outcome),
@@ -924,6 +1042,7 @@ fn closed_direct_run_in(c: &Connection, key: AgentKey<'_>, turn: u64) -> Result<
 }
 
 struct DirectRun {
+    active: bool,
     actor: PrincipalId,
     input: crate::ActorInputAdmission,
     process_id: String,
@@ -941,11 +1060,13 @@ fn direct_run_in(
     turn: u64,
 ) -> Result<DirectRun> {
     let scope = StoreScope::load(c)?;
-    let row: Option<(String, u64, u64, String, String, String)> = db(c
+    let row: Option<(String, u64, u64, String, String, String, bool)> = db(c
         .query_row(
             "SELECT r.produced_from_head,r.produced_from_revision,
-                r.produced_from_writer_epoch,r.prompt_node,r.identity_json,r.owner_process_id
+                r.produced_from_writer_epoch,r.prompt_node,r.identity_json,r.owner_process_id,
+                r.status='running' AND b.active_run IS r.id
          FROM runs r
+         JOIN branches b ON b.session_id=r.session_id AND b.id=r.branch_id
          JOIN local_process_incarnations p ON p.process_id=r.owner_process_id
          JOIN llm_operations o ON o.id=r.operation_id
          WHERE r.id=?1 AND r.session_id=?2 AND r.branch_id=?3 AND r.turn_id=?4
@@ -970,13 +1091,14 @@ fn direct_run_in(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional())?;
-    let (head, rev, epoch, prompt_node, identity, process_id) = row.ok_or(Error::Denied(
-        "Run lacks exact direct original owner admission",
-    ))?;
+    let (head, rev, epoch, prompt_node, identity, process_id, active) = row.ok_or(
+        Error::Denied("Run lacks exact direct original owner admission"),
+    )?;
     let identity: InvocationIdentity = crate::decode(&identity)?;
     let prompt = crate::node_in(c, session, &prompt_node)?;
     if prompt.kind != "prompt"
@@ -1027,6 +1149,7 @@ fn direct_run_in(
         }
     }
     Ok(DirectRun {
+        active,
         actor: identity.actor,
         input,
         process_id,
@@ -1056,8 +1179,7 @@ fn require_unclaimed_run_in(
         c,
         run,
         &reference,
-        turn,
-        &original.actor,
+        &original,
         run_recovery::RecoveryScope::DirectSources,
         |observed, route| run_recovery::require_unclaimed_no_start(c, observed, route),
     )?;
@@ -1128,14 +1250,12 @@ pub(crate) fn require_owner_recovery_in(
             ));
         }
         let reference = agent_owner::canonical_ref(c, key)?;
-        let mut starts = db(c.prepare_cached(
+        let mut starts = db(c.prepare_cached(concat!(
             "SELECT e.seq,json_extract(e.payload,'$.record.call.id') FROM run_events e
-             WHERE e.run_id=?1 AND e.kind='tool_started' AND EXISTS(
-               SELECT 1 FROM commit_log l WHERE l.entity_type='source_effect'
-                 AND l.kind='source.effect.claimed' AND
-                 (l.entity_id='source-tool:'||e.seq OR l.entity_id GLOB 'source-tool:'||e.seq||':*'))
-             ORDER BY e.seq LIMIT 513",
-        ))?;
+             WHERE e.run_id=?1 AND e.kind='tool_started' AND EXISTS ",
+            source_claim_rows!(),
+            " ORDER BY e.seq LIMIT 513"
+        )))?;
         let mut starts = db(starts.query([&run]))?;
         let mut count = 0;
         while let Some(start) = db(starts.next())? {
@@ -1239,18 +1359,20 @@ impl Claim {
 }
 
 fn released_in(
-    tx: &Transaction<'_>,
-    observed: &Observation,
+    c: &Connection,
+    intent: &Intent,
     terminal: &SandboxToolTerminalRef,
+    record: &ToolRecord,
 ) -> Result<Option<SandboxEffectOutcome>> {
-    let Some(release) = fact_in::<Release>(tx, &observed.intent.effect_id(), RELEASED)? else {
+    let effect_id = intent.effect_id();
+    let Some(release) = fact_in::<Release>(c, &effect_id, RELEASED)? else {
         return Ok(None);
     };
     if release != Release::new(terminal.clone(), release.outcome)
-        || release.outcome == SandboxEffectOutcome::Unknown
+        || !matches_direct_outcome(c, &effect_id, release.outcome, record)?
     {
         return Err(Error::Storage(
-            "source custody release differs from original terminal",
+            "source custody release differs from original terminal or outcome",
         ));
     }
     Ok(Some(release.outcome))
@@ -1309,12 +1431,11 @@ impl SessionStore {
                 "Graph source effects settle at their exact nodes",
             ));
         }
-        let Some(_) = claim_in(&tx, &observed.intent.effect_id())? else {
+        let Some(claim) = original_claim_in(&tx, &observed.intent)? else {
             return Ok(None);
         };
-        let claim = require_claim(&tx, &observed.intent)?;
-        let (terminal_ref, _) = terminal_in(&tx, &observed)?;
-        if let Some(outcome) = released_in(&tx, &observed, &terminal_ref)? {
+        let (terminal_ref, record) = terminal_in(&tx, &observed)?;
+        if let Some(outcome) = released_in(&tx, &observed.intent, &terminal_ref, &record)? {
             return Ok(Some(outcome));
         }
         let Some(outcome) =
@@ -1512,7 +1633,8 @@ impl SessionStore {
             }
             let (terminal_ref, terminal) = terminal_in(&tx, &observed)?;
             if node.is_none() {
-                if let Some(outcome) = released_in(&tx, &observed, &terminal_ref)? {
+                if let Some(outcome) = released_in(&tx, &observed.intent, &terminal_ref, &terminal)?
+                {
                     return Ok(outcome);
                 }
             }
@@ -1539,6 +1661,7 @@ impl SessionStore {
             };
             let (lease, sources) = reclaim()?;
             let intent = claim.intent;
+            let terminal = terminal.into_owned();
             let recovery = SandboxToolRecovery {
                 effect_id: intent.effect_id(),
                 agent_ref: intent.agent_ref,

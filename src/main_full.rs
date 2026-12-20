@@ -218,6 +218,13 @@ enum TopCommand {
         /// writers and preserve the original namespace and layout.
         approval: PathBuf,
     },
+    /// Release one source Process effect from recorded quiescence only.
+    /// Never inspect or launch workers, or reconcile the Run.
+    #[cfg(feature = "workspace")]
+    SourceProcessRelease(native_source_recovery::ProcessRelease),
+    /// Offline release of one abandoned finite Process layout claim. Never reruns a Job.
+    #[cfg(feature = "workspace")]
+    ProcessLayoutRelease(native_source_recovery::LayoutRelease),
     /// Reconcile a native Turn after each direct tool and native Graph node
     /// is released or proven not started. Excludes Process routes.
     #[cfg(feature = "workspace")]
@@ -2240,6 +2247,10 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
         TopCommand::SandboxRetention { approval } => sandbox_retention::run(&approval),
         #[cfg(feature = "workspace")]
         TopCommand::NativeSourceRecover { approval } => native_source_recovery::run(&approval),
+        #[cfg(feature = "workspace")]
+        TopCommand::SourceProcessRelease(args) => args.run(),
+        #[cfg(feature = "workspace")]
+        TopCommand::ProcessLayoutRelease(args) => args.run(),
         #[cfg(feature = "workspace")]
         TopCommand::NativeTurnReconcile(args) => {
             args.reconcile(SessionStore::reconcile_native_turn)

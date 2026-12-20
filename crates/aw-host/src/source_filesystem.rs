@@ -364,12 +364,13 @@ where
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        let runtime = crate::source_authority::source_runtime()?;
         let resolve = self.resolve.clone();
         let resolve_context = ctx.clone();
-        let NativeSourceAdmission { authority, layout } =
-            tokio::task::spawn_blocking(move || resolve(&resolve_context, tool))
-                .await
-                .map_err(|_| Error::Protocol("source materialization resolver failed"))??;
+        let NativeSourceAdmission { authority, layout } = runtime
+            .spawn_blocking(move || resolve(&resolve_context, tool))
+            .await
+            .map_err(|_| Error::Protocol("source materialization resolver failed"))??;
         let policy = authority.policy();
         if policy.agent_ref != self.agent.canonical_ref() {
             return Err(Error::Denied(
@@ -436,13 +437,12 @@ where
             |_| Ok(authority),
             |driver, plan, _| Ok((driver.prepare(plan, layout)?, request)),
         )?;
-        let live = prepared.authority().tool.clone();
-        let ((layout, request), authority, lease) = prepared.admit_with_authority()?;
-        // The actual worker owns the Store lease as well as the pinned
-        // directory and live policy. A dropped awaiter must not lose a
-        // factual completion or release the original Store owner.
-        tokio::task::spawn_blocking(move || {
-            let (result, outcome) = if cancellation.is_cancelled() || !live.is_live() {
+        // A queued worker has not started. Claim on entry and keep custody
+        // through factual settlement even if the awaiter disappears.
+        let prepared = prepared.into_owned();
+        let worker = runtime.spawn_blocking(move || {
+            let ((layout, request), authority, lease) = prepared.admit_with_authority()?;
+            let (result, outcome) = if cancellation.is_cancelled() || !authority.tool.is_live() {
                 (Err(Error::Cancelled), SandboxEffectOutcome::NotStarted)
             } else {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -475,9 +475,8 @@ where
             }
             drop(authority);
             result.map(|result| (result, outcome))
-        })
-        .await
-        .map_err(|_| {
+        });
+        worker.await.map_err(|_| {
             Error::Protocol("native source worker outcome uncertain; inspect before retry")
         })?
     }

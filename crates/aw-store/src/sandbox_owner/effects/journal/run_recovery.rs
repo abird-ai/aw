@@ -10,10 +10,10 @@ use crate::{
 };
 use aw_agent_core::tool::ToolClaimRoute;
 use aw_tools::{
-    filesystem::{access::Action, schema::Tool},
+    filesystem::{access::Action, batch::Graph, schema::Tool},
     OperationId,
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 const NATIVE_NOTE: &str =
     "Original native source releases or claim-gated no-start verified; original Run retained, no replay";
@@ -44,13 +44,13 @@ pub(super) enum RecoveryScope {
     DirectSources,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IntentRoute {
     Native,
     Process(OperationId),
     Graph {
         marker: ToolClaimRoute,
         process: Option<OperationId>,
+        graph: Graph,
     },
 }
 
@@ -63,10 +63,11 @@ impl IntentRoute {
                 .claim_route
                 .filter(|marker| marker.is_source_graph())
             {
-                let graph = super::node::original_graph(observed)?;
+                let (graph, process) = super::node::original_graph(observed)?;
                 return Ok(Self::Graph {
                     marker,
-                    process: super::node::graph_process(&graph)?,
+                    process,
+                    graph,
                 });
             }
         }
@@ -100,8 +101,8 @@ impl IntentRoute {
         Err(Error::Denied("Run contains an unsupported source intent"))
     }
 
-    fn marker(self) -> ToolClaimRoute {
-        match self {
+    fn marker(&self) -> ToolClaimRoute {
+        match *self {
             Self::Native => ToolClaimRoute::NativeSourceV1,
             Self::Process(_) => ToolClaimRoute::ProcessSourceV1,
             Self::Graph { marker, .. } => marker,
@@ -109,6 +110,7 @@ impl IntentRoute {
     }
 }
 
+#[derive(Default)]
 pub(super) struct IntentSummary {
     pub count: usize,
     pub possible_effect: bool,
@@ -121,17 +123,19 @@ pub(super) struct IntentSummary {
 impl IntentSummary {
     fn observe_route(
         &mut self,
-        route: IntentRoute,
+        route: &IntentRoute,
         observed: &Observation,
         scope: RecoveryScope,
     ) -> Result<()> {
-        match route {
+        match *route {
             IntentRoute::Native => {
                 self.native = true;
                 self.legacy_native |=
                     observed.source.claim_route != Some(ToolClaimRoute::NativeSourceV1);
             }
-            IntentRoute::Graph { marker, process } => {
+            IntentRoute::Graph {
+                marker, process, ..
+            } => {
                 // Scope follows the sealed constructor, not the nodes that
                 // happened to run. A Process Graph can contain only reads.
                 if (scope == RecoveryScope::NativeOnly
@@ -206,16 +210,9 @@ impl IntentSummary {
 pub(super) fn require_unclaimed_no_start(
     c: &Connection,
     observed: &Observation,
-    route: IntentRoute,
+    route: &IntentRoute,
 ) -> Result<()> {
-    if matches!(route, IntentRoute::Graph { .. }) {
-        return super::node::require_unclaimed_graph(c, observed);
-    }
-    let effect_id = observed.intent.effect_id();
     if observed.source.claim_route != Some(route.marker())
-        || claim_in(c, &effect_id)?.is_some()
-        || fact_in::<SandboxEffectOutcome>(c, &effect_id, QUIESCENT)?.is_some()
-        || fact_in::<Release>(c, &effect_id, RELEASED)?.is_some()
         || observed
             .terminal
             .as_ref()
@@ -225,18 +222,7 @@ pub(super) fn require_unclaimed_no_start(
             "unclaimed intent lacks positive original no-start evidence",
         ));
     }
-    let leased: bool = db(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM local_coordination_leases
-          WHERE scope_kind='execution' AND scope_key GLOB 'source-mutation:*' AND run_id=?1)",
-        [&effect_id],
-        |row| row.get(0),
-    ))?;
-    if leased {
-        return Err(Error::Conflict(
-            "unclaimed source intent has contradictory source custody",
-        ));
-    }
-    Ok(())
+    require_no_custody(c, &observed.intent.effect_id())
 }
 
 pub(super) fn require_git_layout(sandbox: &SandboxSnapshot) -> Result<()> {
@@ -249,28 +235,30 @@ pub(super) fn require_git_layout(sandbox: &SandboxSnapshot) -> Result<()> {
     Ok(())
 }
 
-/// One bounded original intent scan for startup and terminal reconciliation.
+/// The same transaction has already proved the direct owner Input and
+/// excluded every other authority segment. Pair original journal rows once,
+/// retaining only open intents and the IDs needed to reject duplicates.
 pub(super) fn inspect_source_intents(
     c: &Connection,
     run: &str,
     agent: &str,
-    turn: u64,
-    actor: &PrincipalId,
+    original: &DirectRun,
     scope: RecoveryScope,
-    mut inspect: impl FnMut(&Observation, IntentRoute) -> Result<()>,
+    mut inspect: impl FnMut(&Observation, &IntentRoute) -> Result<()>,
 ) -> Result<IntentSummary> {
+    label(agent, 2048)?;
     let mut query = db(c.prepare_cached(
-        "SELECT seq,payload FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513",
+        "SELECT payload,seq,kind FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 513",
     ))?;
     let mut rows = db(query.query([run]))?;
-    let mut starts = BTreeSet::new();
-    let mut summary = IntentSummary {
-        count: 0,
-        possible_effect: false,
-        native: false,
-        legacy_native: false,
-        graph: None,
-        process: None,
+    let mut calls = BTreeMap::<String, Option<Box<Observation>>>::new();
+    let mut summary = IntentSummary::default();
+    let mut visit = |observed: &Observation| {
+        let route = IntentRoute::from_observed(observed)?;
+        summary.observe_route(&route, observed, scope)?;
+        summary.count += 1;
+        summary.possible_effect |= observed.record.effect != ToolEffect::Read;
+        inspect(observed, &route)
     };
     let mut count = 0;
     while let Some(row) = db(rows.next())? {
@@ -278,34 +266,51 @@ pub(super) fn inspect_source_intents(
         if count > 512 {
             return Err(Error::Limit("original Run journal exceeds bound"));
         }
-        let seq: u64 = db(row.get(0))?;
-        match crate::decode::<JournalEntry>(&db(row.get::<_, String>(1))?)? {
-            JournalEntry::ToolStarted { record, .. } => {
-                if record.execution_site != "local" || !starts.insert(record.call.id.clone()) {
-                    return Err(Error::Denied(
-                        "Run contains an unsupported or ambiguous source intent",
-                    ));
-                }
-                let observed = observe(c, agent, turn, &record.call.id)?;
-                if observed.intent.run_id != run
-                    || observed.intent.started_seq != seq
-                    || &observed.intent.actor != actor
-                    || !observed.source.is_trusted_host()
-                {
+        let (seq, entry) = sequenced_journal_row(row)?;
+        match entry {
+            JournalEntry::ToolStarted { record, source } => {
+                let source = require_start(&record, source)?;
+                if record.execution_site != "local" || !source.is_trusted_host() {
                     return Err(Error::Denied("source intent differs from original Run"));
                 }
-                let route = IntentRoute::from_observed(&observed)?;
-                // Fixed marked native routes may coexist with one
-                // foreground Process constructor. Never mix shell names
-                // or reinterpret an unmarked legacy tool.
-                summary.observe_route(route, &observed, scope)?;
-                inspect(&observed, route)?;
-                summary.possible_effect |= record.effect != ToolEffect::Read;
+                let intent = Intent {
+                    agent_ref: agent.to_owned(),
+                    turn_id: original.input.turn_id,
+                    call_id: record.call.id.clone(),
+                    run_id: run.to_owned(),
+                    started_seq: seq,
+                    actor: original.actor.clone(),
+                    node: None,
+                };
+                let observed = Observation {
+                    intent,
+                    record,
+                    source,
+                    terminal: None,
+                    active: original.active,
+                    writer_epoch: original.input.writer_epoch,
+                };
+                let id = observed.intent.call_id.clone();
+                if calls.insert(id, Some(Box::new(observed))).is_some() {
+                    return Err(Error::Conflict("ambiguous original tool intent"));
+                }
             }
-            JournalEntry::ToolFinished { record } if !starts.contains(&record.call.id) => {
-                return Err(Error::Conflict(
-                    "original ToolFinished has no matching intent",
-                ))
+            JournalEntry::ToolFinished { record } => {
+                let mut observed = calls
+                    .get_mut(&record.call.id)
+                    .and_then(Option::take)
+                    .ok_or(Error::Conflict(
+                        "original ToolFinished has no matching intent",
+                    ))?;
+                require_finish(observed.intent.started_seq, &observed.record, seq, &record)?;
+                observed.terminal = Some((seq, record));
+                visit(&observed)?;
+            }
+            JournalEntry::ToolDenied { record } => {
+                aw_agent_core::journal::validate_denial(&record)?;
+                if calls.insert(record.call.id, None).is_some() {
+                    return Err(Error::Conflict("ambiguous original tool denial"));
+                }
             }
             JournalEntry::ToolRevised { .. } => {
                 return Err(Error::Denied(
@@ -315,7 +320,9 @@ pub(super) fn inspect_source_intents(
             _ => {}
         }
     }
-    summary.count = starts.len();
+    for observed in calls.into_values().flatten() {
+        visit(&observed)?;
+    }
     Ok(summary)
 }
 
@@ -326,8 +333,7 @@ fn require_releases(
     run: &str,
     agent: &str,
     sandbox: &SandboxSnapshot,
-    turn: u64,
-    actor: &PrincipalId,
+    original: &DirectRun,
     scope: RecoveryScope,
 ) -> Result<(IntentSummary, usize, usize)> {
     let native = DriverKey::builtin("native-filesystem")?;
@@ -348,9 +354,11 @@ fn require_releases(
     };
     let mut no_start = 0;
     let mut effects = 0;
-    let summary = inspect_source_intents(c, run, agent, turn, actor, scope, |observed, route| {
-        if matches!(route, IntentRoute::Graph { .. }) {
-            let (claimed, unclaimed) = super::node::require_graph_releases(c, observed, verify)?;
+    let mut interrupted = None;
+    let summary = inspect_source_intents(c, run, agent, original, scope, |observed, route| {
+        if let IntentRoute::Graph { graph, .. } = route {
+            let (claimed, unclaimed) =
+                super::node::require_graph_releases(c, observed, graph, &mut interrupted, verify)?;
             effects += claimed;
             no_start += unclaimed;
             return Ok(());
@@ -358,39 +366,28 @@ fn require_releases(
         if observed.active {
             return Err(Error::Denied("source Run is still active"));
         }
-        if claim_in(c, &observed.intent.effect_id())?.is_none() {
+        let Some(claim) = original_claim_in(c, &observed.intent)? else {
             require_unclaimed_no_start(c, observed, route)?;
-            let (_, record) =
-                terminal_in_with(c, observed, observed.record.effect != ToolEffect::Read)?;
-            if record.status == ToolStatus::Succeeded {
-                return Err(Error::Conflict(
-                    "unclaimed source intent cannot have succeeded",
-                ));
-            }
+            terminal_in_with(
+                c,
+                observed,
+                observed.record.effect != ToolEffect::Read,
+                &mut interrupted,
+            )?;
             no_start += 1;
             return Ok(());
-        }
-        let claim = require_claim(c, &observed.intent)?;
-        if route == IntentRoute::Native && claim.driver != native {
+        };
+        if matches!(route, IntentRoute::Native) && claim.driver != native {
             return Err(Error::Denied("native Run effect driver changed"));
         }
         verify(&claim)?;
-        let (terminal, record) = terminal_in(c, observed)?;
-        match released_in(c, observed, &terminal)? {
-            Some(SandboxEffectOutcome::NotStarted) if record.status == ToolStatus::Succeeded => {
-                return Err(Error::Conflict(
-                    "no-start release contradicts original success",
-                ));
-            }
-            Some(_) => {
-                effects += 1;
-            }
-            None => {
-                return Err(Error::Conflict(
-                    "original effect has no positive source release",
-                ))
-            }
+        let (terminal, record) = terminal_in_with(c, observed, true, &mut interrupted)?;
+        if released_in(c, &observed.intent, &terminal, &record)?.is_none() {
+            return Err(Error::Conflict(
+                "original effect has no positive source release",
+            ));
         }
+        effects += 1;
         Ok(())
     })?;
     summary.require_layout(sandbox)?;
@@ -420,7 +417,9 @@ pub(super) fn authorize_closed_run_in(
         tx,
         &sandbox.ok_or(Error::Denied("source recovery requires bound Sandbox"))?,
     )?;
-    if lifecycle != "open"
+    // Close holds admission and waits for these original effects and
+    // Input receipts. Recovery must not require reopening the Agent.
+    if !matches!(lifecycle.as_str(), "open" | "closing")
         || sandbox.lifecycle != SandboxLifecycle::Open
         || sandbox.project_ref != project.canonical()
         || sandbox.layout_digest != layout.digest
@@ -499,7 +498,7 @@ impl SessionStore {
                 original,
             } = closed;
             let (summary, source_effects, unclaimed_no_start) =
-                require_releases(&tx, &run, agent_ref, &sandbox, turn, &original.actor, scope)?;
+                require_releases(&tx, &run, agent_ref, &sandbox, &original, scope)?;
             let effectful = summary.possible_effect;
             let note = summary.note();
             if effectful != possible {

@@ -385,7 +385,8 @@ fn require_signing_environment(spawn: &SpawnOnce<'_>) -> Result<()> {
 fn signing_hex(proof: &[u8; 32]) -> [u8; 65] {
     let mut hex = [b'\n'; 65];
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for (byte, pair) in proof.iter().zip(hex[..64].chunks_exact_mut(2)) {
+    let (pairs, _) = hex.as_chunks_mut::<2>();
+    for (byte, pair) in proof.iter().zip(pairs) {
         pair[0] = DIGITS[(byte >> 4) as usize];
         pair[1] = DIGITS[(byte & 15) as usize];
     }
@@ -539,15 +540,18 @@ where
     P: Send + 'static,
     A: SandboxEffectAuthority + Send + 'static,
 {
+    let runtime = crate::source_authority::source_runtime()?;
+    let prepared = prepared.into_owned();
     let abandoned = CancellationToken::new();
-    let control = SourceProcessControl {
-        tool: prepared.authority().tool.clone(),
-        cancellation,
-        abandoned: Some(abandoned.clone()),
-    };
-    let _awaiter = CancelAwaiter(abandoned);
-    let (launch, authority, boundary, source) = prepared.admit_with_launch_authority()?;
-    tokio::spawn(async move {
+    let _awaiter = CancelAwaiter(abandoned.clone());
+    let worker = runtime.spawn(async move {
+        // A task discarded before its first poll must leave no claim.
+        let (launch, authority, boundary, source) = prepared.admit_with_launch_authority()?;
+        let control = SourceProcessControl {
+            tool: authority.tool.clone(),
+            cancellation,
+            abandoned: Some(abandoned),
+        };
         let receipt = match spawn_source_process(
             launch, authority, boundary, deadline, &control, outputs, project,
         )
@@ -581,13 +585,14 @@ where
         .unwrap_or(Err(Error::Protocol(
             "source Process settlement worker failed; inspect before retry",
         )));
-        SourceProcessCompletion {
+        Ok(SourceProcessCompletion {
             receipt,
             quiescence,
-        }
-    })
-    .await
-    .map_err(|_| Error::Protocol("source Process owner failed; inspect before retry"))
+        })
+    });
+    worker
+        .await
+        .map_err(|_| Error::Protocol("source Process owner failed; inspect before retry"))?
 }
 
 /// Consume a registered driver's prepared launch through the original
@@ -619,6 +624,7 @@ where
     P: Send + 'static,
     A: SandboxEffectAuthority + Send + 'static,
 {
+    crate::source_authority::source_runtime()?;
     let tool = prepared.authority().tool.clone();
     let control = SourceProcessControl {
         tool: tool.clone(),
@@ -757,24 +763,22 @@ mod tests {
             tool_root: layout.tool_root.join("fixture-isolated"),
             ..layout.clone()
         };
-        let sandbox = store
+        let isolated = store
             .sandbox_create_fresh_with_sources(actor, project, &isolated, sources)
-            .unwrap()
-            .canonical_ref;
+            .unwrap();
         let mut c = Connection::open(database).unwrap();
         let tx = c.transaction().unwrap();
+        let sandbox: String = tx
+            .query_row(
+                "UPDATE agent_state_current SET admission='held'
+                 WHERE session_id=?1 AND branch_id=?2 RETURNING sandbox_id",
+                params![session, branch],
+                |row| row.get(0),
+            )
+            .unwrap();
         tx.execute(
-            "UPDATE sandboxes_current SET (tool_root,working_directory,layout_digest)=(
-                 SELECT s.tool_root,s.working_directory,s.layout_digest
-                 FROM sandboxes_current s JOIN agent_state_current a ON a.sandbox_id=s.sandbox_id
-                 WHERE a.session_id=?2 AND a.branch_id=?3) WHERE sandbox_id=?1",
-            params![sandbox, session, branch],
-        )
-        .unwrap();
-        tx.execute(
-            "UPDATE agent_state_current SET sandbox_id=?1,admission='held'
-             WHERE session_id=?2 AND branch_id=?3",
-            params![sandbox, session, branch],
+            "UPDATE sandbox_source_bindings_current SET sandbox_id=?1 WHERE sandbox_id=?2",
+            params![sandbox, isolated.canonical_ref],
         )
         .unwrap();
         tx.commit().unwrap();
@@ -1168,6 +1172,24 @@ mod tests {
         let deadline = || Instant::now() + Duration::from_secs(5);
         assert!(prepare("host:absent", capture()).is_err());
 
+        // A stopped runtime drops the task without polling it. The same
+        // original intent must still be unclaimed, not a source hazard.
+        {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let handle = runtime.handle().clone();
+            runtime.shutdown_background();
+            let _entered = handle.enter();
+            let result = run_source_process(
+                prepare("host:stale", capture()).unwrap(),
+                deadline(),
+                CancellationToken::new(),
+                |_| -> Result<()> { panic!("discarded task cannot have a terminal") },
+            )
+            .await;
+            assert!(matches!(result, Err(Error::Protocol(_))));
+        }
         let stale = prepare("host:stale", capture()).unwrap();
         agent
             .revoke_registered_source_tool(&actor, "bash", &ToolSource::trusted_host())
@@ -2192,6 +2214,30 @@ mod tests {
             sandbox.rev + 4 + broker_revisions
         );
         assert!(reopened.activate(&actor, &session.id, &branch.id).is_err());
+
+        // The independent release above had no worker fact. A conflicting
+        // fact must invalidate lookup, not trigger a second inspection.
+        let db = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
+        db.execute(
+            "INSERT INTO commit_log(event_id,store_id,tx_id,kind,entity_type,entity_id,
+                                    actor,schema_version,payload_json,created_at)
+             SELECT 'late-worker',store_id,'late-worker','source.effect.quiescent',
+                    entity_type,entity_id,actor,schema_version,
+                    json_object('sync_scope','local','fact','not_started'),created_at
+             FROM commit_log WHERE entity_id=?1 AND kind='source.effect.released'",
+            [&unresolved_id],
+        )
+        .unwrap();
+        assert!(matches!(
+            reopened.sandbox_recover_tool_source_effect(
+                &actor,
+                &reference,
+                1,
+                "host:unproven",
+                |_| panic!("contradictory custody must not be retried")
+            ),
+            Err(Error::Storage(_))
+        ));
     }
 
     // Original route receives an existing Tool. The source-aware route must

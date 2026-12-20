@@ -16,7 +16,7 @@ use aw_agent_core::{
 };
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
+use std::{borrow::Cow, future::Future};
 
 pub(crate) mod journal;
 pub use journal::{
@@ -245,7 +245,7 @@ fn observe_in(
 /// or source lease exists until start atomically revalidates and admits it.
 #[must_use = "start only through the fenced handoff"]
 pub struct PreparedSandboxEffect<'a, P, A> {
-    store: &'a SessionStore,
+    store: Cow<'a, SessionStore>,
     request: SandboxEffectRequest,
     boundary: Boundary,
     vault_projection: Option<crate::VaultProcessProjectionClaim>,
@@ -255,6 +255,19 @@ pub struct PreparedSandboxEffect<'a, P, A> {
 }
 
 impl<P, A: SandboxEffectAuthority> PreparedSandboxEffect<'_, P, A> {
+    /// Move inert preparation to a worker without claiming any source.
+    /// Keep the original Store open; admission still rechecks the full boundary.
+    pub fn into_owned(self) -> PreparedSandboxEffect<'static, P, A> {
+        PreparedSandboxEffect {
+            store: Cow::Owned(self.store.into_owned()),
+            request: self.request,
+            boundary: self.boundary,
+            vault_projection: self.vault_projection,
+            prepared: self.prepared,
+            authority: self.authority,
+        }
+    }
+
     pub fn plan(&self) -> &SandboxEffectPlan {
         &self.boundary.plan
     }
@@ -380,6 +393,7 @@ impl<P, A: SandboxEffectAuthority> PreparedSandboxEffect<'_, P, A> {
             prepared,
             vault_projection,
         } = self;
+        let store = store.as_ref();
         let barrier = authority.with_admission(|| {
             let mut connection = store.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -829,13 +843,16 @@ impl SessionStore {
             let mut connection = self.connection()?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             let boundary = observe_in(self, &tx, &request, driver.descriptor(), &authority, None)?;
+            // Check prior use before driver preparation. The open source
+            // layout excludes new aliases; handoff rechecks this exact snapshot.
+            boundary.plan.sandbox.require_source_input_in(&tx)?;
             boundary.mutation_set()?.require_unleased_in(&tx)?;
             db(tx.commit())?;
             Ok(boundary)
         })?;
         let prepared = prepare(&implementation, &boundary.plan, &authority)?;
         Ok(PreparedSandboxEffect {
-            store: self,
+            store: Cow::Borrowed(self),
             request,
             boundary,
             vault_projection: None,
