@@ -387,7 +387,9 @@ impl ContainmentRequirement {
         }
     }
 
-    fn require_supported(self) -> Result<()> {
+    /// Reject an unsupported minimum before arming external launch custody.
+    /// Success is not containment proof; the Process rechecks at launch.
+    pub fn require_supported(self) -> Result<()> {
         // Current DirectScope: Unix process groups cannot exclude setsid;
         // Windows attaches a private Job before resuming the suspended child.
         // Selection/setup failure is never a reason to fall back.
@@ -1212,29 +1214,41 @@ impl Process {
         Ok(self.finish(exit, Some(stop), occupancy).await)
     }
 
-    pub async fn wait<C: core::future::Future<Output = ()>>(
-        mut self,
+    pub async fn wait<C: Future<Output = ()>>(
+        self,
         cancellation: C,
+        deadline: Duration,
+    ) -> ProcessResult {
+        self.wait_with_stop(
+            async move {
+                cancellation.await;
+                StopReason::Cancelled
+            },
+            deadline,
+        )
+        .await
+    }
+
+    /// Wait for natural exit or a semantic stop request. A ready request
+    /// still settles an already exited leader without attributing its exit.
+    pub async fn wait_with_stop(
+        mut self,
+        stop: impl Future<Output = StopReason>,
         deadline: Duration,
     ) -> ProcessResult {
         let absolute = self.wait_deadline(deadline);
         #[cfg(target_os = "linux")]
         if let Some(socket) = self.request_socket.take() {
-            return self
-                .wait_with_request_socket(socket, cancellation, absolute)
-                .await;
+            return self.wait_with_request_socket(socket, stop, absolute).await;
         }
-        let timer = sleep_until(absolute);
-        tokio::pin!(timer);
-        let cancellation = cancellation;
-        tokio::pin!(cancellation);
+        tokio::pin!(stop);
         let (exit, stop, occupancy) = tokio::select! {
             biased;
-            _ = &mut cancellation => {
-                let (record, exit, occupancy) = self.stop(StopReason::Cancelled).await;
+            reason = &mut stop => {
+                let (record, exit, occupancy) = self.stop(reason).await;
                 (exit, Some(record), occupancy)
             },
-            _ = &mut timer => {
+            _ = sleep_until(absolute) => {
                 let (record, exit, occupancy) = self.stop(StopReason::Timeout).await;
                 (exit, Some(record), occupancy)
             },
@@ -1250,10 +1264,10 @@ impl Process {
     }
 
     #[cfg(target_os = "linux")]
-    async fn wait_with_request_socket<C: Future<Output = ()>>(
+    async fn wait_with_request_socket(
         mut self,
         socket: Box<request_socket::RequestSocket>,
-        cancellation: C,
+        stop: impl Future<Output = StopReason>,
         absolute: Instant,
     ) -> ProcessResult {
         // The socket future belongs to this wait, not a detached task.
@@ -1270,7 +1284,7 @@ impl Process {
             };
             tokio::select! {
                 biased;
-                _ = cancellation => End::Stop(StopReason::Cancelled),
+                reason = stop => End::Stop(reason),
                 _ = sleep_until(absolute) => End::Stop(StopReason::Timeout),
                 ready = self.scope.wait_ready() => End::Ready(ready),
                 _ = service => unreachable!("request service cannot resolve the Process"),
@@ -1284,7 +1298,7 @@ impl Process {
                     (exit, Some(record), occupancy)
                 }
             },
-            End::Ready(Err(_)) | End::Stop(StopReason::RuntimeError) => {
+            End::Ready(Err(_)) => {
                 let (record, exit, occupancy) = self.stop(StopReason::RuntimeError).await;
                 (exit, Some(record), occupancy)
             }
@@ -1888,6 +1902,38 @@ mod tests {
         assert_eq!(result.terminal.exit, ProcessExit::Code(0));
         assert_eq!(result.terminal.stop_reason(), None);
         assert_eq!(result.output.stdout.head, b"hello");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_stdin_after_exit_preserves_the_original_terminal_and_output() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf done; exit 9"]);
+        let mut process = Process::spawn(
+            cmd,
+            SpawnOptions {
+                stdin_open: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(5), process.scope.wait_ready())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(process.write(b"late").await.is_err());
+        let result = process
+            .wait_with_stop(
+                std::future::ready(StopReason::RuntimeError),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(result.terminal.exit, ProcessExit::Code(9));
+        assert_eq!(result.terminal.stop_reason(), None);
+        assert_eq!(result.output.stdout.head, b"done");
+        assert!(result.terminal.output.complete());
+        assert!(!result.closed_scope_empty());
     }
 
     #[cfg(unix)]
