@@ -46,8 +46,8 @@ exports.run = async () => {
       assert.equal(shown.tool, "write");
       assert.equal(shown.path, proposal.path);
       assert.equal(shown.content, proposal.content);
-      assert.equal(shown.expected_sha256, proposal.expected_sha256 ?? null);
-      assert.deepEqual(shown.review_base, { status: proposal.expected_sha256 ? "matched" : "observed", text: before });
+      assert.equal(shown.expected_sha256, require("node:crypto").createHash("sha256").update(before).digest("hex"));
+      assert.deepEqual(shown.review_base, { status: "matched", text: before });
     }
     assert.equal(read(), before);
     await action;

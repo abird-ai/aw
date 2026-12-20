@@ -210,6 +210,17 @@ impl aw_agent_core::Tool for FilesystemTool {
     }
 
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        self.execute_with_base(ctx, arguments, None)
+    }
+}
+
+impl FilesystemTool {
+    pub(super) fn execute_with_base<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        reviewed: Option<(u64, [u8; 32])>,
+    ) -> ToolFuture<'a> {
         Box::pin(async move {
             let root = self.root.as_ref().ok_or(Error::Denied(
                 "native tool requires its installed host route",
@@ -217,7 +228,7 @@ impl aw_agent_core::Tool for FilesystemTool {
             let prepared = PreparedNativeRequest::new(self.tool, arguments, self.limits, &ctx)?;
             root.worker(&ctx)?
                 .run_blocking(ctx, move |root, cancelled| {
-                    prepared.execute(root.as_ref(), cancelled)
+                    prepared.execute_with_base(root.as_ref(), reviewed, cancelled)
                 })
                 .await
                 .map_err(|_| {
@@ -344,8 +355,26 @@ impl PreparedNativeRequest {
     where
         B: SecuredFilesystem<Error = ScopedError> + ExplicitPathBackend,
     {
+        self.execute_with_base(backend, None, cancelled)
+    }
+
+    fn execute_with_base<B>(
+        self,
+        backend: &B,
+        reviewed: Option<(u64, [u8; 32])>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ToolOutput>
+    where
+        B: SecuredFilesystem<Error = ScopedError> + ExplicitPathBackend,
+    {
         let mutating = self.request.tool().action() != Action::Read;
-        let result = direct::execute(backend, self.request, self.limits, cancelled);
+        let result = direct::execute_with_write_base(
+            backend,
+            self.request,
+            self.limits,
+            reviewed,
+            cancelled,
+        );
         let projected = match result {
             Ok(output) => direct_output(output, self.limits.result_bytes),
             Err(error) => Err(direct_error(error)),

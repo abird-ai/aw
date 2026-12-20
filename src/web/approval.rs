@@ -39,6 +39,13 @@ pub(super) struct Responder {
     run: u64,
     request: String,
     turn_deadline: Instant,
+    approved_write: Arc<Mutex<Option<ApprovedWrite>>>,
+}
+
+struct ApprovedWrite {
+    turn: u64,
+    call: String,
+    base: Option<(u64, [u8; 32])>,
 }
 
 impl Responder {
@@ -57,6 +64,7 @@ impl Responder {
             run,
             request: request.into(),
             turn_deadline: Instant::now() + agent.options().request_timeout,
+            approved_write: Default::default(),
         })
     }
 
@@ -141,6 +149,7 @@ pub(super) struct Waiting {
     reference: ApprovalRef,
     root: String,
     arguments: serde_json::Value,
+    base: Option<(u64, [u8; 32])>,
     shell: Option<ShellApprovalContext>,
     tools: ToolBindingAuthority,
     evidence: AuthenticatedToolGrantEvidence,
@@ -221,6 +230,17 @@ impl Drop for Registered<'_> {
 }
 
 impl ToolApprovalResponder for Responder {
+    fn take_write_base(&self, ctx: &aw_agent_core::ToolContext) -> Result<Option<(u64, [u8; 32])>> {
+        let approved = lock(&self.approved_write)
+            .take_if(|w| {
+                w.turn == ctx.turn_id
+                    && w.call == ctx.call_id
+                    && ctx.actor == self.app.0.session.actor
+            })
+            .ok_or(Error::Denied("original write review unavailable"))?;
+        Ok(approved.base)
+    }
+
     fn approve_tool<'a>(
         &'a self,
         root: &'a Path,
@@ -258,12 +278,25 @@ impl ToolApprovalResponder for Responder {
                 ));
             }
 
+            // Pin the independently readable file before publishing a decision
+            // target. A later inspection can never rebase the same approval.
+            #[cfg(feature = "surfaces")]
+            let base = if shell.is_none() {
+                readable_text(&self.app, root, &call.arguments)
+                    .await
+                    .as_deref()
+                    .map(preimage)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "surfaces"))]
+            let base: Option<(u64, [u8; 32])> = None;
             let mut hash = Sha256::new();
             let proposal = (scope, &self.request, root, call);
-            match shell {
-                // Preserve the original write receipt encoding.
-                None => serde_json::to_writer(&mut hash, &proposal),
-                Some(shell) => serde_json::to_writer(
+            match (shell, base) {
+                (None, Some(base)) => serde_json::to_writer(&mut hash, &(proposal, base)),
+                (None, None) => serde_json::to_writer(&mut hash, &proposal),
+                (Some(shell), _) => serde_json::to_writer(
                     &mut hash,
                     &(proposal, shell.sandboxed, shell.runtime_binding),
                 ),
@@ -316,6 +349,7 @@ impl ToolApprovalResponder for Responder {
                     reference,
                     root: root.into(),
                     arguments: call.arguments.clone(),
+                    base,
                     shell,
                     tools: self.tools.clone(),
                     evidence,
@@ -348,7 +382,15 @@ impl ToolApprovalResponder for Responder {
                 )
             })
             .await
-            .map_err(|_| Error::Storage("approval consumption worker failed"))?
+            .map_err(|_| Error::Storage("approval consumption worker failed"))??;
+            if shell.is_none() {
+                *lock(&self.approved_write) = Some(ApprovedWrite {
+                    turn,
+                    call: call.id.clone(),
+                    base,
+                });
+            }
+            Ok(())
         })
     }
 }
@@ -375,6 +417,39 @@ fn waiting<'a>(cmd: &Command, state: &'a SessionState) -> Option<&'a Arc<Waiting
 }
 
 #[cfg(feature = "surfaces")]
+fn preimage(text: &str) -> (u64, [u8; 32]) {
+    (text.len() as u64, Sha256::digest(text.as_bytes()).into())
+}
+
+#[cfg(feature = "surfaces")]
+async fn readable_text(
+    app: &AppState,
+    root: &str,
+    arguments: &serde_json::Value,
+) -> Option<String> {
+    let host = app.0.surfaces.as_ref()?;
+    if host.root() != Path::new(root) {
+        return None;
+    }
+    let caps = host.capabilities();
+    let target = surface_read::Target {
+        source_id: caps.source_id,
+        scope_id: caps.view_root.id,
+        owner_epoch: lock(&app.0.session.state).snapshot.instance.clone(),
+        resource: surface_read::Resource::File {
+            path: arguments["path"].as_str()?.to_owned(),
+        },
+    };
+    let mut file = surface_read::read_with_host(app, host.clone(), &target)
+        .await
+        .ok()?;
+    match file["result"]["text"].take() {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "surfaces")]
 async fn read_review_base(
     app: &AppState,
     cmd: &Command,
@@ -382,45 +457,14 @@ async fn read_review_base(
     if !matches!(cmd.action, Action::Inspect) || !auth_alive(app) {
         return None;
     }
-    let host = app.0.surfaces.as_ref()?;
-    let (wait, epoch) = {
-        let state = lock(&app.0.session.state);
-        (
-            waiting(cmd, &state)?.clone(),
-            state.snapshot.instance.clone(),
-        )
-    };
-    // The Tool grant identifies the proposal. The independent Files grant reads its original.
-    if wait.shell.is_some()
-        || host.root() != Path::new(&wait.root)
-        || wait.arguments["create_only"].as_bool() == Some(true)
-    {
-        return None;
-    }
-    let caps = host.capabilities();
-    let target = surface_read::Target {
-        source_id: caps.source_id,
-        scope_id: caps.view_root.id,
-        owner_epoch: epoch,
-        resource: surface_read::Resource::File {
-            path: wait.arguments["path"].as_str()?.to_owned(),
-        },
-    };
-    let mut file = surface_read::read_with_host(app, host.clone(), &target)
-        .await
-        .ok()?;
-    let text = file["result"]["text"].take();
-    let original = text.as_str()?;
-    let status = if let Some(expected) = wait.arguments["expected_sha256"].as_str() {
-        if !format!("{:x}", Sha256::digest(original.as_bytes())).eq_ignore_ascii_case(expected) {
-            return Some((wait, serde_json::json!({"status":"changed"})));
-        }
-        "matched"
+    let wait = waiting(cmd, &lock(&app.0.session.state))?.clone();
+    let expected = wait.base?;
+    let text = readable_text(app, &wait.root, &wait.arguments).await?;
+    let base = if preimage(&text) == expected {
+        serde_json::json!({"status":"matched", "text":text})
     } else {
-        "observed"
+        serde_json::json!({"status":"changed"})
     };
-    let mut base = serde_json::json!({"status":status});
-    base["text"] = text;
     Some((wait, base))
 }
 
@@ -528,16 +572,17 @@ fn perform(
             reply["sandboxed"] = shell.sandboxed.into();
             reply["arguments"] = wait.arguments.clone();
         } else {
+            reply["expected_sha256"] = serde_json::Value::Null;
             if let Some((_, base)) = review.filter(|(original, _)| Arc::ptr_eq(&wait, original)) {
+                if let Some(text) = base["text"].as_str() {
+                    reply["expected_sha256"] =
+                        format!("{:x}", Sha256::digest(text.as_bytes())).into();
+                }
                 reply["review_base"] = base;
             }
             reply["path"] = wait.arguments["path"].clone();
             reply["content"] = wait.arguments["content"].clone();
-            reply["create_only"] = wait.arguments["create_only"]
-                .as_bool()
-                .unwrap_or(false)
-                .into();
-            reply["expected_sha256"] = wait.arguments["expected_sha256"].clone();
+            reply["create_only"] = false.into();
         }
     }
     Ok(reply)

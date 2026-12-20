@@ -220,9 +220,11 @@ For `prompt-approval`, inspect the original `pending.approval` with
 `op: "approval"`, `action: "inspect"`, original `request_id`,
 `call_id` and `request_sha256`. Review the complete pending proposal,
 including working root, exact Bash arguments and sandbox selection, or
-the write path, proposed contents and precondition. An independently
-authorized Files read can supply the original write base. Its absence
-is not evidence that a file is empty or unchanged.
+the write path, proposed contents and any owner-bound precondition.
+For a write, an independently authorized Files read at proposal time
+can bind the original bytes to the approval. Inspection returns matching
+text and its digest or reports a changed base; it never rebases the
+decision. No preview is not evidence of an empty or unchanged file.
 Confirm `action: "approve"` or `"decline"` with the same IDs and
 exact original `expected_instance`, `run_id` and `turn_id`.
 The owner rechecks the original admission, grant, live wait and expiry.

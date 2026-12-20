@@ -958,6 +958,16 @@ body.resizing-sidebar {
 .tool-row.failure { --tool-tone: var(--tool-failure); }
 .tool-symbol { flex: none; }
 .tool-label { min-width: 0; overflow-wrap: anywhere; }
+.command-output summary { cursor: pointer; color: var(--muted); }
+.command-output pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 16em;
+  overflow: auto;
+  margin: 4px 0;
+  color: var(--fg);
+  font: inherit;
+}
 .context-card {
   background: var(--surface-2);
   border-left: 2px solid var(--border-strong);
@@ -1727,15 +1737,7 @@ body.resizing-sidebar {
 .provider-card span { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.45; }
 .settings-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 12px; }
 .settings-wide { grid-column: 1 / -1; }
-.profile-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 9px 0; }
-.profile-chip {
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  padding: 6px 9px;
-  border-radius: 999px;
-  font-size: 10.5px;
-}
-.profile-chip.active { background: var(--green-soft); border-color: color-mix(in srgb, var(--green) 45%, var(--border)); }
+.profile-list { margin: 12px 0; }
 .settings-note { color: var(--muted); font-size: 11px; line-height: 1.55; }
 .presentation-grid {
   display: grid;

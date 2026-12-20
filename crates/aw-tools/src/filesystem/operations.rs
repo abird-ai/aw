@@ -70,6 +70,17 @@ pub fn write_bytes<B: SecuredFilesystem>(
     max_write: usize,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Primary, Error<B::Error>> {
+    publish_bytes(backend, path, data, max_write, None, cancel)
+}
+
+fn publish_bytes<B: SecuredFilesystem>(
+    backend: &B,
+    path: &str,
+    data: &[u8],
+    max_write: usize,
+    reviewed: Option<(u64, [u8; 32])>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Primary, Error<B::Error>> {
     admitted(path)?;
     if data.len() > max_write {
         return Err(Error::TooLarge);
@@ -80,7 +91,11 @@ pub fn write_bytes<B: SecuredFilesystem>(
     backend
         .preflight_mutation(&[MutationPath {
             path,
-            access: MutationAccess::Write,
+            access: if reviewed.is_some() {
+                MutationAccess::ReadWrite
+            } else {
+                MutationAccess::Write
+            },
             extent: MutationExtent::Exact,
         }])
         .map_err(Error::Backend)?;
@@ -90,9 +105,14 @@ pub fn write_bytes<B: SecuredFilesystem>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let staged = backend
-        .stage_replace(path, data, cancel)
-        .map_err(Error::Backend)?;
+    let staged = match reviewed {
+        Some(base) => {
+            use std::io::Write;
+            backend.stage_stream_update(path, base, &mut |out| Ok(out.write_all(data)?), cancel)
+        }
+        None => backend.stage_replace(path, data, cancel),
+    }
+    .map_err(Error::Backend)?;
     if cancel() {
         return Err(Error::Cancelled);
     }
@@ -106,10 +126,21 @@ pub fn write_text<B: SecuredFilesystem>(
     max_write: usize,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Primary, Error<B::Error>> {
+    write_text_with_base(backend, path, data, max_write, None, cancel)
+}
+
+pub(super) fn write_text_with_base<B: SecuredFilesystem>(
+    backend: &B,
+    path: &str,
+    data: &str,
+    max_write: usize,
+    reviewed: Option<(u64, [u8; 32])>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Primary, Error<B::Error>> {
     if crate::text::has_binary_control(data.as_bytes()) {
         return Err(Error::InvalidText);
     }
-    write_bytes(backend, path, data.as_bytes(), max_write, cancel)
+    publish_bytes(backend, path, data.as_bytes(), max_write, reviewed, cancel)
 }
 
 /// One immutable original UTF-8 preimage, independent replacement ranges,

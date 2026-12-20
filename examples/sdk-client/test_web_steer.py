@@ -64,8 +64,8 @@ class BrowserClient:
 
 
 @contextmanager
-def BrowserOwner(root, aw, provider, env, *, session_id=None, tools_allow="bash", single_user=False,
-                 profile="llama", extra_args=(), workspace=None, on_start=None, socket_path=None):
+def web_server(root, aw, provider, env, *, session_id=None, tools_allow="bash", single_user=False,
+               profile="llama", extra_args=(), workspace=None, socket_path=None):
     workspace = root if workspace is None else workspace
     log = root / "owner-log"
     if single_user:
@@ -96,14 +96,20 @@ def BrowserOwner(root, aw, provider, env, *, session_id=None, tools_allow="bash"
                 return None
 
             origin, code = until(bootstrap, "web owner startup")
-            client = BrowserClient(origin)
-            if code:
-                client.api("pair", {"code": code})
-            if on_start:
-                on_start(owner)
-            yield client
+            yield owner, origin, code
         finally:
             stop_owner(owner)
+
+
+@contextmanager
+def BrowserOwner(root, aw, provider, env, *, on_start=None, **options):
+    with web_server(root, aw, provider, env, **options) as (owner, origin, code):
+        client = BrowserClient(origin)
+        if code:
+            client.api("pair", {"code": code})
+        if on_start:
+            on_start(owner)
+        yield client
 
 
 def until(read, purpose, timeout=12):

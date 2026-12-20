@@ -39,7 +39,7 @@ Grant `ask_user` explicitly with `--tools-mode read-only --tools-allow ask_user`
 
 ## Native text-write approval
 
-A Rust host can set `LocalToolOptions::require_write_approval` when installing local tools. The default is false. The enrolled `write` requires its original journaled dispatch and a host responder before tool intent. The private Linux web owner supplies that responder with `--web-approve-write` and uses SQLite's one-time policy admission. The application still selects the tool grant. [Browser workflow](BROWSER-WORKSPACE.md#approve-a-native-file-write)
+A Rust host can set `LocalToolOptions::require_write_approval` when installing local tools. The default is false. The enrolled `write` requires its original journaled dispatch and a host responder before tool intent. The private Linux web owner supplies that responder with `--web-approve-write` and uses SQLite's one-time policy admission. The application still selects the tool grant. A host may bind a separately authorized file snapshot to a reviewed replacement; the model cannot request or change that condition. [Browser workflow](BROWSER-WORKSPACE.md#approve-a-native-file-write)
 
 ## Local shell containment
 

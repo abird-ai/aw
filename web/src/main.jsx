@@ -68,11 +68,17 @@ function Message(props) {
               return (
                 <div class={"tool-row " + state().tone}>
                   <span class="tool-symbol" aria-hidden="true">{state().symbol}</span>
-                  <span class="tool-label">
+                  <div class="tool-label">
                     <Show when={props.showTools !== false} fallback={<>tool {toolRecordLabel(tool)} · {state().status} · hidden</>}>
                       {toolRecordLabel(tool)}<span class="tool-status"> · {state().status}</span>
+                      <Show when={props.commandOutput && tool.call?.name === "bash" && typeof tool.output?.content === "string" && tool.output.content}>
+                        {output => <details class="command-output">
+                          <summary>Command output{(tool.output.truncated || output().length > 8192) && " (truncated)"}</summary>
+                          <pre dir="auto">{output().slice(0, 8192)}</pre>
+                        </details>}
+                      </Show>
                     </Show>
-                  </span>
+                  </div>
                 </div>
               );
             }}
@@ -1111,12 +1117,12 @@ function ReviewLayout(props) {
           <div class="review-agent-scroll">
             <For each={props.snapshot?.()?.turns || []}>{turn => <>
               <Message role="user" text={turn.prompt} />
-              <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records}
+              <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records} commandOutput={props.commandOutput}
                 showTools={props.ui?.()?.show_tool_calls} showThinking={props.ui?.()?.show_thinking} />
             </>}</For>
             <Show when={props.snapshot?.()?.pending}>{pending => <>
               <Message role="user" text={pending().prompt} />
-              <Message role="assistant" text={pending().answer} outcome="streaming" tools={pending().tool_records}
+              <Message role="assistant" text={pending().answer} outcome="streaming" tools={pending().tool_records} commandOutput={props.commandOutput}
                 showTools={props.ui?.()?.show_tool_calls} showThinking={props.ui?.()?.show_thinking} />
             </>}</Show>
             <Show when={!props.snapshot?.()?.turns?.length && !props.snapshot?.()?.pending}>
@@ -4504,7 +4510,7 @@ function App() {
                             {block => <ContextCard block={block} />}
                           </For>
                           <Message role="user" text={turn.prompt} />
-                          <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records} showTools={presentationUi().show_tool_calls} showThinking={presentationUi().show_thinking} />
+                          <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records} commandOutput={privateComposer()} showTools={presentationUi().show_tool_calls} showThinking={presentationUi().show_thinking} />
                         </>
                       )}
                     </For>
@@ -4513,7 +4519,7 @@ function App() {
                     </For>
                     <Show when={snapshot()?.pending}>
                       <Message role="user" text={snapshot().pending.prompt} />
-                      <Message role="assistant" text={snapshot().pending.answer} outcome="streaming" tools={snapshot().pending.tool_records} showTools={presentationUi().show_tool_calls} showThinking={presentationUi().show_thinking} />
+                      <Message role="assistant" text={snapshot().pending.answer} outcome="streaming" tools={snapshot().pending.tool_records} commandOutput={privateComposer()} showTools={presentationUi().show_tool_calls} showThinking={presentationUi().show_thinking} />
                     </Show>
                   </Show>
                 </div>
@@ -4552,8 +4558,9 @@ function App() {
                   online={online()} expire={expireBrowserAccess} />
                 <ToolApproval active={activeTab() === "chat"} approval={toolApproval} />
                 <SideQuestion active={activeTab() === "chat"} side={sideQuestion} />
-                <form class="composer" onSubmit={send}>
+                <form class="composer" aria-label="Conversation" onSubmit={send}>
                   <textarea
+                    aria-label="Message aw"
                     ref={composerTextarea}
                     onPaste={pasteFiles}
                     value={prompt()}
@@ -4637,7 +4644,7 @@ function App() {
               ui={presentationUi}
               prompt={prompt}
               promptFileControls={promptFileControls} pasteFiles={pasteFiles}
-              posting={posting} side={sideQuestion} approval={toolApproval}
+              posting={posting} side={sideQuestion} approval={toolApproval} commandOutput={privateComposer()}
               questionTarget={() => paired() && steerTarget()} questionCalls={questionCalls} waitingQuestion={waitingQuestion}
               online={online} expire={expireBrowserAccess}
               steerTarget={steerTarget}

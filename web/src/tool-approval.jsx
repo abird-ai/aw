@@ -78,7 +78,7 @@ export function createToolApproval({ snapshot, target, visible, online, expire }
       if (base != null) {
         const status = result.expected_sha256 ? "matched" : "observed";
         const readable = base.status === status && typeof base.text === "string";
-        if (!readable && !(base.status === "changed" && result.expected_sha256))
+        if (!readable && base.status !== "changed")
           throw new Error("Unrecognized file comparison.");
       }
       setReceipt(result);
@@ -165,11 +165,11 @@ function FileProposal(props) {
       <Show when={proposal.expected_sha256}><dt>Required SHA-256</dt><dd><code>{proposal.expected_sha256}</code></dd></Show>
     </dl>
     <Show when={changed}>
-      <p role="status">The file differs from the required SHA-256.</p>
+      <p role="status">The file changed since this write was proposed.</p>
       <button type="button" disabled={props.approval.busy()} onClick={props.approval.inspect}>Check file again</button>
     </Show>
-    <Show when={base?.status === "observed"}>
-      <p>This write replaces the file even if it changes after this preview.</p>
+    <Show when={!changed && !addition && !proposal.expected_sha256}>
+      <p>This write can replace an existing file, including any changes made after this preview.</p>
     </Show>
     <div class="approval-content-label">
       <Show when={canCompare} fallback={<strong>Proposed contents</strong>}>

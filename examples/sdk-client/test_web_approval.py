@@ -12,7 +12,7 @@ import threading
 from uuid import uuid4
 
 from test_owner_copy import Provider, owner_env
-from test_web_steer import BrowserClient, BrowserOwner, composer_api, until
+from test_web_steer import BrowserClient, BrowserOwner, composer_api, until, web_server, workspace
 
 
 ENDPOINT = "prompts/approval"
@@ -33,8 +33,99 @@ class WriteProvider(Provider):
         elif number == 6:
             self.completion(tool=("write", self.server.proposals[2]))
         else:
-            assert number == 7 and "precondition mismatch" in request["messages"][-1]["content"]
+            assert number == 7 and "source changed" in request["messages"][-1]["content"]
             self.completion(answer="The file changed.")
+
+
+class CodingProvider(Provider):
+    """Advance only on real Tool observations and user decisions from the client."""
+    def respond(self, request, number):
+        messages = request["messages"]
+        users = [m["content"] for m in messages if m["role"] == "user"]
+        if number == 1:
+            self.completion(tools=[("grep", {"pattern": "def add", "glob": "*.py"}),
+                                   ("read", {"path": "calc.py"})])
+        elif number == 2:
+            assert "calc.py" in messages[-2]["content"] and "a - b" in messages[-1]["content"]
+            self.completion(tool=("bash", {"command": "python3 -B test_add.py"}))
+        elif number == 3:
+            assert "expected seven" in messages[-1]["content"]
+            self.completion(tool=("bash", {"command": "sh worker.sh", "timeout_secs": 40}))
+        elif number == 4:
+            assert users[1:] == ["Retest the repair."]
+            self.completion(tool=("bash", {"command": "sh independent.sh", "background": True}))
+        elif number == 5:
+            self.completion(tool=("ask_user", {"question": "Which change?", "options": ["Fix addition", "Neither"],
+                                                "wait_for": "Repair calc.py"}))
+        elif number == 6:
+            assert json.loads(users[-1]) == {"question_call_id": "call_ask_user_5", "answer": "Fix addition"}
+            self.completion(tool=("write", self.server.proposals[0]))
+        elif number == 7:
+            # Keep this write the latest approval until the browser reopens it.
+            assert self.server.reviewed.wait(40)
+            self.completion(tool=("bash", {"command": "python3 -B test_add.py"}))
+        elif number == 8:
+            assert self.server.marker in messages[-1]["content"]
+            self.completion(answer=self.server.marker)
+        elif number == 9:
+            assert users[-1] == "Summarize in one sentence."
+            self.completion(answer="Addition fixed and tested.")
+        elif number == 10:
+            self.completion(tool=("write", self.server.proposals[1]))
+        else:
+            assert number == 11
+            self.completion(tool=("ask_user", {"question": "Continue working?", "wait_for": "More edits"}))
+
+
+def rendered_repair(root, aw, provider, env, options, chrome, path, fixed):
+    from test_remote_workspace import rendered_browser
+
+    repo = path.parent
+    options["workspace"] = repo
+    workspace(repo)
+    (repo / "independent.sh").write_text(
+        "set -eu\nwhile [ ! -f release-check ]; do sleep 0.1; done\npython3 -B test_add.py 2> check-result\n")
+    provider.reviewed = threading.Event()
+    options["tools_allow"] = "ls,find,grep,read,write,bash,ask_user"
+    options["extra_args"] += ("--web-approve-bash",)
+    with web_server(root, aw, provider, env, **options) as (_, origin, code):
+        with rendered_browser(root, env, chrome, origin, "local", provider.marker) as phase:
+            try:
+                phase("coding_start", code)
+                until(lambda: (repo / "tool-started").exists(), "foreground worker")
+                assert (repo / "tool-started").read_text() == "run"
+                (repo / "release-tool").touch()
+                phase("coding_question")
+                (repo / "release-check").touch()
+                until(lambda: (repo / "check-result").exists() and "expected seven" in
+                      (repo / "check-result").read_text(), "independent test while waiting")
+                assert provider.calls == 5 and "a - b" in path.read_text()
+                phase("coding_approve")
+                assert path.read_text() == fixed
+                version = file_version(path)
+                provider.reviewed.set()
+                phase("coding_review")
+                phase("coding_decline_stop")
+                snapshot = subprocess.check_output(
+                    [aw, "attach", "--server-socket", root / "owner.sock", "--attach-snapshot"],
+                    env=env, cwd=root, timeout=15)
+                saved = json.loads(snapshot)["saved"]["session_id"]
+            finally:
+                for name in ("release-tool", "release-check"):
+                    (repo / name).touch(exist_ok=True)
+                provider.reviewed.set()
+    with BrowserOwner(root, aw, provider, env, session_id=saved, **options) as restored:
+        history = restored.api("session")["turns"]
+        first, followup, declined, stopped = history
+        assert first["answer"] == provider.marker and first["outcome"] == "completed"
+        assert [r["status"] for r in first["tool_records"] if r["call"]["name"] == "write"] == ["succeeded"]
+        assert followup["id"] != first["id"] and followup["prompt"] == "Summarize in one sentence."
+        assert followup["answer"] == "Addition fixed and tested."
+        assert declined["outcome"] == "failed" and not declined["tool_records"]
+        assert stopped["outcome"] == "cancelled"
+        assert path.read_text() == fixed and file_version(path) == version and provider.calls == 11
+    print("PASS: rendered repair, steer, queue, clarification, reviewed write after reply loss, "
+          "retest, Git Review, decline, Stop and cold Session recovery.")
 
 
 def file_version(path):
@@ -59,30 +150,33 @@ def review_repair(client, path, before, after):
     return scope, review
 
 
-def exercise(root, aw, provider, native=False, vscode=None, extra=()):
+def exercise(root, aw, provider, native=False, vscode=None, extra=(), chrome=None):
     env = owner_env(root)
     approval_api = composer_api(root, aw, env, native)
     env["AW_GIT"] = shutil.which("git")
     assert env["AW_GIT"], "git is required for workspace Review"
-    path = root / "calc.py"
+    repo = root / "repo" if chrome else root
+    if chrome:
+        repo.mkdir()
+    path = repo / "calc.py"
     path.write_text("def add(a, b):\n    return a - b\n")
     expected_bytes = path.read_bytes()
     # The disposable index supplies the before image for the stock Git Review.
     for command in (("init", "-q"), ("add", "--", path.name)):
-        subprocess.run([env["AW_GIT"], *command], cwd=root, env=env, check=True)
+        subprocess.run([env["AW_GIT"], *command], cwd=repo, env=env, check=True)
     provider.marker = "PASS-" + secrets.token_hex(12)
-    (root / "test_add.py").write_text(
+    (repo / "test_add.py").write_text(
         "from calc import add\nassert add(2, 5) == 7, 'expected seven'\n"
         f"print({provider.marker!r})\n")
     fixed = expected_bytes.decode().replace("a - b", "a + b")
     proposals = provider.proposals = [
-        {"path": path.name, "content": fixed,
-         "expected_sha256": hashlib.sha256(expected_bytes).hexdigest()},
+        {"path": path.name, "content": fixed},
         {"path": path.name, "content": expected_bytes.decode()},
-        {"path": path.name, "content": fixed + "# agent note\n",
-         "expected_sha256": hashlib.sha256(fixed.encode()).hexdigest()},
+        {"path": path.name, "content": fixed + "# agent note\n"},
     ]
     options = {"tools_allow": "write,bash", "extra_args": ("--web-approve-write", "--web-workspace")}
+    if chrome:
+        return rendered_repair(root, aw, provider, env, options, chrome, path, fixed)
     if vscode:
         from vscode_host import run_vscode
 
@@ -139,9 +233,8 @@ def exercise(root, aw, provider, native=False, vscode=None, extra=()):
             shown = approval_api(tab, ENDPOINT, lookup)
             assert shown["status"] == "pending" and shown["path"] == path.name, shown
             assert shown["content"] == proposal["content"] and Path(shown["root"]) == root, shown
-            assert shown.get("expected_sha256") == proposal.get("expected_sha256"), shown
-            status = "matched" if "expected_sha256" in proposal else "observed"
-            assert shown["review_base"] == {"status": status, "text": expected_bytes.decode()}, shown
+            assert shown["expected_sha256"] == hashlib.sha256(expected_bytes).hexdigest(), shown
+            assert shown["review_base"] == {"status": "matched", "text": expected_bytes.decode()}, shown
             assert provider.calls == calls and path.read_bytes() == expected_bytes
             assert not any(r["call"]["name"] == "write" for r in pending["tool_records"])
             decision = {**key, "action": action, "expected_instance": snap["instance"],
@@ -207,15 +300,18 @@ def main():
     parser.add_argument("--native", action="store_true", help="Exercise the native approval command")
     parser.add_argument("--vscode", type=Path, help="Optional real desktop workflow")
     parser.add_argument("--vscode-arg", action="append", default=[])
+    parser.add_argument("--chrome", type=Path, help="Run the combined daily coding loop in Chrome/Xvfb")
     args = parser.parse_args()
+    if args.chrome and (args.native or args.vscode):
+        parser.error("choose either Chrome or native/VS Code")
     aw = args.aw.resolve()
-    with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), WriteProvider) as provider:
+    with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), CodingProvider if args.chrome else WriteProvider) as provider:
         provider.calls = 0
         worker = threading.Thread(target=provider.serve_forever, daemon=True)
         worker.start()
         try:
             exercise(Path(tmp), aw, provider, args.native or bool(args.vscode),
-                     args.vscode.resolve() if args.vscode else None, args.vscode_arg)
+                     args.vscode.resolve() if args.vscode else None, args.vscode_arg, args.chrome)
         finally:
             provider.shutdown()
             worker.join()

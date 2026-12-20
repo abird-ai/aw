@@ -618,13 +618,12 @@ fn offer_shared(
 
 fn offer_reviewed(
     builder: AgentBuilder,
-    tool: Arc<dyn Tool>,
+    tool: approval::Reviewed,
     root: &Path,
-    shell: Option<approval::ShellApprovalContext>,
     context: &mut OfferContext<'_, '_>,
 ) -> Result<AgentBuilder> {
     let reviewed =
-        approval::ReviewedTool::new(tool, root, context.router.clone(), shell, context.catalog)?;
+        approval::ReviewedTool::new(tool, root, context.router.clone(), context.catalog)?;
     let spec = reviewed.declaration();
     if context.permit(&spec.name, &spec.effect, false)? {
         Ok(builder.tool(reviewed))
@@ -1227,7 +1226,12 @@ fn configure_inner(
                 limits,
             ));
             builder = if options.require_write_approval && core == FsTool::Write {
-                offer_reviewed(builder, tool, &root_path, None, &mut offered)?
+                offer_reviewed(
+                    builder,
+                    approval::Reviewed::Write(tool),
+                    &root_path,
+                    &mut offered,
+                )?
             } else {
                 offer_shared(builder, tool, &mut offered)?
             };
@@ -1248,7 +1252,12 @@ fn configure_inner(
         runtime.register_shell(shell.clone())?;
         let direct = Arc::new(job_tools::JobShell::new(runtime.clone(), shell));
         builder = if let Some(shell) = review {
-            offer_reviewed(builder, direct, &root_path, Some(shell), &mut offered)?
+            offer_reviewed(
+                builder,
+                approval::Reviewed::Bash(direct, shell),
+                &root_path,
+                &mut offered,
+            )?
         } else {
             offer_shared(builder, direct, &mut offered)?
         };

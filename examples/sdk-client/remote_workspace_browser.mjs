@@ -1,4 +1,4 @@
-// Optional real renderer qualification, driven by test_remote_workspace.py.
+// Optional real renderer qualification for Workspace and daily coding workflows.
 // No mocked Workspace responses or renderer internals. Only DOM controls and
 // controlled delays/loss of real replies to exercise lifetime boundaries.
 import assert from "node:assert/strict";
@@ -259,7 +259,100 @@ async function finishPartitionTerminal(label) {
   return pid;
 }
 let disconnectedAt, rendererCrashed = false;
+const composer = 'form[aria-label="Conversation"]';
+async function compose(value, action) {
+  await until(() => evaluate((form, text) => {
+    const box = document.querySelector(form + " textarea");
+    if (!box?.getClientRects().length || box.disabled || box.value) return false;
+    box.focus();
+    box.value = text;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  }, composer, value), "empty conversation composer");
+  if (action) await click(composer + " button", action);
+}
+
+async function approveBash(command) {
+  await until(() => visible(".tool-approval pre", command), "review " + command);
+  await click(".tool-approval button", "Approve once");
+}
+
 const phases = {
+  async coding_start(code) {
+    await until(() => visible(".pair-card input"), "pairing form");
+    await evaluate(() => document.querySelector(".pair-card input").focus());
+    await call("Input.insertText", { text: code });
+    await click(".pair-card button", "Connect");
+    await until(() => visible(".doc-tab-target", "Git"), "workspace loaded");
+    await click("#workspace-tab-chat");
+    await compose("Fix the failing addition test.", "Send ↑");
+    await approveBash("python3 -B test_add.py");
+    await approveBash("sh worker.sh");
+    await until(() => visible(".tool-row", "bash · running"), "foreground process");
+    await click(".tool-row.failure summary");
+    await waitText("expected seven");
+    await compose("Retest the repair.", "Steer");
+    await waitText("Steer accepted");
+    await compose("Summarize in one sentence.", "Queue follow-up");
+    await waitText("Follow-up queued");
+  },
+  async coding_question() {
+    await approveBash("sh independent.sh");
+    await waitText("Which change?");
+    await compose(draft);
+  },
+  async coding_approve() {
+    await click(".turn-question button", "Fix addition");
+    await click(".turn-question button", "Send answer");
+    await until(() => visible(".approval-diff .cm-content", "a + b"), "reviewed replacement");
+    assert.equal(await evaluate(form => document.querySelector(form + " textarea").value, composer), draft);
+    await evaluate(() => {
+      const send = window.fetch;
+      window.fetch = async (path, options) => {
+        const response = await send(path, options);
+        if (path === "/api/prompts/approval" && JSON.parse(options.body).action === "approve" && response.ok) {
+          window.fixtureLost = true;
+          throw new TypeError("fixture: approval reply lost");
+        }
+        return response;
+      };
+    });
+    await click(".tool-approval button", "Approve once");
+    await until(() => evaluate(() => window.fixtureLost), "lost approval response");
+    loaded = false;
+    await call("Page.reload");
+    await until(() => loaded, "reconnect to the same owner");
+    await until(() => visible(".doc-tab-target", "Git"), "workspace reloaded");
+    await click("#workspace-tab-chat");
+    await waitText("The tool used this approval.");
+  },
+  async coding_review() {
+    await approveBash("python3 -B test_add.py");
+    await waitText(marker);
+    await waitText("Addition fixed and tested.");
+    await waitText("Follow-up settled.");
+    await tab("Git");
+    await click('button[aria-label="Refresh Git"]');
+    await until(() => evaluate(() => {
+      const group = [...document.querySelectorAll(".git-group")].find(el => el.innerText.includes("Unstaged"));
+      const row = group?.nextElementSibling;
+      if (!row?.matches('.git-row[title="calc.py"]')) return false;
+      row.click();
+      return true;
+    }), "unstaged calc.py");
+    await waitText("a + b");
+    await waitText("a - b");
+    await click("#workspace-tab-chat");
+    await compose("Revert the fix.", "Send ↑");
+    await click(".tool-approval button", "Decline");
+    await waitText("File write declined.");
+  },
+  async coding_decline_stop() {
+    await compose("Ask before changing more.", "Send ↑");
+    await waitText("Continue working?");
+    await click(composer + " button", "Stop");
+    await waitText("cancelled");
+  },
   async crash_offer() {
     await tab("Review"); await setDraft();
     await openFile(marker);

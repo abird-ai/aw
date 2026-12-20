@@ -100,6 +100,66 @@ source. This may verify the selected key locally. It does not refresh the
 catalog or change an active Agent. Use [the model CLI](CLI.md) for explicit
 refresh and serving variants.
 
+## Use AW for daily coding
+
+**Try it offline first.** From the AW checkout with the full Linux build,
+Python 3, Bash, Git, Node, Xvfb and Chrome:
+
+```sh
+AW_BIN="$PWD/target/aw-daily/aw"  # local handoff; or use the absolute path of your full build
+python3 -B examples/sdk-client/test_web_approval.py --aw "$AW_BIN" --chrome "$(command -v google-chrome)"
+```
+
+This runs the shipping UI on a disposable Git repository with a scripted
+loopback provider. It finds a broken addition function, shows the failing
+test, takes a steer and a separate follow-up, answers a question, approves
+one fix, reconnects, retests, reviews the diff, declines a revert, stops a
+later Turn and reopens the saved Session. It does not use your repository
+or test a real model.
+
+The retained A1 handoff binary predates these presets.
+
+**Use your own repository only with an authorized provider.** Set `repo`
+to its absolute path, `MODEL_URL` to the selected local OpenAI-compatible
+base (including `/v1`), and `MODEL_ID` to a tool-capable model.
+This example uses the `llama` profile, not automatic model selection.
+The provider receives code and tool results. Each Bash command needs
+approval but runs with **host user privileges**, not in a sandbox.
+A shell command can write files independently of native write approval.
+
+```bash
+export AW_BASH="$(type -P bash)" AW_GIT="$(type -P git)"
+case ${XDG_STATE_HOME:-} in
+  /*) state=$XDG_STATE_HOME/abird/aw/daily ;;
+  *)  state=${HOME:?}/.local/state/abird/aw/daily ;;
+esac
+run=${XDG_RUNTIME_DIR:?}/abird/aw/daily
+(umask 077; mkdir -p "$run" "$state")
+daily() {
+  "$AW_BIN" agent --web-serve --web-listen 127.0.0.1:0 \
+    --server-control --server-control-turns --server-control-writes none \
+    --server-socket "$run/owner.sock" --state-dir "$state" \
+    --workspace-directory "${repo:?}" --tools-root "$repo" --web-workspace \
+    --web-allow-tools --tools-mode full --tools-allow ls,find,grep,read,write,bash,ask_user \
+    --web-approve-write --web-approve-bash \
+    --provider-profile llama --provider-base-url "${MODEL_URL:?}" --model-id "${MODEL_ID:?}" "$@"
+}
+daily
+```
+
+- Keep both private directories outside the repository. Use one owner.
+  Open the printed loopback URL, enter the one-time pairing code from
+  the terminal, then select **Agent**. Inspect **Command output** under a
+  Bash result (bounded, plain text). Review each command and proposed
+  replacement; check **Git → Changes → Unstaged** after the retest.
+- While the owner runs, reconnect to that URL. For a cold restart, first
+  get the saved ID from another terminal on the same account:
+  `/absolute/path/to/aw attach --server-socket "$XDG_RUNTIME_DIR/abird/aw/daily/owner.sock" --attach-snapshot | python3 -c 'import json,sys; print(json.load(sys.stdin)["saved"]["session_id"])'`.
+  Once idle, stop the original owner. In the launch shell run
+  `daily --session-id "$saved_session_id"` with that ID and pair again.
+  Reopening history is not resuming a live wait. Inspect unknown effects
+  before doing more work. Do not resend an uncertain approval.
+
 ## Recover a prompt, steer it, queue a follow-up or stop its run
 
 For ordinary private prompts the composer saves one opaque request UUID in tab storage before sending. If acceptance is uncertain, **Check receipt** looks up the original under the current actor's access to its Session. A settled receipt can open its original Session and branch from a different active Agent. Opening the original is explicit. A lookup does not run the model.
@@ -140,9 +200,11 @@ For a required question, **Send answer** releases the waiting call. The next mod
 
 On a private Linux web owner with SQLite, add `--web-approve-write` at launch and grant the tools the application needs. For a paired owner restricted to text writes, use `aw agent --web-serve --server-control --server-control-turns --web-allow-tools --tools-mode rw --tools-allow write --web-approve-write` with the usual provider and Session options.
 
-Chat and Review show the original workspace root, relative path and complete proposed replacement text before the native `write` starts. Select **Show escaped text** to inspect line endings and whitespace. If the call specifies create-only or an expected SHA-256 for the existing contents, the card shows that condition. **Approve once** releases just this proposal. **Decline** ends this Turn before the write starts. The proposal can wait for up to five minutes, bounded by the remaining Turn time and paired browser session lifetime. Reloading the tab or losing the decision response lets you check the original receipt. A consumed receipt records permission. The Turn's tool result records what happened on disk. After owner restart, an authorized client can inspect the outcome using the original request ID, call ID and proposal digest. The browser tab retains these identifiers for its original web origin.
+Chat and Review show the original workspace root, relative path and complete proposed replacement text before the native `write` starts. Select **Show escaped text** to inspect line endings and whitespace. **Approve once** releases just this proposal. **Decline** ends this Turn before the write starts. The proposal can wait for up to five minutes, bounded by the remaining Turn time and paired browser session lifetime. Reloading the tab or losing the decision response lets you check the original receipt. A consumed receipt records permission. The Turn's tool result records what happened on disk. After owner restart, an authorized client can inspect the outcome using the original request ID, call ID and proposal digest. The browser tab retains these identifiers for its original web origin.
 
-Add `--web-workspace` to compare the proposed text with a file the browser can already read under the same workspace root. **Changes** shows the two versions side by side. **Proposed contents** shows the entire replacement. With `expected_sha256`, the preview checks the existing bytes against the digest and the native tool checks them again when writing. If the digest has changed, **Check file again** refreshes the comparison. For a plain replacement the left side shows the file at inspection time. A later edit can still be overwritten. A create-only proposal appears as an addition. Files outside the browser’s read grant or its UTF-8 and size limits keep the replacement-only preview.
+The model supplies only `path` and `content`. With `--web-workspace`, if Files can read the original UTF-8 text under the same root when the proposal is made, the owner binds its length and SHA-256 to this approval. **Changes** compares that original with the replacement. A changed file blocks approval in the refreshed card. **Check file again** never changes the original condition. The native tool checks the bytes again at staging and publication, so even a stale decision from another tab cannot authorize different contents.
+
+Without that initial read (including a missing file, a different root, a busy reader or a file outside the read limits), this is an ordinary replacement, **not** create-only. **Proposed contents** alone does not prove the destination is absent or unchanged. Decline if you require a comparison and cannot verify it.
 
 After a successful repair, open **Git → Changes** and select the file under **Unstaged** to review the index-to-working-tree diff. If the list still shows its earlier state, select **Refresh Git**. That Git Review keeps its original lines on the same running owner, even if the file changes again. If there were earlier unstaged edits to that file, the Git diff includes them too. The approval receipt remains available across owner restart.
 

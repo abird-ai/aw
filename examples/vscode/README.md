@@ -121,7 +121,8 @@ authorized review base. The owner must already select the relevant
 approval policy. Inspect the whole document; with that proposal active,
 **AW: Decide Reviewed Approval** opens the explicit approve-once/decline
 confirmation. The editor neither runs the command nor saves buffers.
-A stale conditional write remains subject to the original precondition.
+The owner enforces any file snapshot bound when it proposed the write.
+Without one, a replacement can overwrite intervening edits.
 **AW: Check Original Approval** displays the receipt for the latest
 retained reference, including after reply loss; consumed means the
 approval was used, not that execution succeeded. The output channel

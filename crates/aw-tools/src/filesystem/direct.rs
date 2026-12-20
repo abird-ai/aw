@@ -615,6 +615,24 @@ pub fn execute<B>(
 where
     B: SecuredFilesystem + ExplicitPathBackend,
 {
+    execute_with_write_base(backend, request, limits, None, cancelled)
+}
+
+/// An independently authorized host review can narrow a text write to
+/// the reviewed bytes. Neither Tool arguments nor Graph nodes choose this.
+pub fn execute_with_write_base<B>(
+    backend: &B,
+    request: Request,
+    limits: Limits,
+    reviewed: Option<(u64, [u8; 32])>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Output, Error<B::Error>>
+where
+    B: SecuredFilesystem + ExplicitPathBackend,
+{
+    if reviewed.is_some() && request.tool() != super::schema::Tool::Write {
+        return Err(Error::Invalid("review requires a text write".into()));
+    }
     let limits = limits
         .validate_for(request.tool())
         .map_err(|error| match error {
@@ -724,11 +742,12 @@ where
             let path = backend
                 .resolve_content_path(&args.path, true)
                 .map_err(Error::Backend)?;
-            operation_result(operations::write_text(
+            operation_result(operations::write_text_with_base(
                 backend,
                 &path,
                 &args.content,
                 limits.request.schema.text_write_bytes,
+                reviewed,
                 cancelled,
             ))
         }

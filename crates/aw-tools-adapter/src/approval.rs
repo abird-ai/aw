@@ -35,6 +35,15 @@ pub trait ToolApprovalResponder: Send + Sync {
         self.approve(root, invocation, owner, call, binding)
     }
 
+    /// Consume the host-only preimage for this exact approved write, if any.
+    /// A missing required review must fail rather than become unconditional.
+    fn take_write_base(
+        &self,
+        _ctx: &ToolContext,
+    ) -> aw_agent_core::Result<Option<(u64, [u8; 32])>> {
+        Ok(None)
+    }
+
     /// Existing responders authorize only the original Write.
     fn approve<'a>(
         &'a self,
@@ -61,23 +70,43 @@ pub async fn with_responder<F: Future>(
     RESPONDER.scope(responder, drive).await
 }
 
+pub(super) enum Reviewed {
+    Write(Arc<crate::native_filesystem::FilesystemTool>),
+    Bash(Arc<dyn Tool>, ShellApprovalContext),
+}
+
+impl Reviewed {
+    fn tool(&self) -> &dyn Tool {
+        match self {
+            Self::Write(tool) => tool.as_ref(),
+            Self::Bash(tool, _) => tool.as_ref(),
+        }
+    }
+
+    fn shell(&self) -> Option<ShellApprovalContext> {
+        match self {
+            Self::Write(_) => None,
+            Self::Bash(_, shell) => Some(*shell),
+        }
+    }
+}
+
 pub(super) struct ReviewedTool {
-    tool: Arc<dyn Tool>,
+    tool: Reviewed,
     spec: ToolSpec,
     root: PathBuf,
     router: Arc<crate::operation_router::OperationRouterSlot>,
-    shell: Option<ShellApprovalContext>,
 }
 
 impl ReviewedTool {
     pub(super) fn new(
-        tool: Arc<dyn Tool>,
+        tool: Reviewed,
         root: &Path,
         router: Arc<crate::operation_router::OperationRouterSlot>,
-        shell: Option<ShellApprovalContext>,
         catalog: Option<crate::ConfiguredCatalog<'_>>,
     ) -> aw_agent_core::Result<Self> {
-        let mut spec = tool.spec();
+        let shell = tool.shell();
+        let mut spec = tool.tool().spec();
         if let Some(catalog) = catalog {
             catalog.apply(Self::operation(shell), &mut spec)?;
         }
@@ -92,7 +121,6 @@ impl ReviewedTool {
             spec,
             root: root.to_owned(),
             router,
-            shell,
         })
     }
 
@@ -110,7 +138,7 @@ impl ReviewedTool {
 
     fn require_local(&self, site: &str) -> aw_agent_core::Result<()> {
         self.router
-            .require_reviewed_local(Self::operation(self.shell), site)
+            .require_reviewed_local(Self::operation(self.tool.shell()), site)
     }
 }
 
@@ -128,7 +156,14 @@ impl NativeToolApproval for ReviewedTool {
                 .try_with(Arc::clone)
                 .map_err(|_| Error::Denied("native tool approval responder unavailable"))?;
             responder
-                .approve_tool(&self.root, invocation, owner, call, binding, self.shell)
+                .approve_tool(
+                    &self.root,
+                    invocation,
+                    owner,
+                    call,
+                    binding,
+                    self.tool.shell(),
+                )
                 .await?;
             self.require_local(&binding.execution_site)
         })
@@ -141,16 +176,16 @@ impl Tool for ReviewedTool {
     }
 
     fn is_available(&self) -> bool {
-        self.tool.is_available()
+        self.tool.tool().is_available()
     }
 
     fn validate(&self, arguments: &Value) -> aw_agent_core::Result<()> {
-        if self.shell.is_some() && arguments.get("interactive") == Some(&Value::Bool(true)) {
+        if self.tool.shell().is_some() && arguments.get("interactive") == Some(&Value::Bool(true)) {
             return Err(Error::Denied(
                 "reviewed Bash cannot accept post-launch input",
             ));
         }
-        self.tool.validate(arguments)
+        self.tool.tool().validate(arguments)
     }
 
     fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
@@ -158,7 +193,7 @@ impl Tool for ReviewedTool {
     }
 
     fn native_write_approval(&self) -> Option<&dyn NativeToolApproval> {
-        self.shell.is_none().then_some(self)
+        self.tool.shell().is_none().then_some(self)
     }
 
     fn execute_approved<'a>(
@@ -170,7 +205,15 @@ impl Tool for ReviewedTool {
             let context = call.into_approved_context(self, arguments)?;
             self.require_local(&context.execution_site)?;
             context.check_cancellation()?;
-            self.tool.execute(context, arguments).await
+            match &self.tool {
+                Reviewed::Bash(tool, _) => tool.execute(context, arguments).await,
+                Reviewed::Write(tool) => {
+                    let base = RESPONDER
+                        .try_with(|responder| responder.take_write_base(&context))
+                        .map_err(|_| Error::Denied("native write review unavailable"))??;
+                    tool.execute_with_base(context, arguments, base).await
+                }
+            }
         })
     }
 
