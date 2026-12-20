@@ -171,6 +171,39 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         Ok(self.retain(key, |s, key| s.resource(key).map(drop)))
     }
 
+    /// Bind this exact declaration to the Store's typed Agent State contract.
+    /// This registers a key, not a Store binding or a callback port grant.
+    pub fn durable_state<
+        T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+    >(
+        &mut self,
+        id: &str,
+    ) -> Result<aw_agent_core::StateKey<T>> {
+        let key = self.bind(Role::State, id, |stage, member, version| {
+            let state = member
+                .declaration()
+                .state
+                .as_ref()
+                .ok_or(Error::Denied("missing State contract"))?;
+            let key = stage.durable_state::<T>(
+                id,
+                version.implementation_revision(),
+                state.schema_version.get(),
+                state.semantics.as_str(),
+            )?;
+            let descriptor = key.descriptor();
+            if descriptor.contract.namespace != state.namespace.as_str()
+                || descriptor.contract_version != version.contract_version()
+            {
+                return Err(Error::Denied(
+                    "incompatible durable Agent State declaration",
+                ));
+            }
+            Ok(key)
+        })?;
+        Ok(self.retain(key, |s, key| s.durable_state_descriptor(key).map(drop)))
+    }
+
     /// Original host owner; no mutable value, access, persistence or CAS here.
     pub fn state<T: Send + Sync + 'static>(
         &mut self,

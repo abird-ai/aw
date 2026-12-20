@@ -1869,6 +1869,9 @@ reply against the pending key and sequence and does not retry a conflict.
 A read of retained State with an incompatible schema or contract returns
 `conflict` without retiring the Process.
 See the [counter Action](../../examples/process-extension-ts/counter.mts).
+For a key declared in the same offer, use
+[`ProcessDefinitions::durable_state`](#publish-typed-declarations-and-a-status-renderer)
+rather than registering a second key.
 
 ## Share compatible State across native harness revisions
 
@@ -2388,9 +2391,17 @@ changed, duplicate or rejected contributions abort the whole generation. See the
 - `resource` takes host content, not Project approval. `event_type::<T>`
   selects the host codec, not permission to publish. Match the Rust types
   to the reviewed schemas; schema validation cannot attest native code.
-- `state` registers the Agent-local contract and the original host owner.
-  It creates no persistent value or read/write port. The child receives
-  none of the native handles.
+- Use `stage.state(id, owner)` for a native owner handle. For Store-backed
+  values use `stage.durable_state::<T>(id)?` in the same publication. Select
+  namespace `durable-agent` and interface version 1. The declaration supplies
+  the implementation revision, schema version and semantics. A mismatched
+  namespace or interface aborts publication, not a silent conversion.
+- After publication, bind that exact `StateKey<T>` to the authorized Agent
+  with `store.bind_agent_extension_state`. [Release read or append](#release-one-state-key-to-a-process-action)
+  separately. No value or authority comes from installing the offer. A
+  same-offer restart retains the registration, not a new key of the same name.
+  See the [runnable TypeScript review](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
+  and [host](../../examples/sdk-host/src/process_review.rs).
 - With `aw-extensions/native-ui`, `setting::<T>` requires an ordinary
   definition. Registration does not resolve or disclose a value.
 - `status` binds one UI renderer per Extension to a host-selected status

@@ -78,6 +78,35 @@ limits come from the Agent and cannot extend the enclosing Turn.
   `AW_NODE="$(command -v node)" cargo test --offline --locked -p aw-extensions --test agent_members -- --include-ignored`.
   Stock CLI discovery does not attach these callbacks.
 
+### Run one installed review package
+
+The [Rust host](../sdk-host/src/process_review.rs) selects `agent.mts --review`
+as `scribe@review.1`. Use Node 24 from the checkout, with no npm install:
+
+```sh
+export AW_NODE="$(command -v node)"
+cargo run --offline --locked -p aw-host \
+  --features process-views,process-handlers,aw-extensions/store-state \
+  --example process_review
+printf 'fn main() {  \n}\n' | target/debug/examples/process_review --stdin
+target/debug/examples/process_review --lose-reply
+```
+
+- The default input is a short Rust snippet. `--stdin` releases up to 8 KiB
+  of UTF-8 to this **trusted** peer. No live model, filesystem Tool, package
+  installation or listener. The model is a deterministic fixture; the Node
+  process runs with the host user's OS permissions.
+- The Prompt veto stops `block` before a Turn. The selected Tool counts
+  lines ending in spaces or tabs. The host reads the title and lifecycle
+  through the View and sends only the count to a subscribed Handler.
+  [findings.mts](findings.mts) declares a typed State key. The separate
+  `record` Action uses two authorized calls: conditional append and readback.
+- `--lose-reply` deliberately withholds the Action response after commit.
+  The host suspends delivery, inspects the original sequence, drains the
+  pinned Agent, restarts the same offer and acknowledges the original
+  receipt without repeating the callback. SQLite is in memory: this tests
+  **child** loss, not host crash recovery or a changed-revision reload.
+
 ## Run a text Action under a selected host (ABI 3)
 
 The host supplies the deadline, call credit and depth (0–8). A host

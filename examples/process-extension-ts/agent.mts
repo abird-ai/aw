@@ -1,4 +1,4 @@
-// Trusted ABI 3 peer. One Tool, three independent gate selections and a host-only Action.
+// Trusted ABI 3 peer. One Tool, independent gates and host-selected callbacks.
 import {
   defineAgentGate,
   defineAgentTool,
@@ -10,12 +10,14 @@ import {
 import type { DefinitionPin } from "./discovery.mts";
 import { defineTextAction } from "./actions.mts";
 import { check, fields } from "./stdio.mts";
+import { findings, reviewMembers } from "./findings.mts";
 
 const version = { revision: "r1", contract_version: 1 };
 const object = { type: "object" };
 let calls = 0, completed = 0;
 
-const views = process.argv.includes("--with-view")
+const review = process.argv.includes("--review");
+const views = review || process.argv.includes("--with-view")
   ? [defineAgentView({
     ...version,
     id: "count",
@@ -30,6 +32,7 @@ const views = process.argv.includes("--with-view")
   : [];
 
 const scoped = process.argv.includes("--with-tool-gates");
+check(!review || !scoped);
 const prompt = {
   ...version,
   id: "prompt",
@@ -57,7 +60,7 @@ const count = (pin: DefinitionPin<"tool">) =>
 
 await serveMembers({
   name: "scribe",
-  revision: scoped ? "demo.3" : views.length ? "demo.2" : "demo.1",
+  revision: review ? "review.1" : scoped ? "demo.3" : views.length ? "demo.2" : "demo.1",
   members: [
     ...views,
     scoped
@@ -86,6 +89,7 @@ await serveMembers({
       }),
     defineAgentTool({
       ...version,
+      revision: review ? "whitespace.1" : version.revision,
       id: "count",
       input_schema: {
         type: "object",
@@ -100,6 +104,7 @@ await serveMembers({
       },
       run(text) {
         calls++;
+        if (review) return String(text.split(/\r?\n/u).filter((line) => /[ \t]$/u.test(line)).length);
         return String(Array.from(text).length);
       },
     }),
@@ -125,5 +130,6 @@ await serveMembers({
       requested_ports: [],
       run: () => `${calls}/${completed}`,
     }),
+    ...(review ? reviewMembers(process.argv.includes("--withhold-reply")) : []),
   ],
-});
+}, review ? [findings] : []);

@@ -768,6 +768,14 @@ impl ExtensionRegistrySnapshot {
         state_registry::descriptor_in(&self.version.value.states, key)
     }
 
+    /// Check the exact Store-owned registration in this root generation.
+    pub fn durable_state_descriptor<T: Send + Sync + 'static>(
+        &self,
+        key: &StateKey<T>,
+    ) -> Result<StateDescriptor> {
+        self.state_descriptor(&key.0)
+    }
+
     pub fn context<P: ContextProgram + 'static>(
         &self,
         key: &ContextProgramKey<P>,

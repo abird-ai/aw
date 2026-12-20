@@ -39,6 +39,11 @@ aw-git = { path = "../aw-git", version = "=0.15.0", optional = true, features = 
 tokio = { version = "=1.48.0", default-features = false, features = ["time", "macros", "rt"], optional = true }
 
 [[example]]
+name = "process_review"
+path = "../../examples/sdk-host/src/process_review.rs"
+required-features = ["process-views", "process-handlers", "aw-extensions/store-state"]
+
+[[example]]
 name = "native_harness"
 path = "../../examples/sdk-host/src/native_harness.rs"
 required-features = ["service", "harness"]

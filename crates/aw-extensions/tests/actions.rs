@@ -231,6 +231,16 @@ async fn typed_declarations_and_executable_members_share_one_publication(
         .await
         .is_err()
     );
+    // A native owner's namespace cannot be silently remapped into Store State.
+    assert!(matches!(
+        install_process_offer(&registry, 0, &opts, members(), &defs, |stage| {
+            stage.durable_state::<u64>("count")
+        })
+        .await,
+        Err(Error::Denied(
+            "incompatible durable Agent State declaration"
+        ))
+    ));
     assert_eq!(registry.revision()?, 0);
     let owner = Arc::new(std::sync::atomic::AtomicU64::new(7));
     let mut keys = None;

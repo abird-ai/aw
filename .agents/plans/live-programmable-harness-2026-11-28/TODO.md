@@ -790,6 +790,10 @@ See [AUTHORING](AUTHORING.md).
 
 ### HP-6 — Dynamic Process runtime and TS/JS authoring
 
+- [x] [Integrated TS review package](../../../examples/process-extension-ts/README.md#run-one-installed-review-package):
+  Tool, veto, View, typed State and Handler through one real ABI 3 peer.
+  Timeout after commit and exact-offer recovery passed. Changed-revision
+  reload and foreign package compatibility remain separate.
 - [ ] Implement the established successor ABI/ctx contracts and existing ABI-2 compatibility in the original Process owner.
 - [ ] Adapt the sealed dynamic subset into the existing atomic registry with configured reload/withdraw and native-only exclusions.
 - [ ] Qualify bounded calls, poison, drain and recovery using a real process; ship the TS/JS example and SDK.

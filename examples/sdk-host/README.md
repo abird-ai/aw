@@ -10,6 +10,16 @@ cargo run --locked -p aw-sdk-example
 
 `cargo run --locked --offline -p aw-sdk-example --example prefix_outline` runs three local echo Turns. The [native Compactor](examples/prefix_outline.rs) sees only the two older attempts. It returns a text outline; the host reports the checked prefix digest and all three original Turns. No summary request, journal write or automatic context insertion occurs on preview. The host must authorize the history and the output audience before using this API.
 
+## Review a snippet through a TypeScript package
+
+[Run the integrated example](../process-extension-ts/README.md#run-one-installed-review-package)
+with Node 24. [process_review.rs](src/process_review.rs) installs one ABI 3
+offer, binds a journaled Agent, projects a host-approved View and supervises
+a Handler while an Action records the Tool's finding count. Try `--stdin`
+with your own code or `--lose-reply` to inspect a committed write after timeout.
+The separate `aw-host` example target keeps these dependencies out of the
+lightweight executable.
+
 ## Change the next Turn’s Route
 
 The [native example](src/native_harness.rs) uses the same fixture and public `aw-host`, `aw-control`, `aw-store`, `aw-store-api` and `aw-agent-core` APIs. Its Cargo target belongs to `aw-host` so only this run needs the `service,harness` features and SQLite. On a host with private Store support:
