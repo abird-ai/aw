@@ -1,7 +1,7 @@
 //! Bounded in-memory projection of a durable or ephemeral branch. Only complete traces become context.
 use crate::{
     completion::CompletionMeta,
-    limits::{MAX_ATTEMPTS, MAX_CONTEXT_BYTES, MAX_PROMPT_BYTES},
+    limits::{json_size, json_size_within, MAX_ATTEMPTS, MAX_CONTEXT_BYTES, MAX_PROMPT_BYTES},
     provider::Provider,
     Error, Result,
 };
@@ -51,7 +51,11 @@ impl Message {
             .saturating_add(
                 self.tool_calls
                     .iter()
-                    .map(|c| c.name.len() + c.id.len() + c.arguments.to_string().len())
+                    .map(|call| {
+                        let args =
+                            json_size(&call.arguments).expect("JSON value serializes to a sink");
+                        call.name.len() + call.id.len() + args
+                    })
                     .sum::<usize>(),
             )
     }
@@ -283,6 +287,7 @@ impl Conversation {
         if state.context_blocks.len() > crate::context::MAX_CONTEXT_BLOCKS {
             return Err(Error::Limit("too many context imports"));
         }
+        let mut total = system.len() + state.summary.as_ref().map_or(0, String::len);
         let mut slot = 0;
         for block in &state.context_blocks {
             block.validate(state.turns.len())?;
@@ -290,18 +295,12 @@ impl Conversation {
                 return Err(Error::Protocol("context blocks out of chronological order"));
             }
             slot = block.before_turn;
+            total += block.context_bytes();
         }
+        let mut remaining = MAX_HISTORY_BYTES
+            .checked_sub(total)
+            .ok_or(Error::Limit("context blocks exceed memory budget"))?;
         let mut previous = state.compacted_through;
-        let mut total = system.len()
-            + state.summary.as_ref().map_or(0, String::len)
-            + state
-                .context_blocks
-                .iter()
-                .map(|b| b.message(0).context_bytes())
-                .sum::<usize>();
-        if total > MAX_HISTORY_BYTES {
-            return Err(Error::Limit("context blocks exceed memory budget"));
-        }
         for t in &state.turns {
             if t.id <= previous
                 || t.id >= state.next_turn_id
@@ -362,16 +361,11 @@ impl Conversation {
                     ));
                 }
             }
-            total = total.saturating_add(
-                serde_json::to_vec(t)
-                    .map_err(|_| Error::Protocol("invalid restored turn"))?
-                    .len(),
-            );
-            if total > MAX_HISTORY_BYTES {
-                return Err(Error::Limit(
+            remaining -= json_size_within(t, remaining)
+                .map_err(|_| Error::Protocol("invalid restored turn"))?
+                .ok_or(Error::Limit(
                     "active restored history exceeds memory budget; create a checkpoint",
-                ));
-            }
+                ))?;
             previous = t.id;
         }
         Ok(())
@@ -499,7 +493,7 @@ impl Conversation {
             + self
                 .context_blocks
                 .iter()
-                .map(|b| b.message(0).context_bytes())
+                .map(crate::ContextBlock::context_bytes)
                 .sum::<usize>()
             + self
                 .turns

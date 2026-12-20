@@ -92,23 +92,22 @@ pub(crate) fn require_active_agent_project(
     connection: &Connection,
     key: AgentKey<'_>,
 ) -> Result<()> {
-    let project = db(connection.query_row(
+    let mut lookup = db(connection.prepare_cached(
         "SELECT domain_handle,identity_handle,project_handle FROM agent_state_current
          WHERE session_id=?1 AND branch_id=?2",
-        params![key.session, key.branch],
-        |row| {
-            Ok(ProjectRef {
-                domain: row.get(0)?,
-                identity: row.get(1)?,
-                project: row.get(2)?,
-            })
-        },
     ))?;
+    let project = db(lookup.query_row(params![key.session, key.branch], |row| {
+        Ok(ProjectRef {
+            domain: row.get(0)?,
+            identity: row.get(1)?,
+            project: row.get(2)?,
+        })
+    }))?;
     require_active(connection, &project)
 }
 
 fn require_active(connection: &Connection, project: &ProjectRef) -> Result<()> {
-    let authorized: bool = db(connection.query_row(
+    let mut check = db(connection.prepare_cached(
         "SELECT EXISTS(
              SELECT 1
              FROM workspaces w
@@ -121,6 +120,8 @@ fn require_active(connection: &Connection, project: &ProjectRef) -> Result<()> {
               AND p.kind='user' AND p.user_id=?2 AND p.status='active'
              WHERE w.workspace_id=?1 AND w.domain_id=?3 AND w.archived_at IS NULL
          )",
+    ))?;
+    let authorized: bool = db(check.query_row(
         params![project.project, project.identity, project.domain],
         |row| row.get(0),
     ))?;

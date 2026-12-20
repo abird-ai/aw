@@ -298,17 +298,18 @@ pub(crate) fn select_inherited_context(
     let user = private_context_scope(connection, actor, agent.session, target_session)?;
     let (base, grant_id) = inherited_context_base(connection, actor, agent, &user, None)?;
     let mut nodes = Vec::new();
-    let mut bytes = 0usize;
+    let mut remaining = crate::MAX_EXPORT_BYTES;
     for span in inherited_span_chain(connection, &base.id)? {
         let (_, session, span_nodes) = verified_span_nodes(connection, &span)?;
         if nodes.len().saturating_add(span_nodes.len()) > crate::MAX_SESSION_NODES {
             return Err(Error::Limit("inherited context exceeds history bound"));
         }
         for node in span_nodes {
-            bytes = bytes.saturating_add(json(&node.payload)?.len());
-            if bytes > crate::MAX_EXPORT_BYTES {
-                return Err(Error::Limit("inherited context scan exceeds byte bound"));
-            }
+            context::charge_json(
+                &mut remaining,
+                &node.payload,
+                "inherited context scan exceeds byte bound",
+            )?;
             nodes.push((session.clone(), node));
         }
     }

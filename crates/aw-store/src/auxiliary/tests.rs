@@ -867,15 +867,15 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
             "the selected Hook never sees output after host revocation"
         );
         assert_eq!(seen[8].0, "host");
-        for pair in seen[..8].chunks_exact(2) {
-            assert_eq!(pair[0].0, "host");
-            assert_eq!(pair[1].0, "r1");
-            assert_eq!((pair[0].1, pair[0].2), (pair[1].1, pair[1].2));
-            assert_eq!(pair[0].3, pair[1].3);
-            if pair[0].2 == DecisionPhase::Before {
+        for [host, hook] in seen.as_chunks::<2>().0 {
+            assert_eq!(host.0, "host");
+            assert_eq!(hook.0, "r1");
+            assert_eq!((host.1, host.2), (hook.1, hook.2));
+            assert_eq!(host.3, hook.3);
+            if host.2 == DecisionPhase::Before {
                 assert_eq!(
-                    pair[0].3,
-                    if pair[0].1 == DecisionKind::Title {
+                    host.3,
+                    if host.1 == DecisionKind::Title {
                         &title_digest
                     } else {
                         &side_digest

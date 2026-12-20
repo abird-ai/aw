@@ -730,8 +730,11 @@ mod workspace_navigation_regressions {
     }
 }
 
+fn json_encode_error(_: serde_json::Error) -> Error {
+    Error::Storage("cannot encode session record")
+}
 pub(crate) fn json<T: serde::Serialize>(v: &T) -> Result<String> {
-    serde_json::to_string(v).map_err(|_| Error::Storage("cannot encode session record"))
+    serde_json::to_string(v).map_err(json_encode_error)
 }
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|_| Error::Storage("invalid or unsupported stored record"))
@@ -1686,8 +1689,7 @@ impl SessionStore {
     }
     pub fn session(&self, actor: &PrincipalId, session: &str) -> Result<SessionInfo> {
         let c = self.connection()?;
-        context::authorize_tree(&c, session, actor)?;
-        session_in(&c, session)
+        context::authorized_session_record(&c, session, actor)?.into_info(&c, session)
     }
 
     /// Session-authorized run lookup. Accepts either a branch ID or name.
@@ -2108,8 +2110,8 @@ impl SessionStore {
         let ids = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
         let mut visible = Vec::with_capacity(ids.len());
         for id in ids {
-            match context::authorize_tree(&c, &id, actor) {
-                Ok(()) => visible.push(session_in(&c, &id)?),
+            match context::authorized_session_record(&c, &id, actor) {
+                Ok(record) => visible.push(record.into_info(&c, &id)?),
                 Err(Error::Denied(_)) => {}
                 Err(error) => return Err(error),
             }
@@ -2852,7 +2854,7 @@ impl SessionStore {
                 .history
                 .context_blocks
                 .iter()
-                .map(|b| b.message(0).context_bytes())
+                .map(aw_agent_core::ContextBlock::context_bytes)
                 .sum::<usize>()
             + completed
                 .map(|t| {
@@ -2875,7 +2877,8 @@ impl SessionStore {
                 .filter(|t| t.outcome == Outcome::Completed)
                 .count(),
             context_bytes: bytes,
-            history_bytes: json(&view.history)?.len(),
+            history_bytes: aw_agent_core::limits::json_size(&view.history)
+                .map_err(json_encode_error)?,
             checkpoint: view.history.summary.is_some(),
             budget_bytes: aw_agent_core::limits::MAX_CONTEXT_BYTES,
         })
@@ -5070,31 +5073,71 @@ fn session_archived_in(
     })
 }
 
-pub(crate) fn session_in(c: &Connection, id: &str) -> Result<SessionInfo> {
-    let row=db(c.query_row("SELECT owner,title,binding_json,root_node,next_turn,created_at,updated_at,workspace_id FROM sessions WHERE id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,u64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,Option<String>>(7)?))).optional())?;
-    let Some((owner, title, binding, root_node, next_turn, created_at, updated_at, workspace_id)) =
-        row
-    else {
-        return Err(Error::Denied("session unavailable or not permitted"));
-    };
-    let imported: bool = db(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM audit WHERE session_id=?1 AND action='session.imported')",
-        [id],
-        |r| r.get(0),
+// Authority checks need the validated Session row, not the import marker from
+// its audit history. Only the full SessionInfo projection adds that marker.
+struct SessionRecord {
+    owner: PrincipalId,
+    title: String,
+    binding: SessionBinding,
+    root_node: String,
+    next_turn: u64,
+    created_at: i64,
+    updated_at: i64,
+    workspace_id: String,
+}
+
+fn session_record_in(c: &Connection, id: &str) -> Result<SessionRecord> {
+    let mut query = db(c.prepare_cached(
+        "SELECT owner,title,binding_json,root_node,next_turn,created_at,updated_at,workspace_id
+         FROM sessions WHERE id=?1",
     ))?;
-    Ok(SessionInfo {
-        id: id.into(),
-        owner: PrincipalId::new(owner)?,
-        title,
-        imported,
-        workspace_id: workspace_id.ok_or(Error::Storage("session missing workspace binding"))?,
-        binding: decode(&binding)?,
-        root_node,
-        next_turn,
-        created_at,
-        updated_at,
+    let mut rows = db(query.query([id]))?;
+    let row = db(rows.next())?.ok_or(Error::Denied("session unavailable or not permitted"))?;
+    let binding = db(row.get_ref(2))?
+        .as_str()
+        .map_err(|_| Error::Storage("invalid or unsupported stored record"))?;
+    Ok(SessionRecord {
+        owner: PrincipalId::new(db(row.get::<_, String>(0))?)?,
+        title: db(row.get(1))?,
+        binding: decode(binding)?,
+        root_node: db(row.get(3))?,
+        next_turn: db(row.get(4))?,
+        created_at: db(row.get(5))?,
+        updated_at: db(row.get(6))?,
+        workspace_id: db(row.get::<_, Option<String>>(7))?
+            .ok_or(Error::Storage("session missing workspace binding"))?,
     })
 }
+
+pub(crate) fn session_in(c: &Connection, id: &str) -> Result<SessionInfo> {
+    session_record_in(c, id)?.into_info(c, id)
+}
+
+fn session_imported_in(c: &Connection, id: &str) -> Result<bool> {
+    let mut query = db(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM audit WHERE session_id=?1 AND action='session.imported')",
+    ))?;
+    db(query.query_row([id], |r| r.get(0)))
+}
+
+impl SessionRecord {
+    fn into_info(self, c: &Connection, id: &str) -> Result<SessionInfo> {
+        let imported = session_imported_in(c, id)?;
+        Ok(SessionInfo {
+            id: id.into(),
+            owner: self.owner,
+            title: self.title,
+            imported,
+            workspace_id: self.workspace_id,
+            binding: self.binding,
+            root_node: self.root_node,
+            next_turn: self.next_turn,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
 pub(crate) fn branch_in(c: &Connection, session: &str, name_or_id: &str) -> Result<BranchInfo> {
     db(c.query_row("SELECT id,session_id,name,head,revision,active_run FROM branches WHERE session_id=?1 AND (id=?2 OR name=?2) ORDER BY CASE WHEN id=?2 THEN 0 ELSE 1 END LIMIT 1",params![session,name_or_id],|r|Ok(BranchInfo{id:r.get(0)?,session_id:r.get(1)?,name:r.get(2)?,head:r.get(3)?,revision:r.get(4)?,active_run:r.get(5)?})).optional())?.ok_or(Error::Denied("branch unavailable or not permitted"))
 }

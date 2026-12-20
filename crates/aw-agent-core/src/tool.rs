@@ -2,8 +2,8 @@
 //! implementations are trusted Rust code; ToolPolicy is an application grant,
 //! not an OS filesystem/network sandbox.
 use crate::{
-    CancellationToken, ComponentVersion, Error, InvocationIdentity, InvocationScope, PrincipalId,
-    Result,
+    limits::json_size_within, CancellationToken, ComponentVersion, Error, InvocationIdentity,
+    InvocationScope, PrincipalId, Result,
 };
 use aw_agent_kernel::capability::{Capability, Catalog, Effect, Grant, Source, SourceKind};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 pub const MAX_TOOL_CALLS_PER_ROUND: usize = aw_agent_kernel::turn::MAX_BATCH;
+const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
 pub const MIN_TOOL_RESULT_BYTES: usize = 512;
 /// Ordinary tool-result ceiling. Tools remain here unless trusted host code
@@ -259,13 +260,9 @@ impl ToolCall {
         if !self.arguments.is_object() {
             return Err(INVALID);
         }
-        let bytes = serde_json::to_vec(&self.arguments)
+        json_size_within(&self.arguments, MAX_TOOL_ARGUMENT_BYTES)
             .map_err(|_| Error::Protocol("invalid tool arguments"))?
-            .len();
-        if bytes > MAX_TOOL_ARGUMENT_BYTES {
-            return Err(INVALID);
-        }
-        Ok(bytes)
+            .ok_or(INVALID)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -501,15 +498,24 @@ impl ToolContext {
     /// Reject new work after this invocation or its causal owner is cancelled.
     /// Original Agent dispatch cancels its invocation token on callback exit.
     pub fn check_cancellation(&self) -> Result<()> {
-        if self.cancellation.is_cancelled()
-            || self
-                .execution_scope
-                .as_ref()
-                .is_some_and(|scope| scope.state.cancellation.is_cancelled())
-        {
+        if Self::cancellation_requested(&self.cancellation, self.execution_scope.as_ref()) {
             return Err(Error::Cancelled);
         }
         Ok(())
+    }
+
+    /// Move both cancellation sources into a blocking worker without
+    /// retaining the rest of the invocation or spawning a forwarding task.
+    pub fn into_cancellation_check(self) -> impl Fn() -> bool + Send + Sync + 'static {
+        move || Self::cancellation_requested(&self.cancellation, self.execution_scope.as_ref())
+    }
+
+    fn cancellation_requested(
+        invocation: &CancellationToken,
+        owner: Option<&ExecutionOwnershipScope>,
+    ) -> bool {
+        invocation.is_cancelled()
+            || owner.is_some_and(|scope| scope.state.cancellation.is_cancelled())
     }
 
     /// Wait for either cancellation source without spawning a task or minting a token.
@@ -1204,13 +1210,9 @@ impl CapturedTool {
         if spec.description.len() > 8192 || !spec.parameters.is_object() {
             return Err(Error::Config("invalid tool definition".into()));
         }
-        if serde_json::to_vec(&spec.parameters)
+        json_size_within(&spec.parameters, MAX_TOOL_SCHEMA_BYTES)
             .map_err(|_| Error::Config("invalid tool schema".into()))?
-            .len()
-            > 65536
-        {
-            return Err(Error::Limit("tool schema too large"));
-        }
+            .ok_or(Error::Limit("tool schema too large"))?;
         Ok(Self {
             tool,
             spec,
@@ -3161,25 +3163,50 @@ mod binding_authority_tests {
         authority.revalidate(&actor, &current).unwrap();
     }
 
-    struct SendTool;
-    impl Tool for SendTool {
+    struct SpecTool(ToolSpec);
+    impl Tool for SpecTool {
         fn spec(&self) -> ToolSpec {
-            let mut spec = ReadTool("jobs_send").spec();
-            spec.effect = ToolEffect::Control;
-            spec
+            self.0.clone()
         }
         fn validate(&self, _: &Value) -> Result<()> {
             Ok(())
         }
         fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
-            Box::pin(async { Ok(ToolOutput::text("unused Send fixture")) })
+            Box::pin(async { Ok(ToolOutput::text("unused")) })
         }
+    }
+
+    #[test]
+    fn schema_and_argument_limits_count_compact_json_bytes() {
+        let register = |parameters| {
+            let mut spec = ReadTool("bounded").spec();
+            spec.parameters = parameters;
+            ToolRegistry::default().register(Arc::new(SpecTool(spec)))
+        };
+        let quotes = (64 * 1024 - r#"{"x":""}"#.len()) / 2;
+        let payload = "\"".repeat(quotes);
+        let mut call = ToolCall {
+            id: "call".into(),
+            name: "bounded".into(),
+            arguments: serde_json::json!({"x": payload}),
+        };
+        assert_eq!(call.validated_argument_bytes().unwrap(), 64 * 1024);
+        register(call.arguments).unwrap();
+
+        call.arguments = serde_json::json!({"x": format!("{payload}x")});
+        assert!(matches!(call.validate_envelope(), Err(Error::Limit(_))));
+        assert!(matches!(
+            register(call.arguments),
+            Err(Error::Limit("tool schema too large"))
+        ));
     }
 
     fn input_authority_fixture() -> (PrincipalId, ToolRegistry, ToolPolicy, ToolBindingAuthority) {
         let actor = PrincipalId::new("input-actor").unwrap();
         let mut registry = ToolRegistry::default();
-        registry.register(Arc::new(SendTool)).unwrap();
+        let mut spec = ReadTool("jobs_send").spec();
+        spec.effect = ToolEffect::Control;
+        registry.register(Arc::new(SpecTool(spec))).unwrap();
         let mut policy = ToolPolicy::default();
         for name in ["jobs_send", "process.input"] {
             policy

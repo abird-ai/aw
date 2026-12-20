@@ -1,6 +1,7 @@
 //! Executes the real Rust store/core on a capable host. No live model is used.
 use aw_agent_core::*;
 use aw_store::*;
+use sha2::{Digest, Sha256};
 use std::{
     future::pending,
     path::PathBuf,
@@ -157,7 +158,15 @@ async fn planning_is_inference_free_and_deduplicates_exact_nodes() {
         .unwrap();
     assert_eq!(p.evidence.len(), 1);
     assert_eq!(p.duplicate_nodes_omitted, 1);
-    assert_eq!(store.tree(a.actor(), &s.id).unwrap().len(), 3);
+    let tree = store.tree(a.actor(), &s.id).unwrap();
+    assert_eq!(tree.len(), 3);
+    let turn = tree.iter().find(|n| n.id == b.head).unwrap();
+    let source = &p.evidence[0].source;
+    assert_eq!(p.dependencies.as_slice(), std::slice::from_ref(source));
+    assert_eq!(
+        source.sha256,
+        format!("{:x}", Sha256::digest(serde_json::to_vec(turn).unwrap()))
+    );
     assert_eq!(store.usage(a.actor(), &s.id).unwrap().model_calls, 1);
 }
 #[tokio::test]
@@ -293,6 +302,15 @@ async fn additive_import_preserves_prior_destination_context() {
     assert_eq!(history.context_blocks[0].before_turn, 1);
     let c = Conversation::from_history(String::new(), &history).unwrap();
     let messages = c.messages_for("next").unwrap();
+    let info = store.context_info(a.actor(), &t.id, &tb.id).unwrap();
+    assert_eq!(
+        info.history_bytes,
+        serde_json::to_vec(&history).unwrap().len()
+    );
+    assert_eq!(
+        info.context_bytes + "next".len(),
+        messages.iter().map(Message::context_bytes).sum::<usize>()
+    );
     assert!(messages.iter().any(|m| m.content == "target fact"));
     assert!(messages
         .iter()
@@ -908,8 +926,6 @@ fn remove_tool_declaration_evidence(records: &mut [serde_json::Value]) {
 }
 
 fn encode_archive(records: &[serde_json::Value]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-
     let mut bytes = Vec::new();
     for record in records.iter().filter(|record| record["type"] != "footer") {
         serde_json::to_writer(&mut bytes, record).unwrap();

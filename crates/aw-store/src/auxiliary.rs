@@ -106,27 +106,26 @@ fn fact_in(c: &Connection, operation: &str, kind: &str) -> Result<Option<Fact>> 
     if operation.is_empty() || operation.len() > 160 || !operation.is_ascii() {
         return Err(Error::Denied("invalid auxiliary operation identity"));
     }
-    let mut q = db(c.prepare(
+    let mut q = db(c.prepare_cached(
         "SELECT store_id,entity_id,actor,payload_json FROM commit_log
          WHERE entity_type='session' AND kind IN ('auxiliary.started','auxiliary.finished')
            AND json_extract(payload_json,'$.operation_id')=?1 AND kind=?2
          LIMIT 2",
     ))?;
-    let rows = db(db(q.query_map(params![operation, kind], |r| {
+    let mut rows = db(q.query_map(params![operation, kind], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, Option<String>>(2)?,
             r.get::<_, String>(3)?,
         ))
-    }))?
-    .collect::<rusqlite::Result<Vec<_>>>())?;
-    if rows.len() > 1 {
-        return Err(Error::Storage("duplicate original auxiliary fact"));
-    }
-    let Some((store, session, actor, body)) = rows.into_iter().next() else {
+    }))?;
+    let Some((store, session, actor, body)) = db(rows.next().transpose())? else {
         return Ok(None);
     };
+    if db(rows.next().transpose())?.is_some() {
+        return Err(Error::Storage("duplicate original auxiliary fact"));
+    }
     if store != crate::store_scope::StoreId::load(c)?.as_str() {
         return Err(Error::Storage("auxiliary fact belongs to another Store"));
     }
@@ -155,7 +154,7 @@ fn started_in(c: &Connection, operation: &str) -> Result<(Fact, Option<Started>)
     {
         return Err(Error::Storage("incomplete auxiliary admission fact"));
     }
-    let started: Started = serde_json::from_value(fact.body.clone())
+    let started = Started::deserialize(&fact.body)
         .map_err(|_| Error::Storage("invalid auxiliary admission fact"))?;
     if started.schema != 1
         || started.identity.actor != fact.actor
@@ -337,27 +336,29 @@ impl AuxiliaryJournalHandle {
         }
     }
 
-    fn authorize_source_in(&self, c: &Connection, foreground_prompt: Option<&str>) -> Result<()> {
-        let Some(source) = &self.foreground else {
-            return context::authorize_tree(c, &self.session, &self.actor);
-        };
+    fn require_foreground_in(
+        &self,
+        c: &Connection,
+        source: &ForegroundSource,
+        foreground_prompt: Option<&str>,
+    ) -> Result<()> {
         crate::actor_admission::authorize_input_options(c, &self.session, &self.actor)?;
-        if !principal_is_session_owner(c, &self.session, &self.actor)?
-            || session_in(c, &self.session)?.imported
-        {
+        if session_imported_in(c, &self.session)? {
             return Err(Error::Denied(
                 "side question requires an owned native Session",
             ));
         }
         let branch = &source.branch;
-        let fact: Option<(String, u64)> = db(c
-            .query_row(
-                "SELECT r.identity_json,r.produced_from_writer_epoch FROM runs r
+        let mut query = db(c.prepare_cached(
+            "SELECT r.identity_json,r.produced_from_writer_epoch FROM runs r
              JOIN branches b ON b.active_run=r.id AND b.id=r.branch_id AND b.session_id=r.session_id
              WHERE r.id=?1 AND r.session_id=?2 AND b.id=?3 AND r.turn_id=?4 AND r.status='running'
-               AND b.head=r.prompt_node AND b.head=?5 AND b.revision=?6
-               AND (?7 IS NULL OR EXISTS(SELECT 1 FROM nodes n WHERE n.id=r.prompt_node
-                    AND n.session_id=r.session_id AND n.kind='prompt' AND json_extract(n.payload,'$.prompt')=?7))",
+               AND b.head=r.prompt_node AND b.head=?5 AND b.revision=?6 AND b.name=?7
+               AND (?8 IS NULL OR EXISTS(SELECT 1 FROM nodes n WHERE n.id=r.prompt_node
+                    AND n.session_id=r.session_id AND n.kind='prompt' AND json_extract(n.payload,'$.prompt')=?8))",
+        ))?;
+        let fact: Option<(String, u64)> = db(query
+            .query_row(
                 params![
                     branch.active_run,
                     self.session,
@@ -365,6 +366,7 @@ impl AuxiliaryJournalHandle {
                     source.turn,
                     branch.head,
                     branch.revision,
+                    self.branch,
                     foreground_prompt
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -377,7 +379,10 @@ impl AuxiliaryJournalHandle {
             return Err(Error::Denied("foreground provider identity differs"));
         }
         workspace_writer::verify_writer_epoch_for_session(c, &self.session, epoch)?;
-        Ok(())
+        resources::project::require_active_agent_project(
+            c,
+            agent_owner::AgentKey::new(&self.session, &branch.id),
+        )
     }
 
     /// Recheck authority before disclosing a live cached answer.
@@ -388,7 +393,7 @@ impl AuxiliaryJournalHandle {
             .ok_or(Error::Conflict("no foreground Turn source"))?;
         let mut c = self.store.connection()?;
         let tx = db(c.transaction())?;
-        self.authorize_source_in(&tx, None)?;
+        self.require_foreground_in(&tx, source, None)?;
         context::authorize_model_context_with_source(
             &tx,
             &self.session,
@@ -401,22 +406,37 @@ impl AuxiliaryJournalHandle {
         db(tx.commit())
     }
 
-    fn source_branch_in(&self, c: &Connection) -> Result<SourceBranch> {
-        db(c.query_row(
+    fn authorized_branch_in(&self, c: &Connection) -> Result<SourceBranch> {
+        if let Some(source) = &self.foreground {
+            self.require_foreground_in(c, source, None)?;
+            let branch = &source.branch;
+            return Ok(SourceBranch {
+                id: branch.id.clone(),
+                head: branch.head.clone(),
+                revision: branch.revision,
+            });
+        }
+        context::authorize_tree(c, &self.session, &self.actor)?;
+        let mut query = db(c.prepare_cached(
             "SELECT id,head,revision FROM branches WHERE session_id=?1 AND name=?2",
-            params![self.session, self.branch],
-            |row| {
+        ))?;
+        let branch = db(query
+            .query_row(params![self.session, self.branch], |row| {
                 Ok(SourceBranch {
                     id: row.get(0)?,
                     head: row.get(1)?,
                     revision: row.get(2)?,
                 })
-            },
-        )
-        .optional())?
+            })
+            .optional())?
         .ok_or(Error::Denied(
             "auxiliary inference branch is unavailable or not permitted",
-        ))
+        ))?;
+        resources::project::require_active_agent_project(
+            c,
+            agent_owner::AgentKey::new(&self.session, &branch.id),
+        )?;
+        Ok(branch)
     }
 
     fn authorize_in(
@@ -441,11 +461,10 @@ impl AuxiliaryJournalHandle {
                 ));
             }
         }
-        self.authorize_source_in(c, None)?;
-        let source = self.source_branch_in(c)?;
+        let source = self.authorized_branch_in(c)?;
         let branch = source.id.as_str();
+        let key = agent_owner::AgentKey::new(&self.session, branch);
         if let Some(edit) = &self.title {
-            let key = agent_owner::AgentKey::new(&self.session, branch);
             if input.kind != AuxiliaryKind::Title
                 || agent_owner::canonical_ref(c, key)? != edit.reference
             {
@@ -510,7 +529,7 @@ impl AuxiliaryJournalHandle {
             crate::harness_binding::require_native_scope_in(
                 c,
                 &self.actor,
-                crate::agent_owner::AgentKey::new(&self.session, branch),
+                key,
                 scope,
                 admitted.as_ref(),
             )?;
@@ -641,8 +660,8 @@ impl AuxiliaryJournalHandle {
             return Err(Error::Conflict("auxiliary operation already settled"));
         }
         // Factual provider metadata must settle even when its output can no longer be disclosed.
-        let authority = self.authorize_source_in(&tx, None).and_then(|()| {
-            expected.require_source(&self.source_branch_in(&tx)?)?;
+        let authority = self.authorized_branch_in(&tx).and_then(|source| {
+            expected.require_source(&source)?;
             if user_for_principal(&tx, &self.actor)?.as_deref()
                 != Some(started.actor_user_id.as_str())
             {
@@ -724,7 +743,7 @@ impl AuxiliaryJournal for AuxiliaryJournalHandle {
             }
             let mut c = self.store.connection()?;
             let tx = db(c.transaction())?;
-            self.authorize_source_in(&tx, Some(prompt))?;
+            self.require_foreground_in(&tx, source, Some(prompt))?;
             db(tx.commit())
         })
     }

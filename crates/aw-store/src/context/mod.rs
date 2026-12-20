@@ -8,6 +8,7 @@ use super::*;
 use aw_agent_core::{ContextBlock, ContextBlockKind, EvidenceRef};
 pub use materialized::{MaterializedContextProjection, MaterializedContextRequest};
 pub use operations::ContextJournal;
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 pub use types::*;
 
@@ -15,7 +16,9 @@ pub const MAX_SOURCES: usize = 16;
 pub const MAX_DEPENDENCIES: usize = 512;
 pub const MAX_PLANS: i64 = 4096;
 pub(crate) fn digest(value: &impl serde::Serialize) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(json(value)?.as_bytes())))
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, value).map_err(json_encode_error)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 pub(crate) fn request_id(value: &str) -> Result<()> {
     if value.is_empty()
@@ -178,6 +181,14 @@ pub(crate) fn observation_generation(
 }
 
 pub(crate) fn authorize_tree(c: &Connection, session: &str, actor: &PrincipalId) -> Result<()> {
+    authorized_session_record(c, session, actor).map(drop)
+}
+
+pub(super) fn authorized_session_record(
+    c: &Connection,
+    session: &str,
+    actor: &PrincipalId,
+) -> Result<SessionRecord> {
     authorize(c, session, actor, false)?;
     let mut q=db(c.prepare("SELECT id FROM nodes WHERE session_id=?1 AND id IN (SELECT node_id FROM node_dependencies) LIMIT 10001"))?;
     let ids = db(db(q.query_map([session], |r| r.get::<_, String>(0)))?
@@ -188,11 +199,13 @@ pub(crate) fn authorize_tree(c: &Connection, session: &str, actor: &PrincipalId)
     for n in ids {
         authorize_node(c, session, &n, actor)?;
     }
-    let s = session_in(c, session)?;
-    authorize_node(c, session, &s.root_node, actor)
+    let record = session_record_in(c, session)?;
+    authorize_node(c, session, &record.root_node, actor)?;
+    Ok(record)
 }
+
 pub(crate) fn audience(c: &Connection, session: &str) -> Result<BTreeSet<PrincipalId>> {
-    let s = session_in(c, session)?;
+    let s = session_record_in(c, session)?;
     let owner = match session_owner_user(c, session) {
         Ok(user) => stable_user_principal(&user)?,
         Err(_) => s.owner,
@@ -324,21 +337,31 @@ pub(crate) fn target(
     }
     Ok(b)
 }
+pub(crate) fn charge_json(
+    remaining: &mut usize,
+    value: &impl serde::Serialize,
+    refusal: &'static str,
+) -> Result<()> {
+    *remaining -= aw_agent_core::limits::json_size_within(value, *remaining)
+        .map_err(json_encode_error)?
+        .ok_or(Error::Limit(refusal))?;
+    Ok(())
+}
+
 pub(crate) fn path(c: &Connection, session: &str, head: &str) -> Result<Vec<Node>> {
     let mut out = Vec::new();
     let mut id = Some(head.to_owned());
-    let mut bytes = 0usize;
+    let mut remaining = MAX_EXPORT_BYTES;
     while let Some(n) = id {
         if out.len() >= MAX_SESSION_NODES {
             return Err(Error::Limit("ancestry too deep"));
         }
         let node = node_in(c, session, &n)?;
-        bytes = bytes.saturating_add(json(&node.payload)?.len());
-        if bytes > MAX_EXPORT_BYTES {
-            return Err(Error::Limit(
-                "source path too large; select a narrower scope",
-            ));
-        }
+        charge_json(
+            &mut remaining,
+            &node.payload,
+            "source path too large; select a narrower scope",
+        )?;
         id = node.parent_id.clone();
         out.push(node);
     }
@@ -448,8 +471,12 @@ pub(crate) fn check_artifact(
 /// Return semantic nodes in active order. Compaction retains a suffix of this
 /// sequence, not a lossy guess at raw ancestry or an isolated replacement string.
 pub(crate) fn projected(c: &Connection, session: &str, head: &str) -> Result<Vec<Node>> {
+    project_path(path(c, session, head)?)
+}
+
+fn project_path(nodes: Vec<Node>) -> Result<Vec<Node>> {
     let mut out = Vec::<Node>::new();
-    for n in path(c, session, head)? {
+    for n in nodes {
         match n.kind.as_str() {
             "turn" | "context_import" => out.push(n),
             "checkpoint" => {
@@ -457,7 +484,7 @@ pub(crate) fn projected(c: &Connection, session: &str, head: &str) -> Result<Vec
                 out.push(n);
             }
             "context_compaction" => {
-                let payload: ContextNode = serde_json::from_value(n.payload.clone())
+                let payload = ContextNode::deserialize(&n.payload)
                     .map_err(|_| Error::Storage("bad compaction record"))?;
                 let suffix = if let Some(keep) = &payload.keep_from {
                     let i = out
@@ -478,13 +505,13 @@ pub(crate) fn projected(c: &Connection, session: &str, head: &str) -> Result<Vec
     }
     Ok(out)
 }
-pub(crate) fn block(c: &Connection, n: &Node, before_turn: usize) -> Result<ContextBlock> {
-    let data: ContextNode = serde_json::from_value(n.payload.clone())
-        .map_err(|_| Error::Storage("bad context node"))?;
+fn block(c: &Connection, n: Node, before_turn: usize) -> Result<ContextBlock> {
+    let data: ContextNode =
+        serde_json::from_value(n.payload).map_err(|_| Error::Storage("bad context node"))?;
     let artifact = artifact_in(c, &data.artifact_id)?;
     Ok(ContextBlock {
         before_turn,
-        node_id: n.id.clone(),
+        node_id: n.id,
         artifact_id: artifact.id,
         kind: if n.kind == "context_compaction" {
             ContextBlockKind::Compaction
@@ -517,7 +544,7 @@ pub(crate) fn history_from_projected_nodes(
                         .to_owned(),
                 )
             }
-            _ => context_blocks.push(block(c, &n, turns.len())?),
+            _ => context_blocks.push(block(c, n, turns.len())?),
         }
     }
     Ok(HistoryState {
@@ -575,15 +602,11 @@ pub(crate) fn projected_history(
     history_from_projected_nodes(c, s, projected(c, &s.id, &b.head)?, s.next_turn)
 }
 
-pub(crate) fn evidence(
-    c: &Connection,
-    session: &SessionInfo,
-    n: &Node,
-) -> Result<Option<Evidence>> {
+fn evidence(c: &Connection, source: EvidenceRef, n: Node) -> Result<Evidence> {
+    let session = session_in(c, &source.session_id)?;
     let content = match n.kind.as_str() {
-        "root" | "prompt" => return Ok(None),
         "turn" => {
-            let t: aw_agent_core::Turn = serde_json::from_value(n.payload.clone())
+            let t: aw_agent_core::Turn = serde_json::from_value(n.payload)
                 .map_err(|_| Error::Storage("invalid source turn"))?;
             serde_json::json!({"prompt":t.prompt,"answer":t.answer,"outcome":t.outcome,"error":t.error,
                 "tool_records":t.tool_records,"model":t.model,"imported_unverified":session.imported,
@@ -593,7 +616,7 @@ pub(crate) fn evidence(
             serde_json::json!({"human_authored_unverified_checkpoint":n.payload["summary"]})
         }
         "context_import" | "context_compaction" => {
-            let p: ContextNode = serde_json::from_value(n.payload.clone())
+            let p: ContextNode = serde_json::from_value(n.payload)
                 .map_err(|_| Error::Storage("invalid source import"))?;
             let a = artifact_in(c, &p.artifact_id)?;
             serde_json::json!({"derived_summary":a.text,"artifact_id":a.id,"method":a.method,
@@ -601,42 +624,48 @@ pub(crate) fn evidence(
         }
         _ => return Err(Error::Storage("unknown source node")),
     };
-    Ok(Some(Evidence {
-        source: EvidenceRef {
-            authority: authority(c)?,
-            session_id: session.id.clone(),
-            node_id: n.id.clone(),
-            sha256: digest(n)?,
-        },
-        kind: n.kind.clone(),
-        actor: n.actor.clone(),
+    Ok(Evidence {
+        source,
+        kind: n.kind,
+        actor: n.actor,
         execution_context: session
             .binding
             .working_directory
             .to_string_lossy()
             .into_owned(),
         content,
-    }))
+    })
 }
-fn refs_for(c: &Connection, nodes: &[(String, Node)]) -> Result<Vec<EvidenceRef>> {
+
+fn refs_for(
+    c: &Connection,
+    authority: &str,
+    selected: &[(EvidenceRef, Node)],
+) -> Result<Vec<EvidenceRef>> {
     let mut refs = BTreeMap::new();
-    for (s, n) in nodes {
-        refs.insert((s.clone(), n.id.clone()), ());
-        for d in dependencies(c, &n.id)? {
-            refs.insert(d, ());
+    for (source, _) in selected {
+        refs.insert(
+            (source.session_id.clone(), source.node_id.clone()),
+            Some(source.sha256.clone()),
+        );
+        for key in dependencies(c, &source.node_id)? {
+            refs.entry(key).or_insert(None);
         }
     }
     if refs.len() > MAX_DEPENDENCIES {
         return Err(Error::Limit("source dependency fan-out too large"));
     }
-    let a = authority(c)?;
-    refs.into_keys()
-        .map(|(s, n)| {
+    refs.into_iter()
+        .map(|((session_id, node_id), selected_digest)| {
+            let sha256 = match selected_digest {
+                Some(digest) => digest,
+                None => digest(&node_in(c, &session_id, &node_id)?)?,
+            };
             Ok(EvidenceRef {
-                authority: a.clone(),
-                session_id: s.clone(),
-                node_id: n.clone(),
-                sha256: digest(&node_in(c, &s, &n)?)?,
+                authority: authority.into(),
+                session_id,
+                node_id,
+                sha256,
             })
         })
         .collect()
@@ -671,7 +700,6 @@ impl SessionStore {
         let mut selected = Vec::<(String, Node)>::new();
         let mut sources = Vec::new();
         let mut keep_from = None;
-        let mut selected_bytes = 0usize;
         match request.kind {
             PlanKind::Compact { keep_recent_turns } => {
                 if !request.sources.is_empty() || keep_recent_turns > 256 {
@@ -679,8 +707,7 @@ impl SessionStore {
                         "compaction uses its active target prefix, not arbitrary sources".into(),
                     ));
                 }
-                let mut projection =
-                    projected(&tx, &request.target.session_id, &request.target.head)?;
+                let mut projection = project_path(target_path)?;
                 let positions: Vec<_> = projection
                     .iter()
                     .enumerate()
@@ -711,6 +738,16 @@ impl SessionStore {
                 if request.sources.is_empty() {
                     return Err(Error::Config("select at least one source".into()));
                 }
+                let mut remaining = MAX_EXPORT_BYTES;
+                let mut select = |session: String, node: Node| -> Result<()> {
+                    charge_json(
+                        &mut remaining,
+                        &node.payload,
+                        "combined source scan exceeds bound; select narrower ranges",
+                    )?;
+                    selected.push((session, node));
+                    Ok(())
+                };
                 for input in request.sources {
                     authorize(&tx, &input.session_id, actor, false)?;
                     let b = branch_in(&tx, &input.session_id, &input.branch)?;
@@ -728,14 +765,7 @@ impl SessionStore {
                             &request.target.session_id,
                         )?;
                         for (session, node) in inherited.nodes {
-                            selected_bytes =
-                                selected_bytes.saturating_add(json(&node.payload)?.len());
-                            if selected_bytes > MAX_EXPORT_BYTES {
-                                return Err(Error::Limit(
-                                    "combined source scan exceeds bound; select narrower ranges",
-                                ));
-                            }
-                            selected.push((session, node));
+                            select(session, node)?;
                         }
                         sources.push(PinnedSource {
                             session_id: input.session_id,
@@ -781,7 +811,11 @@ impl SessionStore {
                         None
                     };
                     let start = match &input.selection {
-                        Selection::Standalone => 0,
+                        Selection::Standalone => {
+                            // Use the active projection, not pre-checkpoint history.
+                            p = project_path(p)?;
+                            0
+                        }
                         Selection::Inherited | Selection::InheritedTurns { .. } => {
                             unreachable!("handled inherited selection")
                         }
@@ -807,21 +841,8 @@ impl SessionStore {
                             i + 1
                         }
                     };
-                    // Standalone uses the current semantic source projection, not
-                    // pre-checkpoint omitted data masquerading as active context.
-                    let entries = if matches!(input.selection, Selection::Standalone) {
-                        projected(&tx, &input.session_id, &head)?
-                    } else {
-                        p[start..].to_vec()
-                    };
-                    for n in entries {
-                        selected_bytes = selected_bytes.saturating_add(json(&n.payload)?.len());
-                        if selected_bytes > MAX_EXPORT_BYTES {
-                            return Err(Error::Limit(
-                                "combined source scan exceeds bound; select narrower ranges",
-                            ));
-                        }
-                        selected.push((input.session_id.clone(), n));
+                    for node in p.into_iter().skip(start) {
+                        select(input.session_id.clone(), node)?;
                     }
                     sources.push(PinnedSource {
                         session_id: input.session_id,
@@ -836,6 +857,7 @@ impl SessionStore {
                 }
             }
         }
+        let authority = authority(&tx)?;
         let mut used = BTreeSet::new();
         let mut selected_once = Vec::new();
         let mut duplicate_nodes_omitted = 0;
@@ -848,14 +870,20 @@ impl SessionStore {
                 continue;
             }
             authorize_node(&tx, &s, &n.id, actor)?;
-            selected_once.push((s, n));
+            let source = EvidenceRef {
+                authority: authority.clone(),
+                session_id: s,
+                node_id: n.id.clone(),
+                sha256: digest(&n)?,
+            };
+            selected_once.push((source, n));
         }
         if selected_once.is_empty() {
             return Err(Error::Config(
                 "no selected divergent/prefix evidence; use plain navigation".into(),
             ));
         }
-        let dependencies = refs_for(&tx, &selected_once)?;
+        let dependencies = refs_for(&tx, &authority, &selected_once)?;
         check_sources(&tx, actor, &dependencies)?;
         source_use(&tx, actor, &dependencies, None)?;
         // Exact local provenance, never an inferred provider release.
@@ -877,18 +905,16 @@ impl SessionStore {
             &audience(&tx, &request.target.session_id)?,
             manifest.as_deref(),
         )?;
-        let mut ev = Vec::new();
-        let mut evidence_bytes = 0usize;
-        for (s, n) in &selected_once {
-            if let Some(e) = evidence(&tx, &session_in(&tx, s)?, n)? {
-                evidence_bytes = evidence_bytes.saturating_add(json(&e)?.len());
-                if evidence_bytes > request.max_input_bytes {
-                    return Err(Error::Limit(
-                        "selected evidence exceeds summary budget; nothing omitted silently",
-                    ));
-                }
-                ev.push(e);
-            }
+        let mut ev = Vec::with_capacity(selected_once.len());
+        let mut remaining = request.max_input_bytes;
+        for (source, node) in selected_once {
+            let entry = evidence(&tx, source, node)?;
+            charge_json(
+                &mut remaining,
+                &entry,
+                "selected evidence exceeds summary budget; nothing omitted silently",
+            )?;
+            ev.push(entry);
         }
         let release_versions = release_versions(&tx, actor, &dependencies)?;
         let plan = ContextPlan {
@@ -908,8 +934,7 @@ impl SessionStore {
             timeout_seconds: request.timeout_seconds,
             created_at: now(),
         };
-        let input = plan.input()?;
-        let messages = input.messages()?;
+        let messages = plan.input()?.messages()?;
         if messages
             .iter()
             .map(aw_agent_core::Message::context_bytes)
@@ -920,7 +945,7 @@ impl SessionStore {
                 "selected evidence exceeds summary input budget; nothing omitted silently",
             ));
         }
-        let digest = input.digest()?;
+        let digest = aw_agent_core::summary_message_digest(&messages)?;
         let actor_user = ensure_user_for_principal(&tx, actor)?;
         db(tx.execute("INSERT INTO context_plans(id,actor,target_session,body,digest,created_at,actor_user_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plan.id,actor.as_str(),plan.target.session_id,json(&plan)?,digest,now(),actor_user]))?;
         if let Some(manifest) = manifest {

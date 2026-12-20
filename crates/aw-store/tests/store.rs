@@ -566,9 +566,14 @@ fn session_archive_batch_is_atomic_and_local_only_events_cannot_stall_cursors() 
 
 #[tokio::test]
 async fn auxiliary_journal_commits_start_before_settlement_without_history_mutation() {
-    let (store, session, branch, mut agent, _) = setup();
+    let (agent, _, _) = agent();
     let actor = agent.actor().clone();
     let identity = agent.default_identity().unwrap();
+    let store = SessionStore::in_memory().unwrap();
+    let workspace = store.create_workspace(&actor, None, "side").unwrap();
+    let (session, branch) = store
+        .create_in_workspace(&actor, "side", binding(), None, Some(&workspace.id), None)
+        .unwrap();
     let journal = AuxiliaryJournalHandle::new(
         store.clone(),
         actor.clone(),
@@ -668,24 +673,53 @@ async fn auxiliary_journal_commits_start_before_settlement_without_history_mutat
     // The source can advance after the last callback check but before settlement.
     let next = other.begin(&input, &identity).await.unwrap();
     other.revalidate_started(&input, &next, None).await.unwrap();
-    agent
-        .prompt("advance", pending::<()>(), |_| Ok(()))
+    let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
+    handle
+        .begin(TurnStart {
+            turn_id: 1,
+            prompt: "advance".into(),
+            identity: identity.clone(),
+        })
         .await
         .unwrap();
-    let InvocationPurpose::Auxiliary { operation_id, .. } = next.purpose else {
-        unreachable!()
+    let check_withheld = async |journal: &AuxiliaryJournalHandle, invocation: InvocationContext| {
+        let InvocationPurpose::Auxiliary { operation_id, .. } = invocation.purpose else {
+            unreachable!()
+        };
+        let attempt = AuxiliaryResult {
+            operation_id,
+            ..result.clone()
+        };
+        assert!(matches!(
+            journal.finish(&attempt).await,
+            Err(Error::Denied(_))
+        ));
+        let receipt = store
+            .auxiliary_harness_admission(&actor, &attempt.operation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.outcome, Some(Outcome::Failed));
+        assert_eq!(receipt.meta, attempt.meta);
     };
-    let stale = AuxiliaryResult {
-        operation_id,
-        ..result
-    };
-    assert!(matches!(other.finish(&stale).await, Err(Error::Denied(_))));
-    let receipt = store
-        .auxiliary_harness_admission(&actor, &stale.operation_id)
-        .unwrap()
+    check_withheld(&other, next).await;
+
+    // The Turn is still running when the Project is withdrawn.
+    let live = AuxiliaryJournalHandle::for_active_turn(&handle, 1, &identity).unwrap();
+    let attempt = live.begin(&input, &identity).await.unwrap();
+    live.validate_source().unwrap();
+    store
+        .archive_workspace(&actor, None, &workspace.id)
         .unwrap();
-    assert_eq!(receipt.outcome, Some(Outcome::Failed));
-    assert_eq!(receipt.meta, stale.meta);
+    assert!(matches!(live.validate_source(), Err(Error::Denied(_))));
+    assert!(matches!(
+        live.new_attempt().begin(&input, &identity).await,
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        live.revalidate_started(&input, &attempt, None).await,
+        Err(Error::Denied(_))
+    ));
+    check_withheld(&live, attempt).await;
 }
 
 fn delegated_turn(

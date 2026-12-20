@@ -108,7 +108,7 @@ pub(crate) fn evidence_in(
     actor: &PrincipalId,
 ) -> Result<SessionParticipationEvidence> {
     crate::history_owner::source::require_session_reader(connection, session, actor)?;
-    let _ = session_in(connection, session)?;
+    crate::session_record_in(connection, session)?;
     let (audience_epoch, _management_revision): (u64, u64) = db(connection.query_row(
         "SELECT audience_epoch,management_revision
          FROM session_participation_state WHERE session_id=?1",
@@ -116,11 +116,13 @@ pub(crate) fn evidence_in(
         |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
 
-    if principal_is_session_owner(connection, session, actor)? {
-        let owner_user = session_owner_user(connection, session)?;
+    let user = user_for_principal(connection, actor)?.ok_or(Error::Denied(
+        "Session participant identity is inactive or unknown",
+    ))?;
+    if user == session_owner_user(connection, session)? {
         let security_epoch: u64 = db(connection.query_row(
             "SELECT security_epoch FROM users WHERE user_id=?1 AND status='active'",
-            [&owner_user],
+            [&user],
             |row| row.get(0),
         ))?;
         if security_epoch == 0 {
@@ -136,9 +138,6 @@ pub(crate) fn evidence_in(
         });
     }
 
-    let user = user_for_principal(connection, actor)?.ok_or(Error::Denied(
-        "Session participant identity is inactive or unknown",
-    ))?;
     let row: Option<(i64, i64, i64, i64, i64, String, u64)> = db(connection
         .query_row(
             "SELECT can_view,can_contribute,can_submit,can_control,can_manage,status,revision
@@ -525,8 +524,6 @@ impl SessionStore {
         permissions: SessionParticipationPermissions,
     ) -> Result<SessionParticipationEvidence> {
         let permissions = permissions.validate()?;
-        let _ = session_in(tx, session)?;
-
         let manager = evidence_in(tx, session, requestor)?;
         if !manager.permissions.manage {
             return Err(Error::Denied(

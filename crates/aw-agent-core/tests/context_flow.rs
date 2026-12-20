@@ -768,13 +768,19 @@ fn input_digest_changes_when_focus_or_exact_evidence_changes() {
 }
 #[test]
 fn wire_message_ids_do_not_change_source_consent() {
-    let a = input().messages().unwrap();
-    let mut b = a.clone();
-    b[0].id = 600;
-    b[1].id = 700;
+    use sha2::{Digest, Sha256};
+
+    let input = input();
+    let mut messages = input.messages().unwrap();
+    let evidence: serde_json::Value = serde_json::from_str(&input.evidence_json).unwrap();
+    let user = serde_json::json!({"focus": input.focus, "evidence": evidence}).to_string();
+    let public = [(Role::System, &messages[0].content), (Role::User, &user)];
+    let bytes = serde_json::to_vec(&public).unwrap();
+    messages[0].id = 600;
+    messages[1].id = 700;
     assert_eq!(
-        summary_message_digest(&a).unwrap(),
-        summary_message_digest(&b).unwrap()
+        summary_message_digest(&messages).unwrap(),
+        format!("{:x}", Sha256::digest(bytes))
     );
 }
 #[test]
