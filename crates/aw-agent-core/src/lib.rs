@@ -126,7 +126,7 @@ pub use sandbox_driver::{
 };
 pub use source_driver::{
     validate_source_set_hard_limit, CheckpointPolicy, DriverArtifact, DriverKey, DriverNamespace,
-    DriverSchemaPin, ExternalEvidence, NamedPreparedSource, NamedSourceAccess,
+    DriverSchemaPin, DriverSchemaPinRef, ExternalEvidence, NamedPreparedSource, NamedSourceAccess,
     PreparedSourceOperation, PreparedSourceSet, RecoveryDescriptor, RecoveryField,
     RecoveryFieldKind, RecoveryInspection, RetainedSourceArtifact, SchemaSupport, SourceAccess,
     SourceAnchor, SourceBinding, SourceBindingSelection, SourceCoverage, SourceDriverCompatibility,

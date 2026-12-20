@@ -96,13 +96,44 @@ impl DriverSchemaPin {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.borrowed().validate()
+    }
+
+    fn borrowed(&self) -> DriverSchemaPinRef<'_> {
+        DriverSchemaPinRef {
+            driver: &self.driver,
+            artifact: self.artifact,
+            version: self.schema_version,
+        }
+    }
+}
+
+/// Borrowed schema metadata, not a validated or live driver registration.
+#[derive(Clone, Copy, Debug)]
+pub struct DriverSchemaPinRef<'a> {
+    pub driver: &'a DriverKey,
+    pub artifact: DriverArtifact,
+    pub version: u32,
+}
+
+impl DriverSchemaPinRef<'_> {
+    pub fn validate(self) -> Result<()> {
         self.driver.validate()?;
-        if self.schema_version == 0 {
+        if self.version == 0 {
             return Err(Error::Config(
                 "driver artifact schema version must be positive".into(),
             ));
         }
         Ok(())
+    }
+
+    pub fn owned(self) -> Result<DriverSchemaPin> {
+        self.validate()?;
+        Ok(DriverSchemaPin {
+            driver: self.driver.clone(),
+            artifact: self.artifact,
+            schema_version: self.version,
+        })
     }
 }
 
@@ -161,7 +192,11 @@ impl SourceDriverSchemas {
     }
 
     pub fn supports(self, pin: &DriverSchemaPin) -> bool {
-        self.support(pin.artifact).supports(pin.schema_version)
+        self.supports_ref(pin.borrowed())
+    }
+
+    pub fn supports_ref(self, pin: DriverSchemaPinRef<'_>) -> bool {
+        self.support(pin.artifact).supports(pin.version)
     }
 }
 
@@ -279,16 +314,20 @@ impl SourceBinding {
     }
 
     pub fn pin(&self) -> Result<DriverSchemaPin> {
-        DriverSchemaPin::new(
-            self.driver.clone(),
-            DriverArtifact::Binding,
-            self.binding_schema,
-        )
+        self.schema_pin().owned()
+    }
+
+    fn schema_pin(&self) -> DriverSchemaPinRef<'_> {
+        DriverSchemaPinRef {
+            driver: &self.driver,
+            artifact: DriverArtifact::Binding,
+            version: self.binding_schema,
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
         self.name.validate()?;
-        self.pin()?;
+        self.schema_pin().validate()?;
         for value in [&self.source_ref, &self.materialization] {
             validate_identity(
                 value,
@@ -463,16 +502,20 @@ impl SourceAnchor {
     }
 
     pub fn pin(&self) -> Result<DriverSchemaPin> {
-        DriverSchemaPin::new(
-            self.driver.clone(),
-            DriverArtifact::Anchor,
-            self.anchor_schema,
-        )
+        self.schema_pin().owned()
+    }
+
+    fn schema_pin(&self) -> DriverSchemaPinRef<'_> {
+        DriverSchemaPinRef {
+            driver: &self.driver,
+            artifact: DriverArtifact::Anchor,
+            version: self.anchor_schema,
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
         self.name.validate()?;
-        self.pin()?;
+        self.schema_pin().validate()?;
         for value in [&self.source_ref, &self.identity, &self.retention] {
             validate_identity(
                 value,
@@ -503,6 +546,43 @@ pub enum SourceCoverage {
     None,
 }
 
+impl SourceCoverage {
+    /// Validate a complete named SourceSet without taking ownership of its anchors.
+    pub fn validate_anchors<'a>(
+        self,
+        anchors: impl ExactSizeIterator<Item = &'a SourceAnchor>,
+    ) -> Result<()> {
+        let count = anchors.len();
+        validate_source_set_hard_limit(count)?;
+        match self {
+            Self::None if count != 0 => {
+                return Err(Error::Config("history-only SourceSet must be empty".into()));
+            }
+            Self::Selected if count == 0 => {
+                return Err(Error::Config(
+                    "selected SourceSet requires named sources".into(),
+                ));
+            }
+            _ => {}
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for anchor in anchors {
+            anchor.validate()?;
+            if !names.insert(anchor.name.as_str()) {
+                return Err(Error::Conflict("duplicate SourceAnchor name"));
+            }
+            if self == Self::AutoAllRequired
+                && anchor.checkpoint_policy != CheckpointPolicy::Required
+            {
+                return Err(Error::Config(
+                    "automatic SourceSet may contain only required sources".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One checkpoint's immutable named SourceSet. A lowered host limit affects
 /// new admission, not decoding a previously retained set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,33 +594,7 @@ pub struct SourceSet {
 
 impl SourceSet {
     pub fn validate(&self) -> Result<()> {
-        validate_source_set_hard_limit(self.anchors.len())?;
-        match self.coverage {
-            SourceCoverage::None if !self.anchors.is_empty() => {
-                return Err(Error::Config("history-only SourceSet must be empty".into()));
-            }
-            SourceCoverage::Selected if self.anchors.is_empty() => {
-                return Err(Error::Config(
-                    "selected SourceSet requires named sources".into(),
-                ));
-            }
-            _ => {}
-        }
-        let mut names = std::collections::BTreeSet::new();
-        for anchor in &self.anchors {
-            anchor.validate()?;
-            if !names.insert(anchor.name.as_str()) {
-                return Err(Error::Conflict("duplicate SourceAnchor name"));
-            }
-            if self.coverage == SourceCoverage::AutoAllRequired
-                && anchor.checkpoint_policy != CheckpointPolicy::Required
-            {
-                return Err(Error::Config(
-                    "automatic SourceSet may contain only required sources".into(),
-                ));
-            }
-        }
-        Ok(())
+        self.coverage.validate_anchors(self.anchors.iter())
     }
 
     pub fn admit(&self, limit: SourceSetLimit) -> Result<()> {
@@ -680,11 +734,15 @@ impl RecoveryDescriptor {
     }
 
     pub fn pin(&self) -> Result<DriverSchemaPin> {
-        DriverSchemaPin::new(
-            self.driver.clone(),
-            DriverArtifact::Recovery,
-            self.recovery_schema,
-        )
+        self.schema_pin().owned()
+    }
+
+    fn schema_pin(&self) -> DriverSchemaPinRef<'_> {
+        DriverSchemaPinRef {
+            driver: &self.driver,
+            artifact: DriverArtifact::Recovery,
+            version: self.recovery_schema,
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -742,11 +800,15 @@ pub enum SourceRecoveryInput<'a> {
     Anchor(&'a SourceAnchor),
 }
 
-impl SourceRecoveryInput<'_> {
+impl<'a> SourceRecoveryInput<'a> {
     pub fn pin(self) -> Result<DriverSchemaPin> {
+        self.schema_pin().owned()
+    }
+
+    fn schema_pin(self) -> DriverSchemaPinRef<'a> {
         match self {
-            Self::Binding(binding) => binding.pin(),
-            Self::Anchor(anchor) => anchor.pin(),
+            Self::Binding(binding) => binding.schema_pin(),
+            Self::Anchor(anchor) => anchor.schema_pin(),
         }
     }
 }
@@ -768,6 +830,25 @@ pub enum RetainedSourceArtifact<'a> {
         source: &'a NamedPreparedSource,
         input: Option<SourceRecoveryInput<'a>>,
     },
+}
+
+impl<'a> RetainedSourceArtifact<'a> {
+    /// The artifact and its original input, if retained together.
+    pub fn schema_pins(self) -> (DriverSchemaPinRef<'a>, Option<DriverSchemaPinRef<'a>>) {
+        use RetainedSourceArtifact::*;
+        match self {
+            Binding(binding) => (binding.schema_pin(), None),
+            Anchor { anchor, .. } => (anchor.schema_pin(), None),
+            Materialization { source, binding } => (
+                source.prepared.descriptor.schema_pin(),
+                Some(binding.schema_pin()),
+            ),
+            Recovery { source, input } => (
+                source.prepared.descriptor.schema_pin(),
+                input.map(SourceRecoveryInput::schema_pin),
+            ),
+        }
+    }
 }
 
 /// Trusted native implementation's effect-free compatibility contract.
@@ -881,8 +962,8 @@ pub struct SourceDriverDescriptor {
 }
 
 impl SourceDriverDescriptor {
-    fn require_schema(&self, pin: &DriverSchemaPin) -> Result<()> {
-        if self.driver != pin.driver || !self.schemas.supports(pin) {
+    fn require_schema(&self, pin: DriverSchemaPinRef<'_>) -> Result<()> {
+        if &self.driver != pin.driver || !self.schemas.supports_ref(pin) {
             return Err(Error::Denied(
                 "SourceDriver does not support the durable artifact schema",
             ));
@@ -1187,7 +1268,7 @@ impl SourceDriverRegistryReader {
             .source_drivers
             .descriptor(&pin.driver)
             .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
-        descriptor.require_schema(pin)?;
+        descriptor.require_schema(pin.borrowed())?;
         Ok(descriptor.clone())
     }
 
@@ -1229,25 +1310,18 @@ impl SourceDriverValidation<'_> {
     }
 
     pub fn validate_retained(&self, artifact: RetainedSourceArtifact<'_>) -> Result<()> {
-        use RetainedSourceArtifact::*;
-        let (pin, input) = match artifact {
-            Binding(binding) => (binding.pin()?, None),
-            Anchor { anchor, .. } => (anchor.pin()?, None),
-            Materialization { source, binding } => {
-                (source.prepared.descriptor.pin()?, Some(binding.pin()?))
-            }
-            Recovery { source, input } => (
-                source.prepared.descriptor.pin()?,
-                input.map(SourceRecoveryInput::pin).transpose()?,
-            ),
-        };
+        let (pin, input) = artifact.schema_pins();
+        pin.validate()?;
+        if let Some(input) = input {
+            input.validate()?;
+        }
         let (descriptor, native, validate) = self
             .definitions
-            .definition(&pin.driver)
+            .definition(pin.driver)
             .ok_or(Error::Denied("required SourceDriver is unavailable"))?;
-        descriptor.require_schema(&pin)?;
+        descriptor.require_schema(pin)?;
         if let Some(input) = input {
-            descriptor.require_schema(&input)?;
+            descriptor.require_schema(input)?;
         }
         validate(native, artifact)
     }
@@ -1501,6 +1575,15 @@ mod tests {
             source: &source,
             input: None,
         };
+        let foreign_input = SourceBinding {
+            name: source.name.clone(),
+            driver: first.driver().clone(),
+            binding_schema: 1,
+            source_ref: "fixture-source".into(),
+            materialization: "fixture-layout".into(),
+            access: SourceAccess::ReadOnly,
+            checkpoint_policy: CheckpointPolicy::Required,
+        };
         reader
             .with_validation(|base| {
                 root.event_types().register::<u64>("fixture", "ready", 1)?;
@@ -1522,6 +1605,15 @@ mod tests {
                 assert!(matches!(
                     reader.validate_retained(artifact),
                     Err(Error::Denied("SourceDriver refused retained artifact"))
+                ));
+                assert!(matches!(
+                    reader.validate_retained(RetainedSourceArtifact::Recovery {
+                        source: &source,
+                        input: Some(SourceRecoveryInput::Binding(&foreign_input)),
+                    }),
+                    Err(Error::Denied(
+                        "SourceDriver does not support the durable artifact schema"
+                    ))
                 ));
                 Ok(())
             })
