@@ -107,8 +107,16 @@ pub(super) struct Callback {
 /// publication. A fresh handshake never supplies native definitions.
 pub(super) struct Package<'a> {
     pub(super) id: String,
+    pub(super) revision: Token,
     pub(super) sandboxed: bool,
     pub(super) inert: Option<super::SelectedInertDefinitions<'a>>,
+}
+
+/// Compare the configured package before launching any candidate code.
+pub(super) enum PackagePin<'a> {
+    Install,
+    Restart(&'a Token),
+    Reload(&'a Token),
 }
 
 pub(super) async fn prepare_callbacks<'a>(
@@ -116,6 +124,7 @@ pub(super) async fn prepare_callbacks<'a>(
     expected_revision: u64,
     launch: ProcessLaunch<'_>,
     selected_owner: Option<&Token>,
+    pin: PackagePin<'_>,
     definitions: impl IntoIterator<Item = &'a Declaration>,
     check_offer: impl FnOnce(&[Declaration]) -> Result<()>,
 ) -> Result<(Package<'static>, Vec<Callback>)> {
@@ -130,8 +139,21 @@ pub(super) async fn prepare_callbacks<'a>(
         ));
     }
     aw_agent_core::extension_registry::validate_extension_id(&spec.id)?;
-    if spec.required_revision.is_none() {
+    let Some(revision) = spec.required_revision.as_deref() else {
         return Err(Error::Denied("select one pinned callback process"));
+    };
+    match pin {
+        PackagePin::Restart(old) if old.as_str() != revision => {
+            return Err(Error::Denied(
+                "restart requires the original package revision",
+            ));
+        }
+        PackagePin::Reload(old) if old.as_str() == revision => {
+            return Err(Error::Denied(
+                "reload requires a different package revision",
+            ));
+        }
+        _ => {}
     }
     if registry.revision()? != expected_revision {
         return Err(Error::Conflict("stale callback installation revision"));
@@ -156,6 +178,7 @@ pub(super) async fn prepare_callbacks<'a>(
     Ok((
         Package {
             id: manifest.name.as_str().to_owned(),
+            revision: manifest.revision,
             sandboxed: launch.sandboxed(),
             inert: None,
         },
@@ -275,7 +298,16 @@ impl Callback {
                 .validate()
                 .map_err(|_| Error::Denied("invalid released setting"))?;
         }
-        let id = self.client.next_id.load(Ordering::Relaxed);
+        // Extra output can cross the idle probe. Use increasing, nonconsecutive
+        // IDs so a queued reply for the previous ID + 1 cannot match.
+        let gap =
+            getrandom::u32().map_err(|_| Error::Unavailable("cannot mint callback request ID"))?;
+        let id = self
+            .client
+            .next_id
+            .load(Ordering::Relaxed)
+            .checked_add(1 + u64::from(gap))
+            .ok_or(Error::Limit("extension request ID exhausted"))?;
         let request = Request {
             v: wire::ABI,
             id: Token::new(format!("h:{id}")).expect("bounded host ID"),

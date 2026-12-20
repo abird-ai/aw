@@ -1,13 +1,14 @@
 //! Shared Process offer publication, not callback authority or durable activation.
 mod restart;
-pub use restart::ProcessInstallation;
+pub use restart::{ProcessInstallation, ProcessReplacement, ProcessWorkOwner};
 
 use super::{
     action::stage_action,
     agent_members::{model_name, ProcessAgentHook, ProcessAgentView, ProcessTool},
-    callback::{prepare_callbacks, Callback, Package},
+    callback::{prepare_callbacks, Callback, Package, PackagePin},
     definitions::InertKeys,
-    Error, ProcessAction, ProcessDefinitions, ProcessLaunch, Result, ScopedProcessInvocation,
+    Client, Error, ProcessAction, ProcessDefinitions, ProcessLaunch, Result,
+    ScopedProcessInvocation,
 };
 use aw_agent_core::{
     extension_registry::{
@@ -213,6 +214,7 @@ impl Offer<'static> {
             expected_revision,
             launch,
             None,
+            PackagePin::Install,
             &[],
             |declarations| {
                 if declarations.is_empty()
@@ -327,6 +329,7 @@ async fn select_offer<'a>(
         expected_revision,
         launch,
         Some(owner),
+        PackagePin::Install,
         definitions,
         |declarations| {
             if declarations.len() != wanted.len()
@@ -353,7 +356,12 @@ async fn select_offer<'a>(
 
 enum Target<'a> {
     Install(&'a ExtensionRegistry, &'a [SelectedProcessHandler<'a>]),
-    Restart(&'a mut ExtensionRegistry, &'a ProcessInstallation),
+    Replace {
+        registry: &'a mut ExtensionRegistry,
+        original: &'a ProcessInstallation,
+        // A planned reload requires a live, idle predecessor through publication.
+        live: Option<&'a Client>,
+    },
 }
 
 impl<'a> Target<'a> {
@@ -363,7 +371,7 @@ impl<'a> Target<'a> {
                 .iter()
                 .find(|h| h.definition == pin)
                 .map(|h| (h.selector.as_str(), h.delivery_schema)),
-            Self::Restart(_, previous) => previous
+            Self::Replace { original, .. } => original
                 .members()
                 .callbacks
                 .handlers
@@ -378,6 +386,20 @@ impl<'a> Target<'a> {
         }
         .ok_or(Error::Denied("missing selected Process Handler"))
     }
+}
+
+// Also used under the registry writer. Never wait, retire or tear down here.
+fn require_idle_peer(peer: &Client) -> Result<()> {
+    let unavailable = || Error::Unavailable("selected callback process unavailable");
+    let mut slot = peer
+        .io
+        .try_lock()
+        .map_err(|_| Error::Conflict("callback process is busy"))?;
+    let io = slot.as_mut().ok_or_else(unavailable)?;
+    if peer.dead.is_cancelled() || !io.usable(peer.idle.get())? {
+        return Err(unavailable());
+    }
+    Ok(())
 }
 
 impl Offer<'_> {
@@ -397,11 +419,10 @@ impl Offer<'_> {
             callbacks,
             epoch,
         } = self;
-        // Restart preflight checked the exact host keys at this root revision.
-        // The candidate matched the original declarations and the update
-        // below fences the revision through publication.
+        // Both replacement paths preserve the exact host keys and inert contracts.
+        // The root update fences the preflight revision through publication.
         let retained = match &target {
-            Target::Restart(_, original) => original.members().inert.clone(),
+            Target::Replace { original, .. } => original.members().inert.clone(),
             Target::Install(..) => None,
         };
         let mut pending = Vec::new();
@@ -493,19 +514,7 @@ impl Offer<'_> {
             let (keys, _) = ProcessDefinitions::publish(stage, pending, register, false)?;
             Ok((installed, keys))
         };
-        let require_peer = || {
-            let Some(peer) = &peer else { return Ok(()) };
-            // This provisional peer is not dispatchable yet. Check once at
-            // the original registry commit, without waiting or doing teardown
-            // under the writer. Refusal drops the candidate outside the lock.
-            let unavailable = || Error::Unavailable("selected callback process unavailable");
-            let mut slot = peer.io.try_lock().map_err(|_| unavailable())?;
-            let io = slot.as_mut().ok_or_else(unavailable)?;
-            if !io.usable(None)? {
-                return Err(unavailable());
-            }
-            Ok(())
-        };
+        let require_peer = || peer.as_deref().map_or(Ok(()), require_idle_peer);
         match target {
             Target::Install(registry, _) => registry.register_checked(
                 &extension,
@@ -519,28 +528,17 @@ impl Offer<'_> {
                 },
                 require_peer,
             ),
-            Target::Restart(registry, original) => registry
+            Target::Replace {
+                registry,
+                original,
+                live,
+            } => registry
                 .update_checked(
                     &extension,
                     expected_revision,
                     |edit| {
-                        #[cfg(feature = "native-ui")]
-                        if let Some(status) = original.status() {
-                            edit.remove_ui(status.key())?;
-                        }
+                        original.remove_callbacks(edit, live.is_some())?;
                         let previous = original.members();
-                        for key in &previous.hooks {
-                            edit.remove_hook(key)?;
-                        }
-                        for key in &previous.agent_views {
-                            edit.remove_view(key)?;
-                        }
-                        for key in &previous.callbacks.actions {
-                            edit.remove_action(key)?;
-                        }
-                        for key in &previous.callbacks.handlers {
-                            edit.remove_event_handler(key)?;
-                        }
                         let tools = prepared
                             .into_iter()
                             .map(|(pin, tool)| {
@@ -555,7 +553,10 @@ impl Offer<'_> {
                             .collect::<Result<_>>()?;
                         publish(edit.registration(), tools)
                     },
-                    require_peer,
+                    || {
+                        require_peer()?;
+                        live.map_or(Ok(()), require_idle_peer)
+                    },
                 )
                 .map(|(_, result)| result),
         }

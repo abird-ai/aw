@@ -338,9 +338,9 @@ impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for AgentInputTarget<'a> {
 /// must match the prepared Send, not just the owner, site and writer epoch.
 #[derive(Clone, Copy)]
 pub struct InputOwnerBinding<'a> {
-    store: &'a SessionStore,
-    session: &'a str,
-    branch: &'a str,
+    pub(crate) store: &'a SessionStore,
+    pub(crate) session: &'a str,
+    pub(crate) branch: &'a str,
     pub owner: &'a PrincipalId,
     pub execution_site: &'a str,
     pub writer_epoch: u64,

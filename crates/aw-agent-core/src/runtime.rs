@@ -1866,6 +1866,19 @@ impl HostRuntime {
     ) -> Result<usize> {
         Ok(self.bound(principal, key, epoch)?.inbox.len())
     }
+    pub(crate) fn has_work(
+        &self,
+        principal: &PrincipalId,
+        key: ActorKey,
+        epoch: Option<NonZeroU64>,
+    ) -> Result<bool> {
+        let agent = self.bound(principal, key, epoch)?;
+        Ok(agent.active.is_some()
+            || !agent.inbox.is_empty()
+            || self.deferred.values().any(|d| d.message.to == key)
+            || self.pending_hooks.values().any(|h| h.token.owner == key))
+    }
+
     /// No unfinished/pending or uncertain Actor is silently discarded.
     pub fn release(
         &mut self,
@@ -1876,10 +1889,7 @@ impl HostRuntime {
         let a = self.actor(principal, key, epoch)?;
         if a.state == ActorState::Unknown
             || !a.state.terminal()
-            || self.pending(principal, key, epoch)? != 0
-            || self.deferred.values().any(|d| d.message.to == key)
-            || self.pending_hooks.values().any(|h| h.token.owner == key)
-            || self.bound(principal, key, epoch)?.active.is_some()
+            || self.has_work(principal, key, epoch)?
         {
             return Err(Error::Conflict("live/unknown Actor or accepted input"));
         }

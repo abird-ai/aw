@@ -72,45 +72,67 @@ impl Provider for Reviewer {
     }
 }
 
-fn launch(node: &str, withhold: bool) -> Options {
-    let mut opts = Options {
-        abi: Some(3),
-        processes: vec![format!("scribe={node}")],
-        pins: vec!["scribe=review.1".into()],
-        child_args: vec![
-            concat!(
-                "scribe=",
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../examples/process-extension-ts/agent.mts"
-            )
-            .into(),
-            "scribe=--review".into(),
-        ],
-        ..Default::default()
-    };
-    if withhold {
-        opts.child_args.push("scribe=--withhold-reply".into());
+// Host configuration, never built from a prompt, callback or manifest.
+struct Package {
+    revision: &'static str,
+    option: &'static str,
+    tool: &'static str,
+}
+const COUNTS: Package = Package {
+    revision: "review.1",
+    option: "--review",
+    tool: "whitespace.1",
+};
+const LOCATIONS: Package = Package {
+    revision: "review.2",
+    option: "--review-locations",
+    tool: "whitespace.2",
+};
+
+fn pin(role: Member, id: &str) -> DefinitionRef {
+    DefinitionRef {
+        owner: Token::new("scribe").unwrap(),
+        role,
+        id: Token::new(id).unwrap(),
+        revision: Token::new("r1").unwrap(),
+        contract_version: 1.try_into().unwrap(),
     }
-    opts
+}
+
+impl Package {
+    fn tool_pin(&self) -> DefinitionRef {
+        DefinitionRef {
+            revision: Token::new(self.tool).unwrap(),
+            ..pin(Member::Tool, "count")
+        }
+    }
+
+    fn launch(&self, node: &str) -> Options {
+        Options {
+            abi: Some(3),
+            processes: vec![format!("scribe={node}")],
+            pins: vec![format!("scribe={}", self.revision)],
+            child_args: vec![
+                concat!(
+                    "scribe=",
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../examples/process-extension-ts/agent.mts"
+                )
+                .into(),
+                format!("scribe={}", self.option),
+            ],
+            ..Default::default()
+        }
+    }
 }
 
 async fn install(
     registry: &ExtensionRegistry,
+    expected: u64,
+    epoch: NonZeroU64,
     opts: &Options,
     selector: &EventPattern,
 ) -> Result<(ProcessInstallation, StateKey<u32>)> {
-    let pin = |role, id: &str| DefinitionRef {
-        owner: Token::new("scribe").unwrap(),
-        role,
-        id: Token::new(id).unwrap(),
-        revision: Token::new(if role == Member::Tool {
-            "whitespace.1"
-        } else {
-            "r1"
-        })
-        .unwrap(),
-        contract_version: 1.try_into().unwrap(),
-    };
     let lines = Body::new(json!({"type":"integer","minimum":0,"maximum":u32::MAX}))?;
     let declaration = Declaration {
         definition: pin(Member::State, "findings"),
@@ -126,10 +148,10 @@ async fn install(
     let mut key = None;
     let installed = ProcessInstallation::install(
         registry,
-        0,
+        expected,
         opts,
         SelectedProcessMembers {
-            tools: Some((NonZeroU64::MIN, &[pin(Member::Tool, "count")])),
+            tools: Some((epoch, &[COUNTS.tool_pin()])),
             hooks: &[
                 pin(Member::PromptHook, "prompt"),
                 pin(Member::ToolCallHook, "proposal"),
@@ -152,12 +174,13 @@ async fn install(
     Ok((installed, key.unwrap()))
 }
 
-async fn review(agent: &mut Agent, source: &str) -> Result<u32> {
+async fn review(agent: &mut Agent, source: &str) -> Result<String> {
+    let before = agent.turns().len();
     assert!(matches!(
         agent.prompt("block", pending(), |_| Ok(())).await,
         Err(Error::Denied("Process Agent Hook veto"))
     ));
-    assert!(agent.turns().is_empty());
+    assert_eq!(agent.turns().len(), before);
     let turn = agent
         .prompt(format!("Review:\n{source}"), pending(), |_| Ok(()))
         .await?;
@@ -165,9 +188,8 @@ async fn review(agent: &mut Agent, source: &str) -> Result<u32> {
     assert_eq!(turn.tool_records.len(), 1);
     let record = &turn.tool_records[0];
     assert_eq!(record.status, ToolStatus::Succeeded);
-    let lines: u32 = record.output.as_ref().unwrap().content.parse()?;
     println!("{}", turn.answer);
-    Ok(lines)
+    Ok(record.output.as_ref().unwrap().content.clone())
 }
 
 async fn show_view(
@@ -271,17 +293,110 @@ async fn record(
     Ok(())
 }
 
+async fn reload_review(
+    node: &str,
+    registry: &mut ExtensionRegistry,
+    original: &ProcessInstallation,
+    agent: Agent,
+    binding: ProcessHandlerBinding,
+    authority: &EventHandlerAuthority,
+) -> Result<ProcessInstallation> {
+    let next = LOCATIONS.launch(node);
+    let changes = [LOCATIONS.tool_pin()];
+    let epoch = NonZeroU64::new(2);
+    assert!(matches!(
+        original.reload(registry, 1, &next, epoch, &changes).await,
+        Err(Error::Conflict("Tool registration still has live bindings"))
+    ));
+
+    // Exact selections retained by other work outlive the foreground Agent.
+    let retained = agent.tool_binding_authority().select_tools(&[TOOL])?;
+    drop(agent);
+    assert_eq!(
+        retained
+            .pinned_tool(TOOL)
+            .unwrap()
+            .1
+            .implementation_revision(),
+        COUNTS.tool
+    );
+    assert!(matches!(
+        original.reload(registry, 1, &next, epoch, &changes).await,
+        Err(Error::Conflict("Tool registration still has live bindings"))
+    ));
+    drop(retained);
+    assert!(matches!(
+        original.reload(registry, 1, &next, epoch, &changes).await,
+        Err(Error::Conflict("native definition still has live users"))
+    ));
+    assert_eq!(
+        binding.suspend(authority)?.unwrap().state,
+        EventHandlerState::Suspended
+    );
+
+    // A new implementation may not reinterpret the committed count as bytes.
+    let mut incompatible = next.clone();
+    incompatible
+        .child_args
+        .push("scribe=--incompatible-state".into());
+    assert!(matches!(
+        original
+            .reload(registry, 1, &incompatible, epoch, &changes)
+            .await,
+        Err(Error::Denied(
+            "Process declaration differs from host contract"
+        ))
+    ));
+    assert_eq!(registry.revision()?, 1);
+    let old = original.members();
+    let status = old
+        .callbacks
+        .actions
+        .iter()
+        .find(|key| key.name().id == "count")
+        .unwrap();
+    let answer = registry
+        .snapshot()?
+        .action(status)?
+        .invoke(call(&CancellationToken::new(), 0), Body::new(json!(""))?)
+        .await?
+        .unwrap();
+    assert_eq!(answer.get(), "1/1");
+
+    let fresh = original.reload(registry, 1, &next, epoch, &changes).await?;
+    let published = registry.snapshot()?;
+    assert_eq!(published.revision(), 2);
+    assert!(published.tool_spec(&old.tools[0]).is_err());
+    assert!(published.hook(&old.hooks[0]).is_err());
+    assert!(published.view(&old.agent_views[0]).is_err());
+    assert!(published.action(status).is_err());
+    assert!(published.event_handler(&old.callbacks.handlers[0]).is_err());
+    println!(
+        "Reloaded {} → {}; old handles rejected.",
+        original.package_revision(),
+        fresh.package_revision()
+    );
+    Ok(fresh)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let node = std::env::var("AW_NODE")?;
-    let (mut stdin, mut lose_reply) = (false, false);
+    let mut stdin = false;
+    let mut mode = None;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--stdin" => stdin = true,
-            "--lose-reply" => lose_reply = true,
-            _ => return Err("usage: process_review [--stdin] [--lose-reply]".into()),
+            "--lose-reply" | "--reload" | "--withdraw" if mode.is_none() => mode = Some(arg),
+            _ => {
+                return Err(
+                    "usage: process_review [--stdin] [--lose-reply | --reload | --withdraw]".into(),
+                )
+            }
         }
     }
+    let lose_reply = mode.as_deref() == Some("--lose-reply");
+    let reload = mode.as_deref() == Some("--reload");
     let source = if stdin {
         let mut text = String::new();
         std::io::stdin().take(8193).read_to_string(&mut text)?;
@@ -316,13 +431,21 @@ async fn main() -> Result<()> {
             .map_err(|_| Error::Protocol("invalid review subject"))?,
     );
     let mut registry = ExtensionRegistry::new();
-    let (installed, key) = install(&registry, &launch(&node, lose_reply), &selector).await?;
+    let mut opts = COUNTS.launch(&node);
+    if lose_reply {
+        opts.child_args.push("scribe=--withhold-reply".into());
+    }
+    let (installed, key) = install(&registry, 0, NonZeroU64::MIN, &opts, &selector).await?;
     let members = installed.members();
     assert_eq!(registry.revision()?, 1);
 
     // Registration is not a disclosure decision, Tool grant or subscription.
-    let state =
-        Arc::new(store.bind_agent_extension_state(&actor, &target, &registry.states(), &key)?);
+    let bind_state = |registry: &ExtensionRegistry, key: &StateKey<u32>| {
+        store
+            .bind_agent_extension_state(&actor, &target, &registry.states(), key)
+            .map(Arc::new)
+    };
+    let mut state = bind_state(&registry, &key)?;
     let authority = EventHandlerAuthority::new(actor.clone(), "svc:fixture:review", 1)?;
     let attach = |registry: &ExtensionRegistry, package: &ProcessInstallation| {
         ProcessHandlerBinding::attach(
@@ -334,24 +457,32 @@ async fn main() -> Result<()> {
         )
     };
     let (_, mut binding) = attach(&registry, &installed)?;
-    let mut agent = Agent::builder(Arc::new(Reviewer), options)
-        .account(
-            AccountDescriptor::personal("fixture", actor.clone(), "local", ["review".into()]),
+    let activate = |registry: &ExtensionRegistry, package: &ProcessInstallation| -> Result<Agent> {
+        let mut agent = Agent::builder(Arc::new(Reviewer), options.clone())
+            .account(
+                AccountDescriptor::personal("fixture", actor.clone(), "local", ["review".into()]),
+                actor.clone(),
+                "local",
+            )
+            .build()?;
+        let (view, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        agent.load_history(view.history, Some(Arc::new(journal)))?;
+        agent.bind_execution_owner(store.agent_execution_binding(&actor, &target)?)?;
+        let selected = package.members();
+        registry.bind_agent_set(&mut agent, &selected.tools, &selected.hooks)?;
+        assert!(agent.tool_specs().is_empty());
+        Ok(agent)
+    };
+    let grant = |agent: &mut Agent, epoch| {
+        agent.permit_registered_source_tool(
             actor.clone(),
-            "local",
+            TOOL,
+            &ToolSource::new(SourceKind::Extension, "scribe", epoch)?,
         )
-        .build()?;
-    let (view, journal) = store.activate(&actor, &session.id, &branch.id)?;
-    agent.load_history(view.history, Some(Arc::new(journal)))?;
-    agent.bind_execution_owner(store.agent_execution_binding(&actor, &target)?)?;
-    registry.bind_agent_set(&mut agent, &members.tools, &members.hooks)?;
-    assert!(agent.tool_specs().is_empty());
-    agent.permit_registered_source_tool(
-        actor.clone(),
-        TOOL,
-        &ToolSource::new(SourceKind::Extension, "scribe", 1)?,
-    )?;
-    let lines = review(&mut agent, &source).await?;
+    };
+    let mut agent = activate(&registry, &installed)?;
+    grant(&mut agent, 1)?;
+    let lines: u32 = review(&mut agent, &source).await?.parse()?;
     if !stdin {
         assert_eq!(lines, 1);
     }
@@ -384,7 +515,7 @@ async fn main() -> Result<()> {
                 value: lines
             })
         );
-        let next = launch(&node, false);
+        let next = COUNTS.launch(&node);
         assert!(matches!(
             installed
                 .restart(&mut registry, 1, &next, NonZeroU64::new(2))
@@ -402,6 +533,46 @@ async fn main() -> Result<()> {
             .is_err());
         (_, binding) = attach(&registry, &fresh)?;
         println!("Lost reply: inspected commit, drained old Agent and reattached; no replay.");
+    } else if reload {
+        let old_grant = agent.permitted_tool_binding(&actor, TOOL)?;
+        let fresh =
+            reload_review(&node, &mut registry, &installed, agent, binding, &authority).await?;
+        (_, binding) = attach(&registry, &fresh)?;
+        let mut next = activate(&registry, &fresh)?;
+        assert!(grant(&mut next, 1).is_err());
+        grant(&mut next, 2)?;
+        assert!(next.revalidate_tool_binding(&actor, &old_grant).is_err());
+        let first = source.lines().position(|line| line.ends_with([' ', '\t']));
+        let expected = match first {
+            Some(i) => format!("{lines} (first: line {})", i + 1),
+            None => "0 (clean)".into(),
+        };
+        assert_eq!(review(&mut next, &source).await?, expected);
+    } else if mode.as_deref() == Some("--withdraw") {
+        drop(agent);
+        // A live Handler still owns its executor. Refusal changes nothing.
+        assert!(matches!(
+            installed.withdraw(&mut registry, 1),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            binding.suspend(&authority)?.unwrap().state,
+            EventHandlerState::Suspended
+        );
+        assert_eq!(installed.withdraw(&mut registry, 1)?, 2);
+        let empty = registry.snapshot()?;
+        assert!(empty.tool_spec(&members.tools[0]).is_err());
+        assert!(empty.event_handler(&members.callbacks.handlers[0]).is_err());
+        assert!(empty.durable_state_descriptor(&key).is_err());
+        assert!(state.get().is_err());
+        drop(empty);
+
+        // Explicit installation and attachment, not a side effect of withdrawal.
+        let (fresh, new_key) = install(&registry, 2, 2.try_into()?, &opts, &selector).await?;
+        assert!(state.get().is_err());
+        state = bind_state(&registry, &new_key)?;
+        (_, binding) = attach(&registry, &fresh)?;
+        println!("Withdrew review.1; explicitly reinstalled with fresh keys and no replay.");
     }
     let EventHandlerPoll::Delivery(current) = binding.poll(&authority)? else {
         panic!("unacknowledged review was not retained")
@@ -417,8 +588,16 @@ async fn main() -> Result<()> {
     assert!(binding.ack(&authority, &pending.receipt)?.advanced);
     assert_eq!(binding.poll(&authority)?, EventHandlerPoll::Empty);
     let saved = store.read_agent_branch_view(&actor, &session.id, &branch.id)?;
-    assert_eq!(saved.history.turns.len(), 1);
-    assert_eq!(saved.history.turns[0].tool_records.len(), 1);
-    println!("Accepted one review; findings seq 1, delivery acknowledged.");
+    let turns = &saved.history.turns;
+    assert_eq!(turns.len(), if reload { 2 } else { 1 });
+    assert!(turns.iter().all(|t| t.tool_records.len() == 1));
+    assert_eq!(
+        turns[0].tool_records[0].output.as_ref().unwrap().content,
+        lines.to_string()
+    );
+    println!(
+        "{} review Turn(s); findings seq 1, original delivery acknowledged.",
+        turns.len()
+    );
     Ok(())
 }

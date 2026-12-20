@@ -18,7 +18,12 @@ export const findings: InertDefinition = {
   id: "findings",
   input_schema: lines,
   result_schema: lines,
-  state: { namespace: "durable-agent", schema_version: 1, semantics: "trailing-space-lines.v1" },
+  state: {
+    namespace: "durable-agent",
+    schema_version: 1,
+    // Negative reload fixture: same wire type, incompatible meaning.
+    semantics: process.argv.includes("--incompatible-state") ? "bytes.v1" : "trailing-space-lines.v1",
+  },
 };
 
 export function reviewMembers(withhold: boolean) {

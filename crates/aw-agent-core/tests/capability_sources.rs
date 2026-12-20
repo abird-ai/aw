@@ -316,6 +316,8 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
         )
     };
     let sibling = root.register("files", Some(1), |s| s.tool(echo(7)?))?;
+    root.maintenance_snapshot()?.require_tool_unbound(&old)?;
+    assert_eq!(root.revision()?, 2);
     let actor = PrincipalId::new("local")?;
     let src = |epoch| ToolSource::new(SourceKind::Extension, "files", epoch);
     let mut policy = ToolPolicy::default();
@@ -403,6 +405,51 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
         ),
         (0, 1)
     );
+
+    drop(now);
+    let withdraw = |edit: &mut ExtensionUpdate<'_>| {
+        edit.remove_tool(&other)?;
+        edit.remove_tool(&next)
+    };
+    assert!(matches!(
+        root.update("files", 3, withdraw),
+        Err(Error::Conflict("Tool registration still has live bindings"))
+    ));
+    drop(agent);
+    assert!(root.update("other", 3, withdraw).is_err());
+    // Catching a stale re-add inside the same update cannot publish removal.
+    assert!(root
+        .update("files", 3, |edit| {
+            withdraw(edit)?;
+            assert!(edit.registration().tool(echo(8)?).is_err());
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(root.snapshot()?.registered_tools().len(), 2);
+    let (generation, ()) = root.update("files", 3, withdraw)?;
+    assert_eq!((generation, root.snapshot()?.tool_revision()), (4, 6));
+    assert_eq!(root.snapshot()?.registered_tools().len(), 0);
+    assert!(matches!(
+        root.register("files", Some(4), |s| s
+            .tool(prepare("files", 7, &new_calls)?)),
+        Err(Error::Denied(
+            "withdrawn Tool requires a newer source epoch"
+        ))
+    ));
+    let fresh = root.register("files", Some(4), |s| {
+        s.tool(prepare("files", 9, &new_calls)?)
+    })?;
+    let mut agent = make()?;
+    assert!(root.bind_tool(&next, &mut agent).is_err());
+    root.bind_tool(&fresh, &mut agent)?;
+    assert!(agent.tool_specs().is_empty());
+    drop(agent);
+    root.update("files", 5, |edit| edit.remove_tool(&fresh))?;
+    // The floor advances on a second withdrawal but is local to the source.
+    let register =
+        |owner| root.register(owner, Some(6), |s| s.tool(prepare(owner, 9, &new_calls)?));
+    assert!(register("files").is_err());
+    register("other")?;
     Ok(())
 }
 

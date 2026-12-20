@@ -629,15 +629,8 @@ pub(crate) fn request_close(
     Err(Error::Limit("Agent revision exhausted"))
 }
 
-pub(crate) fn close(
-    connection: &Connection,
-    agent: AgentKey<'_>,
-    actor: &PrincipalId,
-) -> Result<bool> {
-    validate(agent)?;
-    // Check all durable owners in the terminal transaction. A missing
-    // controller, a cleared branch pointer or a cancellation ACK is not proof.
-    crate::workspace_writer::require_workspace_writer_for_session(connection, agent.session)?;
+// A missing controller, cleared branch pointer or cancellation ACK is not proof.
+fn require_settled_in(connection: &Connection, agent: AgentKey<'_>) -> Result<()> {
     let active: bool = db(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM branches WHERE session_id=?1 AND id=?2 AND active_run IS NOT NULL)
          OR EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND branch_id=?2 AND status='running')",
@@ -649,7 +642,53 @@ pub(crate) fn close(
     crate::actor_queue::require_close_boundary_in(connection, agent)?;
     crate::actor_authority_steer::require_close_boundary_in(connection, agent)?;
     crate::job_exposure::require_settled_in(connection, agent)?;
-    crate::sandbox_owner::require_released_in(connection, agent)?;
+    crate::sandbox_owner::require_released_in(connection, agent)
+}
+
+impl crate::SessionStore {
+    /// Fence every original writer and its durable work in one transaction.
+    /// Synchronous in-memory publication only: no Store reentry or external
+    /// effects. This neither closes Agents nor releases or acknowledges work.
+    pub fn with_settled_agents<T>(
+        &self,
+        owners: &[crate::InputOwnerBinding<'_>],
+        publish: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if owners.is_empty() || owners.iter().any(|owner| !self.shares_owner(owner.store)) {
+            return Err(Error::Denied("expected Agent owners on this live Store"));
+        }
+        let mut connection = self.connection()?;
+        // Exclude admissions from other connections until publication returns.
+        // Read-only checks: no fallible commit after a successful publication.
+        let tx =
+            db(connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+        for owner in owners {
+            crate::actor_admission::require_owner_epoch_in(
+                &tx,
+                owner.owner,
+                owner.session,
+                owner.writer_epoch,
+            )?;
+            let agent = AgentKey::new(owner.session, owner.branch);
+            authorize_permission(&tx, owner.owner, agent, AgentPermission::Manage)?;
+            if lifecycle(&tx, agent)?.0 != "open" {
+                return Err(Error::Denied("Agent is closing or closed"));
+            }
+            require_settled_in(&tx, agent)?;
+            crate::sandbox_owner::require_session_workers_idle_in(&tx, owner.session)?;
+        }
+        publish()
+    }
+}
+
+pub(crate) fn close(
+    connection: &Connection,
+    agent: AgentKey<'_>,
+    actor: &PrincipalId,
+) -> Result<bool> {
+    validate(agent)?;
+    crate::workspace_writer::require_workspace_writer_for_session(connection, agent.session)?;
+    require_settled_in(connection, agent)?;
     let changed = db(connection.execute(
         "UPDATE agent_state_current
          SET lifecycle='closed',admission='held',rev=rev+1,updated_at=?1

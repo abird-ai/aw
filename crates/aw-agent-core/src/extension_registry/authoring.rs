@@ -161,6 +161,7 @@ fn action_text(s: &str, limit: usize) -> bool {
 #[derive(Default, Clone)]
 pub(super) struct AuthoringDefinitions {
     tools: Arc<crate::ToolRegistry>,
+    retired_tools: Arc<tool_catalog::RetiredTools>,
     actions: Arc<Vec<ActionEntry>>,
     resources: NamedDefinitions,
     providers: NamedDefinitions,

@@ -1268,14 +1268,24 @@ impl ToolRegistry {
         self.insert_checked(entry, revision);
         Ok(())
     }
+    fn next_revision(&self) -> Result<u64> {
+        self.revision
+            .checked_add(1)
+            .ok_or(Error::Limit("tool registry revisions exhausted"))
+    }
+    pub(crate) fn remove_catalog_entry(&mut self, name: &str) -> Result<()> {
+        let next = self.next_revision()?;
+        self.tools
+            .remove(name)
+            .ok_or(Error::Unavailable("native Tool not in catalog"))?;
+        self.revision = next;
+        Ok(())
+    }
     fn check_insert(&self, definition: &CapturedTool) -> Result<u64> {
         if self.tools.len() >= 32 {
             return Err(Error::Config("at most 32 registered tools".into()));
         }
-        let next_revision = self
-            .revision
-            .checked_add(1)
-            .ok_or(Error::Limit("tool registry revisions exhausted"))?;
+        let next_revision = self.next_revision()?;
         let existing = self
             .tools
             .values()

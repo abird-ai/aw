@@ -30,6 +30,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod process;
+pub use process::{AgentProcess, ProcessOwners};
+
 /// Typed host operations. Deserializing a request grants nothing:
 /// the bound Service must independently verify owner, epoch, Session, active
 /// Turn and actual Runtime source before any Control effect.
@@ -4262,9 +4265,9 @@ mod tests {
     fn setup(wait: Option<Arc<tokio::sync::Notify>>) -> Fixture {
         setup_with_store(wait, SessionStore::in_memory().unwrap())
     }
-    fn setup_with_store(wait: Option<Arc<tokio::sync::Notify>>, store: SessionStore) -> Fixture {
+    fn create_session(store: &SessionStore) -> (aw_store::SessionInfo, aw_store::BranchInfo) {
         let principal = PrincipalId::new("local").unwrap();
-        let (session, branch) = store
+        store
             .create(
                 &principal,
                 "Durable Actor",
@@ -4277,7 +4280,10 @@ mod tests {
                     destination_fingerprint: "0".repeat(64),
                 },
             )
-            .unwrap();
+            .unwrap()
+    }
+    fn setup_with_store(wait: Option<Arc<tokio::sync::Notify>>, store: SessionStore) -> Fixture {
+        let (session, branch) = create_session(&store);
         setup_bound(wait, store, session, branch, 2)
     }
     fn setup_bound(
@@ -4454,6 +4460,66 @@ mod tests {
             payload: payload.into(),
             content_type: aw_agent_kernel::message::ContentType::Text,
         }
+    }
+
+    #[test]
+    fn process_maintenance_holds_both_admissions_and_one_shared_runtime() -> Result<()> {
+        use aw_extensions::ProcessWorkOwner;
+
+        let f = setup(None);
+        let first = &f.owner;
+        assert!(ProcessOwners::new(&[]).is_err());
+        assert!(ProcessOwners::new(&[first, &first.clone()]).is_err());
+        assert!(matches!(
+            ProcessOwners::new(&[first, &setup(None).owner]),
+            Err(Error::Denied("Process owners must share one live Store"))
+        ));
+
+        let (session, branch) = create_session(&f.store);
+        let actor = &first.owner;
+        let epoch = NonZeroU64::new(
+            f.store
+                .workspace_writer(actor, None, &session.workspace_id)?
+                .writer_epoch,
+        )
+        .unwrap();
+        let key = {
+            let mut runtime = f._runtime.lock().unwrap();
+            let spec = runtime
+                .envelope(actor, first.actor, Some(first.epoch))?
+                .spec()
+                .clone();
+            let binding = aw_agent_core::runtime::SessionBinding::from_trusted_host(
+                session.id.clone(),
+                Some(epoch),
+            )?;
+            let key = runtime.bind_agent(actor, binding, None, spec, "second")?;
+            runtime.record_state(actor, key, Some(epoch), ActorState::Running)?;
+            key
+        };
+        let second = Service::new(
+            f.store.clone(),
+            f._runtime.clone(),
+            actor.clone(),
+            key,
+            epoch,
+            session.id,
+            branch.id,
+        )?;
+        let owners = ProcessOwners::new(&[first, &second])?;
+        owners.with_idle_work(|| {
+            assert!(first.state.try_lock().is_err());
+            assert!(second.state.try_lock().is_err());
+            assert!(f._runtime.try_lock().is_err());
+            Ok(())
+        })?;
+        // Runtime-only custody: no admission flag or durable Input on either Service.
+        second.controller.send(input(&second, 1, 1, "pending"), 1)?;
+        assert!(matches!(
+            owners.with_idle_work::<()>(|| panic!("second Actor still owns Input")),
+            Err(Error::Conflict("Actor still owns Input or Hook custody"))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -8009,6 +8075,12 @@ mod tests {
                 .expect("original Turn must settle before terminal inspection")
                 .unwrap();
             assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
+            // No Agent, active Turn or native implementation pin remains.
+            // Even a sent resolution still belongs to the original guard.
+            assert!(matches!(
+                aw_extensions::ProcessWorkOwner::with_idle_work(owner, || Ok(())),
+                Err(Error::Conflict("Actor still owns Input or Hook custody"))
+            ));
             fixture
                 ._runtime
                 .lock()

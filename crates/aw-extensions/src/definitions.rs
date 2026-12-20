@@ -3,8 +3,8 @@
 use super::callback::Callback;
 use aw_agent_core::{
     extension_registry::authoring::ResourceHandle, ComponentVersion, Error, EventKey, EventPayload,
-    ExtensionRegistration, ExtensionRegistrySnapshot, NativeStateKey, Result, StateContract,
-    StateScope,
+    ExtensionRegistration, ExtensionRegistrySnapshot, ExtensionUpdate, NativeStateKey, Result,
+    StateContract, StateScope,
 };
 use aw_control::process_extension::{Declaration, Role};
 use std::sync::Arc;
@@ -71,16 +71,26 @@ impl<'a> SelectedInertDefinitions<'a> {
     }
 }
 
-// Type erasure ends at the original leaf's exact typed lookup. No registry,
-// implementation, mutable value or activation is held by the installation.
-type Check = Box<dyn Fn(&ExtensionRegistrySnapshot) -> Result<()> + Send + Sync>;
+// Only the exact typed key survives. No registry, implementation, mutable
+// value or author-supplied callback is retained for maintenance.
+enum Access<'a, 'stage> {
+    Check(&'a ExtensionRegistrySnapshot),
+    Remove(&'a mut ExtensionUpdate<'stage>),
+}
+type InertKey = Box<dyn Fn(Access<'_, '_>) -> Result<()> + Send + Sync>;
 
 #[derive(Clone)]
-pub(super) struct InertKeys(Arc<[Check]>);
+pub(super) struct InertKeys(Arc<[InertKey]>);
 
 impl InertKeys {
     pub(super) fn require(&self, snapshot: &ExtensionRegistrySnapshot) -> Result<()> {
-        self.0.iter().try_for_each(|check| check(snapshot))
+        self.0
+            .iter()
+            .try_for_each(|key| key(Access::Check(snapshot)))
+    }
+
+    pub(super) fn remove(&self, edit: &mut ExtensionUpdate<'_>) -> Result<()> {
+        self.0.iter().try_for_each(|key| key(Access::Remove(edit)))
     }
 }
 
@@ -89,7 +99,7 @@ impl InertKeys {
 pub struct ProcessDefinitions<'a, 'stage> {
     stage: &'a mut ExtensionRegistration<'stage>,
     pending: Vec<Callback>,
-    retained: Option<Vec<Check>>,
+    retained: Option<Vec<InertKey>>,
     failed: bool,
 }
 
@@ -110,17 +120,21 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         if defs.failed || !defs.pending.is_empty() {
             return Err(Error::Denied("incomplete Process definition binding"));
         }
-        Ok((result, defs.retained.map(|checks| InertKeys(checks.into()))))
+        Ok((result, defs.retained.map(|keys| InertKeys(keys.into()))))
     }
 
     fn retain<T: Clone + Send + Sync + 'static>(
         &mut self,
         key: T,
         check: impl Fn(&ExtensionRegistrySnapshot, &T) -> Result<()> + Send + Sync + 'static,
+        remove: impl Fn(&mut ExtensionUpdate<'_>, &T) -> Result<()> + Send + Sync + 'static,
     ) -> T {
-        if let Some(checks) = &mut self.retained {
+        if let Some(keys) = &mut self.retained {
             let key = key.clone();
-            checks.push(Box::new(move |snapshot| check(snapshot, &key)));
+            keys.push(Box::new(move |access| match access {
+                Access::Check(snapshot) => check(snapshot, &key),
+                Access::Remove(edit) => remove(edit, &key),
+            }));
         }
         key
     }
@@ -156,7 +170,11 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         let key = self.bind(Role::Event, id, |stage, _, version| {
             stage.event_type(id, version)
         })?;
-        Ok(self.retain(key, |s, key| s.event_type(key).map(drop)))
+        Ok(self.retain(
+            key,
+            |s, key| s.event_type(key).map(drop),
+            |edit, key| edit.remove_event_type(key),
+        ))
     }
 
     /// Host-owned inert content or reference, not Project approval.
@@ -168,7 +186,11 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         let key = self.bind(Role::Resource, id, |stage, _, version| {
             stage.resource(id, version, content)
         })?;
-        Ok(self.retain(key, |s, key| s.resource(key).map(drop)))
+        Ok(self.retain(
+            key,
+            |s, key| s.resource(key).map(drop),
+            |edit, key| edit.remove_resource(key),
+        ))
     }
 
     /// Bind this exact declaration to the Store's typed Agent State contract.
@@ -201,7 +223,11 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
             }
             Ok(key)
         })?;
-        Ok(self.retain(key, |s, key| s.durable_state_descriptor(key).map(drop)))
+        Ok(self.retain(
+            key,
+            |s, key| s.durable_state_descriptor(key).map(drop),
+            |edit, key| edit.remove_durable_state(key),
+        ))
     }
 
     /// Original host owner; no mutable value, access, persistence or CAS here.
@@ -231,7 +257,11 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
                 owner,
             )
         })?;
-        Ok(self.retain(key, |s, key| s.state_descriptor(key).map(drop)))
+        Ok(self.retain(
+            key,
+            |s, key| s.state_descriptor(key).map(drop),
+            |edit, key| edit.remove_state(key),
+        ))
     }
 
     /// One presentation-only renderer, in a host-selected status slot.
@@ -252,11 +282,15 @@ impl<'a, 'stage> ProcessDefinitions<'a, 'stage> {
         let key = self.bind(Role::Setting, &name, |stage, _, version| {
             stage.setting(version, definition)
         })?;
-        Ok(self.retain(key, |s, key| {
-            s.settings()
-                .retain_definition(key.key())
-                .map(drop)
-                .map_err(|_| Error::Unavailable("Process setting not in snapshot"))
-        }))
+        Ok(self.retain(
+            key,
+            |s, key| {
+                s.settings()
+                    .retain_definition(key.key())
+                    .map(drop)
+                    .map_err(|_| Error::Unavailable("Process setting not in snapshot"))
+            },
+            |edit, key| edit.remove_setting(key.key()),
+        ))
     }
 }

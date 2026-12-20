@@ -7,16 +7,11 @@
 use crate::{
     extension_registry::{DefinitionSnapshot, ExtensionRegistry},
     publication,
-    registry::{self, StagedRegistry},
+    registry::{self, NativeDefinition, StagedRegistry},
     ComponentVersion, Error, Result, SchemaRegistration,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    any::{Any, TypeId},
-    collections::BTreeMap,
-    marker::PhantomData,
-    sync::Arc,
-};
+use std::{any::TypeId, collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 const MAX_EVENT_HANDLERS: usize = 1024;
 const MAX_EVENT_PATTERN_BYTES: usize = 2048;
@@ -103,7 +98,7 @@ impl<H> EventHandlerKey<H> {
 struct EventHandlerEntry {
     registration: Arc<HandlerRegistration>,
     type_id: TypeId,
-    implementation: Arc<dyn Any + Send + Sync>,
+    implementation: NativeDefinition,
 }
 
 #[derive(Clone, Default)]
@@ -223,7 +218,7 @@ pub(crate) fn register_with_schema_in<H: Send + Sync + 'static>(
         EventHandlerEntry {
             registration: registration.clone(),
             type_id: TypeId::of::<H>(),
-            implementation: Arc::new(handler),
+            implementation: NativeDefinition::new(handler),
         },
     );
     snapshot.revision = revision;
@@ -249,11 +244,16 @@ pub(crate) fn get_in<H: Send + Sync + 'static>(
     snapshot: &EventHandlerSnapshot,
     key: &EventHandlerKey<H>,
 ) -> Result<Arc<H>> {
+    revalidate_snapshot(snapshot, key)?.implementation.get()
+}
+
+pub(crate) fn require_idle_in<H: Send + Sync + 'static>(
+    snapshot: &EventHandlerSnapshot,
+    key: &EventHandlerKey<H>,
+) -> Result<()> {
     revalidate_snapshot(snapshot, key)?
         .implementation
-        .clone()
-        .downcast::<H>()
-        .map_err(|_| Error::Denied("EventHandler implementation type changed"))
+        .require_idle()
 }
 
 pub(crate) fn list_in(snapshot: &EventHandlerSnapshot) -> Vec<EventHandlerDescriptor> {
@@ -271,6 +271,8 @@ pub struct EventHandlerRegistry {
 
 pub struct EventHandlerRegistryReader {
     reader: publication::Reader<DefinitionSnapshot>,
+    // Like a Hook reader, this can acquire an executable during exclusive maintenance.
+    _owner: std::sync::Weak<StagedRegistry<DefinitionSnapshot>>,
     fence: std::sync::Weak<publication::Publisher<DefinitionSnapshot>>,
 }
 
@@ -306,6 +308,7 @@ impl EventHandlerRegistry {
     pub fn reader(&self) -> Result<EventHandlerRegistryReader> {
         Ok(EventHandlerRegistryReader {
             reader: self.owner.reader_factory().reader()?,
+            _owner: Arc::downgrade(&self.owner),
             fence: self.owner.commit_fence(),
         })
     }

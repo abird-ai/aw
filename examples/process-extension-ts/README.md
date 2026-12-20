@@ -46,6 +46,10 @@ aw extension --extension-abi 3 --extension-process "notes=$node_bin" \
 
 ## Offer Agent Tools, gates and Views (ABI 3, Rust host)
 
+The SDK echoes the host's exact request ID. ABI 3 IDs are strings of the
+form `h:<positive decimal u64>`. They increase but are not consecutive.
+Do not reconstruct the next ID or convert it to a JavaScript Number.
+
 [`agent.mts`](agent.mts) combines `defineAgentTool`, `defineAgentGate` and a
 same-ID Action in one `serveMembers` offer. Use a synchronous parser before
 `run`. A Tool takes an object and returns bounded text. A gate returns exactly
@@ -90,6 +94,8 @@ cargo run --offline --locked -p aw-host \
   --example process_review
 printf 'fn main() {  \n}\n' | target/debug/examples/process_review --stdin
 target/debug/examples/process_review --lose-reply
+target/debug/examples/process_review --withdraw
+printf 'fn main() {\n    run();  \n}\n' | target/debug/examples/process_review --stdin --reload
 ```
 
 - The default input is a short Rust snippet. `--stdin` releases up to 8 KiB
@@ -105,7 +111,21 @@ target/debug/examples/process_review --lose-reply
   The host suspends delivery, inspects the original sequence, drains the
   pinned Agent, restarts the same offer and acknowledges the original
   receipt without repeating the callback. SQLite is in memory: this tests
-  **child** loss, not host crash recovery or a changed-revision reload.
+  **child** loss, not host crash recovery.
+- `--reload` instead selects `scribe@review.2` with `whitespace.2` for the
+  same Tool. The host first tries with a bound Agent, a retained Tool
+  selection and a live Handler; each blocks replacement. After suspension,
+  a candidate that reinterprets the count as bytes fails and the original
+  Action still answers. A [compatible reload](../../.agents/docs/SDK.md#reload-a-configured-live-abi-3-package)
+  publishes all callbacks together. A fresh Agent and grant on the same
+  branch produce `1 (first: line 2)` for the input above. The original
+  record, State sequence and pending delivery are preserved. No second write.
+- `--withdraw` shows why the Handler must be suspended first. After
+  [withdrawal](../../.agents/docs/SDK.md#withdraw-a-configured-live-abi-3-package),
+  the original State binding fails. The host explicitly reinstalls
+  `review.1` with a newer Tool epoch, binds the same findings contract
+  and reattaches delivery. It sees sequence 1 and acknowledges the
+  original receipt without rerunning the Tool, Handler or Action.
 
 ## Run a text Action under a selected host (ABI 3)
 

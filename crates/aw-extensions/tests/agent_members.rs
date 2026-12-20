@@ -239,6 +239,11 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
         Err(Error::Conflict("Tool registration still has live bindings"))
     ));
     drop(agent);
+    // A lost Process requires explicit inspection and recovery, not live withdrawal.
+    assert!(matches!(
+        original.withdraw(&mut root, 1),
+        Err(Error::Unavailable(_))
+    ));
     let mut changed = opts.clone();
     changed.child_args.push("scribe=--changed".into());
     assert!(matches!(
@@ -328,6 +333,30 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
             .content,
         "fresh"
     );
+    drop(current);
+    assert!(matches!(
+        fresh.withdraw(&mut root, 3),
+        Err(Error::Conflict(_))
+    ));
+    drop(agent);
+    assert!(matches!(
+        fresh.withdraw(&mut root, 3),
+        Err(Error::Conflict(_))
+    ));
+    drop(action);
+    assert!(matches!(
+        fresh.withdraw(&mut root, 2),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(fresh.withdraw(&mut root, 3)?, 4);
+    let current = root.snapshot()?;
+    current.event_type(&neighbor)?;
+    assert!(current.tool_spec(&members.tools[0]).is_err());
+    assert!(current.hook(&members.hooks[0]).is_err());
+    assert!(current.view(&members.agent_views[0]).is_err());
+    assert!(current.action(&members.callbacks.actions[0]).is_err());
+    #[cfg(feature = "native-ui")]
+    assert!(current.require_ui(fresh.status().unwrap().key()).is_err());
     Ok(())
 }
 

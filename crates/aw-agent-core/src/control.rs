@@ -376,6 +376,49 @@ impl AgentSessionController {
         runtime.envelope(&self.principal, self.actor, self.writer_epoch)
     }
 
+    fn try_runtime(&self) -> Result<std::sync::MutexGuard<'_, HostRuntime>> {
+        self.runtime.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => Error::Conflict("Actor runtime busy"),
+            TryLockError::Poisoned(_) => Error::Storage("Actor runtime lock poisoned"),
+        })
+    }
+
+    fn require_incarnation(&self, runtime: &HostRuntime) -> Result<()> {
+        if runtime.incarnation() != self.runtime_incarnation {
+            return Err(Error::Denied("Actor runtime was replaced"));
+        }
+        Ok(())
+    }
+
+    /// Hold all live Actors idle through one synchronous host publication.
+    /// Includes deferred messages and resolved but unconsumed continuations.
+    /// The caller must fence the durable writers and not re-enter any Runtime.
+    pub fn with_idle_actors<T>(actors: &[&Self], publish: impl FnOnce() -> Result<T>) -> Result<T> {
+        use std::collections::{btree_map::Entry, BTreeMap};
+
+        if actors.is_empty() {
+            return Err(Error::Denied("expected a live Actor"));
+        }
+        // Writer callbacks can enter the Store. Run them before taking any Runtime.
+        for actor in actors {
+            actor.verify_writer_fence()?;
+        }
+        let mut runtimes = BTreeMap::new();
+        for actor in actors {
+            // Different Actors can share the same Runtime mutex.
+            let runtime = match runtimes.entry(Arc::as_ptr(&actor.runtime)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(actor.try_runtime()?),
+            };
+            actor.require_incarnation(runtime)?;
+            actor.active_envelope(runtime)?;
+            if runtime.has_work(&actor.principal, actor.actor, actor.writer_epoch)? {
+                return Err(Error::Conflict("Actor still owns Input or Hook custody"));
+            }
+        }
+        publish()
+    }
+
     /// Serialize one attached host effect with replacement or revocation of
     /// its original Actor. The caller fences ToolPolicy and the durable writer
     /// through the synchronous commit, which must not re-enter this controller.
@@ -406,10 +449,8 @@ impl AgentSessionController {
             ));
         }
         self.verify_writer_fence()?;
-        let runtime = self.runtime.try_lock().map_err(|err| match err {
-            TryLockError::WouldBlock => Error::Conflict("Actor runtime busy"),
-            TryLockError::Poisoned(_) => Error::Storage("Actor runtime lock poisoned"),
-        })?;
+        let runtime = self.try_runtime()?;
+        self.require_incarnation(&runtime)?;
         let envelope = self.active_envelope(&runtime)?;
         let session = runtime.session_binding(principal, self.actor, self.writer_epoch)?;
         if session.session_id() != owner.session_id()

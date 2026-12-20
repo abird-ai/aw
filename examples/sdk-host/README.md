@@ -16,7 +16,10 @@ cargo run --locked -p aw-sdk-example
 with Node 24. [process_review.rs](src/process_review.rs) installs one ABI 3
 offer, binds a journaled Agent, projects a host-approved View and supervises
 a Handler while an Action records the Tool's finding count. Try `--stdin`
-with your own code or `--lose-reply` to inspect a committed write after timeout.
+with your own code, `--lose-reply` to inspect a committed write after timeout,
+`--reload` to add line locations on the next Turn under a new Tool grant,
+or `--withdraw` to remove and explicitly reinstall the package without
+losing its findings or pending receipt.
 The separate `aw-host` example target keeps these dependencies out of the
 lightweight executable.
 

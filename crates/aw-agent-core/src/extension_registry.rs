@@ -263,11 +263,17 @@ impl ExtensionRegistry {
         change: impl FnOnce(&mut ExtensionUpdate<'_>) -> Result<R>,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<(u64, R)> {
-        let owner = Arc::get_mut(&mut self.owner)
-            .ok_or(Error::Conflict("registry still has owners or readers"))?;
-        owner.reclaim_inactive()?;
+        let owner = StagedRegistry::exclusive(&mut self.owner)?;
         let stage = stage_extension(owner, &self.identity, extension, expected, change)?;
         owner.withdraw_checked(stage, check)
+    }
+
+    /// Inspect pins before preparing a replacement, excluding stale catalog
+    /// copies just as `update` does. Drop the snapshot before publication.
+    /// This is not a reservation; the update repeats the custody checks.
+    pub fn maintenance_snapshot(&mut self) -> Result<ExtensionRegistrySnapshot> {
+        StagedRegistry::exclusive(&mut self.owner)?;
+        self.snapshot()
     }
 
     /// Own one coherent version for all typed lookups in a composition.
@@ -359,6 +365,18 @@ impl<'a> ExtensionUpdate<'a> {
         key: &EventHandlerKey<H>,
     ) -> Result<()> {
         self.edit(key.extension(), |s| {
+            event_handler::remove_in(&mut s.event_handlers, key)
+        })
+    }
+
+    /// Live replacement must drain the executor, unlike withdrawal after loss.
+    /// Neither operation suspends delivery or advances the Store cursor.
+    pub fn remove_idle_event_handler<H: Send + Sync + 'static>(
+        &mut self,
+        key: &EventHandlerKey<H>,
+    ) -> Result<()> {
+        self.edit(key.extension(), |s| {
+            event_handler::require_idle_in(&s.event_handlers, key)?;
             event_handler::remove_in(&mut s.event_handlers, key)
         })
     }
@@ -697,6 +715,12 @@ pub struct ExtensionRegistrySnapshot {
 }
 
 impl ExtensionRegistrySnapshot {
+    /// Surrender lookup rights before exclusive maintenance, but defer final
+    /// native destructors until the host has released its other owner locks.
+    pub fn into_retirement_guard(self) -> impl Send + Sync + 'static {
+        self.version
+    }
+
     pub fn revision(&self) -> u64 {
         self.version.generation
     }

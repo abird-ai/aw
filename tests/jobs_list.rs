@@ -2654,6 +2654,10 @@ mod ack;
 #[path = "jobs_list/copy_finite.rs"]
 mod copy_finite;
 
+#[cfg(unix)]
+#[path = "jobs_list/process_reload.rs"]
+mod process_reload;
+
 #[cfg(all(unix, feature = "client", feature = "mcp-server"))]
 #[path = "jobs_list/finite_control.rs"]
 mod finite_control;

@@ -67,7 +67,8 @@ pub use handler::{
     install_process_actions, install_process_callback_set, install_process_callbacks,
     install_process_handler, install_process_members, install_process_offer,
     InstalledProcessCallbackSet, InstalledProcessCallbacks, InstalledProcessMembers,
-    ProcessHandler, ProcessInstallation, SelectedProcessHandler, SelectedProcessMembers,
+    ProcessHandler, ProcessInstallation, ProcessReplacement, ProcessWorkOwner,
+    SelectedProcessHandler, SelectedProcessMembers,
 };
 pub use launch::ProcessLaunch;
 #[cfg(all(target_os = "linux", feature = "linux-sandbox"))]

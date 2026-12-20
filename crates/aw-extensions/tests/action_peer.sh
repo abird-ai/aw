@@ -12,9 +12,15 @@ while IFS= read -r root; do
     key=tone
     reqid=c:1
     case $root in
-        *'"input":"trailing-output"'*)
-            # Only the first result belongs to an actual callback.
-            printf '{"v":3,"id":"%s","ok":true,"result":"original"}\n{"v":3,"id":"h:3","ok":true,"result":"unsolicited"}\n' "$host"
+        *'"input":{"prompt":'*)
+            printf '{"v":3,"id":"%s","ok":true,"result":"allow"}\n' "$host"; continue;;
+        *'"input":"trailing-output"'*|*'"input":"late-output"'*)
+            # Only the first result belongs to an actual callback. Delay the
+            # second frame past the idle probe without taking the next ID.
+            extra="h:$((${host#h:} + 1))"
+            printf '{"v":3,"id":"%s","ok":true,"result":"original"}\n' "$host"
+            case $root in *'"input":"late-output"'*) IFS= read -r ignored || exit 1;; esac
+            printf '{"v":3,"id":"%s","ok":true,"result":"unsolicited"}\n' "$extra"
             continue;;
         *'"input":"exit-without-reply"'*) exit 0;;
         *'"input":"wait"'*) IFS= read -r ignored; exit 1;;

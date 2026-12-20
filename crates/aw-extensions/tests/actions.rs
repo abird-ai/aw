@@ -242,36 +242,65 @@ async fn typed_declarations_and_executable_members_share_one_publication(
         ))
     ));
     assert_eq!(registry.revision()?, 0);
-    let owner = Arc::new(std::sync::atomic::AtomicU64::new(7));
-    let mut keys = None;
-    let inert = SelectedInertDefinitions::new(&defs[1..], |stage| {
-        keys = Some((
-            stage.resource("welcome", Arc::new("Welcome".to_owned()))?,
-            stage.event_type::<Greeted>("greeted")?,
-            stage.setting::<String>(SettingDefinition {
-                extension: "greeter".into(),
-                name: "greeting".into(),
-                kind: SettingKind::Text { max_bytes: 32 },
-                default: None,
-                description: "Greeting".into(),
-            })?,
-            stage.state("count", owner.clone())?,
-        ));
-        Ok(())
-    });
-    let original = ProcessInstallation::install_with_status(
-        &registry,
-        0,
-        &opts,
-        SelectedProcessMembers {
-            inert: Some(inert),
-            ..members()
-        },
-        &defs[0],
-        Slot::LeftStatus,
-    )
-    .await?;
-    let (resource, event, setting, state) = keys.unwrap();
+    let install = async |registry: &ExtensionRegistry| -> aw_agent_core::Result<_> {
+        let owner = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let mut keys = None;
+        let inert = SelectedInertDefinitions::new(&defs[1..], |stage| {
+            keys = Some((
+                stage.resource("welcome", Arc::new("Welcome".to_owned()))?,
+                stage.event_type::<Greeted>("greeted")?,
+                stage.setting::<String>(SettingDefinition {
+                    extension: "greeter".into(),
+                    name: "greeting".into(),
+                    kind: SettingKind::Text { max_bytes: 32 },
+                    default: None,
+                    description: "Greeting".into(),
+                })?,
+                stage.state("count", owner.clone())?,
+            ));
+            Ok(())
+        });
+        let original = ProcessInstallation::install_with_status(
+            registry,
+            0,
+            &opts,
+            SelectedProcessMembers {
+                inert: Some(inert),
+                ..members()
+            },
+            &defs[0],
+            Slot::LeftStatus,
+        )
+        .await?;
+        Ok((original, owner, keys.unwrap()))
+    };
+    let (original, owner, (resource, event, setting, state)) = install(&registry).await?;
+    // Identical manifests and generations do not authorize another registry.
+    let mut other = ExtensionRegistry::new();
+    let (peer, held, (content, schema, ordinary, counter)) = install(&other).await?;
+    assert!(original.withdraw(&mut other, 1).is_err());
+    // A late State pin must roll back staged UI, Action and inert removals.
+    assert!(matches!(
+        peer.withdraw(&mut other, 1),
+        Err(Error::Conflict(_))
+    ));
+    let status = peer.status().unwrap().key();
+    let before = other.snapshot()?;
+    assert_eq!(before.revision(), 1);
+    before.require_ui(status)?;
+    before.event_type(&schema)?;
+    before.action(&peer.members().callbacks.actions[0])?;
+    drop(before);
+    drop(held);
+    assert_eq!(peer.withdraw(&mut other, 1)?, 2);
+    let after = other.snapshot()?;
+    assert!(after.resource(&content).is_err());
+    assert!(after.event_type(&schema).is_err());
+    assert!(after.settings().retain_definition(ordinary.key()).is_err());
+    assert!(after.state(&counter).is_err());
+    assert!(after.require_ui(status).is_err());
+    assert!(after.action(&peer.members().callbacks.actions[0]).is_err());
+    drop(after);
     let set = original.members();
     let ui = original.status().unwrap();
     let snapshot = registry.snapshot()?;
@@ -361,6 +390,10 @@ async fn typed_declarations_and_executable_members_share_one_publication(
             .event_type::<Greeted>("greeted", event.component_version().unwrap().clone())
     })?;
     assert_ne!(event, replacement);
+    assert!(matches!(
+        fresh.withdraw(&mut registry, revision),
+        Err(Error::Denied("EventType handle is stale"))
+    ));
     // A stale host key must fail before looking at the candidate launcher.
     let unlaunchable = Options {
         processes: vec![concat!("greeter=", env!("CARGO_MANIFEST_DIR")).into()],
@@ -837,21 +870,137 @@ async fn exact_action_only_selection_compares_every_member_before_publication() 
 }
 
 #[tokio::test]
-async fn unsolicited_output_cannot_answer_the_next_member_or_erase_the_original_reply() {
-    let peers = actions().await;
+async fn live_reload_changes_only_approved_pins_and_keeps_recovery_separate(
+) -> aw_agent_core::Result<()> {
+    use aw_control::{event_subject::EventPattern, process_extension::Role};
+    use aw_extensions::{ProcessInstallation, SelectedProcessHandler, SelectedProcessMembers};
+
+    let mut registry = ExtensionRegistry::new();
+    let opts = options("event_handler");
+    let [mut handler, mut read] = action_pins();
+    handler.role = Role::EventHandler;
+    let selector = EventPattern::parse_absolute("d:acme.i:alice.p:core.a:*.e:*").unwrap();
+    let original = ProcessInstallation::install(
+        &registry,
+        0,
+        &opts,
+        SelectedProcessMembers {
+            actions: std::slice::from_ref(&read),
+            handlers: &[SelectedProcessHandler {
+                definition: &handler,
+                selector: &selector,
+                delivery_schema: 1.try_into().unwrap(),
+            }],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let old = &original.members().callbacks;
+    let mut next = opts.clone();
+    let mut manifest: Value =
+        serde_json::from_str(opts.child_args[1].strip_prefix("demo=").unwrap()).unwrap();
+    manifest["revision"] = json!("v2");
+    manifest["definitions"][0]["definition"]["revision"] = json!("r2");
+    next.pins[0] = "demo=v2".into();
+    next.child_args[1] = format!("demo={manifest}");
+    read.revision = Token::new("r2").unwrap();
+    let changes = std::slice::from_ref(&read);
+    assert!(matches!(
+        original
+            .reload(&mut registry, 1, &opts, None, changes)
+            .await,
+        Err(Error::Denied(
+            "reload requires a different package revision"
+        ))
+    ));
+    assert!(matches!(
+        original.reload(&mut registry, 1, &next, None, &[]).await,
+        Err(Error::Denied(_))
+    ));
+    let mut widened = next.clone();
+    manifest["definitions"][0]["requested_ports"] = json!(["state_append"]);
+    widened.child_args[1] = format!("demo={manifest}");
+    assert!(matches!(
+        original
+            .reload(&mut registry, 1, &widened, None, changes)
+            .await,
+        Err(Error::Denied(
+            "Process declaration differs from host contract"
+        ))
+    ));
+
+    // Resolve through a leaf reader, then retain only a weak executor pin.
+    let reader = registry.event_handlers().reader()?;
+    assert!(matches!(
+        original
+            .reload(&mut registry, 1, &next, None, changes)
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    let weak = Arc::downgrade(&reader.get(&old.handlers[0])?);
+    drop(reader);
+    assert!(matches!(
+        original
+            .reload(&mut registry, 1, &next, None, changes)
+            .await,
+        Err(Error::Conflict("native definition still has live users"))
+    ));
+    assert!(weak.upgrade().is_some());
+    drop(weak);
+    assert_eq!(registry.revision()?, 1);
+    assert!(registry.snapshot()?.action(&old.actions[0])?.is_available());
+
+    let fresh = original
+        .reload(&mut registry, 1, &next, None, changes)
+        .await?;
+    assert_eq!(fresh.package_revision(), "v2");
+    assert_eq!(registry.revision()?, 2);
+    assert!(registry.snapshot()?.action(&old.actions[0]).is_err());
+    let current = &fresh.members().callbacks.actions[0];
     let cancel = CancellationToken::new();
-    let first = peers[0]
-        .run(ctx(&cancel, None), input("trailing-output"))
+    let action = registry.snapshot()?.action(current)?;
+    assert!(action
+        .run(ctx(&cancel, None), input("exit-without-reply"))
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.get(), "original");
-    let next = peers[1].run(ctx(&cancel, None), input("read")).await;
-    assert!(
-        matches!(next, Err(Error::Denied(_) | Error::Protocol(_))),
-        "{next:?}"
-    );
-    assert!(peers.iter().all(|peer| !peer.is_available()));
+        .is_err());
+    drop(action);
+    assert!(fresh.retired()?);
+    assert!(matches!(
+        fresh
+            .reload(&mut registry, 2, &opts, None, &action_pins()[1..])
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        fresh.restart(&mut registry, 2, &opts, None).await,
+        Err(Error::Denied(
+            "restart requires the original package revision"
+        ))
+    ));
+    let recovered = fresh.restart(&mut registry, 2, &next, None).await?;
+    assert_eq!(recovered.package_revision(), "v2");
+    assert_eq!(registry.revision()?, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsolicited_output_cannot_answer_the_next_member_or_erase_the_original_reply() {
+    for mode in ["trailing-output", "late-output"] {
+        let peers = actions().await;
+        let cancel = CancellationToken::new();
+        let first = peers[0]
+            .run(ctx(&cancel, None), input(mode))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.get(), "original");
+        let next = peers[1].run(ctx(&cancel, None), input("read")).await;
+        assert!(
+            matches!(next, Err(Error::Denied(_) | Error::Protocol(_))),
+            "{mode}: {next:?}"
+        );
+        assert!(peers.iter().all(|peer| !peer.is_available()));
+    }
 }
 
 #[tokio::test]

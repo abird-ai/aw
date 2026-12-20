@@ -10,6 +10,11 @@ use std::{
     sync::{Arc, Weak},
 };
 
+// Keep the last withdrawn epoch per grant identity, not the implementation.
+// Never evict a floor: host policies can outlive any one catalog publication.
+pub(super) type RetiredTools = std::collections::BTreeMap<(String, String), u64>;
+const MAX_TOOL_IDENTITIES: usize = 256;
+
 /// Host prepares an Extension-origin definition and supplies its source epoch.
 /// Capture may call native metadata methods. Publication and binding do not.
 pub struct PreparedExtensionTool<T> {
@@ -79,13 +84,32 @@ impl ExtensionRegistration<'_> {
         &mut self,
         prepared: PreparedExtensionTool<T>,
     ) -> Result<ExtensionToolKey<T>> {
-        let result = if prepared.definition.source.id == self.extension {
-            Arc::make_mut(&mut self.snapshot.authoring.tools)
-                .insert_captured(prepared.definition)
+        let next = prepared.definition;
+        let catalog = &mut self.snapshot.authoring;
+        let result = (|| {
+            if next.source.id != self.extension {
+                return Err(Error::Denied("Tool source belongs to another extension"));
+            }
+            let retired = &mut catalog.retired_tools;
+            if !retired.is_empty() {
+                let identity = (next.source.id.clone(), next.spec.name.clone());
+                if let Some(epoch) = retired.get(&identity) {
+                    if next.source.epoch <= *epoch {
+                        return Err(Error::Denied(
+                            "withdrawn Tool requires a newer source epoch",
+                        ));
+                    }
+                    // The live registration now enforces the higher floor.
+                    Arc::make_mut(retired).remove(&identity);
+                } else if retired.len() + catalog.tools.tools.len() >= MAX_TOOL_IDENTITIES {
+                    // Reserve space on admission, never strand a live Tool.
+                    return Err(Error::Limit("extension Tool identities exhausted"));
+                }
+            }
+            Arc::make_mut(&mut catalog.tools)
+                .insert_captured(next)
                 .map(ExtensionToolKey::from_entry)
-        } else {
-            Err(Error::Denied("Tool source belongs to another extension"))
-        };
+        })();
         self.contribution(result)
     }
 }
@@ -122,22 +146,46 @@ fn require_catalog_pins(entry: &Arc<RegisteredTool>, expected: usize) -> Result<
 }
 
 impl ExtensionUpdate<'_> {
-    /// Replace an exact, idle Tool from the original catalog. Removal followed
-    /// by re-addition would allow a retired source epoch to keep its grants.
+    fn idle_tool<T>(&self, key: &ExtensionToolKey<T>) -> Result<&RegisteredTool> {
+        let base = &self.base.authoring.tools;
+        let tools = &self.registration.snapshot.authoring.tools;
+        let original = key.entry(base)?;
+        key.entry(tools)?;
+        if original.source.id != self.registration.extension {
+            return Err(Error::Denied("Tool source belongs to another extension"));
+        }
+        // Earlier edits can have copied the catalog. Only the base and
+        // that private candidate may hold the original registration.
+        let pins = if Arc::ptr_eq(base, tools) { 1 } else { 2 };
+        require_catalog_pins(original, pins)?;
+        Ok(original)
+    }
+
+    /// Withdraw an exact, idle registration. Reinstalling this name under
+    /// the same extension requires a newer epoch, even in the same update.
+    pub fn remove_tool<T>(&mut self, key: &ExtensionToolKey<T>) -> Result<()> {
+        let result = (|| {
+            let original = self.idle_tool(key)?;
+            let identity = (original.source.id.clone(), key.name.clone());
+            let epoch = original.source.epoch;
+            let catalog = &mut self.registration.snapshot.authoring;
+            Arc::make_mut(&mut catalog.tools).remove_catalog_entry(key.name())?;
+            Arc::make_mut(&mut catalog.retired_tools).insert(identity, epoch);
+            Ok(())
+        })();
+        self.registration.contribution(result)
+    }
+
+    /// Replace an exact, idle Tool from the original catalog in one revision.
     pub fn replace_tool<T: Tool + 'static, U: Tool + 'static>(
         &mut self,
         key: &ExtensionToolKey<T>,
         replacement: PreparedExtensionTool<U>,
     ) -> Result<ExtensionToolKey<U>> {
-        let base = &self.base.authoring.tools;
-        let extension = self.registration.extension;
         let result = (|| {
-            let tools = &mut self.registration.snapshot.authoring.tools;
-            let original = key.entry(base)?;
-            key.entry(tools)?;
+            let original = self.idle_tool(key)?;
             let next = replacement.definition;
-            if original.source.id != extension
-                || next.spec.name != original.spec.name
+            if next.spec.name != original.spec.name
                 || next.source.id != original.source.id
                 || next.local_id != original.local_id
                 || next.source.epoch <= original.source.epoch
@@ -146,11 +194,7 @@ impl ExtensionUpdate<'_> {
                     "Tool replacement requires the same name/source and a newer epoch",
                 ));
             }
-            // A previous edit may have copied the catalog. Only the base
-            // and that private candidate may hold the original entry.
-            let pins = if Arc::ptr_eq(base, tools) { 1 } else { 2 };
-            require_catalog_pins(original, pins)?;
-            let catalog = Arc::make_mut(tools);
+            let catalog = Arc::make_mut(&mut self.registration.snapshot.authoring.tools);
             catalog.tools.remove(key.name());
             catalog
                 .insert_captured(next)

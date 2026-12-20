@@ -792,8 +792,23 @@ See [AUTHORING](AUTHORING.md).
 
 - [x] [Integrated TS review package](../../../examples/process-extension-ts/README.md#run-one-installed-review-package):
   Tool, veto, View, typed State and Handler through one real ABI 3 peer.
-  Timeout after commit and exact-offer recovery passed. Changed-revision
-  reload and foreign package compatibility remain separate.
+  Timeout after commit and exact-offer recovery passed.
+- [x] [Native live reload](../../docs/SDK.md#reload-a-configured-live-abi-3-package):
+  change explicitly pinned implementations under the same contracts.
+  The review host refuses bound Tools, retained selections, active Handlers
+  and incompatible State. Fresh grants, stale handles and receipt retention
+  checked across two Turns.
+- [x] [Original Actor drain](../../docs/SDK.md#fence-a-package-used-by-one-durable-actor):
+  the configured single-Actor path also checks parked native continuations,
+  detached Jobs and layout workers before launch and through publication.
+- [x] [Configured local withdrawal](../../docs/SDK.md#withdraw-a-configured-live-abi-3-package):
+  remove one live offer atomically, retaining durable values and receipts.
+  Reject stale Tool epochs across reinstall.
+- [x] [Shared local package](../../docs/SDK.md#fence-a-package-shared-by-durable-actors):
+  both original Services on one Store fenced reload and withdrawal in
+  either drain order. A reservation during describe blocked publication.
+  [Checks and limits](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification).
+  No automatic discovery, remote operation keys or foreign compatibility.
 - [ ] Implement the established successor ABI/ctx contracts and existing ABI-2 compatibility in the original Process owner.
 - [ ] Adapt the sealed dynamic subset into the existing atomic registry with configured reload/withdraw and native-only exclusions.
 - [ ] Qualify bounded calls, poison, drain and recovery using a real process; ship the TS/JS example and SDK.

@@ -520,8 +520,12 @@ where
         self.publish_stage(stage, false, check)
     }
 
-    pub(crate) fn reclaim_inactive(&mut self) -> Result<()> {
-        self.publisher.reclaim_inactive()
+    /// Do not count the inactive publication slot as live native custody.
+    pub(crate) fn exclusive(owner: &mut Arc<Self>) -> Result<&mut Self> {
+        let owner =
+            Arc::get_mut(owner).ok_or(Error::Conflict("registry still has owners or readers"))?;
+        owner.publisher.reclaim_inactive()?;
+        Ok(owner)
     }
 
     /// Release the publisher's old definition custody after an exclusive withdrawal.

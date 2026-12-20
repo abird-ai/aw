@@ -16,7 +16,8 @@ const version = { revision: "r1", contract_version: 1 };
 const object = { type: "object" };
 let calls = 0, completed = 0;
 
-const review = process.argv.includes("--review");
+const locations = process.argv.includes("--review-locations");
+const review = locations || process.argv.includes("--review");
 const views = review || process.argv.includes("--with-view")
   ? [defineAgentView({
     ...version,
@@ -60,7 +61,7 @@ const count = (pin: DefinitionPin<"tool">) =>
 
 await serveMembers({
   name: "scribe",
-  revision: review ? "review.1" : scoped ? "demo.3" : views.length ? "demo.2" : "demo.1",
+  revision: locations ? "review.2" : review ? "review.1" : scoped ? "demo.3" : views.length ? "demo.2" : "demo.1",
   members: [
     ...views,
     scoped
@@ -89,7 +90,7 @@ await serveMembers({
       }),
     defineAgentTool({
       ...version,
-      revision: review ? "whitespace.1" : version.revision,
+      revision: locations ? "whitespace.2" : review ? "whitespace.1" : version.revision,
       id: "count",
       input_schema: {
         type: "object",
@@ -104,8 +105,12 @@ await serveMembers({
       },
       run(text) {
         calls++;
-        if (review) return String(text.split(/\r?\n/u).filter((line) => /[ \t]$/u.test(line)).length);
-        return String(Array.from(text).length);
+        if (!review) return String(Array.from(text).length);
+        const lines = text.split(/\r?\n/u);
+        const flagged = (line: string) => /[ \t]$/u.test(line);
+        const n = lines.filter(flagged).length;
+        if (!locations) return String(n);
+        return n ? `${n} (first: line ${lines.findIndex(flagged) + 1})` : "0 (clean)";
       },
     }),
     scoped

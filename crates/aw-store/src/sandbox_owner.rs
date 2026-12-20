@@ -806,6 +806,15 @@ enum LayoutCheck<'a> {
     Quiescent { sandbox: Option<&'a str> },
 }
 
+/// A terminal Job is not proof that its workers have released the layout.
+pub(crate) fn require_session_workers_idle_in(
+    connection: &Connection,
+    session: &str,
+) -> Result<()> {
+    let (root, cwd) = layout_use::backing_paths_in(connection, session)?;
+    require_layout_unused_in(connection, &root, &cwd, LayoutCheck::Workers)
+}
+
 fn require_layout_unused_in(
     connection: &Connection,
     root: &str,
