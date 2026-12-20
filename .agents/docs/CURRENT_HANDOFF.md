@@ -1,9 +1,61 @@
-# Current handoff — aw live programmable harness and DL-200 R6
+# Current handoff — AW programmable harness
 
-## Resume here — DL-200 R6, 19 December 2026 (L5)
+## Resume here — replace Codex for our daily coding first
 
-**43/43 checked for the approved local scope.** See the [next-agent prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md),
-[live checklist](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md),
+**[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [Codex / Pi deep dive](../plans/harness-trial-foundations-2026-12-20/PARITY.md)
+
+1. **[A1 local build ready](BROWSER-WORKSPACE.md#use-aw-for-daily-coding).**
+   Keep `target/aw-daily/aw` available. The combined Chrome repair passed
+   with a local provider fixture. [Checks and limits](../plans/harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification).
+   Real use and follow-up with the chosen provider are open.
+2. **[A2 local trial profile passed](SDK.md#compare-two-native-revisions-without-activating-either).**
+   `cargo run -j 2 --offline --locked -p aw-cli --example harness_trials`.
+   Keep this fixed-host path usable without an editor. Read-only recovery,
+   not live continuation. Fix daily-use blockers first.
+3. **[B offline H1–H5 passed](../plans/harness2-parity-2026-12-20/TODO.md).**
+   [Run the invoice example](SDK.md#run-offline-invoice-trials) with
+   `--harness2`. Installed native components, local decisions and provisional
+   paired scores only. Cold observation retains controller references in
+   process; no replay, live continuation or activation.
+4. **[Provider contracts](../plans/provider-contracts-2026-12-20/TODO.md).**
+   [Scoped model settings](SDK.md#resolve-a-session-model-policy), local HTTP
+   contracts, portable dialects, typed options, OpenRouter
+   observations, scoped prices, [metering](SDK.md#meter-http-attempts)
+   and [live compaction selection](SDK.md#choose-compaction-for-a-live-session).
+   Profile defaults, local CLI and native menus; standalone Responses requires
+   an SDK owner journal. [Per-request controls](SDK.md#override-one-request)
+   apply to one live Turn only. No durable private state.
+5. **[Pi and the wider plans](../plans/harness-trial-foundations-2026-12-20/PARITY.md#delivery-order).**
+   The [installed TypeScript review package](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
+   passed on the real host, including reply loss after State commit.
+   [Native live reload](SDK.md#reload-a-configured-live-abi-3-package)
+   added locations under fresh authority. [Single-Actor drain](SDK.md#fence-a-package-used-by-one-durable-actor)
+   checked a parked native Hook, detached Process, late Job reservation
+   and outstanding worker claim. [Configured local withdrawal](SDK.md#withdraw-a-configured-live-abi-3-package)
+   preserved State and the pending receipt across explicit reinstall
+   without replay. [Shared local package](SDK.md#fence-a-package-shared-by-durable-actors):
+   two original Actors on one Store blocked reload and withdrawal in both
+   drain orders, even without registry pins. Rechecked after candidate describe.
+   [Chrome coding and recovery](../plans/harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)
+   passed on the rebuilt debug binary.
+   [HP-6 limits](../plans/harness-trial-foundations-2026-12-20/TODO.md#pi-host-integration):
+   explicit host inventory only. Remote maintenance, operation recovery,
+   foreign compatibility, H6 and external comparisons are separate.
+
+Change related APIs together. Temporary in-tree breakage is fine during a
+sweep; preserve the working user build, repair affected callers together
+and verify before handoff. Never weaken authority, disclosure or recovery.
+Record results in the owning TODO. Local checks are not user adoption,
+a quality comparison or permission to activate a candidate.
+
+This order supersedes older next-work instructions. Preserve local routing
+work and the reserved UX lane. §10.4, automatic promotion, 017 mount/config-v13,
+external effects and publication remain separately gated.
+
+## Prior checkpoint — DL-200 R6, 19 December 2026 (L5)
+
+**43/43 checked for the approved local scope.** See the
+[live checklist](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
 and [master §10.3](AW-LIVE-HARNESS-FULL-COMPREHENSIVE-HANDOFF-2026-12-10.md#103-following-priority--dl-200-r6).
 The DL-200 series follows `d2ba4427`. The live checklist distinguishes
 initial qualification from the subsequent cleanup checks.

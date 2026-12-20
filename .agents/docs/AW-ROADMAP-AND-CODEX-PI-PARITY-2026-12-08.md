@@ -1,5 +1,10 @@
 # AW roadmap and Codex / Pi parity — 8 December 2026
 
+**Historical comparison.** For current scope and delivery order, see the
+[Codex / Pi reassessment](../plans/harness-trial-foundations-2026-12-20/PARITY.md)
+and [handoff](CURRENT_HANDOFF.md). Later checks supersede the IDE, command
+approval, remote-read and Process SDK gaps described below.
+
 **A local text-first coding workspace can ship on the current Agent.** AW already has two working frontends and the runtime for a real edit, tool execution, Session history, cancellation and recovered child work. The next product milestone is to make an interrupted, permissioned coding task comprehensible and recoverable in a shipping client. The stock CLI now delivers a PNG to the selected Responses endpoint and validates a caller-selected JSON result. Durable screenshot recovery, a live visual task, portable extension authoring, host isolation and hosted or remote workflows retain separate acceptance checks. [Latest L5 result](../plans/live-programmable-harness-2026-11-28/CODEX_PARITY.md#l5-implementation-checkpoint)
 
 ## Current checkout and design

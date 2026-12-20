@@ -1,11 +1,12 @@
 # AW live programmable harness — comprehensive takeover, 10 December 2026
 
 **Project:** p/abird/aw · **Authoring:** dotlink---l5 ONLY · **Checkout:** /home/pvl/spaces/abird/src/aw, existing main.
-**Current transfer — 19 December 2026:** [DL-200 §10.3](#103-following-priority--dl-200-r6)
-is locally qualified (43/43). Start with [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the
-[copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
-The 10 December Workspace order, published baseline and earlier next-step
-instructions below are historical, not a request to restart those checks.
+**Current transfer — 20 December 2026:** [Make AW the daily coding tool first](CURRENT_HANDOFF.md).
+The [local build](BROWSER-WORKSPACE.md#use-aw-for-daily-coding) passed the offline repair. A2 and [offline Batch B](SDK.md#run-offline-invoice-trials) passed; [provider contracts](../plans/provider-contracts-2026-12-20/TODO.md) and Pi host integration continue alongside daily use and UX work. Use the [copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
+[DL-200 §10.3](#103-following-priority--dl-200-r6) is locally qualified (43/43).
+The takeover order and parity estimates below are historical. Use the
+[Codex / Pi reassessment](../plans/harness-trial-foundations-2026-12-20/PARITY.md)
+for shared work; §10.4 remains separate.
 
 **10 December baseline:** `47f2c24b5dbf484d6715f78578a0baaf87542f2d` — five signed commits
 published from `abf9d718a22fec7b7cbc8429593da6c46ec64990`.
@@ -14,6 +15,8 @@ published from `abf9d718a22fec7b7cbc8429593da6c46ec64990`.
 The companion [complete history, original design catalog and pending-work index](AW-HISTORY-THROUGH-2026-12-10.md) reaches the rebuilt root, all 924 first-parent commits through the 10 December baseline, the 143 retained original design records and the exact live harness checklist's remaining items plus the Workspace/DL-200 and deferred-gate reading map. Its links preserve full specifications and historical execution records without copying them into another competing specification. Read the live code and owning plan for the actual operation; dates and old checklists are historical context, not authority to undo later decisions.
 
 ## 0. Required takeover protocol
+
+Historical DL-200 transfer only. Use the current prompt above for new work.
 
 1. Read [AGENTS.md](../../AGENTS.md), then [plan conventions](../plans/README.md), then **only the selected Workspace views and DL-200 ownership rows** in the root queue (Toolset/shared-runtime rows only if reconciling their closeouts). The current owner is recorded there. Do not reconcile that shared queue independently. Never inspect, list, read, write, stage, stash, reset or commit the reserved `.agents/plans/ux/` subtree, including its staged entries. Treat other agents' work as opaque.
 2. Read the opening of [CURRENT_HANDOFF](CURRENT_HANDOFF.md), [§10.3](#103-following-priority--dl-200-r6)
@@ -1254,6 +1257,5 @@ After this: close live vision/combined coding/local acceptance and real comparis
 
 ## 11. Copy-ready starting prompt
 
-Use the [short DL-200 transfer note](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
-It replaces the 10 December Workspace prompt. For changes after the published
-checkpoint, check [CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the live checkout.
+Use the [current batch prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md),
+[CURRENT_HANDOFF](CURRENT_HANDOFF.md) and the live checkout.

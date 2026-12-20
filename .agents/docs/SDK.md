@@ -1900,6 +1900,37 @@ cold reopen.
 
 ## Compare two native revisions without activating either
 
+Run the [native example](../../examples/harness_trials/main.rs) locally:
+
+```sh
+cargo run --locked --offline -p aw-cli --example harness_trials
+```
+
+It needs `durable`, no account, network or model server. The temporary
+Store and private roots are removed on exit. The deterministic provider
+sees the projected instructions, task and real `add` result, not a score.
+
+- [Installation](../../examples/harness_trials/worker.rs): fork the parent
+  revision. Accept only an instructions diff, resolve installed components
+  and bind each pin to a **fresh** Agent. Each Agent allocates its own
+  State and enrolls its own writer. The parent never runs a trial.
+- **Explore:** the same `Add 2` task produces `42` and `total=42`.
+  The host retains the original key, discards the send reply, looks
+  up that Input and drives it once. Read back the admitted Turn rather
+  than the current selection. A failed Tool is visible in the permitted
+  live summary. After reopening, the public result alone says nothing
+  about Tool status. Check access again after callbacks and on reuse.
+- [Validate](../../examples/harness_trials/compare.rs): use two new
+  members on `Add 5`. The judge alone receives the private case label.
+  A scored zero is different from an absent member. Reopening the Store
+  and rebuilding the provisional comparison needs no workers.
+- **Limits:** five serial reservations shared across both paths, each
+  covering two model rounds, one Tool call and 128 bytes of answer.
+  The sixth send is refused before queueing. No delegation or retries.
+  Tokens and price are unknown. The example reopens for reads only:
+  neither process-local State nor spending authority is restored.
+  This is not a quality comparison, recovery of a live wait or activation.
+
 Use `aw_host::harness::evaluation::paired` for an offline comparison. Unlike
 live State coexistence, give **each trial its own publisher**, initialized from
 the same authorized start value. Isolate its Agent, history, grants and Tool
@@ -1968,6 +1999,53 @@ This is a trusted native host recipe, not an experiment service. The host owns
 case release, isolation and budgeting. A Turn receipt is not proof that a caller
 followed the recipe. No wire endpoint, immutable model attestation, sealed
 report, promotion or activation authority is implied.
+
+## Run offline invoice trials
+
+Opt in to Harness² on the same example. No arguments still runs the fixed comparison above.
+Use the root development shell:
+
+```sh
+cargo run -j 2 --locked --offline -p aw-cli --example harness_trials -- --harness2 --dry-run
+cargo run -j 2 --locked --offline -p aw-cli --example harness_trials -- --harness2 --mode solo,learned --resume
+cargo run -j 2 --locked --offline -p aw-cli --example harness_trials -- --harness2 --seed 1 --resume
+```
+
+- [Controller](../../examples/harness_trials/harness2.rs): default stream
+  `--tasks a,b` (subset or reorder explicitly). `base` runs once;
+  `repeat4,repeat8` select among repeated base executions at the corresponding
+  worker caps. `solo,learned` each run reference, two probes and a composed
+  final. Only `learned` can reuse earlier lessons at K=1. No K=1 selector.
+- `parallel,sequential` each use eight workers and six local edits per task.
+  Parallel compositions see a shared probe pool, not each other's finals.
+  Sequential edits start from the last executed composition. Both select
+  among just the two anonymous finals. The seed rotates presentation order.
+  Workers run serially; K changes information flow, not concurrency.
+- [Native catalog](../../examples/harness_trials/invoice.rs): an unchecked
+  sum loses lines shared across invoices. One edit checks totals and holds
+  discrepancies. The other selects an installed Context Hook: it projects
+  a pinned skill on repeated keys and can hide the review Tool without
+  revoking its grant. The sum Tool formats with Agent-local State. After
+  task A, the editor can request a tool-free child to resolve conflicting
+  row order on B. It uses a foreground Store allocation and a delegated
+  journal. B still starts at the common base, never A's private State.
+- `--limit 16` with `--mode learned,solo` illustrates missing coverage.
+  One shared cap (default 102) includes two fresh validation workers per
+  case. Each reservation covers at most three parent model rounds, two
+  Tools and one child attempt. Equal caps do not imply equal actual calls.
+  Editors, selector, reflection and grading are local functions. A usable
+  delivery here is a checked draft, **not** a judgment. Offline spend is
+  zero; tokens are unknown.
+- [Judge](../../examples/harness_trials/compare.rs): after adoption and
+  reflection, test that revision against the original on different source
+  rows. Only the judge sees accepted text. `Some(0)` is a score; `None`
+  or missing is not. These provisional results test mechanics, not quality.
+- `--resume` **runs first**, then drops the live host, reopens the temporary
+  Store and checks original operations and decisions. It rebuilds the local
+  scores without dispatching or appending lessons. The controller retains
+  references in memory for this invocation only. No cross-process checkpoint,
+  live continuation, generated code, paid model, external benchmark or
+  parent activation. [Scope and checks](../plans/harness2-parity-2026-12-20/TODO.md).
 
 ## Install a compiled-in Extension and select a Hook
 
@@ -2295,8 +2373,10 @@ buffered with an ABI 3 `describe` reply. After a validated callback reply,
 it keeps that result but retires the connection if it read past the reply.
 Before the next top-level request, it checks for immediately readable idle
 output or EOF under the I/O lock, before consuming an ID or sending input.
-This is a boundary check, not continuous monitoring. Nested `ctx.*` requests
-still need the live invocation scope. The TypeScript SDK closes a
+This is a boundary check, not continuous monitoring. Echo the exact
+`h:` ID: host callback IDs increase with gaps so that a late frame for the
+previous ID plus one cannot answer a sibling. IDs are not authority.
+Nested `ctx.*` requests still need the live invocation scope. The TypeScript SDK closes a
 synchronous callback's ports on return and never reuses a `c:` request
 ID on that connection. A stale fault yields `unknown_outcome`, not a
 refusal of the current call.
@@ -2321,9 +2401,10 @@ let fresh = original.restart(&mut registry, current, &options, next_epoch).await
   and release snapshots, bound Agents and implementation pins. A known
   live Tool pin prevents candidate launch; publication checks again.
   Other publication failures can still follow a candidate describe.
-- Supply pinned launch options again. Use `Some(newer_host_epoch)` with
-  Tools and `None` otherwise. The fresh offer must match **all** original
-  declarations, including schemas and requested ports, in any order.
+- Supply launch options pinned to the **same package revision**. Use
+  `Some(newer_host_epoch)` with Tools and `None` otherwise. The fresh
+  offer must match **all** original declarations, including schemas and
+  requested ports, in any order.
   Install and restart reject a mismatch in the whole offer before compiling
   any child-supplied schemas. Package pins are not executable attestation.
 - Install and restart reject the whole executable offer if the shared
@@ -2373,6 +2454,110 @@ revision. On success, the same typed keys, host content, codecs and State
 owner survive while the executable keys change together. No State
 migration or setting release.
 See the [mixed restart fixture](../../crates/aw-extensions/tests/actions.rs).
+
+### Reload a configured live ABI 3 package
+
+Use [`ProcessInstallation::reload`](../../crates/aw-extensions/src/handler/restart.rs)
+for an intentional change, not recovery after loss. See the
+[review host](../../examples/sdk-host/src/process_review.rs) and
+[`--reload` example](../../examples/process-extension-ts/README.md#run-one-installed-review-package).
+
+```rust,ignore
+// All launch options, changed DefinitionRefs and the epoch come from the host.
+let next = installed.reload(&mut registry, expected, &configured, next_epoch, &changes).await?;
+```
+
+- Stop admission. Suspend attached Handlers. Drain affected Agents, Job
+  owners and parked continuations, including retained Tool selections,
+  registry readers and implementation pins. A name or grant snapshot is
+  **not** custody: keep the original binding until the work settles.
+  A conflict never schedules a retry. The candidate may already have run
+  `describe`; rejecting a candidate cannot undo external effects.
+- Pin a different package revision and list only changed Tool, Hook, View,
+  Action or status implementation revisions. Every member must still match
+  by owner, role, ID, interface, schemas and requested ports. Handler and
+  inert declarations, including State semantics, must be identical.
+  A sandboxed installation cannot move to trusted-host execution.
+- Supply a newer source epoch for Tools, otherwise `None`. Both peers must
+  be observed live and idle at publication. One registry update replaces
+  all executable handles or none; compatible State keeps its original key.
+  Bind and grant anew. Reattach suspended Handlers explicitly and inspect
+  outstanding receipts; neither path ACKs or replays callbacks.
+- Native host only. No remote executable selection, control-v2 reload
+  operation or restoration of parked work.
+
+#### Fence a package used by one durable Actor
+
+For exclusive use, call `let guarded = owner.guard_process(installed);`
+**before admission**. Keep the [original Service](../../src/actor_owner/process.rs)
+through Agent teardown. Do not rebuild an idle Service from a Session ID.
+Use the same replacement and withdrawal steps as for a shared package.
+
+#### Fence a package shared by durable Actors
+
+Select **every original Service** before any Actor uses the package. The
+host supplies this list; AW does not discover users. Empty lists, duplicate
+Actors or Agent branches, and different live Store instances are rejected.
+
+```rust,ignore
+let owners = aw::actor_owner::ProcessOwners::new(&[&first, &second])?;
+let guarded = owners.guard_process(installed);
+// Bind guarded.members() separately. Stop admission on both and drain as above.
+let next = guarded.replace(
+    &mut registry, expected, &configured, next_epoch,
+    aw_extensions::ProcessReplacement::Reload(&changes),
+).await?;
+let fresh = owners.guard_process(next); // Bind and authorize anew.
+```
+
+- Check all owners before launch. Release the locks for `describe`, then
+  hold every admission, each distinct Runtime and one immediate Store
+  transaction through one registry update. Work arriving during `describe`
+  can still block publication. A refusal keeps the original selection;
+  retry explicitly after **all** owners drain. After loss use
+  `ProcessReplacement::Restart` with the original package, never a change.
+- Each original Actor must have no active or pending Input, deferred
+  message or outstanding Hook reservation. Sending a resolution is not
+  consumption. Only the original owner can finish or abandon that work.
+- The current writer and Manage authority must still hold. Active Runs,
+  unsettled admissions, hazards, finite Job reservations or missing
+  settlement, and unreleased source effects block publication. A worker
+  on the same backing layout can still block it after Job settlement.
+- The [integration test](../../tests/jobs_list/process_reload.rs) shares a
+  Process Prompt gate across two Agents. It parks a native Bash result,
+  drops both Agents and drains the detached Jobs in either order. No
+  continuation reconstruction after owner loss or Process-wire Defer.
+
+### Withdraw a configured live ABI 3 package
+
+Use the **exact** selection returned by installation, restart or reload and
+the expected **registry** revision. For durable Actors, keep the same
+[guarded selection](#fence-a-package-shared-by-durable-actors) for all users.
+Stop new admissions, explicitly suspend attached Handlers and release
+registry readers, Agents, Tool selections and implementation pins first.
+
+```rust,ignore
+let revision = guarded.withdraw(&mut registry, expected)?;
+// For hosts whose entire work lifetime is covered by live registry pins:
+// let revision = installed.withdraw(&mut registry, expected)?;
+```
+
+- One update removes this offer's executable members and its exact Event,
+  Setting, Resource and State declarations. Siblings outside the offer
+  stay registered. A stale key, busy owner or lost peer prevents publication.
+  Nothing is launched or replayed. After loss, inspect the original effects
+  and use [exact restart](#restart-one-retired-abi-3-member-set), not withdrawal.
+- Old handles and State bindings stop working. Withdrawal does not ACK a
+  receipt, delete durable State, change grants or uninstall files. The
+  [review example](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
+  explicitly reinstalls the same compatible package, rebinds State and
+  reattaches delivery before acknowledging the original receipt.
+- On reinstall supply a newer Tool source epoch. One registry remembers up
+  to 256 distinct extension/Tool name pairs, including withdrawn pairs;
+  registration refuses overflow rather than forgetting a grant identity.
+  The host still owns epoch continuity across registry or host replacement.
+- Native host only. No remote operation, automatic multi-Actor discovery
+  or physical data retirement.
 
 ### Publish typed declarations and a status renderer
 
