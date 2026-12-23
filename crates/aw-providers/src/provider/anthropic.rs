@@ -540,19 +540,7 @@ impl Decoder {
                     .blocks
                     .get_mut(&index)
                     .ok_or(Error::Protocol("Anthropic block_stop before start"))?;
-                if let Block::Tool {
-                    arguments, input, ..
-                } = block
-                {
-                    if !arguments.is_empty() {
-                        let data: Value = serde_json::from_str(arguments)
-                            .map_err(|_| Error::Protocol("incomplete Anthropic tool input JSON"))?;
-                        if !data.is_object() {
-                            return Err(Error::Protocol("Anthropic tool input must be an object"));
-                        }
-                        *input = data;
-                    }
-                }
+                // A closed block can still be a truncated proposal. Wait for stop_reason.
                 block.close()?;
                 Ok(Decoded::default())
             }
@@ -608,8 +596,6 @@ impl Decoder {
         if !self.ended || !self.delta_received {
             return Err(Error::Protocol("incomplete Anthropic stream"));
         }
-        let mut calls = Vec::new();
-        let mut blocks = Vec::new();
         if self.structured_answer
             && !self.meta.complete()
             && self.meta.finish_reason != "tool_calls"
@@ -619,6 +605,8 @@ impl Decoder {
                 ..Default::default()
             });
         }
+        let mut calls = Vec::new();
+        let mut blocks = Vec::new();
         let mut requires_continuation = false;
         for (_, block) in self.blocks {
             if !block.is_closed() {
@@ -626,15 +614,29 @@ impl Decoder {
             }
             match block {
                 Block::Tool {
-                    id, name, input, ..
+                    id,
+                    name,
+                    input,
+                    arguments,
+                    ..
                 } => {
-                    if !input.is_object() {
-                        return Err(Error::Protocol("incomplete Anthropic tool input"));
-                    }
+                    let arguments = if arguments.is_empty() {
+                        input
+                    } else {
+                        let data: Value = serde_json::from_str(&arguments)
+                            .map_err(|_| Error::Protocol("incomplete Anthropic tool input JSON"))?;
+                        if !data.is_object() {
+                            return Err(Error::Protocol("Anthropic tool input must be an object"));
+                        }
+                        if input.as_object().is_some_and(|o| !o.is_empty()) && input != data {
+                            return Err(Error::Protocol("conflicting Anthropic tool inputs"));
+                        }
+                        data
+                    };
                     let call = ToolCall {
                         id,
                         name,
-                        arguments: input,
+                        arguments,
                     };
                     call.validate_envelope()?;
                     blocks.push(json!({"type":"tool_use","id":call.id,
@@ -1046,6 +1048,35 @@ mod tests {
     }
 
     #[test]
+    fn truncated_schema_tool_retains_terminal_usage_but_never_dispatches() {
+        let p = profile();
+        let decode = |initial: Value, partial: &str, stop| {
+            let mut decoder = Decoder::new(true, "claude-test", &p);
+            decoder.structured_answer = true;
+            let mut events = vec![
+                begin(),
+                event(json!({"type":"content_block_start","index":0,
+                    "content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":initial}})),
+                event(json!({"type":"content_block_delta","index":0,
+                    "delta":{"type":"input_json_delta","partial_json":partial}})),
+                event(json!({"type":"content_block_stop","index":0})),
+            ];
+            events.extend(end(stop));
+            assert!(pass(&mut decoder, &events)?.is_empty());
+            decoder.finish()
+        };
+        let partial = r#"{"path":"a"#;
+        for (stop, reason) in [("max_tokens", "length"), ("refusal", "refusal")] {
+            let reply = decode(json!({}), partial, stop).unwrap();
+            assert_eq!(reply.meta.finish_reason, reason);
+            assert_eq!(reply.meta.usage.output_tokens, Some(7));
+            assert!(reply.tool_calls.is_empty() && reply.provider_context.is_none());
+        }
+        assert!(decode(json!({}), partial, "tool_use").is_err());
+        assert!(decode(json!({"path":"a"}), r#"{"path":"b"}"#, "tool_use").is_err());
+    }
+
+    #[test]
     fn malformed_partial_unsafe_or_unsigned_stream_cannot_dispatch_tools() {
         let profile = profile();
         let mut no_tools = Decoder::new(false, "claude-test", &profile);
@@ -1064,9 +1095,11 @@ mod tests {
             .event(&event(json!({"type":"content_block_delta","index":0,
             "delta":{"type":"input_json_delta","partial_json":"{bad"}})))
             .unwrap();
-        assert!(incomplete
+        incomplete
             .event(&event(json!({"type":"content_block_stop","index":0})))
-            .is_err());
+            .unwrap();
+        pass(&mut incomplete, &end("tool_use")).unwrap();
+        assert!(incomplete.finish().is_err());
         let mut truncated = Decoder::new(true, "claude-test", &profile);
         truncated.event(&begin()).unwrap();
         assert!(truncated.finish().is_err());

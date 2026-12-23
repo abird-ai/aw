@@ -129,13 +129,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   through real Agent tool rounds, plain next Turn, and a refusal alongside
   a tool proposal with usage retained. Formatting and the two strict
   Clippy targets below passed. No live accounts.
-
 - [x] Five-codec build: provider library 115/115, HTTP 23/23, strict
   Clippy, feature cuts (same two minimal warnings), full binary and
   `test_responses_input.py` passed. Isolated CLI: WAV + Chat, WebM +
   Gemini, Messages, Ollama NDJSON, invalid, filtered and truncated
   answers, omitted stops, mismatched codec, missing schema, tool refusal
   before HTTP. Gemini prompt block accepts usage trailers, not later text.
+- [x] Reproduced premature Messages failure on truncated tool JSON at
+  block close. Wait for the terminal reason. Strict truncation or refusal
+  keeps reported usage and drops proposals. A tool stop still rejects
+  malformed or conflicting input. Provider library 116/116, HTTP 23/23.
 
 ### Live snapshot admission
 
