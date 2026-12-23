@@ -63,8 +63,12 @@ class Responses(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.catalog_reads += 1
-        assert self.path == "/v1/models", self.path
-        body = json.dumps({"data": self.server.models}).encode()
+        if self.path == "/v1/models":
+            page = {"data": self.server.models}
+        else:
+            assert self.headers.get("x-goog-api-key") == "loopback-only"
+            page = self.server.pages[self.path]
+        body = json.dumps(page).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -289,10 +293,10 @@ def exercise(aw, root, server):
     refusal = {"code": "unavailable", "needs_inspection": False}
     assert json.loads(proc.stdout)["data"] == refusal, proc
 
-    def refresh(*models):
+    def refresh(*models, profile="work"):
         server.models = models
-        return subprocess.run([aw, "model", "refresh", "--config-file", config, "--provider-profile", "work"],
-                              cwd=root, env=env, capture_output=True, timeout=20)
+        return subprocess.run([aw, "model", "refresh", "--config-file", config, "--provider-profile", profile],
+                              cwd=root, env={**env, "AW_FIXTURE_KEY": "loopback-only"}, capture_output=True, timeout=20)
 
     refresh(model, model).check_returncode()
     # Neither a conflicting duplicate nor a malformed bound can replace good evidence.
@@ -360,8 +364,24 @@ def exercise(aw, root, server):
     clip = Path(__file__).resolve().parent / "fixtures" / "pixel.webm"
     server.video = clip.read_bytes()
     video = ["--agent-input-media", clip, "--agent-input-text", "What changed?"]
-    result = settled(run(profile="gemini", with_schema=False, parts=video, prompt=None), 0)
-    assert server.calls == 7 and result["answer"] == "Received."
+    # A malformed second page must not replace the previously admitted 128-token model.
+    config.write_text(f'[profiles.gemini]\nkind = "gemini"\nmodel = "fixture"\napi_key_env = "AW_FIXTURE_KEY"\n'
+                      f'base_url = "http://127.0.0.1:{server.server_port}/v1beta"\n')
+    model = {"name": "models/fixture", "outputTokenLimit": 128, "supportedGenerationMethods": ["generateContent"]}
+    second = "/v1beta/models?pageToken=second"
+    server.pages = {"/v1beta/models": {"models": [{"name": "models/other"}], "nextPageToken": "second"},
+                    second: {"models": [model]}}
+    before = server.catalog_reads
+    refresh(profile="gemini").check_returncode()
+    narrower = {**model, "outputTokenLimit": 8}
+    server.pages[second] = {"models": [narrower], "nextPageToken": 42}
+    cursor = refresh(profile="gemini")
+    server.pages[second] = {"models": [{**narrower, "supportedGenerationMethods": "embedContent"}]}
+    methods = refresh(profile="gemini")
+    assert cursor.returncode != 0 and methods.returncode != 0, (cursor.returncode, methods.returncode)
+    result = settled(run(profile="gemini", with_schema=False, prompt=None, parts=[
+        *snapshot, "--model-request", '{"max_tokens":128}', *video]), 0)
+    assert server.catalog_reads == before + 6 and server.calls == 7 and result["answer"] == "Received."
 
     def native(profile, protocol, *inputs, tools=False, with_schema=True):
         request = json.dumps({"schema_protocol": protocol, "max_tokens": 128})

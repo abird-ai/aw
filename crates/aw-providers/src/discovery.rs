@@ -196,7 +196,7 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
             }
             return Ok(models.into_values().collect());
         };
-        if next.is_empty()
+        if next.trim().is_empty()
             || next.len() > 512
             || next.chars().any(char::is_control)
             || !cursors.insert(next.clone())
@@ -238,6 +238,24 @@ fn token_limit(value: &Value) -> Result<Option<u64>> {
             .filter(|n| (1..=1_000_000_000).contains(n))
             .map(Some)
             .ok_or(Error::Protocol("invalid catalog token limit")),
+    }
+}
+
+fn catalog_flag(value: &Value) -> Result<Option<bool>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Bool(flag) => Ok(Some(*flag)),
+        _ => Err(Error::Protocol("invalid catalog flag")),
+    }
+}
+
+fn listed(value: &Value, name: &str) -> Result<Option<bool>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items) if items.iter().all(Value::is_string) => {
+            Ok(Some(items.iter().any(|item| item == name)))
+        }
+        _ => Err(Error::Protocol("invalid catalog capability list")),
     }
 }
 
@@ -292,9 +310,8 @@ pub(crate) fn parse_page(
                 info.display_name = label(entry, "display_name");
                 info.input_tokens = token_limit(&entry["max_input_tokens"])?;
                 info.output_tokens = token_limit(&entry["max_tokens"])?;
-                info.supports_thinking = entry
-                    .pointer("/capabilities/thinking/supported")
-                    .and_then(Value::as_bool);
+                info.supports_thinking =
+                    catalog_flag(&entry["capabilities"]["thinking"]["supported"])?;
                 info.lifecycle = entry
                     .get("lifecycle")
                     .and_then(Value::as_str)
@@ -302,21 +319,13 @@ pub(crate) fn parse_page(
                     .map(str::to_owned);
             }
             ProviderKind::Gemini => {
-                if entry
-                    .get("supportedGenerationMethods")
-                    .and_then(Value::as_array)
-                    .is_some_and(|methods| {
-                        !methods
-                            .iter()
-                            .any(|m| m.as_str() == Some("generateContent"))
-                    })
-                {
+                if listed(&entry["supportedGenerationMethods"], "generateContent")? == Some(false) {
                     continue;
                 }
                 info.display_name = label(entry, "displayName");
                 info.input_tokens = token_limit(&entry["inputTokenLimit"])?;
                 info.output_tokens = token_limit(&entry["outputTokenLimit"])?;
-                info.supports_thinking = entry.get("thinking").and_then(Value::as_bool);
+                info.supports_thinking = catalog_flag(&entry["thinking"])?;
             }
             ProviderKind::Openai
             | ProviderKind::OpenaiText
@@ -332,14 +341,8 @@ pub(crate) fn parse_page(
                     )?)
                     .min();
                 info.supports_thinking = entry.get("reasoning").and_then(Value::as_bool);
-                let listed = match &entry["supported_parameters"] {
-                    Value::Null => None,
-                    Value::Array(params) if params.iter().all(Value::is_string) => {
-                        Some(params.iter().any(|p| p == "tools"))
-                    }
-                    _ => return Err(Error::Protocol("invalid supported_parameters list")),
-                };
-                let calls = entry["capabilities"]["supports"]["tool_calls"].as_bool();
+                let listed = listed(&entry["supported_parameters"], "tools")?;
+                let calls = catalog_flag(&entry["capabilities"]["supports"]["tool_calls"])?;
                 info.supports_tools = listed.into_iter().chain(calls).min();
                 if openrouter {
                     openrouter::enrich(&mut info, entry)?;
@@ -354,20 +357,18 @@ pub(crate) fn parse_page(
         models.push(info);
     }
     let cursor = match kind {
-        ProviderKind::Anthropic if value.get("has_more").and_then(Value::as_bool) == Some(true) => {
-            Some(
-                value
-                    .get("last_id")
-                    .and_then(Value::as_str)
-                    .ok_or(Error::Protocol("Anthropic last_id missing"))?
-                    .to_owned(),
-            )
-        }
-        ProviderKind::Gemini => value
-            .get("nextPageToken")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned),
+        ProviderKind::Anthropic if catalog_flag(&value["has_more"])? == Some(true) => Some(
+            value
+                .get("last_id")
+                .and_then(Value::as_str)
+                .ok_or(Error::Protocol("Anthropic last_id missing"))?
+                .to_owned(),
+        ),
+        ProviderKind::Gemini => match &value["nextPageToken"] {
+            Value::Null => None,
+            Value::String(token) => (!token.is_empty()).then(|| token.clone()),
+            _ => return Err(Error::Protocol("invalid Gemini pagination token")),
+        },
         _ => None,
     };
     Ok((models, cursor))
@@ -538,6 +539,23 @@ mod tests {
         let mut bad = data;
         bad["data"]["endpoints"][1]["pricing"]["prompt"] = json!("-2");
         assert!(openrouter::endpoints(id, &bad).is_err());
+    }
+
+    #[test]
+    fn malformed_catalog_fields_are_not_absent_observations() {
+        use serde_json::json;
+        let anthropic = json!({"data":[{"id":"writer"}],"has_more":"true","last_id":"writer"});
+        assert!(parse_page(ProviderKind::Anthropic, &anthropic, false).is_err());
+        let gemini = |entry| parse_page(ProviderKind::Gemini, &json!({"models":[entry]}), false);
+        assert!(gemini(json!({"name":"models/writer","thinking":"false"})).is_err());
+        assert!(gemini(json!({"name":"models/writer",
+            "supportedGenerationMethods":["generateContent", false]}))
+        .is_err());
+        let tools = json!({"data":[{"id":"writer","capabilities":{"supports":{"tool_calls":0}}}]});
+        assert!(parse_page(ProviderKind::Openai, &tools, false).is_err());
+        let (entries, cursor) = gemini(json!({"name":"models/writer"})).unwrap();
+        assert_eq!(entries[0].supports_thinking, None);
+        assert_eq!(cursor, None);
     }
 
     #[test]

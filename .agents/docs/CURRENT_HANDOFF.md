@@ -9,9 +9,10 @@ browser workflows through `af5ced43`. This is a sequencing decision, not
 final UX acceptance.
 
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
-  is available in the SDK and CLI. Conflicting rows or malformed limits
-  fail refresh without replacing the previous observation. Refresh
-  explicitly to pick up tighter limits; no cache migration or model grant.
+  is available in the SDK and CLI. Conflicting rows, malformed limits,
+  invalid Gemini method lists or mistyped pagination fields fail refresh
+  without replacing the prior snapshot. Refresh explicitly to pick up
+  tighter limits; no cache migration or model grant.
   OpenRouter parameter evidence covers inherited controls and a strict
   schema attached after selection. Omitted lists remain unknown.
 - **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**
@@ -24,8 +25,9 @@ final UX acceptance.
   private attachment recovery and changed-input refusals passed offline.
   A flat image fee cannot establish the input token split. The Cloud preset
   stays text-only; a local listing is not proof of model support.
-- **Next offline.** Check discovery method and pagination evidence before
-  admitting model controls. Keep malformed responses out of the cache.
+- **Next offline.** Check exact-model thinking and sampling combinations
+  against inherited defaults and overrides before dispatch. Reuse the
+  provider HTTP tests and CLI fixture.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
   production journals, settlement across restarts and live trials have
   separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)

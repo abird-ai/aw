@@ -105,7 +105,9 @@ CLI, cold receipt and Chrome checks in the provider TODO. Native Ollama
 now accepts one optional caption then PNG/JPEG images (not Cloud). Check
 test_web_attachments.py for lost replies and cold downloads. A flat image
 fee does not identify how many input tokens were ordinary text.
-Next offline: check malformed generation-method and pagination metadata.
+test_responses_input.py covers two-page Gemini refresh: bad method lists
+or page tokens cannot replace a usable snapshot. Next offline: check
+exact-model thinking and sampling rules with inherited and explicit values.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

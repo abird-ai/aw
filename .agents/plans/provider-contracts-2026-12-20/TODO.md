@@ -76,7 +76,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   No cache reads in the Agent loop or changes to grants.
 - [x] **Discovery consistency.** Check all pages before publishing. Keep
   the lower model/provider output limit and intersect tool flags. Reject
-  malformed limits and conflicting duplicate observations.
+  malformed limits and conflicting duplicate observations. Validate
+  Gemini method lists, Gemini/Anthropic continuation fields and thinking
+  flags, and OpenAI-compatible tool-call flags before replacing the cache.
 - [x] **Advertised controls.** With a selected OpenRouter parameter list,
   check effective token, sampling, verbosity and reasoning controls.
   Carry strict-output support to Turn preflight without a cache reread.
@@ -179,6 +181,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] `test_responses_input.py` against `d25e6dcf`: both bad second pages
+  returned success. Rebuilt CLI rejected a numeric Gemini page token and
+  a scalar generation-method list. A 128-token video request still used
+  the prior two-page snapshot without another catalog read. Isolated
+  provider media 119/119 and CLI HTTP 24/24, fmt, scoped strict Clippy,
+  feature cuts (same two minimal warnings) and full build passed.
+  Chat and Ollama attachment recovery, Responses receipts, Chrome
+  coding, Git Review, cold reopen and native PTY 15/15 passed.
 - [x] Parameter-list checks: 113/113 provider, 21/21 HTTP, fmt, strict
   Clippy and feature cuts below (same two minimal warnings). A synthetic
   OpenRouter Responses selection rejected an added schema with only
