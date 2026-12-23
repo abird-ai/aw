@@ -513,7 +513,29 @@ const phases = {
     await click(".tool-approval button", "Decline");
     await waitText("File write declined.");
   },
+  async coding_subdir() {
+    await tab("Files");
+    await click('.file-row[data-item="one.txt"]');
+    await waitText("NestedChange");
+    assert(!await visible('.file-row[data-item="calc.py"]'));
+    await tab("Git");
+    await until(() => visible(".navigator-empty", "Git checkout root"), "explicit checkout root required");
+    assert(!await visible(".git-row"));
+    const trace = await requests();
+    assert(!trace.some(r => r.body?.op === "terminal_start"));
+    assert(trace.some(r => r.body?.request?.op === "git_list" && r.status === 403));
+    assert(!trace.some(r => r.body?.request?.op === "file" && r.body.request.path !== "one.txt"));
+  },
   async coding_browse(root) {
+    await tab("Git");
+    await click(".git-modes button", "Worktrees");
+    await until(() => visible('.git-row[title="' + CSSescape(root) + '"]'), "main checkout");
+    await click('.git-row[title$="/linked"]');
+    await click('.git-row[title="calc.py"]');
+    await waitText("OtherCheckout");
+    await waitText("BaseOnly");
+    assert(!(await requests()).some(r => r.body?.op === "terminal_start"));
+    // Selecting an existing worktree changes Git, not Files or the draft.
     await tab("Files");
     await click('.file-row[data-item="calc.py"]');
     await waitText("a - b");
@@ -579,11 +601,29 @@ const phases = {
     assert(await visible(".file-stale"));
   },
   async coding_missing() {
+    const before = (await requests()).length;
     await click('button[aria-label="Refresh file history"]');
-    await until(async () => (await requests()).some(r => r.path === "/api/workspace/file-history" && r.status === 403),
-      "fresh read required after rename");
-    await until(async () => !await visible(".file-endpoints"), "no stale edit attribution after rename");
-    await click("#workspace-tab-chat");
+    await until(async () => (await requests()).slice(before).some(r => r.path === "/api/workspace/file-history" && r.status === 403),
+      "fresh read required after rename or deletion");
+    await until(() => visible(".contained-empty", "This preview is unavailable."), "withdraw missing source");
+    assert(!await visible(".file-endpoints"));
+  },
+  async coding_replacement() {
+    // The denied preview lost its read. Open the new file explicitly.
+    await click('.file-row[data-item="calc.py"]');
+    await waitText("unrelated replacement");
+    await click(".file-perspectives button", "Changes");
+    await until(() => visible(".file-history", "not attributed to the Agent"), "replacement is not the write");
+    assert(await visible(".file-endpoints", "Historical version"));
+    assert(!await visible(".file-stale"));
+  },
+  async coding_moved() {
+    await click(".file-filters button", "All files");
+    await click('button[aria-label="Refresh files"]');
+    await click('.file-row[data-item="moved.py"]');
+    await waitText("a - b");
+    await click(".file-perspectives button", "Activity");
+    await until(() => visible(".file-events", "No direct file activity recorded."), "history does not follow a rename");
   },
   async coding_decline_stop() {
     await compose("Ask before changing more.", "Send ↑");

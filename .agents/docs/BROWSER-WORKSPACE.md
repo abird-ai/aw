@@ -69,6 +69,9 @@ Files List opens one directory at a time. Use **↑** to return to its parent.
 Each File/Diff document retains its own Find, viewport and selection when
 switching tabs. The exact read is an explicit snapshot; **Refresh document**
 revalidates that same binding. An unchanged refresh retains the editor state.
+If a local file disappears, the denied read clears its preview. Select its
+row again to read a replacement through the same reader. A name alone never
+restores the old contents or attributes the new bytes to an Agent.
 A delayed open fills only its original pending tab and cannot steal later focus.
 Diffs stay with their original immutable Review after another worktree is
 selected. Read-only documents never gain a composer.
@@ -177,9 +180,12 @@ reviews the diff, declines a revert and stops a later Turn. From Minimal,
 it opens Command Center, checks the watched branch's read-only report,
 switches between two private drafts, checks the backward text selection
 and verifies history after an owner restart. On Linux it also opens a fresh
-standalone owner, cancels setup, then checks first send, a pinned preview,
-direct file activity, both Git comparisons, an external edit, restoration
-and a rename. A paired Agent browser does not have that owner’s file history.
+standalone owner in a dirty subdirectory. Files stays there; Git requires
+an explicit checkout root. Starting at that root, it reviews a linked
+worktree without moving Files, cancels setup, then checks first send, a
+pinned preview, both Git comparisons and file history across external edits,
+restoration, rename, replacement and deletion. A paired Agent browser does
+not have that owner’s file history.
 The fixture does not use your repository or test a real model.
 
 The retained A1 handoff binary predates these presets.

@@ -566,7 +566,15 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
     }
     // Previews are per navigator. Only standalone tabs can be shared across views.
     const existing = [...documents.values()].find(entry => entry.value.containerId === owner.value.id && sameResource(resource, entry));
-    if (existing) return pin ? pinDocument(existing.value.id, pin.reader, pin.authorityKey) : existing.value.id;
+    if (existing) {
+      const doc = existing.value;
+      if (pin) return pinDocument(doc.id, pin.reader, pin.authorityKey);
+      // Reselecting a missing local preview rechecks its original reader, including a breakout.
+      if (kind === "file" && !owner.remote && !owner.value.unavailable && doc.error && !doc.data && !doc.pending) {
+        void refreshDocument(doc.id);
+      }
+      return doc.id;
+    }
     assertCanOpenDocument();
     const documentId = `workspace-document-${allocate()}`;
     const entry = { document: true, remote: owner.remote, cache: new Map(), tokens: new Map(), origin,

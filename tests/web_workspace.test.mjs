@@ -1379,6 +1379,15 @@ test('ordinary resource denial clears that resource while other scope documents 
   assert.equal(f.state.getDocument(b).data, other);
   assert.equal(f.state.getContainer(owner).navigator, before);
   assert.equal(f.state.getContainer(owner).unavailable, false);
+
+  const reads = f.calls.length;
+  assert.equal(f.state.openFile(owner, 'other.rs'), b);
+  assert.equal(f.state.openFile(owner, 'private.rs'), a);
+  assert.equal(f.state.openFile(owner, 'private.rs'), a);
+  assert.equal(f.calls.length, reads + 1, 'only the failed preview needs a new read');
+  assert.deepEqual(f.calls.at(-1).body, denied.body);
+  await wsSettleFile(f, a, 'replacement');
+  assert.equal(f.state.getDocument(a).data.text, 'replacement');
 });
 
 test('identity grammar matches backend while readable unsupported Unix colon labels remain listable', async () => {

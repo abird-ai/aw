@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -24,7 +25,7 @@ LEAVE = b"\x1b[?1049l"
 
 
 class NativeTerminal(unittest.TestCase):
-    def launch(self, *args, unconfigured=False, env=None):
+    def launch(self, *args, unconfigured=False, env=None, cwd=None):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
@@ -41,7 +42,7 @@ class NativeTerminal(unittest.TestCase):
         self.child = subprocess.Popen(
             [AW, *defaults, *args],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
-            cwd=home.name, env={"HOME": home.name, "TERM": "xterm-256color", **(env or {})},
+            cwd=cwd or home.name, env={"HOME": home.name, "TERM": "xterm-256color", **(env or {})},
             start_new_session=True,
         )
         self.addCleanup(self.stop)
@@ -257,6 +258,37 @@ class NativeTerminal(unittest.TestCase):
         self.finished(0)
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse(self.config.exists())
+
+    def test_cold_subdirectory_keeps_files_local_while_reviewing_git(self):
+        project = tempfile.TemporaryDirectory()
+        self.addCleanup(project.cleanup)
+        repo = Path(project.name)
+        folder = repo / "src"
+        folder.mkdir()
+        path = folder / "one.txt"
+        path.write_text("IndexOnly\n")
+        (repo / "sibling.txt").write_text("OutsideFilesRoot\n")
+        env = {"AW_GIT": shutil.which("git"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        for args in (("init", "-qb", "cold"), ("add", "src/one.txt", "sibling.txt"),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")):
+            subprocess.run([env["AW_GIT"], *args], env={**env, "HOME": project.name}, cwd=repo, check=True)
+        path.write_text("WorkingCopy\n")
+        index = repo / ".git/index"
+        original = index.read_bytes()
+
+        self.launch("w", unconfigured=True, cwd=folder, env=env)
+        self.expect(b"one.txt")
+        self.expect(b"WorkingCopy", b"\r")
+        self.assertNotIn(b"sibling.txt", self.output)
+        self.expect(b"src/one.txt", b"\x1bOP>git changes\r")
+        self.expect(b"IndexOnly", b"\x1b[B\r")
+        self.expect(b"refs/heads/cold", b"\x1bOP>git worktrees\r")
+        self.expect(LEAVE, b"\x1bOP/quit\r")
+        self.finished(0)
+        self.assertNotIn(b"OutsideFilesRoot", self.output)
+        self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(path.read_text(), "WorkingCopy\n")
 
     def test_saved_shell_is_launched_only_for_new_workspace_terminals(self):
         self.launch()

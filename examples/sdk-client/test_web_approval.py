@@ -158,17 +158,34 @@ def rendered_first_send(root, aw, provider, chrome):
     env = owner_env(root)
     env["AW_GIT"] = shutil.which("git")
     path = repo / "calc.py"
+    nested = repo / "nested"
+    nested.mkdir()
+    leaf = nested / "one.txt"
+    leaf.write_text("NestedBase\n")
+    path.write_text("def add(a, b):\n    return 0  # BaseOnly\n")
+    linked = root / "linked"
+
+    def git(*args):
+        subprocess.run([env["AW_GIT"], *args], cwd=repo, env=env, check=True)
+
+    git("init", "-qb", "main")
+    git("add", "--", path.name, "nested/one.txt")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    git("worktree", "add", "-q", "--detach", linked)
+    (linked / "calc.py").write_text("# OtherCheckout\n")
+    leaf.write_text("NestedChange\n")
     path.write_text(provider.proposals[1]["content"])
-    for command in (("init", "-q"), ("add", "--", path.name)):
-        subprocess.run([env["AW_GIT"], *command], cwd=repo, env=env, check=True)
+    git("add", "--", path.name)
     original = file_version(path)
     index = (repo / ".git" / "index").read_bytes()
-    options = dict(workspace=repo, single_user=True, extra_args=("--web-workspace",))
-    with BrowserOwner(root, aw, provider, env, **options) as web:
-        with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
-            phase("coding_browse", str(repo))
-        view = web.api("session")
-        assert view["saved"] is None and not view["turns"] and provider.calls == 12
+    options = dict(single_user=True, extra_args=("--web-workspace",))
+    for folder, journey in ((nested, "coding_subdir"), (repo, "coding_browse")):
+        with BrowserOwner(root, aw, provider, env, workspace=folder, **options) as web:
+            with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
+                phase(journey, str(folder))
+            view = web.api("session")
+            assert view["saved"] is None and not view["turns"] and provider.calls == 12
+    options["workspace"] = repo
     assert file_version(path) == original and (repo / ".git" / "index").read_bytes() == index
     options["extra_args"] += ("--web-allow-tools", "--tools-mode", "full", "--tools-allow", "read,write",
                               "--web-approve-write")
@@ -189,7 +206,14 @@ def rendered_first_send(root, aw, provider, chrome):
             phase("coding_reverted")
             path.rename(repo / "moved.py")
             phase("coding_missing")
+            path.write_text("# unrelated replacement\n")
+            phase("coding_replacement")
+            path.unlink()
+            phase("coding_missing")
+            phase("coding_moved")
             assert (repo / ".git" / "index").read_bytes() == index
+            assert leaf.read_text() == "NestedChange\n"
+            assert (linked / "calc.py").read_text() == "# OtherCheckout\n"
         view = web.api("session")
         assert view["saved"] and len(view["turns"]) == 1 and provider.calls == 15
     print("PASS: local owner browse, cancelled setup, first send without attachment and concurrent file inspection.")

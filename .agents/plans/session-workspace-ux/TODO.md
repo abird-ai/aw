@@ -204,9 +204,23 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
   shell PID and two independent fork carets; Chrome verified 390 px touch
   and backward selection after Esc. Separate `--native` and `--chrome`
   same-path Files/Git runs passed earlier in the sweep.
-- **Next:** finish the cold Git-subdirectory and broader
-  concurrent-review cases below. Get owner review on both surfaces;
-  no live Job/Fleet, remote control, deployment or UX acceptance claim.
+**Cold Git and concurrent review · after `dda3aa10`**
+
+- Native `aw w` in a dirty subdirectory: Files stayed inside it. Git showed
+  the index-to-working-tree diff and worktree list. No Session database,
+  checkout or index change. A longer branch name clipped after the ref
+  prefix at 105×32; address native labels next.
+- Standalone Chrome: Git denied implicit access above the directory.
+  With the checkout root explicitly selected, a linked worktree comparison
+  left Files and **Start here** on the launch root. Rename withdrew the
+  preview. Reselecting its replacement used to return the failed view;
+  it now revalidates the same reader. Historical edits stayed distinct from
+  replacement bytes; deletion cleared the preview again. No history followed
+  the moved file.
+- Passed `node --test tests/web*.test.mjs` (237), frontend and full CLI
+  rebuilds, native PTY (14) and the Chrome approval command above.
+  Still open: native attribution, batches and lost history, unrelated
+  temporary files, follow-the-cause and owner review on both surfaces.
 
 The full journeys below remain open. Reuse existing fixtures for combined
 changes, not a new test framework or a gate per helper. Record executed
