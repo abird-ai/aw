@@ -2,10 +2,17 @@ use super::owner::Snapshot;
 use crate::tui::performance::PerformanceStats;
 use ratatui::text::Line;
 
+/// Indices in one immutable history, never labels or tool names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Anchor {
+    pub turn: usize,
+    pub tool: Option<usize>,
+}
+
 #[derive(Clone)]
 pub(super) struct Transcript {
     pub lines: Vec<Line<'static>>,
-    pub starts: Vec<usize>,
+    pub starts: Vec<(Anchor, usize)>,
 }
 
 pub(super) fn settled_lines(
@@ -42,7 +49,7 @@ pub(super) fn transcript(
             last_performance: performance,
             highlight_code,
         },
-        |row| starts.push(row),
+        |turn, tool, row| starts.push((Anchor { turn, tool }, row)),
     );
     Transcript { lines, starts }
 }

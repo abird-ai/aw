@@ -33,9 +33,11 @@
   names its execution site. The feed isn't a background Job or wait inventory.
 - In **Activity**, press **f** or click the filter to switch between All and
   Problems. A completed turn can include a failed, denied or interrupted tool.
-  Use **↑/↓** then **Enter**, or click a turn number, to inspect its prompt in
-  Conversation. **Esc** goes back; **i** returns to the composer. Inspection
-  does not switch writers, change the draft or acknowledge uncertain effects.
+  Use **↑/↓** then **Enter**, or click a turn number or recorded tool status.
+  Conversation opens at the prompt or matching tool heading. If the heading
+  is missing or ambiguous, it opens the turn instead. Hidden output stays
+  hidden. **Esc** returns to the selected row; **i** returns to the composer.
+  Inspection never changes the writer or draft or acknowledges an effect.
 - In a focused Git diff, **[** and **]** go to the previous and next hunk.
   The counter wraps and tracks the selected hunk even if several fit on
   screen. The buttons and F1 commands use the same selection. **+ / −**

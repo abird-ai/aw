@@ -511,19 +511,22 @@ class NativeWorkspace:
 
 
 @contextmanager
-def native_workspace(root, aw, env, config, provider, *, browse_first=False):
+def native_workspace(root, aw, env, config, provider, *, browse_first=False, workspace=None, session_id=None):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 220, 0, 0))
     before = termios.tcgetattr(slave)
     layout = root / "native-layout.json"
-    args = [aw, "workspace", "open", "local",
-            "--workspace-directory", root, "--tools-root", root,
-            "--state-dir", root / "state", "--workspace-layout", layout,
-            "--workspace-remote-target", config,
-            "--provider-profile", "llama", "--model-id", "fixture",
-            "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1",
-            "--tools-mode", "off"]
-    if not browse_first:
+    workspace = workspace or root
+    if session_id is not None:
+        args = [aw, "--ui-mode", "workspace", "--session-id", session_id]
+    else:
+        args = [aw, "workspace", "open", "local", "--workspace-layout", layout,
+                "--workspace-remote-target", config]
+    args.extend(["--workspace-directory", workspace, "--tools-root", workspace,
+                 "--state-dir", root / "state", "--provider-profile", "llama", "--model-id", "fixture",
+                 "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1",
+                 "--tools-mode", "off"])
+    if session_id is None and not browse_first:
         args.append("Create the original native Session.")
     try:
         with subprocess.Popen(args, cwd=root, env={**env, "TERM": "xterm-256color", "SHELL": env["AW_BASH"]},

@@ -15,7 +15,7 @@ enum Filter {
 pub(super) enum Link {
     Problems,
     Progress,
-    Turn(usize),
+    Open(Anchor),
 }
 
 #[derive(Default)]
@@ -26,8 +26,7 @@ pub(super) struct History {
 
 struct Selection {
     tab: Id,
-    // Position in this exact immutable projection, never a display label.
-    turn: usize,
+    anchor: Anchor,
     history: std::sync::Weak<Vec<Turn>>,
     destination: Option<Id>,
     pending: bool,
@@ -36,7 +35,7 @@ struct Selection {
 #[derive(Default)]
 pub(super) struct Rows {
     pub lines: Vec<String>,
-    pub turns: Vec<(usize, usize)>,
+    pub links: Vec<(usize, Anchor)>,
 }
 
 fn problem(tool: &ToolRecord) -> bool {
@@ -47,8 +46,20 @@ fn problem(tool: &ToolRecord) -> bool {
 }
 
 impl Rows {
-    fn tools(&mut self, tools: &[ToolRecord], problems: bool) {
-        for record in tools.iter().filter(|record| !problems || problem(record)) {
+    fn tools(&mut self, tools: &[ToolRecord], problems: bool, origin: Option<(usize, usize)>) {
+        for (index, record) in tools.iter().enumerate() {
+            if problems && !problem(record) {
+                continue;
+            }
+            if let Some((turn, skipped)) = origin {
+                self.links.push((
+                    self.lines.len(),
+                    Anchor {
+                        turn,
+                        tool: Some(skipped + index),
+                    },
+                ));
+            }
             self.lines.push(format!(
                 "  {:<13}{}  ·  {}",
                 crate::tui::agent_chrome::factual_tool_status(record),
@@ -82,7 +93,13 @@ impl Ui {
         let mut result = Rows::default();
         if self.activity.filter == Filter::Progress {
             if let Some(report) = self.session_report() {
-                result.turns.push((0, report.index));
+                result.links.push((
+                    0,
+                    Anchor {
+                        turn: report.index,
+                        tool: None,
+                    },
+                ));
                 result.lines.push(format!(
                     "  Turn {} · Agent report",
                     s.turns[report.index].id
@@ -133,7 +150,13 @@ impl Ui {
             {
                 continue;
             }
-            result.turns.push((result.lines.len(), index));
+            result.links.push((
+                result.lines.len(),
+                Anchor {
+                    turn: index,
+                    tool: None,
+                },
+            ));
             let outcome = if turn.needs_reconciliation {
                 "Needs inspection".into()
             } else {
@@ -146,9 +169,13 @@ impl Ui {
             } else {
                 label
             });
-            result.tools(tools, problems);
+            result.tools(
+                tools,
+                problems,
+                Some((index, turn.tool_records.len() - tools.len())),
+            );
         }
-        if problems && result.turns.is_empty() {
+        if problems && result.links.is_empty() {
             result
                 .lines
                 .push("No problems in recent turns · f Show all".into());
@@ -190,6 +217,7 @@ impl Ui {
             result.tools(
                 &s.live_tools[s.live_tools.len().saturating_sub(16)..],
                 false,
+                None,
             );
         }
         if result.lines.is_empty() {
@@ -211,10 +239,10 @@ impl Ui {
         })
     }
 
-    pub(super) fn selected_activity_turn(&self, tab: Id) -> Option<usize> {
+    pub(super) fn selected_activity_link(&self, tab: Id) -> Option<Anchor> {
         self.selection()
             .filter(|link| link.tab == tab)
-            .map(|link| link.turn)
+            .map(|link| link.anchor)
     }
 
     pub(super) fn activity_bar(&mut self, frame: &mut Frame<'_>, tab: Id, area: &mut Rect) {
@@ -235,7 +263,7 @@ impl Ui {
         let palette = crate::tui::theme::palette_for(&self.ui_config);
         frame.render_widget(
             Paragraph::new(format!(
-                "{filter}   {progress}   ↑↓ Select   Enter Open turn"
+                "{filter}   {progress}   ↑↓ Select   Enter Open turn/tool"
             ))
             .style(Style::default().fg(palette.muted)),
             bar,
@@ -265,10 +293,10 @@ impl Ui {
         }
     }
 
-    fn select_activity(&mut self, tab: Id, turn: usize) {
+    fn select_activity(&mut self, tab: Id, anchor: Anchor) {
         self.activity.selected = Some(Selection {
             tab,
-            turn,
+            anchor,
             history: Arc::downgrade(&self.snapshot.turns),
             destination: None,
             pending: false,
@@ -330,9 +358,9 @@ impl Ui {
         }
         self.apply(Action::Focus(group));
         match link {
-            Link::Turn(turn) => {
-                self.select_activity(tab, turn);
-                self.open_activity_turn(tab);
+            Link::Open(anchor) => {
+                self.select_activity(tab, anchor);
+                self.open_activity_link(tab);
             }
             Link::Progress => self.toggle_progress(),
             Link::Problems => self.toggle_problems(),
@@ -358,7 +386,7 @@ impl Ui {
         match key.code {
             KeyCode::Char('f') => self.toggle_problems(),
             KeyCode::Char('p') => self.toggle_progress(),
-            KeyCode::Enter => self.open_activity_turn(tab),
+            KeyCode::Enter => self.open_activity_link(tab),
             KeyCode::Up | KeyCode::Down => {
                 let Some(view) = self
                     .rendered
@@ -367,20 +395,20 @@ impl Ui {
                 else {
                     return false;
                 };
-                let turns = &view.activity_turns;
-                if turns.is_empty() {
+                let links = &view.activity_links;
+                if links.is_empty() {
                     return false;
                 }
                 let current = self
-                    .selected_activity_turn(tab)
-                    .and_then(|id| turns.iter().position(|(_, turn)| *turn == id));
+                    .selected_activity_link(tab)
+                    .and_then(|anchor| links.iter().position(|(_, target)| *target == anchor));
                 let index = if key.code == KeyCode::Up {
-                    current.unwrap_or(turns.len()).saturating_sub(1)
+                    current.unwrap_or(links.len()).saturating_sub(1)
                 } else {
-                    current.map_or(0, |n| (n + 1).min(turns.len() - 1))
+                    current.map_or(0, |n| (n + 1).min(links.len() - 1))
                 };
-                let (row, turn) = turns[index];
-                self.select_activity(tab, turn);
+                let (row, anchor) = links[index];
+                self.select_activity(tab, anchor);
                 self.scroll
                     .entry(tab)
                     .or_default()
@@ -391,9 +419,9 @@ impl Ui {
         true
     }
 
-    fn open_activity_turn(&mut self, tab: Id) {
-        if self.selected_activity_turn(tab).is_none() {
-            self.notice = "Select a recent turn with ↑ or ↓".into();
+    fn open_activity_link(&mut self, tab: Id) {
+        if self.selected_activity_link(tab).is_none() {
+            self.notice = "Select a recent turn or tool with ↑ or ↓".into();
             return;
         }
         self.chrome.leave_dashboard(self.group());
@@ -412,20 +440,32 @@ impl Ui {
         self.notice.clear();
     }
 
-    pub(super) fn activity_anchor(&mut self, tab: Id, starts: &[usize]) -> Option<usize> {
+    pub(super) fn activity_anchor(&mut self, tab: Id, starts: &[(Anchor, usize)]) -> Option<usize> {
         let link = self
             .selection()
             .filter(|link| link.pending && link.destination == Some(tab))?;
-        let index = link.turn;
+        let anchor = link.anchor;
         self.activity.selected.as_mut()?.pending = false;
-        starts.get(index).copied()
+        let mut rows = starts.iter().rev().filter(|(target, _)| *target == anchor);
+        if let Some(&(_, row)) = rows.next() {
+            if rows.next().is_none() {
+                return Some(row);
+            }
+        }
+        // A missing or ambiguous tool heading cannot identify a transcript row.
+        self.notice = "Tool location unavailable · showing its turn".into();
+        starts
+            .iter()
+            .rev()
+            .find(|(target, _)| target.turn == anchor.turn && target.tool.is_none())
+            .map(|(_, row)| *row)
     }
 
     pub(super) fn activity_return(&self) -> Option<(Id, u64)> {
         let link = self.selection()?;
         let tab = self.layout.active(self.layout.focused)?;
         (!self.input && link.destination == Some(tab.id) && tab.target == Target::Conversation)
-            .then_some((link.tab, self.snapshot.turns.get(link.turn)?.id))
+            .then_some((link.tab, self.snapshot.turns.get(link.anchor.turn)?.id))
     }
 
     pub(super) fn reconcile_activity_link(&mut self) {

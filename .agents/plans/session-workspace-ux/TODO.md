@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `c4f40d57` — Native Git labels
+
+- Show local and remote-tracking names first without changing selection
+  or losing full-ref filtering.
+
 ### `2e784f12` — Cold Git and concurrent review
 
 - Reopen a missing local preview through its original reader. Cover dirty
@@ -239,6 +244,22 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
 - `examples/sdk-client/test_remote_workspace.py --aw "$AW_BIN" --native`
   passed real branch comparison, worktree selection and retained Review,
   peer replacement and revocation with the original local shell and draft.
+
+**Native Activity · after `c4f40d57`**
+
+- Select a recorded tool or prompt by position in the original history.
+  Jump to the rendered heading or fall back to the turn. No new output,
+  live Job read, writer change or acknowledgment. Esc keeps the selection.
+- Formatting and full build passed. Isolated `aw-cli --bin aw` tests for
+  `workspace:: tui::agent_chrome:: tui::inline::`: 256 passed, one ignored.
+  Covered two bash calls, Problems filtering, wrapped output, draft and
+  stale selection. Workspace-only and minimal checks passed with warnings.
+- PTY (14) and combined Chrome approval passed. After the browser owner
+  exited, `aw --ui-mode workspace --session-id ID` reopened that Session
+  with tools off. Activity opened its recorded write at 105×32 and returned
+  without another provider request or recreating the deleted file.
+  The two-AwNode `--agents --agent-native` journey also passed, including
+  denial, source replacement and the original local shell and draft.
 
 The full journeys below remain open. Reuse existing fixtures for combined
 changes, not a new test framework or a gate per helper. Record executed

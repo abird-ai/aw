@@ -6,8 +6,8 @@ session-workspace-ux on existing main. Finish and verify native and browser
 UX first. Only after UX acceptance resume the remaining plans in queue order.
 Read AGENTS.md, .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md,
 the opening of .agents/docs/CURRENT_HANDOFF.md and .agents/plans/TODO.md.
-Continue from .agents/plans/session-workspace-ux/TODO.md. Start with native
-Activity → tool → return, then the open journeys. Preserve both agents’ work
+Continue from .agents/plans/session-workspace-ux/TODO.md. Check lost file
+history after cold owner recovery, then the open journeys. Preserve both agents’ work
 and target/aw-daily/aw. Verify, update handoff notes, sign a local commit
 and report briefly after each meaningful phase. Continue in roadmap order.
 ```

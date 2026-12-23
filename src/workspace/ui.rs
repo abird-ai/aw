@@ -1,4 +1,5 @@
 use super::{
+    agent_view::Anchor,
     background::Executor as BackgroundExecutor,
     files::{Access, Browser, Content, Request, Scopes},
     git,
@@ -563,7 +564,7 @@ struct Rendered {
     target: Target,
     width: u16,
     revision: u64,
-    activity_turns: Vec<(usize, usize)>,
+    activity_links: Vec<(usize, Anchor)>,
     lines: Arc<Vec<String>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3270,6 +3271,7 @@ mod render_tests {
         use aw::conversation::Outcome;
         let mut ui = model();
         ui.draft.set("unsent draft").unwrap();
+        ui.ui_config.show_tool_calls = true;
         ui.snapshot.turns = Arc::new(
             (1..=18)
                 .map(|id| {
@@ -3282,8 +3284,30 @@ mod render_tests {
                     );
                     turn.id = id;
                     if id == 8 {
-                        turn.tool_records
-                            .push(tool_record(aw_agent_core::ToolStatus::Succeeded, true));
+                        // The first call has the same name but is hidden by Problems.
+                        let first = tool_record(aw_agent_core::ToolStatus::Succeeded, false);
+                        let mut failed = tool_record(aw_agent_core::ToolStatus::Succeeded, true);
+                        failed.call.id = "tool-2".into();
+                        failed.call.arguments = serde_json::json!({"command":"echo second"});
+                        let mut message =
+                            aw_agent_core::Message::text(1025, aw_agent_core::Role::Assistant, "");
+                        message.tool_calls.push(first.call.clone());
+                        turn.context_messages.push(message);
+                        turn.context_messages.push(aw_agent_core::Message::text(
+                            1026,
+                            aw_agent_core::Role::Tool,
+                            "earlier output\n".repeat(40),
+                        ));
+                        let mut message =
+                            aw_agent_core::Message::text(1027, aw_agent_core::Role::Assistant, "");
+                        message.tool_calls.push(failed.call.clone());
+                        turn.context_messages.push(message);
+                        turn.context_messages.push(aw_agent_core::Message::text(
+                            1028,
+                            aw_agent_core::Role::Tool,
+                            "boom",
+                        ));
+                        turn.tool_records = vec![first, failed];
                     }
                     turn
                 })
@@ -3296,7 +3320,15 @@ mod render_tests {
         assert!(ui.activity_key(key(KeyCode::Char('f'))));
         terminal.draw(|f| ui.draw(f)).unwrap();
         let rows = &ui.rendered[&tab];
-        assert_eq!(rows.activity_turns, vec![(0, 7)]);
+        let prompt = Anchor {
+            turn: 7,
+            tool: None,
+        };
+        let problem = Anchor {
+            turn: 7,
+            tool: Some(1),
+        };
+        assert_eq!(rows.activity_links, vec![(0, prompt), (1, problem)]);
         let text = rows.lines.join("\n");
         assert!(text.contains("failed") && !text.contains("echo hello") && !text.contains("boom"));
         assert!(ui.activity_key(key(KeyCode::Up)));
@@ -3304,11 +3336,21 @@ mod render_tests {
         terminal.draw(|f| ui.draw(f)).unwrap();
         let chat = ui.layout.active(ui.layout.focused).unwrap().id;
         let displayed = ui.selectable_views[&chat].lines.join("\n");
-        assert!(displayed.contains("answer 8 ") && !displayed.contains("answer 7 "));
+        assert!(
+            displayed.contains("echo second") && displayed.contains("boom"),
+            "{displayed}"
+        );
+        assert!(!displayed.contains("earlier output"));
         assert!(!ui.input && ui.back_to_activity());
         assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, tab);
-        assert_eq!(ui.selected_activity_turn(tab), Some(7));
+        assert_eq!(ui.selected_activity_link(tab), Some(problem));
+        assert!(ui.activity_key(key(KeyCode::Up)));
+        assert_eq!(ui.selected_activity_link(tab), Some(prompt));
         assert!(ui.activity_key(key(KeyCode::Enter)));
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let displayed = ui.selectable_views[&chat].lines.join("\n");
+        assert!(displayed.contains("same prompt") && displayed.contains("echo hello"));
+        assert!(!displayed.contains("echo second"));
         ui.open(Target::SessionTree);
         ui.open(Target::Conversation);
         ui.input = false;
@@ -3318,8 +3360,8 @@ mod render_tests {
         let generation = ui.snapshot.generation;
         ui.snapshot.generation += 1;
         ui.snapshot.turns = Arc::new(ui.snapshot.turns.as_ref().clone());
-        ui.activity_click(tab, activity::Link::Turn(7), generation);
-        assert_eq!(ui.selected_activity_turn(tab), None);
+        ui.activity_click(tab, activity::Link::Open(problem), generation);
+        assert_eq!(ui.selected_activity_link(tab), None);
         assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, tab);
     }
 

@@ -215,6 +215,7 @@ pub fn turn_lines(
     ui: &aw::config::UiConfig,
     width: usize,
     highlight_code: bool,
+    mut tool_start: impl FnMut(usize, usize),
 ) -> Vec<Line<'static>> {
     let p = super::theme::palette_for(ui);
     let mut lines = Vec::new();
@@ -244,7 +245,6 @@ pub fn turn_lines(
             width,
         ));
     }
-    let record_for = |id: &str| turn.tool_records.iter().find(|r| r.call.id == id);
     let fallback = aw::presentation::settled_answer_fallback(turn);
     let mut assistant = false;
     let mut prose = false;
@@ -262,7 +262,18 @@ pub fn turn_lines(
                         paragraph_break(&mut lines);
                         prose = false;
                     }
-                    lines.extend(tool_heading(call, record_for(&call.id), ui, p, width));
+                    let mut matches = turn
+                        .tool_records
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, record)| record.call.id == call.id);
+                    let record = matches.next();
+                    if let Some((index, record)) = record {
+                        if record.authored.is_none() && matches.next().is_none() {
+                            tool_start(index, lines.len());
+                        }
+                    }
+                    lines.extend(tool_heading(call, record.map(|(_, r)| r), ui, p, width));
                 }
             }
             aw_agent_core::Role::Tool if ui.show_tool_calls => {
@@ -271,7 +282,7 @@ pub fn turn_lines(
             _ => {}
         }
     }
-    append_authored_tool_lines(&mut lines, turn, ui, p, width);
+    append_authored_tool_lines(&mut lines, turn, ui, p, width, tool_start);
     if let Some(f) = fallback {
         paragraph_break(&mut lines);
         lines.extend(render_markdown(&f));
@@ -558,16 +569,19 @@ pub(super) fn append_authored_tool_lines(
     ui: &aw::config::UiConfig,
     p: super::theme::Palette,
     width: usize,
+    mut tool_start: impl FnMut(usize, usize),
 ) {
     let mut records = turn
         .tool_records
         .iter()
-        .filter(|record| record.authored.is_some())
+        .enumerate()
+        .filter(|(_, record)| record.authored.is_some())
         .peekable();
     if records.peek().is_some() {
         paragraph_break(lines);
     }
-    for record in records {
+    for (index, record) in records {
+        tool_start(index, lines.len());
         lines.extend(factual_tool_lines(record, ui, p, width));
     }
 }
@@ -612,13 +626,13 @@ pub fn live_lines(
 }
 
 pub fn transcript_lines(state: TranscriptProjection<'_>) -> Vec<Line<'static>> {
-    transcript_with_offsets(state, |_| {})
+    transcript_with_offsets(state, |_, _, _| {})
 }
 
-/// Report prompt starts in the same coordinates as the rendered transcript.
+/// Report turn and optional tool record indices in rendered row coordinates.
 pub(crate) fn transcript_with_offsets(
     state: TranscriptProjection<'_>,
-    mut start: impl FnMut(usize),
+    mut start: impl FnMut(usize, Option<usize>, usize),
 ) -> Vec<Line<'static>> {
     let TranscriptProjection {
         header,
@@ -649,7 +663,7 @@ pub(crate) fn transcript_with_offsets(
         if !out.is_empty() {
             out.push(Line::default());
         }
-        start(out.len());
+        start(index, None, out.len());
         out.extend(prompt_lines(&turn.prompt, ui, content_width));
         out.push(Line::default());
         let stats = if index + 1 == turns.len() {
@@ -657,12 +671,14 @@ pub(crate) fn transcript_with_offsets(
         } else {
             &zero
         };
+        let base = out.len();
         out.extend(turn_lines(
             turn,
             stats,
             &hist,
             content_width,
             highlight_code,
+            |record, row| start(index, Some(record), base + row),
         ));
     }
     if let Some(prompt) = pending {
@@ -951,15 +967,15 @@ mod tests {
             tools: &turn.tool_records,
         };
         assert!(plain(&live_lines(&live, &ui, 100)).contains(label));
-        let settled = plain(&turn_lines(&turn, &stats, &ui, 100, false));
+        let settled = plain(&turn_lines(&turn, &stats, &ui, 100, false, |_, _| {}));
         assert_eq!(settled.matches(label).count(), 1);
         assert!(settled.contains("factual child output"));
         // Recovery need not retain provider context.
         turn.context_messages.clear();
-        let recovered = plain(&turn_lines(&turn, &stats, &ui, 100, false));
+        let recovered = plain(&turn_lines(&turn, &stats, &ui, 100, false, |_, _| {}));
         assert_eq!(recovered.matches(label).count(), 1);
         ui.show_tool_calls = false;
-        let hidden = plain(&turn_lines(&turn, &stats, &ui, 100, false));
+        let hidden = plain(&turn_lines(&turn, &stats, &ui, 100, false, |_, _| {}));
         assert!(hidden.contains(&format!("tool {label} · hidden")));
         assert!(!hidden.contains("factual child output"));
     }

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from http.server import HTTPServer
 from pathlib import Path
 import secrets
@@ -216,7 +217,23 @@ def rendered_first_send(root, aw, provider, chrome):
             assert (linked / "calc.py").read_text() == "# OtherCheckout\n"
         view = web.api("session")
         assert view["saved"] and len(view["turns"]) == 1 and provider.calls == 15
-    print("PASS: local owner browse, cancelled setup, first send without attachment and concurrent file inspection.")
+    # The browser owner has exited. Inspect its recorded write, not the new filesystem state.
+    from remote_workspace_native import native_workspace
+
+    with native_workspace(root, aw, env, None, provider, workspace=repo, session_id=view["saved"]["session_id"]) as tui:
+        tui.contains("Direct repair completed.")
+        tui.action("/activity")
+        tui.contains("Enter Open turn")
+        os.write(tui.master, b"\x1b[A\r")  # last recorded tool
+        tui.contains("Esc Back to Activity")
+        tui.redraw(105, 32)
+        tui.contains("Wrote calc.py")
+        os.write(tui.master, b"\x1b")
+        tui.contains("Enter Open turn")
+        tui.action(">quit-all")
+        tui.wait(lambda: tui.process.poll() is not None, "native exit")
+    assert provider.calls == 15 and not path.exists()
+    print("PASS: local browse, first send without attachment, concurrent file inspection and native Activity return.")
 
 
 def file_version(path):

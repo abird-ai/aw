@@ -20,11 +20,10 @@ to work alongside UX or leave this implementation to a separate agent.
   distinct. See the [executed checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   before extending [native](WORKSPACE.md#native-surfaces) or
   [browser](BROWSER-WORKSPACE.md#workspace-navigation) behavior.
-- **Next.** Follow the cause in native Activity. Make a recorded tool
-  selectable without exposing extra output or changing the writer. Use
-  actual transcript positions and preserve Esc, filters and exact drafts.
-  The cold Git and concurrent-edit fixtures cover short native labels,
-  linked Git review and explicit preview recovery. Use the rebuilt full
+- **Next.** Check lost file history on cold owner recovery. Native Activity
+  can open a recorded tool at its rendered heading and return to the
+  selected row. A saved tool record is not a file grant or proof of current
+  content. Keep Git inventory independent. Use the rebuilt full
   `target/debug/aw`; fixture results are not owner acceptance.
 - **Before switching back**, reconcile the [UX gates](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   against actual results, including native PTY, rendered browser, responsive

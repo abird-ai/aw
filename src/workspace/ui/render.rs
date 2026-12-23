@@ -513,11 +513,11 @@ impl Ui {
                 return c.lines.clone();
             }
         }
-        let (mut lines, activity_turns) = if let Some(transcript) = conversation {
+        let (mut lines, activity_links) = if let Some(transcript) = conversation {
             (crate::tui::markdown::plain_lines(transcript), Vec::new())
         } else if matches!(target, Target::Activity) {
             let rows = self.activity_rows(width);
-            (rows.lines, rows.turns)
+            (rows.lines, rows.links)
         } else {
             (self.content_lines(target, width), Vec::new())
         };
@@ -550,7 +550,7 @@ impl Ui {
                 target: target.clone(),
                 width,
                 revision,
-                activity_turns,
+                activity_links,
                 lines: lines.clone(),
             },
         );
@@ -2177,16 +2177,16 @@ impl Ui {
             },
         );
         if tab.target == Target::Activity {
-            let selected = self.selected_activity_turn(tab.id);
+            let selected = self.selected_activity_link(tab.id);
             if let Some(view) = self.rendered.get(&tab.id) {
-                for &(row, turn) in &view.activity_turns {
+                for &(row, anchor) in &view.activity_links {
                     let Some(offset) = row.checked_sub(start) else {
                         continue;
                     };
                     let Some(line) = visible.get_mut(offset) else {
                         continue;
                     };
-                    if selected == Some(turn) {
+                    if selected == Some(anchor) {
                         *line = Line::styled(
                             format!("› {}", line_plain_text(line).trim_start()),
                             palette.selected_style(),
@@ -2202,7 +2202,7 @@ impl Ui {
                             },
                             hit: Hit::Activity {
                                 tab: tab.id,
-                                link: activity::Link::Turn(turn),
+                                link: activity::Link::Open(anchor),
                                 generation: self.snapshot.generation,
                             },
                         });

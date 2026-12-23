@@ -826,7 +826,14 @@ fn final_turn_lines(
             _ => {}
         }
     }
-    super::agent_chrome::append_authored_tool_lines(&mut lines, turn, ui, palette, width);
+    super::agent_chrome::append_authored_tool_lines(
+        &mut lines,
+        turn,
+        ui,
+        palette,
+        width,
+        |_, _| {},
+    );
     if let Some(fallback) = answer_fallback {
         if rendered_assistant {
             lines.push(Line::default());
