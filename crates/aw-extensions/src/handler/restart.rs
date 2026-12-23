@@ -163,6 +163,7 @@ impl ProcessInstallation {
         &self,
         registry: &mut ExtensionRegistry,
         expected: u64,
+        replacement: Option<&ProcessReplacement<'_>>,
     ) -> Result<ExtensionRegistrySnapshot> {
         let snapshot = registry.maintenance_snapshot()?;
         if snapshot.revision() != expected {
@@ -172,23 +173,42 @@ impl ProcessInstallation {
         if let Some(status) = self.status() {
             snapshot.require_ui(status.key())?;
         }
-        for key in &self.members.hooks {
-            snapshot.hook_descriptor(key)?;
-        }
-        for key in &self.members.agent_views {
-            snapshot.view(key)?;
-        }
-        for key in &self.members.callbacks.actions {
-            snapshot.action(key)?;
-        }
-        for key in &self.members.callbacks.handlers {
-            snapshot.event_handler_descriptor(key)?;
-        }
         if let Some(keys) = &self.members.inert {
             keys.require(&snapshot)?;
         }
         for key in &self.members.tools {
             snapshot.require_tool_unbound(key)?;
+        }
+        // Describe runs executable code. Reject known pins before launch.
+        // Withdrawal only validates identity here; removal always checks custody.
+        for key in &self.members.hooks {
+            if replacement.is_some() {
+                snapshot.require_idle_hook(key)?;
+            } else {
+                snapshot.hook_descriptor(key)?;
+            }
+        }
+        for key in &self.members.agent_views {
+            if replacement.is_some() {
+                snapshot.require_idle_view(key)?;
+            } else {
+                snapshot.view(key)?;
+            }
+        }
+        for key in &self.members.callbacks.actions {
+            if replacement.is_some() {
+                snapshot.require_idle_action(key)?;
+            } else {
+                snapshot.action(key)?;
+            }
+        }
+        for key in &self.members.callbacks.handlers {
+            if matches!(replacement, Some(ProcessReplacement::Reload(_))) {
+                snapshot.require_idle_event_handler(key)?;
+            } else {
+                // After loss a suspended binding may still observe its retired executor.
+                snapshot.event_handler_descriptor(key)?;
+            }
         }
         Ok(snapshot)
     }
@@ -239,7 +259,9 @@ impl ProcessInstallation {
     ) -> Result<u64> {
         // Defer Process cleanup and host State/Resource destructors until
         // after the work owner's locks are released. No lookup rights remain.
-        let _retained = self.preflight(registry, expected)?.into_retirement_guard();
+        let _retained = self
+            .preflight(registry, expected, None)?
+            .into_retirement_guard();
         let client = self.live_peer()?;
         let extension = self.declarations[0].definition.owner.as_str();
         work.with_idle_work(|| {
@@ -377,7 +399,7 @@ impl ProcessInstallation {
                 ))
             }
         }
-        self.preflight(registry, expected_revision)?;
+        self.preflight(registry, expected_revision, Some(&operation))?;
         let (pin, live, revised) = if let ProcessReplacement::Reload(changes) = operation {
             (
                 PackagePin::Reload(&self.revision),

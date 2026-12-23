@@ -213,13 +213,20 @@ pub(crate) fn descriptor_in<H: Hook + 'static>(
     Ok(entry_in(snapshot, key)?.descriptor.clone())
 }
 
-pub(crate) fn remove_in<H: Hook + 'static>(
-    snapshot: &mut HookSnapshot,
+pub(crate) fn require_idle_in<H: Hook + 'static>(
+    snapshot: &HookSnapshot,
     key: &HookKey<H>,
 ) -> Result<()> {
     let entry = entry_in(snapshot, key)?;
     drop(entry.implementation.get::<H>()?);
-    entry.implementation.require_idle()?;
+    entry.implementation.require_idle()
+}
+
+pub(crate) fn remove_in<H: Hook + 'static>(
+    snapshot: &mut HookSnapshot,
+    key: &HookKey<H>,
+) -> Result<()> {
+    require_idle_in(snapshot, key)?;
     snapshot.revision = next_revision(snapshot)?;
     snapshot.entries.remove(&entry_key(&key.descriptor));
     Ok(())

@@ -939,9 +939,12 @@ async fn live_reload_changes_only_approved_pins_and_keeps_recovery_separate(
     ));
     let weak = Arc::downgrade(&reader.get(&old.handlers[0])?);
     drop(reader);
+    // A known executor pin must win before even inspecting the launcher.
+    let mut unlaunchable = next.clone();
+    unlaunchable.processes[0] = "demo=/dev/null/aw-fixture".into();
     assert!(matches!(
         original
-            .reload(&mut registry, 1, &next, None, changes)
+            .reload(&mut registry, 1, &unlaunchable, None, changes)
             .await,
         Err(Error::Conflict("native definition still has live users"))
     ));

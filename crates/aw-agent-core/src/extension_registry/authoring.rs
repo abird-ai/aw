@@ -457,6 +457,12 @@ impl ExtensionRegistrySnapshot {
     pub fn action<A: Action>(&self, key: &ActionHandle<A>) -> Result<Arc<A>> {
         self.action_entry(key)?.implementation.get()
     }
+
+    /// Preflight only. Removal rechecks pins under the registry writer.
+    pub fn require_idle_action<A: Action>(&self, key: &ActionHandle<A>) -> Result<()> {
+        self.action_entry(key)?.implementation.require_idle()
+    }
+
     pub fn resource<T: Send + Sync + 'static>(&self, key: &ResourceHandle<T>) -> Result<Arc<T>> {
         self.version.value.authoring.resources.get(&key.0)
     }

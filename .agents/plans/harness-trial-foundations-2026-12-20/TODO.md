@@ -94,12 +94,50 @@ shared execution, Store or disclosure contracts for these trials.
   Select original Services before admission. Hold every admission gate,
   each distinct Runtime and one Store transaction through publication.
   Either Actor's work blocked reload and withdrawal after Agent drop.
+  `AgentProcess::replace(&mut self, …)` retains the full inventory across
+  generations, not the old executable keys, bindings or grants.
+- [x] [Pre-launch checks and exact restart](../../docs/SDK.md#restart-one-retired-abi-3-member-set).
+  Reject known Tool, Hook, View and Action pins before candidate execution.
+  Live reload also requires idle Handlers. After shared loss, drain the
+  original owners and restart only the exact offer without replay.
 - [ ] [Wider reload and withdrawal](../live-programmable-harness-2026-11-28/AUTHORING.md#reload-packaging-and-acceptance).
   Remote selection and semantic operation recovery need their own
   authorization. No automatic owner discovery or foreign compatibility claim.
 
 ## Tests and verification
 
+- [x] **Guard continuity.** Root dev shell, `-j 2 --offline --locked`.
+  `cargo test … -p aw-cli --lib --test jobs_list -- actor_owner::tests::process_maintenance
+  process_reload::` 3 passed. Dropped external Service and inventory handles.
+  A second-Actor reservation after restart blocked live reload and withdrawal
+  before launch; a first-Actor reservation after reload blocked withdrawal.
+  Release allowed explicit retry without callback replay. `harness_trials`
+  scored 2/2 with no replay; `cargo fmt --all -- --check` and scoped
+  `git diff --check` passed. `cargo clippy … -p aw-cli --lib --test jobs_list
+  -- -D warnings` passed on the combined candidate after flattening the
+  connection key cleanup guard.
+  Rebuilt `aw-cli --bin aw`. The Chrome command below initially timed out:
+  the fixture expected the unstaged row itself instead of its container.
+  Selecting the visible group's nested `calc.py` passed Git Review, pinned
+  report, summary receipt and cold Session recovery on the same binary.
+  `--native` passed repair, decline, stale edit and restart. Daily unchanged.
+- [x] **Shared loss and pre-launch checks.** Root dev shell, Cargo
+  `-j 2 --offline --locked`, disposable namespaces, Node 24.
+  `cargo test … -p aw-cli --test jobs_list process_reload::` 2 passed:
+  no candidate started while pinned, no replay after an unknown Action
+  outcome. `aw-extensions --features store-state,native-ui --test actions
+  --test agent_members -- --include-ignored --skip sandbox` 19 + 4 passed;
+  `aw-host --features process-handler-events,process-views,aw-extensions/store-state
+  --test process_handler -- --include-ignored` 9 passed. Core and Extensions
+  `--lib` 150 + 12 passed, account contention benchmark ignored.
+  No sandbox qualification.
+  `process_review` with the same host features passed `--reload`,
+  `--withdraw` and `--lose-reply` separately, each acknowledging the original
+  delivery at State sequence 1. Rebuilt `aw-cli --bin aw`; the Chrome
+  command below passed through cold recovery with the local fixture.
+  Daily build unchanged. Strict Clippy passed for Core, Extensions and CLI
+  (`--lib --test actions --test agent_members --test jobs_list -- -D warnings`),
+  as did `cargo fmt --all -- --check` and scoped `git diff --check`.
 - [x] **Shared package.** Root dev shell, Cargo `-j 2 --offline --locked`.
   `cargo test … -p aw-cli --lib --test jobs_list -- actor_owner::tests
   process_reload:: --include-ignored`: 34 Actor tests and the

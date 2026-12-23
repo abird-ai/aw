@@ -2398,9 +2398,11 @@ let fresh = original.restart(&mut registry, current, &options, next_epoch).await
 
 - `retired()?` checks this connection, not a name. Busy is not loss.
   Before restart, inspect uncertain effects, suspend each attached Handler
-  and release snapshots, bound Agents and implementation pins. A known
-  live Tool pin prevents candidate launch; publication checks again.
-  Other publication failures can still follow a candidate describe.
+  and release snapshots, bound Agents and implementation pins. Retained
+  Tool selections and Hook, Agent View or Action references (even weak
+  references) block candidate launch. Publication checks again. A suspended
+  Handler binding may still reference its retired executor; it cannot
+  follow the replacement.
 - Supply launch options pinned to the **same package revision**. Use
   `Some(newer_host_epoch)` with Tools and `None` otherwise. The fresh
   offer must match **all** original declarations, including schemas and
@@ -2471,8 +2473,9 @@ let next = installed.reload(&mut registry, expected, &configured, next_epoch, &c
   owners and parked continuations, including retained Tool selections,
   registry readers and implementation pins. A name or grant snapshot is
   **not** custody: keep the original binding until the work settles.
-  A conflict never schedules a retry. The candidate may already have run
-  `describe`; rejecting a candidate cannot undo external effects.
+  The same pre-launch checks as restart apply, **plus** live Handler
+  executor pins. A conflict never schedules a retry. Later failures can
+  still follow `describe`; rejection cannot undo external effects.
 - Pin a different package revision and list only changed Tool, Hook, View,
   Action or status implementation revisions. Every member must still match
   by owner, role, ID, interface, schemas and requested ports. Handler and
@@ -2488,7 +2491,7 @@ let next = installed.reload(&mut registry, expected, &configured, next_epoch, &c
 
 #### Fence a package used by one durable Actor
 
-For exclusive use, call `let guarded = owner.guard_process(installed);`
+For exclusive use, call `let mut guarded = owner.guard_process(installed);`
 **before admission**. Keep the [original Service](../../src/actor_owner/process.rs)
 through Agent teardown. Do not rebuild an idle Service from a Session ID.
 Use the same replacement and withdrawal steps as for a shared package.
@@ -2501,15 +2504,20 @@ Actors or Agent branches, and different live Store instances are rejected.
 
 ```rust,ignore
 let owners = aw::actor_owner::ProcessOwners::new(&[&first, &second])?;
-let guarded = owners.guard_process(installed);
+let mut guarded = owners.guard_process(installed);
 // Bind guarded.members() separately. Stop admission on both and drain as above.
-let next = guarded.replace(
+guarded.replace(
     &mut registry, expected, &configured, next_epoch,
     aw_extensions::ProcessReplacement::Reload(&changes),
 ).await?;
-let fresh = owners.guard_process(next); // Bind and authorize anew.
+// Bind and authorize the new guarded.members() explicitly.
 ```
 
+- `AgentProcess::replace` updates the installation **in place** for both
+  live reload and exact restart. The original Services still guard the next
+  replacement or withdrawal. No new assignment, Agent binding or grant.
+  `guarded.package_revision()` is the manifest label, not the registry
+  revision. Even a restart with the same label replaces the executable keys.
 - Check all owners before launch. Release the locks for `describe`, then
   hold every admission, each distinct Runtime and one immediate Store
   transaction through one registry update. Work arriving during `describe`
@@ -2525,14 +2533,18 @@ let fresh = owners.guard_process(next); // Bind and authorize anew.
   on the same backing layout can still block it after Job settlement.
 - The [integration test](../../tests/jobs_list/process_reload.rs) shares a
   Process Prompt gate across two Agents. It parks a native Bash result,
-  drops both Agents and drains the detached Jobs in either order. No
-  continuation reconstruction after owner loss or Process-wire Defer.
+  drops both Agents and drains the detached Jobs in either order. After
+  an uncertain sibling Action retires the peer, both a detached Job and
+  a weak Action reference independently block exact restart. Recovery
+  does not retry the Action. A new Job reservation on either original
+  Service still blocks maintenance after replacement. No continuation
+  reconstruction after owner loss or Process-wire Defer.
 
 ### Withdraw a configured live ABI 3 package
 
-Use the **exact** selection returned by installation, restart or reload and
-the expected **registry** revision. For durable Actors, keep the same
-[guarded selection](#fence-a-package-shared-by-durable-actors) for all users.
+Use the **current** installation and the expected **registry** revision.
+For durable Actors, keep the same [guarded selection](#fence-a-package-shared-by-durable-actors)
+for all users across replacements.
 Stop new admissions, explicitly suspend attached Handlers and release
 registry readers, Agents, Tool selections and implementation pins first.
 

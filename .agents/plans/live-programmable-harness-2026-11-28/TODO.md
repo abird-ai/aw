@@ -807,6 +807,10 @@ See [AUTHORING](AUTHORING.md).
 - [x] [Shared local package](../../docs/SDK.md#fence-a-package-shared-by-durable-actors):
   both original Services on one Store fenced reload and withdrawal in
   either drain order. A reservation during describe blocked publication.
+  Known native pins block candidate launch. After shared loss, a detached
+  Job and a weak Action pin each blocked exact restart without replay.
+  Guarded restart and reload now retain the original Services in place;
+  fresh reservations blocked maintenance of the successor.
   [Checks and limits](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification).
   No automatic discovery, remote operation keys or foreign compatibility.
 - [ ] Implement the established successor ABI/ctx contracts and existing ABI-2 compatibility in the original Process owner.

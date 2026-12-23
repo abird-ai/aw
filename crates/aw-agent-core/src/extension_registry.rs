@@ -747,6 +747,23 @@ impl ExtensionRegistrySnapshot {
         view::get_in(&self.version.value.views, &self.identity, handle)
     }
 
+    /// Preflight exact native pins without acquiring an executor. No reservation:
+    /// the exclusive update must repeat the check before publication.
+    pub fn require_idle_event_handler<H: Send + Sync + 'static>(
+        &self,
+        key: &EventHandlerKey<H>,
+    ) -> Result<()> {
+        event_handler::require_idle_in(&self.version.value.event_handlers, key)
+    }
+
+    pub fn require_idle_view<V: AsyncView>(&self, handle: &ViewHandle<V>) -> Result<()> {
+        view::require_idle_in(&self.version.value.views, &self.identity, handle)
+    }
+
+    pub fn require_idle_hook<H: Hook + 'static>(&self, key: &HookKey<H>) -> Result<()> {
+        hook_registry::require_idle_in(&self.version.value.hooks, key)
+    }
+
     /// Resolve a wire facet in this definition snapshot. The caller supplies
     /// an already-authorized resource; the snapshot grants no read authority.
     pub fn read_wire_view<R: Send + Sync + 'static>(

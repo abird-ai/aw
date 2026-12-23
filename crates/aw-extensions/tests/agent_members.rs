@@ -239,6 +239,15 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
         Err(Error::Conflict("Tool registration still has live bindings"))
     ));
     drop(agent);
+    // A projection can outlive the Agent and its Tool selection.
+    let view = root.snapshot()?.view(&old.agent_views[0])?;
+    assert!(matches!(
+        original
+            .restart(&mut root, 1, &unlaunchable, epoch(8))
+            .await,
+        Err(Error::Conflict("native definition still has live users"))
+    ));
+    drop(view);
     // A lost Process requires explicit inspection and recovery, not live withdrawal.
     assert!(matches!(
         original.withdraw(&mut root, 1),

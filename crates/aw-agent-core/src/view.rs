@@ -439,14 +439,22 @@ impl ViewRegistry {
     }
 }
 
-pub(crate) fn remove_in<V: AsyncView>(
-    snapshot: &mut ViewSnapshot,
+pub(crate) fn require_idle_in<V: AsyncView>(
+    snapshot: &ViewSnapshot,
     identity: &Arc<()>,
     handle: &ViewHandle<V>,
 ) -> Result<()> {
     let entry = entry_in(snapshot, identity, handle)?;
     drop(entry.implementation.get::<V>()?);
-    entry.implementation.require_idle()?;
+    entry.implementation.require_idle()
+}
+
+pub(crate) fn remove_in<V: AsyncView>(
+    snapshot: &mut ViewSnapshot,
+    identity: &Arc<()>,
+    handle: &ViewHandle<V>,
+) -> Result<()> {
+    require_idle_in(snapshot, identity, handle)?;
     snapshot.revision = next_revision(snapshot)?;
     snapshot.entries.remove(&handle.descriptor.name);
     Ok(())

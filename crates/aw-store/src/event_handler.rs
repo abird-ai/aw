@@ -1700,6 +1700,15 @@ mod tests {
             Err(Error::Conflict(_))
         ));
 
+        // An executable reader fences maintenance; a metadata reader can
+        // still verify the old publication during staging.
+        assert!(matches!(
+            registry.update("fixture", 2, |_| Ok(())),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(reader.descriptor(&key).unwrap(), definition);
+        drop(reader);
+
         // Replace the executable, not the product state or Store cursor.
         let prior = definition;
         let (revision, (ready, next, indexed)) = registry
@@ -1707,9 +1716,7 @@ mod tests {
                 edit.remove_event_type(&event)?;
                 edit.remove_event_handler(&key)?;
                 edit.remove_view(&view)?;
-                // Live readers still see the complete old publication.
                 event_reader.revalidate(&event)?;
-                reader.descriptor(&key)?;
                 let stage = edit.registration();
                 let version = aw_agent_core::ComponentVersion::new("fixture-v3", 1)?;
                 Ok((
@@ -1725,6 +1732,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(revision, 3);
+        let reader = registry.event_handlers().reader().unwrap();
         let view_reader = registry.views().reader().unwrap();
         assert!(view_reader.get(&view).is_err());
         assert!(reader.get(&key).is_err());

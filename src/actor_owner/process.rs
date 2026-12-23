@@ -13,7 +13,7 @@ use std::sync::{Arc, TryLockError};
 #[derive(Clone)]
 pub struct ProcessOwners(Arc<[Service]>);
 
-/// One installation assigned to all its original owners.
+/// One installation and its original owners across all replacement generations.
 pub struct AgentProcess {
     owners: ProcessOwners,
     installation: ProcessInstallation,
@@ -93,6 +93,11 @@ fn with_idle_services<T>(owners: &[Service], publish: impl FnOnce() -> Result<T>
 }
 
 impl AgentProcess {
+    /// Current package label, not the registry revision or a grant.
+    pub fn package_revision(&self) -> &str {
+        self.installation.package_revision()
+    }
+
     pub fn members(&self) -> &InstalledProcessMembers {
         self.installation.members()
     }
@@ -108,18 +113,19 @@ impl AgentProcess {
             .withdraw_with(registry, expected, &self.owners)
     }
 
-    /// Stop admission, suspend Handlers and drain pins as for the underlying
-    /// installation. A successful replacement is unbound; assign it explicitly
-    /// before resuming. Failure does not consume the original selection.
+    /// Replace in place, keeping every original work owner. Stop admission,
+    /// suspend Handlers and drain pins first. Failure leaves the selection
+    /// unchanged. On success bind and authorize the new members explicitly.
     pub async fn replace<'a>(
-        &self,
+        &mut self,
         registry: &mut ExtensionRegistry,
         expected_revision: u64,
         launch: impl Into<ProcessLaunch<'a>>,
         epoch: Option<NonZeroU64>,
         operation: ProcessReplacement<'_>,
-    ) -> Result<ProcessInstallation> {
-        self.installation
+    ) -> Result<()> {
+        self.installation = self
+            .installation
             .replace(
                 registry,
                 expected_revision,
@@ -128,6 +134,7 @@ impl AgentProcess {
                 operation,
                 &self.owners,
             )
-            .await
+            .await?;
+        Ok(())
     }
 }
