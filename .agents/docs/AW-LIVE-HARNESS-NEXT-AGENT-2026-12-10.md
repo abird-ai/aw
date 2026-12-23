@@ -1,33 +1,79 @@
-# AW — next-agent prompt, 20 December 2026
+# AW — next-agent prompt · UX first
 
 ```text
-Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
-Continue on existing main. Prioritize authorized daily coding blockers.
-The HP-6 shared local package check passed; see the foundations TODO for
-limits. Preserve local edits and the daily build. No commits or pushes.
+In /home/pvl/spaces/abird/src/aw, pause your main-plan work and take over
+session-workspace-ux on existing main. Finish and verify native and browser
+UX first. Only after UX acceptance resume the remaining plans in queue order.
+Read AGENTS.md, .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md,
+the opening of .agents/docs/CURRENT_HANDOFF.md and .agents/plans/TODO.md.
+Continue from .agents/plans/session-workspace-ux/TODO.md. Start with cold
+Git-subdirectory and concurrent-review coverage. Preserve both agents’ work
+and target/aw-daily/aw. Verify, update handoff notes, sign a local commit
+and report briefly after each meaningful phase. Continue in roadmap order.
 ```
 
-## Working context
+## UX takeover
+
+1. Read [plan conventions](../plans/README.md), the [UX design](../plans/session-workspace-ux/README.md)
+   and [Across machines](../plans/session-workspace-ux/MACHINES.md). Include
+   untracked files in your assessment. The separate `.agents/plans/ux/`
+   subtree is off limits. Scope Git checks with:
+   `-- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'`.
+2. Keep the verified Command Center paths working on both surfaces. Filtering
+   results, changing the Workspace **On** view and choosing where to run are
+   different operations. Inspection must not move the writer, pins or PTY.
+   Keep same-name targets, unavailable peers and exact draft return covered.
+3. Continue through the remaining [UX journeys and gates](../plans/session-workspace-ux/TODO.md#tests-and-verification).
+   Record results and gaps there. Get owner review. If blocked, finish other
+   authorized UX work and ask rather than skipping gates or changing plans.
+
+## Working rules for both stages
+
+- Check [native Workspace](WORKSPACE.md#native-surfaces), [browser navigation](BROWSER-WORKSPACE.md#workspace-navigation)
+  and the affected owner protocols against live source. The [UX TODO](../plans/session-workspace-ux/TODO.md)
+  maps existing work and tests. Do not rebuild the shell or treat the latest
+  browser draft checks as full acceptance.
+- Follow [Build status](BUILD-STATUS.md#validate-the-current-candidate). Rebuild
+  embedded `web/dist` before the Rust binary for frontend changes. Exercise the
+  actual full build with the [Chrome fixture](BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
+  and native PTY as applicable. Isolate runtime fixtures in disposable workdirs
+  with synthetic HOME/XDG and Git settings, no personal state or credentials.
+  Never use the checkout or its parent as a fixture or cleanup target.
 
 ```text
-Work in /home/pvl/spaces/abird/src/aw. Current changes are uncommitted.
-Using AW instead of Codex on our own work remains the first priority.
+Change related in-tree APIs together; temporary breakage during a sweep is OK.
+Maintain the usable build. Repair affected callers, tests and docs together;
+run combined gates per sweep, not per helper. Recheck the affected coding path
+when shared behavior changes. Record commands, results and gaps in the owning
+TODO. Use plain Cargo in the root dev shell, normal target, one writer.
 
-Read AGENTS.md, the opening of .agents/docs/CURRENT_HANDOFF.md and
-.agents/plans/harness2-parity-2026-12-20/{TODO,README}.md.
-See .agents/plans/harness-trial-foundations-2026-12-20/{TODO,PARITY}.md. Check live source; preserve all local edits
-and untracked plans. Do not inspect or edit the reserved UX lane. For Git
-checks append: -- . ':(exclude).agents/plans/ux' ':(exclude).agents/plans/ux/**'
+Keep authority, CAS/writer fences, intent before effects, v54 delivery, paid
+results, unknown/no-replay, disclosure and isolation intact. No new grants,
+schema/protocol changes, §10.4 continuation, 017 mount/config-v13, credentials,
+live providers, spend, generated code, activation, downstream edits, subagents,
+branches/worktrees, pushes, publication, deployment or external policy changes
+without explicit authorization. Keep blocked profiles open; continue unblocked work. Do not
+rearm the general loop. For long jobs use a terminal wake and 20-minute
+progress checks. Inspect actual output and exit status.
+```
+
+## Parked main-plan context — after UX acceptance only
+
+```text
+Use .agents/plans/TODO.md for order. These notes preserve prior progress.
+For the trial work read .agents/plans/harness2-parity-2026-12-20/{TODO,README}.md
+and .agents/plans/harness-trial-foundations-2026-12-20/{TODO,PARITY}.md.
 
 A1 — Preserve target/aw-daily/aw. See .agents/docs/BROWSER-WORKSPACE.md
-"Use AW for daily coding". The combined Chrome repair passed with a local
-provider fixture on the rebuilt target/debug/aw after shared package work.
+"Use AW for daily coding". Combined Chrome repair, Git Review, pinned
+report, summary receipt and cold recovery passed with a local fixture on
+the rebuilt target/debug/aw after updating the unstaged row test selector.
 An earlier timeout before Steer remains unexplained. HTTP, attached native
 and VS Code approval passed on the original A1 build. Repeat
 python3 -B examples/sdk-client/test_web_approval.py --aw "$AW_BIN" --chrome
 "$(command -v google-chrome)" on the newly built binary after shared changes.
-A fixture is not adoption. Prioritize any blocker on an authorized real task
-and follow-up; proceed offline while that awaits the user. No UX redesign.
+A fixture is not adoption. Real use and follow-up still need the user’s
+chosen task and provider.
 
 A2 — The offline fixed-host example passed with default and durable-only
 features. Keep cargo run -j 2 --offline --locked -p aw-cli --example
@@ -73,23 +119,12 @@ Services before admission. SessionStore::with_settled_agents checks them
 in one immediate transaction, never across async describe. Both orders
 passed in tests/jobs_list/process_reload.rs: either detached Bash Job,
 late reservation or retained worker blocked publication without replay.
-Keep the complete host-selected inventory. Never reconstruct a controller
-or nest single-owner checks. Exact restart after loss stays separate.
+Check known Hook, View and Action pins before launch, plus Handler pins
+on live reload. After loss a detached Job and a weak Action pin each
+blocked exact restart. AgentProcess::replace now updates the installation
+in place. The same Services guard every generation; bind and authorize
+fresh members explicitly. Never reconstruct a controller or nest single-owner
+checks.
 No automatic discovery, remote maintenance, durable operation recovery,
 packaging or foreign compatibility claim.
-
-Change related in-tree APIs together; temporary breakage during a sweep is OK.
-Maintain the usable build. Repair affected callers, tests and docs together;
-run combined gates per sweep, not per helper. Recheck the affected coding path
-when shared behavior changes. Record commands, results and gaps in the owning
-TODO. Use plain Cargo in the root dev shell, normal target, one writer.
-
-Keep authority, CAS/writer fences, intent before effects, v54 delivery, paid
-results, unknown/no-replay, disclosure and isolation intact. No new grants,
-schema/protocol changes, §10.4 continuation, 017 mount/config-v13, credentials,
-live providers, spend, generated code, activation, downstream edits, subagents,
-branches/worktrees, commits, pushes, publication or deployment without separate
-authorization. Keep blocked profiles open; continue unblocked work. Do not
-rearm the general loop. For long jobs use a terminal wake and 20-minute
-progress checks. Inspect actual output and exit status.
 ```

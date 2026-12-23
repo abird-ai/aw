@@ -1,8 +1,12 @@
 # AW live programmable harness — comprehensive takeover, 10 December 2026
 
 **Project:** p/abird/aw · **Authoring:** dotlink---l5 ONLY · **Checkout:** /home/pvl/spaces/abird/src/aw, existing main.
-**Current transfer — 20 December 2026:** [Make AW the daily coding tool first](CURRENT_HANDOFF.md).
-The [local build](BROWSER-WORKSPACE.md#use-aw-for-daily-coding) passed the offline repair. A2 and [offline Batch B](SDK.md#run-offline-invoice-trials) passed; [provider contracts](../plans/provider-contracts-2026-12-20/TODO.md) and Pi host integration continue alongside daily use and UX work. Use the [copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
+**Current transfer:** [Finish the session workspace UX first](CURRENT_HANDOFF.md).
+The main-plans agent takes over [native and browser UX](../plans/session-workspace-ux/TODO.md)
+before resuming the [remaining plans](../plans/TODO.md). Use the
+[copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
+
+**Parked checkpoint:** The [local build](BROWSER-WORKSPACE.md#use-aw-for-daily-coding) passed the offline repair. A2 and [offline Batch B](SDK.md#run-offline-invoice-trials) passed; [provider contracts](../plans/provider-contracts-2026-12-20/TODO.md) and Pi host integration remain open.
 [DL-200 §10.3](#103-following-priority--dl-200-r6) is locally qualified (43/43).
 The takeover order and parity estimates below are historical. Use the
 [Codex / Pi reassessment](../plans/harness-trial-foundations-2026-12-20/PARITY.md)

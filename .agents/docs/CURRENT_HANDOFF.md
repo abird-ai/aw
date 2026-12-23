@@ -1,23 +1,53 @@
 # Current handoff — AW programmable harness
 
-## Resume here — replace Codex for our daily coding first
+## Resume here — finish the session workspace UX first
 
-**[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [Codex / Pi deep dive](../plans/harness-trial-foundations-2026-12-20/PARITY.md)
+**[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
-1. **[A1 local build ready](BROWSER-WORKSPACE.md#use-aw-for-daily-coding).**
+The agent who was working on the main plans now takes over the UX. Pause
+independent provider, harness, Pi, release and shared-runtime work. Fix a
+shared blocker only as needed for the UX. This supersedes earlier instructions
+to work alongside UX or leave this implementation to a separate agent.
+
+- **Continue on `main`.** Work through meaningful batches. Update the owning
+  TODO, verify and sign each phase. Report progress, then continue in order.
+  Pushes, deployments and external policy changes require explicit approval.
+  Preserve routing, provider and HP-6 work, `target/aw-daily/aw` and local edits.
+  The separate `.agents/plans/ux/` subtree remains off limits.
+- **Checkpoint.** Command Center can filter by machine and inspect an exact
+  authorized branch on both surfaces. Esc can return to the invoking draft.
+  Keep [Filter, On and explicit execution](../plans/session-workspace-ux/MACHINES.md#three-controls-that-must-not-be-confused)
+  distinct. See the [executed checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
+  before extending [native](WORKSPACE.md#native-surfaces) or
+  [browser](BROWSER-WORKSPACE.md#workspace-navigation) behavior.
+- **Next.** Finish cold Git-subdirectory and concurrent-review
+  coverage. Use the full `target/debug/aw` rebuilt after frontend changes.
+  Fixture results are not visual acceptance or remote control qualification.
+- **Before switching back**, reconcile the [UX gates](../plans/session-workspace-ux/TODO.md#tests-and-verification)
+  against actual results, including native PTY, rendered browser, responsive
+  layouts and owner review. Keep unqualified effects disabled. If a required
+  gate needs access or a decision, finish unblocked UX work and ask the owner;
+  do not silently declare completion or resume unrelated plans.
+
+## Main plans — resume only after UX acceptance
+
+Resume from the [active queue](../plans/TODO.md) and each owning TODO.
+These checkpoints preserve context for [Codex / Pi work](../plans/harness-trial-foundations-2026-12-20/PARITY.md).
+
+- **[A1 local build ready](BROWSER-WORKSPACE.md#use-aw-for-daily-coding).**
    Keep `target/aw-daily/aw` available. The combined Chrome repair passed
    with a local provider fixture. [Checks and limits](../plans/harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification).
    Real use and follow-up with the chosen provider are open.
-2. **[A2 local trial profile passed](SDK.md#compare-two-native-revisions-without-activating-either).**
+- **[A2 local trial profile passed](SDK.md#compare-two-native-revisions-without-activating-either).**
    `cargo run -j 2 --offline --locked -p aw-cli --example harness_trials`.
    Keep this fixed-host path usable without an editor. Read-only recovery,
-   not live continuation. Fix daily-use blockers first.
-3. **[B offline H1–H5 passed](../plans/harness2-parity-2026-12-20/TODO.md).**
+   not live continuation.
+- **[B offline H1–H5 passed](../plans/harness2-parity-2026-12-20/TODO.md).**
    [Run the invoice example](SDK.md#run-offline-invoice-trials) with
    `--harness2`. Installed native components, local decisions and provisional
    paired scores only. Cold observation retains controller references in
    process; no replay, live continuation or activation.
-4. **[Provider contracts](../plans/provider-contracts-2026-12-20/TODO.md).**
+- **[Provider contracts](../plans/provider-contracts-2026-12-20/TODO.md).**
    [Scoped model settings](SDK.md#resolve-a-session-model-policy), local HTTP
    contracts, portable dialects, typed options, OpenRouter
    observations, scoped prices, [metering](SDK.md#meter-http-attempts)
@@ -25,7 +55,7 @@
    Profile defaults, local CLI and native menus; standalone Responses requires
    an SDK owner journal. [Per-request controls](SDK.md#override-one-request)
    apply to one live Turn only. No durable private state.
-5. **[Pi and the wider plans](../plans/harness-trial-foundations-2026-12-20/PARITY.md#delivery-order).**
+- **[Pi and the wider plans](../plans/harness-trial-foundations-2026-12-20/PARITY.md#delivery-order).**
    The [installed TypeScript review package](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
    passed on the real host, including reply loss after State commit.
    [Native live reload](SDK.md#reload-a-configured-live-abi-3-package)
@@ -35,7 +65,11 @@
    preserved State and the pending receipt across explicit reinstall
    without replay. [Shared local package](SDK.md#fence-a-package-shared-by-durable-actors):
    two original Actors on one Store blocked reload and withdrawal in both
-   drain orders, even without registry pins. Rechecked after candidate describe.
+   drain orders, even without registry pins. Known callback pins block
+   launch; publication rechecks after describe. [Exact restart](SDK.md#restart-one-retired-abi-3-member-set)
+   after shared loss required Job settlement and release of a weak Action
+   reference. The uncertain Action was not replayed. Guarded replacement
+   now keeps the original Services across generations without rebinding.
    [Chrome coding and recovery](../plans/harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)
    passed on the rebuilt debug binary.
    [HP-6 limits](../plans/harness-trial-foundations-2026-12-20/TODO.md#pi-host-integration):
@@ -48,9 +82,8 @@ and verify before handoff. Never weaken authority, disclosure or recovery.
 Record results in the owning TODO. Local checks are not user adoption,
 a quality comparison or permission to activate a candidate.
 
-This order supersedes older next-work instructions. Preserve local routing
-work and the reserved UX lane. §10.4, automatic promotion, 017 mount/config-v13,
-external effects and publication remain separately gated.
+§10.4, automatic promotion, 017 mount/config-v13, external effects and
+publication remain separately gated. The checkpoints below are historical.
 
 ## Prior checkpoint — DL-200 R6, 19 December 2026 (L5)
 

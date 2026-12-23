@@ -1,0 +1,253 @@
+# Session workspace UX
+
+Base: `00747a71661ca34af8ae991746b2d650352893a6`
+
+[Design](README.md) · [Files and Git](FILES.md) · [Agents and Activity](ACTIVITY.md)
+· [Across machines](MACHINES.md)
+
+## Committed
+
+### `662259db` — Native and browser Session workspace
+
+- [Native](../../docs/WORKSPACE.md#native-surfaces): browse-first `aw w`,
+  Sessions, Command Center (including Automations and Machines), Overview,
+  Activity, pinned views and Code review. Start in `src/workspace/ui/`.
+- [Browser](../../docs/BROWSER-WORKSPACE.md#workspace-navigation): searchable
+  session and delegation tree, Command Center List/Board, Watch, Automations,
+  Machines, read-only inspection and return, Files/Git and Review. Overview
+  includes named dashboards, checklist layouts and separately reviewed model
+  summaries. Family Activity follows recorded delegation; current tools are
+  live, but a saved run is not proof of a live Job or dependency.
+- [Browser branch drafts](../../docs/BROWSER-WORKSPACE.md#read-only-agent-tabs)
+  in `web/src/{main.jsx,branch-drafts.js,command-center.jsx,workspace-explorer.jsx}`.
+  Resume/New Agent preserves text, selection, scroll and files or answer schema
+  for saved private branches after owner confirmation. Up to 16 inactive drafts
+  in tab memory only. Native keeps four inactive saved-branch editors in the
+  running Workspace, keyed by Store, actor, Session and branch. No shared
+  prompt publication or draft persistence. See `src/workspace/ui/drafts.rs`.
+- [Find a Session across machines](MACHINES.md#find-a-session-not-a-server):
+  browser Command Center → Sessions → Filter; native `Ctrl+K C`, `m`.
+  One explicit Agents reader, recent branches only, with separate unavailable
+  and empty states. Inspect opens an exact source pin; Esc can return to the
+  invoking draft. No writer, execution, **On** or terminal selection.
+- Native **Start here** opens only the unsent draft at the current local
+  launch binding. Neither browser nor native can propose an arbitrary
+  worktree or machine. A saved child run isn't proof of live work.
+
+## Uncommitted
+
+**Active · UX first.** [Handoff](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
+The checklist describes whole journeys. An open item can have working parts;
+check the live tree before implementing. Keep the product usable at each step.
+
+**Still open:** broader file attribution (native, batch and lost history),
+authorized Job/wait and family evidence, cross-host membership and the
+end-to-end checks below. The browser
+foreground snapshot is not a Job reader. Local file Activity needs the
+standalone owner, not a paired Agent browser. Review missing owner contracts
+before enabling any F action. Obtain visual and workflow acceptance on both
+surfaces before resuming the main queue.
+
+### A · Open a directory without starting a conversation
+
+- [ ] Preserve quiet `aw`; expose Files and Git in the empty state. Open
+  `aw w` directly on All files when appropriate. Respect explicit run/resume
+  and saved-layout choices. Keep optional browser entry owner-admitted.
+- [ ] Audit startup and first-send boundaries in `src/main_full.rs`,
+  `src/workspace/owner.rs` and `src/web.rs`. Defer mandatory onboarding and
+  execution-only work on browse entry. Reuse the unsaved Host, scoped readers
+  and exclusive Store; neither initialize absent history for browsing nor
+  downgrade authorization to make the first screen work.
+- [ ] Lazy launch-directory tree, search, source, status, worktrees, comparison,
+  pins and independent root selection. Add **Start here** with explicit
+  destination and unsent draft; protect failed setup, cancellation and resume.
+  Offer **Ask about…** only with a reviewed, authorized disclosure path.
+- [ ] Ship this as a useful browse-only workflow before requiring any Agent
+  observation or new remote execution capability.
+
+### B · Compose one workspace
+
+- [ ] Use `crates/aw-workspace/src/layout.rs` and current native `Ui`,
+  palette, surface and browser owners. Map Conversation / Files / Activity,
+  Session library, family tree, Now and Review onto existing views. Preserve
+  Files/Git independence, shortcuts, terminal custody and old layout behavior.
+- [ ] Define shared target, scope, availability and action semantics for
+  existing view types. Separate Open / Peek / Pin / Follow / Act; restore
+  focus, filters, selection and scroll on Back. Keep current Agent and
+  one labelled composer independent of inspection.
+- [ ] Scope family summaries, delegated-child views and per-target drafts.
+  Expose current authorized activation, input, interrupt and cancellation
+  paths. Distinguish a missing capability from a busy or uncertain owner.
+- [ ] Integrate scoped object search and contextual commands with keyboard,
+  pointer, touch, responsive folding and accessibility. No alternate palette,
+  second view runtime or new persistence format for presentation alone.
+
+### C · Make the working set reviewable
+
+- [ ] Project typed file accesses/effects from existing Agent, tool and source
+  owners. Join exact place, version, Agent, turn and call; bound history,
+  handle batch operations and make observation gaps explicit.
+- [ ] Add **Working in…** for existing and proposed named Agent sources.
+  Distinguish additional execution bindings from human places and context
+  attachments. Follow the active owner contract; no common-ancestor grants.
+- [ ] Build Changed / Touched / All files and independent Git inventory.
+  Handle overlapping roots, multiple repositories/worktrees, ordinary and
+  temporary folders, held pins, authorized external leaves and revocation.
+- [ ] Extend `aw-git` with bounded, read-only commit tree/blob browsing through
+  the same Git boundary. Preserve exact working tree/index bases, compare and
+  immutable Review; no checkout as a side effect of branch navigation.
+- [ ] Deliver Source / Changes / Activity with evidence-backed edit comparisons,
+  retained-version policy and links back to tool calls. Distinguish attributable,
+  pre-existing, mixed, external, reverted and unknown edits. No guessed diffs.
+
+### D · Explain live work
+
+- [ ] Project actual jobs, graph nodes, processes, invocations, waits,
+  schedules, watches, Events and Agent inputs from their existing owners.
+  Keep stable cross-links, separate clocks/cursors, bounded log reads,
+  redaction and partial states. No acknowledgment on inspection.
+- [ ] Implement prioritized Now line, expandable dependency summary,
+  Activity Now / History, timing, details, output and supported action flows.
+  Route process input, Agent input, cancellation and approvals independently.
+- [ ] Implement **When … → …** inspection and authorized creation/management
+  where supported. Distinguish source settlement, recurrence, subscription,
+  pending delivery, accepted input, execution and final settlement.
+
+### E · Make multiple machines feel like one workspace
+
+- [ ] Start with the existing protected readers in `src/awnet/`,
+  `src/workspace/remote.rs` and browser surfaces. Unify discovery, direct
+  remote browse before chat, authorized Session library, exact family links
+  and participation sheet. Keep unsupported remote data visibly incomplete.
+- [ ] Separate library filters, Workspace **On** followers, pinned objects
+  and proposed execution placement. Add machine-aware drill-down and
+  cross-host Files/Git inventory with bounded independent source loading.
+- [ ] Resolve hosted, peer and virtual Fleet bindings through `aw-store`
+  resources. Add an admitted aggregate read path before enabling the Fleet
+  Workspace entry currently refused by the CLI. Support differing paths,
+  unbound members, member revisions, same-name collisions and per-source loss.
+- [ ] Integrate machine-specific Job summaries and Agent control only through
+  verified owner adapters. Show limited capabilities explicitly. Exercise
+  source replacement, withdrawal, partition, late replies and reconciliation
+  without a second writer, hidden migration, inferred success or effect replay.
+
+### F · Complete effectful workflows behind their own gates
+
+- [ ] Review with the relevant owner before adding any missing authority,
+  remote command, storage, layout or wire contract. Preserve established
+  CAS/writer epochs, journaling, disclosure, recovery and feature cuts.
+  No schema, JSONL, public API or protocol change is authorized by this plan.
+- [ ] Qualify checkout switching and new-worktree actions separately from
+  branch browsing. Require exact admission and explicit intent. Do not reuse
+  managed child checkout machinery as an unrestricted human mutation API.
+- [ ] Qualify remote child messaging, live controls, multi-target stop and
+  continue-elsewhere independently from remote read access. Require explicit
+  origin and authorized context transfer. Distinguish source availability
+  from permission to execute or disclose.
+- [ ] Qualify Fleet placement, per-member runs and result inspection with
+  pinned membership/bindings and explicit policy. No inferred fan-out,
+  cross-store wake, merged filesystem, automatic synchronization or rollback.
+- [ ] Keep unavailable workflows disabled with explanations until qualified.
+  Record missing owner capabilities as open work, not a pass for read-only UI.
+  Update owning CLI, Workspace, Git, browser and runtime docs with actual
+  supported behavior and limitations when implementation lands.
+
+## Tests and verification
+
+- [x] Plan-only `python3 -B` Markdown check: relative links and anchors,
+  headings, fences and trailing whitespace passed on the uncommitted design.
+  No application changes, builds or runtime qualification.
+
+- [x] Initial browser draft slice, before the combined checkpoint: `node --test tests/web*.test.mjs`
+  passed (236). Rebuilt `web/dist` and `target/debug/aw`. The isolated
+  [Chrome coding fixture](../../docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
+  passed against that binary with a loopback provider, including New Agent,
+  Inspect, both Resumes and backward selection. Additional isolated Chromium
+  checks passed at 390 px and for rejected switches and external writer changes.
+  No live provider, installation or deployment.
+
+**Combined checkpoint · `662259db`** (root dev shell, Linux,
+synthetic HOME/XDG, isolated Git and loopback fixtures):
+
+- Passed `bash scripts/bootstrap.sh` (disposable npm install), `cargo fmt
+  --all -- --check`, `python3 -B tests/release_output.test.py` (8),
+  `node --test tests/web*.test.mjs` (237). Rebuilt `web/dist` via
+  `npm --prefix web run build` (identical output in a clean build) before
+  `cargo build -j 2 --offline --locked -p aw-cli --bin aw`.
+- `cargo test -j 2 --offline --locked --workspace --no-fail-fast -q`
+  ran before final presentation and draft changes. Four targets couldn't
+  execute in the isolated runner: debug/examples and rustdoc's temp
+  executables weren't mounted. With read-only mounts, `cargo test -p
+  aw-context-example --example recent_pinned` and `cargo test --workspace
+  --doc` passed. No remaining test failures from that sweep; not a clean
+  single-run gate on the final tree. Later full reruns lacked a verified
+  exit; repeated the changed CLI suites below.
+- Passed `cargo clippy -p aw-cli --lib --test jobs_list -- -D warnings`
+  and `cargo check -p aw-cli --bin aw --no-default-features` alone and
+  with `--features minimal`, `workspace` or `web` (feature-cut warnings).
+  Final `cargo test -j 2 --offline --locked -p aw-cli --lib --bin aw
+  --no-fail-fast -q` passed (285 + 493, four ignored), including
+  duplicate machine names, unavailable listing, draft isolation, exact return
+  and narrow layouts. `AW_TEST_BINARY=… python3 -B tests/native_tui_pty.py`
+  passed (13) against rebuilt `target/debug/aw`. Daily build untouched.
+- Same full binary: `python3 -B examples/sdk-client/test_web_approval.py
+  --aw "$AW_BIN" --chrome "$CHROME"` passed paired repair, approvals,
+  Steer/Queue, Stop, Git Review, draft switches and cold recovery. Fresh
+  standalone owner passed browse/setup cancel, one first send without
+  implicit file context, pin, exact read/write calls, staged + unstaged,
+  external edit, restored preimage and no stale attribution after rename.
+- Same full binary: `examples/sdk-client/test_remote_workspace.py --aw
+  "$AW_BIN" --agents` passed separately with `--agent-native` and
+  `--agent-chrome "$CHROME" --agent-expiry`. Two AwNodes, filtered Inspect,
+  peer loss/recovery, source replacement, native revoke, delayed Chrome
+  reply past expiry. Native verified 105×32 and 80×24, exact file pin,
+  shell PID and two independent fork carets; Chrome verified 390 px touch
+  and backward selection after Esc. Separate `--native` and `--chrome`
+  same-path Files/Git runs passed earlier in the sweep.
+- **Next:** finish the cold Git-subdirectory and broader
+  concurrent-review cases below. Get owner review on both surfaces;
+  no live Job/Fleet, remote control, deployment or UX acceptance claim.
+
+The full journeys below remain open. Reuse existing fixtures for combined
+changes, not a new test framework or a gate per helper. Record executed
+commands, results and revision here.
+
+- [ ] **Cold open → first message.** Real native PTY and rendered browser,
+  clean profile, no provider and no previous conversation. Browse a plain
+  folder and a dirty Git subdirectory, open source, worktrees and a comparison.
+  Quit once: no Agent/turn rows, provider calls, shell or checkout mutation.
+  Repeat, cancel setup, then send via a fixture provider: one admitted
+  conversation, intended binding, no implicit attachments, pins intact.
+- [ ] **Review under concurrent edits.** Two repositories, linked worktree,
+  plain tree and temporary file. Exercise staged + unstaged, existing dirt,
+  attributable write, concurrent external edit, rename/revert/delete and
+  missing history. Compare exact versions and Git inventory; confirm no
+  sibling access, attribution by shell text or automatic context inclusion.
+- [ ] **Follow the cause.** Parent, child, grandchild, independent drafts,
+  busy/read-only and controllable cases. From Now inspect process output,
+  originating turn and changed file; return, steer or interrupt the intended
+  turn. Verify no stdin/Agent confusion, accidental ACK or parent retarget.
+  Include alarm without wake, delivered wake, held input and unknown result.
+- [ ] **Across hosts.** Extend the existing two-AwNode
+  `examples/sdk-client/test_remote_workspace.py` native and Chrome journeys.
+  Exercise authorized listing and same-path pins, exact refresh, stale reply,
+  denial and expiry while local draft, file and PTY survive. Check filter vs
+  lens vs destination. A read test is not remote control qualification.
+- [ ] **Cross-host Workspace.** With multiple actual admitted endpoints, test
+  one Agent using a remote tool vs a linked remote child, different roots,
+  unbound/changed membership,
+  partial failure and lost reply. Check member-specific results, no duplicate
+  child or automatic resubmission. Require separate execution evidence for
+  each newly enabled effect; leave external-host gates open if unavailable.
+- [ ] **Presentation acceptance.** Walk the same scenario in wide, 105×32,
+  80×24 and narrow browser views. Verify keyboard-only, pointer/touch,
+  readable focus, no-colour states, no jumping under updates, pinned split
+  and terminal resize. Confirm slow peer or large tree doesn't block local
+  input. Review visual quality with the owner on both surfaces.
+- [ ] **Combined product gate.** Follow [Build status](../../docs/BUILD-STATUS.md)
+  in the root dev shell: `bash scripts/bootstrap.sh`, `cargo fmt --all -- --check`,
+  `python3 tests/release_output.test.py`, `cargo test --workspace --locked`
+  and the documented Node suite plus affected Workspace/docking tests.
+  Reuse `tests/native_tui_pty.py` with the actual full binary. Verify affected
+  feature cuts separately. Builds, real execution and visual acceptance
+  are distinct; no live provider, release or deployment implied.
