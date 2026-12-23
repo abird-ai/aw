@@ -5,8 +5,16 @@
 **[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
 The owner directed the roadmap to continue from the supported native and
-browser workflows through `af5ced43`. Start with [provider request coverage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-This is a sequencing decision, not final UX acceptance.
+browser workflows through `af5ced43`. This is a sequencing decision, not
+final UX acceptance.
+
+- **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
+  is available in the SDK and CLI. No implied discovery or model grant.
+  [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
+  qualify further controls and media by exact codec, custody and cost.
+  Production journals, settlement across restarts and live trials have
+  separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
+  get the owner's task, provider and spend authorization first.
 
 - **Continue on `main`.** Work through meaningful batches. Update the owning
   TODO, verify and sign each phase. Report progress, then continue in order.

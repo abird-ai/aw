@@ -104,7 +104,9 @@ See [multi-instance configuration](../../examples/config.toml) and the
   fresh history or choose thinking off explicitly. Never synthesize reasoning.
 - OpenRouter Chat: `reasoning.mode` = `enabled`, `disabled`, `effort`
   (value `low|medium|high|xhigh`) or `max_tokens` (positive budget below
-  any configured output limit). Non-OAuth Responses: `verbosity` =
+  any configured output limit). With [snapshot admission](../../.agents/docs/SDK.md#require-a-model-snapshot),
+  the budget must also be below known output and context limits, even
+  without `max_tokens`. No limit is synthesized. Non-OAuth Responses: `verbosity` =
   `low|medium|high`, independent of the final schema. Wire support is
   not evidence that a particular model accepts a setting.
 - Messages: `options = { type = "anthropic", budget_tokens = 2048 }`

@@ -25,6 +25,16 @@ pub enum RouterReasoning {
     MaxTokens(u32),
 }
 
+impl RouterReasoning {
+    /// Leave room for the answer without inventing a request limit.
+    pub(crate) fn budget_fits(self, limit: Option<u64>) -> bool {
+        match self {
+            Self::MaxTokens(n) => n > 0 && limit.is_none_or(|max| u64::from(n) < max),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verbosity {
@@ -378,20 +388,18 @@ impl Profile {
             Some(GenerationOptions::Openrouter { reasoning })
                 if dialect == Dialect::Openrouter && protocol == Protocol::Chat =>
             {
-                match reasoning {
-                    RouterReasoning::MaxTokens(n)
-                        if n == 0 || controls.max_tokens.is_some_and(|max| n >= max) =>
-                    {
-                        return Err(Error::Config(
-                            "reasoning budget must be positive and below max_tokens".into(),
-                        ));
-                    }
-                    RouterReasoning::Effort(ReasoningEffort::Instant | ReasoningEffort::Max) => {
-                        return Err(Error::Config(
-                            "use disabled or a supported OpenRouter reasoning effort".into(),
-                        ));
-                    }
-                    _ => {}
+                if !reasoning.budget_fits(max_tokens.map(u64::from)) {
+                    return Err(Error::Config(
+                        "reasoning budget must be positive and below max_tokens".into(),
+                    ));
+                }
+                if matches!(
+                    reasoning,
+                    RouterReasoning::Effort(ReasoningEffort::Instant | ReasoningEffort::Max)
+                ) {
+                    return Err(Error::Config(
+                        "use disabled or a supported OpenRouter reasoning effort".into(),
+                    ));
                 }
                 thinking = Some(reasoning != RouterReasoning::Disabled);
             }

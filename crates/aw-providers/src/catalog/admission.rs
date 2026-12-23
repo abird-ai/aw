@@ -2,8 +2,9 @@
 use super::{fresh_at, now, Cache, CredentialCheck, ModelInfo};
 use crate::{
     config::{
-        destination_fingerprint, Capabilities, CatalogRoute, DiscoveryMode, ModelContract, Profile,
-        RequestOptions, TokenField,
+        destination_fingerprint, Capabilities, CatalogRoute, DiscoveryMode,
+        GenerationOptions::Openrouter, ModelContract, Profile, RequestOptions, RouterReasoning,
+        TokenField,
     },
     Error, Result,
 };
@@ -105,17 +106,24 @@ impl ModelInfo {
         if let Some(reasoning) = &self.facets.reasoning {
             reasoning.check_request(contract)?;
         }
-        if let Some(max) = contract.max_tokens {
-            if self
-                .output_tokens
-                .is_some_and(|limit| u64::from(max) > limit)
-                || contract
-                    .capabilities
-                    .context_tokens
-                    .is_some_and(|limit| max > limit)
-            {
+        let capacity = self
+            .output_tokens
+            .into_iter()
+            .chain(contract.capabilities.context_tokens.map(u64::from))
+            .min();
+        if contract
+            .max_tokens
+            .zip(capacity)
+            .is_some_and(|(n, limit)| u64::from(n) > limit)
+        {
+            return Err(Error::Unavailable(
+                "max_tokens exceeds selected model capacity",
+            ));
+        }
+        if let Some(Openrouter { reasoning }) = contract.options {
+            if !reasoning.budget_fits(capacity) {
                 return Err(Error::Unavailable(
-                    "max_tokens exceeds selected model capacity",
+                    "reasoning budget leaves no room for an answer",
                 ));
             }
         }
@@ -125,7 +133,6 @@ impl ModelInfo {
 
 impl super::ReasoningInfo {
     fn check_request(&self, contract: ModelContract) -> Result<()> {
-        use crate::config::{GenerationOptions::Openrouter, RouterReasoning};
         let mandatory = self.mandatory == Some(true);
         if mandatory && contract.thinking == Some(false) {
             return Err(Error::Unavailable("selected model requires reasoning"));

@@ -68,7 +68,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   SDK (`eba81687`) and [full CLI](../../docs/CLI.md#model-policy-and-discovery-scopes)
   (`d2d5ceca`) can require a fresh discovery row for one memory-only Turn.
   Intersect constraints, revalidate the exact local contract, expiry and
-  dispatch credential. No cache reads in the Agent loop or changes to grants.
+  dispatch credential. Check OpenRouter reasoning budgets against known
+  output and context ceilings even without an explicit request maximum.
+  No cache reads in the Agent loop or changes to grants.
 
 ## Remaining work
 
@@ -131,6 +133,10 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   headless::` (10/10), `tests/native_tui_pty.py` (15/15) and the rebuilt
   `target/debug/aw` Chrome coding/approval/reopen fixture above passed.
   Daily build untouched; no live provider.
+- [x] Rechecked OpenRouter budgets with no explicit output maximum:
+  4095/4096 (local context) and 511/512 (observed output) accepted/refused.
+  Provider library 112/112, HTTP 20/20; formatting, strict Clippy, feature
+  cuts (same two warnings), full build, media and Chrome fixtures passed.
 
 ### Typed contracts and discovery
 
@@ -153,7 +159,7 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
-- [x] Missing media detail: reproduced a false 9 microUSD total for a
+- [x] Missing media detail (`58f8b341`): reproduced a false 9 microUSD total for a
   loopback Gemini video with only 7 input and 2 output tokens reported.
   After the fix: no total, 2 microUSD output subtotal. Also checked omitted
   vs zero audio tokens, unpriced audio and unknown cache overlap. Repeated
