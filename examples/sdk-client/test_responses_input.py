@@ -36,6 +36,20 @@ def png():
 WEBP = base64.b64decode("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA")
 
 
+# One grayscale JPEG pixel.
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkK"
+    "DA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAA"
+    "AAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==")
+
+
+def ollama_images(request, caption, originals):
+    user, = [m for m in request["messages"] if m["role"] == "user"]
+    assert user["content"] == caption and "images" not in request
+    assert [base64.b64decode(data, validate=True) for data in user["images"]] == originals
+    assert all("images" not in m for m in request["messages"] if m is not user)
+
+
 def wav(size=320):
     data = io.BytesIO()
     with wave.open(data, "wb") as output:
@@ -106,12 +120,19 @@ class Responses(BaseHTTPRequestHandler):
             yield {"type": "message_stop"}
             return
         if server.mode == "ollama":
-            assert self.path == "/api/chat" and request["options"]["num_predict"] == 128
-            assert request["format"] == SCHEMA
+            assert self.path == "/api/chat"
+            if terminal:
+                assert request["options"]["num_predict"] == 128 and request["format"] == SCHEMA
+            else:
+                assert "format" not in request
+            if server.originals:
+                ollama_images(request, server.caption, server.originals)
+            else:
+                assert all("images" not in m for m in request["messages"])
             yield {"message": {"role": "assistant", "content": answer, "thinking": "private fixture"}, "done": False}
             final = {"done": True, "prompt_eval_count": 7, "eval_count": 2}
             if terminal != "missing":
-                final["done_reason"] = terminal
+                final["done_reason"] = terminal or "stop"
             yield final
             return
         assert self.path == "/v1/responses", self.path
@@ -376,9 +397,28 @@ def exercise(aw, root, server):
     server.mode = "messages"
     check("anthropic", "messages", "end_turn", "validated")
     check("anthropic", "messages", "max_tokens", "incomplete")
-    server.mode = "ollama"
+    server.mode, server.originals = "ollama", []
     check("ollama", "ollama", "stop", "validated")
     check("ollama", "ollama", "missing", "incomplete")
+
+    jpeg = root / "pixel.jpg"
+    jpeg.write_bytes(JPEG)
+    pair = ["--agent-input-media", image, "--agent-input-media", jpeg]
+    server.caption, server.originals = "Compare.", [server.png, JPEG]
+    check("ollama", "ollama", "stop", "validated", "--agent-input-text", server.caption, *pair)
+    server.caption = ""
+    check("ollama", "ollama", "stop", "validated", *pair)
+    server.terminal, server.caption, server.originals = None, PROMPT, [server.png]
+    result = settled(run(image, "ollama", with_schema=False, tools=False), 0)
+    assert result["answer"] == "Received."
+
+    before = server.calls
+    denied = ["--model-policy", '{"models":{"fixture":{"limits":{"image_input":false}}}}', *pair]
+    for parts in (ordered, audio, video, ["--agent-input-media", second_image], denied):
+        proc = native("ollama", "ollama", *parts)
+        assert proc.returncode == 2 and server.calls == before, proc
+        frame = json.loads(proc.stdout.splitlines()[-1])
+        assert frame["type"] == "error" and frame["data"]["code"] == "unavailable", frame
 
 
 if __name__ == "__main__":
@@ -392,4 +432,4 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
     print("Verified refresh conflict recovery, snapshot admission, ordered PNG, text and WebP across a workspace read, "
-          "Chat WAV, Gemini WebM, legacy PNG, five native schema codecs, usage and pre-dispatch refusals.")
+          "Chat WAV, Gemini WebM, native Ollama PNG/JPEG, legacy PNG, five schema codecs, usage and pre-dispatch refusals.")

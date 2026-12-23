@@ -140,6 +140,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   refusal, tool follow-up and next-Turn reset with the cache removed.
   Strict Clippy, feature cuts (same two minimal warnings), fmt and full
   binary build passed.
+- [x] Rebuilt `target/debug/aw`, isolated `python3 -B` with
+  `examples/sdk-client/{test_responses_input,test_web_attachments}.py`
+  and `--aw "$AW_BIN"`: captioned or image-only PNG + JPEG, strict
+  answer, legacy PNG and pre-dispatch refusals. Chat and Ollama each
+  recovered one original private Actor Input after reply loss and restart.
+  Reordered files conflicted; exact retries and byte downloads made no
+  additional model call.
 
 ### Native strict answers
 

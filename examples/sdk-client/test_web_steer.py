@@ -71,9 +71,10 @@ def web_server(root, aw, provider, env, *, session_id=None, tools_allow="bash", 
     if single_user:
         args = [aw, "web"]
     else:
+        base = f"http://127.0.0.1:{provider.server_port}" + ("" if profile == "ollama" else "/v1")
         args = [aw, "agent", "--web-serve", "--web-allow-tools", "--server-control",
                 "--server-control-turns", "--server-control-writes", "none", "--server-socket", socket_path or root / "owner.sock",
-                "--provider-profile", profile, "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1",
+                "--provider-profile", profile, "--provider-base-url", base,
                 "--model-id", "fixture"]
     args.extend(["--web-listen", "127.0.0.1:0", "--state-dir", root / "state", "--workspace-directory", workspace,
                  "--tools-root", workspace])
