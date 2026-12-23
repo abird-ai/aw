@@ -75,6 +75,16 @@ impl BashSandbox {
             .map_err(|_| Error::Denied("isolated Bash workspace cannot be revalidated"))
     }
 
+    /// Use only with a dedicated human PTY, not as a model command.
+    pub fn interactive_bash(&self) -> Result<std::process::Command> {
+        if !self.matches_root(self.root())? {
+            return Err(Error::Denied(
+                "sandbox workspace changed; cannot open terminal",
+            ));
+        }
+        Ok(self.0.plan.private_pty_command())
+    }
+
     pub(super) fn plan(&self) -> &BwrapPlan {
         &self.0.plan
     }

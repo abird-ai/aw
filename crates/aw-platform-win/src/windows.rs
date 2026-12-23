@@ -4,7 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -32,6 +32,19 @@ use windows_sys::Win32::{
 pub use aw_tools_fs_win::scoped_fs;
 
 pub const FAMILY: &str = "windows";
+
+pub fn local_hostname() -> Option<OsString> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    let mut name = [0u16; 256];
+    let mut len = name.len() as u32;
+    // SAFETY: len is the buffer capacity in UTF-16 units; success excludes the terminator.
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, name.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    Some(OsString::from_wide(&name[..len as usize]))
+}
 
 /// Windows process exits have no Unix signal termination field.
 pub fn exit_signal(_status: &ExitStatus) -> Option<i32> {

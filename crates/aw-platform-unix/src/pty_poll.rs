@@ -78,6 +78,62 @@ pub fn number(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u32> {
     Ok(number)
 }
 
+/// Attach a prepared child to the peer of a fresh private PTY. Keep its
+/// pre-exec hooks (notably Bubblewrap's pinned mount descriptors) intact.
+#[cfg(target_os = "linux")]
+pub fn spawn_prepared(
+    master: std::os::fd::BorrowedFd<'_>,
+    command: &mut std::process::Command,
+) -> io::Result<std::process::Child> {
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    // SAFETY: TIOCGPTPEER returns a newly owned fd or -1. No slave path lookup.
+    let fd = unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCGPTPEER,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let peer = unsafe { OwnedFd::from_raw_fd(fd) };
+    command
+        .stdin(peer.try_clone()?)
+        .stdout(peer.try_clone()?)
+        .stderr(peer);
+    // SAFETY: only async-signal-safe operations before exec. fd 0 is now
+    // this child's slave, never the host terminal.
+    unsafe {
+        command.pre_exec(|| {
+            let mut empty = std::mem::zeroed();
+            if libc::sigemptyset(&mut empty) != 0
+                || libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) != 0
+                || libc::setsid() == -1
+                || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGCHLD,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+            ] {
+                if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
 /// Change only the size of an already authorized Linux PTY master.
 #[cfg(target_os = "linux")]
 pub fn resize(fd: std::os::fd::BorrowedFd<'_>, rows: u16, cols: u16) -> io::Result<()> {

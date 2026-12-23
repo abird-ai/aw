@@ -168,7 +168,8 @@ pub struct Options {
     pub cols: u16,
 }
 impl Options {
-    pub fn bash(
+    /// Run the selected executable directly, without interpreter-specific flags.
+    pub fn new(
         root: impl Into<PathBuf>,
         program: impl Into<PathBuf>,
         owner: impl Into<String>,
@@ -176,11 +177,22 @@ impl Options {
         Self {
             root: root.into(),
             program: program.into(),
-            args: vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+            args: Vec::new(),
             owner: owner.into(),
             site: "local".into(),
             rows: 24,
             cols: 80,
+        }
+    }
+
+    pub fn bash(
+        root: impl Into<PathBuf>,
+        program: impl Into<PathBuf>,
+        owner: impl Into<String>,
+    ) -> Self {
+        Self {
+            args: vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+            ..Self::new(root, program, owner)
         }
     }
 }
@@ -277,8 +289,26 @@ pub struct Terminal {
     shared: Arc<Shared>,
     tx: mpsc::SyncSender<Message>,
 }
+enum Launch {
+    Program(CommandBuilder),
+    #[cfg(target_os = "linux")]
+    Prepared(std::process::Command),
+}
+
 impl Terminal {
     pub fn spawn(options: Options, notify: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        Self::spawn_program(options, false, Arc::new(notify))
+    }
+
+    /// Explicit human shell: additional ordinary login and XDG settings only.
+    pub fn spawn_user_shell(
+        options: Options,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::spawn_program(options, true, Arc::new(notify))
+    }
+
+    fn spawn_program(mut options: Options, user_shell: bool, notify: Notify) -> Result<Self> {
         valid_size(options.rows, options.cols)?;
         let root = options.root.canonicalize()?;
         let program = options.program.canonicalize()?;
@@ -287,6 +317,65 @@ impl Terminal {
                 "an absolute trusted shell/program and real directory are required",
             ));
         }
+        let mut command = CommandBuilder::new(&program);
+        command.args(&options.args);
+        command.cwd(&root);
+        command.env_clear();
+        for key in ["PATH", "HOME", "LANG", "LC_CTYPE"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        if user_shell {
+            for key in [
+                "USER",
+                "LOGNAME",
+                "TZ",
+                "LANGUAGE",
+                "LC_ALL",
+                "LC_MESSAGES",
+                "LC_TIME",
+                "LC_NUMERIC",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+                "XDG_DATA_DIRS",
+                "XDG_CONFIG_DIRS",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        command.env("SHELL", program.as_os_str());
+        // No BASH_ENV/ENV/LD_*/API-token/agent-socket inheritance. The shell still
+        // has the user's filesystem/network authority; this is NOT a sandbox.
+        options.root = root;
+        Self::spawn_inner(options, Launch::Program(command), notify)
+    }
+
+    /// Host-prepared, descriptor-pinned command with its own explicit environment.
+    /// The display root is the guest path, not a host path to open.
+    #[cfg(target_os = "linux")]
+    pub fn spawn_prepared(
+        command: std::process::Command,
+        guest_root: PathBuf,
+        owner: String,
+        site: String,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        if !guest_root.is_absolute() {
+            return Err(Error::Unavailable("invalid guest terminal root"));
+        }
+        let mut options = Options::new(guest_root, command.get_program(), owner);
+        options.site = site;
+        Self::spawn_inner(options, Launch::Prepared(command), Arc::new(notify))
+    }
+
+    fn spawn_inner(options: Options, launch: Launch, notify: Notify) -> Result<Self> {
         if options.owner.is_empty()
             || options.owner.len() > 128
             || options.site.len() > 128
@@ -306,20 +395,6 @@ impl Terminal {
                 pixel_height: 0,
             })
             .map_err(backend)?;
-        let mut command = CommandBuilder::new(&program);
-        command.args(&options.args);
-        command.cwd(&root);
-        command.env_clear();
-        for key in ["PATH", "HOME", "LANG", "LC_CTYPE"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        command.env("SHELL", program.as_os_str());
-        // No BASH_ENV/ENV/LD_*/API-token/agent-socket inheritance. The shell still
-        // has the user's filesystem/network authority; this is NOT a sandbox.
         // portable-pty supplies the Unix PTY / Windows ConPTY reader/writer pair.
         #[cfg(target_os = "linux")]
         let monitor_fd = aw_platform::pty_poll::duplicate(
@@ -363,7 +438,7 @@ impl Terminal {
             }),
             stop: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
-            notify: Arc::new(notify),
+            notify,
             #[cfg(target_os = "linux")]
             reader_pause_requested: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
@@ -371,7 +446,17 @@ impl Terminal {
             #[cfg(target_os = "linux")]
             reader_retired: AtomicBool::new(false),
         });
-        let child = driver::ChildGuard::new(pair.slave.spawn_command(command).map_err(backend)?);
+        let child = driver::ChildGuard::new(match launch {
+            Launch::Program(command) => pair.slave.spawn_command(command).map_err(backend)?,
+            #[cfg(target_os = "linux")]
+            Launch::Prepared(mut command) => {
+                use std::os::fd::AsFd;
+                Box::new(aw_platform::pty_poll::spawn_prepared(
+                    monitor_fd.as_fd(),
+                    &mut command,
+                )?)
+            }
+        });
         drop(pair.slave);
         let (tx, rx) = mpsc::sync_channel(32);
         let state = shared.clone();
@@ -400,7 +485,7 @@ impl Terminal {
                 epoch,
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
-            root,
+            root: options.root,
             owner: options.owner,
             site: options.site,
             shared,

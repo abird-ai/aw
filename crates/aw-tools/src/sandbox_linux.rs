@@ -329,15 +329,62 @@ impl BwrapPlan {
     /// Build a command for the host's Process owner. It keeps every mount
     /// and executable descriptor pinned even if the plan is dropped before spawn.
     pub fn command(&self) -> Command {
+        let mut command = self.launcher(false);
+        command.args(&self.args);
+        command
+    }
+
+    /// Only for a newly allocated human PTY with its own setsid + controlling
+    /// slave. A second setsid inside Bubblewrap would discard job control.
+    pub fn private_pty_command(&self) -> Command {
+        let mut command = self.launcher(true);
+        let mut args = self.args.iter();
+        command.args(
+            args.by_ref()
+                .take_while(|arg| *arg != "--")
+                .filter(|arg| *arg != "--new-session"),
+        );
+        // HOME must not turn a workspace .bashrc into an implicit command.
+        command.args([
+            "--dir",
+            "/tmp/home",
+            "--setenv",
+            "HOME",
+            "/tmp/home",
+            "--setenv",
+            "TERM",
+            "xterm-256color",
+            "--setenv",
+            "COLORTERM",
+            "truecolor",
+            "--",
+        ]);
+        command.args(args);
+        command
+    }
+
+    fn launcher(&self, private_pty: bool) -> Command {
         use std::os::unix::process::CommandExt;
         let pinned_exe = format!("/proc/self/fd/{}", self.held[0].as_raw_fd());
         let mut command = Command::new(pinned_exe);
-        command.args(&self.args).env_clear();
+        command.env_clear();
         let held = Arc::clone(&self.held);
         // The kernel resolves the native launcher before CLOEXEC closes its FD.
         // Only bind-fd operands must reach Bubblewrap. fcntl is async-signal-safe.
         unsafe {
             command.pre_exec(move || {
+                // The portable PTY backend normally closes unrelated descriptors.
+                // Here mark them CLOEXEC first, then expose only the pinned operands.
+                if private_pty
+                    && libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 for file in held.iter().skip(1) {
                     let fd = file.as_raw_fd();
                     let flags = libc::fcntl(fd, libc::F_GETFD);

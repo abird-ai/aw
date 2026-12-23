@@ -123,6 +123,44 @@ impl FileIdentity {
     }
 }
 
+/// Effective account's login name and shell, independent of workspace data.
+pub fn login_account() -> Option<(OsString, std::path::PathBuf)> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    // SAFETY: getpwuid_r writes into caller-owned storage. Copy both strings
+    // before dropping that storage, only on success and a non-null result.
+    unsafe {
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        ) != 0
+            || result.is_null()
+        {
+            return None;
+        }
+        let entry = entry.assume_init();
+        if entry.pw_name.is_null() || entry.pw_shell.is_null() {
+            return None;
+        }
+        let copy = |p| OsString::from_vec(std::ffi::CStr::from_ptr(p).to_bytes().to_owned());
+        Some((copy(entry.pw_name), copy(entry.pw_shell).into()))
+    }
+}
+
+pub fn local_hostname() -> Option<OsString> {
+    let mut name = [0u8; 256];
+    // SAFETY: bounded output buffer; require a complete, terminated name.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let end = name.iter().position(|b| *b == 0)?;
+    Some(OsString::from_vec(name[..end].to_owned()))
+}
+
 pub fn local_principal() -> io::Result<String> {
     // SAFETY: geteuid has no arguments or memory-safety preconditions.
     Ok(format!("unix:{}", unsafe { libc::geteuid() }))

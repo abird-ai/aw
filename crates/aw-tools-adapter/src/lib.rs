@@ -1030,8 +1030,8 @@ fn configured_shell(
     use shell::PowerShell as LocalShell;
     #[cfg(unix)]
     let (missing, invalid) = (
-        "full mode needs an absolute --tools-bash executable",
-        "bash must be an absolute executable file",
+        "Bash not found for full mode; set --tools-bash or AW_BASH to an absolute executable",
+        "--tools-bash / AW_BASH must name an absolute executable file",
     );
     #[cfg(windows)]
     let (missing, invalid) = (
@@ -1042,7 +1042,7 @@ fn configured_shell(
         .bash
         .as_ref()
         .ok_or_else(|| Error::Config(missing.into()))?;
-    if !executable.is_absolute() || !executable.is_file() {
+    if aw_platform::local_program(Some(executable), &[]).is_none() {
         return Err(Error::Config(invalid.into()));
     }
     LocalShell::with_output_limit(root.to_owned(), executable.clone(), max_output_bytes)
