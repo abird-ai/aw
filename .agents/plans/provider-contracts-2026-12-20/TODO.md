@@ -139,6 +139,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   block close. Wait for the terminal reason. Strict truncation or refusal
   keeps reported usage and drops proposals. A tool stop still rejects
   malformed or conflicting input. Provider library 116/116, HTTP 23/23.
+- [x] Combined at `398aec76` (code): repeated fmt, scoped strict Clippy,
+  feature cuts (same two minimal warnings), full CLI build and isolated
+  five-codec check. `python3 -B examples/sdk-client/test_web_structured.py
+  --aw "$AW_BIN"` recovered validated and invalid Responses receipts and
+  usage after restart without new inference. Chrome coding, approval, Git
+  Review, concurrent review, cold Session and file history passed.
+  `tests/native_tui_pty.py` 15/15. Daily build unchanged.
 
 ### Live snapshot admission
 

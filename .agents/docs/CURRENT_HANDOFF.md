@@ -14,9 +14,16 @@ final UX acceptance.
   explicitly to pick up tighter limits; no cache migration or model grant.
   OpenRouter parameter evidence covers inherited controls and a strict
   schema attached after selection. Omitted lists remain unknown.
+- **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**
+  `--output-schema` alone still requires Responses. For a memory-only
+  Turn, add `--model-request '{"schema_protocol":"chat"}'` or the matching
+  `messages`, `gemini` or `ollama` codec. The latter two require tools off
+  and no tool history. All five passed loopback. No durable expansion.
+- **Next offline.** Check further exact model controls or qualify a bounded
+  media input. Native Ollama remains text-only: preserve input order or
+  reject the combination, and account for media before claiming a total.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
-  qualify further controls and media by exact codec, custody and cost.
-  Production journals, settlement across restarts and live trials have
+  production journals, settlement across restarts and live trials have
   separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
   get the owner's task, provider and spend authorization first.
 

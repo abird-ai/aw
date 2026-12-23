@@ -98,8 +98,12 @@ model-specific thinking budgets apply to memory-only Turns. Cache::admit_request
 and full CLI --model-require-snapshot select fresh evidence for one request;
 dispatch never opens the cache. Conflicting refreshes preserve prior data.
 OpenRouter parameter checks include inherited settings and strict schemas.
-The latest native usage tests split cache and reasoning counters across
-frames. Reuse the isolated media and coding fixtures in the provider TODO.
+Strict answers: schema alone means Responses. For a memory-only Turn,
+RequestOptions.schema_protocol can also select chat, messages, gemini or
+ollama. The latter two reject tools and tool history. Reuse the five-codec
+CLI, cold receipt and Chrome checks in the provider TODO. Next offline:
+qualify further exact controls or bounded media; native Ollama is still
+text-only. Check order, model constraints, usage and custody together.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with
