@@ -82,8 +82,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   Carry strict-output support to Turn preflight without a cache reread.
 - [x] **Native strict answers.** Exact per-request codec under managed
   options policy. Standard Chat, OpenRouter Chat and standard Messages
-  preserve native controls and tools. Responses remains the default;
-  durable and delegated surfaces unchanged.
+  preserve native controls and tools. Gemini and native Ollama support
+  schema requests without tools or tool history. Responses remains the
+  default; durable and delegated surfaces unchanged.
 
 ## Remaining work
 
@@ -128,6 +129,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   through real Agent tool rounds, plain next Turn, and a refusal alongside
   a tool proposal with usage retained. Formatting and the two strict
   Clippy targets below passed. No live accounts.
+
+- [x] Five-codec build: provider library 115/115, HTTP 23/23, strict
+  Clippy, feature cuts (same two minimal warnings), full binary and
+  `test_responses_input.py` passed. Isolated CLI: WAV + Chat, WebM +
+  Gemini, Messages, Ollama NDJSON, invalid, filtered and truncated
+  answers, omitted stops, mismatched codec, missing schema, tool refusal
+  before HTTP. Gemini prompt block accepts usage trailers, not later text.
 
 ### Live snapshot admission
 

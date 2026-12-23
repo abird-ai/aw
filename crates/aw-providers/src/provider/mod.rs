@@ -422,9 +422,11 @@ impl HttpProvider {
                 Protocol::Messages => {
                     body["output_config"]["format"] = json!({"type":"json_schema","schema":schema})
                 }
-                Protocol::Gemini | Protocol::Ollama => {
-                    return Err(Error::Unavailable("unsupported strict schema protocol"))
+                Protocol::Gemini => {
+                    body["generationConfig"]["responseMimeType"] = "application/json".into();
+                    body["generationConfig"]["responseJsonSchema"] = schema.clone();
                 }
+                Protocol::Ollama => body["format"] = schema.clone(),
             }
         }
         let request = self
@@ -507,6 +509,11 @@ impl Profile {
         tools: &[ToolSpec],
         turn: Option<(&InvocationContext, &TurnOptions)>,
     ) -> Result<ModelContract> {
+        let tool_history = || {
+            messages
+                .iter()
+                .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
+        };
         if let Some((ctx, options)) = turn {
             if options.generation.is_some()
                 && (ctx.identity.model != model
@@ -517,23 +524,21 @@ impl Profile {
                     "generation overrides require the selected live Chat Turn",
                 ));
             }
-            if options.output_schema().is_some()
-                && !tools.is_empty()
-                && self.adapter().tools == ToolSupport::WithoutSchema
-            {
-                return Err(Error::Unavailable(
-                    "this endpoint cannot combine tools and strict schemas",
-                ));
+            if options.output_schema().is_some() {
+                let adapter = self.adapter();
+                let input_tools = !tools.is_empty()
+                    || (matches!(adapter.protocol, Protocol::Gemini | Protocol::Ollama)
+                        && tool_history());
+                if adapter.tools == ToolSupport::WithoutSchema && input_tools {
+                    return Err(Error::Unavailable(
+                        "this endpoint cannot combine tools and strict schemas",
+                    ));
+                }
             }
         }
         let contract = self.turn_contract(model, turn.map(|(_, options)| options))?;
         let caps = contract.capabilities;
-        if caps.tools == Some(false)
-            && (!tools.is_empty()
-                || messages
-                    .iter()
-                    .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty()))
-        {
+        if caps.tools == Some(false) && (!tools.is_empty() || tool_history()) {
             return Err(Error::Unavailable(
                 "this endpoint or model cannot accept tools or tool history",
             ));

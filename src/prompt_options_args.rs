@@ -20,7 +20,7 @@ pub(super) struct PromptOptionsArgs {
         help_heading = "Provider & model"
     )]
     require_snapshot: bool,
-    /// Validate the final answer against a strict object schema (memory-only Responses).
+    /// Request a strict final answer (memory-only; Responses or explicit --model-request schema_protocol).
     #[cfg(feature = "structured-output")]
     #[arg(long = "output-schema", value_name = "FILE", requires = "print")]
     output_schema: Option<PathBuf>,
@@ -91,6 +91,10 @@ impl PromptOptionsArgs {
         options: TurnOptions,
         profile: &aw::config::Profile,
     ) -> Result<TurnOptions> {
+        // Reject mismatched schema options before snapshot credential lookup or Agent startup.
+        if options.generation.is_some() {
+            profile.validate_turn_options(&options)?;
+        }
         if !self.require_snapshot {
             return Ok(options);
         }

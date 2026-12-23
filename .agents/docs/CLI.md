@@ -498,7 +498,7 @@ The full CLI accepts ordered text and media in a memory-only one-shot Turn. Use 
       --output-print --agent-input-media recording.webm \
       --agent-input-text "What was on screen when the alarm sounded?"
 
-The ordinary positional prompt, when supplied, is the first text part. Ordered inputs can stand alone. With ordered inputs, use a lone positional `-` to read leading UTF-8 text from stdin. The earlier `--agent-input-image FILE` continues to accept one static PNG with an ordinary prompt. On the OpenAI-compatible Responses profile, `--output-schema FILE` independently requests a strict final answer.
+The ordinary positional prompt, when supplied, is the first text part. Ordered inputs can stand alone. With ordered inputs, use a lone positional `-` to read leading UTF-8 text from stdin. The earlier `--agent-input-image FILE` continues to accept one static PNG with an ordinary prompt. By itself, `--output-schema FILE` requests a strict final answer from the Responses adapter.
 
 | AW provider adapter | Image input | Audio input | Video input |
 |---|---|---|---|
@@ -512,6 +512,20 @@ These adapters use their API profiles. Native Ollama and the OAuth connector pro
     aw --state-memory-only --provider-profile openai-responses --model-id MODEL \
       --agent-input-image screenshot.png --output-schema answer.schema.json \
       --output-format jsonl --output-print "Describe the marked region."
+
+For another compatible API, specify the exact [schema protocol](../../crates/aw-providers/README.md#select-a-strict-final-answer)
+in the same memory-only request. For example:
+
+    aw --state-memory-only --provider-profile gemini --model-id MODEL \
+      --tools-mode off --model-request '{"schema_protocol":"gemini","max_tokens":512}' \
+      --output-schema answer.schema.json --output-print "Describe this change."
+
+- `chat` (standard or OpenRouter) and `messages` (standard) allow tool
+  follow-ups when authorized. `gemini` and `ollama` require tools off and no
+  tool history. The Ollama Cloud preset does not support this option.
+- The choice requires request permission for `options`, a matching adapter
+  and a schema. It never switches models or substitutes ordinary JSON mode.
+  A model may still reject a schema. Media support is independent.
 
 For example, a schema can require a single string field with `{"type":"object","properties":{"description":{"type":"string"}},"required":["description"],"additionalProperties":false}`. Plain print writes the validated JSON to stdout on success. JSONL includes `data.result.structured_answer` on the settled frame with a `status` of `validated`, `refused`, `incomplete` or `invalid` when the corresponding outcome exists. Only `validated` carries a typed `value`. This value occupies the settled result once. The ordinary text stream stays available through the delta events. Each `attempt_finished` frame carries the provider's available usage. Tool-round progress stays outside the final value.
 

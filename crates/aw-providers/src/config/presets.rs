@@ -136,6 +136,7 @@ pub struct EndpointPolicy {
     pub credential: CredentialHeader,
     pub(crate) headers: RequestHeaders,
     tools: ToolSupport,
+    pub(super) strict_schema: bool,
     prompt: PromptFormat,
 }
 
@@ -153,7 +154,11 @@ impl EndpointPolicy {
                 _ => CredentialHeader::Bearer,
             },
             headers: RequestHeaders::Standard,
-            tools: ToolSupport::Enabled,
+            tools: match kind {
+                Gemini | Ollama => ToolSupport::WithoutSchema,
+                _ => ToolSupport::Enabled,
+            },
+            strict_schema: true,
             prompt: PromptFormat::Native,
         }
     }
@@ -236,6 +241,10 @@ impl Preset {
     }
     const fn tools(mut self, tools: ToolSupport) -> Self {
         self.endpoint.tools = tools;
+        self
+    }
+    const fn no_strict_schema(mut self) -> Self {
+        self.endpoint.strict_schema = false;
         self
     }
     const fn headers(mut self, headers: RequestHeaders) -> Self {
@@ -328,7 +337,7 @@ impl Profile {
 pub static PRESETS: &[Preset] = &[
     Preset::new("anthropic", Anthropic, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
     Preset::new("gemini", Gemini, "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
-    Preset::new("ollama-cloud", Ollama, "https://ollama.com", "OLLAMA_API_KEY").no_usage_option(),
+    Preset::new("ollama-cloud", Ollama, "https://ollama.com", "OLLAMA_API_KEY").no_usage_option().no_strict_schema(),
     Preset::new("ollama", Ollama, "http://127.0.0.1:11434", "").runtime(),
     Preset::new("ollama-chat", Openai, "http://127.0.0.1:11434/v1", "").runtime(),
     Preset::new("ollama-anthropic", Anthropic, "http://127.0.0.1:11434/v1", "").dialect(Dialect::OptionalSignatures).bearer().runtime(),

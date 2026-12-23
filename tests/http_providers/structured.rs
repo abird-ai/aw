@@ -24,6 +24,21 @@ fn chat_call(refusal: Option<&str>) -> Vec<u8> {
     format!("data: {call}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":7,\"completion_tokens\":2}}}}\n\ndata: [DONE]\n\n").into_bytes()
 }
 
+#[test]
+fn strict_schema_does_not_override_endpoint_or_dialect_limits() {
+    for name in ["ollama-cloud", "deepseek", "ollama-anthropic"] {
+        let profile = config::Preset::named(name).unwrap().profile();
+        let request = RequestOptions {
+            schema_protocol: Some(profile.kind.protocol()),
+            ..Default::default()
+        };
+        assert!(
+            profile.resolve_request("writer", &request).is_err(),
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
     let schema = OutputSchema::from_slice(

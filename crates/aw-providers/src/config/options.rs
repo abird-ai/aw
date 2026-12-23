@@ -239,11 +239,15 @@ impl Profile {
     pub(crate) fn check_schema_protocol(&self, requested: Protocol) -> Result<()> {
         let adapter = self.adapter();
         if requested != adapter.protocol
+            || !adapter.endpoint.strict_schema
             || !matches!(
                 (adapter.protocol, adapter.dialect),
                 (Protocol::Responses, _)
                     | (Protocol::Chat, Dialect::Standard | Dialect::Openrouter)
-                    | (Protocol::Messages, Dialect::Standard)
+                    | (
+                        Protocol::Messages | Protocol::Gemini | Protocol::Ollama,
+                        Dialect::Standard
+                    )
             )
         {
             return Err(Error::Unavailable(

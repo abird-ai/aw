@@ -635,6 +635,7 @@ fn text(value: Option<&Value>) -> Result<Option<String>> {
 static OLLAMA_INVOCATION: AtomicU64 = AtomicU64::new(1);
 pub struct OllamaDecoder {
     pub meta: CompletionMeta,
+    pub(super) structured_answer: bool,
     allow_tools: bool,
     calls: Vec<ToolCall>,
     thinking: String,
@@ -647,6 +648,7 @@ impl Default for OllamaDecoder {
     fn default() -> Self {
         Self {
             meta: CompletionMeta::default(),
+            structured_answer: false,
             allow_tools: false,
             calls: Vec::new(),
             thinking: String::new(),
@@ -742,11 +744,12 @@ impl OllamaDecoder {
         }
         if done {
             self.ended = true;
-            self.meta.finish_reason = reason(
-                o.get("done_reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("stop"),
-            )
+            self.meta.finish_reason = match o.get("done_reason").and_then(Value::as_str) {
+                Some("content_filter" | "refusal") if self.structured_answer => "refusal",
+                Some(r) => reason(r),
+                None if self.structured_answer => "other",
+                None => "stop",
+            }
             .into();
             self.meta.usage.input_tokens = o.get("prompt_eval_count").and_then(Value::as_u64);
             self.meta.usage.output_tokens = o.get("eval_count").and_then(Value::as_u64);
@@ -768,7 +771,11 @@ impl OllamaDecoder {
         {
             return Err(Error::Protocol("incomplete Ollama tool round"));
         }
-        if self.calls.is_empty() && self.saw_thinking && !self.saw_visible_text {
+        if self.calls.is_empty()
+            && self.saw_thinking
+            && !self.saw_visible_text
+            && (!self.structured_answer || self.meta.complete())
+        {
             return Err(Error::Protocol(
                 "Ollama returned private reasoning without a visible answer; ordinary aw turns request think=false",
             ));

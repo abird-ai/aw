@@ -59,14 +59,24 @@ class Responses(BaseHTTPRequestHandler):
 
     def events(self, request):
         server = self.server
+        terminal = getattr(server, "terminal", None)
+        if terminal:
+            assert not request.get("tools")
+            answer = json.dumps({"marker": 1 if terminal == "invalid" else server.marker})
+        else:
+            answer = "Received."
         if server.mode == "audio":
             assert self.path == "/v1/chat/completions", self.path
             (user,) = [m for m in request["messages"] if m["role"] == "user"]
             (audio,) = user["content"]
             assert audio["type"] == "input_audio" and audio["input_audio"]["format"] == "wav", audio
             assert base64.b64decode(audio["input_audio"]["data"], validate=True) == server.wav
-            yield {"choices": [{"delta": {"content": "Received."}, "finish_reason": "stop"}],
-                   "usage": {"prompt_tokens": 7, "completion_tokens": 2}}
+            if terminal:
+                assert request["response_format"] == {"type": "json_schema", "json_schema": {
+                    "name": "answer", "strict": True, "schema": SCHEMA}}
+            reason = None if terminal == "missing" else "stop"
+            yield {"choices": [{"delta": {"content": answer}, "finish_reason": reason}]}
+            yield {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 2}}
             yield "[DONE]"
             return
         if server.mode == "video":
@@ -76,9 +86,33 @@ class Responses(BaseHTTPRequestHandler):
             assert text == {"text": "What changed?"}
             assert video["inlineData"]["mimeType"] == "video/webm"
             assert base64.b64decode(video["inlineData"]["data"], validate=True) == server.video
-            yield {"candidates": [{"content": {"role": "model", "parts": [{"text": "Received."}]},
-                                   "finishReason": "STOP"}],
-                   "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2}}
+            if terminal:
+                generation = request["generationConfig"]
+                assert generation["responseMimeType"] == "application/json"
+                assert generation["responseJsonSchema"] == SCHEMA and generation["maxOutputTokens"] == 128
+            yield {"candidates": [{"content": {"role": "model", "parts": [
+                       {"thought": True, "text": "private fixture"}, {"text": answer}]},
+                                   "finishReason": terminal or "STOP"}]}
+            yield {"usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2}}
+            return
+        if server.mode == "messages":
+            assert self.path == "/v1/messages" and request["max_tokens"] == 128
+            assert request["output_config"]["format"] == {"type": "json_schema", "schema": SCHEMA}
+            yield {"type": "message_start", "message": {"type": "message", "role": "assistant",
+                   "model": "fixture", "usage": {"input_tokens": 7}}}
+            yield {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": answer}}
+            yield {"type": "content_block_stop", "index": 0}
+            yield {"type": "message_delta", "delta": {"stop_reason": terminal}, "usage": {"output_tokens": 2}}
+            yield {"type": "message_stop"}
+            return
+        if server.mode == "ollama":
+            assert self.path == "/api/chat" and request["options"]["num_predict"] == 128
+            assert request["format"] == SCHEMA
+            yield {"message": {"role": "assistant", "content": answer, "thinking": "private fixture"}, "done": False}
+            final = {"done": True, "prompt_eval_count": 7, "eval_count": 2}
+            if terminal != "missing":
+                final["done_reason"] = terminal
+            yield final
             return
         assert self.path == "/v1/responses", self.path
         assert request["model"] == "fixture" and request["store"] is False
@@ -143,7 +177,8 @@ class Responses(BaseHTTPRequestHandler):
         try:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             lines = (event if isinstance(event, str) else json.dumps(event) for event in self.events(request))
-            chunks = (f"data: {line}\n\n".encode() for line in lines)
+            ndjson = self.path == "/api/chat"
+            chunks = ((f"{line}\n" if ndjson else f"data: {line}\n\n").encode() for line in lines)
             if self.stream_events:
                 # HTTP/1.0 close-delimited SSE; flush before the next event.
                 self.send_response(200)
@@ -161,7 +196,7 @@ class Responses(BaseHTTPRequestHandler):
                 self.send_error(400)
             return
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", "application/x-ndjson" if ndjson else "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -184,15 +219,15 @@ def exercise(aw, root, server):
     second_image.write_bytes(WEBP)
 
     def run(image_path=None, profile="openai-responses", with_schema=True, parts=(), prompt=PROMPT,
-            stdin=subprocess.DEVNULL):
-        base = f"http://127.0.0.1:{server.server_port}/" + ("v1beta" if profile == "gemini" else "v1")
+            stdin=subprocess.DEVNULL, tools=True):
+        base = f"http://127.0.0.1:{server.server_port}" + {"gemini": "/v1beta", "ollama": ""}.get(profile, "/v1")
+        tool_args = ["--tools-mode", "read-only", "--tools-allow", "read"] if tools else ["--tools-mode", "off"]
         args = [aw, "--state-memory-only", "--output-print", "--output-format", "jsonl",
                 "--provider-profile", profile, "--provider-base-url", base,
-                "--model-id", "fixture", "--tools-mode", "read-only", "--tools-allow", "read",
-                "--tools-root", root, *parts]
+                "--model-id", "fixture", *tool_args, "--tools-root", root, *parts]
         if image_path is not None:
             args.extend(["--agent-input-image", image_path])
-        if profile == "gemini":
+        if profile in ("gemini", "anthropic"):
             args.extend(["--auth-api-key-env", "AW_FIXTURE_KEY"])
         if with_schema:
             args.extend(["--output-schema", schema])
@@ -307,6 +342,44 @@ def exercise(aw, root, server):
     result = settled(run(profile="gemini", with_schema=False, parts=video, prompt=None), 0)
     assert server.calls == 7 and result["answer"] == "Received."
 
+    def native(profile, protocol, *inputs, tools=False, with_schema=True):
+        request = json.dumps({"schema_protocol": protocol, "max_tokens": 128})
+        return run(profile=profile, parts=["--model-request", request, *inputs], tools=tools,
+                   prompt=None if inputs else "Return a marker.", with_schema=with_schema)
+
+    for proc in [native("llama", "messages"), native("llama", "chat", with_schema=False)]:
+        assert proc.returncode == 2 and server.calls == 7, proc
+        assert json.loads(proc.stdout)["data"] == refusal, proc
+    for profile in ("ollama", "gemini"):
+        proc = native(profile, profile, tools=True)
+        assert proc.returncode != 0 and server.calls == 7, proc
+
+    def check(profile, protocol, terminal, expected, *inputs):
+        server.terminal = terminal
+        before = server.calls
+        proc = native(profile, protocol, *inputs)
+        assert b"private fixture" not in proc.stdout + proc.stderr
+        result = settled(proc, 0 if expected == "validated" else 1)
+        assert server.calls == before + 1 and len(result["attempts"]) == 1
+        answer = {"status": expected}
+        if expected == "validated":
+            answer["value"] = {"marker": server.marker}
+        assert result["structured_answer"] == answer, result
+
+    server.mode = "audio"
+    check("llama", "chat", "stop", "validated", *audio)
+    check("llama", "chat", "missing", "incomplete", *audio)
+    check("llama", "chat", "invalid", "invalid", *audio)
+    server.mode = "video"
+    check("gemini", "gemini", "STOP", "validated", *video)
+    check("gemini", "gemini", "SAFETY", "refused", *video)
+    server.mode = "messages"
+    check("anthropic", "messages", "end_turn", "validated")
+    check("anthropic", "messages", "max_tokens", "incomplete")
+    server.mode = "ollama"
+    check("ollama", "ollama", "stop", "validated")
+    check("ollama", "ollama", "missing", "incomplete")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -319,4 +392,4 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
     print("Verified refresh conflict recovery, snapshot admission, ordered PNG, text and WebP across a workspace read, "
-          "Chat WAV and Gemini WebM delivery, legacy PNG input, strict answers and pre-dispatch refusals.")
+          "Chat WAV, Gemini WebM, legacy PNG, five native schema codecs, usage and pre-dispatch refusals.")

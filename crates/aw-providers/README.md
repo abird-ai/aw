@@ -130,6 +130,10 @@ See [multi-instance configuration](../../examples/config.toml) and the
   standard Messages uses `output_config.format` alongside any effort.
   Tool follow-ups keep the schema. Only the final answer is validated.
   A refusal cannot turn a partial tool proposal into an executable call.
+- Gemini sets `generationConfig.responseMimeType` and `responseJsonSchema`.
+  Native Ollama sends the schema in `format`; the Ollama Cloud preset
+  declines. Both require tools off and no tool history. Chat and Ollama
+  need an explicit stop for a validated answer, not just end of stream.
 - This selects a wire format, not a model capability or a grant. A selected
   snapshot can narrow support. The endpoint can still reject the request.
 
@@ -265,7 +269,7 @@ user's settings elsewhere.
   present, check `max_tokens` (also Responses `max_output_tokens`),
   `temperature`, `verbosity`, tools and reasoning. An effort listing
   alone does not imply support for a token budget. A specific reasoning
-  descriptor can cover the named effort or budget. Strict Responses
+  descriptor can cover the named effort or budget. Strict answer
   schemas require `structured_outputs`, not just `response_format`.
   An absent list imposes no additional restriction; an empty list does.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic

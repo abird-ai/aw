@@ -47,8 +47,16 @@ impl Decoder {
                 decoder.structured_answer = structured;
                 Self::Messages(decoder)
             }
-            Protocol::Gemini => Self::Gemini(gemini::Decoder::new(tools, model, profile)),
-            Protocol::Ollama => Self::Ollama(OllamaDecoder::with_tools(tools)),
+            Protocol::Gemini => {
+                let mut decoder = gemini::Decoder::new(tools, model, profile);
+                decoder.structured_answer = structured;
+                Self::Gemini(decoder)
+            }
+            Protocol::Ollama => {
+                let mut decoder = OllamaDecoder::with_tools(tools);
+                decoder.structured_answer = structured;
+                Self::Ollama(decoder)
+            }
         }
     }
 

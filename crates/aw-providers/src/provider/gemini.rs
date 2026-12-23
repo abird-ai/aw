@@ -326,6 +326,7 @@ pub(super) struct Decoder {
     calls: Vec<ToolCall>,
     meta: CompletionMeta,
     output_tokens: [Option<u64>; 2],
+    pub(super) structured_answer: bool,
     seen_finish: bool,
     candidate_seen: bool,
     visible_bytes: usize,
@@ -340,6 +341,7 @@ impl Decoder {
             calls: Vec::new(),
             meta: CompletionMeta::default(),
             output_tokens: [None; 2],
+            structured_answer: false,
             seen_finish: false,
             candidate_seen: false,
             visible_bytes: 0,
@@ -364,13 +366,6 @@ impl Decoder {
         if chunk.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("Gemini stream error (details withheld)"));
         }
-        if chunk["promptFeedback"]
-            .get("blockReason")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s != "BLOCK_REASON_UNSPECIFIED")
-        {
-            return Err(Error::Protocol("Gemini prompt blocked (details withheld)"));
-        }
         if let Some(usage) = chunk.get("usageMetadata") {
             if let Some(count) = usage.get("promptTokenCount").and_then(Value::as_u64) {
                 self.meta.usage.input_tokens = Some(count);
@@ -385,6 +380,25 @@ impl Decoder {
         }
         if let Some(obs) = observation {
             obs.gemini(&chunk, &self.meta.usage);
+        }
+        if chunk["promptFeedback"]
+            .get("blockReason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "BLOCK_REASON_UNSPECIFIED")
+        {
+            // A prompt block replaces the candidate, not its usage trailers.
+            if !self.structured_answer
+                || self.candidate_seen
+                || self.seen_finish
+                || chunk
+                    .get("candidates")
+                    .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(Error::Protocol("Gemini prompt blocked (details withheld)"));
+            }
+            self.seen_finish = true;
+            self.meta.finish_reason = "refusal".into();
+            return Ok(Decoded::default());
         }
         let Some(candidates) = chunk.get("candidates") else {
             return Ok(Decoded::default());
@@ -489,7 +503,13 @@ impl Decoder {
                 "STOP" => "stop",
                 "MAX_TOKENS" => "length",
                 "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST"
-                | "IMAGE_SAFETY" => "content_filter",
+                | "IMAGE_SAFETY" => {
+                    if self.structured_answer {
+                        "refusal"
+                    } else {
+                        "content_filter"
+                    }
+                }
                 _ => return Err(Error::Protocol("unsupported Gemini finish reason")),
             }
             .into();
@@ -502,7 +522,7 @@ impl Decoder {
     }
 
     pub(super) fn finish(self) -> Result<ModelReply> {
-        if !self.seen_finish || !self.candidate_seen {
+        if !self.seen_finish {
             return Err(Error::Protocol(
                 "Gemini stream ended without settled finishReason",
             ));
@@ -535,11 +555,13 @@ impl Decoder {
             }
         }
         let mut private = None;
-        if self.parts.iter().any(|part| {
-            part.get("functionCall").is_some()
-                || part.get("thoughtSignature").is_some()
-                || part["thought"].as_bool().unwrap_or(false)
-        }) {
+        if !self.structured_answer
+            && self.parts.iter().any(|part| {
+                part.get("functionCall").is_some()
+                    || part.get("thoughtSignature").is_some()
+                    || part["thought"].as_bool().unwrap_or(false)
+            })
+        {
             let envelope = json!({
                 "provider":"gemini", "model":self.model, "endpoint":self.endpoint,
                 "parts":self.parts,
@@ -900,6 +922,33 @@ mod tests {
         .unwrap();
         assert!(more.event(&payload(json!({"candidates":[{"content":{"parts":[{"text":"late"}]},"finishReason":"STOP"}]}))).is_err());
     }
+    #[test]
+    fn structured_prompt_block_allows_usage_but_no_later_answer() {
+        let p = profile();
+        let mut decoder = Decoder::new(false, "gemini-2.5-flash", &p);
+        decoder.structured_answer = true;
+        let blocked = json!({"promptFeedback":{"blockReason":"SAFETY"},"candidates":[]});
+        read_turn(
+            &mut decoder,
+            &[
+                blocked.clone(),
+                json!({"usageMetadata":{"promptTokenCount":7}}),
+            ],
+        )
+        .unwrap();
+        let result = decoder.finish().unwrap();
+        assert_eq!(result.meta.finish_reason, "refusal");
+        assert_eq!(result.meta.usage.input_tokens, Some(7));
+        assert_eq!(result.meta.usage.output_tokens, None);
+        let mut decoder = Decoder::new(false, "gemini-2.5-flash", &p);
+        decoder.structured_answer = true;
+        assert!(read_turn(
+            &mut decoder,
+            &[blocked, json!({"candidates":[{"finishReason":"STOP"}]})]
+        )
+        .is_err());
+    }
+
     #[test]
     fn usage_only_frame_after_stop_updates_reported_counters_without_extra_output() {
         let p = profile();
