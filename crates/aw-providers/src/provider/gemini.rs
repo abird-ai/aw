@@ -196,10 +196,11 @@ pub(super) fn body_with_parts(
                         "Gemini tool results missing before user turn",
                     ));
                 }
-                let mut user = json!({"role":"user"});
-                user["parts"] = super::take_user_parts(&mut input, message)
-                    .unwrap_or_else(|| json!([{"text":message.content}]));
-                contents.push(user);
+                contents.push(
+                    super::take_user_message(&mut input, message).unwrap_or_else(
+                        || json!({"role":"user","parts":[{"text":message.content}]}),
+                    ),
+                );
             }
             Role::Assistant => {
                 if !pending.is_empty() {

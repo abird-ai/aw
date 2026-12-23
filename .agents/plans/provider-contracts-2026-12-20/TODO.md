@@ -85,6 +85,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   preserve native controls and tools. Gemini and native Ollama support
   schema requests without tools or tool history. Responses remains the
   default; durable and delegated surfaces unchanged.
+- [x] **Native Ollama images.** One optional caption then ordered PNG/JPEG
+  images. Check projection, MIME, model refusals and existing part limits.
+  Bind private follow-ups to the original media; no new durable format,
+  automatic discovery, Cloud support or vision claim for a listed ID.
 
 ## Remaining work
 
@@ -121,6 +125,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 - [x] `python3 -B examples/sdk-client/test_web_approval.py --aw "$PWD/target/debug/aw" --chrome "$(command -v google-chrome)"`:
   loopback Chrome coding, approval, lost reply and reopen passed.
   Retained daily executable untouched.
+
+### Native Ollama images
+
+- [x] Isolated `cargo test -p aw-providers --features prompt-media --lib`
+  118/118, `cargo test -p aw-cli --lib web::tests::local_settings_` 4/4,
+  formatting and strict provider Clippy passed. Ordered images, model and
+  Cloud exclusions, changed projection and same-MIME replacement on a
+  private tool follow-up. Settings reports unknown vision, not support.
 
 ### Native strict answers
 

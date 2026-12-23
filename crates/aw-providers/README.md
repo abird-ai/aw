@@ -120,6 +120,19 @@ See [multi-instance configuration](../../examples/config.toml) and the
   Use budgets **or** effort, not both. Gemini 3 Pro and 3 Pro Preview
   support low/high levels, not medium.
 
+### Send images to native Ollama
+
+- With `prompt-media`, send an optional single caption followed by static
+  PNG or JPEG images. `prompt-image` alone supports PNG. One user message
+  carries the caption in `content` and ordered base64 strings in `images`.
+  Text after an image or multiple text parts fail before dispatch.
+- Use the [existing part limits](../../.agents/docs/CLI.md#r12--machine-readable-stdout-and-stdio-rpc).
+  No local paths, URLs, conversions or automatic model probes. The Cloud
+  preset stays text-only. `/api/tags` does not attest to vision support.
+- Only the original user message receives the bytes, including live tool
+  follow-ups. Private Ollama replay is bound to attachment position and
+  content. Later Turns see the ordinary transcript, not image data.
+
 ### Select a strict final answer
 
 - A schema alone uses Responses. For a single live HTTP Turn, set

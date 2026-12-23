@@ -173,10 +173,8 @@ pub(super) fn body_with_parts(
                 }
             }
             Role::User => {
-                let mut user = json!({"role":"user"});
-                user["content"] = super::take_user_parts(&mut input, message)
-                    .unwrap_or_else(|| json!([{"type":"text", "text":message.content}]));
-                requests.push(user);
+                requests.push(super::take_user_message(&mut input, message)
+                    .unwrap_or_else(|| json!({"role":"user","content":[{"type":"text","text":message.content}]})));
             }
             Role::Tool => {
                 let id = message

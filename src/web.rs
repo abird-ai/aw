@@ -5798,7 +5798,12 @@ mod tests {
         let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(detail["info"]["id"], "fixture-model");
         assert_eq!(detail["local"]["protocol"], "ollama");
-        assert_eq!(detail["projected"]["image_input"], false);
+        // /api/tags cannot establish vision support. An absent encoder can rule it out.
+        assert_eq!(
+            detail["projected"]["image_input"],
+            serde_json::json!((!cfg!(feature = "prompt-image")).then_some(false))
+        );
+        assert_eq!(detail["projected"]["audio_input"], false);
         assert!(detail["fresh"].is_null());
         assert!(!detail.to_string().contains("LOCAL_TEST_KEY"));
         let duplicate = router.clone().oneshot(request(

@@ -110,8 +110,7 @@ impl Adapter {
         } else {
             endpoint.tools
         };
-        let prompt = if protocol == Protocol::Ollama
-            || endpoint.prompt == PromptFormat::TextOnly
+        let prompt = if endpoint.prompt == PromptFormat::TextOnly
             || matches!(dialect, Dialect::DeterministicText | Dialect::Deepseek)
         {
             PromptFormat::TextOnly
@@ -337,7 +336,7 @@ impl Profile {
 pub static PRESETS: &[Preset] = &[
     Preset::new("anthropic", Anthropic, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
     Preset::new("gemini", Gemini, "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
-    Preset::new("ollama-cloud", Ollama, "https://ollama.com", "OLLAMA_API_KEY").no_usage_option().no_strict_schema(),
+    Preset::new("ollama-cloud", Ollama, "https://ollama.com", "OLLAMA_API_KEY").no_usage_option().no_strict_schema().prompt(PromptFormat::TextOnly),
     Preset::new("ollama", Ollama, "http://127.0.0.1:11434", "").runtime(),
     Preset::new("ollama-chat", Openai, "http://127.0.0.1:11434/v1", "").runtime(),
     Preset::new("ollama-anthropic", Anthropic, "http://127.0.0.1:11434/v1", "").dialect(Dialect::OptionalSignatures).bearer().runtime(),

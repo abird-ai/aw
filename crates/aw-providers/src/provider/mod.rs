@@ -37,16 +37,16 @@ pub struct HttpProvider {
     idle_timeout: Duration,
 }
 
-/// Encoded content belongs to exactly one original user message across tool rounds.
+/// Only the original projected message may carry this Turn's native fields.
 struct UserParts {
     message_id: u64,
-    content: Vec<Value>,
+    entry: Value,
 }
 
-fn take_user_parts(parts: &mut Option<UserParts>, message: &Message) -> Option<Value> {
+fn take_user_message(parts: &mut Option<UserParts>, message: &Message) -> Option<Value> {
     parts
         .take_if(|input| input.message_id == message.id)
-        .map(|input| Value::Array(input.content))
+        .map(|input| input.entry)
 }
 
 impl HttpProvider {
@@ -196,10 +196,10 @@ impl HttpProvider {
                 input.extend(items);
             }
             if !message.content.is_empty() || message.tool_calls.is_empty() {
-                let mut entry = json!({"role": message.role});
-                entry["content"] =
-                    take_user_parts(&mut parts, message).unwrap_or_else(|| json!(message.content));
-                input.push(entry);
+                input.push(
+                    take_user_message(&mut parts, message)
+                        .unwrap_or_else(|| json!({"role":message.role,"content":message.content})),
+                );
             }
             for call in &message.tool_calls {
                 input.push(json!({
@@ -386,9 +386,7 @@ impl HttpProvider {
         } else {
             None
         };
-        let vision = parts
-            .as_ref()
-            .is_some_and(|p: &UserParts| p.content.iter().any(|v| v.get("image_url").is_some()));
+        let vision = turn.is_some_and(|(_, options)| options.has_image());
         let agent = messages
             .iter()
             .any(|m| matches!(m.role, Role::Assistant | Role::Tool));

@@ -1,6 +1,6 @@
 //! Chat Completions and Ollama share the transcript shape, not tool or
 //! continuation semantics. Nothing here resolves accounts or performs I/O.
-use super::{take_user_parts, Continuation, UserParts};
+use super::{take_user_message, Continuation, UserParts};
 use crate::{
     config::{
         Dialect, GenerationOptions, ModelContract, Profile, Protocol, RouterReasoning, TokenField,
@@ -27,8 +27,8 @@ pub(super) fn body(
             system.push(m.content.as_str());
             continue;
         }
-        let mut entry = json!({"role":m.role});
-        entry["content"] = take_user_parts(&mut parts, m).unwrap_or_else(|| json!(m.content));
+        let mut entry = take_user_message(&mut parts, m)
+            .unwrap_or_else(|| json!({"role":m.role,"content":m.content}));
         if !m.tool_calls.is_empty() {
             entry["tool_calls"] = Value::Array(m.tool_calls.iter().enumerate().map(|(index,c)| {
                 if ollama {

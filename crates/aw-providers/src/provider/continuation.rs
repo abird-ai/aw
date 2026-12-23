@@ -38,6 +38,21 @@ impl Continuation {
             serde_json::to_writer(&mut digest, schema)
                 .map_err(|_| Error::Protocol("invalid continuation schema"))?;
         }
+        // The public prefix identifies attachment types, not their bytes.
+        #[cfg(feature = "prompt-image")]
+        if let Some((_, options)) = turn {
+            if let Some(image) = &options.image {
+                digest.update(b"\0png");
+                digest.update(image.descriptor().sha256);
+            }
+            for (index, part) in options.parts.iter().enumerate() {
+                if let aw_agent_core::PromptPart::Media(media) = part {
+                    digest.update(b"\0media");
+                    digest.update((index as u64).to_le_bytes());
+                    digest.update(media.descriptor().sha256);
+                }
+            }
+        }
         let mut history = std::collections::BTreeMap::new();
         for (index, message) in messages.iter().enumerate() {
             if message.provider_context.is_some() {

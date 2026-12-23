@@ -506,8 +506,18 @@ The ordinary positional prompt, when supplied, is the first text part. Ordered i
 | OpenAI-compatible Chat Completions | PNG, JPEG, WebP, GIF | WAV, MP3 | — |
 | Anthropic Messages | PNG, JPEG, WebP, GIF | — | — |
 | Gemini GenerateContent | PNG, JPEG, WebP | WAV, MP3, Ogg, FLAC, audio-only MP4/M4A or WebM | MP4, WebM |
+| Native Ollama (not the Cloud preset) | PNG, JPEG | — | — |
 
-These adapters use their API profiles. Native Ollama and the OAuth connector profiles currently decline ordered media. Images must be static. AW limits one Turn to 32 parts including the positional prompt, 8 MiB per static image and 32 MiB of media in total. The media reader checks image dimensions and decodes the image at admission. It identifies audio and video by their container or codec signature and reads the track metadata in MP4 and WebM. A voice-only WebM reaches Gemini as `audio/webm`. A clip with a video track reaches it as `video/webm`. The selected endpoint and model determine playable codecs and may impose smaller limits. Applications choose any conversion, transcription or frame extraction.
+For native Ollama, supply at most one text part before the images. A positional
+prompt counts as that part. The images stay in the specified order. To send
+only images, omit the prompt. The model must accept the selected inputs;
+`/api/tags` does not confirm vision support.
+
+    aw --state-memory-only --provider-profile ollama --model-id MODEL \
+      --agent-input-media before.png --agent-input-media after.jpg \
+      --output-print "Compare these two screenshots."
+
+These adapters use their API profiles. OAuth connector profiles decline ordered media. Images must be static. AW limits one Turn to 32 parts including the positional prompt, 8 MiB per static image and 32 MiB of media in total. The media reader checks image dimensions and decodes the image at admission. It identifies audio and video by their container or codec signature and reads the track metadata in MP4 and WebM. A voice-only WebM reaches Gemini as `audio/webm`. A clip with a video track reaches it as `video/webm`. The selected endpoint and model determine playable codecs and may impose smaller limits. Applications choose any conversion, transcription or frame extraction.
 
     aw --state-memory-only --provider-profile openai-responses --model-id MODEL \
       --agent-input-image screenshot.png --output-schema answer.schema.json \

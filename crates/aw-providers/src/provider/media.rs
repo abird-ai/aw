@@ -9,6 +9,7 @@ enum Encoding {
     ResponsesImage,
     ChatImage,
     AnthropicImage,
+    OllamaImage,
     ChatAudio(&'static str),
     AudioString,
     GeminiInline,
@@ -23,6 +24,7 @@ impl Encoding {
         match (adapter.protocol, mime) {
             (Protocol::Responses, _) if image => Ok(Self::ResponsesImage),
             (Protocol::Chat, _) if image => Ok(Self::ChatImage),
+            (Protocol::Ollama, "image/png" | "image/jpeg") => Ok(Self::OllamaImage),
             (Protocol::Messages, _) if image => {
                 // Direct Messages API limit is measured after base64 encoding.
                 if bytes.len().div_ceil(3) * 4 > 10 * 1024 * 1024 {
@@ -55,7 +57,7 @@ impl Encoding {
                 "this media type is unavailable on the native Gemini adapter",
             )),
             (Protocol::Ollama, _) => Err(Error::Unavailable(
-                "native Ollama cannot encode ordered prompt parts",
+                "native Ollama accepts only static PNG or JPEG images",
             )),
         }
     }
@@ -76,6 +78,7 @@ impl Encoding {
                     part
                 }
             }
+            Self::OllamaImage => STANDARD.encode(bytes).into(),
             Self::AnthropicImage => {
                 let mut part = json!({"type":"image","source":{"type":"base64","media_type":mime}});
                 part["source"]["data"] = STANDARD.encode(bytes).into();
@@ -105,21 +108,20 @@ pub(super) fn validate(adapter: Adapter, options: &TurnOptions) -> Result<()> {
     if let Some(image) = &options.image {
         Encoding::select(adapter, "image/png", image.bytes())?;
     }
-    for part in &options.parts {
-        if let PromptPart::Media(media) = part {
-            Encoding::select(adapter, media.mime_type(), media.bytes())?;
+    for (index, part) in options.parts.iter().enumerate() {
+        match part {
+            PromptPart::Media(media) => {
+                Encoding::select(adapter, media.mime_type(), media.bytes())?;
+            }
+            PromptPart::Text(_) if adapter.protocol == Protocol::Ollama && index != 0 => {
+                return Err(Error::Unavailable(
+                    "native Ollama accepts at most one text part before the images",
+                ));
+            }
+            PromptPart::Text(_) => {}
         }
     }
     Ok(())
-}
-
-fn text_part(kind: Protocol, text: &str) -> Value {
-    match kind {
-        Protocol::Gemini => json!({"text":text}),
-        Protocol::Responses => json!({"type":"input_text","text":text}),
-        Protocol::Chat | Protocol::Messages => json!({"type":"text","text":text}),
-        _ => unreachable!("validated media profile"),
-    }
 }
 
 pub(super) fn user_parts(
@@ -129,28 +131,43 @@ pub(super) fn user_parts(
     options: &TurnOptions,
 ) -> Result<UserParts> {
     let message = options.projected_user_message(turn_id, messages)?;
-    let content = if let Some(image) = &options.image {
-        vec![
-            text_part(adapter.protocol, &message.content),
-            Encoding::select(adapter, "image/png", image.bytes())?
-                .encode("image/png", image.bytes()),
-        ]
-    } else {
-        options
-            .parts
-            .iter()
-            .map(|part| match part {
-                PromptPart::Text(text) => Ok(text_part(adapter.protocol, text)),
-                PromptPart::Media(media) => {
-                    let mime = media.mime_type();
-                    Ok(Encoding::select(adapter, mime, media.bytes())?.encode(mime, media.bytes()))
-                }
-            })
-            .collect::<Result<_>>()?
+    let mut entry = json!({"role":"user"});
+    let mut blocks = Vec::with_capacity(options.parts.len().max(2));
+    let mut add_text = |blocks: &mut Vec<Value>, text: &str| match adapter.protocol {
+        Protocol::Ollama => entry["content"] = text.into(),
+        Protocol::Gemini => blocks.push(json!({"text":text})),
+        Protocol::Responses => blocks.push(json!({"type":"input_text","text":text})),
+        Protocol::Chat | Protocol::Messages => blocks.push(json!({"type":"text","text":text})),
     };
+    let encode = |mime: &str, bytes: &[u8]| -> Result<Value> {
+        Ok(Encoding::select(adapter, mime, bytes)?.encode(mime, bytes))
+    };
+    if let Some(image) = &options.image {
+        add_text(&mut blocks, &message.content);
+        blocks.push(encode("image/png", image.bytes())?);
+    } else {
+        for part in &options.parts {
+            match part {
+                PromptPart::Text(text) => add_text(&mut blocks, text),
+                PromptPart::Media(media) => blocks.push(encode(media.mime_type(), media.bytes())?),
+            }
+        }
+    }
+    match adapter.protocol {
+        Protocol::Ollama => {
+            if entry.get("content").is_none() {
+                entry["content"] = "".into();
+            }
+            if !blocks.is_empty() {
+                entry["images"] = Value::Array(blocks);
+            }
+        }
+        Protocol::Gemini => entry["parts"] = Value::Array(blocks),
+        _ => entry["content"] = Value::Array(blocks),
+    }
     Ok(UserParts {
         message_id: message.id,
-        content,
+        entry,
     })
 }
 
@@ -161,16 +178,110 @@ mod tests {
     use aw_agent_core::{PromptMedia, Role};
     use std::time::Duration;
 
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+    const WHITE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==";
+
+    fn image(png: &str) -> PromptPart {
+        PromptPart::Media(PromptMedia::from_bytes(STANDARD.decode(png).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn ollama_preserves_image_order_and_checks_the_projected_prompt() -> Result<()> {
+        let mut profile = builtins().remove("ollama").unwrap();
+        let caps = profile.resolve_capabilities("vision");
+        assert_eq!(caps.image_input, None);
+        assert_eq!(caps.audio_input, Some(false));
+        assert_eq!(caps.video_input, Some(false));
+        profile
+            .model_capabilities
+            .entry("text".into())
+            .or_default()
+            .image_input = Some(false);
+        let mut options = TurnOptions {
+            parts: vec![image(PNG), image(WHITE)],
+            ..Default::default()
+        };
+        profile.validate_model_options("vision", &options)?;
+        assert!(profile.validate_model_options("text", &options).is_err());
+        assert!(builtins()["ollama-cloud"]
+            .validate_turn_options(&options)
+            .is_err());
+        let mut messages = [Message::text(
+            1024,
+            Role::User,
+            TurnOptions::project_input_parts(&options.parts),
+        )];
+        let input = user_parts(profile.adapter(), &messages, 1, &options)?;
+        assert_eq!(
+            input.entry,
+            json!({"role":"user","content":"","images":[PNG, WHITE]})
+        );
+        messages[0].content = "changed".into();
+        assert!(user_parts(profile.adapter(), &messages, 1, &options).is_err());
+        options.parts.insert(1, PromptPart::Text("between".into()));
+        assert!(profile.validate_turn_options(&options).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn same_mime_does_not_authorize_replay_on_a_different_image() -> Result<()> {
+        use super::super::Continuation;
+        use aw_agent_core::{Agent, AgentOptions, InvocationContext, ModelReply, ToolCall};
+        let profile = builtins().remove("ollama").unwrap();
+        let http = HttpProvider::new(profile.clone(), Duration::from_secs(1))?;
+        let agent = Agent::builder(
+            std::sync::Arc::new(http),
+            AgentOptions::new("work", "fixture"),
+        )
+        .build()?;
+        let context = InvocationContext {
+            identity: agent.default_selection()?.identity().clone(),
+            turn_id: 1,
+            ordinal: 1,
+            purpose: Default::default(),
+            scope: None,
+        };
+        let contract = profile.resolve_model("fixture")?;
+        let scope = |png, messages: &[Message]| {
+            let options = TurnOptions {
+                parts: vec![image(png)],
+                ..Default::default()
+            };
+            Continuation::new(
+                &profile,
+                "fixture",
+                contract,
+                Some((&context, &options)),
+                messages,
+            )
+        };
+        let mut messages = vec![Message::text(1024, Role::User, "[attachment image/png]")];
+        let mut reply = ModelReply {
+            tool_calls: vec![ToolCall {
+                id: "a".into(),
+                name: "read".into(),
+                arguments: json!({}),
+            }],
+            provider_context: Some("private fixture".into()),
+            ..Default::default()
+        };
+        scope(PNG, &messages)?.bind(&mut reply)?;
+        let mut assistant = Message::text(1025, Role::Assistant, "");
+        assistant.tool_calls = reply.tool_calls;
+        assistant.provider_context = reply.provider_context;
+        messages.push(assistant);
+        let replay = |png| Continuation::replay(Some(&scope(png, &messages)?), 1, &messages[1]);
+        assert_eq!(replay(PNG)?, Some("private fixture"));
+        assert!(replay(WHITE).is_err());
+        Ok(())
+    }
+
     #[test]
     fn anthropic_attaches_ordered_blocks_only_to_the_original_projected_prompt() {
-        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
         let profile = builtins().remove("anthropic").unwrap();
         let provider = HttpProvider::new(profile, Duration::from_secs(1)).unwrap();
         let options = TurnOptions {
-            parts: vec![
-                PromptPart::Media(PromptMedia::from_bytes(STANDARD.decode(PNG).unwrap()).unwrap()),
-                PromptPart::Text("caption".into()),
-            ],
+            parts: vec![image(PNG), PromptPart::Text("caption".into())],
             ..Default::default()
         };
         let mut messages = [
