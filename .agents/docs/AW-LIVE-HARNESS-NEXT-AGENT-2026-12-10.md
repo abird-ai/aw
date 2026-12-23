@@ -101,9 +101,11 @@ OpenRouter parameter checks include inherited settings and strict schemas.
 Strict answers: schema alone means Responses. For a memory-only Turn,
 RequestOptions.schema_protocol can also select chat, messages, gemini or
 ollama. The latter two reject tools and tool history. Reuse the five-codec
-CLI, cold receipt and Chrome checks in the provider TODO. Next offline:
-qualify further exact controls or bounded media; native Ollama is still
-text-only. Check order, model constraints, usage and custody together.
+CLI, cold receipt and Chrome checks in the provider TODO. Native Ollama
+now accepts one optional caption then PNG/JPEG images (not Cloud). Check
+test_web_attachments.py for lost replies and cold downloads. A flat image
+fee does not identify how many input tokens were ordinary text.
+Next offline: check malformed generation-method and pagination metadata.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

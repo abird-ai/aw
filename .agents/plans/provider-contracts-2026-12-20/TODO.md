@@ -147,6 +147,10 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   recovered one original private Actor Input after reply loss and restart.
   Reordered files conflicted; exact retries and byte downloads made no
   additional model call.
+- [x] `cargo test -p aw-providers --features prompt-image --lib` 118/118.
+  Full CLI build, Responses structured receipt recovery, Chrome coding,
+  approval, Git Review, cold history and native PTY 15/15 passed.
+  Loopback only; no live vision model, invoice or Cloud qualification.
 
 ### Native strict answers
 

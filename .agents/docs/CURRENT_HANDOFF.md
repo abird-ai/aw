@@ -19,9 +19,13 @@ final UX acceptance.
   Turn, add `--model-request '{"schema_protocol":"chat"}'` or the matching
   `messages`, `gemini` or `ollama` codec. The latter two require tools off
   and no tool history. All five passed loopback. No durable expansion.
-- **Next offline.** Check further exact model controls or qualify a bounded
-  media input. Native Ollama remains text-only: preserve input order or
-  reject the combination, and account for media before claiming a total.
+- **[Native Ollama images](../../crates/aw-providers/README.md#send-images-to-native-ollama).**
+  Optional single caption, then ordered PNG/JPEG. CLI, tool follow-ups,
+  private attachment recovery and changed-input refusals passed offline.
+  A flat image fee cannot establish the input token split. The Cloud preset
+  stays text-only; a local listing is not proof of model support.
+- **Next offline.** Check discovery method and pagination evidence before
+  admitting model controls. Keep malformed responses out of the cache.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
   production journals, settlement across restarts and live trials have
   separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
