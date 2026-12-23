@@ -764,10 +764,7 @@ impl Ui {
             }
             #[cfg(all(feature = "net", feature = "surfaces"))]
             KeyCode::Left | KeyCode::Right | KeyCode::Char('n' | '+')
-                if self.center.filtering_machines() =>
-            {
-                ()
-            }
+                if self.center.filtering_machines() => {}
             KeyCode::Left | KeyCode::Right if page == Page::Machines => {
                 self.center.cycle_view(key.code == KeyCode::Right);
             }

@@ -194,7 +194,7 @@ impl Default for Wizard {
 }
 
 pub enum OnboardingOutcome {
-    Save(ProfileUpdate, Option<ApiKey>),
+    Save(Box<ProfileUpdate>, Option<ApiKey>),
     ChatGptPlan { profile_name: String },
     Skip,
 }
@@ -1249,7 +1249,7 @@ fn run(
                 KeyCode::Enter => {
                     let update = wizard.update();
                     match aw::config::apply_profile_update(config, update.clone()) {
-                        Ok(_) => return Ok(OnboardingOutcome::Save(update, wizard.key)),
+                        Ok(_) => return Ok(OnboardingOutcome::Save(Box::new(update), wizard.key)),
                         Err(error) => {
                             wizard.notice = error.to_string();
                         }

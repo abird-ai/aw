@@ -3377,7 +3377,7 @@ fn run_agent_with_shell_containment(
                     args.config.as_deref(),
                     &mut file_config,
                     &mut profiles,
-                    update,
+                    *update,
                     key.as_ref(),
                 )?;
                 profile_name = saved_name;

@@ -944,7 +944,7 @@ fn run() -> Result<u8> {
             tui::onboarding::OnboardingOutcome::Save(update, _) => {
                 let name = update.name.clone();
                 let before = file_config.clone();
-                let (next, saved_profile) = config::apply_profile_update(&file_config, update)?;
+                let (next, saved_profile) = config::apply_profile_update(&file_config, *update)?;
                 file_config = config::save_changes(args.config.as_deref(), &before, &next)?;
                 profiles = file_config.connections();
                 profile_name = name;

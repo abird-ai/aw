@@ -68,7 +68,7 @@ impl Host {
     ) -> Result<Option<(ProfileUpdate, Option<aw::connection_keys::ApiKey>)>> {
         match outcome {
             OnboardingOutcome::Skip => Ok(None),
-            OnboardingOutcome::Save(update, key) => Ok(Some((update, key))),
+            OnboardingOutcome::Save(update, key) => Ok(Some((*update, key))),
             #[cfg(feature = "oidc")]
             OnboardingOutcome::ChatGptPlan { profile_name } => {
                 self.flush_config()?;

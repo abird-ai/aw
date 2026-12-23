@@ -80,7 +80,9 @@ const SYSTEM: &str = concat!(
 fn host_bash(configured: Option<&std::path::Path>) -> Option<&std::path::Path> {
     let pin = configured.or(option_env!("AW_DEFAULT_BASH").map(std::path::Path::new));
     #[cfg(unix)]
-    let pin = pin.or_else(|| aw_platform::system_bash());
+    if pin.is_none() {
+        return aw_platform::system_bash();
+    }
     pin
 }
 
