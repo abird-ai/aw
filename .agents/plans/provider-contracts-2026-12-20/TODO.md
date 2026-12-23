@@ -56,8 +56,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   charges. Handle lost streams, retries and matching late charges in
   process. Missing audio and video counts preclude a full text-only
   estimate. Messages input and Gemini output totals retain independent
-  cumulative counters across partial frames. CLI estimates use explicit
-  quantities, not stored Turns.
+  cumulative counters across partial frames. Check Gemini modality
+  breakdowns against their own totals before pricing a live attempt.
+  CLI estimates use explicit quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
   Text and native tool rounds, accepted Turn confirmation and explicit
@@ -180,6 +181,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Gemini detail validation: reproduced a 12 microUSD complete estimate
+  for 8 prompt tokens itemized against 7 on `9e4ae12f`. Same rates and
+  consistent counts still give 12. Prompt, cached and candidate overruns
+  now give `InconsistentCounters` and no estimate. Isolated provider
+  library 114/114 and HTTP 21/21. Repeated the build, lint, feature,
+  media, Chrome and native PTY checks below. All passed with the same
+  minimal warnings.
 - [x] Split usage frames: reproduced Messages 6 instead of 18 input
   tokens and Gemini 2 instead of 5 output on `99257ed9`. Rechecked
   independent counters, explicit zero and an impossible cache miss

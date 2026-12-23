@@ -84,6 +84,55 @@ fn omitted_audio_detail_differs_from_zero_on_a_text_card() {
 }
 
 #[test]
+fn gemini_modality_counts_cannot_exceed_their_parent_total() {
+    use aw_agent_core::completion::Usage;
+    use serde_json::json;
+    let profile = Profile::for_endpoint(
+        crate::config::ProviderKind::Gemini,
+        "https://example.invalid",
+    );
+    let meter = Meter::new("work", |_| {}).unwrap();
+    let mut pending = meter.begin(&profile, "m", None, None);
+    let totals = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(5),
+    };
+    pending.terminal(&totals);
+    let attempt = pending.report.as_mut().unwrap();
+    let mut tariff = ReportedTariff::default();
+    for unit in [InputToken, VideoInputToken, OutputToken, ReasoningToken] {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    attempt.quote = Some(Quote {
+        model: "m".into(),
+        origin: PriceOrigin::UserOverride,
+        observed_at: None,
+        tariff,
+    });
+    let frame = |text, candidates| {
+        json!({"usageMetadata":{
+            "promptTokensDetails":[{"modality":"TEXT","tokenCount":text},{"modality":"VIDEO","tokenCount":4}],
+            "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":candidates}],
+            "thoughtsTokenCount":3
+        }})
+    };
+    attempt.observation.gemini(&frame(3, 2), &totals);
+    assert_eq!(attempt.estimate().estimated_micro_usd(), Some(12));
+    // Thoughts are not part of the candidate breakdown.
+    let cache = json!({"usageMetadata":{"cachedContentTokenCount":1,
+        "cacheTokensDetails":[{"modality":"TEXT","tokenCount":2}]}});
+    for invalid in [frame(4, 2), frame(3, 3), cache] {
+        let mut bad = attempt.clone();
+        bad.observation.gemini(&invalid, &totals);
+        let estimate = bad.estimate();
+        assert_eq!(estimate.estimated_micro_usd(), None);
+        assert!(estimate.gaps.contains(&Gap::InconsistentCounters));
+    }
+}
+
+#[test]
 fn contradictory_totals_do_not_discard_the_independent_charge() {
     let raw = r#"{"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":5,
         "cost":9999.000000000001,"is_byok":true,

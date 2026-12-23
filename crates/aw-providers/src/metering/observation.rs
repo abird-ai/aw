@@ -244,22 +244,40 @@ impl Observation {
                 totals.output_tokens,
             );
         }
-        for (key, modality, field) in [
-            ("promptTokensDetails", "AUDIO", &mut b.audio_input),
-            ("cacheTokensDetails", "AUDIO", &mut b.cached_audio),
-            ("candidatesTokensDetails", "AUDIO", &mut b.audio_output),
-            ("promptTokensDetails", "VIDEO", &mut b.video_input),
-            ("promptTokensDetails", "IMAGE", &mut b.image_tokens),
+        // Candidate details exclude thoughts even though our output total includes them.
+        let candidates = totals
+            .output_tokens
+            .and_then(|n| n.checked_sub(b.reasoning.unwrap_or(0)));
+        for (key, limit) in [
+            ("promptTokensDetails", totals.input_tokens),
+            ("cacheTokensDetails", b.cache_read),
+            ("candidatesTokensDetails", candidates),
         ] {
-            if let Some(list) = u[key].as_array() {
-                let mut entries = list.iter().filter(|v| v["modality"] == modality);
-                if let Some(detail) = entries.next() {
-                    self.invalid_usage |=
-                        entries.next().is_some() || detail["tokenCount"].is_null();
-                    counter(field, &detail["tokenCount"], &mut self.invalid_usage);
+            let Some(list) = u[key].as_array() else {
+                self.invalid_usage |= !u[key].is_null();
+                continue;
+            };
+            // A partial breakdown need not exhaust its parent.
+            let mut remaining = limit.unwrap_or(u64::MAX);
+            let mut seen = std::collections::BTreeSet::new();
+            for detail in list {
+                let (Some(kind), Some(n)) =
+                    (detail["modality"].as_str(), detail["tokenCount"].as_u64())
+                else {
+                    self.invalid_usage = true;
+                    continue;
+                };
+                self.invalid_usage |= !seen.insert(kind) || n > remaining;
+                remaining = remaining.saturating_sub(n);
+                match (key, kind) {
+                    ("promptTokensDetails", "AUDIO") => b.audio_input = Some(n),
+                    ("promptTokensDetails", "VIDEO") => b.video_input = Some(n),
+                    ("promptTokensDetails", "IMAGE") => b.image_tokens = Some(n),
+                    ("cacheTokensDetails", "AUDIO") => b.cached_audio = Some(n),
+                    ("candidatesTokensDetails", "AUDIO") => b.audio_output = Some(n),
+                    (_, "TEXT") => {}
+                    _ => self.additional_work |= n != 0,
                 }
-            } else if !u[key].is_null() {
-                self.invalid_usage = true;
             }
         }
     }

@@ -280,6 +280,11 @@ user's settings elsewhere.
   text-only rate card cannot price the ordinary remainder. Check
   `MissingDetail` and any ambiguous cache overlap. An explicit zero
   differs from a missing count; other priced lines are not a total.
+- For live billing diagnostics use `Attempt::estimate()`, not just the
+  raw counters. Each Gemini breakdown can be partial, but cannot repeat
+  a modality or exceed the known prompt, cached or candidate count.
+  Candidate counts exclude thoughts. Inconsistent usage blocks arithmetic
+  without discarding the model reply or an independent reported charge.
 - [Estimator](src/metering/estimate.rs): disjoint lines, checked trillionths
   of USD, round the sum once for microUSD display. Price requests, tokens,
   input images and searches only with compatible evidence. Inspect gaps:

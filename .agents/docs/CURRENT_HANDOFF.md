@@ -70,8 +70,8 @@ These checkpoints preserve context for [Codex / Pi work](../plans/harness-trial-
    apply to one live Turn only. [Snapshot admission](SDK.md#require-a-model-snapshot)
    is explicit and offline in the SDK and [full CLI](CLI.md#model-policy-and-discovery-scopes).
    Partial stream updates retain Messages cache counts and Gemini reasoning
-   tokens. Media estimates need token detail, not just aggregate input usage.
-   No durable private state.
+   tokens. Use `Attempt::estimate()` for streamed usage: conflicting Gemini
+   modality counts prevent a total. No durable private state.
 - **[Pi and the wider plans](../plans/harness-trial-foundations-2026-12-20/PARITY.md#delivery-order).**
    The [installed TypeScript review package](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
    passed on the real host, including reply loss after State commit.
