@@ -577,6 +577,23 @@ mod tests {
         assert_eq!(view.info.supports_tools, Some(true));
         assert_eq!(view.local.capabilities.thinking, None);
         assert!(p.effective_models().is_empty());
+
+        use crate::config::{GenerationOptions, RouterReasoning};
+        let admit = |reasoning| {
+            let request = crate::config::RequestOptions {
+                options: Some(GenerationOptions::Openrouter { reasoning }),
+                ..Default::default()
+            };
+            info.admit(p.resolve_request(&info.id, &request).unwrap())
+        };
+        use crate::config::ReasoningEffort::{High, Low};
+        assert!(admit(RouterReasoning::Disabled).is_err());
+        assert!(admit(RouterReasoning::MaxTokens(64)).is_err());
+        assert!(admit(RouterReasoning::Effort(Low)).is_err());
+        assert_eq!(
+            admit(RouterReasoning::Effort(High)).unwrap().tools,
+            Some(false)
+        );
         assert_eq!(third_party[0].supports_thinking, None);
         assert_eq!(
             rated[0]

@@ -11,6 +11,7 @@ mod media;
 mod stream;
 
 use crate::{
+    catalog::AdmittedRequest,
     config::{Adapter, Dialect, GenerationOptions, ModelContract, Profile, Protocol, ToolSupport},
     Error, Message, Result,
 };
@@ -425,6 +426,9 @@ impl HttpProvider {
             .as_ref()
             .or(self.credential.as_ref())
             .map(|k| k.as_str());
+        if let Some(request) = turn.and_then(|(_, options)| AdmittedRequest::from_turn(options)) {
+            request.check_dispatch(key)?;
+        }
         let request = self.adapter.authorize_http(request, key)?;
         if let Some(invocation) = admitted {
             invocation.revalidate()?;
@@ -541,7 +545,11 @@ impl Profile {
             Some(options) => self.request_options(options)?,
             None => None,
         };
-        let contract = self.generation_contract(model, request)?;
+        let local = self.generation_contract(model, request)?;
+        let contract = match options.and_then(AdmittedRequest::from_turn) {
+            Some(admitted) => admitted.revalidate(self, model, local)?,
+            None => local,
+        };
         #[cfg(feature = "prompt-image")]
         if let Some(options) = options.filter(|o| o.has_input_parts()) {
             options.check_model_input(&contract.capabilities.model_facts())?;
@@ -582,7 +590,10 @@ impl Profile {
                 "this provider build cannot encode prompt parts",
             ));
         }
-        options.generation()
+        match AdmittedRequest::from_turn(options) {
+            Some(admitted) => Ok(Some(&admitted.request)),
+            None => options.generation(),
+        }
     }
 }
 impl Provider for HttpProvider {

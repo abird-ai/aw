@@ -212,8 +212,8 @@ user's settings elsewhere.
   generic discovery does not access OAuth credentials.
 - Filters run on the local view, not the upstream request. A refresh stores
   the complete validated observation under its original account scope.
-  A fresh empty match is not a cache miss. Only local settings, never a
-  mutable discovery cache, enter the generation contract.
+  A fresh empty match is not a cache miss. Generation defaults to local
+  settings; dispatch never reads a mutable discovery cache.
 
 ## Resolve model capabilities and rates
 
@@ -237,6 +237,11 @@ user's settings elsewhere.
   report modalities, parameters, reasoning defaults and efforts. Only
   `aw model endpoints AUTHOR/MODEL --provider-profile openrouter` requests
   serving variants. One public read, no key, probing or route selection.
+- [Require a fresh observation](../../.agents/docs/SDK.md#require-a-model-snapshot)
+  for one memory-only Turn with `Cache::admit_request`. This opt-in check
+  intersects the local contract with the exact cached model. A local
+  correction in the display projection cannot erase a discovery refusal.
+  Missing facts remain unknown. Refresh separately; no automatic fallback.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
   pricing. The simple token projection omits conditional prices, discounts
   and nonzero request fees. Use `Cache::quote` for the whole selected card.

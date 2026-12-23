@@ -55,7 +55,8 @@ These checkpoints preserve context for [Codex / Pi work](../plans/harness-trial-
    and [live compaction selection](SDK.md#choose-compaction-for-a-live-session).
    Profile defaults, local CLI and native menus; standalone Responses requires
    an SDK owner journal. [Per-request controls](SDK.md#override-one-request)
-   apply to one live Turn only. No durable private state.
+   apply to one live Turn only. [Snapshot admission](SDK.md#require-a-model-snapshot)
+   is explicit and offline. No durable private state.
 - **[Pi and the wider plans](../plans/harness-trial-foundations-2026-12-20/PARITY.md#delivery-order).**
    The [installed TypeScript review package](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
    passed on the real host, including reply loss after State commit.

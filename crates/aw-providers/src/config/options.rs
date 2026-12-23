@@ -81,6 +81,15 @@ pub struct ModelContract {
 }
 
 impl ModelContract {
+    pub(crate) fn check_generation(self) -> Result<Self> {
+        if self.capabilities.thinking == Some(false) && self.thinking == Some(true) {
+            return Err(Error::Unavailable(
+                "active thinking unavailable on selected model",
+            ));
+        }
+        Ok(self)
+    }
+
     pub(crate) fn requires_replay(self) -> bool {
         self.dialect == Dialect::Deepseek && self.thinking == Some(true)
     }
@@ -240,13 +249,7 @@ impl Profile {
                 "generation overrides are unavailable for OAuth",
             ));
         }
-        let contract = self.selected_contract(model, request)?;
-        if contract.capabilities.thinking == Some(false) && contract.thinking == Some(true) {
-            return Err(Error::Unavailable(
-                "active thinking unavailable on selected model",
-            ));
-        }
-        Ok(contract)
+        self.selected_contract(model, request)?.check_generation()
     }
 
     fn selected_contract(

@@ -3,6 +3,7 @@
 //! account, tool, provider fallback, or permission to run network requests.
 //!
 //! Only an explicitly requested refresh or guided setup contacts a provider.
+mod admission;
 mod facets;
 use crate::{
     config::{
@@ -11,6 +12,7 @@ use crate::{
     },
     Error, Result,
 };
+pub use admission::AdmittedRequest;
 pub use facets::{ModelFacets, RateRule, RateUnit, ReasoningInfo, ReportedRate, ReportedTariff};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,7 @@ use zeroize::Zeroizing;
 
 const PRICE_VERSION: u8 = 1;
 const MODEL_VERSION: u8 = 2;
-pub(crate) const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+const CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PRICE_BYTES: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 2048;
@@ -276,9 +278,14 @@ pub struct CatalogSnapshot {
     pub fetched_at: u64,
     pub models: Vec<ModelInfo>,
 }
+pub(crate) fn fresh_at(fetched_at: u64, now: u64) -> bool {
+    now.checked_sub(fetched_at)
+        .is_some_and(|age| age <= CACHE_TTL_SECS)
+}
+
 impl CatalogSnapshot {
     pub fn fresh(&self, now: u64) -> bool {
-        self.fetched_at <= now && now - self.fetched_at <= CACHE_TTL_SECS
+        fresh_at(self.fetched_at, now)
     }
     // A fresh snapshot can have no matches. That is not a cache miss.
     fn scoped(mut self, profile: &Profile) -> Self {
@@ -866,13 +873,31 @@ impl View {
         })
     }
 }
-/// A private, preselected verifier; never part of an exported quote.
+/// Private verifier for an observation or rate card, not an account grant.
+#[derive(Clone)]
+struct CredentialCheck {
+    salt: [u8; 32],
+    tag: String,
+}
+
+impl CredentialCheck {
+    fn new(salt: &str, tag: String) -> Result<Self> {
+        Ok(Self {
+            salt: decode_salt(salt)?,
+            tag,
+        })
+    }
+
+    fn matches(&self, key: Option<&str>) -> bool {
+        self.tag == salted_tag(&self.salt, key.unwrap_or_default().as_bytes())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PinnedQuote {
     quote: crate::metering::Quote,
     destination: String,
-    salt: [u8; 32],
-    tag: String,
+    credential: CredentialCheck,
 }
 
 impl PinnedQuote {
@@ -881,8 +906,7 @@ impl PinnedQuote {
         destination: &str,
         key: Option<&str>,
     ) -> Option<crate::metering::Quote> {
-        let same = self.destination == destination
-            && self.tag == salted_tag(&self.salt, key.unwrap_or_default().as_bytes());
+        let same = self.destination == destination && self.credential.matches(key);
         same.then(|| self.quote.clone())
     }
 }
@@ -925,8 +949,7 @@ impl Cache {
                         tariff: (&rate).into(),
                     },
                     destination,
-                    salt: decode_salt(&layer.salt_hex)?,
-                    tag: layer.credential_tag,
+                    credential: CredentialCheck::new(&layer.salt_hex, layer.credential_tag)?,
                 }));
             }
         }
@@ -952,8 +975,7 @@ impl Cache {
                 tariff,
             },
             destination,
-            salt: decode_salt(&snapshot.salt_hex)?,
-            tag: snapshot.credential_tag,
+            credential: CredentialCheck::new(&snapshot.salt_hex, snapshot.credential_tag)?,
         }))
     }
 
@@ -1034,6 +1056,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         root
     }
+    #[test]
+    fn admitted_request_needs_fresh_scoped_evidence_and_an_unchanged_contract() -> Result<()> {
+        use crate::config::{Dialect, ReasoningEffort, RequestOptions};
+        use aw_agent_core::TurnOptions;
+
+        let root = temp_dir("admit");
+        let cache = Cache::at(&root);
+        let mut profile = Profile::for_endpoint(ProviderKind::Openai, "https://one.invalid/v1");
+        profile.model = Some("configured".into());
+        profile.policy.discovery = Some(DiscoveryMode::Cached);
+        let mut info = ModelInfo::configured("exact".into());
+        info.origin = ModelOrigin::ProviderDiscovery;
+        info.supports_thinking = Some(false);
+        info.supports_tools = Some(false);
+        let at = now()?;
+        let admit = || cache.admit_request(&profile, "exact", RequestOptions::default());
+        for timestamp in [at - CACHE_TTL_SECS - 1, at + 3600] {
+            cache.store(&profile, vec![info.clone()], timestamp)?;
+            assert!(admit().is_err());
+        }
+        cache.store(&profile, vec![info], at)?;
+        assert!(cache
+            .admit_request(&profile, "configured", RequestOptions::default())
+            .is_err());
+        assert!(cache
+            .admit_request(
+                &profile,
+                "exact",
+                RequestOptions {
+                    reasoning_effort: Some(ReasoningEffort::High),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        let selected = admit()?;
+        assert_eq!(selected.fetched_at(), at);
+        assert_eq!(selected.contract().capabilities.tools, Some(false));
+        assert_eq!(profile.resolve_capabilities("exact").tools, None);
+        let options = TurnOptions::default().with_generation(selected);
+        profile.validate_model_options("exact", &options)?;
+        assert!(profile.validate_model_options("other", &options).is_err());
+        let mut changed = profile.clone();
+        changed.base_url = "https://two.invalid/v1".into();
+        assert!(changed.validate_model_options("exact", &options).is_err());
+        let mut changed = profile.clone();
+        changed.dialect = Some(Dialect::Openrouter);
+        assert!(changed.validate_model_options("exact", &options).is_err());
+        profile.policy.discovery = Some(DiscoveryMode::Manual);
+        assert!(profile.validate_model_options("exact", &options).is_err());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn private_salted_account_cache_fences_key_changes_and_offline_metadata() {
         let root = temp_dir("secret");

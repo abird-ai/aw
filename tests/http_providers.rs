@@ -15,6 +15,9 @@ use tokio::{
 #[path = "http_providers/compaction.rs"]
 mod compaction;
 
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 type Request = oneshot::Receiver<(String, Value)>;
 
 async fn fixture(
@@ -461,27 +464,63 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
     )
     .unwrap();
     let profile = profile.with_session_policy(Some(session))?;
-    let http = aw::provider::LazyHttpProvider::new(profile, Duration::from_secs(3))?;
+    let http = aw::provider::LazyHttpProvider::new(profile.clone(), Duration::from_secs(3))?;
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
         .tool_policy(policy)
         .tool(compaction::Echo)
         .build()?;
-    let options = |max_tokens| {
-        TurnOptions::default().with_generation(config::RequestOptions {
-            max_tokens: Some(max_tokens),
-            reasoning_effort: Some(config::ReasoningEffort::High),
-            reset: [config::Reset::Temperature].into(),
-            ..Default::default()
-        })
+    let request = |max_tokens| config::RequestOptions {
+        max_tokens: Some(max_tokens),
+        reasoning_effort: Some(config::ReasoningEffort::High),
+        reset: [config::Reset::Temperature].into(),
+        ..Default::default()
     };
     assert!(agent
-        .prompt_with_options("blocked", &options(513), pending(), |_| Ok(()))
+        .prompt_with_options(
+            "blocked",
+            &TurnOptions::default().with_generation(request(513)),
+            pending(),
+            |_| Ok(())
+        )
         .await
         .is_err());
+
+    let dir = test_support::temp_dir("request");
+    let cache = aw::catalog::Cache::at(&dir);
+    let mut info = aw::catalog::ModelInfo::configured("writer".into());
+    info.origin = aw::catalog::ModelOrigin::ProviderDiscovery;
+    info.output_tokens = Some(400);
+    info.supports_tools = Some(true);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info], now)?;
+    assert!(cache
+        .admit_request(&profile, "writer", request(401))
+        .is_err());
+    let admitted = cache.admit_request(&profile, "writer", request(400))?;
+    assert_eq!(admitted.contract().capabilities.tools, Some(true));
+    let options = TurnOptions::default().with_generation(admitted);
+    std::fs::remove_dir_all(dir)?;
+
+    // The key actually selected by the executor must match even on its first call.
+    let other = HttpProvider::new_with_credential(
+        profile,
+        zeroize::Zeroizing::new("other".into()),
+        Duration::from_secs(3),
+    )?;
+    let mut changed =
+        Agent::builder(Arc::new(other), AgentOptions::new("work", "writer")).build()?;
+    let blocked = changed
+        .prompt_with_options("wrong account", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(blocked.outcome, Outcome::Failed);
+    assert_eq!(
+        blocked.error,
+        Some(aw::Error::Denied("model snapshot credential changed").to_string())
+    );
     let first = agent
-        .prompt_with_options("go", &options(400), pending(), |_| Ok(()))
+        .prompt_with_options("go", &options, pending(), |_| Ok(()))
         .await?;
     assert_eq!(first.answer, "first");
     assert!(!serde_json::to_string(&first)

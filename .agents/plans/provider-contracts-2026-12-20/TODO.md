@@ -63,6 +63,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   revision checks, profile defaults and local Session overrides. Full
   context, recent Turns, registered public projectors, JSONL summary and
   supported private methods. No remote RPC or persisted override.
+- [x] **[Admitted snapshot](../../docs/SDK.md#require-a-model-snapshot).**
+  One native HTTP request can require the fresh discovery row. Intersect
+  constraints, revalidate the exact local contract, expiry and dispatch
+  credential. No cache reads in the Agent loop or changes to grants.
+
 ## Remaining work
 
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
@@ -72,9 +77,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   discounts, route-specific guarantees, additional media units and
   cross-restart settlement remain open. Get explicit approval before
   changing durable receipts, protocol or schema.
-- [ ] **Further request coverage.** Optional selection of admitted
-  snapshots, more exact model rules and native controls. No automatic
-  negotiation, implicit refresh or cross-Turn private reasoning custody.
+- [ ] **Further request coverage.** Full CLI snapshot opt-in, more exact
+  model rules and native controls. No automatic negotiation, implicit
+  refresh or cross-Turn private reasoning custody.
 - [ ] **Extended operations.** Add media input/output operations by codec,
   executor, custody and billing support. No universal compatibility claim.
 
@@ -98,6 +103,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 - [x] `python3 -B examples/sdk-client/test_web_approval.py --aw "$PWD/target/debug/aw" --chrome "$(command -v google-chrome)"`:
   loopback Chrome coding, approval, lost reply and reopen passed.
   Retained daily executable untouched.
+
+### Live snapshot admission
+
+- [x] Isolated `cargo test -p aw-providers --features prompt-media --lib`
+  111/111 and `cargo test -p aw-cli --test http_providers` 19/19 (built
+  with `--no-run`, ran the binaries in a private namespace). Covered stale,
+  future, wrong model, destination, dialect, manual policy, reasoning,
+  output limits and a changed credential. Corrected the first assertion:
+  the executor refusal settles a failed Turn, not an outer error. After
+  cache removal, both tool rounds passed and the next Turn used defaults.
+- [x] `cargo fmt --all -- --check`; `cargo clippy` with `-D warnings` for
+  provider media all-targets and CLI HTTP test + binary after fixing three
+  pre-existing CLI lints (`ecb11fee`; 15 isolated onboarding and Command
+  Center tests passed). `cargo check --no-default-features` for providers
+  and CLI with `--features minimal` (same two unused functions). Local only.
 
 ### Typed contracts and discovery
 

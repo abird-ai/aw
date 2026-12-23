@@ -1625,6 +1625,34 @@ let turn = agent.prompt_with_options("Review the diff", &options,
   a type mismatch is an error. Never serialize arbitrary settings into
   provider payloads or the journal.
 
+### Require a model snapshot
+
+For a live HTTP Turn, pass an admitted request **instead of** the plain
+`RequestOptions` above. Select evidence before starting the Turn:
+
+```rust
+use aw_providers::catalog::Cache;
+
+let admitted = Cache::default_user()?.admit_request(&session, "writer", request)?;
+let observed_at = admitted.fetched_at();
+let caps = admitted.contract().capabilities;
+let options = TurnOptions::default().with_generation(admitted);
+```
+
+- Offline selection may resolve the configured key. Requires discovery
+  enabled (cached or online), an exact provider observation no more than
+  24 hours old and the same destination, credential and local model contract
+  at use. Manual catalogs, configured IDs and bundled references do not
+  substitute. Expiry during tool follow-up stops dispatch; no implicit refresh.
+- [Admission](../../crates/aw-providers/src/catalog/admission.rs) checks
+  known text, tool, media and reasoning restrictions, retirement and output
+  limits. Excessive `max_tokens` fails rather than being clamped. Unknown
+  fields do not prove support. No prompt token count, serving-endpoint pin,
+  price guarantee or grant. No change to other Turns or Agent metadata.
+- Keep this process-local. The selection and key verifier are not request
+  JSON, history or durable configuration. A cache edit cannot change the
+  selected evidence. For a new selection call `admit_request` again.
+
 ## Meter HTTP attempts
 
 Attach a trusted, nonblocking callback to `HttpProvider` or

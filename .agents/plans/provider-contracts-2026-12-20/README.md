@@ -52,8 +52,11 @@ The [local resolver](../../../crates/aw-providers/src/config/options.rs)
 returns a typed HTTP `ModelContract`. [Capabilities](../../../crates/aw-providers/src/config/capabilities.rs)
 combine hard ceilings with local declarations. [ModelView](../../../crates/aw-providers/src/catalog.rs)
 adds observations and an independent display projection. Neither selects
-an upstream variant. Today's controls are profile/model defaults, not
-a new remote per-invocation protocol.
+an upstream variant. [Explicit snapshot admission](../../docs/SDK.md#require-a-model-snapshot)
+adds immutable discovery constraints to one live request, not a remote
+per-invocation protocol. Model policy still applies first. No cache reads
+in the Agent loop, inferred availability, credential inheritance or retry
+on stale observations.
 Grow it by typed operation families as real codecs land. Avoid both a
 single expanding `ProviderKind` match and arbitrary request-body patches.
 

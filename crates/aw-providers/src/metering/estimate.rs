@@ -1,9 +1,7 @@
 //! Disjoint quantities, exact USD arithmetic and independent comparison.
 //! Amounts are in pico-USD; round only the final ordinary display amount.
 use super::{parse_pico, Attempt, Breakdown, Charge, Currency, Outcome};
-use crate::catalog::{
-    PriceOrigin, Pricing, RateUnit, ReportedRate, ReportedTariff, CACHE_TTL_SECS,
-};
+use crate::catalog::{fresh_at, PriceOrigin, Pricing, RateUnit, ReportedRate, ReportedTariff};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use RateUnit::*;
@@ -172,10 +170,7 @@ impl Attempt {
 
 impl Quote {
     pub fn fresh_at(&self, at: u64) -> Option<bool> {
-        self.observed_at.map(|observed| {
-            at.checked_sub(observed)
-                .is_some_and(|age| age <= CACHE_TTL_SECS)
-        })
+        self.observed_at.map(|observed| fresh_at(observed, at))
     }
 }
 
