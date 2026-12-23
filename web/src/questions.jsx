@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { api } from "./api.js";
 import { canAnswerQuestion } from "../model.js";
 
@@ -49,12 +49,13 @@ function Question(props) {
     } catch (error) { failure(error); }
     finally { if (current()) setBusy(false); }
   }
-  createEffect(on(() => props.online && props.callStatus, status => { if (status) void inspect(); }));
+  createEffect(() => props.online && props.callStatus, status => { if (status) void inspect(); });
 
   // Registration follows the running tool record and publishes a changed event.
-  createEffect(() => {
-    if (props.online && receipt()?.status === "opening" && props.sequence !== checkedAt() && !busy()) void inspect();
-  });
+  createEffect(
+    () => props.online && receipt()?.status === "opening" && props.sequence !== checkedAt() && !busy(),
+    ready => { if (ready) void inspect(); },
+  );
 
   async function respond(action) {
     const text = answer();
@@ -102,7 +103,7 @@ function Question(props) {
         <Show when={writable(receipt()?.status)}>
           <div class="question-actions">
             <For each={question().options}>{option =>
-              <button class="quiet" type="button" disabled={busy()} aria-pressed={answer() === option}
+              <button class="quiet" type="button" disabled={busy()} aria-pressed={String(answer() === option)}
                 onClick={() => setAnswer(option)}>{option}</button>
             }</For>
             <Show when={receipt()?.status === "waiting"}>

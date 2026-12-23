@@ -1,8 +1,8 @@
 // A tab keeps its latest gesture identifiers so a lost response can be inspected
 // under current authority. The exact text and revision for an explicit retry stay in memory.
-import { createSignal } from "solid-js";
+import { createSignal, onSettled } from "solid-js";
 import { api } from "./api.js";
-import { restoreTurnInputIds, steerStatus, followupStatus } from "../model.js";
+import { randomUUID, restoreTurnInputIds, steerStatus, followupStatus } from "../model.js";
 
 function load(storageKey) {
   try {
@@ -109,7 +109,7 @@ export function createTurnInput(kind, { current, expire, clearDraft, resumeTarge
     setBusy(false);
     if (refreshRequested) {
       refreshRequested = false;
-      void inspect();
+      onSettled(() => { if (token === epoch) void inspect(); });
     }
   }
 
@@ -131,8 +131,9 @@ export function createTurnInput(kind, { current, expire, clearDraft, resumeTarge
   async function send(target, draft, retry = false) {
     if (busy() || !current(target) || (retry ? !canRetry() : !canStart())) return;
     const token = ++epoch;
-    const ids = retry ? saved() : {request_id: target.request_id, key: crypto.randomUUID()};
-    if (!ids || (retry && !original())) return;
+    const ids = retry ? saved() : {request_id: target.request_id, key: randomUUID()};
+    let attempt = retry ? original() : null;
+    if (!ids || (retry && !attempt)) return;
     setBusy(true);
     let submitted = false;
     try {
@@ -140,13 +141,13 @@ export function createTurnInput(kind, { current, expire, clearDraft, resumeTarge
         const plan = await api(endpoint, {action: "inspect", ...ids});
         if (token !== epoch || !current(target)) return;
         if (!Number.isSafeInteger(plan.inputs_revision) || plan.inputs_revision < 1) throw new Error("Invalid Input plan revision.");
-        setOriginal({target, text: draft.text, origin: draft.origin, revision: plan.inputs_revision});
+        attempt = {target, text: draft.text, origin: draft.origin, revision: plan.inputs_revision};
+        setOriginal(attempt);
         remember(ids);
         setReceipt(null);
         setLastResume(null);
         setState(null);
       }
-      const attempt = original();
       submitted = true;
       setMessage(followup ? "Queuing follow-up…" : "Submitting steer…");
       const result = await api(endpoint, {

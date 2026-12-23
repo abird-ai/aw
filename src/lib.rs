@@ -32,6 +32,7 @@ pub mod actor_owner;
 pub mod agent_jobs;
 #[cfg(feature = "durable")]
 pub mod agent_lifecycle;
+pub mod connection_keys;
 pub mod context;
 #[cfg(feature = "durable")]
 pub mod context_flow;
@@ -111,6 +112,7 @@ impl SecretStoreHttpProvider {
             .map_err(|_| Error::Config("selected server credential must be UTF-8".into()))?;
         let mut profile = self.profile.clone();
         profile.api_key_env = None;
+        profile.api_key_id = None;
         provider::HttpProvider::new_with_credential(
             profile,
             Zeroizing::new(credential.to_owned()),
@@ -577,8 +579,7 @@ pub fn register_persisted_server_account(
     Ok(true)
 }
 
-/// Build the local control plane before any provider/model exists. This is used
-/// only for the same-user loopback web UI so Settings can be opened first. The
+/// Build the local control plane before any provider/model exists. The
 /// placeholder account is revoked before returning and can never be selected.
 pub fn unconfigured_execution(
     settings: &config::Settings,
@@ -593,7 +594,29 @@ pub fn unconfigured_execution_with_runtime<'a>(
     _ctx: &context::ExecutionContext,
     tool_options: impl Into<aw_host::LocalTools<'a>>,
 ) -> Result<ConfiguredExecution> {
-    let actor = PrincipalId::new(aw_platform::local_principal()?)?;
+    unconfigured_for_actor(
+        settings,
+        tool_options,
+        PrincipalId::new(aw_platform::local_principal()?)?,
+    )
+}
+
+/// Network browsers can pair before a model is configured, but never as the
+/// local Settings owner or with an implicit provider grant.
+#[cfg(feature = "durable")]
+pub fn unconfigured_browser_execution_with_runtime<'a>(
+    settings: &config::Settings,
+    ctx: &context::ExecutionContext,
+    tool_options: impl Into<aw_host::LocalTools<'a>>,
+) -> Result<ConfiguredExecution> {
+    unconfigured_for_actor(settings, tool_options, sessions::actor(ctx, true)?)
+}
+
+fn unconfigured_for_actor<'a>(
+    settings: &config::Settings,
+    tool_options: impl Into<aw_host::LocalTools<'a>>,
+    actor: PrincipalId,
+) -> Result<ConfiguredExecution> {
     let mut options = AgentOptions::new(settings.profile_name.clone(), "__unconfigured");
     options.system_prompt = settings.system_prompt.clone();
     options.request_timeout = settings.request_timeout;

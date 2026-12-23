@@ -92,6 +92,45 @@ pub struct CompactionDefaults {
     pub compact_threshold: Option<u32>,
 }
 
+type KeyReader = fn(&str, &Profile) -> Result<zeroize::Zeroizing<String>>;
+
+/// Only the generation is serialized. Deserialization never grants vault access.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StoredKey {
+    pub(crate) id: String,
+    #[serde(skip)]
+    reader: Option<(String, KeyReader)>,
+}
+
+impl PartialEq for StoredKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl StoredKey {
+    pub fn fresh() -> Result<Self> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| Error::Storage("OS randomness unavailable"))?;
+        Ok(Self {
+            id: format!("{:032x}", u128::from_be_bytes(nonce)),
+            reader: None,
+        })
+    }
+
+    pub fn bind(&mut self, name: &str, read: KeyReader) {
+        self.reader = Some((name.to_owned(), read));
+    }
+
+    pub(crate) fn resolve(&self, profile: &Profile) -> Result<zeroize::Zeroizing<String>> {
+        let (name, read) = self.reader.as_ref().ok_or(Error::Denied(
+            "stored API key requires the local connection owner",
+        ))?;
+        read(name, profile)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -124,6 +163,8 @@ pub struct Profile {
     #[serde(default)]
     pub models: Vec<String>,
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_id: Option<StoredKey>,
     /// Optional SecretStore-backed OAuth connector ID. This is metadata only;
     /// access/refresh/id token values never enter ordinary profile configuration.
     #[serde(default)]
@@ -258,6 +299,55 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalTarget {
+    #[default]
+    Session,
+    Host,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShellStartup {
+    #[default]
+    User,
+    Login,
+    Clean,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalDirectory {
+    #[default]
+    Session,
+    SelectedGit,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostConfirmation {
+    #[default]
+    LeavingSandbox,
+    Always,
+}
+
+/// Native human preferences, never model tool permissions.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalPreferences {
+    pub target: TerminalTarget,
+    pub startup: ShellStartup,
+    pub directory: TerminalDirectory,
+    pub confirm_host: HostConfirmation,
+}
+
+impl TerminalPreferences {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UiConfig {
     /// Ordered status rows owned entirely by the built-in status-line extension.
@@ -277,6 +367,11 @@ pub struct UiConfig {
     pub workspace_editor_padding_x: u8,
     /// Horizontal padding for Workspace content/transcript views.
     pub workspace_output_padding: u8,
+    /// New native Workspace terminals only. Never an Agent tool grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_shell: Option<String>,
+    #[serde(skip_serializing_if = "TerminalPreferences::is_default")]
+    pub terminal: TerminalPreferences,
     pub autocomplete_max_visible: u8,
     pub show_performance: bool,
     pub show_ttft: bool,
@@ -312,6 +407,10 @@ struct UiConfigWire {
     workspace_editor_padding_x: Option<u8>,
     #[serde(default)]
     workspace_output_padding: Option<u8>,
+    #[serde(default)]
+    terminal_shell: Option<String>,
+    #[serde(default)]
+    terminal: TerminalPreferences,
     #[serde(default)]
     autocomplete_max_visible: Option<u8>,
     #[serde(default)]
@@ -474,6 +573,8 @@ impl<'de> Deserialize<'de> for UiConfig {
             workspace_output_padding: wire
                 .workspace_output_padding
                 .unwrap_or(defaults.workspace_output_padding),
+            terminal_shell: wire.terminal_shell,
+            terminal: wire.terminal,
             autocomplete_max_visible: wire
                 .autocomplete_max_visible
                 .unwrap_or(defaults.autocomplete_max_visible),
@@ -501,6 +602,8 @@ impl Default for UiConfig {
             // content minimal without visually touching pane borders.
             workspace_editor_padding_x: 1,
             workspace_output_padding: 1,
+            terminal_shell: None,
+            terminal: TerminalPreferences::default(),
             autocomplete_max_visible: 5,
             show_performance: true,
             show_ttft: false,
@@ -521,12 +624,36 @@ pub struct ProfileUpdate {
     pub default_model: Option<String>,
     pub models: Vec<String>,
     pub api_key_env: Option<String>,
+    pub api_key_id: Option<StoredKey>,
     pub oauth_connector: Option<String>,
     pub oauth_host_id: Option<String>,
     pub allow_insecure_http: bool,
     pub token_field: TokenField,
     pub include_usage: bool,
     pub make_default: bool,
+}
+
+impl ProfileUpdate {
+    /// Start an edit without replacing the allowlist or making this connection
+    /// the startup default. Non-editable options are retained by apply_profile_update.
+    pub fn from_profile(name: &str, profile: &Profile) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind: profile.kind,
+            dialect: profile.dialect,
+            base_url: profile.base_url.clone(),
+            default_model: profile.model.clone(),
+            models: profile.models.clone(),
+            api_key_env: profile.api_key_env.clone(),
+            api_key_id: profile.api_key_id.clone(),
+            oauth_connector: profile.oauth_connector.clone(),
+            oauth_host_id: profile.oauth_host_id.clone(),
+            allow_insecure_http: profile.allow_insecure_http,
+            token_field: profile.token_field,
+            include_usage: profile.include_usage,
+            make_default: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -546,9 +673,56 @@ pub struct ProjectResourceTrust {
     pub files: BTreeMap<String, String>,
 }
 
+/// Native Workspace bookmarks, not grants. Never persist display text or paths.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceBranch {
+    pub store: String,
+    pub actor: String,
+    pub session: String,
+    pub branch: String,
+}
+
+pub const MAX_WORKSPACE_WATCH: usize = 128;
+
+fn validate_watch(watch: &BTreeSet<WorkspaceBranch>) -> Result<()> {
+    if watch.len() > MAX_WORKSPACE_WATCH {
+        return Err(Error::Limit("Watch allows at most 128 saved branches"));
+    }
+    for entry in watch {
+        if [&entry.store, &entry.actor, &entry.session, &entry.branch]
+            .into_iter()
+            .any(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+        {
+            return Err(Error::Config("invalid Workspace Watch identifier".into()));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    pub mode: Option<String>,
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_origins: Vec<String>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub tailscale_cert: bool,
+    pub workspace: Option<bool>,
+    #[serde(default)]
+    pub allow_terminals: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    /// Standalone launcher defaults, never an instruction to start a service.
+    pub web: Option<WebConfig>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub workspace_watch: BTreeSet<WorkspaceBranch>,
     #[serde(default, skip_serializing_if = "ModelPolicies::empty")]
     pub model_policy: ModelPolicies,
     /// Host-selected and never read from, or written back to, TOML.
@@ -597,7 +771,13 @@ pub fn destination_fingerprint(profile: &Profile) -> Result<String> {
             serde_json::to_vec(&(
                 format!("{:?}", profile.kind),
                 &profile.base_url,
-                &profile.api_key_env,
+                // Preserve existing fingerprints for every non-vault profile.
+                profile
+                    .api_key_id
+                    .as_ref()
+                    .map(|key| format!("stored:{}", key.id))
+                    .as_ref()
+                    .or(profile.api_key_env.as_ref()),
                 &profile.oauth_connector,
                 &profile.oauth_host_id,
                 &profile.ca_file
@@ -793,6 +973,7 @@ pub fn parse(text: &str, relative_to: Option<&Path>) -> Result<FileConfig> {
             "invalid TOML or unknown configuration field; see examples/config.toml".into(),
         )
     })?;
+    validate_watch(&cfg.workspace_watch)?;
     cfg.model_policy.validate()?;
     for (name, p) in &mut cfg.profiles {
         validate_profile_name(name)?;
@@ -846,7 +1027,20 @@ pub fn parse(text: &str, relative_to: Option<&Path>) -> Result<FileConfig> {
 }
 
 impl UiConfig {
+    pub fn validate_terminal_shell(path: &str) -> Result<()> {
+        if !Path::new(path).is_absolute() || path.chars().any(char::is_control) || path.len() > 4096
+        {
+            return Err(Error::Config(
+                "terminal_shell requires an absolute, single-line executable path (up to 4096 bytes)".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let Some(path) = &self.terminal_shell {
+            Self::validate_terminal_shell(path)?;
+        }
         if self.theme_accent.as_ref().is_some_and(|accent| {
             accent.len() != 7
                 || !accent.starts_with('#')
@@ -936,6 +1130,14 @@ impl Profile {
                 ));
             }
         }
+        if let Some(key) = &self.api_key_id {
+            if key.id.len() != 32 || !key.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::Config("invalid stored API key identifier".into()));
+            }
+            if self.api_key_env.is_some() || self.oauth_connector.is_some() {
+                return Err(Error::Config("choose one credential source".into()));
+            }
+        }
         if let Some(connector) = &self.oauth_connector {
             validate_profile_name(connector)?;
         }
@@ -981,6 +1183,11 @@ impl Profile {
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|v| v.is_loopback());
+        if url.scheme() == "http" && !local && self.api_key_id.is_some() {
+            return Err(Error::Denied(
+                "stored API keys require HTTPS or a loopback endpoint",
+            ));
+        }
         if url.scheme() == "http" && !local && !self.allow_insecure_http {
             return Err(Error::Config(
                 "non-loopback HTTP needs --allow-insecure-http (traffic is unencrypted)".into(),
@@ -1162,6 +1369,7 @@ pub fn apply_profile_update(
             .into_iter()
             .filter(|value| !value.trim().is_empty())
             .collect(),
+        api_key_id: update.api_key_id,
         api_key_env: update.api_key_env.filter(|value| !value.trim().is_empty()),
         oauth_connector: update
             .oauth_connector
@@ -1221,6 +1429,7 @@ fn metadata_lock_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn save_unlocked(path: &Path, config: &FileConfig) -> Result<()> {
+    validate_watch(&config.workspace_watch)?;
     let body = toml::to_string_pretty(config)
         .map_err(|_| Error::Config("cannot serialize configuration".into()))?;
     if body.len() > MAX_CONFIG_BYTES {
@@ -1355,12 +1564,41 @@ pub fn save_changes(
     after: &FileConfig,
 ) -> Result<FileConfig> {
     let (mut committed, ()) = mutate(path, |current| {
+        // Merge individual toggles under the config lock, not a stale whole set.
+        for removed in before.workspace_watch.difference(&after.workspace_watch) {
+            current.workspace_watch.remove(removed);
+        }
+        current.workspace_watch.extend(
+            after
+                .workspace_watch
+                .difference(&before.workspace_watch)
+                .cloned(),
+        );
+        apply_changed_value(
+            &mut current.web,
+            &before.web,
+            &after.web,
+            "web launch settings changed concurrently; reload and retry",
+        )?;
         apply_changed_value(
             &mut current.model_policy,
             &before.model_policy,
             &after.model_policy,
             "model policy changed concurrently; reload and retry",
         )?;
+        // A default and the profile it selects are one decision: don't
+        // repoint another writer's choice or select an unseen replacement.
+        if current.default_profile != before.default_profile {
+            if let Some(name) = &current.default_profile {
+                if before.profiles.get(name) != after.profiles.get(name)
+                    && current.profiles.get(name) != after.profiles.get(name)
+                {
+                    return Err(Error::Conflict(
+                        "profile became the default; reload and retry",
+                    ));
+                }
+            }
+        }
         apply_changed_value(
             &mut current.default_profile,
             &before.default_profile,
@@ -1385,6 +1623,13 @@ pub fn save_changes(
             &after.profiles,
             "configuration profile changed concurrently; reload and retry",
         )?;
+        if before.default_profile != after.default_profile {
+            if let Some(name) = &after.default_profile {
+                if current.profiles.get(name) != after.profiles.get(name) {
+                    return Err(Error::Conflict("default profile changed; reload and retry"));
+                }
+            }
+        }
         apply_changed_map(
             &mut current.skills,
             &before.skills,
@@ -1449,6 +1694,18 @@ pub fn save_changes(
             &before.ui.workspace_output_padding,
             &after.ui.workspace_output_padding,
             "configuration UI workspace_output_padding changed concurrently; reload and retry",
+        )?;
+        apply_changed_value(
+            &mut current.ui.terminal,
+            &before.ui.terminal,
+            &after.ui.terminal,
+            "terminal preferences changed concurrently; reload and retry",
+        )?;
+        apply_changed_value(
+            &mut current.ui.terminal_shell,
+            &before.ui.terminal_shell,
+            &after.ui.terminal_shell,
+            "configuration UI terminal_shell changed concurrently; reload and retry",
         )?;
         apply_changed_value(
             &mut current.ui.autocomplete_max_visible,
@@ -1589,12 +1846,19 @@ mod tests {
 
         let mut stale_ui = before.clone();
         stale_ui.ui.editor_padding_x = 3;
+        stale_ui.web = Some(WebConfig {
+            mode: Some("trusted".into()),
+            tailscale_cert: true,
+            workspace: Some(true),
+            ..WebConfig::default()
+        });
         let committed = save_changes(Some(&path), &before, &stale_ui).unwrap();
         assert_eq!(committed.ui.editor_padding_x, 3);
         assert!(committed.skills.contains_key("review"));
         let loaded = load(Some(&path)).unwrap();
         assert_eq!(loaded.ui.editor_padding_x, 3);
         assert!(loaded.skills.contains_key("review"));
+        assert_eq!(loaded.web, stale_ui.web);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1607,10 +1871,18 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("config.toml");
-        let before = FileConfig::default();
+        let bookmark = |branch: &str| WorkspaceBranch {
+            store: "store".into(),
+            actor: "actor".into(),
+            session: "session".into(),
+            branch: branch.into(),
+        };
+        let mut before = FileConfig::default();
+        before.workspace_watch.insert(bookmark("old"));
         save(Some(&path), &before).unwrap();
 
         let mut external = before.clone();
+        external.workspace_watch.insert(bookmark("main"));
         external.ui.theme = ThemeMode::Dark;
         external.ui.show_tool_calls = false;
         save(Some(&path), &external).unwrap();
@@ -1618,7 +1890,14 @@ mod tests {
         let mut stale = before.clone();
         stale.ui.editor_padding_x = 3;
         stale.ui.show_thinking = false;
+        stale.workspace_watch = BTreeSet::from([bookmark("fork")]);
+        stale.ui.terminal_shell = Some(root.join("local shell").display().to_string());
         let committed = save_changes(Some(&path), &before, &stale).unwrap();
+        assert_eq!(
+            committed.workspace_watch,
+            BTreeSet::from([bookmark("main"), bookmark("fork")])
+        );
+        assert_eq!(committed.ui.terminal_shell, stale.ui.terminal_shell);
         assert_eq!(committed.ui.theme, ThemeMode::Dark);
         assert!(!committed.ui.show_tool_calls);
         assert_eq!(committed.ui.editor_padding_x, 3);
@@ -1901,6 +2180,27 @@ status_lines=[{region='below-composer',items=['branch']}]
     }
 
     #[test]
+    fn connection_defaults_and_removal_only_change_the_selected_saved_profile() {
+        let mut config = FileConfig::default();
+        assert!(config.without_profile("ollama").is_err());
+        assert!(config.with_default_profile("ollama").is_err());
+        let mut p = config.connection("ollama").unwrap();
+        p.model = Some("local".into());
+        config.add_connection("ollama", p.clone()).unwrap();
+        config.add_connection("sibling", p).unwrap();
+        let selected = config.with_default_profile("ollama").unwrap();
+        assert_eq!(config.default_profile, None);
+        let (removed, connector) = selected.without_profile("ollama").unwrap();
+        assert!(connector.is_none() && removed.default_profile.is_none());
+        assert!(removed.connection("ollama").unwrap().model.is_none());
+        assert_eq!(removed.profiles["sibling"], config.profiles["sibling"]);
+        for p in config.profiles.values_mut() {
+            p.oauth_connector = Some("same".into());
+        }
+        assert!(config.without_profile("sibling").is_err());
+    }
+
+    #[test]
     fn profile_update_is_secret_free_validated_and_can_be_default() {
         let current = FileConfig::default();
         let mut update = ProfileUpdate {
@@ -1910,6 +2210,7 @@ status_lines=[{region='below-composer',items=['branch']}]
             base_url: "https://ollama.com".into(),
             default_model: Some("glm-5.3:cloud".into()),
             models: vec!["glm-5.3:cloud".into()],
+            api_key_id: None,
             api_key_env: Some("OLLAMA_API_KEY".into()),
             oauth_connector: None,
             oauth_host_id: None,
@@ -1948,6 +2249,7 @@ status_lines=[{region='below-composer',items=['branch']}]
                 base_url: "https://api.openai.com/v1".into(),
                 default_model: None,
                 models: vec![],
+                api_key_id: None,
                 api_key_env: Some("raw token".into()),
                 oauth_connector: None,
                 oauth_host_id: None,

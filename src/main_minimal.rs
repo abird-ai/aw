@@ -35,6 +35,7 @@ enum AppModeArg {
 #[command(
     name = "aw",
     version,
+    styles = cli_styles(),
     about = "Minimal aw agent: provider + model + inline chat, with optional local tools.",
     long_about = None,
     after_help = HELP_FOOTER,
@@ -264,6 +265,23 @@ struct Host {
     compaction_policy: aw_agent_core::CompactionPolicy,
 }
 
+fn configured_agent(
+    settings: &config::Settings,
+    context: &aw::context::ExecutionContext,
+    tools: &aw::LocalToolOptions,
+) -> Result<Option<Agent>> {
+    if settings.profile.model.is_none() {
+        return Ok(None);
+    }
+    let mut execution = aw::configured_execution_with_runtime(settings, context, tools, false)?;
+    if tools.private_state_dir.is_none() {
+        if let Some(jobs) = execution.job_runtime {
+            jobs.bind_memory_owner(&mut execution.agent)?;
+        }
+    }
+    Ok(Some(execution.agent))
+}
+
 impl Host {
     fn verify_project(&self) -> Result<()> {
         if let Some(project) = &self.project {
@@ -421,16 +439,7 @@ impl Host {
     }
 
     fn rebuild(&mut self) -> Result<()> {
-        self.agent = if self.settings.profile.model.is_some() {
-            Some(aw::configured_execution(
-                &self.settings,
-                &self.context,
-                &self.tools,
-                false,
-            )?)
-        } else {
-            None
-        };
+        self.agent = configured_agent(&self.settings, &self.context, &self.tools)?;
         if let Some(agent) = self.agent.as_mut() {
             agent.set_pre_dispatch_retries(self.provider_pre_dispatch_retries)?;
         }
@@ -451,29 +460,29 @@ impl Host {
         self.config_persistence.flush()
     }
 
-    fn apply_profile_update(
-        &mut self,
-        profiles: &mut BTreeMap<String, Profile>,
-        update: config::ProfileUpdate,
-    ) -> Result<()> {
-        if self.agent.as_ref().is_some_and(Agent::needs_reconciliation) {
-            return Err(Error::Denied(
-                "inspect and acknowledge uncertain effects before changing provider profile",
-            ));
-        }
-        let name = update.name.clone();
-        let (next, profile) = config::apply_profile_update(&self.file_config, update)?;
-        self.file_config = next;
-        self.config_persistence.queue(self.file_config.clone())?;
-        *profiles = self.file_config.connections();
+    fn activate_profile(&mut self, name: String, profile: Profile) -> Result<()> {
+        let previous = self.settings.clone();
+        let agent = self.agent.take();
         self.settings.profile_name = name;
         self.settings.profile = profile;
-        self.rebuild()?;
-        #[cfg(feature = "jsonl")]
-        if self.sessions.is_some() && self.agent.is_some() {
-            self.switch_session(minimal_sessions::Selection::New)?;
+        let result = self.rebuild().and_then(|()| {
+            #[cfg(feature = "jsonl")]
+            if let (Some(sessions), Some(agent)) = (&mut self.sessions, &mut self.agent) {
+                sessions.activate(
+                    agent, &self.settings, &self.context, &self.tools,
+                    minimal_sessions::Selection::New,
+                )?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.settings = previous;
+            self.agent = agent;
+        } else {
+            self.shell_return.clear();
+            self.initial_compaction = None;
         }
-        Ok(())
+        result
     }
 
     fn configure_compaction(&mut self, command: compaction_cli::Command<'_>) -> Result<()> {
@@ -932,7 +941,7 @@ fn run() -> Result<u8> {
             runtime()?.block_on(aw::discovery::discover_models(profile))
         };
         match tui::onboarding::run_with_discovery(&file_config, &mut discover_models)? {
-            tui::onboarding::OnboardingOutcome::Save(update) => {
+            tui::onboarding::OnboardingOutcome::Save(update, _) => {
                 let name = update.name.clone();
                 let before = file_config.clone();
                 let (next, saved_profile) = config::apply_profile_update(&file_config, update)?;
@@ -1045,10 +1054,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         require_write_approval: false,
         require_bash_approval: false,
         execution_site: "local".into(),
-        bash: args
-            .bash
-            .clone()
-            .or_else(|| option_env!("AW_DEFAULT_BASH").map(PathBuf::from)),
+        bash: host_bash(args.bash.as_deref()).map(std::path::Path::to_owned),
         process_input: false,
         local_process_containment: local_shell_containment,
         agent_jobs: Default::default(),
@@ -1072,11 +1078,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
             }
         },
     };
-    let agent = if settings.profile.model.is_some() {
-        Some(aw::configured_execution(&settings, &context, &tools, false)?)
-    } else {
-        None
-    };
+    let agent = configured_agent(&settings, &context, &tools)?;
     let runtime = runtime()?;
     let config_persistence = crate::config_persistence::Service::new(
         args.config.clone(),
@@ -1258,6 +1260,7 @@ fn interactive(
                         tui::inline::prompt_editor(std::mem::take(&mut draft), preserved_editor.take())?,
                         &history,
                         tui::inline::ComposerContext {
+                            choices: host.prompt_choices(&profiles),
                             resources: host.loaded_resource_summary(),
                             cwd: &cwd,
                             profile: &profile,
@@ -1315,41 +1318,20 @@ fn interactive(
                         preserved_editor = Some(next_draft);
                         continue;
                     }
-                    tui::inline::ReadOutcome::ConfigureProvider {
-                        draft: next_draft,
-                        ui,
-                    } => {
-                        if ui != current_ui {
-                            host.apply_ui(ui)?;
-                        }
-                        draft = next_draft.text().to_owned();
-                        preserved_editor = Some(next_draft);
-                        presenter = None;
-                        let mut discover_models = |profile: &Profile| {
-                            runtime()?.block_on(aw::discovery::discover_models(profile))
-                        };
-                        match tui::onboarding::run_with_discovery(
-                            &host.file_config,
-                            &mut discover_models,
-                        )? {
-                            tui::onboarding::OnboardingOutcome::Save(update) => {
-                                host.apply_profile_update(&mut profiles, update)?;
-                                history.clear();
-                            }
-                            tui::onboarding::OnboardingOutcome::ChatGptPlan { .. } => {
-                                feedback.line(format_args!(
-                                    "ChatGPT subscription sign-in requires an oidc/durable build."
-                                ));
-                            }
-                            tui::onboarding::OnboardingOutcome::Skip => {}
-                        }
-                        continue;
-                    }
                 }
             }
         };
 
         if line.trim().is_empty() {
+            continue;
+        }
+        if line.trim() == "/connections" {
+            presenter = None;
+            if host.ui.tui_mode == config::TuiMode::Compat {
+                feedback.line(format_args!("Use /profile or /tui fullscreen for connection settings."));
+            } else if tui::connections::run(&mut host, &mut profiles)? {
+                history.clear();
+            }
             continue;
         }
         remember(&mut history, &line);
@@ -1559,8 +1541,8 @@ fn interactive(
 
         let prompt = match terminal::parse_input(&line) {
             Input::Help => {
-                feedback.line(format_args!("{}", tui::commands::slash_help(false)));
-                feedback.line(format_args!("{}", tui::commands::INLINE_KEYMAP));
+                feedback.help(&host.ui, &tui::commands::slash_help(false))?;
+                feedback.help(&host.ui, tui::commands::INLINE_KEYMAP)?;
                 feedback.line(format_args!("{HELP_FOOTER}"));
                 continue;
             }
@@ -1667,39 +1649,18 @@ aw: {}",
                 continue;
             }
             Input::Profile(Some(name)) => {
-                if host
-                    .agent
-                    .as_ref()
-                    .is_some_and(Agent::needs_reconciliation)
-                {
-                    feedback.line(format_args!("Inspect uncertain effects before switching profile."));
-                    continue;
+                match host.select_connection(name, &profiles) {
+                    Ok(()) => {
+                        history.clear();
+                        feedback.line(format_args!("Started a fresh context for the new provider/profile."));
+                    }
+                    Err(error) => {
+                        feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
+                        if !palette_command {
+                            draft = line;
+                        }
+                    }
                 }
-                let Some(mut profile) = profiles.get(name).cloned() else {
-                    feedback.line(format_args!("Unknown profile."));
-                    if !palette_command { draft = line; }
-                    continue;
-                };
-                if let Err(error) = model_cli::apply_startup(&mut profile, None, None, true)
-                    .and_then(|_| profile.validate())
-                {
-                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
-                    continue;
-                }
-                if profile.model.is_none() {
-                    feedback.line(format_args!("Profile has no model; set /model or use --model-id."));
-                    if !palette_command { draft = line; }
-                    continue;
-                }
-                host.settings.profile_name = name.into();
-                host.settings.profile = profile;
-                host.rebuild()?;
-                #[cfg(feature = "jsonl")]
-                if host.sessions.is_some() && host.agent.is_some() {
-                    host.switch_session(minimal_sessions::Selection::New)?;
-                }
-                history.clear();
-                feedback.line(format_args!("Started a fresh context for the new provider/profile."));
                 continue;
             }
             Input::Unknown => {
@@ -1735,21 +1696,8 @@ aw: {}",
             }
             if !palette_command { draft = line; }
             presenter = None;
-            let mut discover_models = |profile: &Profile| {
-                runtime()?.block_on(aw::discovery::discover_models(profile))
-            };
-            match tui::onboarding::run_with_discovery(
-                &host.file_config,
-                &mut discover_models,
-            )? {
-                tui::onboarding::OnboardingOutcome::Save(update) => {
-                    host.apply_profile_update(&mut profiles, update)?;
-                    history.clear();
-                }
-                tui::onboarding::OnboardingOutcome::ChatGptPlan { .. } => {
-                    feedback.line(format_args!("ChatGPT subscription sign-in requires an oidc/durable build."));
-                }
-                tui::onboarding::OnboardingOutcome::Skip => {}
+            if host.configure_missing_model(&mut profiles)? {
+                history.clear();
             }
             continue;
         }
@@ -1784,6 +1732,7 @@ aw: {}",
             .stream_turn(
                 String::new(),
                 tui::inline::ComposerContext {
+                    choices: host.live_choices(&profiles),
                     resources: host.loaded_resource_summary(),
                     cwd: &cwd,
                     profile: &profile,

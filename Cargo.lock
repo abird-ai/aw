@@ -285,6 +285,7 @@ dependencies = [
  "subtle",
  "syntect",
  "tokio",
+ "tokio-rustls",
  "tower",
  "unicode-segmentation",
  "unicode-width",

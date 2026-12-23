@@ -84,6 +84,26 @@ test('pinned view IDs are distinct from exact resource IDs and duplicate labels'
   }
 });
 
+test('catalog inspection finds only its exact owner tab, even during a pending read', async () => {
+  const f = fixture(), exact = target();
+  f.state.openDelegated(exact, () => payload(exact), 'delegated:peer');
+  assert.equal(f.state.findInspection(exact), null);
+  const id = f.state.open(exact);
+  const pending = f.state.refresh(id);
+  assert.equal(f.state.findInspection({ ...exact }).id, id);
+  for (const field of Object.keys(exact)) {
+    assert.equal(f.state.findInspection({ ...exact, [field]: 'different' }), null);
+  }
+  f.calls[0].resolve(payload(exact));
+  assert(await pending);
+  f.state.updateView(id, { find: { query: '雪' }, viewport: { top: 180 } });
+  assert.equal(f.state.findInspection(exact).viewport.top, 180);
+  assert.equal(f.state.findInspection(exact).find.query, '雪');
+  assert.equal(f.calls.length, 1);
+  f.state.close(id);
+  assert.equal(f.state.findInspection(exact), null);
+});
+
 test('each pinned view keeps independent Find, viewport and selection', async () => {
   const f = fixture(), a = f.state.open(target()), b = f.state.open(target('branch-beta'));
   await load(f, a); await load(f, b);
@@ -208,6 +228,13 @@ test('a held remote Agent reply cannot cross the grant deadline or affect Local'
   const pin = state.openRemote({ target: exact, route, grantExpiry: 3000000, read: () => ++calls === 1
     ? { ...payload(exact), omitted_turns: 0 } : held.promise });
   assert(await state.refresh(pin));
+  assert.equal(state.get(pin).remoteTargetId, 'peer');
+  assert.equal(state.findInspection(exact).id, local);
+  assert.equal(state.findInspection(exact, route, 3000000).id, pin);
+  assert.equal(state.findInspection(exact, { ...route, target_id: 'other' }, 3000000), null);
+  assert.equal(state.findInspection(exact, { ...route, scope_id: 'other' }, 3000000), null);
+  assert.equal(state.findInspection(exact, route, 4000000), null);
+  assert.equal(state.get(local).remoteTargetId, null);
   state.updateView(pin, { find: { query: 'private' }, viewport: { top: 9 } });
   const pending = state.refresh(pin);
   time = 3000;
@@ -215,6 +242,8 @@ test('a held remote Agent reply cannot cross the grant deadline or affect Local'
   assert.equal(await pending, false);
   const view = state.get(pin);
   assert.match(view.error, /grant expired/);
+  assert.equal(view.remoteTargetId, null);
+  assert.equal(state.findInspection(exact, route, 3000000), null);
   assert.equal(view.snapshot, null);
   assert.equal(view.find.query, '');
   assert.equal(view.viewport.top, 0);

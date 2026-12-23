@@ -371,6 +371,9 @@ pub(crate) fn credential(profile: &Profile) -> Result<Zeroizing<Vec<u8>>> {
             "generic model discovery cannot reuse a subscription/OAuth credential",
         ));
     }
+    if let Some(key) = &profile.api_key_id {
+        return Ok(Zeroizing::new(key.resolve(profile)?.as_bytes().to_vec()));
+    }
     if let Some(env) = &profile.api_key_env {
         let text = std::env::var(env).map_err(|_| {
             Error::Config(format!(
@@ -449,6 +452,10 @@ fn profile_key(profile: &Profile) -> String {
     h.update(profile.base_url.as_bytes());
     h.update([0]);
     h.update(profile.api_key_env.as_deref().unwrap_or("").as_bytes());
+    if let Some(key) = &profile.api_key_id {
+        h.update(b"stored:");
+        h.update(key.id.as_bytes());
+    }
     h.update([0]);
     h.update(profile.oauth_connector.as_deref().unwrap_or("").as_bytes());
     hex(&h.finalize())
@@ -994,6 +1001,12 @@ impl Cache {
             now()?,
         )
     }
+    /// Explicit connection check: no stale, configured or bundled substitutes.
+    pub async fn refresh_models(&self, profile: &Profile) -> Result<Vec<String>> {
+        let snapshot = self.refresh_snapshot(profile).await?;
+        Ok(snapshot.models.into_iter().map(|item| item.id).collect())
+    }
+
     pub async fn for_setup(&self, profile: &Profile) -> Result<Vec<String>> {
         let mode = profile.discovery_mode();
         if mode == DiscoveryMode::Manual {

@@ -141,7 +141,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
   function discard(entry, status, error = "") {
     retained -= entry.bytes;
     entry.bytes = 0;
-    publish(entry, { snapshot: null, status, error, expiresAt: null,
+    publish(entry, { snapshot: null, remoteTargetId: null, status, error, expiresAt: null,
       ...(entry.view.remote ? { viewport: Object.freeze({ top: 0, left: 0, follow: false }) } : {}),
       find: emptyFind(), selection: null, pending: Boolean(entry.token) });
   }
@@ -241,7 +241,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
       retained += data.bytes - entry.bytes;
       entry.bytes = data.bytes;
       publish(entry, { snapshot: unchanged ? entry.view.snapshot : data.snapshot,
-        status: "ready", error: "", expiresAt,
+        remoteTargetId: entry.route?.target_id ?? null, status: "ready", error: "", expiresAt,
         ...(unchanged ? {} : { find: Object.freeze({ ...entry.view.find, selected: 0 }), selection: null }) });
       accepted = true;
     } catch (error) {
@@ -292,6 +292,20 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     return accepted;
   }
 
+  // A catalog action may revisit a tab, not borrow another reader's authority.
+  // An explicit open (including docking) still creates an independent view.
+  function findInspection(target, route = null, grantExpiry = null) {
+    expire();
+    for (const entry of entries.values()) {
+      const { view } = entry;
+      if (view.delegated || view.blocked || view.remote !== Boolean(route) || !sameTarget(view.target, target)) continue;
+      if (route && (entry.route.target_id !== route.target_id || entry.route.source_id !== route.source_id
+        || entry.route.scope_id !== route.scope_id || entry.grantExpiry !== grantExpiry)) continue;
+      return view;
+    }
+    return null;
+  }
+
   function openWithReader(target, reader, authorityKey, binding = null) {
     if (disposed) throw new Error("Read-only views have been disposed.");
     if (typeof reader !== "function") throw new Error("Read-only Agent view needs a reader.");
@@ -304,7 +318,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     if (entries.size >= AGENT_VIEW_LIMITS.views) throw new Error("At most 8 read-only Agent views may be open.");
     const id = `agent-view-${allocate()}`;
     const view = Object.freeze({ id, target: exact, delegated: authorityKey !== null && !remote, remote,
-      snapshot: null, status: "idle", error: "",
+      snapshot: null, remoteTargetId: null, status: "idle", error: "",
       blocked: false, pending: false, refreshAt: 0, expiresAt: null, find: emptyFind(),
       viewport: Object.freeze({ top: 0, left: 0, follow: false }), selection: null });
     entries.set(id, { view, bytes: 0, token: null, reader, authorityKey, route: binding?.route, grantExpiry: binding?.grantExpiry,
@@ -333,7 +347,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
       onChange();
       return true;
     },
-    refresh, close, clear, expire,
+    findInspection, refresh, close, clear, expire,
     dispose() { disposed = true; clear(); },
   });
 }

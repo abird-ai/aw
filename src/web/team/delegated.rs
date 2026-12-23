@@ -630,7 +630,7 @@ async fn prepare(team: &TeamState, entry: &Entry, request: Request) -> ApiResult
         owner: entry.app.0.session.actor.clone(),
         recipient: recipient.app.0.session.actor.clone(),
         source_id: target.store_id.clone(),
-        site: entry.app.0.authority.clone(),
+        site: entry.app.0.browser.primary.authority.clone(),
         resource: delegation::Resource::AgentBranch {
             store_id: target.store_id.clone(),
             session_id: target.session_id.clone(),
@@ -817,7 +817,7 @@ async fn prepare_surface(team: &TeamState, entry: &Entry, request: Request) -> A
         owner: entry.app.0.session.actor.clone(),
         recipient: recipient.app.0.session.actor.clone(),
         source_id: target.source_id.clone(),
-        site: entry.app.0.authority.clone(),
+        site: entry.app.0.browser.primary.authority.clone(),
         resource: surface_binding_resource(&target),
         parent,
     };

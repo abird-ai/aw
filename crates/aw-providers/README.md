@@ -13,10 +13,12 @@ aw model refresh --provider-profile deepseek        # explicit catalog request
 aw --provider-profile deepseek --model-id MODEL --tools-mode read-only "Explain this repository"
 ```
 
-Set the selected key in the **executor** environment, not on the command line.
-For example, `deepseek` uses `DEEPSEEK_API_KEY`. First-run setup and local
-browser Settings show the environment variable **name**. The terminal picker
-can query the selected catalog. Saving a profile does not call a model.
+Never put the key on the command line. In the full build open
+[`/connections`](../../.agents/docs/CLI.md#manage-connections) and press
+`A` to add or `E` to edit, or use local web **Settings → Connections**.
+Enter a masked API key for the local SecretStore, or specify a variable
+**name** in the executor environment (e.g. `DEEPSEEK_API_KEY`).
+Testing requests a fresh catalog, not inference. Saving a profile is offline.
 
 | Streaming API | Preset names |
 | --- | --- |

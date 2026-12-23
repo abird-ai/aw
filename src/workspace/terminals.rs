@@ -15,6 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod launch;
+#[cfg(unix)]
+mod ssh;
+pub(super) use launch::{Execution, Shell};
+#[cfg(unix)]
+pub(crate) use ssh::Binding as SshBinding;
+
 #[derive(Default)]
 struct Inner {
     terminals: BTreeMap<String, Arc<Terminal>>,
@@ -39,6 +46,18 @@ impl Pool {
         self.tick.subscribe()
     }
     pub fn launch(&self, root: PathBuf, shell: PathBuf, owner: String) -> aw::Result<String> {
+        self.launch_with(|tick| {
+            Terminal::spawn(Options::bash(root, shell, owner), move || {
+                tick.send_modify(|n| *n = n.wrapping_add(1))
+            })
+            .map_err(|e| aw::Error::Config(e.to_string()))
+        })
+    }
+
+    fn launch_with(
+        &self,
+        start: impl FnOnce(tokio::sync::watch::Sender<u64>) -> aw::Result<Terminal>,
+    ) -> aw::Result<String> {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if self.control.is_shutdown() {
@@ -51,13 +70,10 @@ impl Pool {
             }
             inner.starting += 1;
         }
-        let notify = self.tick.clone();
-        let result = Terminal::spawn(Options::bash(root, shell, owner), move || {
-            notify.send_modify(|n| *n = n.wrapping_add(1));
-        });
+        let result = start(self.tick.clone());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.starting = inner.starting.saturating_sub(1);
-        let terminal = result.map_err(|e| aw::Error::Config(e.to_string()))?;
+        let terminal = result?;
         let id = terminal.id.clone();
         if let Err(error) = self.control.register(&id) {
             // A concurrent owner shutdown after spawn cannot orphan a child
@@ -375,11 +391,16 @@ fn render_snapshot(
         }
     }
     let path = aw_workspace::editor::display(&snapshot.root.display().to_string());
+    let site = if snapshot.site == "local" {
+        "Host · UNSANDBOXED".to_string()
+    } else {
+        aw_workspace::editor::display(&snapshot.site)
+    };
     let label = if remote {
         // F12 is the recipient's ONLY local control shortcut, so keep it
         // first and visible even at 65x20. P/p commands belong exclusively
         // to the source Workspace, not this independent viewer.
-        format!("F12 detach · {:?} · UNSANDBOXED · {path}", snapshot.status)
+        format!("F12 detach · {:?} · {site} · {path}", snapshot.status)
     } else {
         let controller_label = match controller {
             Some(Mode::Local) => "",
@@ -391,7 +412,7 @@ fn render_snapshot(
             None => " · control unavailable",
         };
         format!(
-            "{:?} · {path} · UNSANDBOXED · P p commands{}{}",
+            "{:?} · {site} · {path}{}{}",
             snapshot.status,
             if snapshot.scrollback > 0 {
                 " · scrollback"

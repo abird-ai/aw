@@ -1,19 +1,33 @@
-import { batch, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
-import { render } from "solid-js/web";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { Portal, render } from "@solidjs/web";
 import { api, workspaceAction } from "./api.js";
+import { TrustedDevices } from "./trusted-devices.jsx";
 import { renderMarkdown } from "./markdown.js";
 import { Icon } from "./icons.jsx";
-import { toolPresentation } from "./tool-presentation.js";
+import { GitSnapshot } from "./git-snapshot.jsx";
+import { activityState, toolPresentation } from "./tool-presentation.js";
 import { AgentViewPanel } from "./agent-view-panel.jsx";
 import { AGENT_VIEW_LIMITS, createAgentViews } from "./agent-views.js";
-import { discoverRemoteAgents, remoteAgentReader } from "./remote-agent-views.js";
-import { createWorkspaceViews } from "./workspace-views.js";
+import { discoverRemoteAgents, remoteAgentReader, remoteAgentResource } from "./remote-agent-views.js";
+import { CommandCenter } from "./command-center.jsx";
+import { AgentDashboard } from "./agent-dashboard.jsx";
+import { createDashboardViews } from "./dashboard-views.js";
+import { exchangeDrafts } from "./branch-drafts.js";
+import progressRequest from "../../src/workspace/progress-request.txt?raw";
+import { automationQuery, branchIndex, branchKey, branchRows, currentBranch, forkTree, matchingSessions, resultPage, sessionFamily, sessionTree } from "./session-catalog.js";
+import { ActivityNavigator, DockDivider, Machines, NavigatorSearch, ResultPages, RevealButton, Transcript, navigateRows, navigateTabs, restoreResult, resultPosition, textSelection } from "./workspace-explorer.jsx";
+import { sessionTarget } from "../workspace-model.js";
+import { createWorkspaceViews, documentLabels, inspectionLabels, normalizeWorkspaceTargets } from "./workspace-views.js";
+import { isOwnerFile, reviewFileSource } from "./file-excerpt.js";
+import { FileInspector } from "./file-inspector.jsx";
+import { activityRows, gitFileItems, observedCall } from "./file-activity.js";
+import { FileQuestion } from "./file-question.jsx";
 import {
   createAgentDocking, createDelegatedSurfaceDocking, createDocumentDocking,
   takeAgentDockTicket, takeDelegatedSurfaceDockTicket, takeDocumentDockTicket,
 } from "./document-docking.js";
 import { applyThemePreference, finishBoot } from "./theme.js";
-import { BuildLayout, TerminalPane } from "./terminal-layout.jsx";
+import { TerminalGrid, TerminalPane } from "./terminal-layout.jsx";
 
 let codeSurfaceModule = null;
 let codeSurfaceLoad = null;
@@ -26,18 +40,21 @@ async function preloadCodeSurfaces() {
 }
 function CodeFile(props) {
   const Component = codeSurfaceModule?.CodeFile;
-  return Component ? <Component {...props} /> : null;
+  return Component ? <FileInspector editor={Component} {...props} /> : null;
 }
 function CodeDiff(props) {
   const Component = codeSurfaceModule?.CodeDiff;
-  return Component ? <Component {...props} /> : null;
+  return Component ? <Component active={props.active} review={props.document?.data} reviewed={props.document?.reviewed}
+    onCheckAccess={() => Boolean(props.controller.getDocument(props.document?.id)?.data)}
+    onToggleReviewed={snapshot => props.controller.toggleReviewed(props.document?.id, snapshot)}
+    onPresentationReady={props.onPresentationReady} /> : null;
 }
 import { createTurnInput } from "./steering.js";
 import { TurnQuestions } from "./questions.jsx";
 import { createSideQuestion, sideCommand, SideQuestion } from "./side-question.jsx";
 import { createToolApproval, ToolApproval } from "./tool-approval.jsx";
 import { downloadAttachment, encodeAttachment, PromptAttachments, preservePromptNumbers, readAnswerSchema, StructuredAnswerReceipt } from "./prompt-attachments.jsx";
-import { acceptDelta, acceptSnapshot, accountChoices, canSend, MAX_INPUT_PARTS, MAX_MEDIA_BYTES, canSteerText, canAnswerQuestion, turnQuestionCalls, pendingSteerTarget, followupResumeTarget, followupInspectionTarget, pendingCancelTarget, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel, promptReceiptStorageKey, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from "../model.js";
+import { randomUUID, acceptDelta, acceptSnapshot, accountChoices, canSend, MAX_INPUT_PARTS, MAX_MEDIA_BYTES, canSteerText, canAnswerQuestion, turnQuestionCalls, pendingSteerTarget, followupResumeTarget, followupInspectionTarget, pendingCancelTarget, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel, promptReceiptStorageKey, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from "../model.js";
 import "./styles.css";
 
 const MARK = "/abird-round-trip-mark.svg";
@@ -46,10 +63,47 @@ function Mark() {
   return <img src={MARK} alt="" aria-hidden="true" />;
 }
 
+// A refreshed snapshot replaces records even when the same command is still
+// on screen. Preserve focus and disclosure only for an unambiguous call.
+function ToolStack(props) {
+  const records = createMemo(() => props.tools);
+  const calls = createMemo(() => {
+    const unique = new Map();
+    for (const record of records() || []) {
+      const id = record.call?.id;
+      if (id) unique.set(id, unique.has(id) ? null : record);
+    }
+    return unique;
+  });
+  function key(record) {
+    const id = record.call?.id;
+    return calls().get(id) === record ? JSON.stringify([props.run, id]) : record;
+  }
+  return <div class="tool-stack">
+    <For each={records()} keyed={key}>{tool => {
+      const state = createMemo(() => toolPresentation(tool()));
+      return <div class={"tool-row " + state().tone} tabindex="-1" data-tool-call={tool().call?.id}>
+        <span class="tool-symbol" aria-hidden="true">{state().symbol}</span>
+        <div class="tool-label">
+          <Show when={props.showTools !== false} fallback={<>tool {toolRecordLabel(tool())} · {state().status} · hidden</>}>
+            {toolRecordLabel(tool())}<span class="tool-status"> · {state().status}</span>
+            <Show when={props.commandOutput && tool().call?.name === "bash" && typeof tool().output?.content === "string" && tool().output.content}>
+              {output => <details class="command-output">
+                <summary>Command output{(tool().output.truncated || output().length > 8192) && " (truncated)"}</summary>
+                <pre dir="auto">{output().slice(0, 8192)}</pre>
+              </details>}
+            </Show>
+          </Show>
+        </div>
+      </div>;
+    }}</For>
+  </div>;
+}
+
 function Message(props) {
   const assistant = () => props.role === "assistant";
   return (
-    <article class={"message " + props.role} aria-label={assistant() ? "Assistant" : "Your prompt"}>
+    <article tabindex="-1" class={"message " + props.role} aria-label={assistant() ? "Assistant" : "Your prompt"}>
       <div class="message-head">
         <strong>{assistant() ? "aw" : "You"}</strong>
         <Show when={props.outcome}><span>{props.outcome}</span></Show>
@@ -61,29 +115,7 @@ function Message(props) {
         <div class="message-body" innerHTML={renderMarkdown(props.text || "")} />
       </Show>
       <Show when={props.tools?.length}>
-        <div class="tool-stack">
-          <For each={props.tools}>
-            {tool => {
-              const state = () => toolPresentation(tool);
-              return (
-                <div class={"tool-row " + state().tone}>
-                  <span class="tool-symbol" aria-hidden="true">{state().symbol}</span>
-                  <div class="tool-label">
-                    <Show when={props.showTools !== false} fallback={<>tool {toolRecordLabel(tool)} · {state().status} · hidden</>}>
-                      {toolRecordLabel(tool)}<span class="tool-status"> · {state().status}</span>
-                      <Show when={props.commandOutput && tool.call?.name === "bash" && typeof tool.output?.content === "string" && tool.output.content}>
-                        {output => <details class="command-output">
-                          <summary>Command output{(tool.output.truncated || output().length > 8192) && " (truncated)"}</summary>
-                          <pre dir="auto">{output().slice(0, 8192)}</pre>
-                        </details>}
-                      </Show>
-                    </Show>
-                  </div>
-                </div>
-              );
-            }}
-          </For>
-        </div>
+        <ToolStack tools={props.tools} run={props.run} showTools={props.showTools} commandOutput={props.commandOutput} />
       </Show>
     </article>
   );
@@ -129,16 +161,14 @@ function ResourceHeader(props) {
   );
 }
 
-function statusValue(item, snapshot) {
+function statusValue(item, snapshot, account) {
   if (!snapshot) return "";
   switch (item) {
-    case "model": return snapshot.model || "";
+    case "model": return account?.model || snapshot.model || "";
     case "profile": return snapshot.profile || "";
     case "agent": return snapshot.saved?.title || "Agent";
-    case "branch": return snapshot.saved?.branch_name || "";
     case "tools": return snapshot.tools?.length ? `${snapshot.tools.length} tools` : "tools off";
     case "session": return snapshot.saved?.session_id || "";
-    case "state": return sessionBusy(snapshot) ? "running" : snapshot.needs_reconciliation ? "inspect" : "ready";
     default: return "";
   }
 }
@@ -149,12 +179,12 @@ function AgentStatus(props) {
     return (props.ui?.status_lines || [])
       .flatMap(line => [...(line.items || []), ...(line.right_items || [])])
       .filter(item => {
-        if (seen.has(item) || !statusValue(item, props.snapshot)) return false;
+        if (seen.has(item) || !statusValue(item, props.snapshot, props.account)) return false;
         seen.add(item);
         return true;
       });
   };
-  return <Show when={items().length}><div class="browser-agent-status"><For each={items()}>{item => <span>{statusValue(item, props.snapshot)}</span>}</For></div></Show>;
+  return <Show when={items().length}><div class="browser-agent-status"><For each={items()}>{item => <span>{statusValue(item, props.snapshot, props.account)}</span>}</For></div></Show>;
 }
 
 function basename(path = "") {
@@ -180,7 +210,7 @@ function ViewToggle(props) {
         class={props.value === "tree" ? "active" : ""}
         onClick={() => props.onChange("tree")}
         title="Tree view"
-        aria-label="Tree view"
+        aria-label="Tree view" aria-pressed={String(props.value === "tree")}
       >
         <Icon name="tree" size={13} />
       </button>
@@ -188,35 +218,11 @@ function ViewToggle(props) {
         class={props.value === "list" ? "active" : ""}
         onClick={() => props.onChange("list")}
         title="List view"
-        aria-label="List view"
+        aria-label="List view" aria-pressed={String(props.value === "list")}
       >
         <Icon name="list" size={13} />
       </button>
     </div>
-  );
-}
-
-function NavigatorSearch(props) {
-  return (
-    <label class="navigator-search">
-      <Icon name="search" size={13} />
-      <input
-        value={props.value}
-        onInput={event => props.onInput(event.currentTarget.value)}
-        placeholder={props.placeholder || "Search"}
-        aria-label={props.placeholder || "Search"}
-      />
-      <Show when={props.value}>
-        <button
-          type="button"
-          class="search-clear"
-          onClick={() => props.onInput("")}
-          aria-label="Clear search"
-        >
-          <Icon name="close" size={12} />
-        </button>
-      </Show>
-    </label>
   );
 }
 
@@ -225,8 +231,13 @@ function CommandBar(props) {
     [">", "Actions"], ["!", "Windows"], ["@", "Files"], ["#", "Sessions"],
     ["$", "Terminals"], ["/", "Commands"], ["&", "Agents"],
   ];
-  const [query, setQuery] = createSignal("");
+  const [query, updateQuery] = createSignal("");
   const [open, setOpen] = createSignal(false);
+  const [page, setPage] = createSignal(0);
+  function setQuery(value) {
+    setPage(0);
+    updateQuery(value);
+  }
   const [files, setFiles] = createSignal({ state: "idle", entries: [] });
   // undefined awaits a new nonempty query's first match; null is deliberately
   // unarmed (blank query or a removed target); a string pins an actual row.
@@ -248,23 +259,44 @@ function CommandBar(props) {
 
   const commands = () => [
     { key: "new", label: "New Agent", meta: "Action", icon: "plus", target: "chat", run: props.newChat },
+    ...(props.startFolder ? [
+      { key: "start-here", label: "Start here", meta: props.startFolder, icon: "chat", run: props.startHere },
+    ] : []),
     { key: "chat", label: "Go to Agent", meta: "View", icon: "chat", target: "chat", run: props.chat },
     { key: "sessions", label: "Show Sessions", meta: "Explorer", icon: "tree", target: "nav", run: () => props.nav("sessions") },
+    ...(props.findConversation ? [
+      { key: "find", label: "Find in conversation", meta: "Ctrl / ⌘ F", icon: "search", run: props.findConversation },
+    ] : []),
+    { key: "activity", label: "Show Activity", meta: "Explorer", icon: "list", target: "nav", run: () => props.nav("activity") },
+    { key: "dashboard", label: "Dashboard · Overview", meta: "Summary · To-do", icon: "dashboard", run: props.dashboard },
+    ...(props.codeReview ? [
+      { key: "code-review", label: "Dashboard · Code review", meta: "Conversation · Diff", icon: "dashboard", run: props.codeReview },
+    ] : []),
+    { key: "center", label: "Show Command Center", meta: "View", icon: "board", run: props.center },
+    { key: "automations", label: "Show Automations", meta: "Rules · History", icon: "clock", run: props.automations },
+    { key: "automation-history", label: "Automation history", meta: "#automation", icon: "tree", run: props.history },
+    { key: "machines", label: "Show Machines", meta: "View", icon: "tree", run: props.machines },
     ...(props.workspaceEnabled ? [
       { key: "files", label: "Show Files", meta: "Explorer", icon: "file", target: "nav", run: () => props.nav("files") },
+    ] : []),
+    ...(props.gitEnabled ? [
       { key: "git", label: "Show Git", meta: "Explorer", icon: "git", target: "nav", run: () => props.nav("git") },
+    ] : []),
+    ...(props.revealKind ? [
+      { key: "reveal", label: props.revealKind === "files" ? "Reveal in Files" : "Reveal in Git", meta: "Document", icon: "tree", run: props.reveal },
+    ] : []),
+    ...(props.canReturn ? [
+      { key: "back", label: "Back to Document", meta: "Document", icon: "file", run: props.back },
     ] : []),
     { key: "settings", label: "Open Settings", meta: "Action", icon: "settings", target: "settings", run: props.settings },
   ];
 
-  createEffect(() => {
-    const { category, body } = parsed();
+  createEffect(() => [parsed(), open(), props.workspaceEnabled, props.remote, props.workspaceToken], ([{ category, body }, shown, enabled, remote]) => {
     const value = body.trim();
-    props.workspaceToken;
     clearTimeout(timer);
     searchAbort?.abort();
     const token = request = {};
-    if (!open() || !props.workspaceEnabled || value.length < 2 || (category && category !== "@")) {
+    if (!shown || !enabled || value.length < 2 || ((category || remote) && category !== "@")) {
       setFiles({ state: "idle", entries: [] });
       return;
     }
@@ -283,7 +315,15 @@ function CommandBar(props) {
     }, 120);
   });
 
-  const items = createMemo(() => {
+  const sessionRows = createMemo(() => {
+    if (!open()) return [];
+    const { category, body } = parsed();
+    if (category && category !== "#") return [];
+    const query = category === "#" && automationQuery("#" + body) ? "#" + body : body;
+    return branchRows(matchingSessions(props.sessions, query));
+  });
+  const results = createMemo(() => {
+    if (!open()) return [];
     const { category, body } = parsed();
     const needle = body.trim().toLowerCase();
     const match = value => !needle || String(value).toLowerCase().includes(needle);
@@ -296,31 +336,21 @@ function CommandBar(props) {
           result.push({
             key: "tab:" + tab.id,
             label: tab.title,
-            meta: "Window · " + (tab.path || "Agent"),
-            icon: tab.kind === "chat" || tab.kind === "agent-view" ? "chat"
-              : tab.kind === "review" || tab.kind === "git-container" ? "git"
-              : tab.kind === "build-layout" ? "command" : "file",
+            detail: tab.detail,
+            current: tab.id === props.currentTab,
+            meta: tab.detail || tab.path === tab.title ? "" : tab.path.replace(tab.title + " · ", ""),
+            icon: tab.icon,
             target: tab.id === "chat" ? "chat" : "tab",
             run: () => props.activateTab(tab.id),
           });
         }
       }
     }
-    if (includes("#")) {
-      for (const session of props.sessions || []) {
-        for (const branch of session.branches || []) {
-          if (!match(session.title) && !match(session.directory) && !match(branch.name)) continue;
-          result.push({
-            key: "session:" + session.id + ":" + branch.id,
-            label: session.title || "Untitled",
-            meta: "Session · " + branch.name + (session.shared ? " · shared" : ""),
-            icon: "chat",
-            target: "chat",
-            run: () => props.openSession(session.id, branch.name, Boolean(session.shared)),
-          });
-        }
-      }
+    if (props.terminals && (includes("$") || category === ">") && match("Open local terminals")) {
+      result.push({ key: "terminals", label: "Open local terminals", meta: "View", icon: "command", target: "tab",
+        run: props.terminals });
     }
+    for (const row of sessionRows()) result.push(row);
     if (includes("&") && props.agent && match(props.agent.title)) {
       result.push({ key: "agent:chat", label: props.agent.title, meta: "Current Agent",
         icon: "chat", target: "chat", run: props.chat });
@@ -339,31 +369,61 @@ function CommandBar(props) {
         }
       }
     }
-    return result.slice(0, 60);
+    return result;
+  });
+  const visible = createMemo(() => resultPage(results(), page(), 60));
+  // Build actions and identity keys only for the visible branches.
+  const items = createMemo(() => visible().rows.map(row => {
+    if (!row.session) return row;
+    const { session, branch } = row;
+    const current = currentBranch(props.saved, session, branch);
+    return {
+      key: "session:" + branchKey(props.source, session, branch),
+      label: session.title || "Untitled",
+      folder: session.directory,
+      meta: (current ? "Current" : session.automation ? "#automation" : "Session") + " · " + branch.name + (session.shared ? " · shared" : ""),
+      icon: "chat",
+      target: "chat",
+      run: () => props.openSession(session.id, branch.id, Boolean(session.shared)),
+    };
+  }));
+  function goToPage(index) {
+    if (index < 0 || index > visible().last) return;
+    setSelectedKey(null);
+    setPage(index);
+    input?.focus();
+  }
+  const pageIndex = createMemo(() => visible().index);
+  createEffect(() => [query(), pageIndex()], () => {
+    const menu = dialog?.querySelector(".command-menu");
+    if (menu) menu.scrollTop = 0;
+    if (parsed().category === "!" && !parsed().body.trim()) {
+      queueMicrotask(() => dialog?.querySelector('.command-menu [aria-current="true"]')?.scrollIntoView({ block: "nearest" }));
+    }
   });
 
   // A blank palette is for browsing. Opening it must never arm an effectful
   // first row; arrows or a click deliberately select one.
-  createEffect(on(query, () => setSelectedKey(parsed().body.trim() ? undefined : null)));
-  createEffect(() => {
-    const rows = items();
-    const key = selectedKey();
-    if (key === undefined && rows.length) setSelectedKey(rows[0].key);
-    else if (typeof key === "string" && !rows.some(item => item.key === key)) setSelectedKey(null);
+  createEffect(() => [query(), items()], ([value, rows], previous) => {
+    const changed = value !== previous?.[0];
+    const arm = Boolean(parsed().body.trim());
+    setSelectedKey(key => {
+      if (changed || key === undefined) return arm ? rows[0]?.key : null;
+      return rows.some(item => item.key === key) ? key : null;
+    });
   });
   const selected = createMemo(() => {
     const index = items().findIndex(item => item.key === selectedKey());
     return index < 0 ? null : index;
   });
-  createEffect(() => {
-    const index = selected();
+  createEffect(selected, index => {
     if (index !== null) queueMicrotask(() =>
       dialog?.querySelector(`#command-option-${index}`)?.scrollIntoView({ block: "nearest" }));
   });
 
   const status = createMemo(() => {
     const { category, body } = parsed();
-    if (category === "$") return "Terminals are available in the native workspace.";
+    if (category === "$" && !items().length) return "No matching terminal layout is available.";
     if (category === "/") return "Slash commands are available in the native app.";
     if (category === "@" && !props.workspaceEnabled) return "File browsing is unavailable for this owner.";
     if (!category || category === "@") {
@@ -374,14 +434,12 @@ function CommandBar(props) {
     return items().length ? "" : "No matches";
   });
 
-  function show() {
+  props.registerWindows(() => show("!"));
+  function show(prefix = "") {
     if (open()) { input?.focus(); return; }
     const element = document.activeElement;
-    invokingFocus = { element };
-    if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) {
-      invokingFocus.selection = [element.selectionStart, element.selectionEnd, element.selectionDirection];
-    }
-    setQuery("");
+    invokingFocus = { element, selection: textSelection(element) };
+    setQuery(prefix);
     fileSearchContainer = null;
     setSelectedKey(null);
     setOpen(true);
@@ -396,13 +454,13 @@ function CommandBar(props) {
     const { element, selection } = invokingFocus || {};
     if (element?.isConnected) {
       element.focus({ preventScroll: true });
-      if (selection && selection[0] !== null) element.setSelectionRange(...selection);
+      if (selection) element.setSelectionRange(...selection);
     } else launcher?.focus({ preventScroll: true });
   }
 
-  async function choose(index = selected()) {
-    if (index === null) return;
-    const item = items()[index];
+  async function choose(key = selectedKey()) {
+    if (!key) return;
+    const item = items().find(row => row.key === key);
     if (!item) return;
     close();
     const origin = document.activeElement;
@@ -413,14 +471,27 @@ function CommandBar(props) {
     if (succeeded !== false && !open() && focusUnchanged) props.focusSurface(item.target);
   }
 
+  function categoryLabel(item) {
+    if (item.key.startsWith("tab:")) return "Windows";
+    if (item.key.startsWith("session:")) return "Sessions";
+    if (item.key.startsWith("file:")) return "Files";
+    if (item.key.startsWith("agent:")) return "Agents";
+    return item.key === "terminals" ? "Terminals" : "Actions";
+  }
+
   function category(prefix) {
     setQuery((parsed().category === prefix ? "" : prefix) + parsed().body);
     input?.focus();
   }
 
   function onKeyDown(event) {
-    if (event.isComposing) return;
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    if (event.isComposing || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if ((event.key === "PageDown" || event.key === "PageUp") && visible().last) {
+      const index = visible().index + (event.key === "PageDown" ? 1 : -1);
+      if (index < 0 || index > visible().last) return;
+      event.preventDefault();
+      goToPage(index);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const length = items().length;
       const forward = event.key === "ArrowDown";
@@ -441,13 +512,13 @@ function CommandBar(props) {
     if ((key === "f1" && !modifier && !event.shiftKey) ||
         (modifier && ((key === "p" && event.shiftKey) || (key === "k" && !event.shiftKey)))) {
       // Settings and other modal inputs own their keyboard interaction.
-      if (document.querySelector('[aria-modal="true"]') && !open()) return;
+      if (document.querySelector('[aria-modal="true"], dialog[open]') && !open()) return;
       event.preventDefault();
       show();
     }
   }
 
-  onMount(() => window.addEventListener("keydown", globalKey));
+  onSettled(() => window.addEventListener("keydown", globalKey));
   onCleanup(() => {
     clearTimeout(timer);
     request = {};
@@ -457,22 +528,19 @@ function CommandBar(props) {
 
   return (
     <>
-      <button class={props.compact ? "palette-launcher" : "command-bar"} ref={launcher} onClick={show}
-        aria-haspopup="dialog" aria-expanded={open()} aria-label="Open Command Palette"
-        title={props.compact ? "Command Palette · Ctrl+Shift+P / F1" : undefined}>
-        <Icon name="search" size={14} />
-        <Show when={!props.compact}>
-          <span class="command-label">Search or run a command…</span><kbd>Ctrl K</kbd>
-        </Show>
+      <button class="palette-launcher" ref={element => { launcher = element; }} onClick={() => show()}
+        aria-haspopup="dialog" aria-expanded={String(open())} aria-label="Open Command Palette"
+        title="Command Palette · Ctrl+Shift+P / F1">
+        <Icon name="search" size={14} /><kbd>F1</kbd>
       </button>
       <Show when={open()}>
-        <dialog class="command-palette" aria-modal="true" aria-labelledby="command-title"
+        <Portal><dialog class="command-palette" aria-modal="true" aria-labelledby="command-title"
           ref={element => {
             dialog = element;
             queueMicrotask(() => {
               if (!element.isConnected || !open()) return;
               element.showModal();
-              input?.focus();
+              if (parsed().category !== "!" || matchMedia("(pointer: fine)").matches) input?.focus();
             });
           }}
           onCancel={event => { event.preventDefault(); close(); }}
@@ -491,33 +559,47 @@ function CommandBar(props) {
             const bounds = event.currentTarget.getBoundingClientRect();
             if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) close();
           }}>
-          <header class="command-palette-head"><h2 id="command-title">Command Palette</h2>
+          <header class="command-palette-head"><h2 id="command-title">{parsed().category === "!" ? "Open tabs" : "Command Palette"}</h2>
             <button class="icon-button" onClick={close} aria-label="Close Command Palette"><Icon name="close" size={14} /></button>
           </header>
           <div class="command-search"><Icon name="search" size={16} />
-            <input ref={input} value={query()} onInput={event => setQuery(event.currentTarget.value)} onKeyDown={onKeyDown}
+            <input ref={element => { input = element; }} value={query()} onInput={event => setQuery(event.currentTarget.value)} onKeyDown={onKeyDown}
               role="combobox" aria-label="Search commands and resources" aria-autocomplete="list" aria-expanded="true"
               aria-controls="command-results" aria-activedescendant={selected() === null ? undefined : `command-option-${selected()}`}
               placeholder="Search, or type a category prefix…" autocomplete="off" spellcheck={false} />
           </div>
           <div class="command-categories" role="group" aria-label="Search category">
-            <button aria-pressed={!parsed().category} onClick={() => { setQuery(parsed().body); input?.focus(); }}>All</button>
+            <button aria-pressed={String(!parsed().category)} onClick={() => { setQuery(parsed().body); input?.focus(); }}>All</button>
             <For each={categories}>{([prefix, label]) =>
-              <button aria-pressed={parsed().category === prefix} onClick={() => category(prefix)}><span>{prefix}</span> {label}</button>
+              <button aria-pressed={String(parsed().category === prefix)} onClick={() => category(prefix)}><span>{prefix}</span> {label}</button>
             }</For>
           </div>
-          <div class="command-menu" id="command-results" role="listbox" aria-label="Command Palette results" aria-busy={files().state === "loading"}>
+          <div class="command-menu" id="command-results" role="listbox" aria-label="Command Palette results" aria-busy={String(files().state === "loading")}>
             <For each={items()}>{(item, index) => (
-              <div id={`command-option-${index()}`} role="option" aria-selected={index() === selected()}
+              <div id={`command-option-${index()}`} role="option" aria-selected={String(index() === selected())}
+                aria-posinset={visible().start + index() + 1} aria-setsize={visible().total}
+                aria-current={item.current ? "true" : undefined}
                 class={index() === selected() ? "selected" : ""}
-                onMouseDown={event => event.preventDefault()} onClick={() => void choose(index())}>
-                <Icon name={item.icon} size={14} /><span class="command-label">{item.label}</span><span class="command-meta">{item.meta}</span>
+                onMouseDown={event => event.preventDefault()} onClick={() => void choose(item.key)}>
+                <span class="command-kind" data-kind={categoryLabel(item)}>{categoryLabel(item)}</span>
+                <Icon name={item.icon} class="command-glyph" size={14} />
+                <span class="command-label">{item.label}
+                  <Show when={item.detail}><small class="session-folder tab-detail"><bdi>{item.detail}</bdi></small></Show>
+                  <Show when={item.folder}><small class="session-folder" title={item.folder}><bdi>{item.folder}</bdi></small></Show>
+                </span>
+                <Show when={item.current}><small class="current-window">Current</small></Show>
+                <Show when={item.meta}><span class="command-meta" title={item.meta}>{item.meta}</span></Show>
               </div>
             )}</For>
           </div>
           <Show when={status()}><div class="command-empty" role="status">{status()}</div></Show>
-          <footer class="command-footer"><span>↑ ↓ choose · Enter open · Esc cancel</span><span>F1 · Ctrl Shift P</span></footer>
-        </dialog>
+          <footer class="command-footer">
+            <span>↑ ↓ choose · Enter open · Esc cancel{visible().last ? " · PgUp / PgDn" : ""}</span>
+            <Show when={visible().last} fallback={<span>F1 · Ctrl Shift P</span>}>
+              <ResultPages page={visible()} label="Command results" go={goToPage} />
+            </Show>
+          </footer>
+        </dialog></Portal>
       </Show>
     </>
   );
@@ -525,129 +607,189 @@ function CommandBar(props) {
 
 function SessionNavigator(props) {
   const [expanded, setExpanded] = createSignal(new Set());
+  const [collapsedMatches, setCollapsedMatches] = createSignal(new Set());
+  const [missed, setMissed] = createSignal(false);
   const [view, setView] = createSignal("tree");
   const [query, setQuery] = createSignal("");
 
-  const filtered = createMemo(() => {
-    const needle = query().trim().toLowerCase();
-    if (!needle) return props.sessions;
-    return (props.sessions || []).filter(session =>
-      String(session.title || "").toLowerCase().includes(needle)
-      || String(session.directory || "").toLowerCase().includes(needle)
-      || (session.branches || []).some(branch => String(branch.name || "").toLowerCase().includes(needle))
-    );
-  });
+  const [page, setPage] = createSignal(0);
+  const tree = () => view() === "tree";
+  const size = (mode = view()) => mode === "tree" ? 20 : 40;
+  const opened = (id, text, expanded, collapsed) => text.trim() ? !collapsed.has(id) : expanded.has(id);
+  const isOpen = id => opened(id, query(), expanded(), collapsedMatches());
+  const family = createMemo(() => sessionTree(props.sessions, query()));
+  const rows = createMemo(() => tree()
+    ? family().filter(session => session.ancestors.every(isOpen))
+    : branchRows(matchingSessions(props.sessions, query())));
+  const visible = createMemo(() => resultPage(rows(), page(), size()));
+  let list;
+  function goToPage(index) {
+    setMissed(false);
+    list.scrollTop = 0;
+    setPage(index);
+  }
+  function search(value) {
+    setQuery(value);
+    goToPage(0);
+    setCollapsedMatches(new Set());
+  }
+  function sessionLabel(session, branch) {
+    return <span class="session-label">
+      <span class="nav-row-main">
+        <span class="nav-row-name">{session.title || "Untitled"}</span>
+        <Show when={branch}><span class="nav-row-detail">{branch.name}{session.shared ? " · shared" : ""}</span></Show>
+      </span>
+      <Show when={session.directory}><small class="session-folder"><bdi>{session.directory}</bdi></small></Show>
+    </span>;
+  }
 
-  createEffect(() => {
-    const current = props.snapshot?.saved?.session_id;
-    if (current && !expanded().has(current)) {
-      const next = new Set(expanded());
-      next.add(current);
-      setExpanded(next);
-    }
+  const hasDraft = (session, branch) => props.drafts.size && props.drafts.has(branchKey(props.source, session, branch));
+  function branchRow(session, branch, tree) {
+    const active = () => currentBranch(props.snapshot?.saved, session, branch);
+    const open = createMemo(() => props.inspected(session, branch));
+    const depth = tree ? session.ancestors.length + branch.ancestors.length : 0;
+    const parent = tree && session.branches.find(b => b.id === session.fork_parents?.[branch.id]);
+    return <div class="session-branch-actions" style={{ "--family-depth": Math.min(depth, 6) }}>
+      <button class={"nav-row " + (tree ? "branch-row " : "") + (active() ? "active" : "")}
+        aria-current={active() ? "true" : undefined} aria-description={tree ? [session.directory, parent && "Fork of " + parent.name].filter(Boolean).join(" · ") : undefined}
+        aria-label={tree ? `${branch.name} · ${session.title || "Untitled"}${session.shared ? " · shared" : ""}${hasDraft(session, branch) ? " · Draft" : ""}` : undefined}
+        onClick={() => props.openSession(session.id, branch.id, Boolean(session.shared))} title={session.directory}>
+        <Show when={tree} fallback={<>
+          <Icon name="chat" size={13} />
+          {sessionLabel(session, branch)}
+        </>}>
+          <span class="tree-guide" />
+          <Icon name="branch" size={12} />
+          <span class="nav-row-name" title={parent ? "Fork of " + parent.name : undefined}>{branch.name}</span>
+        </Show>
+        <Show when={hasDraft(session, branch)}><span class="draft-badge">Draft</span></Show>
+      </button>
+      <button class="mini-icon nav-readonly" type="button" disabled={!props.canInspect || session.shared}
+        data-inspected={currentBranch(props.restore?.target, session, branch) && !session.shared ? "" : undefined}
+        onClick={event => props.openReadonly(session, branch, {
+          from: "explorer", mode: view(), query: query(), page: visible().index,
+          expanded: expanded(), collapsed: collapsedMatches(), ...resultPosition(list, event.currentTarget),
+        })}
+        data-open={String(open())} aria-description={session.directory}
+        aria-label={`${open() ? "Go to tab for" : "Open read-only view of"} ${session.title || "Untitled"} · ${branch.name}`}
+        title={session.shared ? "Read-only views of shared entries are unavailable."
+          : open() ? "Go to the open read-only tab" : "Open read-only view"}>{open() ? "Go to tab" : "View"}</button>
+    </div>;
+  }
+
+  const currentSessionId = createMemo(() => props.snapshot?.saved?.session_id);
+  const currentBranchId = createMemo(() => props.snapshot?.saved?.branch_id);
+  const current = createMemo(() => props.sessions.find(s => s.id === currentSessionId()));
+  const currentQuery = () => current()?.automation ? "#automation" : "";
+  const currentIndex = createMemo(() => current()
+    ? branchIndex(matchingSessions(props.sessions, currentQuery()), currentSessionId(), currentBranchId(), tree()) : -1);
+  createEffect(() => props.restore, point => {
+    if (!point) return;
+    const { session_id, branch_id } = point.target;
+    const restored = point.mode === "tree"
+      ? sessionTree(props.sessions, point.query).filter(s => s.ancestors.every(id => opened(id, point.query, point.expanded, point.collapsed)))
+      : matchingSessions(props.sessions, point.query);
+    const index = branchIndex(restored, session_id, branch_id, point.mode === "tree");
+    setView(point.mode);
+    setQuery(point.query);
+    setExpanded(point.expanded);
+    setCollapsedMatches(point.collapsed);
+    setPage(index < 0 ? point.page : Math.floor(index / size(point.mode)));
+    onSettled(() => {
+      if (props.restore !== point || !list.isConnected) return;
+      setMissed(!restoreResult(list, point));
+      props.restored();
+    });
+  });
+  function revealCurrent() {
+    if (currentIndex() < 0) return;
+    search(currentQuery());
+    const outline = sessionTree(props.sessions, currentQuery());
+    const path = outline.find(s => s.id === currentSessionId())?.ancestors || [];
+    const next = new Set([...expanded(), ...path, currentSessionId()]);
+    setExpanded(next);
+    const shown = outline.filter(s => currentQuery() || s.ancestors.every(id => next.has(id)));
+    const index = tree() ? branchIndex(shown, currentSessionId(), currentBranchId(), true) : currentIndex();
+    setPage(Math.floor(index / size()));
+    onSettled(() => {
+      const row = list.querySelector(".nav-row.active");
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "nearest" });
+    });
+  }
+  createEffect(() => current()?.id, id => {
+    if (!id) return;
+    const path = sessionTree(props.sessions, currentQuery()).find(s => s.id === id)?.ancestors || [];
+    setExpanded(previous => new Set([...previous, ...path, id]));
   });
 
   function toggle(id) {
-    const next = new Set(expanded());
-    next.has(id) ? next.delete(id) : next.add(id);
-    setExpanded(next);
+    const update = query().trim() ? setCollapsedMatches : setExpanded;
+    update(current => {
+      const next = new Set(current);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
   }
 
   return (
-    <div class="navigator">
-      <div class="navigator-toolbar">
-        <NavigatorSearch value={query()} onInput={setQuery} placeholder="Search sessions" />
-        <ViewToggle value={view()} onChange={setView} />
-      </div>
-      <div class="navigator-caption">Sessions</div>
-      <Show
-        when={view() === "tree"}
-        fallback={
-          <For each={filtered()}>
-            {session => (
-              <For each={session.branches || []}>
-                {branch => {
-                  const active = () =>
-                    props.snapshot?.saved?.session_id === session.id
-                    && (props.snapshot?.saved?.branch_id === branch.id
-                      || props.snapshot?.saved?.branch_name === branch.name);
-                  return (
-                    <div class="session-branch-actions">
-                    <button
-                      class={"nav-row " + (active() ? "active" : "")}
-                      onClick={() => props.openSession(session.id, branch.name, Boolean(session.shared))}
-                      title={session.directory}
-                    >
-                      <Icon name="chat" size={13} />
-                      <span class="nav-row-main">
-                        <span class="nav-row-name">{session.title || "Untitled"}</span>
-                        <span class="nav-row-detail">{branch.name}{session.shared ? " · shared" : ""}</span>
-                      </span>
-                    </button>
-                    <button class="mini-icon nav-readonly" type="button" disabled={!props.canInspect || session.shared}
-                      onClick={() => props.openReadonly(session, branch)}
-                      aria-label={`Open read-only view of ${session.title || "Untitled"} · ${branch.name}`} title={session.shared ? "Read-only views of shared entries are unavailable." : "Open read-only view"}>View</button>
-                    </div>
-                  );
-                }}
-              </For>
-            )}
-          </For>
-        }
-      >
-        <For each={filtered()}>
-          {session => {
+    <div class="navigator session-navigator">
+      <Show when={props.sessions.length || query()}>
+        <div class="navigator-toolbar">
+          <NavigatorSearch value={query()} onInput={search} placeholder="Search sessions" />
+          <ViewToggle value={view()} onChange={mode => { goToPage(0); setView(mode); }} />
+        </div>
+        <div class="navigator-caption">
+          <span>{automationQuery(query()) ? "#automation · " : ""}{visible().total} {tree() ? "sessions" : "branches"}</span>
+          <Show when={currentIndex() >= 0}>
+            <button class="quiet navigator-status" onClick={revealCurrent}
+              title="Clear search and reveal the current branch">Current</button>
+          </Show>
+        </div>
+      </Show>
+      <Show when={missed()}><div class="session-notice" role="status">The inspected branch is no longer in these results.</div></Show>
+      <ResultPages page={visible()} label="Session results" go={goToPage} />
+      <div class="tree-list" ref={element => { list = element; }}>
+        <For each={visible().rows}>
+          {row => {
+            if (row.branch) return branchRow(row.session, row.branch, false);
+            const session = row;
             const activeSession = () => props.snapshot?.saved?.session_id === session.id;
-            const branches = () => session.branches || [];
-            const open = () => expanded().has(session.id) || Boolean(query().trim());
+            const branches = () => forkTree(session);
+            const open = () => isOpen(session.id);
             return (
               <>
                 <button
                   class={"nav-row session-row " + (activeSession() ? "active-parent" : "")}
-                  onClick={() => toggle(session.id)}
-                  title={session.directory}
+                  style={{ "--family-depth": Math.min(session.ancestors.length, 6) }}
+                  aria-expanded={String(open())} onClick={() => toggle(session.id)}
+                  title={[session.directory, session.parent && "Child · " + session.parent.state].filter(Boolean).join(" · ")}
                 >
                   <span class="chevron">
                     <Icon name={open() ? "chevronDown" : "chevronRight"} size={12} />
                   </span>
-                  <Icon name="chat" size={13} />
-                  <span class="nav-row-name">{session.title || "Untitled"}</span>
+                  {sessionLabel(session)}
+                  <Show when={!open() && session.branches.some(branch => hasDraft(session, branch))}><span class="draft-badge">Draft</span></Show>
+                  <Show when={session.childCount}><span class="family-count">{session.childCount} {session.childCount === 1 ? "child" : "children"}</span></Show>
                   <Show when={session.shared}><span class="nav-row-shared">shared</span></Show>
-                  <span class="nav-row-count">{branches().length}</span>
+                  <Show when={branches().length > 1}><span class="nav-row-count">{branches().length}</span></Show>
                 </button>
                 <Show when={open()}>
                   <For each={branches()}>
-                    {branch => {
-                      const active = () =>
-                        activeSession()
-                        && (props.snapshot?.saved?.branch_id === branch.id
-                          || props.snapshot?.saved?.branch_name === branch.name);
-                      return (
-                        <div class="session-branch-actions">
-                        <button
-                          class={"nav-row branch-row " + (active() ? "active" : "")}
-                          onClick={() => props.openSession(session.id, branch.name, Boolean(session.shared))}
-                        >
-                          <span class="tree-guide" />
-                          <Icon name="branch" size={12} />
-                          <span class="nav-row-name">{branch.name}</span>
-                        </button>
-                        <button class="mini-icon nav-readonly" type="button" disabled={!props.canInspect || session.shared}
-                          onClick={() => props.openReadonly(session, branch)}
-                          aria-label={`Open read-only view of ${session.title || "Untitled"} · ${branch.name}`} title={session.shared ? "Read-only views of shared entries are unavailable." : "Open read-only view"}>View</button>
-                        </div>
-                      );
-                    }}
+                    {branch => branchRow(session, branch, true)}
                   </For>
                 </Show>
               </>
             );
           }}
         </For>
-      </Show>
-      <Show when={!filtered().length}>
-        <div class="navigator-empty">{query() ? "No matching sessions" : "No saved sessions yet."}</div>
-      </Show>
+        <Show when={!visible().total}>
+          <div class="navigator-empty">{query().trim() ? "No matching sessions" : "No saved sessions yet."}
+            <Show when={!query().trim() && props.sessions.some(s => s.automation)}>
+              <button type="button" class="quiet" onClick={props.history}>View automation history</button>
+            </Show></div>
+        </Show>
+      </div>
     </div>
   );
 }
@@ -660,18 +802,19 @@ function sameEntries(left, right) {
 }
 
 function FilesNavigator(props) {
-  const listings = createMemo(() => props.state?.listings || {}, undefined, { equals: sameEntries });
+  const listings = createMemo(() => props.state?.listings || {}, { equals: sameEntries });
   const nodes = createMemo(() => new Map(Object.entries(listings()).map(([path, result]) => [path, result.entries || []])));
-  const expandedPaths = createMemo(() => props.state?.navigator.expanded || [""], undefined, { equals: sameEntries });
+  const expandedPaths = createMemo(() => props.state?.navigator.expanded || [""], { equals: sameEntries });
   const expanded = createMemo(() => new Set(expandedPaths()));
+  const folder = () => props.state?.navigator.directory || "";
   const search = createMemo(() => props.state?.search);
   const view = createMemo(() => props.state?.navigator.view || "tree");
   const query = createMemo(() => props.state?.navigator.query || "");
-  const searching = () => Boolean(query().trim() && props.state?.pending);
-  const [appliedQuery, setAppliedQuery] = createSignal("");
-  let timer;
-  let request = {};
-
+  const filter = () => props.activity ? props.state.navigator.filter : "all";
+  const filtered = () => filter() !== "all";
+  const activity = () => props.activity?.[filter()]?.read();
+  const searching = () => !filtered() && Boolean(query().trim() && props.state?.pending);
+  const showAll = () => patch({ filter: "all", query: "" });
   function patch(value) {
     try { props.controller.patchNavigator(props.id, value); }
     catch (error) { props.fail(error.message); }
@@ -681,34 +824,42 @@ function FilesNavigator(props) {
   const setExpanded = value => patch({ expanded: [...value] });
 
   async function load(path = "", force = false) {
-    if (!force && nodes().has(path)) return;
-    await props.controller.loadNavigator(props.id, { op: "files", path });
+    if (!force && nodes().has(path)) return true;
+    return props.controller.loadNavigator(props.id, { op: "files", path });
   }
 
-  onMount(() => { if (!props.passive) void load(""); });
-  onCleanup(() => { request = {}; clearTimeout(timer); });
-
-  createEffect(() => {
-    const value = query().trim();
-    clearTimeout(timer);
-    const token = request = {};
-    setAppliedQuery("");
-    if (props.passive || !value) return;
-    timer = setTimeout(async () => {
-      const accepted = await props.controller.loadNavigator(props.id, { op: "file_search", query: value, limit: 120 });
-      if (accepted && token === request) setAppliedQuery(value);
+  onSettled(() => { if (!props.passive && !filtered()) void load(""); });
+  createEffect(() => [props.state?.navigator.filter === "all" ? query().trim() : "", props.passive], ([value, passive]) => {
+    if (passive || !value) return;
+    const timer = setTimeout(() => {
+      void props.controller.loadNavigator(props.id, { op: "file_search", query: value, limit: 120 });
     }, 120);
+    return () => clearTimeout(timer);
   });
 
-  async function toggle(entry) {
+  async function enterFolder(path) {
+    const before = props.state;
+    if (await load(path)) {
+      const current = props.controller.getContainer(props.id);
+      if (current?.generation === before.generation && current.navigator === before.navigator) {
+        patch({ view: "list", directory: path, query: "", filter: "all" });
+      }
+    }
+  }
+
+  async function toggle(row) {
+    const { entry } = row;
+    if (filtered() && entry.kind === "directory") {
+      if (!row.branch) return enterFolder(entry.path);
+      const next = new Set(props.state.navigator.collapsed);
+      if (!next.delete(row.key)) next.add(row.key);
+      return patch({ collapsed: [...next] });
+    }
     if (entry.kind !== "directory") {
       if (entry.kind === "file") props.openFile(props.id, entry.path);
       return;
     }
-    if (view() === "list" || query()) {
-      await load(entry.path);
-      return;
-    }
+    if (view() === "list" || query().trim()) return enterFolder(entry.path);
     const next = new Set(expanded());
     if (next.has(entry.path)) {
       next.delete(entry.path);
@@ -722,7 +873,7 @@ function FilesNavigator(props) {
 
   function treeRows(path = "", depth = 0, out = []) {
     for (const entry of nodes().get(path) || []) {
-      if (isTreeNoise(entry.path)) continue;
+      if (isTreeNoise(entry.path) && !props.activePath?.startsWith(entry.path + "/") && props.activePath !== entry.path) continue;
       out.push({ entry, depth });
       if (entry.kind === "directory" && expanded().has(entry.path)) {
         treeRows(entry.path, depth + 1, out);
@@ -732,34 +883,37 @@ function FilesNavigator(props) {
   }
 
   const visible = createMemo(() => {
+    if (filtered()) return activityRows(activity(), props.state.navigator);
     if (query().trim()) {
-      return (appliedQuery() === query().trim() ? search()?.entries || [] : [])
+      return (search()?.query === query().trim() ? search()?.entries || [] : [])
         .map(entry => ({ entry, depth: 0, search: true }));
     }
     if (view() === "tree") return treeRows("", 0, []);
-    const seen = new Set();
-    const rows = [];
-    for (const entries of nodes().values()) {
-      for (const entry of entries) {
-        if (seen.has(entry.path) || isTreeNoise(entry.path)) continue;
-        seen.add(entry.path);
-        rows.push({ entry, depth: 0, search: false });
-      }
-    }
-    rows.sort((a, b) => {
-      if (a.entry.kind !== b.entry.kind) return a.entry.kind === "directory" ? -1 : 1;
-      return a.entry.path.localeCompare(b.entry.path);
-    });
-    return rows;
+    return (nodes().get(folder()) || [])
+      .filter(entry => !isTreeNoise(entry.path) || entry.path === props.activePath)
+      .map(entry => ({ entry, depth: 0 }));
   });
-  const visibleByPath = createMemo(() => new Map(visible().map(row => [row.entry.path, row])));
+  const rowKey = row => row.key ?? "all:" + row.entry.path;
+  const visibleByKey = createMemo(() => new Map(visible().map(row => [rowKey(row), row])));
+  const outside = () => filtered() && activity()?.rows && props.activePath
+    && !visible().some(row => row.entry.path === props.activePath);
+  async function reveal() {
+    const path = props.activePath;
+    const doc = props.controller.listDocuments().find(doc =>
+      doc.kind === "file" && doc.containerId === props.id && doc.data?.path === path);
+    try {
+      if (!doc || !await props.controller.revealDocument(doc.id, () => props.activePath === path)) {
+        props.fail("This file is no longer available in its original view.");
+      }
+    } catch (error) { props.fail(error.message); }
+  }
 
   async function refreshFiles() {
+    if (filtered()) return props.activity[filter()].refresh();
     const originalQuery = query().trim();
-    const accepted = await props.controller.refreshNavigator(props.id);
-    if (accepted && originalQuery && query().trim() === originalQuery) setAppliedQuery(originalQuery);
+    await props.controller.refreshNavigator(props.id);
     if (!originalQuery && !query().trim()) {
-      for (const path of expanded()) {
+      for (const path of new Set([...expanded(), folder()])) {
         if (!props.state || props.state.unavailable) break;
         if (path) await load(path, true);
       }
@@ -768,34 +922,69 @@ function FilesNavigator(props) {
 
   return (
     <div class={"navigator " + (props.passive ? "passive-navigator" : "")}>
-      <Show when={!props.passive}>
-        <div class="navigator-toolbar">
-          <NavigatorSearch value={query()} onInput={setQuery} placeholder="Search files" />
-          <ViewToggle value={view()} onChange={setView} />
-          <button class="mini-icon" onClick={refreshFiles} title="Refresh files" aria-label="Refresh files">
-            <Icon name="refresh" size={13} />
-          </button>
+      <Show when={props.activity}>
+        <div class="segmented file-filters" role="group" aria-label="Files shown">
+          <For each={["changed", "touched", "all"]}>{value =>
+            <button type="button" class={filter() === value ? "active" : ""} aria-pressed={String(filter() === value)}
+              onClick={() => filter() !== value && patch({ filter: value, query: "" })}>
+              {{ changed: "Changed", touched: "Touched", all: "All files" }[value]}
+            </button>}
+          </For>
         </div>
       </Show>
+      <div class="navigator-toolbar">
+        <NavigatorSearch value={query()} onInput={setQuery} placeholder={filtered() ? "Filter paths" : "Search files"} />
+        <ViewToggle value={view()} onChange={setView} />
+        <button class="mini-icon" onClick={refreshFiles} title="Refresh files" aria-label="Refresh files">
+          <Icon name="refresh" size={13} />
+        </button>
+      </div>
       <div class="navigator-caption">
-        <span title={props.state?.label}>Files · {props.state?.label || "Unavailable"}</span>
+        <Show when={!filtered() && view() === "list" && folder() && !query().trim()} fallback={
+          <span title={props.state?.label}>Files · {props.state?.label || "Unavailable"}</span>
+        }>
+          <button class="quiet folder-up" aria-label="Parent directory" title={folder()} onClick={() => enterFolder(dirname(folder()))}>
+            ↑ {folder()}
+          </button>
+        </Show>
         <Show when={searching()}><span class="navigator-status">searching…</span></Show>
       </div>
-      <Show when={props.state?.error}><div class="navigator-empty" role="status">{props.state.error}</div></Show>
-      <div class="tree-list">
-        <For each={visible().map(row => row.entry.path)}>
-          {path => {
-            const row = () => visibleByPath().get(path);
+      <Show when={!filtered() && props.state?.error}><div class="navigator-empty" role="status">{props.state.error}</div></Show>
+      <div class="tree-list" onKeyDown={navigateRows}>
+        <Show when={filtered()}>
+          <div class="file-coverage" role="status">
+            <Show when={activity()?.rows} fallback={activity()?.error || "Checking files…"}>
+              Direct read, ls, edit and write calls only. No shell, batches or earlier history.
+              <Show when={filter() === "changed"}> Edits compare to their starting version, not HEAD.</Show>
+              <Show when={activity()?.incomplete}> Some paths omitted.</Show>
+              <Show when={filter() === "changed" && !activity()?.git}> Git status unavailable.</Show>
+            </Show>
+          </div>
+          <Show when={outside()}>
+            <button type="button" class="quiet file-reveal" onClick={reveal}>Reveal in All files</button>
+          </Show>
+        </Show>
+        <For each={visible().map(rowKey)}>
+          {key => {
+            const row = () => visibleByKey().get(key);
             const entry = () => row()?.entry || { kind: "unavailable", path: "", name: "" };
             const directory = () => entry().kind === "directory";
-            const open = () => directory() && expanded().has(path);
-            const selected = () => props.activePath === path;
-            return (
+            const open = () => filtered() ? row()?.open && row()?.branch : directory() && view() === "tree" && !row()?.search && expanded().has(entry().path);
+            const selected = () => props.activePath && props.activePath === entry().path;
+            const title = () => {
+              const touch = row()?.touch;
+              const target = entry().path || "Workspace root";
+              return [target, row()?.detail, touch && ("Turn " + touch.turn + " · " + new Date(touch.at * 1000).toLocaleString()),
+                filtered() && directory() && !row()?.branch && "Open in All files"].filter(Boolean).join("\n");
+            };
+            return (<>
+              <Show when={row()?.header}><div class="file-group">{row()?.header}</div></Show>
               <button
                 class={"nav-row file-row " + (selected() ? "active" : "") + (directory() ? " directory" : "")}
                 style={{ "--depth": String(row()?.depth || 0) }}
-                onClick={() => toggle(entry())}
-                title={entry().path}
+                onClick={() => toggle(row())} data-item={entry().path}
+                aria-expanded={(filtered() ? row()?.branch : directory() && view() === "tree" && !row()?.search) ? String(open()) : undefined} disabled={entry().kind === "unsupported"}
+                title={title()}
               >
                 <span class="tree-indent" />
                 <span class="chevron">
@@ -804,18 +993,25 @@ function FilesNavigator(props) {
                   </Show>
                 </span>
                 <Icon name={directory() ? "folder" : "file"} size={13} />
-                <span class="nav-row-main">
-                  <span class="nav-row-name">{row()?.search || view() === "list" ? basename(entry().path) : entry().name}</span>
-                  <Show when={row()?.search || view() === "list"}>
+                <span class={"nav-row-main" + (row()?.detail ? " file-observation" : "")}>
+                  <span class="nav-row-name">{entry().name}</span>
+                  <Show when={row()?.detail}><span class="nav-row-detail">{row()?.detail}</span></Show>
+                  <Show when={row()?.search}>
                     <span class="nav-row-detail">{dirname(entry().path)}</span>
                   </Show>
                 </span>
               </button>
-            );
+            </>);
           }}
         </For>
+        <Show when={filtered() && activity()?.rows && !visible().length}>
+          <div class="navigator-empty">
+            {query().trim() ? "No matching paths." : filter() === "changed" ? "No observed changes to show." : "No file activity observed yet."}
+            <button type="button" class="quiet file-reveal" onClick={showAll}>Show all</button>
+          </div>
+        </Show>
       </div>
-      <Show when={!visible().length && !searching()}>
+      <Show when={!filtered() && !visible().length && !searching()}>
         <div class="navigator-empty">{query() ? "No matching files" : "This folder is empty."}</div>
       </Show>
     </div>
@@ -827,7 +1023,8 @@ function GitNavigator(props) {
   const context = createMemo(() => props.state?.scope_id || "");
   const emptyInventory = { items: [] };
   const inventory = createMemo(() => props.state?.inventory || emptyInventory);
-  const collapsedPaths = createMemo(() => props.state?.navigator.collapsed || [], undefined, { equals: sameEntries });
+  const selected = createMemo(() => props.activeItem || props.state?.navigator.selected);
+  const collapsedPaths = createMemo(() => props.state?.navigator.collapsed || [], { equals: sameEntries });
   const collapsed = createMemo(() => new Set(collapsedPaths()));
   const view = createMemo(() => props.state?.navigator.view || "tree");
   const query = createMemo(() => props.state?.navigator.query || "");
@@ -844,10 +1041,8 @@ function GitNavigator(props) {
 
   const load = (nextMode = mode()) => props.controller.loadNavigator(props.id, { op: "git_list", mode: nextMode });
 
-  createEffect(() => {
-    const nextMode = mode();
-    context();
-    if (!props.passive && !untrack(unavailable)) void load(nextMode);
+  createEffect(() => [mode(), context(), props.passive], ([nextMode, , passive]) => {
+    if (!passive && !unavailable()) void load(nextMode);
   });
 
   const items = createMemo(() => {
@@ -878,7 +1073,6 @@ function GitNavigator(props) {
 
   function open(item) {
     try {
-      patch({ selected: item.id });
       const target = { inventory_id: inventory().inventory_id, item_id: item.id };
       if (mode() === "worktrees") void props.controller.selectWorktree(props.id, target);
       else props.openReview(props.id, target);
@@ -931,7 +1125,7 @@ function GitNavigator(props) {
     }
     if (mode() === "branches") {
       const label = item.label || item.key || "";
-      return view() === "tree" ? label.replace(/^refs\/heads\//, "") : label;
+      return label.replace(/^refs\/heads\//, "");
     }
     return item.label || item.path || item.key || "";
   }
@@ -940,43 +1134,45 @@ function GitNavigator(props) {
     if (mode() === "worktrees") {
       return view() === "tree" ? (item.path || "") : (item.label || item.status || "");
     }
-    if (mode() === "branches") return item.status || "";
+    if (mode() === "branches") return "Compare";
     return "";
   }
 
   return (
     <div class={"navigator " + (props.passive ? "passive-navigator" : "")}>
-      <Show when={!props.passive}>
-        <div class="git-mode-row">
-          <div class="segmented git-modes" role="tablist" aria-label="Git view">
-            <For each={[["changes", "Changes"], ["worktrees", "Worktrees"], ["branches", "Branches"]]}>
-              {entry => (
-                <button
-                  class={mode() === entry[0] ? "active" : ""}
-                  onClick={() => setMode(entry[0])}
-                  role="tab"
-                  aria-selected={mode() === entry[0]}
-                >
-                  {entry[1]}
-                </button>
-              )}
-            </For>
-          </div>
-          <ViewToggle value={view()} onChange={setView} />
+      <div class="git-mode-row">
+        <div class="segmented git-modes" role="tablist" aria-label="Git view" onKeyDown={navigateTabs}>
+          <For each={[["changes", "Changes"], ["worktrees", "Worktrees"], ["branches", "Branches"]]}>
+            {entry => (
+              <button
+                class={mode() === entry[0] ? "active" : ""}
+                onClick={() => setMode(entry[0])}
+                role="tab"
+                tabindex={mode() === entry[0] ? 0 : -1}
+                aria-selected={String(mode() === entry[0])}
+              >
+                {entry[1]}
+              </button>
+            )}
+          </For>
         </div>
-        <div class="navigator-toolbar git-toolbar">
-          <NavigatorSearch value={query()} onInput={setQuery} placeholder={"Search " + mode()} />
-          <button class="mini-icon" onClick={() => void props.controller.refreshNavigator(props.id)} title="Refresh Git" aria-label="Refresh Git">
-            <Icon name="refresh" size={13} />
-          </button>
-        </div>
-      </Show>
+        <ViewToggle value={view()} onChange={setView} />
+      </div>
+      <div class="navigator-toolbar git-toolbar">
+        <NavigatorSearch value={query()} onInput={setQuery} placeholder={"Search " + mode()} />
+        <button class="mini-icon" onClick={() => void props.controller.refreshNavigator(props.id)} title="Refresh Git" aria-label="Refresh Git">
+          <Icon name="refresh" size={13} />
+        </button>
+      </div>
       <div class="navigator-caption git-context">
         <span class="branch-pill" title={props.state?.label}><Icon name="branch" size={11} />{inventory().branch || props.state?.label || "Unavailable"}</span>
+        <Show when={props.browse && mode() === "branches" && !unavailable()}>
+          <button class="snapshot-action" onClick={() => props.browse(props.id, "head")}>Browse HEAD</button>
+        </Show>
         <Show when={loading()}><span class="navigator-status">refreshing…</span></Show>
       </div>
       <Show when={props.state?.error}><div class="navigator-empty" role="status">{props.state.error}</div></Show>
-      <div class="tree-list">
+      <div class="tree-list" onKeyDown={navigateRows}>
         <For each={groups()}>
           {group => {
             const rows = createMemo(() => changeTreeRows(group));
@@ -984,7 +1180,7 @@ function GitNavigator(props) {
             return (
             <>
               <Show when={group.name}>
-                <button class="git-group" onClick={() => fold(group.name)}>
+                <button class="git-group" aria-expanded={String(!collapsed().has(group.name))} onClick={() => fold(group.name)}>
                   <Icon name={collapsed().has(group.name) ? "chevronRight" : "chevronDown"} size={11} />
                   <span>{group.name}</span>
                   <span class="nav-row-count">{group.rows.length}</span>
@@ -996,16 +1192,23 @@ function GitNavigator(props) {
                   fallback={
                     <For each={group.rows}>
                       {item => (
-                        <button class={"nav-row git-row " + (props.state?.navigator.selected === item.id ? "active" : "")} onClick={() => open(item)} title={item.path || item.key}>
-                          <span class={"git-status status-" + (String(item.status || "").replace(/[^a-z0-9_-]+/gi, "_").toLowerCase() || "none")}>{item.status || "·"}</span>
-                          <Icon name={mode() === "branches" ? "branch" : mode() === "worktrees" ? "folder" : "file"} size={13} />
-                          <span class="nav-row-main">
-                            <span class="nav-row-name">{rowName(item)}</span>
-                            <Show when={rowDetail(item)}>
-                              <span class="nav-row-detail">{rowDetail(item)}</span>
-                            </Show>
-                          </span>
-                        </button>
+                        <div class={item.kind === "branch" ? "snapshot-branch-row" : ""}>
+                          <button class={"nav-row git-row " + (selected() === item.id ? "active" : "")} data-item={item.id} onClick={() => open(item)}
+                            aria-label={item.kind === "branch" ? "Compare " + rowName(item) + (item.status === "current" ? " (current)" : "") : undefined} title={item.path || item.key}>
+                            <span class={"git-status status-" + (String(item.status || "").replace(/[^a-z0-9_-]+/gi, "_").toLowerCase() || "none")}>{item.kind === "branch" ? (item.status === "current" ? "✓" : "") : item.status || "·"}</span>
+                            <Icon name={mode() === "branches" ? "branch" : mode() === "worktrees" ? "folder" : "file"} size={13} />
+                            <span class="nav-row-main">
+                              <span class="nav-row-name">{rowName(item)}</span>
+                              <Show when={rowDetail(item)}>
+                                <span class="nav-row-detail">{rowDetail(item)}</span>
+                              </Show>
+                            </span>
+                          </button>
+                          <Show when={item.kind === "branch" && props.browse}>
+                            <button class="snapshot-action" aria-label={"View files at " + rowName(item)}
+                              onClick={() => props.browse(props.id, { inventory_id: inventory().inventory_id, item_id: item.id })}>View files</button>
+                          </Show>
+                        </div>
                       )}
                     </For>
                   }
@@ -1018,7 +1221,7 @@ function GitNavigator(props) {
                         when={row()?.kind === "folder"}
                         fallback={
                           <button
-                            class={"nav-row git-row git-tree-item " + (props.state?.navigator.selected === key ? "active" : "")}
+                            data-item={key} class={"nav-row git-row git-tree-item " + (selected() === key ? "active" : "")}
                             style={{ "--git-depth": String(row()?.depth || 0) }}
                             onClick={() => { if (row()?.item) open(row().item); }}
                             title={row()?.item?.path || row()?.item?.key}
@@ -1032,7 +1235,7 @@ function GitNavigator(props) {
                         <button
                           class="nav-row git-row git-tree-folder"
                           style={{ "--git-depth": String(row()?.depth || 0) }}
-                          onClick={() => fold(key)}
+                          aria-expanded={String(!collapsed().has(key))} onClick={() => fold(key)}
                           title={row()?.path}
                         >
                           <span class="git-status" />
@@ -1059,7 +1262,7 @@ function GitNavigator(props) {
 function PromptAction(props) {
   return <Show keyed when={props.target} fallback={<button class="send" type="submit" disabled={props.disabled}>Send ↑</button>}>
     {target => <>
-      <Show when={props.side.target()}><button class="quiet side-toggle" type="button" aria-expanded={props.side.expanded()}
+      <Show when={props.side.target()}><button class="quiet side-toggle" type="button" aria-expanded={String(props.side.expanded())}
         title="Ask separately during this Turn (/btw)" onClick={props.side.toggle}>Side question</button></Show>
       <Show keyed when={props.steerTarget}>{turn => <>
         <button class="quiet" type="button" aria-label={`Queue follow-up after turn ${turn.turn_id}`}
@@ -1097,94 +1300,98 @@ function InputReceiptNotice({ action, label, inspection, acknowledge }) {
   </Show>;
 }
 
-function ReviewLayout(props) {
-  const maximized = () => props.maximized?.() || null;
-  const review = () => props.review?.() || null;
-  const data = () => review()?.data || null;
-  const active = () => Boolean(props.active?.());
+function ConversationMessages(props) {
+  const scope = createMemo(() => sessionTarget(props.snapshot));
+  const key = turn => Number.isSafeInteger(turn.id) ? scope() + ":" + turn.id : turn;
+  const blocks = index => (props.context || []).filter(block => block.before_turn === index);
+  return <>
+    <For each={props.snapshot?.turns} keyed={key}>{(turn, index) => <>
+      <For each={blocks(index())}>{block => <ContextCard block={block} />}</For>
+      <Message role="user" text={turn().prompt} />
+      <Message role="assistant" text={turn().answer} outcome={turn().outcome} tools={turn().tool_records}
+        commandOutput={props.commandOutput} showTools={props.ui?.show_tool_calls} showThinking={props.ui?.show_thinking} />
+    </>}</For>
+    <For each={blocks(props.snapshot?.turns?.length || 0)}>{block => <ContextCard block={block} />}</For>
+    <Show when={props.snapshot?.pending}>{pending => <>
+      <Message role="user" text={pending().prompt} />
+      <Message role="assistant" text={pending().answer} outcome="streaming" tools={pending().tool_records}
+        run={JSON.stringify([scope(), pending().run_id])}
+        commandOutput={props.commandOutput} showTools={props.ui?.show_tool_calls} showThinking={props.ui?.show_thinking} />
+    </>}</Show>
+  </>;
+}
 
-  return (
-    <div class="review-layout" hidden={!active()}>
-      <div class={"review-grid " + (maximized() ? "max-" + maximized() : "")}>
-        <section class="review-pane review-agent-pane" hidden={maximized() && maximized() !== "agent"}>
-          <div class="pane-bar">
-            <span><span class="review-status-dot" /> {props.agentTitle?.() || "Agent"} · Agent</span>
-            <button class="pane-icon" type="button" onClick={() => props.toggleMax("agent")}
-              aria-label={maximized() === "agent" ? "Restore Agent pane" : "Maximize Agent pane"}>
-              <span aria-hidden="true">{maximized() === "agent" ? "❐" : "⛶"}</span>
-            </button>
-          </div>
-          <div class="review-agent-scroll">
-            <For each={props.snapshot?.()?.turns || []}>{turn => <>
-              <Message role="user" text={turn.prompt} />
-              <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records} commandOutput={props.commandOutput}
-                showTools={props.ui?.()?.show_tool_calls} showThinking={props.ui?.()?.show_thinking} />
-            </>}</For>
-            <Show when={props.snapshot?.()?.pending}>{pending => <>
-              <Message role="user" text={pending().prompt} />
-              <Message role="assistant" text={pending().answer} outcome="streaming" tools={pending().tool_records} commandOutput={props.commandOutput}
-                showTools={props.ui?.()?.show_tool_calls} showThinking={props.ui?.()?.show_thinking} />
-            </>}</Show>
-            <Show when={!props.snapshot?.()?.turns?.length && !props.snapshot?.()?.pending}>
-              <div class="review-pane-empty">Current Agent · same Session and draft. No duplicate runtime.</div>
-            </Show>
-          </div>
-          <TurnQuestions target={active() && props.questionTarget()} sequence={props.snapshot()?.sequence}
-            calls={props.questionCalls()} waiting={props.waitingQuestion()}
-            online={props.online()} expire={props.expire} />
-          <ToolApproval active={active()} approval={props.approval} />
-          <SideQuestion active={active()} side={props.side} />
-          {props.promptFileControls()}
-          <form class="review-composer" onSubmit={event => { event.preventDefault(); void props.send(); }}>
-            <textarea value={props.prompt?.() || ""} placeholder="Message Agent…" onPaste={props.pasteFiles}
-              disabled={props.posting?.()}
-              onInput={event => props.setPrompt(event.currentTarget.value)}
-              onKeyDown={event => {
-                if (isSubmitKey(event)) { event.preventDefault(); void props.send(); }
-              }} />
-            <PromptAction side={props.side} target={props.cancelTarget()} cancel={props.cancel} disabled={props.sendDisabled()}
-              steerTarget={props.steerTarget()} steer={props.steer} steerDisabled={props.steerDisabled()}
-              followup={props.followup} followupDisabled={props.followupDisabled()} />
-          </form>
-        </section>
+function ConversationSearchButton(props) {
+  return <button type="button" class={props.class} onClick={props.open} aria-label="Find in conversation"
+    title="Find in conversation · Ctrl / ⌘ F"><Icon name="search" size={14} /></button>;
+}
 
-        <section class="review-pane review-diff-pane" hidden={maximized() && maximized() !== "diff"}>
-          <div class="pane-bar">
-            <span>{data() ? "Diff · " + basename(data().path || "review") : "Diff"}</span>
-            <button class="pane-icon" type="button" onClick={() => props.toggleMax("diff")}
-              aria-label={maximized() === "diff" ? "Restore Diff pane" : "Maximize Diff pane"}>
-              <span aria-hidden="true">{maximized() === "diff" ? "❐" : "⛶"}</span>
-            </button>
-          </div>
-          <div class="review-diff-body">
-            <Show when={data()} fallback={
-              <div class="review-pane-empty">Select a change in Git to project its exact immutable Review here.</div>
-            }>
-              <CodeDiff review={data()} active={active()} onCheckAccess={() => props.canRead(review()?.id)} />
-            </Show>
-          </div>
-        </section>
-
-        <section class="review-pane review-terminal-pane" hidden={maximized() && maximized() !== "terminal"}>
-          <div class="pane-bar">
-            <span><span class="terminal-status-dot" /> Terminal · local PTY</span>
-            <button class="pane-icon" type="button" onClick={() => props.toggleMax("terminal")}
-              aria-label={maximized() === "terminal" ? "Restore Terminal pane" : "Maximize Terminal pane"}>
-              <span aria-hidden="true">{maximized() === "terminal" ? "❐" : "⛶"}</span>
-            </button>
-          </div>
-          <TerminalPane enabled={props.terminals?.()} active={active} request={props.request} />
-        </section>
+// Keep the transcript and composer in the same sized container across presets.
+function ConversationPane(props) {
+  return <div class="conversation-pane" hidden={!props.visible}>
+    <Show when={props.split}>
+      <div class="pane-bar">
+        <span>Conversation</span>
+        <button class="pane-icon" type="button" onClick={props.toggleMax}
+          aria-label={props.maximized ? "Restore Conversation pane" : "Maximize Conversation pane"}>
+          <span aria-hidden="true">{props.maximized ? "❐" : "⛶"}</span>
+        </button>
       </div>
-    </div>
-  );
+    </Show>
+    <div class="current-agent-panel">{props.children}</div>
+  </div>;
+}
+
+function CodeReviewPanes(props) {
+  const review = () => props.review;
+  const data = () => review()?.data;
+  const visible = pane => props.active && (!props.maximized || props.maximized === pane);
+  return <>
+    <section class="review-pane review-diff-pane" hidden={!visible("diff")}>
+      <div class="pane-bar">
+        <span>{data() ? "Diff · " + basename(data().path || "review") : "Diff"}</span>
+        <Show when={review()}>
+          <RevealButton id={review().id} kind="review" available={props.revealTarget(review().id)} reveal={props.reveal} />
+          <button class="pane-icon" type="button" onClick={() => props.breakOut(review().id)}
+            aria-label="Break out Diff into a standalone tab" title="Break out">
+            <Icon name="popout" size={12} />
+          </button>
+        </Show>
+        <button class="pane-icon" type="button" hidden={props.compact} onClick={() => props.toggleMax("diff")}
+          aria-label={props.maximized === "diff" ? "Restore Diff pane" : "Maximize Diff pane"}>
+          <span aria-hidden="true">{props.maximized === "diff" ? "❐" : "⛶"}</span>
+        </button>
+      </div>
+      <div class="review-diff-body">
+        <Show when={data()} fallback={
+          <div class="review-pane-empty">
+            <span>{review()?.pending ? "Loading diff…" : review()?.error || "Select a change to see its diff here."}</span>
+            <button type="button" class="quiet" onClick={props.git}>Browse Git changes</button>
+          </div>
+        }>
+          <CodeDiff document={review()} active={visible("diff")} controller={props.controller} />
+        </Show>
+      </div>
+    </section>
+
+    <section class="review-pane review-terminal-pane" hidden={!props.terminals || !visible("terminal")}>
+      <div class="pane-bar">
+        <span>Local terminal</span>
+        <button class="pane-icon" type="button" hidden={props.compact} onClick={() => props.toggleMax("terminal")}
+          aria-label={props.maximized === "terminal" ? "Restore Terminal pane" : "Maximize Terminal pane"}>
+          <span aria-hidden="true">{props.maximized === "terminal" ? "❐" : "⛶"}</span>
+        </button>
+      </div>
+      <TerminalPane enabled={props.terminals} active={() => visible("terminal")} request={props.request} />
+    </section>
+  </>;
 }
 
 function WorkspaceContainerPanel(props) {
   const container = () => typeof props.container === "function" ? props.container() : props.container;
   const document = () => typeof props.document === "function" ? props.document() : props.document || null;
   const active = () => props.activeTab?.() === props.tabId;
-  const maximized = () => typeof props.maximized === "function" ? props.maximized() : props.maximized || null;
+  const maximized = () => props.compact ? document() && !props.listing ? "preview" : "navigator" : props.maximized();
   const kind = () => container()?.kind || "files";
   const data = () => document()?.data || null;
   const previewTitle = () => {
@@ -1203,7 +1410,7 @@ function WorkspaceContainerPanel(props) {
           <div class="pane-bar">
             <span>{kind() === "files" ? "Explorer · Files" : "Changes · Git"}</span>
             <div class="pane-actions">
-              <button class="pane-icon" type="button" onClick={() => props.toggleMax("navigator")}
+              <button class="pane-icon" type="button" hidden={props.compact} onClick={() => props.toggleMax("navigator")}
                 aria-label={maximized() === "navigator" ? "Restore navigator pane" : "Maximize navigator pane"}
                 title={maximized() === "navigator" ? "Restore" : "Maximize"}>
                 <span aria-hidden="true">{maximized() === "navigator" ? "❐" : "⛶"}</span>
@@ -1213,17 +1420,29 @@ function WorkspaceContainerPanel(props) {
           <div class="contained-pane-body navigator-pane-body">
             <Show when={kind() === "files"}
               fallback={<GitNavigator passive id={container()?.id} state={container()} controller={props.controller}
-                fail={props.fail} openReview={props.previewReview} />}>
-              <FilesNavigator passive id={container()?.id} state={container()} controller={props.controller}
-                fail={props.fail} openFile={props.previewFile} activePath={activePath()} />
+                fail={props.fail} openReview={props.preview} browse={props.browse} />}>
+              <FilesNavigator passive id={container()?.id} state={container()} controller={props.controller} activity={props.activity}
+                fail={props.fail} openFile={props.preview} activePath={activePath()} />
             </Show>
           </div>
         </section>
 
         <section class="contained-pane contained-preview-pane" hidden={maximized() === "navigator"}>
           <div class="pane-bar">
+            <Show when={props.compact}>
+              <button class="quiet preview-back" type="button" onClick={props.back}>← {kind() === "files" ? "Files" : "Changes"}</button>
+            </Show>
             <span>{previewTitle()}</span>
             <div class="pane-actions">
+              <Show when={document()?.kind === "review" && data() && props.codeReview}>
+                <button class="pane-icon" type="button" onClick={() => props.codeReview()}
+                  aria-label="Open in Code review dashboard" title="Open in Code review dashboard">
+                  <Icon name="dashboard" size={14} />
+                </button>
+              </Show>
+              <Show when={document()}>
+                <RevealButton id={document().id} kind={document().kind} available={props.revealTarget(document().id)} reveal={props.reveal} />
+              </Show>
               <Show when={document()?.unavailable && !document()?.blocked}>
                 <button class="pane-icon" type="button" aria-label="Retry exact preview" disabled={document()?.pending}
                   onClick={() => void props.controller.refreshDocument(document().id)}><Icon name="refresh" size={13} /></button>
@@ -1235,7 +1454,7 @@ function WorkspaceContainerPanel(props) {
                   <Icon name="popout" size={12} />
                 </button>
               </Show>
-              <button class="pane-icon" type="button" onClick={() => props.toggleMax("preview")}
+              <button class="pane-icon" type="button" hidden={props.compact} onClick={() => props.toggleMax("preview")}
                 aria-label={maximized() === "preview" ? "Restore preview pane" : "Maximize preview pane"}
                 title={maximized() === "preview" ? "Restore" : "Maximize"}>
                 <span aria-hidden="true">{maximized() === "preview" ? "❐" : "⛶"}</span>
@@ -1246,17 +1465,18 @@ function WorkspaceContainerPanel(props) {
             <Show when={document()} fallback={
               <div class="contained-empty">
                 {kind() === "files"
-                  ? "Select a file to preview it here. Break out opens the exact same read-only document as a standalone tab."
-                  : "Select a changed file to preview its immutable diff here. Staging remains an explicit Git action."}
+                  ? "Choose a file to preview it. Open it in a tab to keep it alongside other files."
+                  : "Choose a change to inspect its read-only diff."}
               </div>
             }>
               <Show when={document()?.pending}><div class="document-state" role="status">Loading…</div></Show>
               <Show when={document()?.error}><div class="document-state" role="status">{document().error}</div></Show>
               <Show when={data()} fallback={<div class="contained-empty">{document()?.pending ? "" : "This preview is unavailable."}</div>}>
                 <Show when={document()?.kind === "file"} fallback={
-                  <CodeDiff review={data()} active={active()} onCheckAccess={checkAccess} />
+                  <CodeDiff document={document()} active={active()} controller={props.controller} />
                 }>
-                  <CodeFile text={data()?.text || ""} path={data()?.path || ""} active={active()} onCheckAccess={checkAccess} />
+                  <CodeFile document={document()} inspector={props.inspector} active={active() && maximized() !== "navigator"} onCheckAccess={checkAccess}
+                    onAsk={read => props.askFile(document().id, read)} />
                 </Show>
               </Show>
             </Show>
@@ -1296,7 +1516,10 @@ function normalizedUi(value = {}) {
   };
 }
 
+const trustedBrowser = Boolean(document.querySelector('meta[name="aw-trusted-browser"]'));
+
 function Settings(props) {
+  const [section, setSection] = createSignal("providers");
   let dialogNode;
   let returnFocus;
   // Settings is rendered as an aria-modal surface, so it must own focus
@@ -1309,7 +1532,7 @@ function Settings(props) {
     }
     if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
     const controls = [...dialogNode.querySelectorAll(
-      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'
+      'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex]:not([tabindex="-1"])'
     )].filter(element => element.getClientRects().length && !element.closest('[hidden]'));
     if (!controls.length) {
       event.preventDefault();
@@ -1325,7 +1548,7 @@ function Settings(props) {
       first.focus();
     }
   }
-  onMount(() => {
+  onSettled(() => {
     returnFocus = document.activeElement;
     queueMicrotask(() => dialogNode?.isConnected && dialogNode.querySelector(".modal-head button")?.focus());
   });
@@ -1334,7 +1557,28 @@ function Settings(props) {
   });
   const [state, setState] = createSignal(null);
   const [selected, setSelected] = createSignal("");
-  let connectionName;
+  let connectionName, keyInput, moreProviders;
+  const [auth, setAuth] = createSignal("none");
+  const [catalog, setCatalog] = createSignal(null);
+  const [saving, setSaving] = createSignal(false);
+  const [saved, setSaved] = createSignal("");
+  const [restricted, setRestricted] = createSignal(false);
+  let request;
+  function resetCatalog() {
+    request?.abort();
+    request = null;
+    setCatalog(null);
+    setSaved("");
+  }
+  function resetKey(mode) {
+    if (keyInput) keyInput.value = "";
+    resetCatalog();
+    setAuth(mode);
+  }
+  onCleanup(() => {
+    request?.abort();
+    if (keyInput) keyInput.value = "";
+  });
   const [draft, setDraft] = createSignal({
     name: "",
     kind: "ollama",
@@ -1358,13 +1602,16 @@ function Settings(props) {
     state()?.dialects?.find(([kind]) => kind === draft().kind)?.[1] || []
   );
   const [inspection, setInspection] = createSignal(null);
+  const retainingKey = () => selectedProfile()?.stored_key && selected() === draft().name &&
+    selectedProfile().profile.kind === draft().kind && selectedProfile().profile.base_url === draft().base_url;
   const savedModel = createMemo(() => {
     const entry = selectedProfile();
     const p = entry?.profile;
     const d = draft();
     return entry?.local && entry.name === d.name && entry.dialect === d.dialect &&
       p.kind === d.kind && p.base_url === d.base_url && p.model === d.default_model &&
-      (p.api_key_env || "") === d.api_key_env ? entry : null;
+      (p.api_key_env || "") === d.api_key_env &&
+      auth() === (entry.stored_key ? "key" : p.api_key_env ? "environment" : "none") ? entry : null;
   });
   const modelDetail = () => savedModel() && inspection()?.entry === savedModel() ? inspection().detail : null;
   const modelCaps = () => modelDetail()?.projected || savedModel()?.local.capabilities;
@@ -1412,6 +1659,8 @@ function Settings(props) {
   }
 
   async function beginChatGpt() {
+    moreProviders.open = false;
+    resetKey(auth());
     setError("");
     if (chatPoll) clearTimeout(chatPoll);
     const popup = window.open("about:blank", "aw-chatgpt-signin", "popup,width=720,height=760");
@@ -1450,7 +1699,9 @@ function Settings(props) {
     }
   }
 
+
   async function closeSettings() {
+    resetKey(auth());
     const setup = chatSetup();
     if (setup && ["starting", "waiting", "ready"].includes(setup.status)) {
       if (chatPoll) clearTimeout(chatPoll);
@@ -1467,29 +1718,33 @@ function Settings(props) {
         return;
       }
     }
-    applyThemePreference(state()?.ui?.theme || "system", { persist: false });
+    if (state()) applyThemePreference(state().ui?.theme || "system", { persist: false });
     props.close();
   }
 
   async function load() {
+    if (props.paired) return;
     try {
       const value = await api("/api/settings");
       setState(value);
       setUiDraft(normalizedUi(value.ui));
       applyThemePreference(value.ui?.theme || "system", { persist: true });
-      const name = value.default_profile || value.profiles?.[0]?.name || "";
+      const name = value.default_profile || value.profiles?.find(p => !p.builtin)?.name || value.profiles?.[0]?.name || "";
       setSelected(name);
       fill(name, value);
     } catch (e) {
-      setError(e.message);
+      if (e.status === 403) setRestricted(true);
+      else setError(e.message);
     }
   }
-  onMount(load);
+  onSettled(() => { void load(); });
 
   function fill(name, value = state()) {
     const entry = value?.profiles?.find(item => item.name === name);
     if (!entry) return;
     const p = entry.profile;
+    resetKey(entry.stored_key || (entry.builtin && p.api_key_env && !entry.credential_available)
+      ? "key" : p.api_key_env ? "environment" : "none");
     setDraft({
       name: entry.name,
       kind: p.kind,
@@ -1504,6 +1759,7 @@ function Settings(props) {
   }
 
   function changeDestination(kind, base_url) {
+    resetKey(kind === "ollama" ? "none" : "key");
     setDraft({
       ...draft(), kind, base_url, dialect: kind === draft().kind ? draft().dialect : "",
       api_key_env: "", allow_insecure_http: false,
@@ -1518,37 +1774,76 @@ function Settings(props) {
     let suffix = 2;
     while (taken.has(name + "-" + suffix)) suffix++;
     customProfile(kind, name + "-" + suffix, base_url, dialect);
-    connectionName?.select();
   }
 
   function customProfile(kind, name, base_url = "", dialect = "") {
+    resetKey(kind === "ollama" ? "none" : "key");
+    moreProviders.open = false;
     setSelected("");
     setError("");
     setDraft({
       name, kind, dialect, base_url, default_model: "", models: "", api_key_env: "",
       allow_insecure_http: false, make_default: !state()?.default_profile,
     });
+    queueMicrotask(() => connectionName?.select());
+  }
+
+  function connectionBody() {
+    const d = draft();
+    const replacement = auth() === "key" && keyInput?.value;
+    if (auth() === "key" && !replacement && !retainingKey()) throw new Error("Enter an API key.");
+    if (replacement && !/^[!-~]{1,8192}$/.test(replacement)) throw new Error("Enter a single API key without whitespace.");
+    if (auth() === "environment" && !/^[A-Za-z_][A-Za-z_0-9]*$/.test(d.api_key_env)) {
+      throw new Error("Enter the variable name, not the key.");
+    }
+    return {
+      ...d,
+      dialect: d.dialect || null,
+      create_only: selected() !== d.name || Boolean(selectedProfile()?.builtin),
+      default_model: d.default_model.trim() || null,
+      models: d.models.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
+      auth: auth() === "key" && !replacement ? "keep" : auth(),
+      api_key: replacement || undefined,
+      api_key_env: auth() === "environment" ? d.api_key_env : null,
+    };
+  }
+
+  async function testConnection() {
+    resetCatalog();
+    setError("");
+    const current = request = new AbortController();
+    setCatalog({ loading: true });
+    try {
+      const models = await api("/api/settings/catalog", connectionBody(), 30000, { signal: current.signal });
+      if (request === current) setCatalog({ models });
+    } catch (e) {
+      if (request === current) {
+        setCatalog(null);
+        setError(e.message);
+      }
+    }
   }
 
   async function save(event) {
     event.preventDefault();
+    if (saving()) return;
+    resetCatalog();
+    setSaving(true);
     setError("");
     try {
-      const body = {
-        ...draft(),
-        dialect: draft().dialect || null,
-        create_only: selected() !== draft().name || Boolean(selectedProfile()?.builtin),
-        default_model: draft().default_model.trim() || null,
-        models: draft().models.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
-        api_key_env: draft().api_key_env.trim() || null,
-      };
-      const next = await api("/api/settings/profile", body);
+      const name = draft().name;
+      const response = api("/api/settings/profile", connectionBody());
+      if (keyInput) keyInput.value = "";
+      const next = await response;
       setState(next);
-      setSelected(body.name);
-      fill(body.name, next);
+      setSelected(name);
+      fill(name, next);
+      setSaved(name + " saved" + (next.default_profile === name ? " as default." : "."));
       await props.changed();
     } catch (e) {
       setError(e.message);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -1572,7 +1867,7 @@ function Settings(props) {
     if (!profile || profile.builtin) return;
     const message = oauthSelected()
       ? "Disconnect this ChatGPT account from aw?"
-      : "Remove profile " + profile.name + "?";
+      : "Remove profile " + profile.name + (profile.stored_key ? " and its saved API key?" : "?");
     if (!confirm(message)) return;
     setError("");
     try {
@@ -1687,31 +1982,59 @@ function Settings(props) {
   return (
     <div class="scrim" onMouseDown={event => event.target === event.currentTarget && void closeSettings()}>
       <section class="modal" role="dialog" aria-modal="true" aria-label="Settings"
-        ref={dialogNode} tabIndex="-1" onKeyDown={modalKeyDown}>
+        ref={element => { dialogNode = element; }} tabindex="-1" onKeyDown={modalKeyDown}>
         <header class="modal-head">
           <h2>Settings</h2>
           <button class="quiet" onClick={() => void closeSettings()}>Close</button>
         </header>
-        <div class="settings">
-          <h3>Providers & models</h3>
-          <div class="provider-grid">
-            <button class="provider-card" onClick={beginChatGpt}>
-              <strong>ChatGPT subscription</strong>
-              <span>Continue with ChatGPT using the supported OAuth + Responses flow. Tokens stay in local SecretStore.</span>
-            </button>
-            <button class="provider-card" onClick={() => customProfile("azure", "azure")}>
-              <strong>Azure OpenAI</strong>
-              <span>Use a resource origin and a deployment name.</span>
-            </button>
-            <button class="provider-card" onClick={() => customProfile("openai", "openai-compatible")}>
-              <strong>Chat Completions compatible</strong>
-              <span>Custom endpoint using the OpenAI-compatible streaming chat wire format.</span>
-            </button>
-            <button class="provider-card" onClick={() => customProfile("openai-responses", "responses-compatible")}>
-              <strong>Responses API compatible</strong>
-              <span>Custom endpoint using the streaming OpenAI Responses wire format.</span>
-            </button>
+
+        <Show when={state()?.local_single_user && !props.paired} fallback={
+          <div class="settings">
+            <Show when={props.paired || restricted()} fallback={<p role="status">{error() || "Loading settings…"}</p>}>
+              <h3>Connections are managed on the host</h3>
+              <p>Choose a shared model in the message composer. Pairing does not grant access to keys or host settings.</p>
+              <p>To add or change a key, open <code>/connections</code> in the host terminal (locally or over SSH), or use a loopback-only <code>aw web</code> session. Restart the network listener to pick up changes.</p>
+            </Show>
           </div>
+        }>
+        <div class="settings-tabs" role="tablist" aria-label="Settings sections" onKeyDown={navigateTabs}>
+          <For each={[["providers", "Connections"], ["presentation", "Presentation"], ...(trustedBrowser ? [["devices", "Devices & Access"]] : [])]}>{([id, label]) =>
+            <button class="quiet" role="tab" id={"settings-" + id} aria-controls={"panel-" + id}
+              aria-selected={String(section() === id)} tabindex={section() === id ? 0 : -1}
+              onClick={() => setSection(id)}>{label}</button>
+          }</For>
+        </div>
+        <Show when={error()}><div class="settings-error" role="alert">{error()}</div></Show>
+        <Show when={trustedBrowser}>
+          <div class="settings" role="tabpanel" id="panel-devices" aria-labelledby="settings-devices" hidden={section() !== "devices"}>
+            <Show when={section() === "devices"}>
+              <TrustedDevices revision={props.deviceRevision} expired={props.expired} />
+            </Show>
+          </div>
+        </Show>
+        <div class="settings" role="tabpanel" id="panel-providers" aria-labelledby="settings-providers" hidden={section() !== "providers"}>
+          <fieldset class="connection-editor" disabled={saving()}>
+            <details ref={element => { moreProviders = element; }}>
+              <summary>ChatGPT subscription, Azure or a custom API</summary>
+              <div class="provider-grid">
+                <button class="provider-card" onClick={beginChatGpt}>
+                  <strong>ChatGPT subscription</strong>
+                  <span>Continue with ChatGPT using the supported OAuth + Responses flow. Tokens stay in local SecretStore.</span>
+                </button>
+                <button class="provider-card" onClick={() => customProfile("azure", "azure")}>
+                  <strong>Azure OpenAI</strong>
+                  <span>Use a resource origin and a deployment name.</span>
+                </button>
+                <button class="provider-card" onClick={() => customProfile("openai", "openai-compatible")}>
+                  <strong>Chat Completions compatible</strong>
+                  <span>Custom endpoint using the OpenAI-compatible streaming chat wire format.</span>
+                </button>
+                <button class="provider-card" onClick={() => customProfile("openai-responses", "responses-compatible")}>
+                  <strong>Responses API compatible</strong>
+                  <span>Custom endpoint using the streaming OpenAI Responses wire format.</span>
+                </button>
+              </div>
+            </details>
 
           <Show when={chatSetup()}>
             <div class="context-card">
@@ -1779,7 +2102,7 @@ function Settings(props) {
               </div>
             }
           >
-            <form aria-label="Provider connection" onSubmit={save}>
+            <form aria-label="Provider connection" onSubmit={save} onInput={() => setSaved("")}>
               <Show when={selectedProfile()}>
                 <div class="row">
                   <button class="quiet" type="button" onClick={anotherConnection}>Add another connection</button>
@@ -1789,7 +2112,7 @@ function Settings(props) {
               <div class="settings-grid">
                 <label class="field">
                   <span>Profile name</span>
-                  <input ref={connectionName} required maxlength="128" value={draft().name} onInput={event => setDraft({ ...draft(), name: event.currentTarget.value })} />
+                  <input ref={element => { connectionName = element; }} required maxlength="128" value={draft().name} onInput={event => { resetKey(auth()); setDraft({ ...draft(), name: event.currentTarget.value }); }} />
                 </label>
                 <label class="field">
                   <span>API</span>
@@ -1809,7 +2132,7 @@ function Settings(props) {
                   <label class="field settings-wide">
                     <span>Request dialect</span>
                     <select aria-describedby="dialect-hint" value={draft().dialect}
-                      onChange={event => setDraft({ ...draft(), dialect: event.currentTarget.value })}>
+                      onChange={event => { resetCatalog(); setDraft({ ...draft(), dialect: event.currentTarget.value }); }}>
                       <Show when={!draft().dialect}><option value="">Use the endpoint default</option></Show>
                       <For each={dialects()}>{value => <option value={value} selected={value === draft().dialect}>{value}</option>}</For>
                     </select>
@@ -1824,6 +2147,62 @@ function Settings(props) {
                     <small class="settings-note">{draft().kind === "ollama" ? "Use the server root, without /api/chat." : "Use the inference API prefix, including /v1 when required."}</small>
                   </Show>
                 </label>
+                <label class="field">
+                  <span>Authentication</span>
+                  <select value={auth()} onChange={event => resetKey(event.currentTarget.value)}>
+                    <option value="key">API key</option>
+                    <option value="environment">Environment variable</option>
+                    <option value="none">No authentication</option>
+                  </select>
+                </label>
+                <Show when={auth() === "key"}>
+                  <label class="field">
+                    <span>{retainingKey() ? "Replace API key" : "API key"}</span>
+                    <input type="password" ref={element => { keyInput = element; }} autocomplete="off"
+                      autocapitalize="none" spellcheck={false} required={!retainingKey()} onInput={resetCatalog}
+                      placeholder={retainingKey() ? "Leave blank to keep saved key" : "Paste your API key"}
+                      aria-describedby="key-status" />
+                  </label>
+                </Show>
+                <Show when={auth() === "environment"}>
+                  <label class="field">
+                    <span>API-key environment variable</span>
+                    <input autocapitalize="none" spellcheck={false} required value={draft().api_key_env}
+                      onInput={event => { resetCatalog(); setDraft({ ...draft(), api_key_env: event.currentTarget.value }); }}
+                      placeholder="Variable name, not the key" />
+                  </label>
+                </Show>
+                <small class="settings-wide settings-note" id="key-status">
+                  {auth() === "key" ? retainingKey()
+                    ? selectedProfile().credential_available ? "API key saved locally in SecretStore." : "Stored key unavailable. Enter a replacement."
+                    : "AW saves keys in the host’s encrypted SecretStore. Use HTTPS or a loopback URL."
+                  : auth() === "environment" ? draft().api_key_env && draft().api_key_env === selectedProfile()?.profile.api_key_env
+                    ? selectedProfile().credential_available ? "Variable set on the host." : "Variable not set on the host."
+                    : "AW reads this variable on the host."
+                  : "Use for a provider that does not require a key."}
+                  <Show when={selectedProfile()?.stored_key && selected() === draft().name && (!retainingKey() || auth() !== "key")}>
+                    {" "}Saving will remove the previous key.
+                  </Show>
+                </small>
+                <Show when={draft().kind !== "azure"}>
+                  <div class="row settings-wide">
+                    <button class="quiet" type="button" onClick={testConnection} disabled={catalog()?.loading}>
+                      {catalog()?.loading ? "Loading models…" : "Test connection & load models"}
+                    </button>
+                    <span role="status" class="settings-note">{catalog()?.models
+                      ? "Catalog reached · " + catalog().models.length + " models. Inference not tested."
+                      : "Requests the catalog only. No prompt or save."}</span>
+                  </div>
+                  <Show when={catalog()?.models?.length}>
+                    <label class="field settings-wide">
+                      <span>Discovered models</span>
+                      <select value={draft().default_model} onChange={event => setDraft({ ...draft(), default_model: event.currentTarget.value })}>
+                        <option value="" disabled>Choose a default model…</option>
+                        <For each={catalog()?.models || []}>{id => <option value={id}>{id}</option>}</For>
+                      </select>
+                    </label>
+                  </Show>
+                </Show>
                 <label class="field settings-wide">
                   <span>{draft().kind === "azure" ? "Deployment name" : "Default model"}</span>
                   <input required={draft().make_default || state()?.default_profile === draft().name} value={draft().default_model} onInput={event => setDraft({ ...draft(), default_model: event.currentTarget.value })} placeholder={draft().kind === "azure" ? "Deployment name" : "Explicit model ID"} />
@@ -1831,10 +2210,6 @@ function Settings(props) {
                 <label class="field settings-wide">
                   <span>Additional {draft().kind === "azure" ? "deployments" : "models"} · one per line</span>
                   <textarea rows="3" value={draft().models} onInput={event => setDraft({ ...draft(), models: event.currentTarget.value })} />
-                </label>
-                <label class="field settings-wide">
-                  <span>API-key environment variable</span>
-                  <input autocapitalize="none" spellcheck={false} value={draft().api_key_env} onInput={event => setDraft({ ...draft(), api_key_env: event.currentTarget.value })} placeholder="Secret value is never saved here" />
                 </label>
               </div>
               <Show when={savedModel()}>
@@ -1854,8 +2229,11 @@ function Settings(props) {
               </Show>
               <div class="row">
                 <label><input type="checkbox" checked={draft().make_default} onChange={event => setDraft({ ...draft(), make_default: event.currentTarget.checked })} /> Make default</label>
-                <label><input type="checkbox" checked={draft().allow_insecure_http} onChange={event => setDraft({ ...draft(), allow_insecure_http: event.currentTarget.checked })} /> Allow non-loopback HTTP</label>
+                <Show when={auth() !== "key"}>
+                  <label><input type="checkbox" checked={draft().allow_insecure_http} onChange={event => setDraft({ ...draft(), allow_insecure_http: event.currentTarget.checked })} /> Allow non-loopback HTTP</label>
+                </Show>
                 <button class="primary" type="submit">Save profile</button>
+                <span role="status" class="settings-note">{saved()}</span>
                 <Show when={selectedProfile() && !selectedProfile().builtin}>
                   <button class="quiet" type="button" onClick={removeSelected}>Remove</button>
                 </Show>
@@ -1865,9 +2243,12 @@ function Settings(props) {
           <p class="settings-note">
             Saving configuration makes no provider/model request. Changing profile/model never imports old model context into the new endpoint.
           </p>
-          <h3>Presentation</h3>
+
+          </fieldset>
+        </div>
+        <div class="settings" role="tabpanel" id="panel-presentation" aria-labelledby="settings-presentation" hidden={section() !== "presentation"}>
           <p class="settings-note">
-            Status rows are owned by the status-line extension. Add, remove, reorder, or place rows above/below the inline composer or in fullscreen without changing the core renderer.
+            Preview a theme here. Save presentation to keep your changes. Startup mode, autocomplete and padding apply to the terminal app.
           </p>
           <div class="presentation-grid">
             <label class="field">
@@ -1886,7 +2267,7 @@ function Settings(props) {
               </select>
             </label>
             <label class="field">
-              <span>TUI startup mode</span>
+              <span>Terminal startup mode</span>
               <select value={uiDraft().tui_mode} onChange={event => patchUi({ tui_mode: event.currentTarget.value })}>
                 <option value="inline">Inline</option>
                 <option value="fullscreen">Fullscreen</option>
@@ -1945,8 +2326,8 @@ function Settings(props) {
           </div>
 
           <div class="presentation-toggles">
-            <label><input type="checkbox" checked={uiDraft().show_performance} onChange={event => patchUi({ show_performance: event.currentTarget.checked })} /> TPS / performance</label>
-            <label><input type="checkbox" checked={uiDraft().show_ttft} onChange={event => patchUi({ show_ttft: event.currentTarget.checked })} /> TTFT</label>
+            <label><input type="checkbox" checked={uiDraft().show_performance} onChange={event => patchUi({ show_performance: event.currentTarget.checked })} /> Tokens per second</label>
+            <label><input type="checkbox" checked={uiDraft().show_ttft} onChange={event => patchUi({ show_ttft: event.currentTarget.checked })} /> Time to first token</label>
             <label><input type="checkbox" checked={uiDraft().show_waterfall} onChange={event => patchUi({ show_waterfall: event.currentTarget.checked })} /> Waterfall</label>
             <label><input type="checkbox" checked={uiDraft().show_thinking} onChange={event => patchUi({ show_thinking: event.currentTarget.checked })} /> Thinking activity</label>
             <label><input type="checkbox" checked={uiDraft().show_tool_calls} onChange={event => patchUi({ show_tool_calls: event.currentTarget.checked })} /> Tool details</label>
@@ -2022,8 +2403,8 @@ function Settings(props) {
           <div class="row presentation-save">
             <button class="primary" type="button" onClick={savePresentation}>Save presentation</button>
           </div>
-          <Show when={error()}><div class="error">{error()}</div></Show>
         </div>
+        </Show>
       </section>
     </div>
   );
@@ -2128,16 +2509,19 @@ function CollaborationPanel(props) {
 
 function App() {
   const [snapshot, setSnapshot] = createSignal(null);
-  const cancelTarget = createMemo(() => pendingCancelTarget(snapshot()), null, {
+  const emptyChat = () => !snapshot()?.turns?.length && !snapshot()?.context_blocks?.length && !snapshot()?.pending;
+  const cancelTarget = createMemo(() => pendingCancelTarget(snapshot()), {
     equals: (a, b) => a?.run_id === b?.run_id && a?.expected_instance === b?.expected_instance,
   });
-  const actorTarget = createMemo(() => pendingSteerTarget(snapshot()), null, {
+  const actorTarget = createMemo(() => pendingSteerTarget(snapshot()), {
     equals: (a, b) => a?.run_id === b?.run_id && a?.expected_instance === b?.expected_instance
       && a?.turn_id === b?.turn_id && a?.request_id === b?.request_id,
   });
   const questionCalls = createMemo(() => turnQuestionCalls(snapshot()?.pending?.tool_records));
   const waitingQuestion = createMemo(() => questionCalls().find(record => record.status === "running")?.call.id);
   const [paired, setPaired] = createSignal(false);
+  const [contextWithheld, setContextWithheld] = createSignal(false);
+  const [recovering, setRecovering] = createSignal(false);
   const [pairCode, setPairCode] = createSignal("");
   const [connection, setConnection] = createSignal("Connecting…");
   const [online, setOnline] = createSignal(false);
@@ -2146,6 +2530,10 @@ function App() {
   const [draftFiles, setDraftFiles] = createSignal({ media: [], schema: null });
   const hasDraftFiles = () => draftFiles().media.length > 0 || Boolean(draftFiles().schema);
   const [draftOrigin, setDraftOrigin] = createSignal(null);
+  const [parkedDrafts, setParkedDrafts] = createSignal(new Map());
+  const draftKeys = createMemo(() => new Set(parkedDrafts().keys()));
+  const [switching, setSwitching] = createSignal(false);
+  const [draftPlace, setDraftPlace] = createSignal(null);
   const [posting, setPosting] = createSignal(false);
   const [promptId, setPromptId] = createSignal((() => {
     try { return restorePromptId(sessionStorage); } catch { return null; }
@@ -2158,6 +2546,13 @@ function App() {
   let promptLookup = null;
   const [account, setAccount] = createSignal(null);
   const [sessions, setSessions] = createSignal([]);
+  const [rules, setRules] = createSignal(null);
+  const [catalogStatus, setCatalogStatus] = createSignal("loading");
+  const [automationMode, setAutomationMode] = createSignal("Rules");
+  function showAutomations(mode = "Rules") {
+    setAutomationMode(mode);
+    showCenter("Automations");
+  }
   const [teamInfo, setTeamInfo] = createSignal(null);
   const [delegationRecipients, setDelegationRecipients] = createSignal([]);
   const [collaborators, setCollaborators] = createSignal([]);
@@ -2166,8 +2561,62 @@ function App() {
   const [sharedPresence, setSharedPresence] = createSignal([]);
   const [collabPanel, setCollabPanel] = createSignal(false);
   const [publishChoice, setPublishChoice] = createSignal(false);
-  const [nav, setNav] = createSignal("sessions");
+  const [nav, setNav] = createSignal("activity");
+  const dockTitle = () => nav() === "files" ? "Files" : nav() === "git" ? "Git" : "Activity";
+  const [explorerHidden, setExplorerHidden] = createSignal(false);
+  const [recentLibrary, setRecentLibrary] = createSignal(false);
+  const libraryTitle = () => recentLibrary() ? "Recents" : "Sessions";
+  const [libraryClosed, setLibraryClosed] = createSignal(false);
+  const [dockClosed, setDockClosed] = createSignal(false);
+  const [mobileSection, setMobileSection] = createSignal("library");
+  const [mobileListing, setMobileListing] = createSignal(null);
+  const [mobileReview, setMobileReview] = createSignal("agent");
   const [mobileNav, setMobileNav] = createSignal(false);
+  const narrow = window.matchMedia("(max-width: 820px)");
+  const [compact, setCompact] = createSignal(narrow.matches);
+  const drawer = () => compact() && mobileNav();
+  const libraryFolded = () => compact() ? mobileSection() !== "library" : libraryClosed();
+  const dockFolded = () => compact() ? mobileSection() !== "dock" : dockClosed();
+  function showLibrary(recent) {
+    setRecentLibrary(recent);
+    setMobileSection("library");
+    if (!compact()) setLibraryClosed(false);
+  }
+  function showDock() {
+    setMobileSection("dock");
+    if (!compact()) setDockClosed(false);
+  }
+  function toggleLibrary() {
+    if (libraryFolded()) showLibrary(recentLibrary());
+    else {
+      showDock();
+      if (!compact()) setLibraryClosed(true);
+    }
+  }
+  function toggleDock() {
+    if (dockFolded()) showDock();
+    else {
+      showLibrary(recentLibrary());
+      if (!compact()) setDockClosed(true);
+    }
+  }
+  function focusNavigator() {
+    const section = mobileSection() === "library" ? ".session-library" : ".sidebar-activity";
+    document.querySelector(section + ' .nav-tab[aria-pressed="true"]')?.focus();
+  }
+  function closeExplorer() {
+    setMobileNav(false);
+    onSettled(() => { document.querySelector(".open-explorer")?.focus(); });
+  }
+  function openExplorer() {
+    setMobileNav(true);
+    onSettled(() => { if (!returnDocument()) focusNavigator(); });
+  }
+  onSettled(() => {
+    const resize = () => { setCompact(narrow.matches); setMobileNav(false); };
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  });
   const [dockingDocument, setDockingDocument] = createSignal(null);
   const [dockingAgentView, setDockingAgentView] = createSignal(null);
   const [handoffLink, setHandoffLink] = createSignal(null);
@@ -2176,18 +2625,30 @@ function App() {
   const [pairedBrowserMode, setPairedBrowserMode] = createSignal(false);
   const [browserInvite, setBrowserInvite] = createSignal(null);
   const [settings, setSettings] = createSignal(false);
+  const [deviceRevision, setDeviceRevision] = createSignal(0);
   const [presentationUi, setPresentationUi] = createSignal(normalizedUi({}));
   const [workspaceEnabled, setWorkspaceEnabled] = createSignal(false);
-  const [tabs, setTabs] = createSignal([{ id: "chat", kind: "chat", title: "Agent" }]);
+  const [tabs, setTabs] = createSignal([
+    { id: "chat", kind: "chat", title: "Conversation" },
+    { id: "activity", kind: "activity", title: "Activity" },
+  ]);
   const [activeTab, setActiveTab] = createSignal("chat");
+  // Keep IDs only. Closed or scrubbed views can never supply old titles.
+  const [visits, setVisits] = createSignal([]);
+  createEffect(activeTab, id => {
+    setVisits(current => [id, ...current.filter(other => other !== id)].slice(0, 32));
+  });
+  const recentTabs = createMemo(() => visits().map(id => tabs().find(tab => tab.id === id)).filter(Boolean));
   const initialMode = (() => {
     try { return localStorage.getItem("aw.presentation.mode") === "minimal" ? "minimal" : "workspace"; }
     catch { return "workspace"; }
   })();
   const [appMode, setAppMode] = createSignal(initialMode);
+  const sidebarMin = 240, sidebarMax = 440;
+  const clampSidebar = width => Math.min(sidebarMax, Math.max(sidebarMin, width));
   const [sidebarWidth, setSidebarWidth] = createSignal((() => {
-    try { return Math.min(440, Math.max(240, Number(localStorage.getItem("aw.sidebar.width")) || 292)); }
-    catch { return 292; }
+    try { return clampSidebar(Number(localStorage.getItem("aw.sidebar.width")) || 260); }
+    catch { return 260; }
   })());
   let workspaceReturnTab = "chat";
   let resizingSidebar = false;
@@ -2203,11 +2664,14 @@ function App() {
   let sharedClient = null;
   let sharedDraftOrigin = null;
   let composerTextarea = null;
+  let findChat;
+  const openChatFind = () => findChat?.();
   let presencePending = null;
   let presenceLastSent = 0;
   let sessionCatalogRequest = 0;
   let deniedCatalogRefresh = null;
   const tabTargets = new Map();
+  let listWindows;
   const tabElementId = id => "workspace-tab-" + encodeURIComponent(id);
   const [viewChange, setViewChange] = createSignal(null);
   const [viewSource, setViewSource] = createSignal(null);
@@ -2215,13 +2679,7 @@ function App() {
   const [workspaceSource, setWorkspaceSource] = createSignal(null);
   const [workspaceSourceMode, setWorkspaceSourceMode] = createSignal(null);
   const [workspaceTargets, setWorkspaceTargets] = createSignal([]);
-  const [remoteAgentTarget, setRemoteAgentTarget] = createSignal("");
-  const [remoteAgentListing, setRemoteAgentListing] = createSignal(null);
-  const [remoteAgentPending, setRemoteAgentPending] = createSignal(false);
-  const [remoteAgentError, setRemoteAgentError] = createSignal("");
   const remoteAgentTargets = createMemo(() => workspaceTargets().filter(target => target.agents));
-  let remoteAgentRequest = null;
-  let remoteAgentDeadline = 0;
   const [workspaceLocalSource, setWorkspaceLocalSource] = createSignal(null);
   const [activeWorkspaceTarget, setActiveWorkspaceTarget] = createSignal(null);
   const [workspaceToken, setWorkspaceToken] = createSignal({});
@@ -2233,7 +2691,6 @@ function App() {
   const [maximizedPanes, setMaximizedPanes] = createSignal({});
   const [reviewMaximizedPane, setReviewMaximizedPane] = createSignal(null);
   const [immersiveDocumentId, setImmersiveDocumentId] = createSignal(null);
-  let reviewDefaulted = false;
   const containerTabId = containerId => "workspace-container-tab-" + containerId;
   const containerTabKind = kind => kind === "git" ? "git-container" : "files-container";
   const presentationControllers = new Map();
@@ -2241,28 +2698,14 @@ function App() {
     if (controller) presentationControllers.set(documentId, controller);
     else presentationControllers.delete(documentId);
   };
-  function normalizeWorkspaceTargets(value) {
-    if (!Array.isArray(value)) return Object.freeze([]);
-    const targets = value.map(target => {
-      if (!target || Object.keys(target).some(key => !["id", "kind", "label", "files", "git", "agents", "expires_at"].includes(key))
-        || typeof target.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(target.id)
-        || target.kind !== "machine" || typeof target.label !== "string" || target.label.length < 1
-        || target.label.length > 256 || /[\u0000-\u001f\u007f-\u009f]/u.test(target.label)
-        || typeof target.files !== "boolean" || typeof target.git !== "boolean"
-        || (target.agents !== undefined && typeof target.agents !== "boolean")
-        || !Number.isSafeInteger(target.expires_at) || target.expires_at < 0) {
-        throw new Error("Invalid remote Workspace target descriptor.");
-      }
-      return Object.freeze({ ...target });
-    });
-    if (new Set(targets.map(target => target.id)).size !== targets.length) {
-      throw new Error("Duplicate remote Workspace target descriptor.");
-    }
-    return Object.freeze(targets);
-  }
   const workspaceReaderFor = (mode, targetId) => async (body, { signal } = {}) => {
     const lifetime = observationLifetime;
     try {
+      if (body.request?.op?.startsWith("snapshot_")) {
+        if (mode !== "ordinary" || targetId !== "local") throw new Error("Git snapshots require a local Workspace.");
+        const { source_id, scope_id, request } = body;
+        return await api("/api/workspace/git-snapshot", { source_id, scope_id, request }, 15000, { signal });
+      }
       if (mode === "team-delegated") {
         return await api("/api/team/delegation/surface/action", body, 15000, { signal });
       }
@@ -2278,7 +2721,7 @@ function App() {
   };
   const workspaceViews = createWorkspaceViews({
     request: (body, options) => workspaceReaderFor(workspaceSourceMode(), activeWorkspaceTarget())(body, options),
-    externalDocumentCount: () => tabs().filter(tab => tab.kind !== "file" && tab.kind !== "review").length,
+    externalDocumentCount: () => tabs().filter(tab => !["file", "review", "snapshot"].includes(tab.kind)).length,
     onChange: event => untrack(() => {
       if (event.type === "clear") presentationControllers.clear();
       setWorkspaceChange({});
@@ -2296,6 +2739,7 @@ function App() {
       const broken = brokenOutDocuments();
       setTabs(current => {
         const kept = current.filter(tab => {
+          if (tab.kind === "snapshot") return live.has(tab.id);
           if (tab.kind === "file" || tab.kind === "review") {
             const document = workspaceViews.getDocument(tab.id);
             return Boolean(document && (document.delegated || broken.has(tab.id)));
@@ -2309,9 +2753,10 @@ function App() {
           id: containerTabId(container.id), kind: containerTabKind(container.kind),
           title: container.kind === "files" ? "Files" : "Git", containerId: container.id,
         }));
-        const documentTabs = documents.filter(document => (document.delegated || broken.has(document.id)) && !present.has(document.id))
-          .map(document => ({ id: document.id, kind: document.kind, title: document.kind === "file" ? "File" : "Diff" }));
-        return [...kept, ...containerTabs, ...documentTabs];
+        const documentTabs = documents.filter(document => (document.kind === "snapshot" || document.delegated || broken.has(document.id)) && !present.has(document.id))
+          .map(document => ({ id: document.id, kind: document.kind, title: document.kind === "snapshot" ? "Snapshot" : document.kind === "file" ? "File" : "Diff" }));
+        const next = [...kept, ...containerTabs, ...documentTabs];
+        return next.sort((a, b) => tabOrder(a) - tabOrder(b));
       });
       if (activeTab().startsWith("workspace-document-") && !live.has(activeTab())) setActiveTab("chat");
       if (activeTab().startsWith("workspace-container-tab-")
@@ -2333,7 +2778,78 @@ function App() {
     }),
   });
   const workspaceContainers = createMemo(() => { workspaceChange(); return workspaceViews.listContainers(); });
-  const workspaceDocumentIds = createMemo(() => { workspaceChange(); return workspaceViews.listDocuments().map(document => document.id); });
+  // Sidebar and contained explorers share one projection per active filter.
+  // Only Changed requests Git and current versions, never All files or Touched.
+  const fileOwner = createMemo(() => {
+    const local = workspaceLocalSource(), owner = snapshot();
+    if (!(owner?.saved || owner?.pending || owner?.turns.length) || owner.saved?.imported
+      || !local?.file_activity || workspaceSourceMode() !== "ordinary" || activeWorkspaceTarget() !== "local"
+      || local.source_id !== workspaceSource()?.source_id) return null;
+    return {
+      instance: owner.instance, expected_revision: owner.revision, source_id: local.source_id,
+      scope_id: local.view_root.id, session_id: owner.saved?.session_id, branch_id: owner.saved?.branch_id,
+    };
+  }, { equals: sameEntries });
+  function fileScope(view) {
+    return Boolean(fileOwner()) && view?.kind === "files" && !view.blocked && !view.unavailable && view.scope_id === fileOwner().scope_id;
+  }
+  function createFileActivity(filter) {
+    return fileProjection("/api/workspace/files", () => {
+      if (!workspaceContainers().some(view => fileScope(view) && view.navigator.filter === filter
+        && (activeTab() === containerTabId(view.id)
+          || (!dockFolded() && nav() === "files" && selectedContainers().files === view.id)))) return null;
+      return { ...fileOwner(), changes: filter === "changed" };
+    });
+  }
+  function fileProjection(endpoint, requestFor, denied) {
+    const [reply, setReply] = createSignal(null);
+    const [refresh, setRefresh] = createSignal(0);
+    const key = createMemo(requestFor, { equals: sameEntries });
+    const ticket = createMemo(() => {
+      const request = key();
+      if (!request) return null;
+      const pending = snapshot()?.pending;
+      return { request, run: pending?.run_id, tools: pending?.tool_records?.map(record => record.status).join(), refresh: refresh() };
+    }, { equals: sameEntries });
+    createEffect(ticket, target => {
+      setReply(null);
+      if (!target) return;
+      const controller = new AbortController();
+      const current = () => !controller.signal.aborted && ticket() === target;
+      const timer = setTimeout(async () => {
+        try {
+          const data = await api(endpoint, target.request, 15000, { signal: controller.signal });
+          if (current()) setReply({ target, data });
+        } catch (error) {
+          if (!current()) return;
+          if (error.status === 401) expireBrowserAccess();
+          else {
+            setReply({ target, data: { error: "File activity unavailable. Refresh to retry." } });
+            if (error.status === 403) denied?.();
+          }
+        }
+      }, 80);
+      return () => { clearTimeout(timer); controller.abort(); };
+    });
+    return {
+      read: () => ticket() && reply()?.target === ticket() ? reply().data : null,
+      refresh: () => setRefresh(value => value + 1),
+    };
+  }
+  const fileActivity = { changed: createFileActivity("changed"), touched: createFileActivity("touched") };
+
+  createEffect(() => draftTarget(), (target, previous) => {
+    if (!previous || sameDraftTarget(target, previous)) return;
+    for (const view of workspaceViews.listContainers()) {
+      if (view.kind === "files" && view.navigator.filter !== "all" && !view.unavailable) {
+        workspaceViews.patchNavigator(view.id, { filter: "all", query: "", collapsed: [] });
+      }
+    }
+  });
+  const gitSnapshotIds = createMemo(() => {
+    workspaceChange();
+    return workspaceViews.listDocuments().filter(doc => doc.kind === "snapshot").map(doc => doc.id);
+  });
   const workspaceStandaloneDocumentIds = createMemo(() => {
     workspaceChange();
     const broken = brokenOutDocuments();
@@ -2345,42 +2861,23 @@ function App() {
   const workspaceContainer = id => { workspaceChange(); return workspaceViews.getContainer(id); };
   const reviewDocument = createMemo(() => {
     workspaceChange();
-    const git = workspaceViews.listContainers().find(container => container.kind === "git");
+    const git = workspaceViews.getContainer(selectedContainers().git);
     if (!git) return null;
     const documentId = containedDocuments()[git.id];
     const document = documentId ? workspaceViews.getDocument(documentId) : null;
     return document?.kind === "review" ? document : null;
   });
-  createEffect(() => {
-    const ordinary = workspaceEnabled()
-      && ["ordinary", "remote"].includes(workspaceSourceMode()) && workspaceSource();
-    if (!ordinary) {
-      reviewDefaulted = false;
-      setReviewMaximizedPane(null);
-      setTabs(current => current.filter(tab => tab.id !== "review-layout" && tab.id !== "build-layout"));
-      if (activeTab() === "review-layout" || activeTab() === "build-layout") setActiveTab("chat");
-      return;
-    }
-    setTabs(current => current.some(tab => tab.id === "review-layout")
-      ? current
-      : [{ id: "review-layout", kind: "review-layout", title: "Review" }, ...current]);
-    if (!reviewDefaulted && activeTab() === "chat") {
-      reviewDefaulted = true;
-      setActiveTab("review-layout");
-    }
+  const workspaceAccess = () => workspaceEnabled() && ["ordinary", "remote"].includes(workspaceSourceMode()) && workspaceSource();
+  const terminalsEnabled = () => Boolean(workspaceAccess() && workspaceLocalSource()?.terminals);
+  const canReview = () => Boolean(workspaceAccess()?.git_read && snapshot());
+  createEffect(workspaceAccess, ordinary => {
+    if (!ordinary) return;
     for (const kind of ["files", "git"]) {
-      if (workspaceContainers().some(container => container.kind === kind)) continue;
+      if (!(kind === "files" ? ordinary.files : ordinary.git_read)) continue;
+      if (workspaceViews.listContainers().some(container => container.kind === kind)) continue;
       try { ensureWorkspaceContainer(kind); }
       catch (error) { setError(error.message); }
     }
-    const terminals = Boolean(workspaceLocalSource()?.terminals);
-    setTabs(current => {
-      const withoutBuild = current.filter(tab => tab.id !== "build-layout");
-      return terminals
-        ? [...withoutBuild, { id: "build-layout", kind: "build-layout", title: "Build" }]
-        : withoutBuild;
-    });
-    if (!terminals && activeTab() === "build-layout") setActiveTab("review-layout");
   });
   function followerSnapshot() {
     return workspaceViews.listContainers().map(({ id, kind, navigator: { mode, view } }) => ({ id, kind, mode, view }));
@@ -2389,36 +2886,34 @@ function App() {
     // Controller notifications may mount navigator effects immediately. Publish
     // the source, its reader route and follower replacement as one transition;
     // no navigator may dispatch a new source through the previous target.
-    return batch(() => {
-      const oldActive = activeTab();
-      const oldContainerId = oldActive.startsWith("workspace-container-tab-")
-        ? oldActive.slice("workspace-container-tab-".length) : null;
-      const replacements = new Map();
-      workspaceRetargeting = true;
-      try {
-        const changed = workspaceViews.setSource(capabilities, descriptor);
-        if (changed) {
-          for (const follower of followers) {
-            const allowed = follower.kind === "files" ? Boolean(capabilities.files) : Boolean(capabilities.git_read);
-            if (!allowed) continue;
-            const next = workspaceViews.openContainer(follower.kind);
-            // Queries and expanded paths belong to their old source.
-            workspaceViews.patchNavigator(next, { mode: follower.mode, view: follower.view });
-            replacements.set(follower.id, next);
-          }
+    const oldActive = activeTab();
+    const oldContainerId = oldActive.startsWith("workspace-container-tab-")
+      ? oldActive.slice("workspace-container-tab-".length) : null;
+    const replacements = new Map();
+    workspaceRetargeting = true;
+    try {
+      const changed = workspaceViews.setSource(capabilities, descriptor);
+      if (changed) {
+        for (const follower of followers) {
+          const allowed = follower.kind === "files" ? Boolean(capabilities.files) : Boolean(capabilities.git_read);
+          if (!allowed) continue;
+          const next = workspaceViews.openContainer(follower.kind);
+          // Queries and expanded paths belong to their old source.
+          workspaceViews.patchNavigator(next, { mode: follower.mode, view: follower.view });
+          replacements.set(follower.id, next);
         }
-      } finally {
-        workspaceRetargeting = false;
       }
-      setWorkspaceSourceMode(mode);
-      setWorkspaceSource({ ...capabilities });
-      setWorkspaceEnabled(true);
-      setActiveWorkspaceTarget(targetId);
-      if (oldContainerId && replacements.has(oldContainerId)) {
-        setActiveTab(containerTabId(replacements.get(oldContainerId)));
-      }
-      return replacements;
-    });
+    } finally {
+      workspaceRetargeting = false;
+    }
+    setWorkspaceSourceMode(mode);
+    setWorkspaceSource({ ...capabilities });
+    setWorkspaceEnabled(true);
+    setActiveWorkspaceTarget(targetId);
+    if (oldContainerId && replacements.has(oldContainerId)) {
+      setActiveTab(containerTabId(replacements.get(oldContainerId)));
+    }
+    return replacements;
   }
   async function selectWorkspaceTarget(targetId, { lifetime = observationLifetime } = {}) {
     workspaceTargetRequest?.abort();
@@ -2432,9 +2927,9 @@ function App() {
       return true;
     }
     const target = workspaceTargets().find(item => item.id === targetId);
-    if (!target) throw new Error("Remote Workspace target is unavailable.");
-    if (target.expires_at <= Date.now() * 1000) throw new Error("Remote Workspace target grant expired; reconnect the owner.");
     try {
+      if (!target) throw new Error("Remote Workspace target is unavailable.");
+      if (target.expires_at <= Date.now() * 1000) throw new Error("Remote Workspace target grant expired; reconnect the owner.");
       const capabilities = await api("/api/workspace/target/capabilities", { target_id: target.id }, 15000, { signal: ticket.signal });
       if (ticket !== workspaceTargetRequest || lifetime !== observationLifetime
         || !workspaceTargets().some(item => item.id === target.id)) return false;
@@ -2448,18 +2943,13 @@ function App() {
       return false;
     }
   }
-  function pinWorkspaceDocument(documentId) {
-    const document = workspaceViews.getDocument(documentId);
-    if (!document || document.delegated || document.pinned) return Boolean(document);
-    const mode = workspaceSourceMode();
-    const targetId = activeWorkspaceTarget();
-    if (!mode || (mode === "remote" && !targetId)) return false;
-    const reader = workspaceReaderFor(mode, targetId);
-    return workspaceViews.pinDocument(
-      documentId,
-      reader,
-      `workspace-pin:${mode}:${targetId || "delegated"}:${document.target.source_id}`,
-    );
+  function workspacePin() {
+    const mode = workspaceSourceMode(), target = activeWorkspaceTarget(), source = workspaceSource();
+    if (!source || !mode || (mode === "remote" && !target)) throw new Error("Workspace target unavailable.");
+    return {
+      reader: workspaceReaderFor(mode, target),
+      authorityKey: `workspace-pin:${mode}:${target || "delegated"}:${source.source_id}`,
+    };
   }
   async function workspaceTerminalRequest(body) {
     try { return await workspaceAction(body); }
@@ -2643,71 +3133,111 @@ function App() {
     try { return await agentDocking.send(viewId, recipientId, { external: true }); }
     catch (error) { setError(error.message); return false; }
   }
-  const pinnedIds = createMemo(() => { viewChange(); return agentViews.list().map(view => view.id); });
+  // Find, scrolling and selection don't change tab identities or labels.
+  const snapshotViews = createMemo(() => { viewChange(); return agentViews.list(); }, {
+    equals: (a, b) => a.length === b.length && a.every((view, i) => view.id === b[i].id && view.snapshot === b[i].snapshot),
+  });
+  const pinnedIds = createMemo(() => snapshotViews().map(view => view.id), { equals: sameEntries });
   const pinnedView = id => { viewChange(); return agentViews.get(id); };
-  function clearRemoteAgentCatalog() {
-    remoteAgentRequest?.abort();
-    remoteAgentRequest = null;
-    setRemoteAgentTarget("");
-    setRemoteAgentListing(null);
-    setRemoteAgentPending(false);
-    setRemoteAgentError("");
-  }
   const agentDescriptor = id => remoteAgentTargets().find(target => target.id === id && target.expires_at > Date.now() * 1000);
   const missingAgentGrant = id => remoteAgentTargets().some(target => target.id === id && target.expires_at <= Date.now() * 1000)
     ? "Remote Agent grant expired. Obtain a new grant." : "Remote Agent target is no longer admitted.";
-  function expireRemoteAgentCatalog() {
-    const selected = remoteAgentTarget();
-    if (selected && !agentDescriptor(selected)) {
-      clearRemoteAgentCatalog();
-      setRemoteAgentError(missingAgentGrant(selected));
-    } else if (remoteAgentRequest && performance.now() >= remoteAgentDeadline) {
-      remoteAgentRequest.abort(); remoteAgentRequest = null;
-      setRemoteAgentPending(false);
-      setRemoteAgentError("Remote Agent discovery timed out. Refresh explicitly.");
-    } else if (remoteAgentListing() && (remoteAgentListing().expiresAt <= Date.now() || performance.now() >= remoteAgentDeadline)) {
-      setRemoteAgentListing(null);
-      setRemoteAgentError("Remote Agent discovery expired; refresh to revalidate access.");
-    }
-  }
   const executeRemoteAgent = (id, command, options) => workspaceReaderFor("remote", id)(command, options);
-  async function loadRemoteAgents(id) {
-    clearRemoteAgentCatalog();
-    if (!id) return false;
-    const descriptor = agentDescriptor(id);
-    if (!descriptor) { setRemoteAgentError(missingAgentGrant(id)); return false; }
-    const lifetime = observationLifetime;
-    const control = new AbortController();
-    remoteAgentDeadline = performance.now() + AGENT_VIEW_LIMITS.expiryMs;
-    remoteAgentRequest = control;
-    setRemoteAgentTarget(id);
-    setRemoteAgentPending(true);
-    try {
-      const listing = await discoverRemoteAgents(descriptor, (target_id, { signal }) =>
-        api("/api/workspace/target/capabilities", { target_id }, 15000, { signal }), executeRemoteAgent,
-        { signal: control.signal });
-      expireRemoteAgentCatalog();
-      if (lifetime !== observationLifetime || remoteAgentRequest !== control || !agentDescriptor(id)) return false;
-      setRemoteAgentListing(listing);
-      return true;
-    } catch (error) {
-      if (lifetime !== observationLifetime || remoteAgentRequest !== control) return false;
-      if (error.status === 401) expireBrowserAccess();
-      else setRemoteAgentError(error.message || "Remote Agent discovery unavailable.");
-      return false;
-    } finally {
-      if (remoteAgentRequest === control) {
-        remoteAgentRequest = null;
-        setRemoteAgentPending(false);
+  // Independent selectors, same protected reader and invalidation boundary.
+  function createAgentCatalog() {
+    const [selected, setSelected] = createSignal("");
+    const [listing, setListing] = createSignal(null);
+    const [pending, setPending] = createSignal(false);
+    const [error, setError] = createSignal("");
+    let request = null;
+    let deadline = 0;
+    function clear() {
+      request?.abort();
+      request = null;
+      setSelected("");
+      setListing(null);
+      setPending(false);
+      setError("");
+    }
+    function expire() {
+      const id = selected();
+      if (id && !agentDescriptor(id)) {
+        clear();
+        setError(missingAgentGrant(id));
+      } else if (request && performance.now() >= deadline) {
+        request.abort(); request = null;
+        setPending(false);
+        setError("Remote Agent discovery timed out. Refresh explicitly.");
+      } else if (listing() && (listing().expiresAt <= Date.now() || performance.now() >= deadline)) {
+        setListing(null);
+        setError("Remote Agent discovery expired; refresh to revalidate access.");
       }
     }
+    async function load(id) {
+      clear();
+      if (!id) return false;
+      const descriptor = agentDescriptor(id);
+      if (!descriptor) { setError(missingAgentGrant(id)); return false; }
+      const lifetime = observationLifetime;
+      const control = new AbortController();
+      deadline = performance.now() + AGENT_VIEW_LIMITS.expiryMs;
+      request = control;
+      setSelected(id);
+      setPending(true);
+      try {
+        const page = await discoverRemoteAgents(descriptor, (target_id, { signal }) =>
+          api("/api/workspace/target/capabilities", { target_id }, 15000, { signal }), executeRemoteAgent,
+          { signal: control.signal });
+        expire();
+        if (lifetime !== observationLifetime || request !== control || !agentDescriptor(id)) return false;
+        setListing(page);
+        return true;
+      } catch (error) {
+        if (lifetime !== observationLifetime || request !== control) return false;
+        if (error.status === 401) expireBrowserAccess();
+        else setError(error.message || "Remote Agent discovery unavailable.");
+        return false;
+      } finally {
+        if (request === control) {
+          request = null;
+          setPending(false);
+        }
+      }
+    }
+    function invalidate(route, error) {
+      const listed = listing()?.route;
+      if (selected() === route.target_id && ((error.status === 403 && request) ||
+        (listed?.source_id === route.source_id && (listed.scope_id === route.scope_id || error.code === "source_changed")))) {
+        request?.abort();
+        request = null;
+        setPending(false);
+        setListing(null);
+        setError("Remote Agent listing no longer verified. Refresh discovery explicitly.");
+      }
+    }
+    return { selected, listing, pending, error, setError, clear, expire, load, invalidate };
   }
-  function openRemoteAgent(item) {
+  const explorerAgents = createAgentCatalog();
+  const centerAgents = createAgentCatalog();
+  const clearRemoteAgentCatalog = () => { explorerAgents.clear(); centerAgents.clear(); };
+  const expireRemoteAgentCatalog = () => { explorerAgents.expire(); centerAgents.expire(); };
+  createEffect(remoteAgentTargets, expireRemoteAgentCatalog);
+  const remoteInspectionIds = createMemo(() => pinnedIds().filter(id => {
+    const view = pinnedView(id);
+    return view?.remote && !view.blocked;
+  }), { equals: sameEntries });
+  function remoteInspected(item, catalog = explorerAgents) {
+    if (!remoteInspectionIds().length) return false;
+    const listing = catalog.listing();
+    const descriptor = agentDescriptor(catalog.selected());
+    return Boolean(listing && descriptor
+      && agentViews.findInspection(remoteAgentResource(listing, item), listing.route, descriptor.expires_at));
+  }
+  function openRemoteAgent(item, catalog = explorerAgents) {
     try {
-      const listing = remoteAgentListing();
-      const descriptor = agentDescriptor(remoteAgentTarget());
+      const listing = catalog.listing();
+      const descriptor = agentDescriptor(catalog.selected());
       if (!listing || !descriptor) throw new Error("Remote Agent selection expired; refresh explicitly.");
-      workspaceViews.assertCanOpenDocument();
       const binding = remoteAgentReader(listing, descriptor, item, executeRemoteAgent, {
         admitted: () => Boolean(agentDescriptor(descriptor.id)),
       });
@@ -2718,81 +3248,193 @@ function App() {
         catch (error) {
           // Only the catalog from this exact read source becomes stale.
           if (lifetime !== observationLifetime || args[1]?.signal?.aborted) throw error;
-          const listed = remoteAgentListing()?.route;
-          if (remoteAgentTarget() === route.target_id && ((error.status === 403 && remoteAgentRequest) ||
-            (listed?.source_id === route.source_id && (listed.scope_id === route.scope_id || error.code === "source_changed")))) {
-            remoteAgentRequest?.abort();
-            remoteAgentRequest = null;
-            setRemoteAgentPending(false);
-            setRemoteAgentListing(null);
-            setRemoteAgentError("Remote Agent listing no longer verified. Refresh discovery explicitly.");
-          }
+          explorerAgents.invalidate(route, error);
+          centerAgents.invalidate(route, error);
           throw error;
         }
       };
-      const id = agentViews.openRemote({ ...binding, read });
-      upsertTab({ id, kind: "agent-view", title: "Remote Agent view" });
-      setMobileNav(false);
-      void agentViews.refresh(id);
-      return true;
-    } catch (error) { setRemoteAgentError(error.message); return false; }
+      const origin = catalog === centerAgents && draftTarget();
+      return showInspection(binding.target, origin ? { from: "machine", origin } : null, { ...binding, read });
+    } catch (error) { catalog.setError(error.message); if (catalog === centerAgents) setError(error.message); return false; }
   }
   function clearAgentViews(reason, keepCatalogRequest = false) {
     if (!keepCatalogRequest && sessionCatalogRequest < Number.MAX_SAFE_INTEGER) sessionCatalogRequest += 1;
+    finishReturn();
     agentViews.clear(reason);
+    dashboards.clear();
+    setParkedDrafts(new Map());
     clearRemoteAgentCatalog();
     setViewSource(null);
+    setWatch(new Set());
+    setRules(null);
+    setCatalogStatus("unavailable");
     setSessions([]);
   }
   function expireBrowserAccess() {
+    closeBrowserViews(false);
+  }
+  function closeBrowserViews(withheld) {
+    setSettings(false);
+    setContextWithheld(withheld);
+    setVisits([]);
+    setRecovering(false);
+    setSnapshot(null);
+    if (sharedActive()) {
+      detachSharedDraft({ keepText: false });
+      setPrompt("");
+    }
     steering.reset();
     followup.reset();
     sideQuestion.clear();
     toolApproval.clear();
-    setDraftFiles({ media: [], schema: null });
+    if (!withheld) setDraftFiles({ media: [], schema: null });
     setAcknowledging(false);
     observationLifetime = {};
     originalPrompt = null;
     promptLookup = null;
     setPromptReceipt(null);
     setPosting(false);
+    setSwitching(false);
     const expiredSource = source;
     source = null;
     expiredSource?.close();
-    clearAgentViews("Browser access expired.");
+    clearAgentViews(withheld ? "Read access changed." : "Browser access expired.");
     clearWorkspaceViews();
     setBrowserInvite(null);
     setHandoffLink(null);
     setDelegatedDocumentLink(null);
     setAgentHandoffLink(null);
     setDelegationRecipients([]);
-    setPairedBrowserMode(false);
+    if (!withheld) setPairedBrowserMode(false);
     clearTimeout(browserInviteExpiry);
+    setCenterPage(null);
+    setDashboard(null);
     setPaired(false);
     setOnline(false);
     setConnection("Not paired");
+    setError("");
+  }
+  // A denied transcript supplies no usable revision. Only an explicit reset
+  // may use the owner's body-free recovery metadata.
+  async function recoverContext(startNew) {
+    if (recovering() || !contextWithheld()) return;
+    if (startNew && !confirm("Start a new private Agent without this history? Unresolved effects remain recorded.")) return;
+    const lifetime = observationLifetime;
+    setRecovering(true);
+    setError("");
+    try {
+      if (startNew) {
+        const state = await api("/api/context/recovery");
+        if (lifetime !== observationLifetime) return;
+        if (state.busy !== false || !Number.isSafeInteger(state.revision)) throw new Error("Wait for the owner to become idle.");
+        await api("/api/reset", { expected_revision: state.revision });
+        if (lifetime !== observationLifetime) return;
+      }
+      await refresh();
+    } catch (error) {
+      if (lifetime !== observationLifetime) return;
+      if (error.status === 401) expireBrowserAccess();
+      else setError(error.message + " Check access before starting another Agent.");
+    } finally {
+      if (lifetime === observationLifetime) setRecovering(false);
+    }
+  }
+  const remoteLabel = id => workspaceTargets().find(target => target.id === id)?.label || "Remote";
+  function agentMachine(view) {
+    if (!view?.snapshot) return "";
+    if (!view.remote) return view.delegated ? "Delegated" : "Local";
+    const label = agentDescriptor(view.remoteTargetId)?.label;
+    return label ? "Remote · " + label : "Remote";
+  }
+  const documentMachine = doc => doc.delegated ? "Delegated" : doc.remoteTargetId ? remoteLabel(doc.remoteTargetId) : "Local";
+  const standaloneDocuments = createMemo(() => [...workspaceStandaloneDocumentIds(), ...gitSnapshotIds()].map(workspaceDocument).filter(Boolean));
+  const documentTitles = createMemo(() => documentLabels(standaloneDocuments(), documentMachine));
+  const inspections = createMemo(() => inspectionLabels(snapshotViews(), agentMachine, viewSource(), sessions()));
+  const tabInspection = tab => tab.kind === "agent-view" ? inspections().get(tab.id) : null;
+  function RecentTabs(props) {
+    return <div class="tree-list recent-tabs" onKeyDown={navigateRows}>
+      <For each={props.short ? recentTabs().slice(0, 3) : recentTabs()}>{tab =>
+        <button class="nav-row" aria-current={String(activeTab() === tab.id)}
+          title={tabDescription(tab)} onClick={() => activateWorkspaceTab(tab.id)}>
+          <Icon name={tabIcon(tab)} size={14} />
+          <span class="nav-row-name">{tabTitle(tab)}</span>
+          <Show when={tabInspection(tab)?.hint}><small>{tabInspection(tab)?.hint}</small></Show>
+        </button>
+      }</For>
+    </div>;
+  }
+
+  function tabOrder(tab) {
+    switch (tab.kind) {
+      case "chat": return 0;
+      case "files-container": return 1;
+      case "git-container": return 2;
+      case "activity": return 3;
+      default: return 4;
+    }
+  }
+  function tabIcon(tab) {
+    switch (tab.kind) {
+      case "chat": case "agent-view": return "chat";
+      case "review": case "git-container": return "git";
+      case "files-container": return "folder";
+      case "snapshot": return "branch";
+      case "terminals": return "command";
+      case "activity": return "pulse";
+      default: return "file";
+    }
   }
   function tabTitle(tab) {
-    if (tab.kind === "file" || tab.kind === "review") {
-      const document = workspaceDocument(tab.id);
-      return document?.data ? (tab.kind === "review" ? "Diff: " : "") + basename(document.data.path || "file") : tab.title;
+    if (tab.kind === "file" || tab.kind === "review" || tab.kind === "snapshot") {
+      return documentTitles().get(tab.id) || tab.title;
     }
-    if (tab.kind !== "agent-view") return tab.title;
-    const view = pinnedView(tab.id);
-    const data = view?.snapshot;
-    return data ? `${view.remote ? "Remote" : "View"}: ${data.title || "Untitled"} · ${data.branch_name}` : tab.title;
+    if (tab.containerId) {
+      const peers = tabs().filter(peer => peer.kind === tab.kind);
+      if (peers.length > 1) return tab.title + " " + (peers.findIndex(peer => peer.id === tab.id) + 1);
+    }
+    return tabInspection(tab)?.title || tab.title;
   }
   function tabDescription(tab) {
+    if (tab.kind === "chat" && snapshot()?.saved?.title) return "Conversation · " + snapshot().saved.title;
+    const detail = tabInspection(tab)?.detail;
+    if (detail) return tabTitle(tab) + " · " + detail;
+    if (tab.kind === "snapshot") {
+      const data = workspaceDocument(tab.id)?.data;
+      return data ? [data.reference, data.commit, data.root, "Read only"].join(" · ") : tab.title;
+    }
     if (tab.kind !== "file" && tab.kind !== "review") return tabTitle(tab);
     const document = workspaceDocument(tab.id);
     if (!document?.data) return tabTitle(tab);
     const owner = workspaceContainer(document.containerId);
     const peers = workspaceContainers().filter(container => container.kind === owner?.kind);
     const position = peers.findIndex(container => container.id === document.containerId) + 1;
-    return [tabTitle(tab), document.data.root || owner?.label, document.data.path, document.data.basis,
+    const machine = documentMachine(document);
+    return [tabTitle(tab), machine, document.data.root || owner?.label, document.data.path, document.data.basis,
       owner ? `${owner.kind === "files" ? "Files" : "Git"} view ${position}` : ""].filter(Boolean).join(" · ");
   }
+  const [dashboardView, setDashboard] = createSignal(null);
+  const dashboard = () => dashboardView()?.tab === activeTab() && appMode() === "workspace";
+  const reviewSelected = () => dashboardView()?.preset === "code-review" && canReview();
+  const codeReview = () => dashboard() && reviewSelected();
+  const terminalTab = () => tabs().some(tab => tab.id === "terminals");
+  createEffect(canReview, allowed => {
+    if (!allowed && dashboardView()?.preset === "code-review") setDashboard(null);
+  });
+  createEffect(terminalsEnabled, allowed => {
+    if (!allowed && terminalTab()) closeTab("terminals");
+  });
+  const [centerPage, setCenterPage] = createSignal(null);
+  createEffect(centerPage, page => { if (page !== "Sessions") centerAgents.clear(); });
+  const [sessionReturn, setSessionReturn] = createSignal(null);
+  const finishReturn = () => setSessionReturn(null);
+  const [watch, setWatch] = createSignal(new Set());
+  const [machineTime, setMachineTime] = createSignal(Date.now() * 1000);
+  function showCenter(page = "Sessions") {
+    setMachineTime(Date.now() * 1000);
+    setCenterPage(page);
+  }
   function pulseAgentViews() {
+    if (centerPage()) setMachineTime(Date.now() * 1000);
     workspaceViews.expire();
     agentViews.expire();
     expireRemoteAgentCatalog();
@@ -2803,7 +3445,7 @@ function App() {
       if (!view.pending && view.refreshAt <= now) void agentViews.refresh(view.id);
     }
   }
-  createEffect(on(() => snapshot()?.instance, (instance, previous) => {
+  createEffect(() => snapshot()?.instance, (instance, previous) => {
     if (previous && instance !== previous) {
       promptLookup = null;
       setPromptReceipt(null);
@@ -2811,27 +3453,35 @@ function App() {
       clearAgentViews("Owner changed; reopen the read-only view.");
       clearWorkspaceSource();
     }
-  }));
+  });
 
 
   const choices = createMemo(() => accountChoices(snapshot()));
+  const agentState = () => activityState(snapshot(), account());
   const surface = createMemo(() =>
     tabs().find(tab => tab.id === activeTab()) || tabs()[0] || { id: "chat", kind: "chat", title: "Agent" }
   );
+  function activeGitItem(containerId) {
+    const target = revealTarget(activeTab());
+    return target?.view.id === containerId ? target.selected : null;
+  }
   const activeFilePath = containerId => {
+    const active = workspaceDocument(activeTab());
+    if (active?.containerId === containerId && active.kind === "file" && active.data) return active.data.path;
     const documentId = containedDocuments()[containerId];
     const document = documentId ? workspaceDocument(documentId) : null;
     return document?.kind === "file" && document.data ? document.data.path : null;
   };
-  createEffect(() => {
-    const id = activeTab();
-    void tabs();
-    queueMicrotask(() => {
-      if (activeTab() === id) {
-        tabTargets.get(id)?.parentElement?.scrollIntoView({ block: "nearest", inline: "nearest" });
-      }
-    });
-  });
+  // A late title or folder can move the selected tab after activation.
+  function revealActiveTab() {
+    tabTargets.get(activeTab())?.parentElement?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  const tabSizes = new ResizeObserver(revealActiveTab);
+  function watchTabSize(element) {
+    tabSizes.observe(element);
+    onCleanup(() => tabSizes.unobserve(element));
+  }
+  createEffect(activeTab, () => queueMicrotask(revealActiveTab));
   const currentSession = createMemo(() => {
     const id = snapshot()?.saved?.session_id;
     return id ? sessions().find(session => session.id === id) || null : null;
@@ -2840,18 +3490,49 @@ function App() {
     const value = snapshot()?.saved?.title?.trim();
     return value ? `Agent: ${value}` : "Agent";
   });
-  createEffect(() => {
-    const nextTitle = agentTabTitle();
-    setTabs(current => {
-      const chat = current.find(tab => tab.id === "chat");
-      if (!chat || chat.title === nextTitle) return current;
-      return current.map(tab => tab.id === "chat" ? { ...tab, title: nextTitle } : tab);
-    });
-  });
+
   const teamSharing = createMemo(() => Boolean(teamInfo()?.peer_sharing && snapshot()?.saved));
   const sharedActive = createMemo(() => Boolean(sharedDraft() && sharedClient?.active?.()));
+  const privateBranch = createMemo(() => {
+    const session = currentSession(), value = snapshot(), saved = value?.saved, source = viewSource();
+    if (!paired() || !session || session.shared || sharedActive() || !saved ||
+        !source?.store_id || source.source_epoch !== value.instance) return null;
+    const branch = session.branches.find(item => item.id === saved.branch_id);
+    return branch ? branchKey(source, session, branch) : null;
+  });
+  const family = createMemo(() => privateBranch() ? sessionFamily(sessions(), untrack(snapshot).saved) : []);
+  const relatives = createMemo(() => family().filter(row => row.relation === "Parent" || row.relation === "Child"));
+  const dashboardBranch = createMemo(() =>
+    snapshot()?.identity?.actor && !snapshot().saved?.imported ? privateBranch() : null);
+  // Summary settlement advances the web revision, not the branch revision.
+  const summaryScope = createMemo(() => {
+    const value = snapshot(), saved = value?.saved;
+    if (!dashboardBranch() || !Number.isSafeInteger(saved?.branch_revision) ||
+        !value.turns.length || sessionBusy(value) || value.needs_reconciliation) return null;
+    return JSON.stringify([dashboardBranch(), value.identity.actor, saved.head, saved.branch_revision]);
+  });
+  const dashboards = createDashboardViews(dashboardBranch, summaryScope);
+  createEffect(() => snapshot()?.identity?.actor, (actor, previous) => {
+    if (previous && previous !== actor) {
+      dashboards.clear();
+      setParkedDrafts(new Map());
+    }
+  });
+  const firstMessage = () => snapshot() && !snapshot().saved && emptyChat() && !snapshot().context_checkpoint
+    && !sessionBusy(snapshot()) && !snapshot().needs_reconciliation && !sharedActive();
+  const draftFolder = createMemo(() => {
+    const place = draftPlace(), local = workspaceLocalSource();
+    return place && firstMessage() && place.instance === snapshot().instance && place.scope === local?.draft_scope
+      && place.scope === local.view_root?.id ? local.view_root.label : null;
+  });
+  // Never drop a precondition from an unsent message on owner or view changes.
+  const stalePlace = () => draftPlace() && !draftFolder();
+  createEffect(() => stalePlace() && !prompt().trim() && !hasDraftFiles(), empty => {
+    if (empty) setDraftPlace(null);
+  });
   const draftRetargetRequired = createMemo(() => Boolean(snapshot()) && !sharedActive()
-    && draftTargetChanged(draftOrigin(), snapshot(), prompt(), hasDraftFiles()));
+    && (draftTargetChanged(draftOrigin(), snapshot(), prompt(), hasDraftFiles())
+      || Boolean(stalePlace() && (prompt().trim() || hasDraftFiles()))));
 
   // Keep only a target key: an unsent draft must never retain old history.
   function draftTarget(value = snapshot()) {
@@ -2875,21 +3556,51 @@ function App() {
     return setPromptValue(value);
   }
 
+  const parkedHere = () => parkedDrafts().get(privateBranch());
+  function restoreComposer(draft, value) {
+    const origin = draftTarget(value);
+    setDraftPlace(null);
+    setDraftFiles(draft?.files || { media: [], schema: null });
+    setDraftOrigin(draft ? origin : null);
+    setPromptValue(draft?.text || "");
+    if (draft) onSettled(() => {
+      if (draftOrigin() !== origin || !sameDraftTarget(origin, draftTarget()) || prompt() !== draft.text) return;
+      if (draft.selection) composerTextarea?.setSelectionRange(...draft.selection);
+      if (composerTextarea) composerTextarea.scrollTop = draft.scroll;
+    });
+  }
+
+  // Another client may have activated a branch which already has a draft
+  // here. Never displace the foreground text or merge the two implicitly.
+  function resolveParkedDraft(discard) {
+    const draft = parkedHere(), key = privateBranch();
+    if (!draft || filesLocked()) return;
+    if (discard) {
+      if (!confirm("Discard the stored draft for this branch in this tab?")) return;
+    } else if (prompt() || hasDraftFiles() || draftPlace()) return;
+    const next = new Map(parkedDrafts());
+    next.delete(key);
+    setParkedDrafts(next);
+    if (!discard) {
+      restoreComposer(draft, snapshot());
+      focusPaletteSurface("chat");
+    }
+  }
+
   function useDraftHere() {
     const current = snapshot();
-    if (!current || sharedActive() || (!prompt().trim() && !hasDraftFiles())) return;
+    if (!current || sharedActive() || switching() || parkedHere() || (!prompt().trim() && !hasDraftFiles())) return;
+    setDraftPlace(null);
     setDraftOrigin(draftTarget(current));
     setError("");
     composerTextarea?.focus();
   }
 
-  createEffect(() => {
-    const all = choices();
+  createEffect(() => [choices(), account()], ([all, current]) => {
     if (!all.length) {
       setAccount(null);
       return;
     }
-    const current = account();
     if (!current || !all.some(choice => choice.account_id === current.account_id && choice.model === current.model)) {
       const preferred =
         all.find(choice => choice.account_id === snapshot()?.profile && choice.model === snapshot()?.model) ||
@@ -2963,6 +3674,7 @@ function App() {
       return;
     }
     const ticket = ++sessionCatalogRequest;
+    setCatalogStatus(status => status === "ready" || status === "refreshing" ? "refreshing" : "loading");
     try {
       const catalog = await api("/api/sessions");
       if (lifetime !== observationLifetime || ticket !== sessionCatalogRequest || catalog.source_epoch !== snapshot()?.instance) return;
@@ -2972,7 +3684,6 @@ function App() {
       if (currentSource && (currentSource.store_id !== nextSource?.store_id || currentSource.source_epoch !== nextSource?.source_epoch)) {
         clearAgentViews("Store changed; reopen the read-only view.", true);
       }
-      setViewSource(nextSource);
       const own = (catalog.sessions || []).map(session => ({
         ...session,
         shared: false,
@@ -2986,10 +3697,25 @@ function App() {
           }));
         } catch {}
       }
-      const installed = viewSource();
-      if (lifetime !== observationLifetime || ticket !== sessionCatalogRequest || catalog.source_epoch !== snapshot()?.instance
-        || installed?.store_id !== nextSource?.store_id || installed?.source_epoch !== nextSource?.source_epoch) return;
+      if (lifetime !== observationLifetime || ticket !== sessionCatalogRequest || catalog.source_epoch !== snapshot()?.instance) return;
+      dashboards.retain(nextSource, own);
+      setViewSource(nextSource);
+      setRules(nextSource && Array.isArray(catalog.rules) ? catalog.rules : null);
+      setCatalogStatus("ready");
       const seen = new Set();
+      const watched = watch(), drafts = parkedDrafts();
+      if (watched.size || drafts.size) {
+        const retained = new Set(), keptDrafts = new Map();
+        for (const session of own) {
+          for (const branch of session.branches) {
+            const key = branchKey(nextSource, session, branch);
+            if (watched.has(key)) retained.add(key);
+            if (drafts.has(key)) keptDrafts.set(key, drafts.get(key));
+          }
+        }
+        if (retained.size !== watched.size) setWatch(retained);
+        if (keptDrafts.size !== drafts.size) setParkedDrafts(keptDrafts);
+      }
       setSessions([...own, ...shared].filter(session => {
         if (seen.has(session.id)) return false;
         seen.add(session.id);
@@ -2997,6 +3723,10 @@ function App() {
       }));
     } catch (error) {
       if (lifetime !== observationLifetime) return;
+      if (ticket === sessionCatalogRequest) {
+        setCatalogStatus("unavailable");
+        setRules(null);
+      }
       if (ticket === sessionCatalogRequest && error.status === 401) expireBrowserAccess();
       else if (ticket === sessionCatalogRequest && error.status === 403) clearAgentViews("Session read access changed.");
     }
@@ -3010,10 +3740,9 @@ function App() {
       if (lifetime !== observationLifetime || discovery !== workspaceDiscoveryLifetime || owner !== snapshot()?.instance) return;
       if (local?.enabled && local.instance !== owner) return;
       const targets = normalizeWorkspaceTargets(local?.targets);
-      const localCapabilities = local?.enabled ? Object.freeze({ ...local.capabilities }) : null;
+      const localCapabilities = local?.enabled ? Object.freeze({ ...local.capabilities, draft_scope: local.draft_scope, file_activity: local.file_activity, git_snapshots: local.git_snapshots }) : null;
       setWorkspaceTargets(targets);
       workspaceViews.revalidateTargets(targets);
-      expireRemoteAgentCatalog();
       setWorkspaceLocalSource(localCapabilities);
 
       const selected = activeWorkspaceTarget();
@@ -3049,17 +3778,17 @@ function App() {
 
       clearWorkspaceSource();
       setActiveWorkspaceTarget(null);
-      if (nav() !== "sessions") setNav("sessions");
+      if (!canNavigate(nav())) setNav("activity");
     } catch (error) {
       if (lifetime !== observationLifetime || discovery !== workspaceDiscoveryLifetime || owner !== snapshot()?.instance) return;
       if (error.status === 401) expireBrowserAccess();
       else if (error.status === 403) clearWorkspaceSource();
       else setError(error.message || "Workspace source unavailable.");
-      if (!workspaceEnabled() && nav() !== "sessions") setNav("sessions");
+      if (!canNavigate(nav())) setNav("activity");
     }
   }
 
-  const presenceClientId = "web-" + crypto.randomUUID();
+  const presenceClientId = "web-" + randomUUID();
 
   function detachSharedDraft({ keepText = true, message = "" } = {}) {
     const text = sharedClient?.currentText?.() ?? prompt();
@@ -3172,7 +3901,7 @@ function App() {
   }
 
   async function beginCollaboration({ publishPrivate = false } = {}) {
-    if (!teamSharing() || sharedActive() || draftRetargetRequired()) return;
+    if (!teamSharing() || sharedActive() || switching() || draftRetargetRequired()) return;
     if (hasDraftFiles()) {
       setError("Remove the private media and answer schema before joining a shared draft.");
       return;
@@ -3254,7 +3983,7 @@ function App() {
       try {
         setSnapshot(current => acceptSnapshot(current, JSON.parse(event.data)));
         setPaired(true);
-        void sideQuestion.inspect();
+        onSettled(() => { if (current()) void sideQuestion.inspect(); });
         void detectTeam(lifetime).then(() => {
           if (current()) return Promise.allSettled([loadSessions(lifetime), loadCollaboration(lifetime)]);
         });
@@ -3266,16 +3995,7 @@ function App() {
       try { if (JSON.parse(event.data).side_changed) void sideQuestion.inspect(); } catch {}
       void refresh(false);
     });
-    listen("context_revoked", () => {
-      sideQuestion.clear();
-      toolApproval.clear();
-      promptLookup = null;
-      setPromptReceipt(null);
-      void inspectPromptReceipt();
-      clearAgentViews("Read access changed; reopen permitted views.");
-      clearWorkspaceSource();
-      void refresh(false);
-    });
+    listen("context_revoked", () => closeBrowserViews(true));
     listen("delta", event => {
       try {
         const next = acceptDelta(snapshot(), Number(event.lastEventId), JSON.parse(event.data));
@@ -3317,11 +4037,16 @@ function App() {
       const saved = snapshot()?.saved;
       if (!saved) return;
       const shared = Boolean(currentSession()?.shared);
-      void openSession(saved.session_id, saved.branch_name || saved.branch_id, shared, {
+      void openSession(saved.session_id, saved.branch_id, shared, {
         preserveDraft: false,
         quiet: true,
       });
     });
+    if (trustedBrowser) {
+      const refreshDevices = () => setDeviceRevision(n => n + 1);
+      listen("devices_changed", refreshDevices);
+      listen("open", refreshDevices);
+    }
     listen("auth_expired", expireBrowserAccess);
   }
 
@@ -3357,9 +4082,8 @@ function App() {
       if (config?.ui) setPresentationUi(normalizedUi(config.ui));
       if (config?.local_single_user) setPairedBrowserMode(false);
     } catch (error) {
-      // LocalWeb alone serves Settings. A paired web owner is deliberately
-      // restricted from provider Settings but can explicitly invite siblings.
-      if (error?.status === 403) setPairedBrowserMode(true);
+      // Only temporary pairing allows sibling invitations instead of owner Settings.
+      if (!trustedBrowser && error?.status === 403) setPairedBrowserMode(true);
     }
   }
 
@@ -3369,13 +4093,14 @@ function App() {
       const next = await api("/api/session");
       if (lifetime !== observationLifetime) return;
       setSnapshot(current => acceptSnapshot(current, next));
+      setContextWithheld(false);
       setPaired(true);
       setError("");
       setConnection("Connected");
       setOnline(true);
-      if (reconnect || awaitingPromptReceipt() || promptReceipt()?.receipt?.state === "accepted") void inspectPromptReceipt();
       await detectTeam(lifetime);
       if (lifetime !== observationLifetime) return;
+      if (reconnect || awaitingPromptReceipt() || promptReceipt()?.receipt?.state === "accepted") void inspectPromptReceipt();
       await Promise.allSettled([loadSessions(lifetime), connectWorkspace(lifetime), loadCollaboration(lifetime)]);
       if (lifetime !== observationLifetime) return;
       if (reconnect) connectEvents(lifetime);
@@ -3393,7 +4118,7 @@ function App() {
             if (lifetime !== observationLifetime) return;
             setSnapshot(next);
             setPaired(true);
-            setSettings(!next?.identity);
+            setPairedBrowserMode(false);
             connectEvents(lifetime);
             await detectTeam(lifetime);
             if (lifetime !== observationLifetime) return;
@@ -3407,17 +4132,41 @@ function App() {
         setConnection("Not paired");
         setOnline(false);
       } else {
+        if (e.status === 403) closeBrowserViews(true);
         setError(e.message);
       }
     }
   }
 
-  onMount(() => {
+  onSettled(() => {
     const pulse = setInterval(pulseAgentViews, 500);
     const wake = () => pulseAgentViews();
     const presentationKey = event => {
       if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      if (event.key !== "F2" || document.querySelector('[aria-modal="true"]')) return;
+      if (event.key === "Escape" && drawer() && !document.querySelector('dialog[open]')) {
+        event.preventDefault();
+        if (returnDocument()) backToDocument();
+        else closeExplorer();
+        return;
+      }
+      if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      if (event.key === "Escape" && event.target.closest?.(".agent-dashboard, .dashboard-presets, .review-switch")) {
+        event.preventDefault();
+        closeDashboard();
+        return;
+      }
+      if (event.key === "Escape" && (returnToActivity(event.target) || returnToPreviewRow(event.target))) {
+        event.preventDefault();
+        return;
+      }
+      if (event.key === "Escape" && surface().results && window.getSelection()?.isCollapsed
+        && !event.target.closest("input, textarea, select, [contenteditable=true], .agent-view-find")
+        && (event.target === tabTargets.get(activeTab()) || event.target.closest(".pinned-agent-panel:not([hidden])"))
+        && backToResults(activeTab())) {
+        event.preventDefault();
+        return;
+      }
+      if (event.key !== "F2") return;
       event.preventDefault();
       togglePresentationMode();
     };
@@ -3426,13 +4175,6 @@ function App() {
     window.addEventListener("keydown", presentationKey);
     const retireDockOnPageHide = () => documentDocking.retire();
     window.addEventListener("pagehide", retireDockOnPageHide);
-    onCleanup(() => {
-      window.removeEventListener("pagehide", retireDockOnPageHide);
-      window.removeEventListener("keydown", presentationKey);
-      clearInterval(pulse);
-      document.removeEventListener("visibilitychange", wake);
-      window.removeEventListener("focus", wake);
-    });
     void loadPresentation();
     finishBoot();
     void refresh().then(() => {
@@ -3440,6 +4182,13 @@ function App() {
       void receivePendingSurfaceDock();
       void receivePendingAgentDock();
     });
+    return () => {
+      window.removeEventListener("pagehide", retireDockOnPageHide);
+      window.removeEventListener("keydown", presentationKey);
+      clearInterval(pulse);
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("focus", wake);
+    };
   });
   onCleanup(() => {
     clearTimeout(browserInviteExpiry);
@@ -3463,9 +4212,16 @@ function App() {
     event.preventDefault();
     setError("");
     try {
-      await api("/api/pair", { code: pairCode().trim() });
-      setPairedBrowserMode(true);
+      const payload = { code: pairCode().trim() };
+      if (trustedBrowser) {
+        const form = new FormData(event.currentTarget);
+        payload.trust = form.has("trust");
+        payload.name = form.get("name")?.trim() || undefined;
+      }
+      await api("/api/pair", payload);
+      setPairedBrowserMode(!trustedBrowser);
       setPairCode("");
+      if (trustedBrowser) await loadPresentation();
       await refresh();
       await receivePendingDocumentDock();
       await receivePendingSurfaceDock();
@@ -3475,19 +4231,107 @@ function App() {
     }
   }
 
+  const canNavigate = kind => kind === "sessions" || kind === "activity"
+    || Boolean(workspaceEnabled() && (kind === "files" ? workspaceSource()?.files : workspaceSource()?.git_read));
+  createEffect(() => canNavigate(nav()), available => { if (!available) setNav("activity"); });
   function showNav(kind) {
-    if (kind !== "sessions" && !workspaceEnabled()) {
-      setError("Start aw with workspace surfaces enabled to browse Files or Git.");
-      return false;
-    }
-    if (kind !== "sessions") void preloadCodeSurfaces().catch(() => {});
-    setNav(kind);
-    if (kind !== "sessions" && !selectedContainers()[kind]) {
+    if (!canNavigate(kind)) return false;
+    if (kind === "files" || kind === "git") {
+      void preloadCodeSurfaces().catch(() => {});
       try { ensureWorkspaceContainer(kind); }
-      catch (error) { setError(error.message); }
+      catch (error) { setError(error.message); return false; }
     }
-    setMobileNav(false);
+    setPresentationMode("workspace", false);
+    setExplorerHidden(false);
+    if (kind === "sessions") showLibrary(false);
+    else { setNav(kind); showDock(); }
+    if (compact() && !drawer()) openExplorer();
     return true;
+  }
+
+  // Pinned history is inspection only. A missing or expired view cannot
+  // fall through to a same-numbered turn in the current writer.
+  const activityView = () => surface().kind === "agent-view" ? activeTab() : null;
+  const activitySnapshot = () => activityView() ? pinnedView(activityView())?.snapshot : snapshot();
+  function activityMessages(role = "user") {
+    const panel = activityView() ? ".pinned-agent-panel:not([hidden])" : ".current-agent-panel";
+    return document.querySelectorAll(panel + " .message." + role);
+  }
+  const [activityReturn, setActivityReturn] = createSignal(null);
+  const activityScope = () => sessionTarget(snapshot());
+  createEffect(() => [activeTab(), activityScope()], ([tab, scope]) => {
+    if (tab !== "chat" || activityReturn()?.scope !== scope) setActivityReturn(null);
+  });
+  function jumpToTurn(turn, call = null) {
+    const view = activityView();
+    const index = turn ? activitySnapshot()?.turns.indexOf(turn) : -1;
+    if (turn && index < 0) return;
+    setActivityReturn(activeTab() === "activity" && turn
+      ? { index, id: turn.id, call, scope: activityScope() } : null);
+    if (view) setMobileNav(false);
+    else showChat();
+    onSettled(() => {
+      if (activeTab() !== (view || "chat")) return;
+      if (!turn && !view) {
+        const request = document.querySelector(snapshot()?.pending?.approval
+          ? ".current-agent-panel .tool-approval" : ".current-agent-panel .turn-question textarea:enabled");
+        (request || composerTextarea)?.focus();
+        return;
+      }
+      if (!turn || activitySnapshot()?.turns[index] !== turn) return;
+      const row = call
+        ? [...(activityMessages("assistant")[index]?.querySelectorAll("[data-tool-call]") || [])]
+          .find(node => node.dataset.toolCall === call)
+        : activityMessages()[index];
+      if (!row) return;
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: "start" });
+    });
+  }
+
+  function returnToActivity(origin) {
+    const point = activityReturn();
+    if (origin && !origin.matches(".message.user") &&
+        !(point?.call && origin.matches(".tool-row") && origin.dataset.toolCall === point.call)) return false;
+    const full = point && point.scope === activityScope();
+    const index = full ? point.index : Array.from(activityMessages()).indexOf(origin);
+    const turn = activitySnapshot()?.turns[index];
+    if (!turn || (full ? turn.id !== point.id : nav() !== "activity")) return false;
+    const selector = (full ? ".activity-surface" : ".sidebar") + ' .activity-item[data-activity-index="' + index + '"]';
+    if (full) activateWorkspaceTab("activity");
+    else showNav("activity");
+    onSettled(() => {
+      const prompt = document.querySelector(selector);
+      if (!prompt) return;
+      const link = full && point.call
+        ? [...prompt.parentElement.querySelectorAll("[data-activity-call]")].find(item => item.dataset.activityCall === point.call) || prompt
+        : prompt;
+      link.focus({ preventScroll: true });
+      link.scrollIntoView({ block: "nearest" });
+    });
+    return true;
+  }
+
+  function openBrowser(kind) {
+    if (!canNavigate(kind)) return false;
+    try {
+      const id = ensureWorkspaceContainer(kind);
+      activateWorkspaceTab(containerTabId(id));
+      showListing(id);
+      return true;
+    } catch (error) { setError(error.message); return false; }
+  }
+
+  const listingPane = () => document.querySelector(".workspace-container-host:not([hidden]) .contained-navigator-pane");
+  function showListing(id, selected) {
+    setMobileListing(id);
+    if (!compact() && maximizedPanes()[id] === "preview") toggleContainerMax(id, "preview");
+    onSettled(() => {
+      if (activeTab() !== containerTabId(id)) return;
+      const pane = listingPane();
+      const row = selected ? navigatorRow(pane, selected) : pane?.querySelector(".nav-row.active");
+      (row || pane?.querySelector("input, button:not([hidden])"))?.focus();
+    });
   }
 
   function ensureWorkspaceContainer(kind) {
@@ -3521,7 +4365,7 @@ function App() {
     return { entries: (result?.entries || []).map(entry => ({ ...entry, containerId: id })) };
   }
 
-  function setPresentationMode(mode) {
+  function setPresentationMode(mode, restoreTab = true) {
     const next = mode === "minimal" ? "minimal" : "workspace";
     if (next === appMode()) return;
     if (next === "minimal") {
@@ -3529,52 +4373,186 @@ function App() {
       setImmersiveDocumentId(null);
       setActiveTab("chat");
       setMobileNav(false);
-    } else if (tabs().some(tab => tab.id === workspaceReturnTab)) {
+    } else if (restoreTab && tabs().some(tab => tab.id === workspaceReturnTab)) {
       setActiveTab(workspaceReturnTab);
     }
     setAppMode(next);
     try { localStorage.setItem("aw.presentation.mode", next); } catch {}
-    queueMicrotask(() => next === "minimal" ? composerTextarea?.focus({ preventScroll: true }) : tabTargets.get(activeTab())?.focus({ preventScroll: true }));
+    // Only a mode toggle restores the previous focus. Explicit navigation
+    // already knows its destination (panel, document or navigator).
+    if (restoreTab) queueMicrotask(() => next === "minimal" ? composerTextarea?.focus({ preventScroll: true }) : tabTargets.get(activeTab())?.focus({ preventScroll: true }));
   }
 
   function togglePresentationMode() {
     setPresentationMode(appMode() === "minimal" ? "workspace" : "minimal");
   }
 
-  createEffect(() => {
-    const documentId = immersiveDocumentId();
-    if (documentId && activeTab() !== documentId) setImmersiveDocumentId(null);
+  createEffect(() => [immersiveDocumentId(), activeTab()], ([documentId, active]) => {
+    if (documentId && active !== documentId) setImmersiveDocumentId(null);
   });
 
+  const [returnPoint, setReturnPoint] = createSignal(null);
+  const focusedDocument = createMemo(() => {
+    const tab = tabs().find(tab => tab.id === activeTab());
+    if (codeReview()) return reviewDocument()?.id;
+    return tab?.containerId ? containedDocuments()[tab.containerId] : tab?.id;
+  });
+  function revealTarget(id) {
+    workspaceChange();
+    return workspaceViews.revealTarget(id);
+  }
+  const returnDocument = createMemo(() => {
+    const point = returnPoint();
+    if (!point || point.tab !== activeTab() || point.id !== focusedDocument()) return null;
+    const target = revealTarget(point.id);
+    if (target?.view.id !== point.view || target.view.generation !== point.generation
+      || nav() !== target.view.kind || selectedContainers()[nav()] !== point.view) return null;
+    return point;
+  });
+  createEffect(returnDocument, point => { if (!point) setReturnPoint(null); });
+
+  function navigatorRow(root, selected) {
+    return root && [...root.querySelectorAll("[data-item]")].find(button => button.dataset.item === selected);
+  }
+
+  function focusRow(view, selected) {
+    onSettled(() => {
+      if (nav() !== view.kind || selectedContainers()[view.kind] !== view.id) return;
+      const row = navigatorRow(document.querySelector(".sidebar-activity .scoped-navigator:not([hidden])"), selected);
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  // Escape returns within this tab. Reveal is the separate route into the dock.
+  function returnToPreviewRow(origin) {
+    const id = surface().containerId;
+    if (!id || origin.closest('input, textarea, select, [contenteditable="true"], .sidebar, .contained-navigator-pane')
+      || !window.getSelection()?.isCollapsed) return false;
+    const target = revealTarget(focusedDocument());
+    if (!target || target.view.id !== id || (compact() && mobileListing() === id)) return false;
+    if (!compact() && !navigatorRow(listingPane(), target.selected)) return false;
+    showListing(id, target.selected);
+    return true;
+  }
+
+  async function revealDocument(id) {
+    const tab = activeTab();
+    const origin = document.activeElement;
+    const current = () => activeTab() === tab && focusedDocument() === id && document.activeElement === origin;
+    try {
+      const shown = await workspaceViews.revealDocument(id, current);
+      if (!current()) return false;
+      const target = shown && revealTarget(id);
+      if (!target) {
+        setError("This document no longer has a matching row in its original view.");
+        return false;
+      }
+      const { view, selected } = target;
+      setReturnPoint({ id, tab, view: view.id, generation: view.generation, immersive: immersiveDocumentId() === id });
+      setImmersiveDocumentId(null);
+      setSelectedContainers(value => ({ ...value, [view.kind]: view.id }));
+      showNav(view.kind);
+      focusRow(view, selected);
+      return true;
+    } catch (error) { if (current()) setError(error.message); return false; }
+  }
+
+  function backToDocument() {
+    const point = returnDocument();
+    if (!point || !workspaceViews.getDocument(point.id)?.data) return false;
+    setReturnPoint(null);
+    setMobileNav(false);
+    if (point.immersive) setImmersiveDocumentId(point.id);
+    onSettled(() => {
+      const panel = document.querySelector(".workspace-document-panel > :not([hidden]):has(.reveal-document)");
+      (panel?.querySelector(".cm-content") || panel?.querySelector(".reveal-document") || tabTargets.get(point.tab))
+        ?.focus({ preventScroll: true });
+    });
+    return true;
+  }
+
   function showChat() {
+    setMobileReview("agent");
+    setReviewMaximizedPane(null);
     setActiveTab("chat");
     setMobileNav(false);
     return true;
   }
 
+  const startView = () => ["files-container", "git-container", "file", "review"].includes(surface().kind)
+    && firstMessage() && !posting() && !awaitingPromptReceipt() && !draftRetargetRequired();
+  const startFolder = createMemo(() => {
+    if (!startView() || workspaceSourceMode() !== "ordinary" || activeWorkspaceTarget() !== "local") return null;
+    const local = workspaceLocalSource();
+    workspaceChange();
+    return workspaceViews.canStartHere(local, surface().containerId, focusedDocument()) ? local.view_root.label : null;
+  });
+  function startHere() {
+    if (!startFolder()) return false;
+    setDraftPlace({ scope: workspaceLocalSource().draft_scope, instance: snapshot().instance, tab: activeTab() });
+    showChat();
+    focusPaletteSurface("chat");
+    return true;
+  }
+  const draftReturn = createMemo(() => tabs().find(tab => tab.id === draftPlace()?.tab));
+  function returnToBrowse() {
+    const tab = draftReturn();
+    if (!tab) return;
+    activateWorkspaceTab(tab.id);
+    focusPaletteSurface("tab");
+  }
+
+  function showDashboard(id = activityView(), preset = "overview") {
+    if (preset === "code-review" && (id || !canReview())) return false;
+    setPresentationMode("workspace", false);
+    if (id) setMobileNav(false);
+    else showChat();
+    setDashboard({ tab: id || "chat", preset });
+    onSettled(() => document.querySelector('.dashboard-presets [aria-pressed="true"], .agent-dashboard header button')?.focus());
+  }
+  const showCodeReview = () => showDashboard(null, "code-review");
+  function showTerminals() {
+    if (!terminalsEnabled()) return false;
+    setPresentationMode("workspace", false);
+    if (terminalTab()) return activateWorkspaceTab("terminals");
+    setMobileNav(false);
+    upsertTab({ id: "terminals", kind: "terminals", title: "Terminals", returnTab: activeTab() });
+  }
+  function closeDashboard() {
+    setDashboard(null);
+    onSettled(() => document.querySelector(".dashboard-toggle")?.focus());
+  }
+  function revealReport(turn) {
+    if (!dashboard()) return;
+    const index = activitySnapshot()?.turns.indexOf(turn);
+    if (!(index >= 0)) return;
+    const reply = activityMessages("assistant")[index];
+    reply?.focus({ preventScroll: true });
+    reply?.scrollIntoView({ block: "start" });
+  }
   function focusPaletteSurface(target) {
-    queueMicrotask(() => {
-      if (target === "chat") composerTextarea?.focus();
-      else if (target === "tab") tabTargets.get(activeTab())?.focus();
+    onSettled(() => {
+      if (target === "chat") {
+        const selection = textSelection(composerTextarea);
+        composerTextarea?.focus();
+        if (selection) composerTextarea.setSelectionRange(...selection);
+      } else if (target === "tab") tabTargets.get(activeTab())?.focus();
       else if (target === "settings") document.querySelector('.modal[role="dialog"] button')?.focus();
-      else if (target === "nav") {
-        if (window.matchMedia("(max-width: 820px)").matches) setMobileNav(true);
-        document.querySelector('.scoped-navigator:not([hidden]) .navigator input, .scoped-navigator:not([hidden]) .navigator button')?.focus();
-      }
+      else if (target === "nav") focusNavigator();
     });
   }
 
   function activateWorkspaceTab(id) {
     const tab = tabs().find(item => item.id === id);
+    if (!tab) return false;
+    if (id !== "chat") setPresentationMode("workspace", false);
     if (tab?.containerId && (tab.kind === "files-container" || tab.kind === "git-container")) {
       const kind = tab.kind === "files-container" ? "files" : "git";
       setSelectedContainers(current => ({ ...current, [kind]: tab.containerId }));
-      setNav(kind);
-    } else if (tab?.kind === "review-layout" || tab?.kind === "build-layout"
-      || tab?.kind === "chat" || tab?.kind === "agent-view") {
-      setNav("sessions");
     }
     setActiveTab(id);
+    setMobileNav(false);
   }
 
   function upsertTab(tab) {
@@ -3591,18 +4569,26 @@ function App() {
   function breakOutDocument(id) {
     const document = workspaceViews.getDocument(id);
     if (!document) return false;
-    if (!document.delegated && !document.pinned && !pinWorkspaceDocument(id)) {
-      setError("Could not pin this document to its exact Workspace target.");
-      return false;
-    }
-    showStandaloneDocument(id, document.kind);
-    return true;
+    try {
+      if (!document.delegated && !document.pinned) {
+        const { reader, authorityKey } = workspacePin();
+        id = workspaceViews.pinDocument(id, reader, authorityKey);
+      }
+      showStandaloneDocument(id, document.kind);
+      return true;
+    } catch (error) { setError(error.message); return false; }
   }
 
-  // Presentation only: a received Review need not own a Git navigator scope.
+  // A repeated open focuses the original tab without replacing its return point.
   function showStandaloneDocument(id, kind) {
-    setBrokenOutDocuments(current => new Set(current).add(id));
-    upsertTab({ id, kind, title: kind === "file" ? "File" : "Diff" });
+    setPresentationMode("workspace", false);
+    setMobileNav(false);
+    if (tabs().some(tab => tab.id === id)) setActiveTab(id);
+    else {
+      setBrokenOutDocuments(current => new Set(current).add(id));
+      upsertTab({ id, kind, title: kind === "file" ? "File" : "Diff", returnTab: activeTab() });
+    }
+    onSettled(() => { if (activeTab() === id) tabTargets.get(id)?.focus(); });
   }
 
   function toggleContainerMax(containerId, pane) {
@@ -3619,11 +4605,10 @@ function App() {
   }
 
   function closeTab(id) {
-    if (id === "chat") return;
+    if (id === "chat" || id === "activity") return;
     const current = tabs();
     const tab = current.find(item => item.id === id);
-    if (tab?.kind === "files-container" || tab?.kind === "git-container"
-      || tab?.kind === "review-layout" || tab?.kind === "build-layout") return;
+    if (tab?.kind === "files-container" || tab?.kind === "git-container") return;
     const wasActive = activeTab() === id;
     const index = current.findIndex(item => item.id === id);
     if (agentViews.get(id)) agentViews.close(id);
@@ -3645,31 +4630,11 @@ function App() {
     setTabs(next);
     tabTargets.delete(id);
     if (wasActive) {
-      if (containedOwner) setActiveTab(containerTabId(containedOwner));
-      else {
-        const replacement = next[Math.min(index, next.length - 1)] || next[0];
-        setActiveTab(replacement?.id || "chat");
-      }
+      const origin = next.find(item => item.id === tab?.returnTab);
+      const fallback = containedOwner ? containerTabId(containedOwner) : next[Math.min(index, next.length - 1)]?.id;
+      activateWorkspaceTab(origin?.id || fallback || "chat");
+      onSettled(() => { tabTargets.get(activeTab())?.focus(); });
     }
-    tabTargets.get(activeTab())?.focus();
-  }
-
-  function onTabKeyDown(event, id) {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    const current = tabs();
-    const index = current.findIndex(tab => tab.id === id);
-    if (index < 0) return;
-    let next;
-    switch (event.key) {
-      case "ArrowLeft": next = (index + current.length - 1) % current.length; break;
-      case "ArrowRight": next = (index + 1) % current.length; break;
-      case "Home": next = 0; break;
-      case "End": next = current.length - 1; break;
-      default: return;
-    }
-    event.preventDefault();
-    activateWorkspaceTab(current[next].id);
-    tabTargets.get(current[next].id)?.focus();
   }
 
   function startSidebarResize(event) {
@@ -3681,8 +4646,27 @@ function App() {
 
   function moveSidebarResize(event) {
     if (!resizingSidebar) return;
-    const width = Math.min(440, Math.max(240, event.clientX));
+    setSidebarWidth(clampSidebar(event.clientX));
+  }
+
+  function persistSidebar(width) {
+    try { localStorage.setItem("aw.sidebar.width", String(width)); } catch {}
+  }
+
+  function resizeSidebarKey(event) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+    let width = sidebarWidth();
+    switch (event.key) {
+      case "ArrowLeft": width -= 10; break;
+      case "ArrowRight": width += 10; break;
+      case "Home": width = sidebarMin; break;
+      case "End": width = sidebarMax; break;
+      default: return;
+    }
+    event.preventDefault();
+    width = clampSidebar(width);
     setSidebarWidth(width);
+    persistSidebar(width);
   }
 
   function stopSidebarResize(event) {
@@ -3690,72 +4674,96 @@ function App() {
     resizingSidebar = false;
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     document.body.classList.remove("resizing-sidebar");
-    try { localStorage.setItem("aw.sidebar.width", String(sidebarWidth())); } catch {}
+    persistSidebar(sidebarWidth());
   }
 
-  async function openSession(sessionId, branch, shared = false, options = {}) {
+  function openSession(sessionId, branch, shared = false, options = {}) {
+    return changeConversation({ session_id: sessionId, branch }, shared, options);
+  }
+
+  function newChat() {
+    return changeConversation(null, false, {});
+  }
+
+  async function changeConversation(destination, shared, options) {
     const current = snapshot();
-    if (!current) return false;
-    if (current.saved?.session_id === sessionId &&
-        (current.saved.branch_id === branch || current.saved.branch_name === branch)) {
+    if (!current || switching()) return false;
+    if (destination && current.saved?.session_id === destination.session_id && current.saved.branch_id === destination.branch) {
       return showChat();
     }
-    const preserveDraft = options.preserveDraft !== false;
-    const original = prompt();
-    const origin = draftOrigin();
-    const target = draftTarget(current);
+    if (!destination && !current.saved && emptyChat()) {
+      showChat();
+      focusPaletteSurface("chat");
+      return true;
+    }
+    if (sessionBusy(current) || posting() || awaitingPromptReceipt() || steering.busy() || followup.busy()) {
+      if (!options.quiet) setError("Wait for the turn or check the outstanding request before switching Agents.");
+      return false;
+    }
     const lifetime = observationLifetime;
-    const files = draftFiles();
-    const consent = !options.quiet && Boolean(original.trim() || hasDraftFiles());
-    if (consent && !confirm("Open another branch and keep this unsent draft?")) return false;
+    const original = prompt(), origin = draftOrigin(), files = draftFiles(), place = draftPlace();
+    const target = draftTarget(current);
+    const drafts = parkedDrafts();
+    const outgoing = original || hasDraftFiles() ? {
+      text: original, files, selection: textSelection(composerTextarea), scroll: composerTextarea?.scrollTop || 0,
+    } : null;
+    const from = !options.quiet && !place && !draftRetargetRequired() ? privateBranch() : null;
+    const session = destination && !shared && sessions().find(row => row.id === destination.session_id && !row.shared);
+    const branch = session && session.branches.find(row => row.id === destination.branch);
+    const to = !options.quiet && branch ? branchKey(viewSource(), session, branch) : null;
     try {
-      if (sharedActive()) await leaveSharedDraft(preserveDraft);
-      const path = shared ? "/api/team/session/open-shared" : "/api/session/open";
-      const next = await api(path, {
-        expected_revision: current.revision,
-        session_id: sessionId,
-        branch,
-      });
+      const exchange = exchangeDrafts(drafts, from, to, outgoing);
+      const consent = !options.quiet && !from && outgoing;
+      if (consent && !confirm(destination
+        ? "Move this draft to the selected branch? Nothing will be sent."
+        : "Start a new chat? Your unsent draft will be cleared.")) return false;
+
+      setSwitching(true);
+      setError("");
+      if (destination && sharedActive()) await leaveSharedDraft(options.preserveDraft !== false);
       if (lifetime !== observationLifetime) return false;
-      const keepConsent = consent && prompt() === original && draftFiles() === files
-        && sameDraftTarget(origin, draftOrigin())
-        && (sameDraftTarget(target, draftTarget()) || sameDraftTarget(draftTarget(next), draftTarget()));
+      const path = !destination ? "/api/reset" : shared ? "/api/team/session/open-shared" : "/api/session/open";
+      const next = await api(path, { expected_revision: current.revision, ...destination });
+      if (lifetime !== observationLifetime) return false;
+
+      // SSE may install this selection before the POST returns. A later
+      // selection, changed draft or revoked catalog must win over this reply.
+      const before = draftTarget();
+      if (before?.instance !== current.instance || next.instance !== current.instance) return false;
       const installed = setSnapshot(value => acceptSnapshot(value, next));
-      if (keepConsent && sameDraftTarget(draftTarget(next), draftTarget(installed))) {
-        setDraftOrigin(draftTarget(installed));
+      const exact = sameDraftTarget(draftTarget(next), draftTarget(installed))
+        && (sameDraftTarget(target, before) || sameDraftTarget(draftTarget(next), before))
+        && (destination ? next.saved?.session_id === destination.session_id && next.saved.branch_id === destination.branch
+          : !sameDraftTarget(target, draftTarget(next)) || !current.saved);
+      if (!exact) {
+        setError("The active Agent changed during selection. Your draft was not moved.");
+        return false;
       }
-      setActiveTab("chat");
-      setMobileNav(false);
+      if (drafts === parkedDrafts() && !sharedActive() && prompt() === original && draftFiles() === files
+          && draftPlace() === place && sameDraftTarget(origin, draftOrigin())) {
+        if (from || exchange.incoming) {
+          setParkedDrafts(exchange.drafts);
+          restoreComposer(exchange.incoming, installed);
+        } else if (consent) {
+          if (destination) {
+            setDraftPlace(null);
+            setDraftOrigin(draftTarget(installed));
+          } else restoreComposer(null, installed);
+        }
+      }
+      showChat();
       await Promise.allSettled([loadSessions(), loadCollaboration()]);
       return true;
     } catch (e) {
-      setError(e.message);
-      return false;
-    }
-  }
-
-  async function newChat() {
-    const current = snapshot();
-    if (!current || sessionBusy(current)) return false;
-    const original = prompt();
-    const origin = draftOrigin();
-    const lifetime = observationLifetime;
-    const files = draftFiles();
-    if ((original.trim() || hasDraftFiles()) && !confirm("Start a new chat? Your unsent draft will be cleared.")) return false;
-    try {
-      const next = await api("/api/reset", { expected_revision: current.revision });
       if (lifetime !== observationLifetime) return false;
-      if (prompt() === original && draftOrigin() === origin && draftFiles() === files) {
-        setDraftFiles({ media: [], schema: null });
-        setPrompt("");
-      }
-      setSnapshot(next);
-      showChat();
-      await loadSessions();
-      return true;
-    } catch (e) {
-      setError(e.message);
+      if (destination && e.status === 400 && !current.saved && !current.model) {
+        setError("Select a model before resuming a session. Read-only views do not require a model.");
+      } else if (destination && e.status === 403 && !shared) {
+        setError("This owner cannot resume that branch in the current context. Try a read-only view.");
+      } else setError(e.message);
       return false;
+    } finally {
+      if (lifetime === observationLifetime) setSwitching(false);
     }
   }
 
@@ -3769,9 +4777,10 @@ function App() {
   }
 
   function clearSentDraft() {
-    if (originalPrompt && !sharedActive() && prompt() === originalPrompt.body.prompt
+    if (originalPrompt && !sharedActive() && prompt() === originalPrompt.draftText
         && draftOrigin() === originalPrompt.origin && draftFiles() === originalPrompt.files) {
       setDraftFiles({ media: [], schema: null });
+      setDraftPlace(null);
       setPrompt("");
     }
     originalPrompt = null;
@@ -3801,7 +4810,9 @@ function App() {
     } finally {
       if (ticket === promptLookup) {
         promptLookup = null;
-        if (ticket.refresh && promptReceipt()?.receipt?.state === "accepted") void inspectPromptReceipt();
+        if (ticket.refresh) onSettled(() => {
+          if (lifetime === observationLifetime && id === promptId() && promptReceipt()?.receipt?.state === "accepted") void inspectPromptReceipt();
+        });
       }
     }
   }
@@ -3817,6 +4828,7 @@ function App() {
       if (lifetime !== observationLifetime || original !== originalPrompt) return;
       if (!confirmedPromptReceipt(receipt)) throw new Error("Unrecognized submission response.");
       clearSentDraft();
+      if (original.documentId && focusedDocument() === original.documentId) showChat();
       if (original.body.output_schema || receipt.parts?.some(part => part.type === "media")) {
         setPromptReceipt({ receipt, message: `Prompt · run ${receipt.run_id} · ${receipt.state}` });
       } else {
@@ -3829,14 +4841,22 @@ function App() {
       if (error.status === 401) { expireBrowserAccess(); return; }
       if (!retry && [400, 403, 409, 413, 422, 429].includes(error.status)) {
         forgetPromptReceipt();
+        if (original.documentId && [403, 409].includes(error.status)) {
+          void workspaceViews.refreshDocument(original.documentId);
+        }
         setError(error.message);
       } else {
+        // Keep receipt lookup, never retain a file excerpt for blind replay.
+        if (original.documentId) original.body = { request_id: original.body.request_id };
         setPromptReceipt({ message: "Checking whether the owner accepted the prompt…" });
       }
     } finally {
       if (lifetime === observationLifetime) {
         setPosting(false);
-        if (awaitingPromptReceipt() || (promptReceipt()?.receipt && original.body.output_schema)) void inspectPromptReceipt();
+        onSettled(() => {
+          if (lifetime === observationLifetime && promptId() === original.body.request_id
+            && (awaitingPromptReceipt() || (promptReceipt()?.receipt && original.body.output_schema))) void inspectPromptReceipt();
+        });
       }
     }
   }
@@ -3862,13 +4882,79 @@ function App() {
     }
   }
   const retryAvailable = () => promptReceipt()?.missing && !posting() && !sharedActive()
-    && originalPrompt && canUseFiles(originalPrompt.files) && canRetryPrompt(snapshot(), originalPrompt);
+    && originalPrompt && !originalPrompt.documentId && canUseFiles(originalPrompt.files) && canRetryPrompt(snapshot(), originalPrompt);
 
-  async function send(event) {
+  const [fileReview, setFileReview] = createSignal(null);
+  function questionBlocked() {
+    const current = snapshot();
+    if (!current || !paired() || !online() || sharedActive() || currentSession()?.shared || current.saved?.imported
+        || teamSharing() || current.tool_host !== "local") {
+      return "File questions need a connected private owner conversation.";
+    }
+    if (posting() || awaitingPromptReceipt() || sessionBusy(current) || current.needs_reconciliation || draftRetargetRequired()) {
+      return "Finish or inspect the current turn and review the draft destination first.";
+    }
+    if (hasDraftFiles()) return "Send or remove the existing attachments and answer schema before asking about code.";
+    return "";
+  }
+
+  function askFile(id, readSelection) {
+    try {
+      const doc = workspaceDocument(id);
+      const local = workspaceLocalSource();
+      const selection = readSelection();
+      const source = reviewFileSource(doc, local, selection);
+      const blocked = questionBlocked();
+      if (blocked) throw new Error(blocked);
+      const current = snapshot(), recipient = account();
+      if (!recipient) {
+        setSettings(true);
+        return;
+      }
+      setError("");
+      setFileReview({ id, source, recipient, readSelection, selection, data: doc.data,
+        target: draftTarget(current), revision: current.revision, draft: prompt(), folder: local.view_root.label,
+        destination: current.saved ? current.saved.title + " · " + current.saved.branch_name
+          : emptyChat() ? "New conversation" : "Current conversation" });
+    } catch (error) { setError(error.message); }
+  }
+
+  function sameFileReview(review) {
+    const doc = workspaceDocument(review.id), local = workspaceLocalSource();
+    return !questionBlocked() && focusedDocument() === review.id && doc?.data === review.data
+      && !doc.pending && !doc.unavailable && !doc.blocked
+      && local?.source_id === review.source.file.source_id && local.view_root.id === review.source.file.scope_id
+      && sameDraftTarget(review.target, draftTarget()) && snapshot().revision === review.revision
+      && account() === review.recipient && prompt() === review.draft;
+  }
+  function cancelFileReview(review) {
+    if (fileReview() === review) setFileReview(null);
+  }
+  createEffect(() => {
+    const review = fileReview();
+    return review && !sameFileReview(review) ? review : null;
+  }, review => {
+    if (review) {
+      cancelFileReview(review);
+      if (paired()) setError("The file, draft or recipient changed. Review again before sending.");
+    }
+  });
+  function sendFileQuestion(review, question, message) {
+    if (fileReview() !== review) return;
+    const selection = review.readSelection();
+    cancelFileReview(review);
+    if (!sameFileReview(review) || !selection || selection.from !== review.selection.from || selection.to !== review.selection.to) {
+      setError("The selection or destination changed. Review again before sending.");
+      return;
+    }
+    void send(null, { message, question, file: review.source.file, id: review.id });
+  }
+
+  async function send(event, reviewed = null) {
     event?.preventDefault();
     const current = snapshot();
-    if (!current || draftRetargetRequired()) return;
-    const original = prompt();
+    if (!current || switching() || draftRetargetRequired()) return;
+    const original = reviewed?.question ?? prompt();
     const question = sideCommand(original);
     if (question !== null) {
       const target = sideQuestion.source();
@@ -3893,12 +4979,25 @@ function App() {
       return;
     }
     const files = draftFiles();
-    if (!canSend(current, posting(), prompt(), files.media.length) || !canUseFiles(files)) return;
+    const message = reviewed?.message ?? original;
+    if (!canSend(current, posting(), message, files.media.length) || !canUseFiles(files)) return;
     if (!sharedActive()) {
+      if (!current.identity && !account()) {
+        if (pairedBrowserMode()) setError("Ask the owner to configure an account and model. Draft retained.");
+        else setSettings(true);
+        return;
+      }
       const lifetime = observationLifetime;
-      const origin = draftOrigin();
+      const origin = reviewed ? draftTarget(current) : draftOrigin();
       try {
-        const body = submission(current, prompt(), crypto.randomUUID(), account(), files.media.length);
+        const body = submission(current, message, randomUUID(), account(), files.media.length);
+        if (reviewed) {
+          // Keep only the question in the draft. Acknowledge this exact edit
+          // even when the dialog and an empty composer update in one batch.
+          setPrompt(original, origin);
+          body.reviewed_file = reviewed.file;
+        }
+        if (draftPlace()) body.expected_draft_scope = draftPlace().scope;
         if (hasDraftFiles()) {
           setPosting(true);
           if (files.schema) body.output_schema = await readAnswerSchema(files.schema);
@@ -3914,7 +5013,7 @@ function App() {
           sessionStorage.setItem(promptReceiptStorageKey, body.request_id);
           setVolatilePromptId(false);
         } catch { setVolatilePromptId(true); }
-        originalPrompt = { body, instance: current.instance, identity: current.identity, origin, files };
+        originalPrompt = { body, draftText: original, documentId: reviewed?.id, instance: current.instance, identity: current.identity, origin, files };
         await submitPrivatePrompt(originalPrompt);
       } catch (error) {
         if (lifetime === observationLifetime) setError(error.message);
@@ -3957,18 +5056,26 @@ function App() {
     }
   }
 
-  const sendDisabled = () => awaitingPromptReceipt() || draftRetargetRequired()
+  const sendDisabled = () => switching() || awaitingPromptReceipt() || draftRetargetRequired()
     || !canUseFiles(draftFiles()) || !canSend(snapshot(), posting(), prompt(), draftFiles().media.length);
 
-  const privateComposer = () => {
-    const tab = activeTab();
-    const reviewComposer = tab === "review-layout" && (!reviewMaximizedPane() || reviewMaximizedPane() === "agent");
-    return (tab === "chat" || reviewComposer) && !sharedActive() && !currentSession()?.shared;
+  const reviewPane = () => {
+    const pane = compact() ? mobileReview() : reviewMaximizedPane();
+    return pane === "terminal" && !terminalsEnabled() ? (compact() ? "agent" : null) : pane;
   };
+  const chatVisible = () => activeTab() === "chat" && (!codeReview() || !reviewPane() || reviewPane() === "agent");
+  const privateComposer = () => chatVisible() && !sharedActive() && !currentSession()?.shared;
+  const canDraftReport = () => privateComposer() && !filesLocked()
+    && !sessionBusy(snapshot()) && !prompt() && !hasDraftFiles() && !draftRetargetRequired();
+  function draftReport() {
+    if (!canDraftReport()) return;
+    setPrompt(dashboards.current()?.prompt || progressRequest.trim());
+    focusPaletteSurface("chat");
+  }
   const attachmentsEnabled = () => Boolean(snapshot()?.prompt_attachments) && privateComposer() && !sessionBusy(snapshot());
   const schemaEnabled = () => Boolean(snapshot()?.structured_answers) && privateComposer() && !sessionBusy(snapshot());
   const canUseFiles = files => (!files.media.length || attachmentsEnabled()) && (!files.schema || schemaEnabled());
-  const filesLocked = () => posting() || awaitingPromptReceipt();
+  const filesLocked = () => switching() || posting() || awaitingPromptReceipt();
   function selectSchema(file) {
     if (filesLocked() || (file && !schemaEnabled())) return;
     if (file && (!file.size || file.size > 64 * 1024)) {
@@ -3977,7 +5084,7 @@ function App() {
     }
     if (file && !draftOrigin()) setDraftOrigin(draftTarget());
     setDraftFiles(current => ({ ...current, schema: file }));
-    if (!hasDraftFiles() && !prompt().trim()) setDraftOrigin(null);
+    if (!file && !draftFiles().media.length && !prompt().trim()) setDraftOrigin(null);
     setError("");
   }
   function addFiles(selection) {
@@ -3995,8 +5102,8 @@ function App() {
   }
   function removeFile(index) {
     if (filesLocked()) return;
-    setDraftFiles(current => ({ ...current, media: current.media.filter((_, position) => position !== index) }));
-    if (!hasDraftFiles() && !prompt().trim()) setDraftOrigin(null);
+    const next = setDraftFiles(current => ({ ...current, media: current.media.filter((_, position) => position !== index) }));
+    if (!next.media.length && !next.schema && !prompt().trim()) setDraftOrigin(null);
   }
   function pasteFiles(event) {
     const clipboard = event.clipboardData;
@@ -4064,17 +5171,17 @@ function App() {
     }
   }
 
-  const inputDisabled = action => sideCommand(prompt()) !== null || (action === steering && Boolean(waitingQuestion())) || hasDraftFiles() || posting() || steering.busy() || followup.busy() || draftRetargetRequired()
+  const inputDisabled = action => sideCommand(prompt()) !== null || (action === steering && Boolean(waitingQuestion())) || hasDraftFiles() || filesLocked() || steering.busy() || followup.busy() || draftRetargetRequired()
     || !canSteerText(prompt()) || !action.canStart();
   function sendTurnInput(action, target) {
     if (!inputDisabled(action)) void action.send(target, {text: prompt(), origin: draftOrigin()});
   }
-  createEffect(on([() => snapshot()?.pending?.run_id, () => snapshot()?.busy, () => snapshot()?.turns.at(-1)?.id],
+  createEffect(() => [snapshot()?.pending?.run_id, snapshot()?.busy, snapshot()?.turns.at(-1)?.id],
     ([run, busy, last], previous) => {
       if (!previous) return;
       if (previous[0] != null && run !== previous[0]) void steering.inspect();
       if (run !== previous[0] || (previous[1] && !busy) || last !== previous[2]) void followup.inspect();
-    }));
+    });
 
   async function cancel(target) {
     if (target !== cancelTarget()) return;
@@ -4088,16 +5195,86 @@ function App() {
     }
   }
 
-  function openReadonly(session, branch) {
+  function backToResults(id) {
+    const tab = surface();
+    const view = pinnedView(id);
+    if (id !== tab.id || !tab.results || !view || view.delegated || centerPage()) return false;
+    if (view.remote) {
+      if (tab.results.from !== "machine") return false;
+      if (!sameDraftTarget(tab.results.origin, draftTarget())) {
+        setError("The original conversation changed. Choose its branch explicitly.");
+        return true;
+      }
+      showChat();
+      focusPaletteSurface("chat");
+      return true;
+    }
+    const point = { ...tab.results, target: view.target };
+    if (point.from === "activity" || point.from === "dashboard") {
+      if (point.origin !== privateBranch()) {
+        setError("The original Agent changed. Return to its branch to inspect that family.");
+        return true;
+      }
+      setSessionReturn(point);
+      if (point.from === "activity") activateWorkspaceTab("activity");
+      else showDashboard(null);
+      return true;
+    }
+    setSessionReturn(point);
+    if (tab.results.from === "center") {
+      if (tab.results.mode === "History") showAutomations("History");
+      else showCenter();
+    }
+    else {
+      showNav("sessions");
+    }
+    return true;
+  }
+
+  function inspectionTarget(source, session, branch) {
+    return { ...source, session_id: session.id, branch_id: branch.id };
+  }
+
+  function branchInspection(session, branch) {
+    const source = viewSource();
+    return source && !session.shared && pinnedIds().length
+      ? agentViews.findInspection(inspectionTarget(source, session, branch)) : null;
+  }
+  function inspected(session, branch) {
+    return Boolean(branchInspection(session, branch));
+  }
+  const familyActivity = {
+    origin: privateBranch, rows: family, status: catalogStatus, refresh: () => loadSessions(),
+    pin: row => { viewChange(); return branchInspection(row.session, row.branch); },
+    inspect: inspectRelative,
+    restore: () => sessionReturn()?.from === "activity" ? sessionReturn() : null,
+    restored: finishReturn,
+  };
+  function inspectRelative(row, point) {
+    if (privateBranch() && family().includes(row)) {
+      openReadonly(row.session, row.branch, { ...point, origin: privateBranch() });
+    }
+  }
+
+  function showInspection(target, results, remote = null) {
+    // Recheck on click, before charging either tab limit. Preserve the panel
+    // and its Find/scroll state, but return to the latest invoking results.
+    const existing = agentViews.findInspection(target, remote?.route, remote?.grantExpiry);
+    if (!existing) workspaceViews.assertCanOpenDocument();
+    const id = existing?.id ?? (remote ? agentViews.openRemote(remote) : agentViews.open(target));
+    setPresentationMode("workspace", false);
+    upsertTab({ id, kind: "agent-view", title: remote ? "Remote Agent view" : "Read-only view", results });
+    setMobileNav(false);
+    if (results?.from !== "center") focusPaletteSurface("tab");
+    if (!existing?.pending && !existing?.snapshot) void agentViews.refresh(id);
+    return true;
+  }
+
+  function openReadonly(session, branch, results) {
     const source = viewSource();
     if (!source || session.shared || !branch.id) return false;
     try {
-      workspaceViews.assertCanOpenDocument();
-      const id = agentViews.open({ ...source, session_id: session.id, branch_id: branch.id });
-      upsertTab({ id, kind: "agent-view", title: "Read-only view" });
-      setMobileNav(false);
-      void agentViews.refresh(id);
-      return true;
+      return showInspection(inspectionTarget(source, session, branch), results);
     } catch (error) {
       setError(error.message);
       return false;
@@ -4112,210 +5289,372 @@ function App() {
     }
   }
 
-  async function previewFile(containerId, path) {
+  // The dock and palette open independent tabs. Only the full navigators
+  // replace a preview, and only while their original inventory is current.
+  const openStandalone = (id, item) => openWorkspaceItem(id, item, true);
+  const previewItem = (id, item) => openWorkspaceItem(id, item, false);
+  const fileInspector = {
+    snapshot,
+    target: doc => isOwnerFile(doc, workspaceLocalSource()) ? fileOwner() : null,
+    history: (request, denied) => fileProjection("/api/workspace/file-history", request, denied),
+    refresh: id => workspaceViews.refreshDocument(id),
+    jump(event) {
+      const origin = observedCall(snapshot(), event);
+      if (origin) jumpToTurn(origin.turn, origin.call.id);
+    },
+    gitView: workspaceContainer,
+    async checkGit(doc) {
+      if (!fileInspector.target(doc)) return null;
+      const view = workspaceViews.listContainers().find(view => view.kind === "git" && !view.blocked
+        && !view.unavailable && view.scope_id === doc.target.scope_id && view.navigator.mode === "changes");
+      const id = view?.id || workspaceViews.openContainer("git");
+      if (view?.pending || !await workspaceViews.loadNavigator(id, { op: "git_list", mode: "changes" })) return null;
+      return id;
+    },
+    openGit(doc, view, item) {
+      if (!fileInspector.target(doc) || !gitFileItems(view, doc).includes(item)) return;
+      void openStandalone(view.id, { inventory_id: view.inventory.inventory_id, item_id: item.id });
+    },
+  };
+  let lastDocumentOpen;
+  const snapshotBrowser = () => workspaceSourceMode() === "ordinary" && activeWorkspaceTarget() === "local"
+    && workspaceSource()?.git_snapshots && browseSnapshot;
+  async function browseSnapshot(origin, choice) {
+    const from = activeTab(), ticket = lastDocumentOpen = {};
+    const generation = workspaceViews.getContainer(origin)?.generation;
+    const current = () => ticket === lastDocumentOpen && activeTab() === from && snapshotBrowser()
+      && generation === workspaceViews.getContainer(origin)?.generation;
     try {
       await preloadCodeSurfaces();
-      const id = workspaceViews.openFile(containerId, path);
-      setContainedPreview(containerId, id);
-      setSelectedContainers(current => ({ ...current, files: containerId }));
-      setNav("files");
-      setActiveTab(containerTabId(containerId));
-      setMobileNav(false);
-      return true;
-    } catch (e) {
-      setError(e.message);
-      return false;
-    }
+      if (!current()) return;
+      const id = await workspaceViews.openSnapshot(origin, choice);
+      if (!id || !current()) return;
+      activateWorkspaceTab(id);
+      onSettled(() => { if (activeTab() === id) tabTargets.get(id)?.focus(); });
+    } catch (error) { if (current()) setError(error.message); }
   }
-
-  async function previewReview(containerId, origin) {
+  async function openWorkspaceItem(containerId, item, standalone) {
+    const view = workspaceViews.getContainer(containerId);
+    if (!view) return false;
+    const from = activeTab();
+    const ticket = lastDocumentOpen = {};
     try {
       await preloadCodeSurfaces();
-      const id = workspaceViews.openReview(containerId, origin);
-      setContainedPreview(containerId, id);
-      setSelectedContainers(current => ({ ...current, git: containerId }));
-      setNav("git");
-      setActiveTab(containerTabId(containerId));
-      setMobileNav(false);
+      const live = workspaceViews.getContainer(containerId);
+      if (ticket !== lastDocumentOpen || activeTab() !== from || live?.generation !== view.generation ||
+          (view.kind === "git" && live.inventory?.inventory_id !== item.inventory_id)) return false;
+      const pin = standalone ? workspacePin() : null;
+      const id = view.kind === "files"
+        ? workspaceViews.openFile(containerId, item, pin)
+        : workspaceViews.openReview(containerId, item, pin);
+      if (standalone) {
+        showStandaloneDocument(id, view.kind === "files" ? "file" : "review");
+      } else {
+        if (view.kind === "git") workspaceViews.patchNavigator(containerId, { selected: item.item_id });
+        setContainedPreview(containerId, id);
+        setMobileListing(null);
+        if (compact()) onSettled(() => {
+          if (activeTab() === from) document.querySelector(".workspace-container-host:not([hidden]) .preview-back")?.focus();
+        });
+      }
       return true;
     } catch (error) { setError(error.message); return false; }
   }
 
-  async function openFile(containerId, path) {
-    try {
-      await preloadCodeSurfaces();
-      const id = workspaceViews.openFile(containerId, path);
-      if (!pinWorkspaceDocument(id)) throw new Error("Could not pin this File to its exact Workspace target.");
-      setBrokenOutDocuments(current => {
-        const next = new Set(current);
-        next.add(id);
-        return next;
-      });
-      upsertTab({ id, kind: "file", title: "File" });
-      setMobileNav(false);
-      return true;
-    } catch (e) {
-      setError(e.message);
-      return false;
-    }
-  }
-
   const title = createMemo(() => snapshot()?.saved?.title || "New Agent");
-  const activeWorkspaceTargetLabel = createMemo(() => {
-    const id = activeWorkspaceTarget();
-    if (id === "local") return "local";
-    return workspaceTargets().find(target => target.id === id)?.label
-      || (workspaceSourceMode() === "team-delegated" ? "delegated" : "target");
-  });
+
   const workspaceTargetChoices = createMemo(() => {
     const choices = [];
     if (workspaceLocalSource()) choices.push({ id: "local", label: "Local" });
     for (const target of workspaceTargets()) if (target.files || target.git) choices.push({ id: target.id, label: target.label });
     return choices;
   });
-  const workspaceRootLabel = createMemo(() => workspaceSourceMode() === "remote"
-    ? (workspaceContainers().some(view => view.unavailable) ? "Remote Workspace" : workspaceSource()?.view_root?.label)
-    : workspaceSource()?.view_root?.label || snapshot()?.saved?.directory);
+  const workspaceRootLabel = createMemo(() => {
+    if (workspaceSourceMode() === "remote" && workspaceContainers().some(view => view.unavailable)) return "Remote Workspace";
+    const active = tabs().find(tab => tab.id === activeTab());
+    const owner = codeReview() ? selectedContainers().git : active?.containerId;
+    return workspaceContainer(owner)?.label || workspaceSource()?.view_root?.label;
+  });
   const projectLabel = createMemo(() => basename(workspaceRootLabel() || "") || "workspace");
-  const branchLabel = createMemo(() => snapshot()?.saved?.branch_name || "main");
-  const dirtyLabel = createMemo(() => workspaceSource()?.view_root?.dirty ? "M" : "");
+  const agentLocation = createMemo(() => [snapshot()?.tool_host || "Owner", currentSession()?.directory,
+    snapshot()?.saved?.branch_name].filter(Boolean).join(" · "));
+  const composerDestination = () => {
+    const host = snapshot()?.tool_host;
+    const recipient = snapshot()?.saved?.title || "aw";
+    if (!snapshot()?.saved && (!host || host === "local")) return "Ask about your work…";
+    return "Message " + recipient + (host && host !== "local" ? " · " + host : "") + "…";
+  };
+  const dirtyLabel = createMemo(() => workspaceSource()?.view_root?.dirty ? "Modified" : "");
 
   return (
     <Show
       when={paired()}
       fallback={
         <main class="pair-screen">
-          <form class="pair-card" onSubmit={pair}>
-            <Mark />
-            <h1>Connect to aw</h1>
-            <p>Use the one-time code from your aw owner or an explicitly paired browser. The code selects the browser identity and its assigned access; it does not grant authority beyond that identity.</p>
-            <label class="field">
-              <span>Pairing code</span>
-              <input type="password" value={pairCode()} onInput={event => setPairCode(event.currentTarget.value)} autocomplete="off" />
-            </label>
-            <button class="primary" type="submit">Connect</button>
-            <Show when={error()}><div class="error">{error()}</div></Show>
-          </form>
+          <Show when={!contextWithheld()} fallback={
+            <section class="pair-card">
+              <h1>Conversation unavailable</h1>
+              <p>Access to this history changed. Check access again or start a private Agent without this history.</p>
+              <button type="button" class="primary" disabled={recovering()} onClick={() => recoverContext(false)}>Check access</button>
+              <button type="button" class="quiet" disabled={recovering()} onClick={() => recoverContext(true)}>New private Agent</button>
+              <Show when={error()}><p class="error" role="alert">{error()}</p></Show>
+            </section>
+          }>
+            <form class="pair-card" onSubmit={pair}>
+              <Mark />
+              <h1>{trustedBrowser ? "Trust this browser?" : "Connect to aw"}</h1>
+              <Show when={trustedBrowser} fallback={
+                <p>Use the one-time code from your aw owner or an explicitly paired browser. The code selects the browser identity and its assigned access; it does not grant authority beyond that identity.</p>
+              }>
+                <p>Get a code from the host terminal or from Settings → Devices &amp; Access in a trusted browser. Anyone using this profile will have owner access to conversations, provider settings and enabled tools.</p>
+              </Show>
+              <label class="field">
+                <span>Pairing code</span>
+                <input type="password" value={pairCode()} onInput={event => setPairCode(event.currentTarget.value)} autocomplete="one-time-code" required />
+              </label>
+              <Show when={trustedBrowser}>
+                <label class="field">
+                  <span>Browser name (optional)</span>
+                  <input name="name" autocomplete="off" maxlength="64" placeholder="e.g. Home laptop" />
+                </label>
+                <label class="trust-consent">
+                  <input type="checkbox" name="trust" required />
+                  Trust this private browser for 30 days
+                </label>
+              </Show>
+              <button class="primary" type="submit">{trustedBrowser ? "Trust this browser" : "Connect"}</button>
+              <Show when={error()}><div class="error" role="alert">{error()}</div></Show>
+              <Show when={trustedBrowser}>
+                <p class="trust-help">Lost access to every trusted browser? Restart aw web once with <code>--web-reset-trust</code> to revoke all browsers and get a new code.</p>
+              </Show>
+            </form>
+          </Show>
         </main>
       }
     >
-      <div class={"shell mode-" + appMode() + (immersiveDocumentId() && activeTab() === immersiveDocumentId() ? " immersive-document" : "")}
-        style={{ "--sidebar-width": String(sidebarWidth()) + "px" }}>
-        <aside class={"sidebar " + (mobileNav() ? "open" : "")}>
-          <section class="sidebar-section sidebar-projects">
-            <div class="sidebar-minihead">
-              <span>projects</span>
-              <div class="sidebar-mini-actions">
-                <button class="mini-icon active" type="button" aria-label="Projects" title="Projects"><Icon name="tree" size={13} /></button>
-                <button class="mini-icon" type="button" aria-label="New Agent" title="New Agent" disabled={sessionBusy(snapshot())} onClick={newChat}><Icon name="plus" size={13} /></button>
+      <div class={"shell mode-" + appMode() + (immersiveDocumentId() && activeTab() === immersiveDocumentId() ? " immersive-document" : "")
+        + (explorerHidden() && !compact() ? " explorer-hidden" : "")} style={{ "--sidebar-width": String(sidebarWidth()) + "px" }}>
+        <header class="workspace-chrome" inert={drawer()}>
+          <div class="workspace-breadcrumb">
+            <button type="button" class="icon-button open-explorer" aria-label={compact() || explorerHidden() ? "Open Explorer" : "Hide Explorer"}
+              aria-expanded={String(compact() ? drawer() : !explorerHidden())} title="Toggle Explorer"
+              onClick={() => compact() ? openExplorer() : setExplorerHidden(!explorerHidden())}>
+              <Icon name="sidebar" size={16} />
+            </button>
+            <strong class="wordmark">aw</strong><span class="breadcrumb-sep">/</span>
+            <button type="button" class="quiet center-launcher" aria-label="Command Center" title={"Command Center · " + (workspaceRootLabel() || "Sessions and machines")}
+              aria-haspopup="dialog" onClick={() => showCenter()}>
+              <Icon name="board" size={15} /><span>Command Center</span><span class="breadcrumb-sep">/</span>
+              <strong>{projectLabel()}</strong><Icon name="chevronDown" size={12} />
+            </button>
+            <Show when={snapshot()?.saved && ["chat", "activity"].includes(activeTab())}>
+              <span class="breadcrumb-sep">/</span>
+              <span class="session-crumb" title={title()}>{title()}</span>
+              <Show when={snapshot().saved.branch_name}>{branch =>
+                <span class="branch-mark" title={"Session branch: " + branch()}><Icon name="branch" size={12} />{branch()}</span>
+              }</Show>
+            </Show>
+            <Show when={workspaceSourceMode() === "team-delegated"}><span class="branch-mark">Delegated</span></Show>
+            <Show when={dirtyLabel()}><span class="project-dirty" title="Modified workspace">M</span></Show>
+          </div>
+          <div class="workspace-actions">
+            <button type="button" class="quiet connection" onClick={() => showCenter("Machines")}
+              aria-label="Machines" aria-description={connection()} aria-haspopup="dialog" title={"Machines · " + connection()}>
+              <i class={"connection-dot " + (online() ? "online" : "")} />
+              <span>{online() ? "Connected" : connection()}</span>
+              <Icon name="chevronDown" size={12} />
+            </button>
+            <Show when={workspaceTargetChoices().length > 1 || workspaceTargets().some(target => target.files || target.git)}>
+              <select class="workspace-target-switch" aria-label="Workspace target"
+                value={activeWorkspaceTarget() || ""}
+                onChange={event => {
+                  const select = event.currentTarget;
+                  const next = select.value;
+                  select.value = activeWorkspaceTarget() || "";
+                  void selectWorkspaceTarget(next);
+                }}>
+                <Show when={!activeWorkspaceTarget()}><option value="" disabled>Choose target</option></Show>
+                <For each={workspaceTargetChoices()}>{target => <option value={target.id}>{target.label}</option>}</For>
+              </select>
+            </Show>
+            <CommandBar
+              registerWindows={open => { listWindows = open; }}
+              findConversation={chatVisible() ? openChatFind : null}
+              codeReview={canReview() && !activityView() ? showCodeReview : null}
+              terminals={terminalsEnabled() ? showTerminals : null}
+              workspaceEnabled={canNavigate("files")} gitEnabled={canNavigate("git")}
+              automations={() => showAutomations()} history={() => showAutomations("History")}
+              machines={() => showCenter("Machines")} center={() => showCenter()} dashboard={showDashboard} source={viewSource()} saved={snapshot()?.saved}
+              revealKind={revealTarget(focusedDocument())?.view.kind} reveal={() => revealDocument(focusedDocument())}
+              canReturn={Boolean(returnDocument())} back={backToDocument}
+              sessions={sessions()}
+              currentTab={activeTab()}
+              tabs={tabs().map(tab => ({ id: tab.id, icon: tabIcon(tab), title: tabTitle(tab),
+                path: tabDescription(tab), detail: tabInspection(tab)?.detail }))}
+              agent={{ title: agentTabTitle() }}
+              newChat={newChat}
+              startFolder={startFolder()} startHere={startHere}
+              chat={showChat}
+              nav={showNav}
+              settings={() => setSettings(true)}
+              activateTab={activateWorkspaceTab}
+              openSession={openSession}
+              openFile={openStandalone}
+              searchFiles={searchWorkspaceFiles}
+              fileSearchContainer={() => ensureWorkspaceContainer("files")}
+              workspaceToken={workspaceToken()} remote={workspaceSourceMode() === "remote"}
+              focusSurface={focusPaletteSurface}
+            />
+            <button class="mode-switch" type="button" aria-label="Minimal" onClick={() => setPresentationMode("minimal")}
+              title="Minimal mode · F2"><Icon name="focus" size={15} /><span>Minimal</span></button>
+            <button class="icon-button chrome-settings" title="Settings" onClick={() => setSettings(true)} aria-label="Settings">
+              <Icon name="settings" size={15} />
+            </button>
+          </div>
+        </header>
+        <aside class={"sidebar " + (drawer() ? "open" : "")} inert={compact() && !drawer()}
+          role={drawer() ? "dialog" : undefined} aria-modal={drawer() ? "true" : undefined} aria-label="Explorer">
+          <div class="explorer-stack">
+            <section class="sidebar-section session-library" aria-label="Session library" data-folded={String(libraryFolded())}>
+              <div class="explorer-header">
+                <button type="button" class="section-toggle" aria-label={libraryTitle() + " library"} aria-expanded={String(!libraryFolded())}
+                  onClick={() => toggleLibrary()}><Icon name={libraryFolded() ? "chevronRight" : "chevronDown"} size={12} />
+                  {libraryTitle()}
+                </button>
+                <button class="mini-icon new-agent" type="button" aria-label="New Agent" title="New Agent"
+                  disabled={sessionBusy(snapshot())} onClick={newChat}><Icon name="plus" size={15} /></button>
+                <nav class="nav-tabs" aria-label="Library">
+                  <button class="nav-tab" aria-label="Sessions" title="Sessions" aria-pressed={String(!recentLibrary())}
+                    onClick={() => showLibrary(false)}><Icon name="dashboard" /></button>
+                  <button class="nav-tab" aria-label="Recents" title="Recently visited tabs" aria-pressed={String(recentLibrary())}
+                    onClick={() => showLibrary(true)}><Icon name="clock" /></button>
+                </nav>
+                <button class="icon-button mobile-nav" type="button" aria-label="Close Explorer" onClick={closeExplorer}>
+                  <Icon name="close" size={18} />
+                </button>
               </div>
-            </div>
-            <div class="project-summary">
-              <button class="project-row active" type="button" onClick={showChat} title={workspaceRootLabel() || projectLabel()}>
-                <span class="project-chevron">▾</span>
-                <strong>{projectLabel()}</strong>
-                <Show when={dirtyLabel()}><span class="project-dirty">{dirtyLabel()}</span></Show>
-              </button>
-              <div class="project-branch">
-                <Icon name="branch" size={12} />
-                <span>{branchLabel()}</span>
-                <span class="project-site">· {activeWorkspaceTargetLabel()}</span>
-              </div>
-            </div>
-          </section>
-
-          <div class="sidebar-section-divider" aria-hidden="true" />
-
-          <section class="sidebar-section sidebar-activity">
-            <div class="sidebar-minihead">
-              <span>{nav() === "sessions" ? "activity" : nav()}</span>
-              <nav class="nav-tabs" aria-label="Activity, Git and Files">
-                <For each={[
-                  ["sessions", "Activity", "chat"],
-                  ["git", "Git", "git"],
-                  ["files", "Files", "file"],
-                ]}>
-                  {item => (
-                    <button
-                      class={"nav-tab " + (nav() === item[0] ? "active" : "")}
-                      onClick={() => showNav(item[0])}
-                      disabled={item[0] !== "sessions" && !workspaceEnabled()}
-                      aria-label={item[1]}
-                      title={item[1]}
-                    >
-                      <Icon name={item[2]} size={13} />
-                    </button>
-                  )}
-                </For>
-              </nav>
-            </div>
-            <div class="sidebar-body">
-              <div class="scoped-navigator" hidden={nav() !== "sessions"}>
-                <Show when={remoteAgentTargets().length || remoteAgentError()}>
-                  <div class="navigator">
-                    <div class="navigator-caption">Remote Agents · read only</div>
-                    <div class="navigator-views">
-                      <select aria-label="Remote Agent target" value={remoteAgentTarget()} onChange={event => void loadRemoteAgents(event.currentTarget.value)}>
-                        <option value="">Choose target</option>
-                        <For each={remoteAgentTargets()}>{target => <option value={target.id}>{target.label}</option>}</For>
-                      </select>
-                      <button class="mini-icon" type="button" aria-label="Refresh remote Agents" disabled={!remoteAgentTarget() || remoteAgentPending()}
-                        onClick={() => void loadRemoteAgents(remoteAgentTarget())}><Icon name="refresh" size={13}/></button>
+              <div class="sidebar-body" hidden={libraryFolded()}>
+                <Show when={recentLibrary()}><RecentTabs /></Show>
+                <div class="scoped-navigator session-scope" hidden={recentLibrary()} onKeyDown={navigateRows}>
+                  <Show when={remoteAgentTargets().length || explorerAgents.error()}>
+                    <div class="navigator remote-sessions">
+                      <div class="navigator-caption">Remote Agents · read only</div>
+                      <div class="navigator-views">
+                        <select aria-label="Remote Agent target" value={explorerAgents.selected()} onChange={event => void explorerAgents.load(event.currentTarget.value)}>
+                          <option value="">Choose target</option>
+                          <For each={remoteAgentTargets()}>{target => <option value={target.id}>{target.label}</option>}</For>
+                        </select>
+                        <button class="mini-icon" type="button" aria-label="Refresh remote Agents" disabled={!explorerAgents.selected() || explorerAgents.pending()}
+                          onClick={() => void explorerAgents.load(explorerAgents.selected())}><Icon name="refresh" size={13}/></button>
+                      </div>
+                      <div class="tree-list">
+                        <Show when={explorerAgents.pending() || explorerAgents.error()}>
+                          <div class="navigator-empty" role="status">{explorerAgents.error() || "Checking authorized remote Agents…"}</div>
+                        </Show>
+                        <Show when={explorerAgents.listing() && !explorerAgents.listing().targets.length}>
+                          <div class="navigator-empty">No authorized recent Agents.</div>
+                        </Show>
+                        <For each={explorerAgents.listing()?.targets || []}>{target => {
+                          const open = createMemo(() => remoteInspected(target));
+                          return <button class="nav-row" type="button" onClick={() => openRemoteAgent(target)}
+                            aria-label={`${open() ? "Go to tab for" : "Open remote read-only view of"} ${target.title || "Untitled"} · ${target.branch_name}`}>
+                            <Icon name="chat" size={13}/>
+                            <span class="nav-row-main"><span class="nav-row-name">{target.title || "Untitled"}</span>
+                              <span class="nav-row-detail">{target.branch_name}{open() ? "" : " · read only"}</span></span>
+                            <Show when={open()}><span class="open-inspection">Go to tab</span></Show>
+                          </button>;
+                        }}</For>
+                      </div>
                     </div>
-                    <Show when={remoteAgentPending() || remoteAgentError()}>
-                      <div class="navigator-empty" role="status">{remoteAgentError() || "Checking authorized remote Agents…"}</div>
-                    </Show>
-                    <Show when={remoteAgentListing() && !remoteAgentListing().targets.length}>
-                      <div class="navigator-empty">No authorized recent Agents.</div>
-                    </Show>
-                    <For each={remoteAgentListing()?.targets || []}>{target =>
-                      <button class="nav-row" type="button" onClick={() => openRemoteAgent(target)}
-                        aria-label={`Open remote read-only view of ${target.title} · ${target.branch_name}`}>
-                        <Icon name="chat" size={13}/>
-                        <span class="nav-row-main"><span class="nav-row-name">{target.title || "Untitled"}</span>
-                          <span class="nav-row-detail">{target.branch_name} · read only</span></span>
-                      </button>
-                    }</For>
-                  </div>
-                </Show>
-                <SessionNavigator sessions={sessions()} snapshot={snapshot()} openSession={openSession} openReadonly={openReadonly} canInspect={Boolean(viewSource())} />
-              </div>
-              <Show when={nav() !== "sessions"}>
-                <div class="navigator-views">
-                  <select aria-label={nav() === "files" ? "Files views" : "Git views"} value={selectedContainers()[nav()] || ""}
-                    disabled={!workspaceContainers().some(container => container.kind === nav())}
-                    onChange={event => {
-                      const id = event.currentTarget.value;
-                      if (workspaceViews.getContainer(id)?.kind === nav()) setSelectedContainers(value => ({ ...value, [nav()]: id }));
-                    }}>
-                    <Show when={!workspaceContainers().some(container => container.kind === nav())}><option value="">No open views</option></Show>
-                    <For each={workspaceContainers().filter(container => container.kind === nav())}>
-                      {(container, index) => <option value={container.id}>{index() + 1}. {container.label}</option>}
-                    </For>
-                  </select>
-                  <button class="mini-icon" type="button" aria-label={nav() === "files" ? "New Files view" : "New Git view"}
-                    title="Open another independent view" onClick={() => void newWorkspaceContainer(nav())}><Icon name="plus" size={13} /></button>
-                  <button class="mini-icon" type="button" aria-label={nav() === "files" ? "Close Files view and its documents" : "Close Git view and its documents"}
-                    title="Close this view and its documents" disabled={!selectedContainers()[nav()]} onClick={() => closeWorkspaceContainer(nav())}><Icon name="close" size={13} /></button>
+                  </Show>
+                  <SessionNavigator sessions={sessions()} drafts={draftKeys()} source={viewSource()} history={() => showAutomations("History")} snapshot={snapshot()} openSession={openSession} openReadonly={openReadonly} inspected={inspected} canInspect={Boolean(viewSource())}
+                    restore={sessionReturn()?.from === "explorer" ? sessionReturn() : null} restored={finishReturn} />
                 </div>
-                <Show when={!selectedContainers()[nav()]}>
-                  <div class="navigator-empty">Open a {nav() === "files" ? "Files" : "Git"} view to browse independently.</div>
+              </div>
+            </section>
+            <DockDivider hidden={libraryFolded() || dockFolded()} />
+            <section class="sidebar-section sidebar-activity" aria-label="Workspace navigator" data-folded={String(dockFolded())}>
+              <div class="explorer-header">
+                <button type="button" class="section-toggle" aria-label={dockTitle() + " navigator"}
+                  aria-expanded={String(!dockFolded())} onClick={() => toggleDock()}>
+                  <Icon name={dockFolded() ? "chevronRight" : "chevronDown"} size={12} />
+                  {dockTitle()}
+                </button>
+                <nav class="nav-tabs" aria-label="Explorer">
+                  <For each={[["activity", "Activity", "pulse"], ["git", "Git", "git"], ["files", "Files", "folder"]]}>
+                    {item => <button class="nav-tab" onClick={() => showNav(item[0])} disabled={!canNavigate(item[0])}
+                      aria-pressed={String(nav() === item[0])} aria-label={item[1]}
+                      title={canNavigate(item[0]) ? item[1] : item[1] + " unavailable for this view"}>
+                      <Icon name={item[2]} size={15} />
+                    </button>}
+                  </For>
+                </nav>
+              </div>
+              <div class="sidebar-body" hidden={dockFolded()}>
+                <Show when={returnDocument()}>
+                  <button class="quiet return-document" type="button" onClick={backToDocument}>← Back to Document</button>
                 </Show>
-              </Show>
-              <For each={workspaceContainers().map(container => container.id)}>
-                {id => {
-                  const kind = workspaceViews.getContainer(id).kind;
-                  const state = createMemo(() => workspaceContainer(id));
-                  return <div class="scoped-navigator" hidden={nav() !== kind || selectedContainers()[kind] !== id}>
-                    <Show when={kind === "files"} fallback={<GitNavigator id={id} state={state()} controller={workspaceViews} fail={setError} openReview={previewReview} />}>
-                      <FilesNavigator id={id} state={state()} controller={workspaceViews} fail={setError} openFile={previewFile} activePath={activeFilePath(id)} />
-                    </Show>
-                  </div>;
-                }}
-              </For>
-            </div>
-          </section>
-
+                <Show when={nav() === "activity"}>
+                  <Show when={!recentLibrary() && recentTabs().length > 1}>
+                    <details class="dock-recents">
+                      <summary>Recents</summary>
+                      <RecentTabs short />
+                    </details>
+                  </Show>
+                  <Show when={activeTab() !== "activity"} fallback={
+                    <button class="nav-row" onClick={showChat}><Icon name="chat" />Return to conversation</button>
+                  }>
+                    <ActivityNavigator snapshot={activitySnapshot()} account={account()} readonly={Boolean(activityView())}
+                      showTools={presentationUi().show_tool_calls} jump={jumpToTurn} />
+                  </Show>
+                </Show>
+                <Show when={nav() === "files" || nav() === "git"}>
+                  <div class="navigator-views">
+                    <select aria-label={dockTitle() + " views"} value={selectedContainers()[nav()] || ""}
+                      disabled={!workspaceContainers().some(container => container.kind === nav())}
+                      onChange={event => {
+                        const id = event.currentTarget.value;
+                        if (workspaceViews.getContainer(id)?.kind === nav()) setSelectedContainers(value => ({ ...value, [nav()]: id }));
+                      }}>
+                      <Show when={!workspaceContainers().some(container => container.kind === nav())}><option value="">No open views</option></Show>
+                      <For each={workspaceContainers().filter(container => container.kind === nav())}>
+                        {(container, index) => <option value={container.id}>{index() + 1}. {container.label}</option>}
+                      </For>
+                    </select>
+                    <button class="mini-icon" type="button" aria-label={"New " + dockTitle() + " view"}
+                      title="Open another independent view" onClick={() => void newWorkspaceContainer(nav())}><Icon name="plus" size={13} /></button>
+                    <button class="mini-icon" type="button" aria-label={"Close " + dockTitle() + " view and its preview"}
+                      title="Close this view and its preview. Pinned tabs stay open." disabled={!selectedContainers()[nav()]} onClick={() => closeWorkspaceContainer(nav())}><Icon name="close" size={13} /></button>
+                  </div>
+                  <Show when={!selectedContainers()[nav()]}>
+                    <div class="navigator-empty">Open a {dockTitle()} view to browse independently.</div>
+                  </Show>
+                </Show>
+                <For each={workspaceContainers().map(container => container.id)}>
+                  {id => {
+                    const kind = workspaceViews.getContainer(id).kind;
+                    const state = createMemo(() => workspaceContainer(id));
+                    const visible = () => !dockFolded() && nav() === kind && selectedContainers()[kind] === id;
+                    // A tab label is not a read request. Mount once on first use,
+                    // then keep the navigator and its scroll position across tabs.
+                    const visited = createMemo(previous => previous || visible() || activeTab() === containerTabId(id));
+                    return <div class="scoped-navigator" hidden={!visible()}
+                      data-mini={String(!compact() && activeTab() === containerTabId(id) && maximizedPanes()[id] !== "preview")}>
+                      <Show when={visited()}>
+                        <Show when={kind === "files"} fallback={
+                          <GitNavigator id={id} state={state()} controller={workspaceViews} fail={setError} openReview={openStandalone} browse={snapshotBrowser()}
+                            activeItem={activeGitItem(id)} />
+                        }>
+                          <FilesNavigator id={id} state={state()} controller={workspaceViews} fail={setError} openFile={openStandalone}
+                            activity={fileScope(state()) && fileActivity} activePath={activeFilePath(id)} />
+                        </Show>
+                      </Show>
+                    </div>;
+                  }}
+                </For>
+              </div>
+            </section>
+          </div>
           <Show when={pairedBrowserMode()}>
             <div class="sidebar-footer">
               <button class="quiet settings-link" type="button" aria-label="Invite another browser profile"
@@ -4343,94 +5682,50 @@ function App() {
           class="sidebar-resizer"
           role="separator"
           aria-orientation="vertical"
+          tabindex="0"
           aria-label="Resize Explorer"
+          aria-valuemin={sidebarMin} aria-valuemax={sidebarMax} aria-valuenow={sidebarWidth()}
+          title="Resize Explorer · Drag or use ← and →"
+          onKeyDown={resizeSidebarKey}
           onPointerDown={startSidebarResize}
           onPointerMove={moveSidebarResize}
           onPointerUp={stopSidebarResize}
           onPointerCancel={stopSidebarResize}
         />
 
-        <Show when={mobileNav()}>
-          <button class="mobile-scrim" aria-label="Close Explorer" onClick={() => setMobileNav(false)} />
+        <Show when={drawer()}>
+          <div class="mobile-scrim" aria-hidden="true" onClick={closeExplorer} />
         </Show>
 
-        <main class="main">
-          <header class="workspace-chrome">
-            <div class="command-row">
-              <div class="workspace-breadcrumb" title={workspaceRootLabel() || ""}>
-                <button class="icon-button mobile-nav" onClick={() => setMobileNav(true)} aria-label="Open Explorer">☰</button>
-                <strong class="workspace-wordmark">aw</strong>
-                <span class="breadcrumb-sep">/</span>
-                <Show when={workspaceTargetChoices().length > 1 || workspaceTargets().some(target => target.files || target.git)}
-                  fallback={<span>{activeWorkspaceTargetLabel()}</span>}>
-                  <select class="workspace-target-switch" aria-label="Workspace target"
-                    value={activeWorkspaceTarget() || ""}
-                    onChange={event => void selectWorkspaceTarget(event.currentTarget.value)}>
-                    <Show when={!activeWorkspaceTarget()}><option value="" disabled>Choose target</option></Show>
-                    <For each={workspaceTargetChoices()}>{target => <option value={target.id}>{target.label}</option>}</For>
-                  </select>
-                </Show>
-                <span class="breadcrumb-sep">/</span>
-                <strong>{projectLabel()}</strong>
-                <span class="branch-mark">◆</span>
-                <span>{branchLabel()}</span>
-                <Show when={dirtyLabel()}><span class="project-dirty">{dirtyLabel()}</span></Show>
-              </div>
-              <div class="workspace-actions">
-                <CommandBar
-                  compact
-                  workspaceEnabled={workspaceEnabled()}
-                  sessions={sessions()}
-                  tabs={tabs().map(tab => ({ ...tab, title: tabTitle(tab), path: tabDescription(tab) }))}
-                  agent={{ title: agentTabTitle() }}
-                  newChat={newChat}
-                  chat={showChat}
-                  nav={showNav}
-                  settings={() => setSettings(true)}
-                  activateTab={activateWorkspaceTab}
-                  openSession={openSession}
-                  openFile={openFile}
-                  searchFiles={searchWorkspaceFiles}
-                  fileSearchContainer={() => ensureWorkspaceContainer("files")}
-                  workspaceToken={workspaceToken()}
-                  focusSurface={focusPaletteSurface}
-                />
-                <span class="connection" title={connection()}>
-                  <i class={"connection-dot " + (online() ? "online" : "")} />
-                  <span>{connection()}</span>
-                </span>
-                <button class="mode-switch" type="button" onClick={() => setPresentationMode("minimal")} title="Minimal mode · F2">Minimal</button>
-                <button class="icon-button chrome-settings" onClick={() => setSettings(true)} aria-label="Settings">
-                  <Icon name="settings" size={14} />
-                </button>
-              </div>
-            </div>
+        <main class="main" inert={drawer()}>
             <div class="document-tabs">
-              <div class="tab-strip" role="tablist" aria-label="Workspace documents" aria-orientation="horizontal">
+              <div ref={watchTabSize} class="tab-strip" role="tablist" aria-label="Workspace documents" onKeyDown={navigateTabs} aria-orientation="horizontal">
                 <For each={tabs()}>
                   {tab => (
-                    <div class={"doc-tab " + (activeTab() === tab.id ? "active" : "")} role="presentation">
+                    <div ref={watchTabSize} class={"doc-tab " + (activeTab() === tab.id ? "active" : "")} role="presentation">
                       <button
-                        ref={element => tabTargets.set(tab.id, element)}
+                        ref={element => { tabTargets.set(tab.id, element); }}
                         id={tabElementId(tab.id)}
                         class="doc-tab-target"
                         role="tab"
-                        aria-selected={activeTab() === tab.id}
+                        aria-selected={String(activeTab() === tab.id)}
                         aria-label={tabDescription(tab)}
                         aria-controls="workspace-document-panel"
-                        tabIndex={activeTab() === tab.id ? 0 : -1}
+                        tabindex={activeTab() === tab.id ? 0 : -1}
                         onClick={() => activateWorkspaceTab(tab.id)}
-                        onKeyDown={event => onTabKeyDown(event, tab.id)}
                         title={tabDescription(tab)}
                       >
-                        <Icon name={tab.kind === "chat" || tab.kind === "agent-view" ? "chat"
-                          : tab.kind === "review" || tab.kind === "git-container" ? "git"
-                          : tab.kind === "build-layout" ? "command" : "file"} size={13} />
-                        <span>{tabTitle(tab)}</span>
+                        <Show when={tab.kind === "file" || tab.kind === "review" || tab.kind === "snapshot" || tab.kind === "agent-view"}>
+                          <Icon name={tabIcon(tab)} size={13} />
+                        </Show>
+                        <span>{tabTitle(tab)}
+                          <Show when={tabInspection(tab)?.hint}>{hint =>
+                            <small class="tab-folder"><bdi>{hint()}</bdi></small>
+                          }</Show>
+                        </span>
                       </button>
-                      <Show when={tab.id !== "chat" && tab.kind !== "files-container" && tab.kind !== "git-container"
-                        && tab.kind !== "review-layout" && tab.kind !== "build-layout"}>
-                        <button class="doc-tab-close" tabIndex={activeTab() === tab.id ? 0 : -1} onClick={() => closeTab(tab.id)} aria-label={"Close " + tabTitle(tab)}>
+                      <Show when={tab.id !== "chat" && tab.id !== "activity" && tab.kind !== "files-container" && tab.kind !== "git-container"}>
+                        <button class="doc-tab-close" tabindex={activeTab() === tab.id ? 0 : -1} onClick={() => closeTab(tab.id)} aria-label={"Close " + (tab.kind === "agent-view" ? tabDescription(tab) : tabTitle(tab))}>
                           <Icon name="close" size={11} />
                         </button>
                       </Show>
@@ -4438,11 +5733,34 @@ function App() {
                   )}
                 </For>
               </div>
-              <button class="tab-add" type="button" onClick={newChat} disabled={sessionBusy(snapshot())} aria-label="New Agent" title="New Agent">
-                <Icon name="plus" size={12} />
-              </button>
-            </div>
-          </header>
+              <Show when={terminalsEnabled() && !terminalTab()}>
+                <button type="button" class="tab-add" aria-label="Open local terminals" title="Open local terminals · F1 $"
+                  onClick={() => { showTerminals(); focusPaletteSurface("tab"); }}><Icon name="command" size={16} /></button>
+              </Show>
+              <Show when={tabs().length > 1}>
+                <button type="button" class="tab-add" aria-label="List open tabs" title="List open tabs"
+                  aria-haspopup="dialog" onClick={() => listWindows()}>
+                  <Icon name="chevronDown" size={16} />
+                </button>
+              </Show>
+              <Show when={startView()}>
+                <Show when={startFolder()} fallback={
+                  <span class="browse-only" title="Start a draft from the owner’s live launch folder, not a snapshot or another checkout.">Browse only</span>
+                }>
+                  <button type="button" class="tab-add start-here" onClick={startHere}
+                    title={"Draft on the owner in " + startFolder() + " · No file will be attached"}>
+                    <Icon name="chat" size={15} />Start here
+                  </button>
+                </Show>
+              </Show>
+              <Show when={activeTab() === "chat" || activityView()}>
+                <button type="button" disabled={!activitySnapshot()} class="tab-add dashboard-toggle" aria-label="Agent dashboard" aria-pressed={String(dashboard())}
+                  title="Agent dashboard" onClick={() => dashboard() ? closeDashboard() : showDashboard()}>
+                  <Icon name="dashboard" size={15} /><span>Dashboard</span>
+                </button>
+                <Show when={chatVisible()}><ConversationSearchButton class="tab-add" open={openChatFind} /></Show>
+              </Show>
+          </div>
 
           <Show when={error()}>
             <div class="notice">
@@ -4453,6 +5771,9 @@ function App() {
             </div>
           </Show>
 
+          <Show when={fileReview()}>{review =>
+            <FileQuestion review={review()} cancel={cancelFileReview} send={sendFileQuestion} />
+          }</Show>
           <InputReceiptNotice action={steering} label="Steering status" />
           <InputReceiptNotice action={followup} label="Follow-up status" inspection={inspection} acknowledge={acknowledgeFollowupEffects} />
 
@@ -4486,46 +5807,82 @@ function App() {
             </div>
           </Show>
 
-          <div class="workspace-document-panel" id="workspace-document-panel" role="tabpanel" aria-labelledby={tabElementId(activeTab())}>
-            <div class="current-agent-panel" hidden={activeTab() !== "chat"}>
-              <div class="chat-scroll">
-                <div class="chat">
-                  <ResourceHeader snapshot={snapshot()} />
-                  <Show
-                    when={(snapshot()?.turns?.length || 0) + (snapshot()?.context_blocks?.length || 0) > 0 || snapshot()?.pending}
-                    fallback={
-                      <div class="welcome">
-                        <div>
-                          <Mark />
-                          <h1>What are we working on?</h1>
-                          <p>Work with your Agent naturally, inspect the workspace when you need it, and bring files or review feedback into context only when you explicitly choose to.</p>
-                        </div>
+          <Show when={dashboard() && activeTab() === "chat" && canReview()}>
+            <div class="dashboard-presets" role="group" aria-label="Dashboard">
+              <button type="button" class="quiet" aria-pressed={String(!codeReview())} onClick={() => showDashboard()}>Overview</button>
+              <button type="button" class="quiet" aria-pressed={String(codeReview())} onClick={showCodeReview}>Code review</button>
+              <button type="button" class="icon-button" aria-label="Close dashboard" onClick={closeDashboard}><Icon name="close" /></button>
+            </div>
+          </Show>
+          <Show when={codeReview() && compact()}>
+            <div class="review-switch" role="group" aria-label="Code review pane">
+              <For each={["agent", "diff", ...(terminalsEnabled() ? ["terminal"] : [])]}>{pane =>
+                <button class="quiet" type="button" aria-pressed={String(reviewPane() === pane)} onClick={() => setMobileReview(pane)}>
+                  {pane === "agent" ? "Conversation" : pane === "diff" ? "Diff" : "Terminal"}
+                </button>
+              }</For>
+            </div>
+          </Show>
+          <div class={["workspace-document-panel", {
+            "review-grid": codeReview(), "review-pair": codeReview() && !terminalsEnabled(), "single-pane": codeReview() && reviewPane(),
+          }]} id="workspace-document-panel" role="tabpanel" aria-labelledby={tabElementId(activeTab())}>
+            <ConversationPane visible={chatVisible()} split={codeReview() && !compact()}
+              maximized={reviewPane() === "agent"} toggleMax={() => toggleReviewMax("agent")}>
+              <Show when={dashboard() && !codeReview() && activeTab() === "chat" && snapshot()}>
+                <AgentDashboard presets={canReview()} snapshot={snapshot()} account={account()} close={closeDashboard} reveal={revealReport}
+                  activity={() => activateWorkspaceTab("activity")} family={relatives()} inspect={inspectRelative}
+                  restore={sessionReturn()?.from === "dashboard" ? sessionReturn() : null} restored={finishReturn}
+                  history={currentSession()?.automation ? () => showAutomations("History") : null}
+                  canDraft={canDraftReport()} draft={draftReport}
+                  scope={summaryScope()} enabled={online() && !filesLocked()} choices={choices()}
+                  views={dashboards} receipt={dashboards.receipt()} track={dashboards.track} expire={expireBrowserAccess} />
+              </Show>
+              <Show when={activityReturn()}>
+                <button class="quiet activity-back" type="button" onClick={() => returnToActivity()}>← Back to Activity</button>
+              </Show>
+              <Transcript class="chat-scroll" contentClass="chat" snapshot={snapshot()} empty={emptyChat()} active={chatVisible()}
+                registerFind={open => { findChat = open; }}>
+                <ResourceHeader snapshot={snapshot()} />
+                <Show when={!emptyChat()} fallback={
+                  <div class="welcome">
+                    <div>
+                      <Mark />
+                      <h1>What are we working on?</h1>
+                      <p>{snapshot()?.identity || account()
+                        ? "Send a message or explore the workspace. Browsing won’t add files to your conversation."
+                        : pairedBrowserMode() ? "Ask the owner to configure an account and model." : "Set up a provider to start a conversation."}</p>
+                      <div class="welcome-actions">
+                        <Show when={!snapshot()?.identity && !account() && !pairedBrowserMode()}>
+                          <button type="button" class="primary" onClick={() => setSettings(true)}>
+                            <Icon name="settings" size={16} />Set up provider
+                          </button>
+                        </Show>
+                        <Show when={canNavigate("files")}>
+                          <button type="button" onClick={() => openBrowser("files")}>
+                            <Icon name="folder" size={16} />Browse files
+                          </button>
+                        </Show>
+                        <Show when={canNavigate("git")}>
+                          <button type="button" onClick={() => openBrowser("git")}>
+                            <Icon name="git" size={16} />View changes
+                          </button>
+                        </Show>
                       </div>
-                    }
-                  >
-                    <For each={snapshot()?.turns || []}>
-                      {(turn, index) => (
-                        <>
-                          <For each={(snapshot()?.context_blocks || []).filter(block => block.before_turn === index())}>
-                            {block => <ContextCard block={block} />}
-                          </For>
-                          <Message role="user" text={turn.prompt} />
-                          <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records} commandOutput={privateComposer()} showTools={presentationUi().show_tool_calls} showThinking={presentationUi().show_thinking} />
-                        </>
-                      )}
-                    </For>
-                    <For each={(snapshot()?.context_blocks || []).filter(block => block.before_turn === (snapshot()?.turns?.length || 0))}>
-                      {block => <ContextCard block={block} />}
-                    </For>
-                    <Show when={snapshot()?.pending}>
-                      <Message role="user" text={snapshot().pending.prompt} />
-                      <Message role="assistant" text={snapshot().pending.answer} outcome="streaming" tools={snapshot().pending.tool_records} commandOutput={privateComposer()} showTools={presentationUi().show_tool_calls} showThinking={presentationUi().show_thinking} />
-                    </Show>
-                  </Show>
-                </div>
-              </div>
+                    </div>
+                  </div>
+                }>
+                  <ConversationMessages snapshot={snapshot()} context={snapshot()?.context_blocks}
+                    commandOutput={privateComposer()} ui={presentationUi()} />
+                </Show>
+              </Transcript>
 
               <div class="composer-dock">
+
+                <Show when={!emptyChat() && (sessionBusy(snapshot()) || snapshot()?.needs_reconciliation)}>
+                  <button class="now-line" type="button" onClick={() => activateWorkspaceTab("activity")}>
+                    <Icon name="pulse" size={14} /><strong>{activityState(snapshot(), account(), presentationUi().show_tool_calls)}</strong><span>View activity ›</span>
+                  </button>
+                </Show>
                 <Show when={collabPanel() && teamSharing()}>
                   <CollaborationPanel
                     collaboration={collaboration()}
@@ -4547,21 +5904,40 @@ function App() {
                     close={() => setCollabPanel(false)}
                   />
                 </Show>
-                <Show when={draftRetargetRequired()}>
-                  <div class="notice" role="status">
-                    <span>The active Agent changed to {title()} · {snapshot()?.saved?.branch_name || "new chat"}. Your unsent draft is still here.</span>
-                    <button class="quiet" type="button" onClick={useDraftHere}>Use draft here</button>
+                <Show when={draftFolder()}>
+                  <div class="draft-place">
+                    <span id="draft-folder">Draft · Owner · <bdi dir="ltr">{draftFolder()}</bdi></span>
+                    <Show when={draftReturn()}>{tab =>
+                      <button type="button" onClick={returnToBrowse} title={tabDescription(tab())}>← Back to <bdi>{tabTitle(tab())}</bdi></button>
+                    }</Show>
                   </div>
                 </Show>
-                <TurnQuestions target={activeTab() === "chat" && paired() && steerTarget()} sequence={snapshot()?.sequence}
+                <Show when={!switching() && parkedHere()}>
+                  <div class="notice" role="status">
+                    <span>This branch has another draft in this tab. {prompt() || hasDraftFiles() || draftPlace() ? "Clear the composer to restore it." : ""}</span>
+                    <button type="button" class="quiet" disabled={filesLocked() || Boolean(prompt() || hasDraftFiles() || draftPlace())}
+                      onClick={() => resolveParkedDraft(false)}>Restore draft</button>
+                    <button type="button" class="quiet" disabled={filesLocked()} onClick={() => resolveParkedDraft(true)}>Discard stored draft</button>
+                  </div>
+                </Show>
+                <Show when={draftRetargetRequired()}>
+                  <div class="notice" role="status">
+                    <span>{stalePlace() ? "The draft folder is no longer available." : "The active Agent changed to " + title() + " · " + (snapshot()?.saved?.branch_name || "new chat") + "."} Your unsent draft is still here.</span>
+                    <button class="quiet" type="button" disabled={switching() || Boolean(parkedHere())} onClick={useDraftHere}>Use draft here</button>
+                  </div>
+                </Show>
+                <TurnQuestions target={chatVisible() && paired() && steerTarget()} sequence={snapshot()?.sequence}
                   calls={questionCalls()} waiting={waitingQuestion()}
                   online={online()} expire={expireBrowserAccess} />
-                <ToolApproval active={activeTab() === "chat"} approval={toolApproval} />
-                <SideQuestion active={activeTab() === "chat"} side={sideQuestion} />
+                <ToolApproval active={chatVisible()} approval={toolApproval} />
+                <SideQuestion active={chatVisible()} side={sideQuestion} />
                 <form class="composer" aria-label="Conversation" onSubmit={send}>
                   <textarea
+                    readOnly={switching()}
                     aria-label="Message aw"
-                    ref={composerTextarea}
+                    aria-describedby={draftFolder() ? "draft-folder" : undefined}
+                    rows="1"
+                    ref={element => { composerTextarea = element; }}
                     onPaste={pasteFiles}
                     value={prompt()}
                     onInput={event => {
@@ -4581,15 +5957,15 @@ function App() {
                         void send();
                       }
                     }}
-                    placeholder={snapshot()?.identity ? "Message aw…" : "Configure a provider in Settings…"}
+                    placeholder={composerDestination()}
                     disabled={posting() || (sharedActive() && sharedDraft()?.state !== "active")}
                   />
                   {promptFileControls()}
-                  <AgentStatus snapshot={snapshot()} ui={presentationUi()} />
                   <div class="composer-foot">
                     <Show when={choices().length}>
                       <select
                         class="model-select"
+                        aria-label="Conversation account and model"
                         value={account() ? account().account_id + "::" + account().model : ""}
                         onChange={event => {
                           const index = event.currentTarget.value.indexOf("::");
@@ -4626,47 +6002,36 @@ function App() {
                       followup={target => sendTurnInput(followup, target)} followupDisabled={inputDisabled(followup)} />
                   </div>
                 </form>
+
               </div>
               <Show when={appMode() === "minimal"}>
-                <div class="minimal-status" role="status" aria-label="Minimal Agent status">
-                  <span>{projectLabel()} <span class="branch-mark">◆</span> {branchLabel()} {dirtyLabel()}</span>
-                  <span>{snapshot()?.model || "model not configured"} · {snapshot()?.profile || "no profile"} · {sessionBusy(snapshot()) ? "working" : "ready"}</span>
+                <div class="minimal-status">
+                  <button class="quiet" type="button" onClick={togglePresentationMode} title="Return to workspace · F2">
+                    <Icon name="dashboard" size={15} />Workspace
+                  </button>
+                  <button class="mini-icon" type="button" aria-label="Command Center" title="Command Center"
+                    aria-haspopup="dialog" onClick={() => showCenter()}><Icon name="board" /></button>
+                  <ConversationSearchButton class="mini-icon" open={openChatFind} />
+                  <span class="minimal-location" title={agentLocation()}>Agent · {agentLocation()}</span>
+                  <span role="status" aria-label="Minimal Agent status">
+                    {[account()?.model || snapshot()?.model, account()?.account_id || snapshot()?.profile, agentState()].filter(Boolean).join(" · ")}
+                  </span>
                 </div>
               </Show>
+            </ConversationPane>
+            <div class="activity-surface" hidden={activeTab() !== "activity"}>
+              <ActivityNavigator snapshot={snapshot()} account={account()} showTools={presentationUi().show_tool_calls}
+                jump={jumpToTurn} dashboard={() => showDashboard(null)} family={familyActivity} />
             </div>
-
-            <ReviewLayout
-              active={() => activeTab() === "review-layout"}
-              maximized={() => reviewMaximizedPane()}
-              review={() => reviewDocument()} canRead={id => Boolean(workspaceViews.getDocument(id)?.data)}
-              agentTitle={agentTabTitle}
-              snapshot={snapshot}
-              ui={presentationUi}
-              prompt={prompt}
-              promptFileControls={promptFileControls} pasteFiles={pasteFiles}
-              posting={posting} side={sideQuestion} approval={toolApproval} commandOutput={privateComposer()}
-              questionTarget={() => paired() && steerTarget()} questionCalls={questionCalls} waitingQuestion={waitingQuestion}
-              online={online} expire={expireBrowserAccess}
-              steerTarget={steerTarget}
-              steerDisabled={() => inputDisabled(steering)}
-              steer={target => sendTurnInput(steering, target)}
-              followupDisabled={() => inputDisabled(followup)}
-              followup={target => sendTurnInput(followup, target)}
-              cancelTarget={cancelTarget}
-              cancel={cancel}
-              sendDisabled={sendDisabled}
-              setPrompt={setPrompt}
-              send={send}
-              terminals={() => Boolean(workspaceLocalSource()?.terminals)}
-              request={workspaceTerminalRequest}
-              toggleMax={toggleReviewMax}
-            />
-
-            <BuildLayout
-              active={() => activeTab() === "build-layout"}
-              enabled={() => Boolean(workspaceLocalSource()?.terminals)}
-              request={workspaceTerminalRequest}
-            />
+            {/* Hiding a dashboard must not unmount the local input owner. */}
+            <Show when={canReview()}>
+              <CodeReviewPanes active={codeReview()} compact={compact()} maximized={reviewPane()} toggleMax={toggleReviewMax}
+                review={reviewSelected() ? reviewDocument() : null} controller={workspaceViews} git={() => openBrowser("git")} breakOut={breakOutDocument}
+                revealTarget={revealTarget} reveal={revealDocument} terminals={terminalsEnabled()} request={workspaceTerminalRequest} />
+            </Show>
+            <Show when={terminalTab()}>
+              <TerminalGrid active={() => activeTab() === "terminals"} enabled={terminalsEnabled} request={workspaceTerminalRequest} />
+            </Show>
 
             <For each={workspaceContainers().map(container => container.id)}>
               {containerId => {
@@ -4679,14 +6044,19 @@ function App() {
                 return <div class="workspace-container-host" hidden={activeTab() !== tabId}>
                   <WorkspaceContainerPanel
                     container={() => state()}
+                    activity={fileScope(state()) && fileActivity}
                     document={() => preview()}
                     activeTab={activeTab}
                     tabId={tabId}
                     maximized={() => maximizedPanes()[containerId] || null}
-                    controller={workspaceViews}
+                    controller={workspaceViews} askFile={askFile} inspector={fileInspector} browse={snapshotBrowser()}
+                    compact={compact()} listing={mobileListing() === containerId}
+                    back={() => showListing(containerId, revealTarget(preview()?.id)?.selected)}
+                    revealTarget={revealTarget}
+                    codeReview={canReview() && selectedContainers().git === containerId ? showCodeReview : null}
+                    reveal={revealDocument}
                     fail={setError}
-                    previewFile={previewFile}
-                    previewReview={previewReview}
+                    preview={previewItem}
                     breakOut={breakOutDocument}
                     toggleMax={pane => toggleContainerMax(containerId, pane)}
                   />
@@ -4699,7 +6069,13 @@ function App() {
                 const view = createMemo(() => pinnedView(id));
                 const data = createMemo(() => view()?.snapshot);
                 return (
-                  <AgentViewPanel id={id} active={activeTab() === id} snapshot={data()} pending={view()?.pending} blocked={view()?.blocked} error={view()?.error}
+                  <AgentViewPanel id={id} machine={agentMachine(view())} active={activeTab() === id} snapshot={data()} pending={view()?.pending} blocked={view()?.blocked} error={view()?.error}
+                    back={activeTab() === id && surface().results ? () => backToResults(id) : null}
+                    backLabel={surface().results?.from === "machine" ? "local draft" : surface().results?.from === "activity" ? "Activity" : surface().results?.from === "dashboard" ? "Dashboard" : "results"}
+                    dashboard={<Show when={dashboard() && activeTab() === id && data()}>
+                      <AgentDashboard readonly snapshot={data()} close={closeDashboard} reveal={revealReport}
+                        activity={() => { showNav("activity"); focusPaletteSurface("nav"); }} />
+                    </Show>}
                     find={view()?.find} viewport={view()?.viewport}
                     remote={view()?.remote} delegatable={!view()?.remote && !view()?.delegated && Boolean(teamInfo()?.delegated_agent_views)} recipients={delegationRecipients()}
                     delegating={dockingAgentView() === id} handoffLink={agentHandoffLink()?.viewId === id ? agentHandoffLink().url : null}
@@ -4722,14 +6098,17 @@ function App() {
               }}
             </For>
 
+            <For each={gitSnapshotIds()}>{id =>
+              <GitSnapshot document={workspaceDocument(id)} controller={workspaceViews} active={activeTab() === id}
+                editor={codeSurfaceModule.CodeFile} diff={codeSurfaceModule.CodeDiff} open={browseSnapshot} compact={compact()} />
+            }</For>
             <For each={workspaceStandaloneDocumentIds()}>
               {id => {
                 const document = createMemo(() => workspaceDocument(id));
                 const data = createMemo(() => document()?.data);
                 const [surfaceRecipient, setSurfaceRecipient] = createSignal("");
-                createEffect(() => {
-                  const selected = surfaceRecipient();
-                  if (selected && !delegationRecipients().some(recipient => recipient.id === selected)) setSurfaceRecipient("");
+                createEffect(() => [surfaceRecipient(), delegationRecipients()], ([selected, recipients]) => {
+                  if (selected && !recipients.some(recipient => recipient.id === selected)) setSurfaceRecipient("");
                 });
                 const checkAccess = () => Boolean(workspaceViews.getDocument(id)?.data);
                 const destinationKind = () => document()?.kind === "file" ? "files" : "git";
@@ -4750,14 +6129,18 @@ function App() {
                 const immersive = () => immersiveDocumentId() === id;
                 return <div class="surface code-surface" hidden={activeTab() !== id}>
                   <div class="surface-bar" aria-label="Document source and access" title={data()?.path || ""}>
+                    <Show when={data() && (document()?.remoteTargetId || workspaceSourceMode() === "remote")}>
+                      <strong class="document-machine">{documentMachine(document())}</strong>
+                    </Show>
                     <span class="surface-path">{data()
                       ? immersive()
                         ? [document()?.kind === "review" ? "Diff · " : "", basename(data().path || "document"),
                           document()?.kind === "review" ? data().basis : ""].filter(Boolean).join(" ")
                         : [document()?.kind === "review" ? data().root : "", dirname(data().path), data().basis].filter(Boolean).join(" · ") || "."
                       : "Read-only document"}</span>
+                    <RevealButton id={id} kind={document()?.kind} available={revealTarget(id)} reveal={revealDocument} />
                     <span class="surface-badge">{document()?.delegated ? "delegated · " : document()?.kind === "review" ? "diff · " : ""}read only</span>
-                    <Show when={!document()?.delegated && destinations().length > 1}>
+                    <Show when={!document()?.delegated && !document()?.pinned && destinations().length > 1}>
                       <select class="surface-move-view"
                         aria-label={destinationKind() === "files" ? "Move document to another Files view" : "Move document to another Git view"}
                         title="Move this read-only tab without changing its source"
@@ -4844,10 +6227,10 @@ function App() {
                   <Show when={document()?.pending}><div class="document-state" role="status">Loading…</div></Show>
                   <Show when={document()?.error}><div class="document-state" role="status">{document().error}</div></Show>
                   <Show when={data()} fallback={<div class="navigator-empty">{document()?.pending ? "" : document()?.blocked ? "This document is unavailable." : "This document is unavailable. Refresh to try again."}</div>}>
-                    <Show when={document()?.kind === "file"} fallback={<CodeDiff review={data()} active={activeTab() === id} onCheckAccess={checkAccess}
+                    <Show when={document()?.kind === "file"} fallback={<CodeDiff document={document()} active={activeTab() === id} controller={workspaceViews}
                       onPresentationReady={controller => bindPresentation(id, controller)} />}>
-                      <CodeFile text={data()?.text || ""} path={data()?.path || ""} active={activeTab() === id} onCheckAccess={checkAccess}
-                        onPresentationReady={controller => bindPresentation(id, controller)} />
+                      <CodeFile document={document()} inspector={fileInspector} active={activeTab() === id} onCheckAccess={checkAccess}
+                        onAsk={read => askFile(id, read)} onPresentationReady={controller => bindPresentation(id, controller)} />
                     </Show>
                   </Show>
                 </div>;
@@ -4856,15 +6239,33 @@ function App() {
           </div>
         </main>
         <Show when={appMode() === "workspace"}>
-          <footer class="workspace-status" role="status" aria-label="Workspace status">
-            <span>{projectLabel()} / {branchLabel()} {dirtyLabel()}</span>
-            <span>{sessionBusy(snapshot()) ? "● working" : "○ ready"}<Show when={snapshot()?.needs_reconciliation}> · ◐ attention</Show></span>
+          <footer class="workspace-status" inert={drawer()} aria-label="Workspace status">
+            <span title={agentLocation()}>{agentLocation()}</span>
+            <AgentStatus snapshot={snapshot()} account={account()} ui={presentationUi()} />
+            <button class="quiet" type="button" aria-label="Show Activity" onClick={() => showNav("activity")}>
+              <Icon name="pulse" size={13} /> <span role="status">{agentState()}</span>
+            </button>
           </footer>
         </Show>
       </div>
 
+      <CommandCenter page={centerPage()} drafts={draftKeys()} setPage={setCenterPage} sessions={sessions()} source={viewSource()}
+        rules={rules()} catalogStatus={catalogStatus()} refresh={() => loadSessions()}
+        automationMode={automationMode()} setAutomationMode={setAutomationMode}
+        snapshot={snapshot()} posting={filesLocked()} newChat={newChat} chat={showChat} dashboard={(id = null) => showDashboard(id)} resume={openSession}
+        restore={sessionReturn()?.from === "center" ? sessionReturn() : null} restored={finishReturn}
+        inspect={openReadonly} inspected={inspected} watch={watch()} setWatch={setWatch} pins={pinnedIds()} pin={pinnedView}
+        machine={agentMachine} inspections={inspections()}
+        targets={remoteAgentTargets()} now={machineTime() / 1000} catalog={centerAgents}
+        inspectRemote={item => openRemoteAgent(item, centerAgents)} remoteOpen={item => remoteInspected(item, centerAgents)}
+        activate={activateWorkspaceTab} focusSurface={focusPaletteSurface}>
+        {(close, visitPin) => <Machines targets={workspaceTargets()} local={workspaceLocalSource()} selected={activeWorkspaceTarget()} now={machineTime()}
+          select={selectWorkspaceTarget} agents={id => { showNav("sessions"); void explorerAgents.load(id); }}
+          pins={pinnedIds()} pin={pinnedView} inspections={inspections()} visitPin={visitPin}
+          activate={activateWorkspaceTab} documents={standaloneDocuments()} labels={documentTitles()} close={close} />}
+      </CommandCenter>
       <Show when={settings()}>
-        <Settings close={() => setSettings(false)} changed={async ui => { if (ui) setPresentationUi(normalizedUi(ui)); await refresh(false); }} />
+        <Settings paired={pairedBrowserMode()} deviceRevision={deviceRevision()} expired={expireBrowserAccess} close={() => setSettings(false)} changed={async ui => { if (ui) setPresentationUi(normalizedUi(ui)); await refresh(false); }} />
       </Show>
     </Show>
   );

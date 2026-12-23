@@ -20,13 +20,13 @@ aw serve --socket PRIVATE_PATH
        │
        ├─ private Unix socket → aw attach / independent aw-client consumer
        │
-       └─ optional --serve-web → paired loopback browser
+       └─ optional --web-serve → paired browser (loopback by default)
                                   existing conversation / Files / Git / PTY UI
 ```
 
 The shared owner reuses the existing application handlers and `Agent::prompt_as`; it is not another loop or another store implementation. Each accepted prompt still binds current account, model, principal, tool root and execution metadata. No client attaches by opening the SQLite files.
 
-Ordinary `aw`, `--workspace` and `aw web` remain distinct existing launch paths. No socket/client machinery is initialized on their minimal native path. `serve` starts a Unix listener explicitly and is foreground; TCP is started only with `--serve-web`. No background service is installed and a dropped terminal that kills the foreground owner is not process persistence. Use an explicitly chosen service manager/tmux on the host when needed.
+Ordinary `aw`, `--workspace` and `aw web` remain distinct existing launch paths. No socket/client machinery is initialized on their minimal native path. `serve` starts a Unix listener explicitly and is foreground; TCP is started only with `--web-serve`. No background service is installed and a dropped terminal that kills the foreground owner is not process persistence. Use an explicitly chosen service manager/tmux on the host when needed.
 
 For [finite Jobs attachment](LOCAL-PROTOCOL.md#finite-jobs-over-the-same-user-socket), start `aw agent --server-control --server-socket PATH` with the original Agent’s tool configuration. This opt-in adds a bounded Control profile to the existing private Unix socket. A connected Rust client or the stock `aw attach` bridge can resume output and recover an ACK at that owner.
 
@@ -36,9 +36,19 @@ The owner and native peer are both the verified effective Unix UID on the same L
 
 An absolute socket path (at most100 bytes in this implementation) must have an existing private owned immediate parent. Symlink ancestors, dot/empty/control components and existing targets are rejected. The created socket is0600. The client verifies the filesystem identity and connected peer; the server verifies each accepted peer before reading its protocol. No actor, key, endpoint or filesystem authority is accepted from JSON.
 
-`serve --serve-web` explicitly offers the same Unix-owner role through one-use pairing. The startup warning states this. The browser must pass the existing Host/Origin/JSON/cookie gates and does not have access merely by visiting localhost. The user distributing that pairing code grants the owner role, including access to that principal's compatible histories and permitted accounts. This is not an invite for an independently authenticated teammate.
+`aw agent --web-serve` explicitly offers the same Unix-owner role through one-use pairing. [Listener options](CLI.md#51-aw-web) default to loopback; use network HTTP only on a trusted network. The startup warning states this. The browser must pass the existing Host/Origin/JSON/cookie gates and does not have access merely by visiting localhost. The user distributing that pairing code grants the owner role, including access to that principal's compatible histories and permitted accounts. This is not an invite for an independently authenticated teammate.
 
-The old `aw web` path retains `browser:paired`, separate from Unix histories. It gains no native socket and no implicit identity mapping. Pairing remains one-use/expiry based; re-pairing after logout requires owner restart in this first slice. Same-origin code and browser-profile security remain existing trust assumptions.
+Standalone `aw web --web-mode auto` uses local Settings without pairing on loopback and `browser:paired` on network listeners. Explicit `paired` uses that separate browser principal even on loopback. Explicit `local` gives every reachable client unpaired owner access on the chosen standalone bind; it cannot disable pairing for a shared owner. It gains no native socket and no implicit identity mapping. Pairing remains one-use/expiry based; re-pairing after logout requires owner restart in this first slice. Same-origin code and browser-profile security remain existing trust assumptions.
+
+Standalone [trusted HTTPS](CLI.md#trusted-browser-standalone-https) explicitly
+pairs up to four private profiles as the same Unix owner, with Settings and
+compatible histories but no native Agent socket. Each expires after 30 days.
+Revoke individually in **Settings → Devices & Access** or revoke all on a
+trusted restart with `--web-reset-trust`. Shared and team owners neither
+support this mode nor inherit standalone `[web]` defaults. The optional
+[systemd user unit](CLI.md#background-web-service-linux) is a standalone web
+owner, not an attach client. Its private [first-pairing socket](WEB-PROTOCOL.md#supervised-first-pairing-linux)
+does not accept Agent commands.
 
 ## View model and execution limits
 

@@ -140,7 +140,7 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
             "Gemini model discovery requires an API key".into(),
         ));
     }
-    if profile.api_key_env.is_none() && !secret.is_empty() {
+    if profile.api_key_env.is_none() && profile.api_key_id.is_none() && !secret.is_empty() {
         return Err(Error::Denied(
             "discovery API key lacks an explicit credential reference",
         ));
@@ -167,6 +167,12 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
         let request = adapter.catalog_request(client.get(endpoint), secret)?;
         let value = get_json(request, &mut bytes_total).await?;
         let (entries, next) = parse_page(format, &value, openrouter)?;
+        if profile.api_key_id.is_some() && !secret.is_empty() {
+            let key = std::str::from_utf8(secret).map_err(|_| Error::Denied("invalid API key"))?;
+            if entries.iter().any(|m| m.id.contains(key)) {
+                return Err(Error::Protocol("invalid model catalog"));
+            }
+        }
         for info in entries {
             if names.insert(info.id.clone()) {
                 if models.len() >= MAX_MODELS {

@@ -32,41 +32,65 @@ impl Ui {
     }
 
     pub(super) fn list_files(&mut self, browser: &Browser, pane: Id, path: String) {
-        let Some(scope) = self.layout.files_scope_for(pane).cloned() else {
-            return;
-        };
-        let container = self.layout.files_container_for(pane);
-        let token = match self.file_token(&scope, container) {
-            Ok(token) => token,
-            Err(error) => {
-                self.notice = error.to_string();
-                return;
-            }
-        };
-        if self.jobs.values().any(|job| matches!(job, Job::List { pane: p, path: q, token: current } if *p == pane && *q == path && current.access.same_binding(&token.access))) { return; }
-        match self.file_request(
-            browser,
-            Job::List {
-                pane,
-                path: path.clone(),
-                token,
-            },
-        ) {
-            Ok(ticket) => {
-                let n = self.nav.entry((pane, Navigator::Files)).or_default();
-                n.pending = Some(ticket);
-                if n.display == NavDisplay::List {
-                    n.directory = path;
-                    n.entries.clear();
-                    n.loaded = false;
-                } else if path.is_empty() {
-                    n.loaded = false;
-                } else {
-                    n.expanded.insert(path);
-                }
-            }
-            Err(error) => self.notice = error.to_string(),
+        if let Err(error) = self.request_listing(browser, pane, path, None) {
+            self.notice = error.to_string();
         }
+    }
+
+    pub(super) fn request_listing(
+        &mut self,
+        browser: &Browser,
+        pane: Id,
+        path: String,
+        reveal: Option<String>,
+    ) -> Result<()> {
+        let scope = self
+            .layout
+            .files_scope_for(pane)
+            .ok_or_else(|| Error::Config("Files pane unavailable".into()))?;
+        let token = self.file_token(scope, self.layout.files_container_for(pane))?;
+        let existing = self.jobs.iter_mut().find_map(|(&ticket, job)| match job {
+            Job::List {
+                pane: p,
+                path: q,
+                token: current,
+                reveal,
+            } if *p == pane && *q == path && current.access.same_binding(&token.access) => {
+                Some((ticket, reveal))
+            }
+            _ => None,
+        });
+        let revealing = reveal.is_some();
+        let ticket = if let Some((ticket, target)) = existing {
+            *target = reveal;
+            ticket
+        } else {
+            self.file_request(
+                browser,
+                Job::List {
+                    pane,
+                    path: path.clone(),
+                    token,
+                    reveal,
+                },
+            )?
+        };
+        let n = self.nav.entry((pane, Navigator::Files)).or_default();
+        n.pending = Some(ticket);
+        if revealing {
+            n.display = NavDisplay::List;
+            n.selected = 0;
+        }
+        if n.display == NavDisplay::List {
+            n.directory = path;
+            n.entries.clear();
+            n.loaded = false;
+        } else if path.is_empty() {
+            n.loaded = false;
+        } else {
+            n.expanded.insert(path);
+        }
+        Ok(())
     }
 
     pub(super) fn read_file(&mut self, browser: &Browser, path: String) {
@@ -535,21 +559,36 @@ impl Ui {
             }
         }
         match job {
-            Job::List { pane, path, .. } => {
+            Job::List {
+                pane, path, reveal, ..
+            } => {
                 let n = self.nav.entry((pane, Navigator::Files)).or_default();
-                if n.pending == Some(response.ticket) {
+                let current = n.pending == Some(response.ticket);
+                if current {
                     n.pending = None;
+                } else if n.display == NavDisplay::List {
+                    // In List mode only the latest directory can own the cursor.
+                    return;
                 }
                 match response.result {
                     Ok(Content::Directory(list)) if list.path == path => {
-                        n.loaded = true;
-                        n.incomplete |= list.incomplete;
                         if n.display == NavDisplay::Tree {
+                            n.loaded = true;
+                            n.incomplete |= list.incomplete;
                             n.directories.insert(path, list.entries);
                         } else if n.directory == path {
+                            n.loaded = true;
                             n.entries = list.entries;
                             n.incomplete = list.incomplete;
-                            n.selected = 0;
+                            if n.filter.is_empty() {
+                                n.selected = 0;
+                                if reveal.is_some_and(|path| !n.select_file(&path))
+                                    && self.layout.focused == pane
+                                {
+                                    self.notice =
+                                        "File not found in the current folder listing".into();
+                                }
+                            }
                         }
                     }
                     Err(error) => {
@@ -671,7 +710,8 @@ impl Ui {
                 match result {
                     Ok(terminal) => {
                         self.open(Target::Terminal { terminal });
-                        self.notice = "Trusted local shell ready. Ctrl+Shift+P/F1 opens workspace commands; child owns ordinary keys.".into();
+                        self.notice =
+                            "F1 opens Workspace commands; the terminal owns ordinary keys.".into();
                     }
                     Err(error) => self.notice = error,
                 }
@@ -686,6 +726,7 @@ impl Ui {
                 }
                 match result {
                     Ok(Some(layout)) => {
+                        self.center.forget_return();
                         self.reset_file_lifetime();
                         self.reset_git_lifetime();
                         self.container_last_group.clear();
@@ -722,6 +763,7 @@ impl Ui {
                             self.notice = "Loaded layout ignored because the workspace changed while the load was running".into();
                             return;
                         }
+                        self.center.forget_return();
                         self.reset_file_lifetime();
                         self.reset_git_lifetime();
                         self.container_last_group.clear();
@@ -797,7 +839,7 @@ impl Ui {
                     Ok(lines) => {
                         self.conversation_cache = Some(ConversationCache {
                             key,
-                            lines: Arc::new(lines),
+                            transcript: Arc::new(lines),
                         });
                         self.rendered.clear();
                     }
@@ -897,11 +939,27 @@ impl Ui {
                 }
             }
         }
-        if let Some(Pane::Navigator {
-            kind: Navigator::Files,
-        }) = self.layout.panes.get(&self.layout.focused)
-        {
-            let pane = self.layout.focused;
+        // Returning from Connections restores layout, not the directory cache.
+        // Refill a visible launch folder without focusing it or connecting a remote.
+        let pane = if matches!(
+            self.layout.panes.get(&self.layout.focused),
+            Some(Pane::Navigator { .. })
+        ) {
+            Some(self.layout.focused)
+        } else {
+            self.owned_navigator().filter(|&pane| {
+                self.pane_visible(pane)
+                    && self.layout.files_scope_for(pane) == Some(&ScopeId::launch())
+            })
+        };
+        if let Some(pane) = pane.filter(|id| {
+            matches!(
+                self.layout.panes.get(id),
+                Some(Pane::Navigator {
+                    kind: Navigator::Files
+                })
+            )
+        }) {
             let n = self.nav.entry((pane, Navigator::Files)).or_default();
             if !n.loaded
                 && n.pending.is_none()

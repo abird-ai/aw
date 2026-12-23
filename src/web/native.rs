@@ -450,6 +450,10 @@ fn prompt_command(p: PromptInput) -> ApiResult<PromptCommand> {
     Ok(PromptCommand {
         resume_revision: None,
         canonical_agent: None,
+        #[cfg(feature = "surfaces")]
+        expected_draft_scope: None,
+        #[cfg(feature = "surfaces")]
+        reviewed_file: None,
         #[cfg(feature = "prompt-media")]
         attachments: Vec::new(),
         #[cfg(feature = "structured-output")]
@@ -481,7 +485,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             let command = serde_json::from_value(command)
                 .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid typed context command"))?;
             let response = context_flow::action(
-                State(app.clone()),
+                Extension(app.clone()),
                 Ok(Json(context_flow::RequestBody {
                     expected_revision,
                     command,
@@ -495,15 +499,15 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
                 .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid context result"))
         }
         Command::ContextCancel { request_id } => Ok(context_flow::cancel_job(
-            State(app.clone()),
+            Extension(app.clone()),
             Ok(Json(context_flow::CancelJob { request_id })),
         )
         .await?
         .0),
-        Command::Snapshot => as_value(snapshot(State(app.clone())).await?.0),
-        Command::Accounts => as_value(accounts(State(app.clone())).await?.0),
+        Command::Snapshot => as_value(snapshot(Extension(app.clone())).await?.0),
+        Command::Accounts => as_value(accounts(Extension(app.clone())).await?.0),
         Command::Sessions => {
-            let response = session_list(State(app.clone())).await?;
+            let response = session_list(Extension(app.clone())).await?;
             let bytes = axum::body::to_bytes(response.into_body(), protocol::MAX_RESPONSE_BYTES)
                 .await
                 .map_err(|_| {
@@ -512,12 +516,12 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             serde_json::from_slice(&bytes)
                 .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid session catalog"))
         }
-        Command::Branches => Ok(branch_list(State(app.clone())).await?.0),
-        Command::Tree => Ok(tree_view(State(app.clone())).await?.0),
-        Command::Usage => as_value(stored_usage(State(app.clone())).await?.0),
+        Command::Branches => Ok(branch_list(Extension(app.clone())).await?.0),
+        Command::Tree => Ok(tree_view(Extension(app.clone())).await?.0),
+        Command::Usage => as_value(stored_usage(Extension(app.clone())).await?.0),
         Command::Prompt(p) => {
             let (_, Json(receipt)) =
-                prompt(State(app.clone()), Ok(Json(prompt_command(p)?))).await?;
+                prompt(Extension(app.clone()), Ok(Json(prompt_command(p)?))).await?;
             as_value(receipt)
         }
         Command::ResumePrompt {
@@ -557,7 +561,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         Command::Question(command) => composer_input::question::execute_command(app, command).await,
         Command::Approval(command) => approval::execute_command(app, command).await,
         Command::Cancel { run_id } => Ok(cancel(
-            State(app.clone()),
+            Extension(app.clone()),
             Ok(Json(CancelCommand {
                 run_id,
                 expected_instance: None,
@@ -567,7 +571,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         .0),
         Command::Reset { expected_revision } => as_value(
             reset(
-                State(app.clone()),
+                Extension(app.clone()),
                 Ok(Json(ResetCommand { expected_revision })),
             )
             .await?
@@ -615,7 +619,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             confirmed_inspected,
         } => as_value(
             acknowledge(
-                State(app.clone()),
+                Extension(app.clone()),
                 Ok(Json(AcknowledgeCommand {
                     expected_revision,
                     confirmed_inspected,
@@ -937,7 +941,7 @@ async fn send_snapshot(
     run_id: u64,
     exact: Option<&aw_store::WebReceipt>,
 ) -> aw_client::Result<Option<u64>> {
-    let snapshot = snapshot(State(app.clone()))
+    let snapshot = snapshot(Extension(app.clone()))
         .await
         .map_err(|_| aw_client::Error::Protocol("current derived context access denied"))?
         .0;
@@ -1807,9 +1811,12 @@ mod tests {
         let (app, calls) = setup(false, true);
         let p = input(&app, "shared").await;
         dispatch(&app, Command::Prompt(p.clone())).await.unwrap();
-        logout(State(AppState(app.0.clone(), Authority::Browser)))
-            .await
-            .unwrap();
+        logout(
+            Extension(AppState(app.0.clone(), Authority::Browser)),
+            Extension(app.0.browser.primary.clone()),
+        )
+        .await
+        .unwrap();
         settled(&app).await;
         assert!(auth_alive(&app));
         assert!(!auth_alive(&AppState(app.0.clone(), Authority::Browser)));

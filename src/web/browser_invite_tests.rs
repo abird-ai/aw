@@ -18,6 +18,28 @@ async fn pair_browser_code(router: &Router, code: &str) -> (StatusCode, String) 
         .and_then(|value| value.to_str().ok()).unwrap_or("").to_string();
     (status, cookie)
 }
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn service_codes_rotate_and_stop_after_first_pairing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn ask(app: &AppState) -> String {
+        let (server, mut host) = tokio::net::UnixStream::pair().unwrap();
+        host.write_u8(b'P').await.unwrap();
+        service::issue(server, app, "http://localhost").await.unwrap();
+        let mut reply = String::new();
+        host.read_to_string(&mut reply).await.unwrap();
+        reply
+    }
+    let (router, app, _) = app();
+    let old = ask(&app).await;
+    let new = ask(&app).await;
+    let old = old.strip_prefix("http://localhost\n").unwrap();
+    let new = new.strip_prefix("http://localhost\n").unwrap();
+    assert_eq!(pair_browser_code(&router, old).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(pair_browser_code(&router, new).await.0, StatusCode::OK);
+    assert!(ask(&app).await.is_empty());
+}
+
 pub(super) async fn sibling_cookie(router: &Router, owner_cookie: &str) -> String {
     let (status, invitation) = issue_browser_invite(router, owner_cookie).await;
     assert_eq!(status, StatusCode::OK, "{invitation}");
@@ -115,7 +137,7 @@ async fn expired_invitation_and_owner_expiry_revoke_every_cookie_without_repair(
     let secondary = sibling_cookie(&router, &primary).await;
     let (_, fresh) = issue_browser_invite(&router, &primary).await;
     let code = fresh["code"].as_str().unwrap();
-    lock(&app.0.auth).invite.as_mut().unwrap().1 = Instant::now();
+    lock(&app.0.auth).invite.as_mut().unwrap().expires = Instant::now();
     assert_eq!(pair_browser_code(&router, code).await.0, StatusCode::UNAUTHORIZED);
     {
         let mut auth = lock(&app.0.auth);

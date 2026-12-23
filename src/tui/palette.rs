@@ -357,7 +357,7 @@ pub(crate) struct Geometry {
 }
 
 /// Shared single-line controls. Each caller owns its input, selection and effects.
-pub(super) mod menu {
+pub(crate) mod menu {
     use super::*;
     use unicode_segmentation::UnicodeSegmentation;
 
@@ -813,7 +813,7 @@ pub(crate) fn draw(
             );
         }
         if shortcut != 0 {
-            let key = Rect::new(content.right(), rect.y, shortcut, 1);
+            let key = Rect::new(content.right() + 1, rect.y, shortcut - 1, 1);
             if current {
                 frame.buffer_mut().set_style(key, colors.selected_style());
             }
@@ -925,14 +925,25 @@ fn minimal_items(context: &super::inline::ComposerContext<'_>, query: &str) -> V
                 });
             }
         }
-        if cfg!(feature = "workspace") && "open workspace".contains(&parsed.text.to_lowercase()) {
-            items.push(MinimalItem {
-                category: Category::Actions,
-                label: "Open Workspace".into(),
-                description: "Open the existing fullscreen Workspace".into(),
-                shortcut: "",
-                target: MinimalTarget::Slash("workspace".into()),
-            });
+        #[cfg(feature = "workspace")]
+        for (label, command) in [
+            ("Open Workspace", "/workspace"),
+            ("Sessions", "/sessions"),
+            ("Command Center", "/center"),
+            ("Automations", "/automations"),
+            ("Machines", "/machines"),
+        ] {
+            if label.to_lowercase().contains(&parsed.text.to_lowercase()) {
+                if let Some(spec) = super::commands::exact_slash_command(command, false) {
+                    items.push(MinimalItem {
+                        category: Category::Actions,
+                        label: label.into(),
+                        description: spec.description.into(),
+                        shortcut: command,
+                        target: MinimalTarget::Slash(spec.name.into()),
+                    });
+                }
+            }
         }
     }
     if include(Category::Commands) {
@@ -1131,6 +1142,7 @@ mod behavior_tests {
     }
     fn context() -> super::super::inline::ComposerContext<'static> {
         super::super::inline::ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/fixture",
             profile: "fixture",

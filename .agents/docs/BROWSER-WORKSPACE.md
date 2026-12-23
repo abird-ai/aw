@@ -8,12 +8,22 @@ through the existing idle, draft and reconciliation guards. A read-only tab
 never creates or activates a Session, calls a model/tool, or changes the current
 Agent, composer draft or caret.
 
-Private unsent drafts remain bound to their owner, Session and branch. An
-external target change preserves text and caret while blocking Send and private
-draft publication. **Use draft here** explicitly binds the draft to the current
-target without sending or publishing it. A confirmed local branch-open already
-supplies that consent for unchanged text and the exact target; clearing the
-text resets the binding. Read-only tab selection never retargets the draft.
+Private drafts stay with their branch:
+- **Resume** or **New Agent** sets aside a saved private branch's unsent
+  text, selection, scroll position and selected files or answer schema.
+  This happens only after the owner confirms the switch. No prompt is sent.
+- Find the **Draft** badge in Sessions or open **Command Center → Drafts**.
+  **Resume** restores that branch's draft. **Inspect** leaves it untouched.
+  The account/model selector is separate; check it before sending.
+- Up to 16 inactive drafts of 128 KiB text each, in this tab's memory only.
+  If full, resume a branch with a draft to swap. Reloading or losing access
+  clears the affected drafts. Shared drafts and unsaved or folder-bound
+  messages aren't stored this way. Moving or clearing them requires consent.
+- An external switch keeps the current composer intact and blocks Send
+  and publication to the new target. **Use draft here** explicitly rebinds
+  it without sending. If this branch already has a stored draft, clear the
+  composer to **Restore draft**, or explicitly **Discard stored draft**.
+  The browser never merges them.
 
 Each tab names an exact Store, owner lifetime, Session and branch. Titles are
 labels. The owner retains one SQLite Store for unsaved browsing and subsequent
@@ -35,11 +45,11 @@ remains in the [workspace plan](../plans/workspace-views/TODO.md).
 
 Files and Git keep the same Explorer categories. Their view selector and
 **New Files view** / **New Git view** controls open independent navigators;
-**Close view and its documents** closes only that container's browser state.
+closing a view removes its preview but keeps independent pinned tabs.
 There are at most eight Files/Git containers and 32 total document tabs,
 including the permanent Agent and its read-only tabs. Limits fail visibly and
-preserve already-open views. These views are memory-only; shared layout and
-**cross-window** docking remain later work.
+preserve already-open views. Navigator state is memory-only. See the separate
+cross-window handoff rules below.
 
 Files stays under the explicitly granted startup directory. Git navigators may
 independently select existing verified worktrees through opaque inventory
@@ -47,7 +57,15 @@ handles. Selecting a Git worktree changes that navigator only; it gives no
 Files-root grant and does not retarget another view or the Agent. Browser paths
 and display labels cannot open another server folder.
 
+In the **Files** and **Git** tabs, select a file or change to preview it in
+place. **Break out** (↗) keeps it in a standalone tab. The Explorer sidebar
+and file search in **F1** open standalone tabs directly, leaving the full
+preview intact. Opening the same pinned resource again focuses its tab;
+staged and unstaged changes stay separate. Closing an active tab returns to
+its originating tab if still open, including a Conversation dashboard.
+
 Each navigator retains its own tree/list, query, expansion and Git mode/context.
+Files List opens one directory at a time. Use **↑** to return to its parent.
 Each File/Diff document retains its own Find, viewport and selection when
 switching tabs. The exact read is an explicit snapshot; **Refresh document**
 revalidates that same binding. An unchanged refresh retains the editor state.
@@ -55,17 +73,33 @@ A delayed open fills only its original pending tab and cannot steal later focus.
 Diffs stay with their original immutable Review after another worktree is
 selected. Read-only documents never gain a composer.
 
-When two or more compatible Files/Git views are open, the active File/Diff
-source bar offers a compact **Move document to another view** selector. This
-is *same-window* reparenting: the existing tab/document ID, original
-source/scope, immutable Review, CodeMirror Find/scroll/selection, current
-Agent/composer, and any exact in-flight read are retained. It starts no new
-read or capability, and it refuses a mismatched navigator, a missing/denied
-view or a duplicate of the same resource already in the destination. Closing
-the origin no longer closes a moved tab; closing its destination retires
-the tab and fences late replies. With only one compatible view the selector
-is hidden to keep the source bar quiet. This does **not** move resources
-between browser windows/processes or give browser labels/pathnames authority.
+Git diffs label **Before** and **After** with the original Git line numbers.
+**⋯** separates excerpts, not consecutive source lines. Use **Previous hunk**
+and **Next hunk**, or **[** and **]** with focus in the diff. Both sides
+jump to the selected hunk where present. **+ / −** count displayed additions
+and removals. **Partial** indicates a bounded excerpt, not the full patch.
+
+**Reviewed** is a local marker on the open snapshot. It follows that document
+between Git, the Code review dashboard and a standalone tab. An unchanged
+refresh retains it. Closing the document, losing access or replacing its
+content clears it. The marker never stages changes, approves a tool, or
+sends feedback to the Agent.
+
+**Reveal** in a preview or document selects its exact row, clears the filter
+and opens the necessary folds. A deep search hit may read its parent once
+and use List instead of crawling unloaded ancestors. Git requires the
+original inventory and item. Missing, expired or ambiguous views are not
+reopened by path. **Back to Document** returns to the still-open document
+without resetting Find or scrolling. Tabs with matching names show extra
+location details only while their read results remain available.
+
+**Escape** from a contained preview returns focus to its row in the same tab.
+On a narrow screen, the preview’s Back button also returns to the list.
+Unlike Reveal, this keeps filters and the sidebar in place without a new read.
+
+Independently pinned or delegated documents cannot be reparented into a
+follower view. Compatible unpinned documents can move between views without
+changing their original source, scope or immutable Review.
 
 The owner retains the original Files capability and directory identity rather
 than reopening its pathname. Every scoped read carries exact source and scope
@@ -79,10 +113,32 @@ scrub it before destruction.
 
 ## Choose a provider
 
-In `aw web`, open **Settings → Saved profiles & provider presets**. Choose
-the API and region and enter the model ID. If a key is needed, enter only
-its environment-variable **name**. The key must be available to the owner
-process; do not paste it into the browser.
+In [local or trusted HTTPS mode](CLI.md#51-aw-web), open **Settings → Connections**.
+
+1. Choose a saved connection or preset. Expand **ChatGPT subscription, Azure
+   or a custom API** for other sign-in and endpoint choices.
+2. Confirm the address. Choose **API key** and paste a key in the masked
+   field, **Environment variable** and enter a variable name on the host,
+   or **No authentication** for a local server that needs none.
+3. **Test connection & load models** contacts the catalog without sending
+   a prompt. Public catalogs may not verify the key. Choose a returned model
+   or enter its ID manually. Check **Make default** if desired, then **Save
+   profile**. Saving alone does not contact the provider.
+4. Leave **Replace API key** blank to keep a stored key. Saving a replacement,
+   switching authentication or removing the profile retires the previous key
+   locally. Revoke at the provider separately if needed.
+
+Temporarily paired browsers can select shared models but cannot manage keys.
+On a remote host, use [trusted HTTPS](CLI.md#trusted-browser-standalone-https)
+for owner Settings, or use `/connections` over SSH. Restart a temporary paired
+listener to pick up changes.
+
+On trusted HTTPS, **Settings → Devices & Access** lists browser profiles
+with owner access, last activity and expiry. Choose **Pair another browser**,
+then open the same address in your other browser and enter the one-use code.
+Keep the panel open until paired. **Revoke** signs out the selected profile,
+not the others. Only the host can change [launch defaults](CLI.md#saved-web-defaults).
+
 Changing the API or base URL clears the key reference, model choices and
 non-loopback HTTP permission. Editing the same connection keeps file-only
 settings such as custom CA and token limits. Azure OpenAI uses a resource
@@ -106,16 +162,25 @@ refresh and serving variants.
 Python 3, Bash, Git, Node, Xvfb and Chrome:
 
 ```sh
-AW_BIN="$PWD/target/aw-daily/aw"  # local handoff; or use the absolute path of your full build
+AW_BIN="$PWD/target/debug/aw"  # or the absolute path of your current full build
 python3 -B examples/sdk-client/test_web_approval.py --aw "$AW_BIN" --chrome "$(command -v google-chrome)"
 ```
 
 This runs the shipping UI on a disposable Git repository with a scripted
 loopback provider. It finds a broken addition function, shows the failing
-test, takes a steer and a separate follow-up, answers a question, approves
-one fix, reconnects, retests, reviews the diff, declines a revert, stops a
-later Turn and reopens the saved Session. It does not use your repository
-or test a real model.
+test, keeps its output open through a steer and follow-up, answers a question,
+approves one fix, reconnects, retests and checks the dashboard against its source
+turn. It creates and renames a dashboard, generates a separate tool-free
+summary, drops the acceptance reply, switches views and recovers the
+result without a second call or changing the draft. It
+reviews the diff, declines a revert and stops a later Turn. From Minimal,
+it opens Command Center, checks the watched branch's read-only report,
+switches between two private drafts, checks the backward text selection
+and verifies history after an owner restart. On Linux it also opens a fresh
+standalone owner, cancels setup, then checks first send, a pinned preview,
+direct file activity, both Git comparisons, an external edit, restoration
+and a rename. A paired Agent browser does not have that owner’s file history.
+The fixture does not use your repository or test a real model.
 
 The retained A1 handoff binary predates these presets.
 
@@ -166,9 +231,9 @@ For ordinary private prompts the composer saves one opaque request UUID in tab s
 
 A receipt miss describes what the owner can see at lookup time. Explicit retry uses the original in-memory body only while its owner, actor, target and revision still match. Editing a different draft while checking the receipt preserves that draft on the page. Reload restores only the UUID. If tab storage is unavailable, recovery remains on the open page.
 
-**Stop** in Conversation and Review addresses the run ID and owner instance observed together. A changed instance requires a fresh snapshot. Review shows the pending prompt, streamed answer and tool records for the current run. [Qualification and remaining live interactions](../plans/live-programmable-harness-2026-11-28/CODEX_PARITY.md#l5-implementation-checkpoint)
+**Stop** in Conversation addresses the run ID and owner instance observed together. A changed instance requires a fresh snapshot. Conversation shows the pending prompt, streamed answer and tool records for the current run. [Qualification and remaining live interactions](../plans/live-programmable-harness-2026-11-28/CODEX_PARITY.md#l5-implementation-checkpoint)
 
-The single-user `aw web` workspace can use its owned disk Session. A paired `aw agent --web-serve` started with a Unix socket can use its shared foreground Actor. For an eligible private prompt on either Linux owner, Conversation and Review offer **Steer** beside **Stop**. Type the change in the composer and click **Steer** while the original Turn is running. The owner stages that text for the exact Turn and applies it at an eligible boundary. **Check status** distinguishes acceptance from application. A lost response can be looked up after reload by the original prompt and gesture IDs. An explicit retry uses the original text and plan revision while they remain in the tab. A different draft stays in the composer.
+The single-user `aw web` workspace can use its owned disk Session. A paired `aw agent --web-serve` started with a Unix socket can use its shared foreground Actor. For an eligible private prompt on either Linux owner, Conversation offers **Steer** beside **Stop**. Type the change in the composer and click **Steer** while the original Turn is running. The owner stages that text for the exact Turn and applies it at an eligible boundary. **Check status** distinguishes acceptance from application. A lost response can be looked up after reload by the original prompt and gesture IDs. An explicit retry uses the original text and plan revision while they remain in the tab. A different draft stays in the composer.
 
 **Queue follow-up** sends the draft to the same Agent as a separate Input. The current Turn keeps working. After it completes successfully, the owner can claim the queued Input and start a new Turn even if the browser has disconnected. The follow-up receipt identifies the queued Input immediately and shows its Turn number once the journal records that exact Input. Each tab retains the latest follow-up key and steering key separately. **Check status** reads the original receipt.
 
@@ -178,13 +243,13 @@ This path uses the Agent’s bound account and model. A paired HTTP-only owner w
 
 ## Attach media to a private prompt
 
-In Conversation or Review on an eligible Linux owner, choose **Attach media** or paste a file into the composer. In a fresh `aw web` workspace, select a personal account and model in Settings. The first submission creates the Session with that selection. Send files on their own or add a caption. The model receives the caption first, followed by the files in the order shown. Remove a file from the draft to change the selection. The bound adapter and model determine which formats they accept. [Supported formats and limits](CLI.md#r12--machine-readable-stdout-and-stdio-rpc)
+In Conversation on an eligible Linux owner, choose **Attach media** or paste a file into the composer. In a fresh `aw web` workspace, select a personal account and model in Settings. The first submission creates the Session with that selection. Send files on their own or add a caption. The model receives the caption first, followed by the files in the order shown. Remove a file from the draft to change the selection. The bound adapter and model determine which formats they accept. [Supported formats and limits](CLI.md#r12--machine-readable-stdout-and-stdio-rpc)
 
 The owner stores the originals and their ordered digests with the keyed Actor Input. **Check receipt** recovers the same Input and Turn after a disconnect or owner restart. Select **Download** on a receipt attachment to retrieve its original bytes under current Session access. Filenames stay in the browser. The transcript and later Turns contain the caption and MIME labels. Send the file again to give a later Turn access. An interrupted Turn whose effects are uncertain stays available for inspection. [Stock browser-owner check](../../examples/sdk-client/test_web_attachments.py)
 
 ## Request a structured final answer
 
-In Conversation or Review, select **Choose answer schema**, pick a JSON Schema file of up to 64 KiB and send the prompt. You can include a screenshot on the same submission. Use a compatible OpenAI Responses configuration. The strict schema subset requires an object at the root, every property listed in `required`, and `additionalProperties: false` on objects. The owner checks the schema and the selected adapter before admitting the Input. [Schema validator](../../crates/aw-agent-core/src/output_schema.rs)
+In Conversation, select **Choose answer schema**, pick a JSON Schema file of up to 64 KiB and send the prompt. You can include a screenshot on the same submission. Use a compatible OpenAI Responses configuration. The strict schema subset requires an object at the root, every property listed in `required`, and `additionalProperties: false` on objects. The owner checks the schema and the selected adapter before admitting the Input. [Schema validator](../../crates/aw-agent-core/src/output_schema.rs)
 
 The receipt shows the validated JSON, a refusal, incomplete output or a validation failure. Token totals cover every recorded model round in the Turn, including rounds around tool calls. **Check receipt** recovers the original result after a dropped response, tab reload or owner restart. The HTTP submission accepts `output_schema` as a JSON object. Save the original `request_id` to recover through `POST /api/prompts/receipt` or the attached Rust client. [SDK](SDK.md#submit-ordered-text-and-media-in-rust)
 
@@ -192,7 +257,7 @@ The receipt shows the validated JSON, a refusal, incomplete output or a validati
 
 On a private Actor-backed web Turn, an application can grant the native `ask_user` tool. For example, `--tools-mode full --tools-allow ask_user,bash` selects questions and the shell for a paired owner with `--web-allow-tools`. The application supplies the question and any suggested answers. An optional call returns immediately so the Agent can start another read or command. A required call names the decision waiting for the reply. A background Job that has already started can keep working during the wait.
 
-In Chat or Review, choose a suggestion or type a free-text reply in the question card and select **Send answer**. The main composer keeps its own draft. Reconnecting recovers open questions from the original Turn. The owner binds one answer to each tool call and delivers it at the next eligible steering boundary. An unanswered optional question closes when that Turn ends. A reply carries text and grants no permission to execute an action. [Stock coding workflow](../../examples/sdk-client/test_web_question.py)
+In Conversation, choose a suggestion or type a free-text reply in the question card and select **Send answer**. The main composer keeps its own draft. Reconnecting recovers open questions from the original Turn. The owner binds one answer to each tool call and delivers it at the next eligible steering boundary. An unanswered optional question closes when that Turn ends. A reply carries text and grants no permission to execute an action. [Stock coding workflow](../../examples/sdk-client/test_web_question.py)
 
 For a required question, **Send answer** releases the waiting call. The next model decision receives the reply before selecting a dependent tool. **Skip and end Turn** stops that continuation. **Stop** also ends the Turn. While the required question is waiting, Queue and Stop remain available and the browser holds other steering drafts. A failed or cancelled Turn can still require effect inspection. The owner records the interrupted question as a Control call and retains any earlier Process records. By default the stock owner gives a tool up to 30 seconds, or the remaining Turn time if shorter. Refreshing the browser reconnects to the same live wait. After owner restart, the original request and call IDs can recover the recorded outcome. Resuming unanswered work across an owner restart is open.
 
@@ -200,7 +265,7 @@ For a required question, **Send answer** releases the waiting call. The next mod
 
 On a private Linux web owner with SQLite, add `--web-approve-write` at launch and grant the tools the application needs. For a paired owner restricted to text writes, use `aw agent --web-serve --server-control --server-control-turns --web-allow-tools --tools-mode rw --tools-allow write --web-approve-write` with the usual provider and Session options.
 
-Chat and Review show the original workspace root, relative path and complete proposed replacement text before the native `write` starts. Select **Show escaped text** to inspect line endings and whitespace. **Approve once** releases just this proposal. **Decline** ends this Turn before the write starts. The proposal can wait for up to five minutes, bounded by the remaining Turn time and paired browser session lifetime. Reloading the tab or losing the decision response lets you check the original receipt. A consumed receipt records permission. The Turn's tool result records what happened on disk. After owner restart, an authorized client can inspect the outcome using the original request ID, call ID and proposal digest. The browser tab retains these identifiers for its original web origin.
+Conversation shows the original workspace root, relative path and complete proposed replacement text before the native `write` starts. Select **Show escaped text** to inspect line endings and whitespace. **Approve once** releases just this proposal. **Decline** ends this Turn before the write starts. The proposal can wait for up to five minutes, bounded by the remaining Turn time and paired browser session lifetime. Reloading the tab or losing the decision response lets you check the original receipt. A consumed receipt records permission. The Turn's tool result records what happened on disk. After owner restart, an authorized client can inspect the outcome using the original request ID, call ID and proposal digest. The browser tab retains these identifiers for its original web origin.
 
 The model supplies only `path` and `content`. With `--web-workspace`, if Files can read the original UTF-8 text under the same root when the proposal is made, the owner binds its length and SHA-256 to this approval. **Changes** compares that original with the replacement. A changed file blocks approval in the refreshed card. **Check file again** never changes the original condition. The native tool checks the bytes again at staging and publication, so even a stale decision from another tab cannot authorize different contents.
 
@@ -219,13 +284,13 @@ aw web --web-allow-tools --tools-mode full --tools-allow bash \
   --tools-root "$PWD" --tools-bash-sandbox "$PROFILE" --web-approve-bash
 ```
 
-Chat and Review show the command, working directory, and all supplied arguments, including initial stdin. The card identifies trusted host Bash or the selected Linux sandbox. **Approve once** releases that call. **Decline** ends the Turn before that command starts. A new command in the same Turn needs its own decision. After a lost response or restart, inspect the original receipt for the decision and the Turn’s Bash result for the execution outcome.
+Conversation shows the command, working directory, and all supplied arguments, including initial stdin. The card identifies trusted host Bash or the selected Linux sandbox. **Approve once** releases that call. **Decline** ends the Turn before that command starts. A new command in the same Turn needs its own decision. After a lost response or restart, inspect the original receipt for the decision and the Turn’s Bash result for the execution outcome.
 
 The option applies to direct Bash calls, including background Jobs. While review is enabled, Bash is unavailable inside `batch` and accepts only the stdin supplied with the proposal. Other tools keep their own grants. Use `--web-approve-write` as well to review native text writes. [Linux sandbox profile](CLI.md#run-bash-in-a-linux-sandbox)
 
 ## Ask a side question while a Turn works
 
-In Chat or Review on a private Linux web Actor, select **Side question** or enter `/btw QUESTION` while the foreground Turn is running. The button opens a separate draft. The side request uses the original provider and receives the committed public conversation plus the foreground prompt text. Media bytes and in-progress tool output stay with the foreground Turn. The side question has its own recorded model attempt, and its answer stays in the side panel. The original command keeps running.
+In Conversation on a private Linux web Actor, select **Side question** or enter `/btw QUESTION` while the foreground Turn is running. The button opens a separate draft. The side request uses the original provider and receives the committed public conversation plus the foreground prompt text. Media bytes and in-progress tool output stay with the foreground Turn. The side question has its own recorded model attempt, and its answer stays in the side panel. The original command keeps running.
 
 One side question can run at a time. A reload on the same live owner can recover the latest question and answer while the original Turn is active. Asking again replaces the previous side result. **Cancel side question** targets that question. The main **Stop** control ends the foreground Turn. When the Turn ends, the owner closes the side panel’s access to the result and settles any outstanding side attempt. The SQLite auxiliary journal retains the outcome, output digest when available, and reported usage. [Stock workflow](../../examples/sdk-client/test_web_side.py)
 
@@ -329,21 +394,207 @@ Phase 63 keeps Markdown rendering safe while adding tables, nested/task lists an
 
 The post-Phase59 CodeMirror generation/document/theme fencing remains authoritative. A newly opened file starts at the top left; switching existing scoped views preserves their independent editor state.
 
-## Current post-Phase37 design-adaptation contract
+## Workspace navigation
 
-For ordinary numeric-loopback **single-user `aw web`**, the product root is now a compiled **SolidJS** application rather than the historical hand-written three-region shell. The design intentionally combines the density/snappiness of Pi Web with a minimal ChatGPT-like conversation surface and Abird's own visual language:
+With [automatic access](CLI.md#51-aw-web), a network bind requires pairing
+even for a browser on the host. Explicit `--web-mode local` gives all
+reachable clients owner access without pairing on any bind. LAN HTTP
+may lack `crypto.randomUUID()`; client and request IDs use the same UUIDv4
+format with `crypto.getRandomValues()` in that case.
 
-- a narrow left Explorer, ordered **Sessions / Files / Git**;
-- a **full command/search bar** across the top for files, sessions, open tabs and commands;
-- a dedicated **document tab strip** immediately below it for Agent, files and diffs;
-- a single primary Agent/content area and bottom floating composer;
-- a mouse-draggable Explorer/content divider with the chosen width kept as presentation-local browser state;
-- the official Abird **Round Trip** SVG and the canonical green/blue/orange palette;
-- responsive mobile drawer behavior rather than permanently consuming horizontal space.
+Both modes serve the same **SolidJS 2** application. The current Agent opens
+first. Switching views preserves its draft and does not change execution.
+Without an account and model, **Send** opens local setup or asks a paired
+user to contact the owner. The draft stays unsent; setup never submits it.
+Before the first saved session, **New Agent** returns to the empty conversation
+without discarding a draft or requesting a reset.
+
+- An empty conversation shows the welcome screen with provider setup and
+  browsing shortcuts as available. **Browse files** and **View changes**
+  open the corresponding browser without adding anything to the draft.
+- Before the first message, **Start here** in Files or Git Changes focuses the
+  existing draft and shows the owner’s launch folder. **Back to …** returns to
+  the open tab. Browsing elsewhere neither moves the draft nor attaches files.
+  Only the live folder already bound for execution is eligible. Other
+  worktrees, branch snapshots and remote views are for browsing. **Send**
+  checks the destination again before creating a Session.
+- In a local file preview or tab, select text and choose **Ask about…**.
+  With no selection, review the **entire file**. Check the relative path,
+  version, bytes, recipient and working folder. Edit the question, then
+  choose **Send with selection** or **Send with file**. Cancel leaves the
+  original draft untouched. Setup never sends; reopen the review when ready.
+- The question and previewed text become one private message (64 KiB total)
+  in the conversation, not a live link. Existing context and tool permissions
+  still apply. An edit anywhere in the file requires another review. Remote,
+  delegated and shared views cannot send source this way.
+- The header opens **Command Center**. The connection indicator
+  opens **Machines**. In Explorer, **Sessions** or **Recents** stays above
+  **Activity**, **Files** or **Git**. Recents revisits open tabs, not
+  closed sessions. Collapse either section or drag the divider between
+  them (keyboard: ↑/↓).
+- **Minimal** hides the header, Explorer and document tabs. **Workspace** at the
+  bottom or **F2** returns to the previous tab. The draft stays in place.
+  Use **List open tabs** (⌄) to reach tabs beyond the edge of the screen.
+  Same-named read-only tabs show the shortest distinguishing folder suffix,
+  or a number for identical copies. Search the full local folder in **List
+  open tabs** or **Open views**. Only a current local branch match supplies a
+  folder; remote and delegated tabs never inherit one.
+- **Settings** separates **Connections** and **Presentation**.
+  Changing sections preserves unsaved form values.
+- **Command Center** (header or **F1 → Show Command Center**, also in
+  Minimal) brings together Sessions, open views, Automations and Machines.
+  **List** and **Board** show up to 40 branches per page. Only the current
+  Agent supplies live status. Its card previews the latest completed Agent
+  report with the source turn and checklist progress. **Last turn complete**
+  describes a reply, not the whole project. **Dashboard** on the card opens
+  the current Agent even when a read-only tab is selected.
+  **Run recorded** identifies a catalog entry, not proof of live work.
+- In Command Center → Sessions, **Filter** switches between local sessions
+  with open views and the recent branches of one authorized machine.
+  The filter appears in List and Board with an Agents reader. It doesn't
+  change the Workspace target, select a writer or move a terminal. **Refresh**
+  rechecks that source. Unavailable or expired is not an empty inventory.
+  **Inspect** opens a read-only tab; **Back to local draft** or **Esc**
+  returns to the original composer only if its owner and branch still match.
+- **Automations → Rules** (also **F1 → Show Automations**) groups the
+  standalone owner's schedules by upcoming and paused. Search by rule,
+  pipeline or binding. Expand a rule for overlap and binding details;
+  **Refresh** reads the catalog again. Use native `/automations` to review
+  pause or resume. Browsing rules neither starts a scheduler nor runs work.
+- **Automations → History** or **F1 → Automation history** lists sessions
+  started by automated work, not every schedule occurrence. In Sessions
+  or F1, start a search with `#automation` to include only those sessions,
+  e.g. `#automation daily`. Ordinary session searches omit them. Watch
+  keeps explicitly watched branches from either list.
+- **Open views** in List and Board shows read-only tabs with their source
+  and any reported checklist progress. Search by machine, title, folder or branch.
+  **Go to view** and **Dashboard** use that exact tab without switching the
+  writing Agent or its draft. Unavailable tabs have no preview; open the
+  tab to check access. Search stays in place while switching between
+  pages and clears when you close Command Center.
+- In **Sessions**, **Command Center** or **F1 → # Sessions**, combine words
+  from the title, folder and branch in any order, e.g. `orbit review api`.
+  Each result must match all words on one branch and its session. Open
+  read-only views in Command Center also match their machine label.
+- Explorer pages by session in Tree (20) and by branch in List (40).
+  Expand a session to see branches, nested forks and delegated sessions.
+  Matches whose parents are filtered out stay visible at the top level.
+  **Current** reveals the writing Agent’s branch, using `#automation` if
+  needed, without reopening it. **Esc** in the search field clears a nonempty
+  query first. Collapsing matches leaves the unfiltered tree unchanged.
+- Command Palette shows 60 results per page. Use **Prev** / **Next** or
+  **Page Up** / **Page Down**, then arrow to a result and press **Enter**.
+  Paging alone never selects a branch.
+- **View** in Explorer and **Inspect** in Command Center open a read-only
+  tab. **Go to tab** revisits the same branch without opening another copy,
+  including while it loads. Find and scroll stay with the tab. Remote Agents
+  also match the exact machine, scope and grant lifetime. A stale tab needs
+  a fresh authorized read; delegated views stay separate.
+- **Back to results** (or **Esc** on the selected tab) restores the most
+  recent Explorer or Command Center search, view mode and reading position
+  used to inspect that branch. It follows the branch across pages, focusing
+  search instead if the action is no longer available. The tab stays open.
+  Closing it discards its return point.
+  **Resume** requests the exact branch under the owner's normal checks.
+  Opening a workspace view from Minimal reveals the workspace.
+- **Watch** in the browser remembers up to 128 private branches in this
+  tab only. Reloading, losing access or changing stores clears the affected
+  entries. A renamed branch stays on Watch by ID; a same-name replacement
+  does not inherit it. Watch neither starts work nor refreshes transcripts.
+- **Conversation → Dashboard** or **F1 → Dashboard · Overview** keeps the
+  conversation and draft visible. **Now** opens Activity. **Summary** and
+  **To-do** show the current branch's latest [Agent report](WORKSPACE.md#agent-progress).
+  Select its turn number for the original reply. **List → Remaining only**
+  hides checked items. **Board** groups items by To do and Done.
+  **Related branches** opens read-only views of the delegating branch or
+  children of this branch. **Back to Dashboard** returns to that row.
+  Reports are read-only. They follow completed replies,
+  not partial streams or tool events. **Esc** inside the panel closes it.
+  On a pinned local or remote Agent, Dashboard uses only that pin's
+  visible history. There are no draft, model or disclosure controls.
+- **+ New** creates a [named dashboard](#named-dashboards) with its own
+  prompt, model preference and checklist layout for the current branch.
+- **How to update this dashboard → Draft an update request** is available
+  with an empty, idle private composer. Edit the example and send it as a
+  normal message. No model runs just because the dashboard is open.
+- **Summarize with a model…** opens a [separate branch summary](#branch-summaries).
+  It uses its own account, model and prompt, not the composer.
+- The **Activity** tab shows the current Agent’s work and up to 64 recent
+  turns / 128 recorded tools. **Problems** includes turns that completed
+  after a failed, interrupted or denied tool. Select a turn to inspect its
+  prompt or a recorded tool to focus that call in the conversation.
+  **Back to Activity** or **Esc** on the target returns to the filtered row.
+  **Dashboard** shows reported checklist progress. **Now** prioritizes
+  reconciliation, approvals and questions ahead of running tools. With tool
+  details enabled it names a single running tool and its execution site, or
+  counts simultaneous calls. Opening the conversation decides nothing.
+  The status button opens Activity in Explorer. On a pinned Agent this
+  shows only the pin’s read-only history. An unavailable pin never
+  redirects the jump to the writer.
+- In **Activity**, use **This Agent**, **With descendants** or **Entire
+  family** to scope [recorded delegations](#activity-and-session-metrics).
+  **Inspect** opens a read-only branch. **Back to Activity** or **Esc**
+  returns to the same family scope and branch without activating it.
+- Conversation follows new output until you scroll up. **Jump to latest**
+  resumes follow. The dashboard uses the same transcript and composer.
+- **Find in conversation** (magnifier, palette or **Ctrl/⌘+F**) searches
+  displayed text, including inline Markdown but not collapsed tool output.
+  **Enter** / **Shift+Enter** cycle forward / backward. **Esc** closes
+  Find and returns focus. The count shows **+** beyond 4,096 matches.
+  Conversation and pinned views keep independent searches. A live update
+  refreshes matches without jumping; changing the current branch clears
+  its query. Focus a diff to search code instead. Search text stays local.
+- **Files** and **Git** pair a navigator with a preview. Explorer can show
+  the same view, sharing its selection and filter, or a different one.
+- **Dashboard → Code review** arranges Conversation beside the selected Git
+  preview. Open it directly from that preview or **F1 → Dashboard · Code
+  review**. Use **Overview** to return to the report. On narrow screens,
+  choose one pane at a time. No separate Review tab or second draft.
+- With the owner's terminal grant, Code review also shows a local terminal
+  pane. **Open local terminals** in the tab bar or **F1 → $** opens a
+  closable grid of existing terminals. Neither view starts a shell.
+  **Start terminal** runs on the local owner, not a remote Files/Git target.
+- In a standalone local Linux owner view, **Files** starts on **All files**.
+  Pairing to an Agent doesn't grant this owner's file history. Once
+  work starts, **Touched** shows the last successful direct `ls`, `read`,
+  `edit` or `write` per path. A listing counts only the directory. Human
+  browsing, shell commands, batches and restored history are not tracked.
+  Observations stay in memory until the selection is replaced or reset,
+  or the owner exits.
+- **Changed** checks current text against observed edits, not Git HEAD.
+  Restoring the starting version removes the edit from Changed, not Touched.
+  **Edited · difference unavailable** means a version could not be verified.
+  **Other changes** includes unrelated Git paths and mixed or superseded
+  edits. A staged and unstaged path appears once here; **Git → Changes**
+  still has both entries. Refresh to check external edits. Filtering keeps
+  the document open; **Reveal in All files** returns to its location.
+- File previews and standalone files in that view share three perspectives:
+  - **Source** keeps the opened snapshot, Find and scroll position. Refresh
+    explicitly to reread it. The other views flag a newer or different file.
+  - **Changes** shows one successful edit at a time: exact old/new fragments
+    from its call, not a whole-file diff. Pick an earlier edit, toggle
+    whitespace, or use **Check Git** for the independent staged and unstaged
+    comparisons. A write without a replacement pair has no invented diff.
+  - **Activity** shows up to 32 successful direct calls per path, newest
+    first. **View edit** selects that call. A linked turn jumps to its exact
+    tool row in Conversation. Unmatched calls have no link.
+- **Machines** shows admitted capabilities, expiry and shortcuts to
+  open documents and read-only Agent tabs on each machine.
+  Browsing a target never redirects the Agent, authorizes a new
+  directory or starts a shell. Remote Agent discovery is a separate action.
+  The bottom bar identifies the Agent location, not the browsed checkout.
+  Numbered labels distinguish same-name targets. Only **@ Files** sends a
+  palette search to the selected remote folder.
+- In Explorer, ↑/↓ and Home/End move between rows. ←/→ collapse or expand
+  a folder or group; Enter activates the focused row.
+- Resize Explorer by dragging its divider or focusing it and using ←/→
+  (Home/End for minimum/maximum). The width is browser-local.
+  On narrow screens, open Explorer from the menu and dismiss it with Escape.
+  The conversation remains mounted.
 
 Sessions are a real searchable branch tree/list: each saved Session can expand to its durable branches/forks and selecting a branch changes the current view through the existing revision-checked API. Files is a lazy rooted tree/list with bounded server-side filename/path search; `.git`, build caches and dependency directories are hidden from the ordinary tree rather than overwhelming the explorer. Git exposes clean segmented Changes / Worktrees / Branches controls, foldable change groups, and a Tree/List switch; Changes Tree is a real collapsible path hierarchy inside each change group. Human worktree selection changes only the Git inspection context; it does not move the Agent, Files root, provider, tools or model context.
 
-Local single-user web still does **not** require pairing and may start with **zero configured models**. Settings exposes guided provider/model setup for **ChatGPT subscription**, **Ollama Cloud**, custom OpenAI-compatible **Chat Completions**, and custom OpenAI-compatible **Responses API**. The active Solid Settings surface also edits the canonical extension-owned `ui.status_lines` model (add/remove/reorder rows, above/below/fullscreen placement, row items) plus **theme** (`System` / `Light` / `Dark`), performance/TPS, TTFT, waterfall, thinking/tool visibility, TUI mode, padding and autocomplete. `System` is the default and follows `prefers-color-scheme` live; explicit Light/Dark overrides are persisted through the same `[ui]` configuration and reflected immediately without remounting the application. Ordinary profile saves persist only secret-free metadata/environment-variable references and make no provider request. ChatGPT subscription setup is the explicit exception because the user deliberately starts an OAuth login: it uses the supported Sign in with ChatGPT dynamic-registration + PKCE flow, stores tokens only in the local SecretStore, lists models only after authorization, and activates the selected model only after explicit confirmation.
+Local single-user web still does **not** require pairing and may start with **zero configured models**. Settings exposes guided provider/model setup for **ChatGPT subscription**, **Ollama Cloud**, custom OpenAI-compatible **Chat Completions**, and custom OpenAI-compatible **Responses API**. The active Solid Settings surface also edits the canonical extension-owned `ui.status_lines` model (add/remove/reorder rows, above/below/fullscreen placement, row items) plus **theme** (`System` / `Light` / `Dark`), performance/TPS, TTFT, waterfall, thinking/tool visibility, TUI mode, padding and autocomplete. `System` is the default and follows `prefers-color-scheme` live; explicit Light/Dark overrides are persisted through the same `[ui]` configuration and reflected immediately without remounting the application. Ordinary profile saves make no provider request. Keys entered directly go to the [local SecretStore](CLI.md#manage-connections); profile metadata contains only a reference. ChatGPT subscription setup is the explicit exception because the user deliberately starts an OAuth login: it uses the supported Sign in with ChatGPT dynamic-registration + PKCE flow, stores tokens only in the local SecretStore, lists models only after authorization, and activates the selected model only after explicit confirmation.
 
 The ChatGPT subscription route uses the dedicated Responses adapter; it is never routed through the Chat Completions adapter. Requests are stateless (`store:false`) and provider-private reasoning remains private. Opaque encrypted continuation items may be retained only inside the same in-flight provider tool loop and are not rendered or journaled. Changing endpoint/model never silently projects the old model-private context into the new endpoint.
 
@@ -353,7 +604,8 @@ Browser first paint is theme-safe and deliberately minimal. The HTML loads same-
 
 Each root HTML response receives a fresh OS-random 256-bit style nonce, shared only by that response's `aw-style-nonce` metadata and `style-src` policy. CodeMirror supplies it through `EditorView.cspNonce`; Shiki emits class rules into a nonced stylesheet using validated theme colors and supported font-style flags. Code text cannot supply arbitrary CSS. Responses remain `Cache-Control: no-store`; static assets and API responses receive no style nonce. `script-src 'self'` is unchanged, and this change adds no blanket inline-style or style-attribute permission. The existing explicit workspace-surfaces `style-src-attr 'unsafe-inline'` exception for calculated geometry remains scoped to that opt-in mode.
 
-The historical Phase-6 multi-group/terminal/site/context-flow browser modules and typed backend APIs remain in the tree as compatibility/reference surfaces while migration into the simpler Solid shell continues. They are **not** loaded by the current root page and must not be mistaken for a second active frontend architecture.
+The Solid shell uses the shared context request helpers. It does not mount
+the old multi-group shell or its full context-transfer wizard.
 
 
 ### Post-Phase59 CodeMirror file-visibility hardening
@@ -388,7 +640,83 @@ Files uses the explicit owner startup root, bounded read-only directory and UTF-
 
 Git has exclusive **Changes / Worktrees / Branches** subviews and **List / Tree** changed-file projection. The browser sends opaque inventory handles for open operations, not arbitrary Git commands, shell arguments or filesystem roots. Staged/unstaged records of the same path keep different identities. Worktree selection changes human Git scope and the initial directory of a newly created terminal only. It does not move the agent, its Files root, tools, provider or account.
 
-The web adapter is **read-only for Git** in this slice. The native Phase 5 whole-file index update commands remain available, but are not exposed through the new HTTP action schema. Branch opening compares an object; it does not checkout. No browser fetch/push/commit/checkout/worktree creation/deletion occurs.
+The web adapter is **read-only for Git** in this slice. The native Phase 5 whole-file index update commands remain available, but are not exposed through the new HTTP action schema. Branch Enter still compares; it does not check out a branch. No browser fetch/push/commit/checkout/worktree creation/deletion occurs.
+
+In the local owner's **Git → Branches**, **View files** opens the selected
+branch's commit in a new read-only tab. **Browse HEAD** also works on detached
+HEAD. Choose a recent ancestor or enter a full commit ID from that history
+to open another tab. **Refresh** checks the ref without replacing the pinned
+tree; **View latest** opens a new one. These tabs have their own file list
+and Find. No Ask, Start here, terminal target or Agent context. Closing the
+tab or replacing the Workspace source discards the view.
+
+**Find files** searches regular files across the entire pinned tree, even
+when you're inside a folder. Enter part of a filename or relative path.
+Matching ignores case and treats characters like `*` literally. Use
+**Previous** and **Next** for more results. Select a path to read it in
+this tab; **Clear** restores the folder listing without closing the file.
+This search never reads the working copy or searches file contents.
+
+**Branch history** lists commits through this tab’s pin, 40 per page.
+Use **Older** and **Newer** to browse without moving the pin. **Search**
+looks through the whole pinned history for literal text in commit subjects
+and bodies, or a commit ID (at least seven leading hex digits). **Clear**
+returns to the latest page at the pin.
+
+Select a row for its **Overview**, or choose **From** and **To** across
+pages or searches and select **Compare files**. **To** starts at the pin.
+Returning from a diff keeps the search, page and selections. **Back to
+files** closes history and restores the file browser.
+
+**Commit overview** shows the pinned commit. Use **All changed files** in
+a historical change to inspect that commit instead. **Commit details** shows
+the recorded author and committer, timestamps with their original offsets,
+and full message. Identities are commit text, not verified accounts. Messages
+over 512 KiB or not UTF-8 text are unavailable. Collapse the details for
+more room to review files.
+
+**Browse this commit** opens the full repository tree at the displayed
+commit in a new read-only tab. The original tab keeps its overview,
+selected diff and history. This action is not shown for two-revision comparisons.
+
+Select a path to open its first-parent diff, even for deleted files. Moves
+appear as a deletion and an addition. **Previous** and **Next** page through
+100 paths at a time. Unsupported paths, symlinks and submodules have no text
+diff. **Back to files** or **Back to change** restores the previous view.
+
+**Compare revisions** compares two entire trees without selecting a file.
+Choose **From** and **To** from recent commits or open tabs in this checkout.
+**Other commit…** accepts a full commit ID from the original tip's history.
+**Swap revisions** reverses the direction. **Compare files** lists the net
+changes, not every intermediate edit or just changes since a common ancestor.
+Open a path for its diff. **Back to revisions** keeps the selection; **Cancel**
+returns to the pinned file browser.
+
+**History** loads changes to the open file through the displayed commit on
+demand. **Older** and **Newer** page through that exact path, without following
+renames. Select **Compare** on an earlier version to compare it with the open
+file. A deletion is marked absent.
+
+**Show changes** compares the selected commit with its actual parent, not
+the preceding row. Merges use the first parent; a root starts from an empty
+tree. The diff distinguishes an empty file from no file and shows executable
+bit changes. **Back to history** restores the page and selected action. The
+open file stays pinned.
+
+**Compare commits** keeps the displayed file as the first side. Choose a
+recent commit, enter a full ID reachable from the original tip, or select a
+snapshot already open on the same checkout (including another branch).
+**Swap sides** reverses the diff without reading again. Both sides stay
+at the selected commits. An absent path is not an empty file; there is no
+rename guessing, Files read or checkout. Git-only scopes also support this.
+
+**Working copy** reads the same relative path through Files
+only when the pinned commit belongs to the granted launch scope. The two
+read-only panes show the commit and a captured working file, not the index.
+**Refresh working copy** reads that side again without moving the pin.
+**Source** returns to the commit and drops the working copy. Missing,
+unreadable and binary files are unavailable, not empty. Git-only worktrees
+cannot borrow the launch folder's Files access.
 
 A diff is a cached exact review snapshot, not a live working-file promise. The current Solid CodeMirror surface displays it read-only. The retained historical workspace module and API provide row comments that append labelled feedback to the **unsent** composer, with conversation-target checks and cross-root feedback blocked. The user submits explicitly. Review caches cap at eight; inventories and source bytes retain the Git SDK's bounds. Expired handles require refresh and inspection.
 
@@ -422,20 +750,38 @@ This is a configured external Website surface, **not a development preview proxy
 
 ## Activity and session metrics
 
-Activity Log is a bounded projection of recent authorized turns/tool records, not a full durable audit tail. Filter and pause-follow change only the view. Session Metrics displays observed completed/failed/cancelled turns, active run count and observed invocation count from the **current displayed ancestry**. It is not a global unique billing ledger, cost estimate, infrastructure metric feed or synthetic progress percentage.
+Family scope uses the authorized session catalog. **With descendants** starts
+at the current branch. **Entire family** follows the visible delegation chain
+up to its root and includes siblings. Other forks of the current Agent and
+its ancestors are not delegation edges. Multiple branches of a delegated
+child are separate inspection targets, not separate Agents. **Refresh
+family** rereads metadata, not transcripts. Only already open, authorized
+local pins contribute report progress. A recorded state is not proof of
+live work, a process exit or a parent waiting on its child.
+
+The turn history and **Problems** filter stay with one Agent, regardless
+of family scope. Activity filters the bounded history above, not the whole
+Session. With tool calls visible, the current Agent also shows its latest
+16 pending tools.
+Read-only tabs list turn numbers and outcomes without duplicating prompts
+or tool details in the sidebar. Activity does not fetch tool output, estimate
+progress, or infer who changed a file. The older Activity Log and Session
+Metrics modules are not a global audit trail or billing ledger.
 
 Selecting these views performs no model call. External telemetry datasource adapters, chart dashboards, autonomous pipelines and metrics alerts are not part of this phase.
 
 ## Keyboard, accessibility and account continuity
 
-The Solid root does not globally hijack browser Cmd/Ctrl shortcuts. In the composer, Enter submits and Shift+Enter inserts a newline; IME composition is not treated as submit. Explorer controls are ordinary accessible buttons/selects and the mobile layout uses a drawer. Advanced embedded-terminal keyboard ownership rules remain those of the retained typed terminal surface when that surface is used; the Solid root does not invent a second terminal protocol.
+**F1**, **Ctrl/Cmd+K** or **Ctrl/Cmd+Shift+P** opens Commands. **F2** toggles Minimal. Left/Right and Home/End move between document tabs. In the composer, Enter submits and Shift+Enter inserts a newline; IME composition is not treated as submit. Explorer controls are ordinary accessible buttons/selects and the mobile layout uses a drawer. Advanced embedded-terminal keyboard ownership rules remain those of the retained typed terminal surface when that surface is used; the Solid root does not invent a second terminal protocol.
 
 The same submitter account selection and SDK journal are retained. There is no browser provider-token cache, secret-upload field, localStorage vault, or client-selected actor/payer authority. The only browser-triggered provider login is the explicit local-single-user Sign in with ChatGPT flow; OAuth access/refresh/ID tokens stay in the host SecretStore and only secret-free setup status/model metadata reaches the page. Shared layout/text/website/PTY authority is not inferred from having the same visible conversation. [Credential contract](CREDENTIAL-PLACEMENT.md).
 
 ## Validation
 
 Run the shared product gate in [Build status](BUILD-STATUS.md), plus the
-production Solid build when changing browser source. The six Node suites cover
+production Solid build when changing browser source (`scripts/bootstrap.sh`,
+`npm --prefix web run build` with Vite 8, then rebuild `aw` for embedded
+assets). Run `node --test tests/web*.test.mjs` for the browser suites covering
 pure state, lifetime and rendering rules. Rust HTTP tests exercise the actual
 owner against SQLite State, including transport boundaries, exact authority,
 privacy, revocation and no execution effects. Real-browser acceptance must use
@@ -448,14 +794,63 @@ remain separate gates. [SDK](SURFACES.md) · [Web protocol](WEB-PROTOCOL.md).
 
 ## Phase 7 shared owner note
 
-The same packaged browser workspace can also be launched through the explicit shared-owner/server modes described by the local-owner protocol. Their peer-validated native clients share one Agent/current execution view rather than creating a second SQLite owner. Those shared/paired modes retain their own authentication semantics; the separate ordinary local-single-user `aw web` path uses `LocalWeb` no-pair loopback authority as described above. Provider secret values remain outside browser storage/config.
+The same packaged browser workspace can also be launched through the explicit shared-owner/server modes described by the local-owner protocol. Their peer-validated native clients share one Agent/current execution view rather than creating a second SQLite owner. Those shared/paired modes retain their own authentication semantics; the separate ordinary local-single-user `aw web` path uses unpaired `LocalWeb` authority as described above. Provider secret values remain outside browser storage/config.
 
 Browser logout revokes its access and terminates its browser surface host, but leaves the shared agent/native listener running. Closing a view does not shut down the owner. There is no shared draft or independent per-tab agent introduced by a second presentation. Existing website/terminal/surface trust limits remain.
 
 [Local owner contract](LOCAL-OWNER.md) · [Local protocol](LOCAL-PROTOCOL.md).
 
-## Phase 10 context wizard and revoke-aware display
+## Named dashboards
 
-The ordinary conversation adds a lazy **Context flow** action, also usable when its mounted conversation surface appears in any workspace group. It selects source sessions/branches and a compatible owned destination, prepares exact evidence, chooses a permitted summarizer account or manual candidate, previews/edits, applies one of five modes, and recovers exact operation/application receipts. Source sharing is an explicit owner action to a known participant with an account-ID disclosure list.
+- On a saved private branch, open **Dashboard → Overview → + New**. Name
+  the view, choose **List** or **Board**, and edit one prompt for the summary
+  and checklist. Choose a summary account/model now or at review. **Save
+  dashboard** stores these settings in this tab only. It sends nothing.
+- Switch between **Default** and named views in the dashboard picker.
+  **Edit** changes a view; **Remove…** asks for confirmation. A view with a
+  tracked request or result must first be cleared through its summary dialog.
+- **How to update this dashboard → Draft dashboard prompt** puts the prompt
+  into an empty private composer for you to edit and send. This uses the
+  conversation's model. A completed Agent report is shared across views.
+- Alternatively, use **Summarize with a model…** for a separately reviewed
+  call. Changes during review apply only to that request. Each view keeps
+  its own request or result for the current branch revision. Switching views
+  never generates or retries a summary. Activity remains the factual record.
+- Up to six named dashboards per branch and 32 per tab. Settings follow the
+  branch across turns and Resume while it remains in the authorized catalog.
+  Reload, loss of access or owner change clears them. Read-only pins never
+  inherit a dashboard prompt, model selection or separate result.
 
-The feature starts no provider on open/hover/selection. A candidate edit must be saved as a new artifact before apply. Stale targets preserve the candidate. Permission revocation clears protected conversation, candidate/picker and mounted cached views; explicit New private session uses only minimal authorized recovery metadata. This does not retroactively erase prior downloads or prove a hostile client cooperates. Actual packaged JS was exercised with fake transport; Rust service and policy assurance require the host harness. [Implementation details](CONTEXT-FLOW-IMPLEMENTATION.md).
+## Branch summaries
+
+1. On an idle, owned, saved branch with conversation history, open
+   **Dashboard → Summarize with a model…**. Not available on imported
+   branches, shared drafts or while reconciliation is required.
+2. Choose a permitted account/model and edit the prompt (4096 UTF-8 bytes).
+   The owner supplies fixed evidence-handling instructions. Use the
+   [report format](WORKSPACE.md#agent-progress) for a checklist; other
+   output displays as plain text.
+3. **Review evidence** saves an immutable plan with the owner. Inspect
+   the branch revision, prompt, evidence (including tool records), digest,
+   inference executor and payer. This uses the branch's current context
+   projection, not earlier pre-checkpoint history or the unsent draft.
+4. **Send evidence & generate** authorizes one potentially billable call.
+   No tools, chat turn, automatic retry, attachment or checkpoint. Device
+   accounts may also require local approval of the displayed digest.
+5. **View on dashboard** shows the result for this branch revision.
+   **Show Agent report** switches back to the latest qualifying reply.
+   **Remove from dashboard** clears the local preview, not the owner's
+   saved result.
+
+Keep the request ID. Closing the dialog stops status checks, not generation.
+**Check summary status** inspects the original request. After reloading,
+use **Look up a previous summary** with the ID on the same branch revision.
+Cancellation is a request, not proof of zero usage. Inspect an uncertain
+outcome before authorizing another call.
+
+Changing branches or advancing the branch clears the separate preview.
+On denied history, **Check access** refreshes without generation.
+**New private Agent** confirms an explicit reset using only the owner's
+recovery revision. This does not undo prior disclosures or settle effects.
+See [context operations](CONTEXT-FLOW-IMPLEMENTATION.md) for the underlying
+owner commands; multi-source transfer and application aren't dashboard actions.

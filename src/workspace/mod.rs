@@ -12,6 +12,8 @@ mod palette;
 mod persistence;
 #[cfg(all(feature = "net", feature = "surfaces"))]
 mod remote;
+#[cfg(all(feature = "net", feature = "surfaces"))]
+pub(crate) use remote::Routes as RemoteRoutes;
 mod session_nav;
 mod syntax;
 mod tab_strip;
@@ -38,7 +40,12 @@ pub(super) struct Returned {
     pub configure_provider: bool,
 }
 
-pub(super) fn run(mut host: Host, initial: Option<String>, draft: String) -> Result<Returned> {
+pub(super) fn run(
+    mut host: Host,
+    initial: Option<String>,
+    draft: String,
+    view: crate::tui::commands::WorkspaceView,
+) -> Result<Returned> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error::Config(
             "aw workspace open requires a real terminal; use --output-print for redirected output"
@@ -69,14 +76,9 @@ pub(super) fn run(mut host: Host, initial: Option<String>, draft: String) -> Res
         .workspace_terminals
         .get_or_insert_with(terminals::Pool::new)
         .clone();
-    let shell = host
-        .tools
-        .bash
-        .clone()
-        .or_else(|| std::env::var_os("AW_BASH").map(std::path::PathBuf::from))
-        .or_else(|| option_env!("AW_DEFAULT_BASH").map(std::path::PathBuf::from))
-        .unwrap_or_else(|| std::path::PathBuf::from("/bin/bash"));
+    let execution = terminals::Execution::capture(&host)?;
     let ui_config = host.ui.clone();
+    let watch = host.file_config.workspace_watch.clone();
     #[cfg(all(feature = "net", feature = "surfaces"))]
     let remote_catalog = host
         .workspace_remote_router
@@ -97,32 +99,38 @@ pub(super) fn run(mut host: Host, initial: Option<String>, draft: String) -> Res
         git_contexts,
     )
     .map(|mut ui| {
-        ui.attach_terminals(terminals, shell);
+        ui.center.watch = watch;
+        ui.attach_terminals(terminals, execution);
         #[cfg(all(feature = "net", feature = "surfaces"))]
         {
             ui.remote_catalog = remote_catalog;
         }
+        ui.show_view(view);
         if should_load_layout {
             ui.schedule_initial_layout_load();
         }
         ui
     });
     let result = (|| -> Result<(ui::Ui, ui::Exit)> {
-        let mut ui = ui?;
+        let ui = ui?;
         let _session = TerminalSession::enter(Surface::Alternate { mouse: true })?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        // Draw immediately into the fresh alternate-screen buffer. Avoid an
-        // extra physical clear/flicker cycle between primary-screen Agent modes and the
-        // first complete fullscreen frame.
-        terminal.draw(|frame| ui.draw(frame))?;
-        ui.schedule_visible_background_work();
-        runtime()?.block_on(ui::event_loop(
+        let result = runtime()?.block_on(ui::event_loop(
             ui,
             &mut terminal,
             &worker,
             &mut browser,
             initial,
-        ))
+        ))?;
+        #[cfg(unix)]
+        if result.1 != ui::Exit::Quit {
+            // Dropping EventStream wakes crossterm's edge-triggered poller.
+            // Service that wake before the next presenter paints: a simultaneous
+            // stdin edge can otherwise be missed until another key arrives.
+            // poll leaves any queued input for the next reader.
+            crossterm::event::poll(std::time::Duration::ZERO)?;
+        }
+        Ok(result)
     })();
     // Above scope has restored the physical terminal. Await cooperative owner
     // settlement outside the UI runtime, on both success and error paths.

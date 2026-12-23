@@ -15,8 +15,44 @@ impl Ui {
         if git {
             self.reconcile_git_views();
         }
-        self.expire_remote_agents() || git || !files.is_empty()
+        self.expire_remote_agents() || git || !files.is_empty() || self.center.machine_refresh_due()
     }
+    // Propose the existing live binding only. Neither a human root nor a
+    // branch comparison is authority to move the Agent.
+    pub(super) fn can_start_here(&self, pane: Id) -> bool {
+        let s = &self.snapshot;
+        if !s.before_first_turn()
+            || s.state_pending
+            || s.fatal
+            || s.working_directory != self.file_scopes.launch_root()
+            || s.execution_site != "local"
+            || s.agent_root.as_deref() != Some(self.file_scopes.launch_root())
+        {
+            return false;
+        }
+        match self.layout.panes.get(&pane) {
+            Some(Pane::Navigator {
+                kind: Navigator::Files,
+            }) => {
+                self.layout.files_scope_for(pane) == Some(&ScopeId::launch())
+                    && self.file_scopes.label(&ScopeId::launch()) == s.agent_root.as_deref()
+            }
+            Some(Pane::Navigator {
+                kind: Navigator::Git,
+            }) => {
+                self.git.panes.get(&pane).is_some_and(|nav| {
+                    nav.mode == git::Mode::Changes
+                        && nav.repo.as_ref().map(|repo| repo.root()) == s.agent_root.as_deref()
+                }) && self
+                    .layout
+                    .git_context_for(pane)
+                    .and_then(|id| self.git.contexts.label(id))
+                    == s.agent_root.as_deref()
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn current_file_scope(&self) -> ScopeId {
         self.layout
             .active(self.layout.focused)
@@ -44,7 +80,7 @@ impl Ui {
                     );
                 }
                 if let Some(label) = self.file_scopes.remote_label(scope_id) {
-                    return aw_workspace::editor::display(label);
+                    return aw_workspace::editor::display(&label);
                 }
             }
             return "Remote Files unavailable".into();
@@ -284,20 +320,11 @@ impl Ui {
             find.matches.clear();
             find.choosing = false;
         }
-        self.selectable_views.remove(&tab);
-        self.saved_selections.remove(&tab);
-        if self
-            .text_selection
-            .as_ref()
-            .is_some_and(|selection| selection.tab == tab)
-        {
-            self.text_selection = None;
-            self.selection_dragging = false;
-            self.selection_moved = false;
-        }
+        self.discard_selection(tab);
     }
 
     pub(super) fn reset_file_lifetime(&mut self) {
+        self.document_return = None;
         self.invalidate_file_work();
         let tabs = self
             .layout
@@ -485,7 +512,7 @@ impl Ui {
             }
             self.find_generation.remove(&tab);
             self.rendered.remove(&tab);
-            self.find.remove(&tab);
+            self.forget_find(tab);
             self.discard_file_derived(tab);
         }
         if &self.palette_file_scope == scope {
@@ -651,6 +678,15 @@ mod tests {
             .collect()
     }
 
+    fn header(ui: &mut Ui, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        let row = u16::from(height >= 22);
+        (0..width)
+            .map(|x| terminal.backend().buffer()[(x, row)].symbol())
+            .collect()
+    }
+
     fn pump(ui: &mut Ui, browser: &mut Browser, mut ready: impl FnMut(&Ui) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -734,8 +770,29 @@ mod tests {
         });
         assert!(ui.files[&a].contains("ALPHA") && !ui.files[&a].contains("BETA"));
         assert!(ui.files[&b].contains("BETA") && !ui.files[&b].contains("ALPHA"));
+        let location = header(&mut ui, 54, 16);
+        assert!(
+            location.contains("View local")
+                && location.contains("Betaλ")
+                && location.contains("Agent local")
+                && location.contains("Alpha雪"),
+            "{location}"
+        );
+        ui.snapshot.execution_site = "builder".into();
+        let location = header(&mut ui, 120, 30);
+        assert!(
+            location.contains("Agent tools: builder") && !location.contains("Alpha雪"),
+            "{location}"
+        );
+        ui.snapshot.execution_site = "local".into();
         let frame = draw(&mut ui);
-        assert!(frame.contains("Alpha雪") && frame.contains("Betaλ"));
+        assert!(
+            frame.contains("lib.rs · Alpha雪") && frame.contains("lib.rs · Betaλ"),
+            "{frame}"
+        );
+        let windows = ui.palette_items("!Betaλ");
+        assert!(windows.iter().any(|item| item.label == "lib.rs · Betaλ" &&
+            matches!(item.target, PaletteTarget::Window { group, tab } if group == group_b && tab == tab_b)));
         ui.scroll.get_mut(&tab_a).unwrap().scroll(17);
         assert_ne!(ui.scroll[&tab_a].offset(), ui.scroll[&tab_b].offset());
         ui.update_find(tab_a, "ALPHA row 70".into(), false);
@@ -772,6 +829,37 @@ mod tests {
         });
         assert_eq!(ui.layout.tabs[&tab_a].target, a.target());
         assert_eq!(ui.find[&tab_a].query, "ALPHA row 70");
+        ui.explorer_placement = ExplorerPlacement::Hidden;
+        ui.nav.entry((nav_a, Navigator::Files)).or_default().filter = "other".into();
+        ui.nav.entry((nav_b, Navigator::Files)).or_default().filter = "beta".into();
+        let choices = ui.palette_items(">reveal");
+        assert_eq!(choices[0].label, "Reveal in Files");
+        assert!(!choices.iter().any(|item| item.label == "Reveal in Git"));
+        ui.reveal_document(&browser, "files-reveal").unwrap();
+        assert_eq!(ui.layout.focused, nav_a);
+        assert_ne!(ui.explorer_placement, ExplorerPlacement::Hidden);
+        pump(&mut ui, &mut browser, |ui| {
+            ui.nav[&(nav_a, Navigator::Files)].pending.is_none()
+        });
+        let state = &ui.nav[&(nav_a, Navigator::Files)];
+        assert!(state.filter.is_empty());
+        assert!(
+            matches!(&Ui::file_rows(state)[state.selected].item, NavigatorItem::File(entry) if entry.path == a.path)
+        );
+        assert_eq!(ui.nav[&(nav_b, Navigator::Files)].filter, "beta");
+        assert_eq!(ui.return_document(), Some((split, tab_a)));
+        assert_eq!(
+            ui.palette_items(">back to document")[0].label,
+            "Back to Document"
+        );
+        let before = ui.scroll[&tab_a].offset();
+        assert!(draw(&mut ui).contains("Back to document"));
+        ui.activate_control(Control::BackDocument);
+        assert_eq!(ui.layout.focused, split);
+        assert_eq!(ui.explorer_placement, ExplorerPlacement::Hidden);
+        assert_eq!(ui.layout.active(split).unwrap().id, tab_a);
+        assert_eq!(ui.scroll[&tab_a].offset(), before);
+        assert_eq!(ui.find[&tab_a].query, "ALPHA row 70");
         ui.apply(Action::Focus(nav_b));
         ui.open_file_preview_key(b.clone());
         assert_eq!(ui.layout.focused, nav_b);
@@ -797,32 +885,54 @@ mod tests {
     }
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
-    #[test]
-    fn remote_files_selection_and_denial_preserve_local_agent_and_preview() {
+    fn remote_routes(denied: Arc<AtomicBool>) -> Arc<crate::workspace::RemoteRoutes> {
         use aw_surfaces::{
             Command, RemoteWorkspaceTargetDescriptor, RemoteWorkspaceTargetError,
             RemoteWorkspaceTargetErrorCode, RemoteWorkspaceTargetRouter, ViewRequest,
         };
         use serde_json::{json, Value};
 
-        #[derive(Default)]
-        struct Route(AtomicBool);
+        struct Route(Arc<AtomicBool>);
         impl RemoteWorkspaceTargetRouter for Route {
             fn descriptors(&self) -> Vec<RemoteWorkspaceTargetDescriptor> {
-                vec![RemoteWorkspaceTargetDescriptor {
+                let files = RemoteWorkspaceTargetDescriptor {
                     id: "rwt_fixture".into(),
-                    kind: "remote".into(),
+                    kind: "machine".into(),
                     label: "Remote fixture".into(),
                     files: true,
                     git: false,
                     agents: false,
                     expires_at: i64::MAX,
-                }]
+                };
+                vec![
+                    files.clone(),
+                    RemoteWorkspaceTargetDescriptor {
+                        id: "rwt_other".into(),
+                        files: false,
+                        git: true,
+                        agents: true,
+                        ..files.clone()
+                    },
+                    RemoteWorkspaceTargetDescriptor {
+                        id: "rwt_expired".into(),
+                        label: "Old target".into(),
+                        expires_at: 0,
+                        ..files
+                    },
+                ]
             }
             fn capabilities(
                 &self,
                 target: &str,
             ) -> std::result::Result<Value, RemoteWorkspaceTargetError> {
+                if target == "rwt_other" {
+                    return Err(RemoteWorkspaceTargetError {
+                        code: RemoteWorkspaceTargetErrorCode::Unavailable,
+                        message: "internal routing text",
+                        source_id: None,
+                        scope_id: None,
+                    });
+                }
                 assert_eq!(target, "rwt_fixture");
                 Ok(
                     json!({"source_id":"source","view_root":{"id":"scope","label":"Remote root"},
@@ -834,7 +944,6 @@ mod tests {
                 target: &str,
                 command: Command,
             ) -> std::result::Result<Value, RemoteWorkspaceTargetError> {
-                assert_eq!(target, "rwt_fixture");
                 let Command::View {
                     source_id,
                     scope_id,
@@ -845,6 +954,24 @@ mod tests {
                 };
                 assert_eq!(source_id, "source");
                 assert_eq!(scope_id, "scope");
+                if target == "rwt_other" {
+                    let ViewRequest::Agent {
+                        store_id,
+                        session_id,
+                        branch_id,
+                    } = request
+                    else {
+                        panic!("expected an exact Agent request");
+                    };
+                    return Ok(
+                        json!({"source_id":source_id, "scope_id":scope_id, "result":{
+                            "kind":"agent","store_id":store_id,"session_id":session_id,"branch_id":branch_id,
+                            "title":"Build report","branch_name":"Feature","head":"commit","revision":1,
+                            "turns":[],"omitted_turns":0,"needs_inspection":false,"read_only":true
+                        }}),
+                    );
+                }
+                assert_eq!(target, "rwt_fixture");
                 if self.0.load(Ordering::Acquire) {
                     return Err(RemoteWorkspaceTargetError {
                         code: RemoteWorkspaceTargetErrorCode::Denied,
@@ -870,10 +997,92 @@ mod tests {
             }
         }
 
+        Arc::new(crate::workspace::RemoteRoutes::new(Arc::new(Route(denied))))
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    #[test]
+    fn machines_return_to_the_exact_read_only_agent_without_discovery() {
         let roots = Roots::new();
         let (mut ui, mut browser) = fixture(&roots);
-        let route = Arc::new(Route::default());
-        ui.remote_catalog = Some(crate::workspace::remote::Catalog::new(route.clone()));
+        ui.remote_catalog = Some(crate::workspace::remote::Catalog::new(remote_routes(
+            Arc::default(),
+        )));
+        let agent = Target::AgentView {
+            store_id: "store".into(),
+            session_id: "session".into(),
+            branch_id: "feature".into(),
+            remote: Some(aw_workspace::RemoteAgentSource {
+                target_id: "rwt_other".into(),
+                source_id: "source".into(),
+                scope_id: "scope".into(),
+            }),
+        };
+        ui.open(agent.clone());
+        let group = ui.layout.focused;
+        let tab = ui.layout.active(group).unwrap().id;
+        draw(&mut ui);
+        ui.schedule_agent_views();
+        pump(&mut ui, &mut browser, |ui| ui.agent_view_fresh(tab));
+        let generation = ui.agent_view_generation;
+        ui.open(Target::Help);
+        ui.show_center(center::Page::Machines);
+        draw(&mut ui);
+        ui.center.move_by(1);
+        ui.center.cycle_view(false);
+        assert!(!draw(&mut ui).contains("Enter Return"));
+        ui.center.move_by(1);
+        ui.center.cycle_view(false);
+        let selected = draw(&mut ui);
+        assert!(selected.contains("Build report") && selected.contains("Enter Return"));
+        ui.open_machine_view(&browser);
+        assert!(!ui.center.is_open());
+        assert_eq!(ui.layout.focused, group);
+        assert_eq!(ui.layout.active(group).unwrap().id, tab);
+        assert_eq!(ui.layout.tabs[&tab].target, agent);
+        let location = header(&mut ui, 120, 30);
+        assert!(
+            location.contains("Remote view: #2 · Remote fixture")
+                && location.contains("Agent tools: local"),
+            "{location}"
+        );
+        assert!(!location.contains("feature") && !location.contains("rwt_other"));
+        assert!(ui.remote_agent_pending.is_none());
+        assert_eq!(ui.agent_view_generation, generation);
+
+        // Discovery on the same-name second machine is unavailable. It
+        // must not substitute the first reader, the open pin or local rows.
+        let draft = ui.draft.clone();
+        let layout = ui.layout.clone();
+        ui.show_center(center::Page::Machines);
+        draw(&mut ui);
+        ui.center.move_by(2);
+        ui.center.cycle_view(true);
+        draw(&mut ui);
+        ui.open_machine_view(&browser);
+        pump(&mut ui, &mut browser, |ui| {
+            ui.remote_agent_pending.is_none()
+        });
+        let screen = draw(&mut ui);
+        assert!(
+            screen.contains("#2 · Remote fixture") && screen.contains("Listing unavailable"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Build report") && !screen.contains("internal routing text"));
+        assert!(ui.remote_agent_listing().is_none());
+        assert_eq!(ui.layout, layout);
+        assert_eq!(ui.draft, draft);
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    #[test]
+    fn remote_files_selection_and_denial_preserve_local_agent_and_preview() {
+        use crate::workspace::remote::{Catalog, Family, Outcome};
+        let roots = Roots::new();
+        let (mut ui, mut browser) = fixture(&roots);
+        let denied = Arc::new(AtomicBool::new(false));
+        let routes = remote_routes(denied.clone());
+        ui.remote_catalog = Some(Catalog::new(routes.clone()));
         let draft = (ui.draft.text().to_owned(), ui.draft.cursor());
         let agent = (
             ui.snapshot.agent_root.clone(),
@@ -885,24 +1094,201 @@ mod tests {
         let local = FileKey::new(ScopeId::launch(), "src/lib.rs".into());
         ui.read_file(&browser, local.path.clone());
         pump(&mut ui, &mut browser, |ui| ui.files.contains_key(&local));
-        assert!(ui.authorize_remote_files(&browser, "rwt_fixture"));
+        ui.show_center(center::Page::Machines);
+        let screen = draw(&mut ui);
+        assert_eq!(screen.matches("Remote fixture").count(), 2);
+        assert!(screen.contains("#1 · Remote fixture") && screen.contains("#2 · Remote fixture"));
+        assert!(screen.contains("Grant expired"));
+        let commands = ui
+            .remote_surfaces()
+            .map(|(_, _, cmd)| cmd)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            commands,
+            [
+                "files-remote rwt_fixture",
+                "git-remote rwt_other",
+                "agent-remote rwt_other"
+            ]
+        );
+        let ticket = ui.ticket;
+        ui.center.move_by(3);
+        assert!(draw(&mut ui).contains("Reopen with a new grant"));
+        ui.open_machine_view(&browser);
+        assert!(ui.center.is_open() && ui.ticket == ticket);
+        ui.center.move_by(-2);
+        let details = draw(&mut ui);
+        assert!(
+            details.contains("Not checked")
+                && details.contains("Not granted")
+                && details.contains("left")
+        );
+        ui.center.cycle_view(true); // Files only, never another same-named grant.
+        ui.open_machine_view(&browser);
+        assert!(!ui.center.is_open());
         let reply = next_reply(ui.ticket, &mut ui, &mut browser);
         ui.response(reply);
         let nav = ui.layout.focused;
         let scope = ui.current_file_scope();
         assert!(super::super::super::files::remote_scope(&scope));
+        ui.open_palette();
+        ui.sync_palette_file_search(&browser, "local session title");
+        assert!(ui.palette_file_query.is_empty() && ui.palette_file_pending.is_none());
+        ui.close_palette();
         let remote = FileKey::new(scope.clone(), local.path.clone());
         ui.read_file(&browser, remote.path.clone());
-        pump(&mut ui, &mut browser, |ui| ui.files.contains_key(&remote));
+        pump(&mut ui, &mut browser, |ui| {
+            ui.files.contains_key(&remote)
+                && ui
+                    .nav
+                    .get(&(nav, Navigator::Files))
+                    .is_some_and(|n| n.loaded)
+        });
         assert_eq!(ui.files[&remote], "REMOTE ONLY");
         assert!(ui.files[&local].contains("ALPHA"));
         assert!(!ui.authorize_files(&browser, roots.a.to_str().unwrap(), true));
 
-        route.0.store(true, Ordering::Release);
+        let catalog = ui.remote_catalog.as_ref().unwrap();
+        assert_eq!(
+            catalog
+                .latest(&catalog.targets()[0], Family::Files)
+                .unwrap()
+                .outcome,
+            Outcome::Read
+        );
+        let error = catalog
+            .select("rwt_other", Family::Agents)
+            .unwrap()
+            .open()
+            .err()
+            .unwrap();
+        assert!(error.contains("#2 · Remote fixture · Agents: Unavailable"));
+        assert!(!error.contains("internal routing text"));
+
+        // An inactive preview and its navigator are independent return targets.
+        let group = ui.group();
+        let tab = ui.layout.active(group).unwrap().id;
+        let names = ui.tab_labels();
+        assert_eq!(
+            names[&tab].text(48),
+            "lib.rs · #1 · Remote fixture/Remote root"
+        );
+        let local_tab = ui
+            .layout
+            .tabs
+            .values()
+            .find(|t| t.target == local.target())
+            .unwrap();
+        assert_eq!(names[&local_tab.id].text(48), "lib.rs · local/Alpha雪");
+        assert_ne!(names[&tab].text(14), names[&local_tab.id].text(14));
+        assert!(ui.palette_items("!Remote root").iter().any(|item| {
+            matches!(item.target, PaletteTarget::Window { tab: id, .. } if id == tab)
+                && item.description.contains("#1 · Remote fixture/Remote root")
+        }));
+        ui.apply(Action::Focus(group));
+        ui.reveal_document(&browser, "files-reveal").unwrap();
+        assert_eq!(ui.layout.focused, nav);
+        let state = &ui.nav[&(nav, Navigator::Files)];
+        assert!(
+            matches!(&Ui::file_rows(state)[state.selected].item, NavigatorItem::File(entry) if entry.path == remote.path)
+        );
+        ui.nav.get_mut(&(nav, Navigator::Files)).unwrap().filter = "lib".into();
+        ui.open(Target::Help);
+        let layout = ui.layout.tabs.clone();
+        let ticket = ui.ticket;
+        ui.show_center(center::Page::Machines);
+        draw(&mut ui);
+        ui.center.move_by(1);
+        ui.center.cycle_view(false);
+        let selected = draw(&mut ui);
+        assert!(selected.contains("src/lib.rs") && selected.contains("2 open"));
+        assert!(selected.contains(&format!("↩ File {tab} · lib.rs")));
+        ui.open_machine_view(&browser);
+        assert!(!ui.center.is_open());
+        assert_eq!(ui.layout.focused, group);
+        assert_eq!(ui.layout.active(group).unwrap().id, tab);
+        let location = header(&mut ui, 120, 30);
+        assert!(
+            location.contains("Remote view: #1 · Remote fixture · Remote root")
+                && location.contains("Agent tools: local")
+                && location.contains("Alpha雪"),
+            "{location}"
+        );
+        let compact = header(&mut ui, 54, 16);
+        assert!(
+            compact.contains("View #1")
+                && compact.contains("Remote ro")
+                && compact.contains("Agent local")
+                && compact.contains("Alpha雪"),
+            "{compact}"
+        );
+        assert!(ui
+            .hit_regions
+            .iter()
+            .any(|r| matches!(r.hit, Hit::Control(Control::MachineLocation))));
+        ui.activate_control(Control::MachineLocation);
+        assert!(draw(&mut ui).contains("src/lib.rs"));
+        ui.center.cycle_view(false);
+        assert!(draw(&mut ui).contains("↩ Folder"));
+        ui.open_machine_view(&browser);
+        ui.visible_files(&browser);
+        assert_eq!(ui.layout.focused, nav);
+        assert_eq!(ui.nav[&(nav, Navigator::Files)].filter, "lib");
+        assert_eq!(ui.layout.tabs, layout);
+        assert_eq!(ui.ticket, ticket);
+
+        // Retained readers report into the next presentation, not the old UI.
+        ui.remote_catalog = Some(Catalog::new(routes));
+        ui.apply(Action::Focus(group));
+        ui.reveal_document(&browser, "files-reveal").unwrap();
+        ui.show_center(center::Page::Machines);
+        draw(&mut ui);
+        ui.center.move_by(1);
+        ui.center.cycle_view(false);
+        assert!(draw(&mut ui).contains("src/lib.rs"));
+
+        assert_eq!(ui.return_document(), Some((group, tab)));
+        // A new preview can reuse the same tab ID in the same group.
+        let remote = FileKey::new(scope.clone(), "src/next.rs".into());
+        ui.read_file_key(&browser, remote.clone());
+        pump(&mut ui, &mut browser, |ui| ui.files.contains_key(&remote));
+        assert_eq!(ui.layout.active(group).unwrap().id, tab);
+        assert!(ui.return_document().is_none());
+        ui.open_machine_view(&browser);
+        assert!(ui.center.is_open() && ui.layout.focused == nav);
+        assert!(draw(&mut ui).contains("View changed or expired"));
+        ui.center.cycle_view(false);
+        assert!(draw(&mut ui).contains("src/next.rs"));
+
+        denied.store(true, Ordering::Release);
         ui.refresh_file(&browser, remote.clone());
         pump(&mut ui, &mut browser, |ui| {
             ui.file_scopes.access(&scope).is_none()
         });
+        // Even before repaint, the old hit cannot restore a denied tab or reopen it.
+        let ticket = ui.ticket;
+        ui.open_machine_view(&browser);
+        assert!(ui.center.is_open() && ui.ticket == ticket && ui.layout.focused == nav);
+        let retired = draw(&mut ui);
+        assert!(!retired.contains("↩ File") && !retired.contains("next.rs"));
+        let windows = ui.palette_items("!");
+        let unavailable = windows
+            .iter()
+            .find(|item| {
+                matches!(item.target,
+            PaletteTarget::Window { tab: id, .. } if id == tab)
+            })
+            .unwrap();
+        assert_eq!(unavailable.label, "Remote File");
+        assert_eq!(unavailable.description, "View unavailable");
+        ui.apply(Action::Focus(group));
+        assert!(ui.reveal_document(&browser, "files-reveal").is_err());
+        assert_eq!((ui.layout.focused, ui.ticket), (group, ticket));
+        ui.apply(Action::Focus(nav));
+        assert!(!ui
+            .palette_items("!next.rs")
+            .iter()
+            .any(|item| matches!(item.target, PaletteTarget::Window { tab: id, .. } if id == tab)));
         assert!(!ui.files.contains_key(&remote));
         assert!(!ui.file_lines.contains_key(&remote));
         assert!(!ui.file_highlights.contains_key(&remote));
@@ -920,6 +1306,43 @@ mod tests {
             agent
         );
         assert!(Arc::ptr_eq(&ui.snapshot.turns, &turns));
+
+        // Local Files must not reopen or silently replace the focused remote scope.
+        ui.show_center(center::Page::Machines);
+        draw(&mut ui);
+        ui.center.move_by(1);
+        let failed = draw(&mut ui);
+        assert!(failed.contains("Access denied") && failed.contains("Check access"));
+        assert!(!failed.contains("revoked fixture grant") && !failed.contains("REMOTE ONLY"));
+        ui.center.move_by(1);
+        ui.center.cycle_view(true);
+        let other = draw(&mut ui);
+        assert!(
+            other.contains("Unavailable")
+                && other.contains("Check the peer")
+                && other.contains("Not checked")
+        );
+        assert!(!other.contains("Access denied") && !other.contains("internal routing text"));
+
+        ui.center.move_by(-2);
+        ui.center.cycle_view(true);
+        ui.open_machine_view(&browser);
+        assert_eq!(
+            ui.layout.files_scope_for(ui.layout.focused),
+            Some(&ScopeId::launch())
+        );
+        assert_eq!(ui.layout.files_scope_for(nav), Some(&scope));
+        ui.apply(Action::Focus(nav));
+        let location = header(&mut ui, 120, 30);
+        assert!(
+            location.contains("Remote unavailable") && !location.contains("Remote root"),
+            "{location}"
+        );
+        assert!(!ui
+            .hit_regions
+            .iter()
+            .any(|r| matches!(r.hit, Hit::Control(Control::MachineLocation))));
+        assert_eq!((ui.draft.text().to_owned(), ui.draft.cursor()), draft);
     }
 
     #[test]
@@ -1196,6 +1619,8 @@ mod tests {
         assert!(restored.file_scope_label(&scope).contains("Betaλ"));
         assert!(restored.file_scope_label(&scope).contains("unavailable"));
         let mut browser = Browser::new(restored.background.clone());
+        assert!(restored.reveal_document(&browser, "files-reveal").is_err());
+        assert_eq!(restored.layout.focused, group_a);
         assert!(restored.authorize_files(&browser, roots.b.to_str().unwrap(), true));
         let reply = next_reply(restored.ticket, &mut restored, &mut browser);
         restored.response(reply);
@@ -1209,6 +1634,18 @@ mod tests {
             ui.files.get(&key).is_some_and(|text| text.contains("BETA"))
         });
         assert_eq!(restored.layout.tabs[&tab].target, key.target());
+        restored.reveal_document(&browser, "files-reveal").unwrap();
+        let pane = restored.layout.focused;
+        assert_eq!(restored.layout.files_scope_for(pane), Some(&key.scope_id));
+        // A newer navigation must win over the delayed Reveal.
+        let held = next_reply(restored.ticket, &mut restored, &mut browser);
+        restored.list_files(&browser, pane, String::new());
+        let newer = next_reply(restored.ticket, &mut restored, &mut browser);
+        restored.response(newer);
+        restored.response(held);
+        let state = &restored.nav[&(pane, Navigator::Files)];
+        assert!(state.directory.is_empty());
+        assert_eq!(state.entries[state.selected].path, "src");
         assert_eq!(restored.snapshot.agent_root, Some(roots.a.clone()));
     }
 
@@ -1321,7 +1758,7 @@ mod tests {
         let id = review.id.clone();
         ui.git
             .reviews
-            .insert(id.clone(), git::ReviewEntry::Local(Arc::new(review)));
+            .insert(id.clone(), git::ReviewEntry::Local(Arc::new(review), None));
         ui.git.comments.insert(id.clone(), vec![comment]);
         ui.open(Target::Diff { review: id.clone() });
         ui.snapshot.agent_root = Some(roots.b.clone()); // Resume changed the Agent; human launch root remains Alpha.

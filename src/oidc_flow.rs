@@ -1292,6 +1292,16 @@ pub async fn chatgpt_plan_disconnect(
     Ok(remote_confirmed)
 }
 
+/// Local Settings and the terminal report partial revocation identically.
+pub async fn disconnect_profile(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    connector_id: &str,
+) -> Result<Option<String>> {
+    let confirmed = chatgpt_plan_disconnect(store, actor, connector_id).await?;
+    Ok((!confirmed).then(|| "ChatGPT was disconnected locally, but remote OAuth revocation was not confirmed. Review app access in ChatGPT settings.".to_owned()))
+}
+
 /// Clean up abandoned Sign in with ChatGPT connectors only when the user is
 /// already starting another explicit ChatGPT setup. This avoids provider
 /// contact during ordinary startup/settings reads while ensuring an interrupted

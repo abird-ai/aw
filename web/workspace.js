@@ -1,6 +1,6 @@
 import {initialLayout,reduceLayout,groupRects,sessionTarget,sessionMetrics} from '/workspace-model.js';
 import {createWorkspaceSidebars} from '/workspace-sidebars.js';
-import {toolRecordLabel} from '/model.js';
+import {randomUUID,toolRecordLabel} from '/model.js';
 const $=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;};
 const button=(label,fn,cls='desk-button')=>{const b=$('button',cls,label);b.type='button';b.addEventListener('click',fn);return b;};
 const bytes=s=>new TextEncoder().encode(s).length;
@@ -8,7 +8,7 @@ export function mountWorkspace(bridge){
   if(!document.getElementById('aw-workspace-style')){const style=document.createElement('link');style.id='aw-workspace-style';style.rel='stylesheet';style.href='/workspace.css';document.head.append(style);}
   const caps=bridge.config.capabilities;let layout=initialLayout(),alive=true,shown=true,maximize=false,raf=0;
   let gitContext='root',focusedView='v1';
-  const surfaces=new Map(),controllers=new Map(),clientId=crypto.randomUUID();
+  const surfaces=new Map(),controllers=new Map(),clientId=randomUUID();
   const bookmark=document.createComment('aw-chat-home');bridge.chat.before(bookmark);
   const shell=$('section','desktop-shell');shell.id='desktop-shell';shell.setAttribute('aria-label','Browser workspace');
   const toolbar=$('div','desk-toolbar');const title=$('strong','','aw');const scope=$('span','desk-scope',caps.root.label);
@@ -153,7 +153,7 @@ export function mountWorkspace(bridge){
     const body={op:'terminal_screen',terminal_id:c.id,scrollback:c.scrollback};if(c.lease){body.client_id=clientId;body.lease=c.lease;}
     command(body).then(snap=>{if(!alive)return;c.snapshot=snap;c.views.forEach(s=>s.update?.());}).catch(e=>{if(e.status===409){c.lease=null;c.uncertain=Boolean(c.pending||c.queue.length);}c.error=e.message;c.views.forEach(s=>s.update?.());}).finally(()=>{c.reading=false;});
   }}
-  async function startTerminal(){if(!caps.terminals){notify('Owner did not allow browser terminals.');return;}if(!confirm('Launch an UNSANDBOXED shell on the aw OWNER machine? It can access files and credentials available to that OS user. This is not your browser device automatically.'))return;const body={op:'terminal_start',request_id:crypto.randomUUID(),context:gitContext,confirmed:true,rows:24,cols:80};try{const r=await command(body);open({kind:'terminal',resource:r.terminal_id,title:'Terminal'});}catch(e){notify('Launch result: '+e.message+'. No automatic retry. Check Existing terminals before another launch.');}}
+  async function startTerminal(){if(!caps.terminals){notify('Owner did not allow browser terminals.');return;}if(!confirm('Launch an UNSANDBOXED shell on the aw OWNER machine? It can access files and credentials available to that OS user. This is not your browser device automatically.'))return;const body={op:'terminal_start',request_id:randomUUID(),context:gitContext,confirmed:true,rows:24,cols:80};try{const r=await command(body);open({kind:'terminal',resource:r.terminal_id,title:'Terminal'});}catch(e){notify('Launch result: '+e.message+'. No automatic retry. Check Existing terminals before another launch.');}}
   async function listTerminals(){try{const list=await command({op:'terminals'});dialog.replaceChildren($('h2','','Owner-held terminals'));for(const t of list){addOption(t.id.slice(-9)+' · '+t.status,()=>open({kind:'terminal',resource:t.id,title:'Terminal '+t.id.slice(-5)}));if(!['Running','Stopping'].includes(t.status))addOption('Forget exited '+t.id.slice(-9),async()=>{try{await command({op:'terminal_forget',terminal_id:t.id});notify('Exited resource forgotten. Old tab references cannot restart a process.');}catch(e){notify(e.message);}});}if(!list.length)dialog.append($('p','','No terminals started.'));dialog.append(button('Close',()=>dialog.close()));dialog.showModal();}catch(e){notify(e.message);}}
   function paint(){if(!alive)return;document.body.classList.toggle('desktop-mode',shown);shell.hidden=!shown;if(!shown)return;
     content.className='desk-content';const r=stage.getBoundingClientRect();const geo=groupRects(layout,r.width,r.height,maximize);chrome.replaceChildren();for(const surface of surfaces.values()){surface.node.hidden=true;surface.visible=false;}

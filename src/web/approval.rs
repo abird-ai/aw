@@ -153,7 +153,7 @@ pub(super) struct Waiting {
     shell: Option<ShellApprovalContext>,
     tools: ToolBindingAuthority,
     evidence: AuthenticatedToolGrantEvidence,
-    browser: bool,
+    browser: Option<Authority>,
     wake: Notify,
 }
 
@@ -163,7 +163,7 @@ pub(super) fn close_browser_wait(session: &Session) {
         ..
     }) = &lock(&session.state).running
     {
-        if wait.browser {
+        if wait.browser.is_some() {
             wait.wake.notify_one();
         }
     }
@@ -317,10 +317,10 @@ impl ToolApprovalResponder for Responder {
             }
             let now = Instant::now();
             let mut deadline = self.turn_deadline.min(now + TTL);
-            let browser = matches!(self.app.1, Authority::Browser);
+            let browser = matches!(self.app.1, Authority::Browser | Authority::Trusted(_));
             if browser {
                 let expires = lock(&self.app.0.auth)
-                    .session_expires
+                    .expires_for(self.app.1)
                     .ok_or(Error::Denied("browser access expired"))?;
                 deadline = deadline.min(expires);
             }
@@ -353,7 +353,7 @@ impl ToolApprovalResponder for Responder {
                     shell,
                     tools: self.tools.clone(),
                     evidence,
-                    browser,
+                    browser: browser.then_some(self.app.1),
                     wake: Notify::new(),
                 },
             )?;
@@ -490,10 +490,11 @@ fn perform(
             waiting(&cmd, &state).cloned(),
         )
     };
-    let open = wait
-        .as_ref()
-        .is_some_and(|w| !w.browser || auth_alive_at(&lock(&app.0.auth)))
-        && composer_input::active_owner(app, &instance, &receipt, receipt.run_id, turn).is_ok();
+    let open = wait.as_ref().is_some_and(|w| {
+        w.browser
+            .is_none_or(|authority| auth_alive(&AppState(app.0.clone(), authority)))
+    }) && composer_input::active_owner(app, &instance, &receipt, receipt.run_id, turn)
+        .is_ok();
     let mut fact = store
         .policy_admission_replay(
             &session.actor,
@@ -589,7 +590,7 @@ fn perform(
 }
 
 pub(super) async fn handle(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Command>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let Json(cmd) =

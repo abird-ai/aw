@@ -129,7 +129,7 @@ async fn concurrent_receiver_retire_accept_and_wrong_cookie_fail_closed() {
         StatusCode::CONFLICT);
     assert_eq!(request_dock(&router, None, "confirm", source.clone()).await.0,
         StatusCode::UNAUTHORIZED);
-    let bogus = format!("{}={}", app.0.cookie_name, "f".repeat(64));
+    let bogus = format!("{}={}", app.0.browser.primary.cookie_name, "f".repeat(64));
     assert_eq!(request_dock(&router, Some(&bogus), "confirm", source.clone()).await.0,
         StatusCode::UNAUTHORIZED);
     assert_eq!(request_dock(&router, Some(&cookie), "heartbeat", receiving).await.0,

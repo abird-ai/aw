@@ -6,11 +6,11 @@ use super::{
     terminal_session::{Surface, TerminalSession},
     theme::{palette_for, Palette},
 };
-use aw::{config::ThemeMode, Error, Result};
+use aw::{config::UiConfig, Error, Result};
 use aw_editor::Editor;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
-    backend::CrosstermBackend,
+    backend::{CrosstermBackend, IntoCrossterm},
     layout::Rect,
     text::{Line, Span},
     widgets::{Scrollbar, ScrollbarState},
@@ -18,7 +18,7 @@ use ratatui::{
 };
 use std::{
     fmt,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -36,6 +36,7 @@ pub(crate) struct Feedback {
 struct Output {
     bytes: Vec<u8>,
     truncated: bool,
+    help: bool,
 }
 
 impl Write for Output {
@@ -79,6 +80,32 @@ impl Feedback {
         }
     }
 
+    pub fn help(&mut self, ui: &UiConfig, text: &str) -> Result<()> {
+        if self.fullscreen {
+            // Search, copy and reflow operate on plain text, not ANSI escapes.
+            self.pending.help = true;
+            self.line(format_args!("{text}"));
+        } else {
+            let mut out = io::stderr().lock();
+            if !out.is_terminal() || super::theme::color_disabled() {
+                writeln!(out, "{text}")?;
+                return Ok(());
+            }
+            let palette = palette_for(ui);
+            for row in text.split('\n') {
+                for span in help_line(row, palette).spans {
+                    if span.content.is_empty() {
+                        continue;
+                    }
+                    let style = span.style.into_crossterm();
+                    write!(out, "{}", style.apply(span.content))?;
+                }
+                writeln!(out)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn json<T: serde::Serialize>(&mut self, value: &T) -> Result<()> {
         if !self.fullscreen {
             let text = serde_json::to_string_pretty(value)
@@ -103,8 +130,12 @@ impl Feedback {
         Ok(())
     }
 
-    pub fn present(&mut self, theme: ThemeMode) -> Result<Option<String>> {
-        let Output { bytes, truncated } = std::mem::take(&mut self.pending);
+    pub fn present(&mut self, ui: &UiConfig) -> Result<Option<String>> {
+        let Output {
+            bytes,
+            truncated,
+            help,
+        } = std::mem::take(&mut self.pending);
         if bytes.is_empty() {
             return Ok(None);
         }
@@ -126,13 +157,11 @@ impl Feedback {
 
         let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-        let colors = palette_for(&aw::config::UiConfig {
-            theme,
-            ..Default::default()
-        });
+        let colors = palette_for(ui);
         let mut viewer = Viewer {
             text: &text,
             truncated,
+            help,
             ..Default::default()
         };
         loop {
@@ -144,9 +173,52 @@ impl Feedback {
     }
 }
 
+/// Style the registry's usage column and the shared shortcut guides without
+/// changing text, indentation or byte offsets used by find and selection.
+pub(crate) fn help_line(row: &str, p: Palette) -> Line<'static> {
+    let text = row.trim_start();
+    if matches!(
+        text,
+        "Commands" | "Workspace" | "Navigation surfaces" | "Conversation composer" | "Terminal"
+    ) {
+        return Line::styled(row.to_owned(), p.user_marker_style().fg(p.branch));
+    }
+    let token = text.split_whitespace().next().unwrap_or_default();
+    let spec = token.strip_prefix('/').and_then(|name| {
+        super::commands::SLASH_COMMANDS
+            .iter()
+            .find(|s| s.name == name && s.usage.starts_with(token))
+    });
+    if let Some(spec) = spec.filter(|s| text.starts_with(s.usage) || s.usage.starts_with(text)) {
+        let (usage, detail) = text.split_at(spec.usage.len().min(text.len()));
+        let (description, aliases) =
+            detail.split_at(detail.find(" · aliases ").unwrap_or(detail.len()));
+        return Line::from(vec![
+            Span::styled(
+                row[..row.len() - text.len() + token.len()].to_owned(),
+                p.user_marker_style(),
+            ),
+            Span::styled(usage[token.len()..].to_owned(), p.branch),
+            Span::raw(description.to_owned()),
+            Span::styled(aliases.to_owned(), p.code),
+        ]);
+    }
+    if let Some((keys, _)) = text.split_once("  ") {
+        if !keys.is_empty() {
+            let split = row.len() - text.len() + keys.len();
+            return Line::from(vec![
+                Span::styled(row[..split].to_owned(), p.user_marker_style()),
+                Span::raw(row[split..].to_owned()),
+            ]);
+        }
+    }
+    Line::raw(row.to_owned())
+}
+
 #[derive(Default)]
 struct Viewer<'a> {
     text: &'a str,
+    help: bool,
     truncated: bool,
     // Byte offsets into the displayed text; search spans survive soft wraps.
     rows: Vec<usize>,
@@ -304,6 +376,9 @@ impl Viewer<'_> {
                 ]);
             }
         }
+        if self.help {
+            return help_line(row, p);
+        }
         if row.starts_with("aw:") {
             return Line::styled(row, p.error_style());
         }
@@ -403,6 +478,7 @@ impl Viewer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aw::config::ThemeMode;
     use crossterm::event::KeyEvent;
     use ratatui::backend::TestBackend;
 
@@ -411,11 +487,43 @@ mod tests {
         let mut feedback = Feedback::default();
         feedback.set_fullscreen(true);
         feedback.line(format_args!("aw:\x1b\r\n"));
+        let ui = UiConfig::default();
         assert_eq!(
-            feedback.present(ThemeMode::Dark).unwrap().as_deref(),
+            feedback.present(&ui).unwrap().as_deref(),
             Some("aw:\\u{1b}")
         );
-        assert_eq!(feedback.present(ThemeMode::Dark).unwrap(), None);
+        assert_eq!(feedback.present(&ui).unwrap(), None);
+    }
+
+    #[test]
+    fn help_uses_the_ui_accent_without_adding_escapes_to_searchable_text() {
+        let ui = UiConfig {
+            theme_accent: Some("#1199cc".into()),
+            ..Default::default()
+        };
+        let p = palette_for(&ui);
+        let text = super::super::commands::slash_help(false);
+        let mut feedback = Feedback::default();
+        feedback.set_fullscreen(true);
+        feedback.help(&ui, &text).unwrap();
+        assert!(feedback.pending.help);
+        assert_eq!(feedback.pending.bytes, format!("{text}\n").as_bytes());
+        let mut viewer = Viewer {
+            text: &text,
+            help: true,
+            ..Default::default()
+        };
+        viewer.reflow(120);
+        let row = viewer.line(viewer.row_at(text.find("/model [MODEL]").unwrap()), p);
+        assert_eq!(row.spans[0].style.fg, Some(p.accent));
+        assert_eq!(row.spans[1].style.fg, Some(p.branch));
+        assert_eq!(row.spans[1].content, " [MODEL]");
+        for line in text
+            .lines()
+            .chain(super::super::commands::INLINE_KEYMAP.lines())
+        {
+            assert_eq!(help_line(line, p).to_string(), line);
+        }
     }
 
     #[test]

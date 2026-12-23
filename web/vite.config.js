@@ -1,5 +1,5 @@
 import { defineConfig } from "vite";
-import solid from "vite-plugin-solid";
+import solid from "@solidjs/vite-plugin";
 
 export default defineConfig({
   plugins: [solid()],
@@ -9,12 +9,11 @@ export default defineConfig({
     cssCodeSplit: false,
     sourcemap: false,
     minify: "esbuild",
-    rollupOptions: {
+    rolldownOptions: {
       output: {
         entryFileNames: "app.js",
         chunkFileNames: "chunk-[name].js",
         assetFileNames: asset => asset.name?.endsWith(".css") ? "style.css" : "asset-[name][extname]",
-        manualChunks: undefined,
       },
     },
   },

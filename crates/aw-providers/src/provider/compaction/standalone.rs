@@ -118,11 +118,8 @@ impl ResponsesSession {
         state.phase = Phase::Unconfirmed;
         journal.begin(&intent).await?;
         self.check_agent(agent, &state)?;
-        let env_key = match &http.profile.api_key_env {
-            Some(name) => Some(http.selected_env_credential(name).await?),
-            None => None,
-        };
-        let key = env_key
+        let selected = http.selected_key().await?;
+        let key = selected
             .as_ref()
             .or(http.credential.as_ref())
             .map(|k| k.as_str());
@@ -134,7 +131,7 @@ impl ResponsesSession {
             pending.compact(&intent);
             pending
         });
-        drop(env_key);
+        drop(selected);
         let response = read(request).await?;
         if let Some(a) = &mut attempt {
             a.observation().openai(&response, "", true);

@@ -4,7 +4,7 @@ use super::*;
 
 impl Ui {
     pub(super) fn send_draft(&mut self, worker: &Worker, browser: &Browser) {
-        if !self.can_submit {
+        if self.switching || !self.can_submit {
             self.notice =
                 "Resize/focus the visible Agent composer before Send; draft preserved".into();
             return;
@@ -28,6 +28,11 @@ impl Ui {
             }
             return;
         }
+        if self.snapshot.model.is_none() {
+            // Leave the original draft intact. Connecting never authorizes Send.
+            self.settings_input(SettingsInput::ProviderSetup);
+            return;
+        }
         let text = if let Some(t) = text.strip_prefix("//") {
             format!("/{t}")
         } else {
@@ -37,13 +42,16 @@ impl Ui {
             Ok(()) => {
                 self.draft.clear();
                 self.composer.reset_after_external_edit();
-                self.snapshot = worker.projection.snapshot();
+                self.set_snapshot(worker.projection.snapshot());
                 self.notice.clear();
             }
             Err(e) => self.notice = e.to_string(),
         }
     }
     pub(super) fn return_to_agent(&mut self) -> bool {
+        if !self.can_leave_workspace() {
+            return false;
+        }
         if !self.recovery.is_empty() {
             self.notice =
                 "Recover or discard the rejected-input buffer before leaving; current draft preserved"
@@ -73,6 +81,10 @@ impl Ui {
             _ => None,
         };
         match verb {
+            "connections" => {
+                self.settings_input(SettingsInput::ProviderSetup);
+                accepted = self.exit == Some(Exit::ConfigureProvider);
+            }
             "settings" => {
                 self.open_settings();
                 self.notice.clear();
@@ -138,7 +150,7 @@ impl Ui {
                     self.snapshot.branch,
                     self.snapshot.actor,
                     self.snapshot.profile,
-                    self.snapshot.model,
+                    self.snapshot.model_label(),
                     self.snapshot.tools
                 );
             }
@@ -182,15 +194,29 @@ impl Ui {
                 }
             },
             "help" => self.open(Target::Help),
-            "conversation" => self.open(Target::Conversation),
-            "activity" => self.open(Target::Activity),
+            "conversation" => {
+                self.chrome.leave_dashboard(self.group());
+                self.open(Target::Conversation);
+            }
+            "activity" => self.show_view(WorkspaceView::Activity),
+            "dashboard" => self.show_view(WorkspaceView::Dashboard),
+            "center" => self.show_view(WorkspaceView::Center),
+            "automations" => self.show_view(WorkspaceView::Automations),
+            "machines" => self.show_view(WorkspaceView::Machines),
             "tree" => {
                 self.open(Target::SessionTree);
                 self.owner(worker, Command::Tree, false);
             }
-            "files" => self.set_navigator(Navigator::Files),
+            "files" => self.show_view(WorkspaceView::Files),
+            "back-document" => accepted = self.back_to_document(),
+            "files-reveal" | "git-reveal" => {
+                if let Err(error) = self.reveal_document(browser, verb) {
+                    self.notice = error;
+                    accepted = false;
+                }
+            }
             "sessions" => {
-                self.set_navigator(Navigator::Sessions);
+                self.set_library(SessionScope::User);
                 self.owner(worker, Command::Refresh, false);
             }
             #[cfg(all(feature = "net", feature = "surfaces"))]
@@ -199,7 +225,7 @@ impl Ui {
                 accepted = self.authorize_git(rest, verb == "git-reconnect");
             }
             "git" => {
-                self.set_navigator(Navigator::Git);
+                self.show_view(WorkspaceView::Git);
                 let p = self.layout.focused;
                 let result = match rest {
                     "changes" => self.git.set_mode(p, git::Mode::Changes),
@@ -482,7 +508,7 @@ impl Ui {
             }
             "model" => {
                 if rest.is_empty() {
-                    self.notice = format!("Current model: {}", self.snapshot.model);
+                    self.notice = format!("Current model: {}", self.snapshot.model_label());
                 } else if let Err(e) = aw::config::validate_model(rest) {
                     self.notice = e.to_string();
                     accepted = false;
@@ -578,13 +604,18 @@ impl Ui {
                     self.notice="Live terminals remain. Hide/return inline keeps them; use quit-terminals to confirm termination.".into();
                     return false;
                 }
-                if !discard_text && (!self.draft.is_empty() || !self.recovery.is_empty()) {
-                    self.notice="Unsent text remains. Use quit-discard to explicitly discard and exit, or keep editing.".into();
+                if self.switching {
+                    self.notice = "Wait for the current Agent selection".into();
+                    return false;
+                }
+                if !discard_text && self.has_unsent_text() {
+                    self.notice="Unsent text remains. Use quit-discard to discard all branch drafts and exit, or keep editing.".into();
                     return false;
                 }
                 self.draft.clear();
                 self.composer.reset_after_external_edit();
                 self.recovery.clear();
+                self.parked.clear();
                 self.exit = Some(Exit::Quit);
                 worker.projection.cancel();
                 self.notice =
@@ -623,13 +654,21 @@ impl Ui {
                         | "agent-remote"
                         | "agent-remote-open"
                         | "settings"
+                        | "connections"
                         | "status"
                         | "theme"
                         | "keymap"
                         | "help"
                         | "activity"
+                        | "dashboard"
+                        | "center"
+                        | "automations"
+                        | "machines"
                         | "tree"
                         | "files"
+                        | "back-document"
+                        | "files-reveal"
+                        | "git-reveal"
                         | "files-open"
                         | "files-remote"
                         | "git-remote"
@@ -654,6 +693,7 @@ impl Ui {
                         | "filter"
                         | "file"
                         | "terminal"
+                        | "terminal-start-settings"
                         | "terminal-open"
                         | "terminals"
                         | "terminal-promote"
@@ -702,6 +742,7 @@ impl Ui {
                 }
             }
             PaletteTarget::Window { group, tab } => {
+                self.chrome.leave_dashboard(group);
                 self.apply(Action::Select { group, tab });
                 self.input = matches!(
                     self.layout.active(group).map(|tab| &tab.target),
@@ -713,6 +754,10 @@ impl Ui {
     }
 
     pub(super) fn send_review_feedback(&mut self) -> bool {
+        if self.switching {
+            self.notice = "Wait for the current Agent selection".into();
+            return false;
+        }
         let Some(id) = self.review_id() else {
             self.notice = "Focus a diff before sending review feedback".into();
             return false;
@@ -835,47 +880,16 @@ impl Ui {
                     accepted = false;
                 }
             }
-            "terminal-start" => {
-                if self.terminal_pending {
-                    self.notice = "Terminal launch already pending".into();
-                    return Some(false);
-                }
-                let Some(pool) = self.terminal_pool.clone() else {
-                    self.notice = "Terminal service not attached".into();
-                    return Some(false);
-                };
-                let root = match self.terminal_git_root() {
-                    Ok(root) => root,
-                    Err(error) => {
-                        self.notice = error;
-                        return Some(false);
-                    }
-                };
-                let shell = self.shell.clone();
-                let owner = self.snapshot.actor.clone();
-                self.notice = format!(
-                    "Launching trusted shell at {} — agent binding unchanged",
-                    root.path.display()
-                );
-                self.terminal_pending = true;
-                let out = self.background_tx.clone();
-                let panic_out = out.clone();
-                if let Err(error) = self.background.try_submit_with_panic(
-                    "terminal",
-                    move || {
-                        let result = root.launch(pool, shell, owner);
-                        let _ = out.blocking_send(UiBackgroundResult::Terminal(result));
-                    },
-                    move || {
-                        let _ = panic_out.blocking_send(UiBackgroundResult::Terminal(Err(
-                            "terminal launch background job panicked; retry explicitly".into(),
-                        )));
-                    },
-                ) {
-                    self.terminal_pending = false;
-                    self.notice = error.to_string();
-                    accepted = false;
-                }
+            "terminal-start"
+            | "terminal-start-session"
+            | "terminal-start-host"
+            | "terminal-start-clean" => {
+                accepted = self.request_terminal(verb);
+            }
+            "terminal-start-settings" => {
+                self.open_settings();
+                self.settings = Some(SettingsState::terminal());
+                self.notice.clear();
             }
             "terminal-open" => {
                 let id = self.terminal_pool.as_ref().and_then(|p| {
@@ -902,7 +916,14 @@ impl Ui {
                             .iter()
                             .enumerate()
                             .map(|(i, t)| {
-                                format!("#{} {} {:?} {}", i + 1, t.id, t.status(), t.root.display())
+                                format!(
+                                    "#{} {} {} {:?} {}",
+                                    i + 1,
+                                    t.id,
+                                    t.site,
+                                    t.status(),
+                                    t.root.display()
+                                )
                             })
                             .collect::<Vec<_>>()
                     })
@@ -1024,48 +1045,21 @@ impl Ui {
             }
             "send-review" => accepted = self.send_review_feedback(),
             "reviewed" => {
-                if let Some(id) = self.review_id() {
+                if let Some(id) = self
+                    .review_id()
+                    .filter(|id| self.git.review_access(id).is_some())
+                {
                     if !self.git.reviewed.remove(&id) {
                         self.git.reviewed.insert(id);
                     }
                     self.git.revision = self.git.revision.wrapping_add(1);
+                    self.notice.clear();
                 } else {
-                    self.notice = "Focus a diff before marking it reviewed".into();
+                    self.notice = "Focus an available diff before marking it reviewed".into();
                     accepted = false;
                 }
             }
-            "hunk-next" | "hunk-prev" => {
-                let mut moved = false;
-                if let Some(id) = self.review_id() {
-                    if let (Some(entry), Some(tab)) = (
-                        self.git.reviews.get(&id),
-                        self.layout.active(self.layout.focused),
-                    ) {
-                        let at = self.scroll.get(&tab.id).map_or(0, Viewport::offset);
-                        let starts = entry
-                            .display()
-                            .lines
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, l)| l.kind == aw_git::LineKind::Hunk)
-                            .map(|(i, _)| i + 2)
-                            .collect::<Vec<_>>();
-                        let next = if verb == "hunk-next" {
-                            starts.iter().copied().find(|i| *i > at)
-                        } else {
-                            starts.iter().rev().copied().find(|i| *i < at)
-                        };
-                        if let Some(row) = next {
-                            self.jump_to_row(tab.id, row);
-                            moved = true;
-                        }
-                    }
-                }
-                if !moved {
-                    self.notice = "No matching diff hunk from the current position".into();
-                    accepted = false;
-                }
-            }
+            "hunk-next" | "hunk-prev" => accepted = self.step_hunk(verb == "hunk-next"),
             _ => return None,
         }
         Some(accepted)

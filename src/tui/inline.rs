@@ -1,12 +1,15 @@
 #[cfg(test)]
-use super::editor::{edit_key, EditMode};
 use super::{
-    commands::{slash_matches, INLINE_KEYMAP_POPUP},
+    commands::slash_matches,
+    editor::{edit_key, EditMode},
+};
+use super::{
+    commands::INLINE_KEYMAP_POPUP,
     composer::{Action as ComposerAction, Interaction as ComposerInteraction},
     extensions, palette as command_palette,
     settings::{SettingsInput, SettingsState},
     status::StatusContext,
-    terminal_session::{Surface, TerminalSession},
+    terminal_session::{clear_primary_from, Surface, TerminalSession},
 };
 use aw::{Error, Result};
 use aw_editor::Editor;
@@ -14,10 +17,9 @@ use aw_ui_extension::Slot;
 #[cfg(test)]
 use crossterm::event::KeyEvent;
 use crossterm::{
-    cursor::MoveTo,
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
-    terminal::{size as terminal_size, Clear as TerminalClear, ClearType},
+    terminal::size as terminal_size,
 };
 
 use ratatui::{
@@ -25,7 +27,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
     Frame, Terminal, TerminalOptions, Viewport,
 };
 use std::{
@@ -53,10 +55,6 @@ pub enum ReadOutcome {
         draft: Editor,
         ui: aw::config::UiConfig,
     },
-    ConfigureProvider {
-        draft: Editor,
-        ui: aw::config::UiConfig,
-    },
 }
 
 /// Restore an invoking editor only when the host kept that exact draft. A
@@ -70,6 +68,21 @@ pub fn prompt_editor(text: String, preserved: Option<Editor>) -> Result<Editor> 
         .set(text)
         .map_err(|error| Error::Config(error.to_string()))?;
     Ok(editor)
+}
+
+fn paste_overlay(
+    menu: &mut Option<command_palette::State>,
+    settings: &mut Option<SettingsState>,
+    text: &str,
+) -> Result<bool> {
+    if let Some(menu) = menu {
+        menu.paste(text).map_err(|e| Error::Config(e.to_string()))?;
+    } else if let Some(settings) = settings {
+        settings.paste(text);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 struct DeferredFocus {
@@ -87,13 +100,7 @@ pub struct OwnedPresenter {
     command_palette: Option<command_palette::State>,
     deferred_focus: Option<DeferredFocus>,
     fullscreen: Option<Box<fullscreen::Reader>>,
-    inline_height: u16,
-    inline_origin_y: u16,
-    inline_bottom_saturated: bool,
-    inline_reanchor: bool,
-    /// Compatibility fallback for PTYs/terminals that cannot answer CPR.
-    /// Real overflow-to-scrollback semantics require Ratatui Viewport::Inline.
-    inline_fixed_fallback: bool,
+    primary: PrimaryViewport,
     inline_context_key: Option<String>,
     inline_baseline_turns: usize,
     inline_display_start: usize,
@@ -165,11 +172,10 @@ impl OwnedPresenter {
             command_palette: None,
             deferred_focus: None,
             fullscreen: (mode == aw::config::TuiMode::Fullscreen).then(Box::default),
-            inline_height: 1,
-            inline_origin_y,
-            inline_bottom_saturated: false,
-            inline_reanchor: false,
-            inline_fixed_fallback,
+            primary: PrimaryViewport {
+                fixed: inline_fixed_fallback,
+                ..Default::default()
+            },
             inline_context_key: None,
             inline_baseline_turns: 0,
             inline_display_start: 0,
@@ -183,6 +189,7 @@ impl OwnedPresenter {
 }
 
 pub struct ComposerContext<'a> {
+    pub choices: super::completion::Choices<'a>,
     pub resources: super::agent_resources::LoadedResourceSummary,
     pub cwd: &'a str,
     pub profile: &'a str,
@@ -384,25 +391,29 @@ fn flow_layout(request: FlowRequest) -> FlowLayout {
         composer_rows: requested_composer_rows,
         below_rows,
     } = request;
-    let non_composer = above_rows
-        .saturating_add(notice_rows)
-        .saturating_add(popup_rows)
-        .saturating_add(below_rows);
-    let composer = requested_composer_rows
-        .min(height.saturating_sub(non_composer))
-        .max(u16::from(height > non_composer));
-    let chrome = non_composer.saturating_add(composer);
-    let available_transcript = height.saturating_sub(chrome);
-    let transcript = transcript_rows.min(usize::from(available_transcript)) as u16;
-    let used = chrome.saturating_add(transcript);
+    // A short pane still needs the caret and, when possible, the current match.
+    let mut remaining = height;
+    let mut take = |rows: u16| {
+        let rows = rows.min(remaining);
+        remaining -= rows;
+        rows
+    };
+    let caret = take(1);
+    let selected = take(popup_rows.min(1));
+    let notice = take(notice_rows);
+    let below = take(below_rows);
+    let above = take(above_rows);
+    let composer = caret + take(requested_composer_rows.saturating_sub(caret));
+    let popup = selected + take(popup_rows - selected);
+    let transcript = transcript_rows.min(usize::from(remaining)) as u16;
     FlowLayout {
         transcript,
-        above: above_rows,
-        notice: notice_rows,
-        popup: popup_rows,
+        above,
+        notice,
+        popup,
         composer,
-        below: below_rows,
-        trailing: height.saturating_sub(used),
+        below,
+        trailing: remaining - transcript,
     }
 }
 
@@ -461,16 +472,23 @@ struct DrawState<'a, 'b> {
     notice: &'a str,
 }
 
-#[cfg(test)]
-fn draw(frame: &mut Frame<'_>, editor: &Editor, state: DrawState<'_, '_>) {
-    let _ = draw_with_cursor(frame, editor, state);
+struct PrimaryDraw {
+    // Clear only the transient rows after the settled transcript on exit.
+    exit_row: u16,
+    cursor: Option<(u16, u16)>,
 }
 
-fn draw_with_cursor(
+#[cfg(test)]
+fn draw(frame: &mut Frame<'_>, editor: &Editor, state: DrawState<'_, '_>) {
+    draw_primary(frame, editor, state, None);
+}
+
+fn draw_primary(
     frame: &mut Frame<'_>,
     editor: &Editor,
     state: DrawState<'_, '_>,
-) -> Option<(u16, u16)> {
+    transcript: Option<Vec<Line<'static>>>,
+) -> PrimaryDraw {
     let DrawState {
         selected,
         context,
@@ -491,16 +509,18 @@ fn draw_with_cursor(
     let matches = if embedded_view {
         Vec::new()
     } else {
-        slash_matches(editor.text(), false)
+        context.choices.matches(editor.text())
     };
     let popup_rows = matches.len().min(usize::from(ui.autocomplete_max_visible)) as u16;
-    let live_lines = if embedded_view {
-        Vec::new()
-    } else {
-        live.map(|live| live_lines(live, ui, usize::from(area.width).max(1)))
+    let width = usize::from(area.width).max(1);
+    let scratch = transcript.is_none();
+    let lines = transcript.unwrap_or_else(|| {
+        live.filter(|_| !embedded_view)
+            .map(|live| live_lines(live, ui, width))
             .unwrap_or_default()
-    };
-    let live_rows = live_lines.len().min(8) as u16;
+    });
+    let rows = visual_rows(&lines, width);
+    let transcript_rows = if scratch { rows.min(8) } else { rows };
     let (above_lines, below_lines) = extension_lines(ui, context, area.width);
     let above_rows = above_lines.len().min(8) as u16;
     let below_rows = below_lines.len().min(8) as u16;
@@ -517,7 +537,7 @@ fn draw_with_cursor(
     };
     let geometry = flow_layout(FlowRequest {
         height: area.height,
-        transcript_rows: usize::from(live_rows),
+        transcript_rows,
         above_rows,
         notice_rows,
         popup_rows,
@@ -538,12 +558,11 @@ fn draw_with_cursor(
         .split(area);
 
     if geometry.transcript > 0 {
-        let start = live_lines
-            .len()
-            .saturating_sub(usize::from(geometry.transcript));
+        let start = rows.saturating_sub(usize::from(geometry.transcript));
         frame.render_widget(
-            Paragraph::new(live_lines.into_iter().skip(start).collect::<Vec<_>>())
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((start.min(usize::from(u16::MAX)) as u16, 0)),
             chunks[0],
         );
     }
@@ -567,55 +586,37 @@ fn draw_with_cursor(
             chunks[2],
         );
     }
-    if geometry.popup > 0 {
-        let mut list_state = ListState::default();
-        list_state.select(Some(selected.min(matches.len().saturating_sub(1))));
-        let rows = matches
-            .iter()
-            .take(usize::from(geometry.popup))
-            .map(|spec| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(spec.usage, palette.menu_usage_style()),
-                    Span::styled("  ", palette.menu_style()),
-                    Span::styled(spec.description, palette.menu_description_style()),
-                ]))
-            })
-            .collect::<Vec<_>>();
-        frame.render_stateful_widget(
-            List::new(rows)
-                .style(palette.menu_style())
-                .highlight_style(palette.menu_selected_style()),
-            chunks[3],
-            &mut list_state,
-        );
-    }
+    super::composer::draw_slash(frame, chunks[3], &matches, selected, ui, false);
 
     let composer = chunks[4];
-    let border_color = if embedded_view {
-        AUXILIARY_VIEW_COLOR
-    } else {
-        composer_accent(context)
-    };
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(border_color));
-    let mut inner = block.inner(composer);
-    frame.render_widget(block, composer);
-    if let Some(live) = live {
-        frame.render_widget(
-            Paragraph::new(super::agent_chrome::activity_border_line(
-                composer.width,
-                live.elapsed,
-                border_color,
-                ui.theme,
-            )),
-            Rect {
-                height: 1,
-                ..composer
-            },
-        );
+    let mut inner = composer;
+    if composer.height >= 3 {
+        let border_color = if embedded_view {
+            AUXILIARY_VIEW_COLOR
+        } else {
+            composer_accent(context)
+        };
+        let block = Block::default()
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(Style::default().fg(border_color));
+        inner = block.inner(composer);
+        frame.render_widget(block, composer);
+        if let Some(live) = live {
+            frame.render_widget(
+                Paragraph::new(super::agent_chrome::activity_border_line(
+                    composer.width,
+                    live.elapsed,
+                    border_color,
+                    ui.theme,
+                )),
+                Rect {
+                    height: 1,
+                    ..composer
+                },
+            );
+        }
     }
-    let padding = u16::from(ui.editor_padding_x).min(inner.width / 2);
+    let padding = u16::from(ui.editor_padding_x).min(inner.width.saturating_sub(1) / 2);
     inner.x = inner.x.saturating_add(padding);
     inner.width = inner.width.saturating_sub(padding.saturating_mul(2));
 
@@ -670,7 +671,10 @@ fn draw_with_cursor(
     if let Some(state) = command_palette {
         cursor = command_palette::draw_minimal(frame, composer, state, context, ui).cursor;
     }
-    cursor
+    PrimaryDraw {
+        exit_row: chunks[1].y,
+        cursor,
+    }
 }
 
 struct ScratchRowsRequest<'a, 'b> {
@@ -701,7 +705,9 @@ fn scratch_required_rows(request: ScratchRowsRequest<'_, '_>) -> u16 {
     let popup_rows = if embedded_view {
         0
     } else {
-        slash_matches(editor.text(), false)
+        context
+            .choices
+            .matches(editor.text())
             .len()
             .min(usize::from(ui.autocomplete_max_visible)) as u16
     };
@@ -936,7 +942,9 @@ fn owned_required_rows(request: OwnedRowsRequest<'_, '_>) -> u16 {
     let popup_rows = if embedded_view {
         0
     } else {
-        slash_matches(editor.text(), false)
+        context
+            .choices
+            .matches(editor.text())
             .len()
             .min(usize::from(ui.autocomplete_max_visible)) as u16
     };
@@ -979,10 +987,10 @@ fn draw_owned(
     editor: &Editor,
     state: OwnedDrawState<'_, '_>,
     fullscreen: Option<&mut fullscreen::Reader>,
-) -> u16 {
+) -> Option<PrimaryDraw> {
     if let Some(reader) = fullscreen {
         reader.draw(frame, editor, state);
-        return 0; // No primary-screen exit row on the alternate screen.
+        return None; // No primary-screen exit row on the alternate screen.
     }
     let OwnedDrawState {
         selected,
@@ -997,34 +1005,7 @@ fn draw_owned(
         command_palette,
         notice,
     } = state;
-    let palette = crate::tui::theme::palette_for(ui);
-    let area = frame.area();
-    frame.render_widget(Clear, area);
-    frame.render_widget(Block::default().style(palette.base_style()), area);
-
-    let in_settings = settings.is_some();
-    let embedded_view = in_settings || show_keymap || command_palette.is_some();
-    let matches = if embedded_view {
-        Vec::new()
-    } else {
-        slash_matches(editor.text(), false)
-    };
-    let popup_rows = matches.len().min(usize::from(ui.autocomplete_max_visible)) as u16;
-    let (above_lines, below_lines) = extension_lines(ui, context, area.width);
-    let above_rows = above_lines.len().min(8) as u16;
-    let below_rows = below_lines.len().min(8) as u16;
-    let notice_rows = u16::from(!notice.is_empty());
-    let edit_rows = editor.text().lines().count().clamp(1, 5) as u16;
-    let requested_composer = if command_palette.is_some() {
-        24
-    } else if in_settings {
-        17
-    } else if show_keymap {
-        7
-    } else {
-        edit_rows + 2
-    };
-    let width = usize::from(area.width).max(1);
+    let width = usize::from(frame.area().width).max(1);
     let transcript_lines = owned_transcript_lines(
         turns,
         pending_prompt,
@@ -1034,164 +1015,21 @@ fn draw_owned(
         width,
         header_mode,
     );
-    let transcript_visual_rows = visual_rows(&transcript_lines, width);
-    let geometry = flow_layout(FlowRequest {
-        height: area.height,
-        transcript_rows: transcript_visual_rows,
-        above_rows,
-        notice_rows,
-        popup_rows,
-        composer_rows: requested_composer,
-        below_rows,
-    });
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(geometry.transcript),
-            Constraint::Length(geometry.above),
-            Constraint::Length(geometry.notice),
-            Constraint::Length(geometry.popup),
-            Constraint::Length(geometry.composer),
-            Constraint::Length(geometry.below),
-            Constraint::Length(geometry.trailing),
-        ])
-        .split(area);
-
-    if geometry.transcript > 0 {
-        let visible = usize::from(geometry.transcript);
-        let start = transcript_visual_rows.saturating_sub(visible);
-        frame.render_widget(
-            Paragraph::new(transcript_lines)
-                .wrap(Wrap { trim: false })
-                .scroll((start.min(usize::from(u16::MAX)) as u16, 0)),
-            chunks[0],
-        );
-    }
-    if geometry.above > 0 {
-        frame.render_widget(
-            Paragraph::new(
-                above_lines
-                    .into_iter()
-                    .take(usize::from(geometry.above))
-                    .collect::<Vec<_>>(),
-            ),
-            chunks[1],
-        );
-    }
-    if geometry.notice > 0 {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                notice,
-                Style::default().fg(AUXILIARY_VIEW_COLOR),
-            )),
-            chunks[2],
-        );
-    }
-    if geometry.popup > 0 {
-        let mut list_state = ListState::default();
-        list_state.select(Some(selected.min(matches.len().saturating_sub(1))));
-        let rows = matches
-            .iter()
-            .take(usize::from(geometry.popup))
-            .map(|spec| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(spec.usage, palette.menu_usage_style()),
-                    Span::styled("  ", palette.menu_style()),
-                    Span::styled(spec.description, palette.menu_description_style()),
-                ]))
-            })
-            .collect::<Vec<_>>();
-        frame.render_stateful_widget(
-            List::new(rows)
-                .style(palette.menu_style())
-                .highlight_style(palette.menu_selected_style()),
-            chunks[3],
-            &mut list_state,
-        );
-    }
-
-    let composer = chunks[4];
-    let border_color = if embedded_view {
-        AUXILIARY_VIEW_COLOR
-    } else {
-        composer_accent(context)
-    };
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(border_color));
-    let mut inner = block.inner(composer);
-    frame.render_widget(block, composer);
-    if let Some(live) = live {
-        frame.render_widget(
-            Paragraph::new(super::agent_chrome::activity_border_line(
-                composer.width,
-                live.elapsed,
-                border_color,
-                ui.theme,
-            )),
-            Rect {
-                height: 1,
-                ..composer
-            },
-        );
-    }
-    let padding = u16::from(ui.editor_padding_x).min(inner.width / 2);
-    inner.x = inner.x.saturating_add(padding);
-    inner.width = inner.width.saturating_sub(padding.saturating_mul(2));
-
-    if let Some(settings) = settings {
-        settings.draw(frame, inner, ui);
-    } else if show_keymap {
-        let lines = INLINE_KEYMAP_POPUP
-            .lines()
-            .take(usize::from(inner.height))
-            .map(|line| Line::styled(line, Style::default().fg(AUXILIARY_VIEW_COLOR)))
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines), inner);
-    } else {
-        let view = editor.view(inner.width, inner.height);
-        if editor.is_empty() {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    super::agent_chrome::composer_placeholder(inner.width, live.is_some(), true),
-                    Style::default().fg(palette.muted),
-                )),
-                inner,
-            );
-        } else {
-            frame.render_widget(
-                Paragraph::new(
-                    view.lines
-                        .iter()
-                        .map(|line| Line::from(line.clone()))
-                        .collect::<Vec<_>>(),
-                ),
-                inner,
-            );
-        }
-        if inner.width > 0 && inner.height > 0 {
-            frame.set_cursor_position((inner.x + view.cursor_x, inner.y + view.cursor_y));
-        }
-    }
-    if geometry.below > 0 {
-        frame.render_widget(
-            Paragraph::new(
-                below_lines
-                    .into_iter()
-                    .take(usize::from(geometry.below))
-                    .collect::<Vec<_>>(),
-            ),
-            chunks[5],
-        );
-    }
-    if let Some(state) = command_palette {
-        command_palette::draw_minimal(frame, composer, state, context, ui);
-    }
-    // First transient row after the settled transcript. Owned-primary exit
-    // clears from here down so the invoking shell resumes immediately after
-    // durable aw output rather than at the physical bottom of the terminal.
-    chunks[1].y
+    Some(draw_primary(
+        frame,
+        editor,
+        DrawState {
+            selected,
+            context,
+            ui,
+            live,
+            settings,
+            show_keymap,
+            command_palette,
+            notice,
+        },
+        Some(transcript_lines),
+    ))
 }
 
 impl OwnedPresenter {
@@ -1204,59 +1042,9 @@ impl OwnedPresenter {
         )
     }
 
-    fn observe_inline_viewport(&mut self) -> Result<Rect> {
-        let area = self.terminal.get_frame().area();
-        self.inline_origin_y = area.y;
-        let (_, physical_height) = terminal_size()?;
-        self.inline_bottom_saturated |= area.bottom() >= physical_height;
-        Ok(area)
-    }
-
-    fn clear_inline_viewport_from(&self, origin_y: u16) -> Result<()> {
-        let (_, physical_height) = terminal_size()?;
-        let y = origin_y.min(physical_height.saturating_sub(1));
-        let mut out = io::stdout();
-        execute!(out, MoveTo(0, y), TerminalClear(ClearType::FromCursorDown))?;
-        out.flush()?;
-        Ok(())
-    }
-
     fn ensure_inline_height(&mut self, requested: u16) -> Result<()> {
-        if self.mode != aw::config::TuiMode::Inline {
-            return Ok(());
-        }
-        let (_, physical_height) = terminal_size()?;
-        let desired = requested.clamp(1, physical_height.max(1));
-        self.observe_inline_viewport()?;
-        if desired == self.inline_height && !self.inline_reanchor {
-            return Ok(());
-        }
-
-        self.clear_inline_viewport_from(self.inline_origin_y)?;
-        let target_y = if self.inline_bottom_saturated || self.inline_fixed_fallback {
-            physical_height.saturating_sub(desired)
-        } else {
-            self.inline_origin_y.min(physical_height.saturating_sub(1))
-        };
-        if self.inline_fixed_fallback {
-            let (width, _) = terminal_size()?;
-            self.terminal
-                .resize(Rect::new(0, target_y, width.max(1), desired))?;
-        } else {
-            self.terminal.set_cursor_position((0, target_y))?;
-            match inline_terminal(desired) {
-                Ok(terminal) => self.terminal = terminal,
-                Err(_) => {
-                    self.inline_fixed_fallback = true;
-                    reserve_primary_fallback()?;
-                    self.terminal = fixed_bottom_terminal(desired)?;
-                }
-            }
-        }
-        self.inline_height = desired;
-        self.inline_reanchor = false;
-        self.observe_inline_viewport()?;
-        Ok(())
+        self.primary
+            .ensure(&mut self.terminal, requested, self.mode)
     }
 
     fn commit_inline_turn(
@@ -1284,7 +1072,7 @@ impl OwnedPresenter {
         let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
         self.terminal
             .insert_before(height, move |buffer| paragraph.render(buffer.area, buffer))?;
-        self.observe_inline_viewport()?;
+        self.primary.committed();
         Ok(())
     }
 
@@ -1356,7 +1144,7 @@ impl OwnedPresenter {
                     self.inline_header_visible = false;
                 }
                 InlineEviction::EvictTurn { index, commit } => {
-                    if commit && self.inline_fixed_fallback {
+                    if commit && self.primary.fixed {
                         // Fixed fallback cannot insert into terminal scrollback.
                         // Keep authoritative runtime turns in the active viewport
                         // and degrade to bounded clipping rather than pretending
@@ -1435,9 +1223,8 @@ impl OwnedPresenter {
                 menu.is_some(),
             )?;
             let (visible_turns, header_mode) = self.visible_inline_turns(turns);
-            let mut exit_row = 0u16;
-            self.terminal.draw(|frame| {
-                exit_row = draw_owned(
+            let exit_row = self.primary.draw(&mut self.terminal, |frame| {
+                draw_owned(
                     frame,
                     &editor,
                     OwnedDrawState {
@@ -1454,7 +1241,7 @@ impl OwnedPresenter {
                         notice: &self.notice,
                     },
                     self.fullscreen.as_deref_mut(),
-                );
+                )
             })?;
             self._session.set_primary_exit_row(exit_row);
             let event = event::read()?;
@@ -1468,10 +1255,7 @@ impl OwnedPresenter {
             }
             match event {
                 Event::Paste(text) => {
-                    if let Some(state) = menu.as_mut() {
-                        state
-                            .paste(&text)
-                            .map_err(|error| Error::Config(error.to_string()))?;
+                    if paste_overlay(&mut menu, &mut settings, &text)? {
                         continue;
                     }
                     quit_armed_until = None;
@@ -1480,9 +1264,6 @@ impl OwnedPresenter {
                         .map_err(|e| Error::Config(e.to_string()))?;
                     interaction.reset_after_external_edit();
                     self.notice.clear();
-                }
-                Event::Resize(_, _) if self.mode == aw::config::TuiMode::Inline => {
-                    self.inline_reanchor = true;
                 }
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -1518,8 +1299,11 @@ impl OwnedPresenter {
                                 self.notice.clear();
                             }
                             SettingsInput::ProviderSetup => {
-                                let draft = editor;
-                                return Ok(ReadOutcome::ConfigureProvider { draft, ui });
+                                return Ok(ReadOutcome::PaletteCommand {
+                                    command: "/connections".into(),
+                                    draft: editor,
+                                    ui,
+                                });
                             }
                             SettingsInput::Handled => {}
                         }
@@ -1573,7 +1357,12 @@ impl OwnedPresenter {
                         continue;
                     }
 
-                    match interaction.handle(&mut editor, key, history, false)? {
+                    match interaction.handle(
+                        &context.choices.matches(editor.text()),
+                        &mut editor,
+                        key,
+                        history,
+                    )? {
                         ComposerAction::Handled => {
                             self.notice.clear();
                             continue;
@@ -1654,9 +1443,8 @@ impl OwnedPresenter {
                     menu.is_some(),
                 )?;
                 let (visible_turns, header_mode) = self.visible_inline_turns(turns);
-                let mut exit_row = 0u16;
-                self.terminal.draw(|frame| {
-                    exit_row = draw_owned(
+                let exit_row = self.primary.draw(&mut self.terminal, |frame| {
+                    draw_owned(
                         frame,
                         &editor,
                         OwnedDrawState {
@@ -1673,7 +1461,7 @@ impl OwnedPresenter {
                             notice: &self.notice,
                         },
                         self.fullscreen.as_deref_mut(),
-                    );
+                    )
                 })?;
                 self._session.set_primary_exit_row(exit_row);
 
@@ -1690,19 +1478,13 @@ impl OwnedPresenter {
                 }
                 match event {
                     Event::Paste(text) => {
-                        if let Some(state) = menu.as_mut() {
-                            state
-                                .paste(&text)
-                                .map_err(|error| Error::Config(error.to_string()))?;
+                        if paste_overlay(&mut menu, &mut settings, &text)? {
                             continue;
                         }
                         editor
                             .insert(&text)
                             .map_err(|e| Error::Config(e.to_string()))?;
                         interaction.reset_after_external_edit();
-                    }
-                    Event::Resize(_, _) if self.mode == aw::config::TuiMode::Inline => {
-                        self.inline_reanchor = true;
                     }
                     Event::Key(key)
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -1739,7 +1521,7 @@ impl OwnedPresenter {
                                 }
                                 SettingsInput::ProviderSetup => {
                                     self.notice =
-                                        "Provider/model setup is available after the current turn settles"
+                                        "Connections are available after the current turn settles"
                                             .into();
                                 }
                                 SettingsInput::Handled => {}
@@ -1785,7 +1567,11 @@ impl OwnedPresenter {
                             }
                             continue;
                         }
-                        match interaction.handle_live(&mut editor, key, false)? {
+                        match interaction.handle_live(
+                            &context.choices.matches(editor.text()),
+                            &mut editor,
+                            key,
+                        )? {
                             ComposerAction::Handled => {
                                 self.notice.clear();
                                 continue;
@@ -1833,53 +1619,170 @@ impl OwnedPresenter {
     }
 }
 
+// Rows above the first owned line belong to the invoking shell or committed output.
+// A smaller bottom-pinned frame leaves reusable blank space, not new history.
+#[derive(Default)]
+struct PrimaryViewport {
+    reserved_top: Option<u16>,
+    bottom_pinned: bool,
+    size: Option<(u16, u16)>,
+    anchor: Option<ScratchAnchor>,
+    // PTYs without cursor-position reports can only support fixed Inline.
+    fixed: bool,
+}
+
+impl PrimaryViewport {
+    fn committed(&mut self) {
+        self.reserved_top = None;
+        self.anchor = None;
+    }
+
+    fn ensure(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        requested: u16,
+        mode: aw::config::TuiMode,
+    ) -> Result<()> {
+        let (width, height) = terminal_size()?;
+        let scrollback = mode == aw::config::TuiMode::Scrollback;
+        let max_height = if scrollback && height > 2 {
+            height - 1
+        } else {
+            height.max(1)
+        };
+        let desired = requested.clamp(1, max_height);
+        let area = terminal.get_frame().area();
+        let previous = self.size.replace((width, height));
+        let resized = previous.is_some_and(|old| old != (width, height)) || area.width != width;
+        self.bottom_pinned |= area.bottom() >= height;
+        if desired == area.height && !resized {
+            // The first Ratatui diff assumes blank cells, even on the primary screen.
+            if previous.is_none() {
+                clear_primary_from(area.y, height)?;
+            }
+            return Ok(());
+        }
+
+        let mut origin = area.y;
+        if resized {
+            self.reserved_top = None;
+            if let Some(anchor) = &mut self.anchor {
+                origin = anchor.resized_origin(terminal.get_cursor_position()?.y, width);
+            }
+        }
+        origin = origin.min(height.saturating_sub(1));
+        let reserved = self.reserved_top.unwrap_or(origin).min(origin);
+        if self.fixed {
+            clear_primary_from(origin.min(height.saturating_sub(desired)), height)?;
+            *terminal = fixed_bottom_terminal(desired)?;
+        } else {
+            // Never jump up into shell text. Inline appends newlines at this
+            // anchor, scrolling only the rows not already reserved by aw.
+            let start = if self.bottom_pinned {
+                height.saturating_sub(desired).max(reserved)
+            } else {
+                origin
+            };
+            clear_primary_from(origin.min(start), height)?;
+            if start > origin {
+                terminal.set_cursor_position((0, start))?;
+            }
+            if scrollback {
+                *terminal = inline_terminal(desired)?;
+            } else {
+                (*terminal, self.fixed) = owned_inline_terminal(desired)?;
+            }
+        }
+        let area = terminal.get_frame().area();
+        self.reserved_top = Some(reserved.min(area.y));
+        self.bottom_pinned |= area.bottom() >= height;
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        render: impl FnOnce(&mut Frame<'_>) -> Option<PrimaryDraw>,
+    ) -> Result<u16> {
+        let mut primary = None;
+        let completed = terminal.draw(|frame| primary = render(frame))?;
+        let Some(PrimaryDraw { cursor, exit_row }) = primary else {
+            return Ok(0); // Alternate screen.
+        };
+        // CompletedFrame::area is the screen; the buffer is the inline viewport.
+        let origin = completed.buffer.area.y;
+        let top = self.reserved_top.unwrap_or(origin).min(origin);
+        if !self.fixed {
+            self.anchor
+                .get_or_insert_with(ScratchAnchor::default)
+                .record(completed.buffer, cursor, origin - top);
+            if cursor.is_none() {
+                terminal.set_cursor_position((0, origin))?;
+            }
+        }
+        Ok(if exit_row == origin { top } else { exit_row })
+    }
+}
+
 // Terminal emulators may reflow full-width scratch rows on resize. The cached
 // viewport y coordinate then no longer identifies the first owned physical row.
 // Record only row extents before the known cursor, never transcript contents.
+#[derive(Default)]
 struct ScratchAnchor {
-    width: u16,
     rows_before_cursor: Vec<u16>,
+    clipped: usize,
     cursor_column: u16,
 }
 
 impl ScratchAnchor {
-    fn from_buffer(buffer: &ratatui::buffer::Buffer, cursor: Option<(u16, u16)>) -> Self {
+    fn record(
+        &mut self,
+        buffer: &ratatui::buffer::Buffer,
+        cursor: Option<(u16, u16)>,
+        blank_rows: u16,
+    ) {
         let area = buffer.area;
         let (column, row) = cursor.unwrap_or((area.x, area.y));
-        let rows_before_cursor = (area.y..row.min(area.bottom()))
-            .map(|y| {
+        self.cursor_column = column.saturating_sub(area.x);
+        self.rows_before_cursor.truncate(self.clipped);
+        // Only the nearest screenful of clipped rows can reappear at once.
+        let excess = self.clipped.saturating_sub(usize::from(u16::MAX));
+        self.rows_before_cursor.drain(..excess);
+        self.clipped -= excess;
+        self.rows_before_cursor
+            .resize(self.clipped + usize::from(blank_rows), 0);
+        self.rows_before_cursor
+            .extend((area.y..row.min(area.bottom())).map(|y| {
                 (area.x..area.right())
-                    .map(|x| {
+                    .rev()
+                    .find_map(|x| {
                         let cell = &buffer[(x, y)];
                         if cell.symbol() == " " && cell.bg == Color::Reset {
-                            0
-                        } else {
-                            let cells = unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1);
-                            usize::from(x - area.x)
-                                .saturating_add(cells)
-                                .min(usize::from(area.width)) as u16
+                            return None;
                         }
+                        let cells = unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1);
+                        Some((usize::from(x - area.x) + cells).min(usize::from(area.width)) as u16)
                     })
-                    .max()
                     .unwrap_or(0)
-            })
-            .collect();
-        Self {
-            width: area.width,
-            rows_before_cursor,
-            cursor_column: column.saturating_sub(area.x),
-        }
+            }));
     }
 
-    fn resized_origin(&self, cursor_row: u16, width: u16) -> u16 {
+    fn resized_origin(&mut self, cursor_row: u16, width: u16) -> u16 {
         let width = width.max(1);
-        let preceding = self
-            .rows_before_cursor
-            .iter()
-            .map(|cells| (*cells).max(1).div_ceil(width))
-            .fold(0u16, u16::saturating_add)
-            .saturating_add(self.cursor_column / width);
-        cursor_row.saturating_sub(preceding)
+        let mut origin = cursor_row.saturating_sub(self.cursor_column / width);
+        // A pane shrink can move the first menu rows into scrollback. Keep
+        // their extents until the terminal brings them back on a later grow.
+        self.clipped = self.rows_before_cursor.len();
+        for cells in self.rows_before_cursor.iter_mut().rev() {
+            let rows = (*cells).max(1).div_ceil(width);
+            if rows > origin {
+                *cells = (*cells).min((rows - origin).saturating_mul(width));
+                return 0;
+            }
+            origin -= rows;
+            self.clipped -= 1;
+        }
+        origin
     }
 }
 
@@ -1889,11 +1792,8 @@ pub struct ScrollbackPresenter {
     notice: String,
     command_palette: Option<command_palette::State>,
     deferred_focus: Option<DeferredFocus>,
-    viewport_origin_y: u16,
-    scratch_height: u16,
-    bottom_saturated: bool,
+    primary: PrimaryViewport,
     released: bool,
-    scratch_anchor: Option<ScratchAnchor>,
 }
 
 impl ScrollbackPresenter {
@@ -1914,11 +1814,8 @@ impl ScrollbackPresenter {
             notice: String::new(),
             command_palette: None,
             deferred_focus: None,
-            viewport_origin_y: 0,
-            scratch_height: height,
-            bottom_saturated: false,
+            primary: PrimaryViewport::default(),
             released: false,
-            scratch_anchor: None,
         })
     }
 
@@ -1935,15 +1832,7 @@ impl ScrollbackPresenter {
         let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
         self.terminal
             .insert_before(height, move |buffer| paragraph.render(buffer.area, buffer))?;
-        Ok(())
-    }
-
-    fn clear_physical_scratch_from(&self, origin_y: u16) -> Result<()> {
-        let (_, physical_height) = terminal_size()?;
-        let y = origin_y.min(physical_height.saturating_sub(1));
-        let mut out = io::stdout();
-        execute!(out, MoveTo(0, y), TerminalClear(ClearType::FromCursorDown))?;
-        out.flush()?;
+        self.primary.committed();
         Ok(())
     }
 
@@ -1951,13 +1840,7 @@ impl ScrollbackPresenter {
         if self.released {
             return Ok(());
         }
-        let completed = self.terminal.draw(|frame| {
-            frame.render_widget(Clear, frame.area());
-        })?;
-        self.viewport_origin_y = completed.area.y;
-        self.clear_physical_scratch_from(self.viewport_origin_y)?;
-        self.terminal
-            .set_cursor_position((0, self.viewport_origin_y))?;
+        clear_primary_from(self.terminal.get_frame().area().y, terminal_size()?.1)?;
         self.released = true;
         Ok(())
     }
@@ -1969,54 +1852,6 @@ impl ScrollbackPresenter {
 
     pub fn set_notice(&mut self, notice: impl Into<String>) {
         self.notice = notice.into();
-    }
-
-    fn observe_current_viewport(&mut self) -> Result<Rect> {
-        let area = {
-            let frame = self.terminal.get_frame();
-            frame.area()
-        };
-        self.viewport_origin_y = area.y;
-        let (_, physical_height) = terminal_size()?;
-        self.bottom_saturated |= area.bottom() >= physical_height;
-        Ok(area)
-    }
-
-    fn ensure_scratch_height(&mut self, requested: u16, force_reanchor: bool) -> Result<()> {
-        let (width, physical_height) = terminal_size()?;
-        let max_height = physical_height.saturating_sub(1).max(1);
-        let desired = requested.clamp(1, max_height);
-        self.observe_current_viewport()?;
-        let width_changed = self
-            .scratch_anchor
-            .as_ref()
-            .is_some_and(|anchor| anchor.width != width);
-        if desired == self.scratch_height && !force_reanchor && !width_changed {
-            return Ok(());
-        }
-
-        let origin_y = if force_reanchor || width_changed {
-            if let Some(anchor) = &self.scratch_anchor {
-                let cursor_row = self.terminal.get_cursor_position()?.y;
-                anchor.resized_origin(cursor_row, width)
-            } else {
-                self.viewport_origin_y
-            }
-        } else {
-            self.viewport_origin_y
-        };
-        self.clear_physical_scratch_from(origin_y)?;
-        let target_y = if self.bottom_saturated {
-            physical_height.saturating_sub(desired)
-        } else {
-            origin_y.min(physical_height.saturating_sub(1))
-        };
-        self.terminal.set_cursor_position((0, target_y))?;
-        self.terminal = inline_terminal(desired)?;
-        self.scratch_height = desired;
-        self.scratch_anchor = None;
-        self.observe_current_viewport()?;
-        Ok(())
     }
 
     pub fn read_prompt(
@@ -2048,10 +1883,13 @@ impl ScrollbackPresenter {
                 notice: &self.notice,
                 width,
             });
-            self.ensure_scratch_height(required, false)?;
-            let mut cursor = None;
-            let completed = self.terminal.draw(|frame| {
-                cursor = draw_with_cursor(
+            self.primary.ensure(
+                &mut self.terminal,
+                required,
+                aw::config::TuiMode::Scrollback,
+            )?;
+            self.primary.draw(&mut self.terminal, |frame| {
+                Some(draw_primary(
                     frame,
                     &editor,
                     DrawState {
@@ -2064,20 +1902,12 @@ impl ScrollbackPresenter {
                         command_palette: menu.as_ref(),
                         notice: &self.notice,
                     },
-                )
+                    None,
+                ))
             })?;
-            self.viewport_origin_y = completed.area.y;
-            self.scratch_anchor = Some(ScratchAnchor::from_buffer(completed.buffer, cursor));
-            if cursor.is_none() {
-                self.terminal
-                    .set_cursor_position((0, self.viewport_origin_y))?;
-            }
             match event::read()? {
                 Event::Paste(text) => {
-                    if let Some(state) = menu.as_mut() {
-                        state
-                            .paste(&text)
-                            .map_err(|error| Error::Config(error.to_string()))?;
+                    if paste_overlay(&mut menu, &mut settings, &text)? {
                         continue;
                     }
                     quit_armed_until = None;
@@ -2086,14 +1916,6 @@ impl ScrollbackPresenter {
                         .map_err(|e| Error::Config(e.to_string()))?;
                     interaction.reset_after_external_edit();
                     self.notice.clear();
-                }
-                Event::Resize(_, _) => {
-                    // Ratatui Inline has no mutable viewport-height/anchor API.
-                    // Reconstruct the scratch viewport from the current physical
-                    // terminal instead of resizing the old viewport in place;
-                    // this clears the old footprint and avoids resize artifacts
-                    // or accidental history insertion.
-                    self.ensure_scratch_height(self.scratch_height, true)?;
                 }
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -2129,8 +1951,11 @@ impl ScrollbackPresenter {
                                 self.notice.clear();
                             }
                             SettingsInput::ProviderSetup => {
-                                let draft = editor;
-                                return Ok(ReadOutcome::ConfigureProvider { draft, ui });
+                                return Ok(ReadOutcome::PaletteCommand {
+                                    command: "/connections".into(),
+                                    draft: editor,
+                                    ui,
+                                });
                             }
                             SettingsInput::Handled => {}
                         }
@@ -2185,7 +2010,12 @@ impl ScrollbackPresenter {
                         continue;
                     }
 
-                    match interaction.handle(&mut editor, key, history, false)? {
+                    match interaction.handle(
+                        &context.choices.matches(editor.text()),
+                        &mut editor,
+                        key,
+                        history,
+                    )? {
                         ComposerAction::Handled => {
                             self.notice.clear();
                             continue;
@@ -2264,10 +2094,13 @@ impl ScrollbackPresenter {
                     notice: &self.notice,
                     width,
                 });
-                self.ensure_scratch_height(required, false)?;
-                let mut cursor = None;
-                let completed = self.terminal.draw(|frame| {
-                    cursor = draw_with_cursor(
+                self.primary.ensure(
+                    &mut self.terminal,
+                    required,
+                    aw::config::TuiMode::Scrollback,
+                )?;
+                self.primary.draw(&mut self.terminal, |frame| {
+                    Some(draw_primary(
                         frame,
                         &editor,
                         DrawState {
@@ -2280,33 +2113,22 @@ impl ScrollbackPresenter {
                             command_palette: menu.as_ref(),
                             notice: &self.notice,
                         },
-                    )
+                        None,
+                    ))
                 })?;
-                self.viewport_origin_y = completed.area.y;
-                self.scratch_anchor = Some(ScratchAnchor::from_buffer(completed.buffer, cursor));
-                if cursor.is_none() {
-                    self.terminal
-                        .set_cursor_position((0, self.viewport_origin_y))?;
-                }
 
                 if !event::poll(Duration::from_millis(25))? {
                     continue;
                 }
                 match event::read()? {
                     Event::Paste(text) => {
-                        if let Some(state) = menu.as_mut() {
-                            state
-                                .paste(&text)
-                                .map_err(|error| Error::Config(error.to_string()))?;
+                        if paste_overlay(&mut menu, &mut settings, &text)? {
                             continue;
                         }
                         editor
                             .insert(&text)
                             .map_err(|e| Error::Config(e.to_string()))?;
                         interaction.reset_after_external_edit();
-                    }
-                    Event::Resize(_, _) => {
-                        self.ensure_scratch_height(self.scratch_height, true)?;
                     }
                     Event::Key(key)
                         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
@@ -2343,7 +2165,7 @@ impl ScrollbackPresenter {
                                 }
                                 SettingsInput::ProviderSetup => {
                                     self.notice =
-                                        "Provider/model setup is available after the current turn settles"
+                                        "Connections are available after the current turn settles"
                                             .into();
                                 }
                                 SettingsInput::Handled => {}
@@ -2389,7 +2211,11 @@ impl ScrollbackPresenter {
                             }
                             continue;
                         }
-                        match interaction.handle_live(&mut editor, key, false)? {
+                        match interaction.handle_live(
+                            &context.choices.matches(editor.text()),
+                            &mut editor,
+                            key,
+                        )? {
                             ComposerAction::Handled => {
                                 self.notice.clear();
                                 continue;
@@ -2425,6 +2251,7 @@ impl ScrollbackPresenter {
                     live.first_delta,
                 );
                 insert_final_turn(&mut self.terminal, completed_turn, &stats, &ui)?;
+                self.primary.committed();
                 self.notice.clear();
             } else if let Err(error) = &turn {
                 self.notice = format!("aw: {}", crate::terminal::safe_text(&error.to_string()));
@@ -2558,6 +2385,7 @@ mod tests {
 
     fn fixture_context() -> ComposerContext<'static> {
         ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/fixture",
             profile: "fixture",
@@ -2861,7 +2689,8 @@ mod tests {
         let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 10, 110, 5));
         buffer.set_string(0, 10, "─".repeat(110), Style::default());
         buffer.set_string(0, 11, "Ask anything", Style::default());
-        let anchor = ScratchAnchor::from_buffer(&buffer, Some((0, 11)));
+        let mut anchor = ScratchAnchor::default();
+        anchor.record(&buffer, Some((0, 11)), 0);
         assert_eq!(anchor.resized_origin(9, 82), 7);
         assert_eq!(anchor.resized_origin(11, 128), 10);
         assert_eq!(anchor.resized_origin(2, 82), 0);
@@ -2869,10 +2698,20 @@ mod tests {
         let mut narrowed = ratatui::buffer::Buffer::empty(Rect::new(0, 7, 82, 5));
         narrowed.set_string(0, 7, "─".repeat(82), Style::default());
         narrowed.set_string(0, 8, "Ask anything", Style::default());
-        let narrowed_anchor = ScratchAnchor::from_buffer(&narrowed, Some((0, 8)));
+        let mut narrowed_anchor = ScratchAnchor::default();
+        narrowed_anchor.record(&narrowed, Some((0, 8)), 0);
         assert_eq!(narrowed_anchor.resized_origin(11, 128), 10);
-        let hidden_cursor = ScratchAnchor::from_buffer(&buffer, None);
+        let mut hidden_cursor = ScratchAnchor::default();
+        hidden_cursor.record(&buffer, None, 0);
         assert_eq!(hidden_cursor.resized_origin(7, 82), 7);
+
+        // Shrink past the first row, redraw, grow. Only the old popup
+        // should disappear, not the shell line immediately above it.
+        let mut popup = ScratchAnchor::default();
+        popup.record(&buffer, Some((0, 14)), 0);
+        assert_eq!(popup.resized_origin(3, 110), 0);
+        popup.record(&narrowed, Some((0, 8)), 1);
+        assert_eq!(popup.resized_origin(10, 128), 7);
     }
 
     #[test]
@@ -2895,10 +2734,56 @@ mod tests {
     }
 
     #[test]
+    fn primary_slash_window_follows_selection_even_with_room_for_one_match() {
+        let ui = aw::config::UiConfig::default();
+        let mut editor = Editor::default();
+        editor.set("/").unwrap();
+        let matches = slash_matches("/", false);
+        let cap = usize::from(ui.autocomplete_max_visible);
+        for (height, selected) in [(12, cap), (5, matches.len() - 1), (2, cap), (2, 0)] {
+            let mut terminal = Terminal::new(TestBackend::new(64, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        &editor,
+                        DrawState {
+                            selected,
+                            context: &fixture_context(),
+                            ui: &ui,
+                            live: None,
+                            settings: None,
+                            show_keymap: false,
+                            command_palette: None,
+                            notice: "",
+                        },
+                    );
+                })
+                .unwrap();
+            let backend = terminal.backend();
+            let caret = backend.cursor_position();
+            assert!(backend.cursor_visible() && backend.buffer().area.contains(caret));
+            assert_eq!(backend.buffer()[(0, caret.y)].symbol(), "/");
+            let label = format!("▸ /{} ", matches[selected].name);
+            let position = format!("{}/{}", selected + 1, matches.len());
+            assert!(
+                (0..caret.y).any(|y| {
+                    let row = (0..64)
+                        .map(|x| backend.buffer()[(x, y)].symbol())
+                        .collect::<String>();
+                    row.contains(&label) && row.contains(&position)
+                }),
+                "missing {label} ({position}) at height {height}"
+            );
+        }
+    }
+
+    #[test]
     fn inline_slash_popup_is_ratatui_and_uses_shared_registry() {
         let mut editor = Editor::default();
         editor.set("/mo").unwrap();
         let context = ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/tmp/project",
             profile: "local",
@@ -2964,17 +2849,9 @@ mod tests {
         let popup_y = (0..buffer.area.height)
             .find(|y| row(*y).contains("/model [MODEL]"))
             .unwrap();
-        let popup_x = row(popup_y).find("/model [MODEL]").unwrap() as u16;
         let palette = crate::tui::theme::palette_for(&ui);
-        let selected = palette.menu_selected_style();
-        assert_eq!(
-            buffer[(popup_x, popup_y)].bg,
-            selected.bg.unwrap_or(palette.background)
-        );
-        assert_eq!(
-            buffer[(popup_x, popup_y)].fg,
-            selected.fg.unwrap_or(palette.foreground)
-        );
+        assert!(row(popup_y).contains("▸ /model "));
+        assert_eq!(buffer[(4, popup_y)].fg, palette.accent);
         let upper_rule = (0..composer_y)
             .rev()
             .find(|y| row(*y).contains('─'))
@@ -3030,6 +2907,7 @@ mod tests {
     #[test]
     fn scrollback_scratch_height_tracks_only_active_ui_rows() {
         let context = ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/tmp/project",
             profile: "local",
@@ -3360,6 +3238,7 @@ mod tests {
     #[test]
     fn inline_context_key_changes_when_loaded_resources_change() {
         let mut context = ComposerContext {
+            choices: Default::default(),
             resources: super::super::agent_resources::LoadedResourceSummary::with_system_prompt(
                 super::super::agent_resources::SystemPromptOrigin::BuiltIn,
                 64,
@@ -3415,6 +3294,7 @@ mod tests {
     fn inline_short_content_flows_naturally_with_footer_below_composer() {
         let ui = aw::config::UiConfig::default();
         let context = ComposerContext {
+            choices: Default::default(),
             resources: super::super::agent_resources::LoadedResourceSummary::with_system_prompt(
                 super::super::agent_resources::SystemPromptOrigin::Config,
                 128,
@@ -3494,6 +3374,7 @@ mod tests {
     fn inline_long_content_saturates_and_keeps_composer_at_bottom() {
         let ui = aw::config::UiConfig::default();
         let context = ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/tmp/project",
             profile: "fixture",
@@ -3573,6 +3454,7 @@ mod tests {
             ..aw::config::UiConfig::default()
         };
         let context = ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/tmp/project",
             profile: "fixture",
@@ -3724,6 +3606,7 @@ mod tests {
     fn inline_settings_live_between_prompt_rules() {
         let editor = Editor::default();
         let context = ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/tmp/project",
             profile: "local",
@@ -3779,6 +3662,7 @@ mod tests {
     fn composer_and_auxiliary_views_use_distinct_stable_accents() {
         assert!(!COMPOSER_PALETTE.contains(&AUXILIARY_VIEW_COLOR));
         let context = ComposerContext {
+            choices: Default::default(),
             resources: Default::default(),
             cwd: "/tmp/project",
             profile: "local",

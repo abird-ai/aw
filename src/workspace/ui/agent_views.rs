@@ -133,10 +133,11 @@ pub(super) fn resource(target: &Target) -> Option<Resource> {
     }
 }
 
-fn bounded_turns(turns: &[aw::conversation::Turn]) -> (Vec<aw::conversation::Turn>, bool) {
+fn bounded_turns(
+    turns: &[aw::conversation::Turn],
+) -> (Vec<aw::conversation::Turn>, bool, Option<progress::Report>) {
     let mut out = Vec::new();
     let mut used = 0;
-    let mut limited = false;
     for turn in turns.iter().rev().take(16) {
         let size = serde_json::to_vec(turn).map_or(MAX_RENDER_INPUT + 1, |bytes| bytes.len());
         if used + size <= MAX_RENDER_INPUT {
@@ -156,17 +157,31 @@ fn bounded_turns(turns: &[aw::conversation::Turn]) -> (Vec<aw::conversation::Tur
             tail.context_messages.clear();
             tail.tool_records.clear();
             tail.invocations.clear();
-            out.push(tail);
-            limited = true;
-            break;
+            // A clipped answer could hide a fence or qualification.
+            return (vec![tail], true, None);
         } else {
-            limited = true;
             break;
         }
     }
-    limited |= out.len() < turns.len();
+    let limited = out.len() < turns.len();
     out.reverse();
-    (out, limited)
+    let report = progress::Report::latest(&out);
+    (out, limited, report)
+}
+
+fn report_preview(
+    lines: &mut Vec<Line<'static>>,
+    turns: &[aw::conversation::Turn],
+    report: Option<progress::Report>,
+    width: u16,
+) {
+    let Some(report) = report else { return };
+    let label = format!(
+        "Turn {} · Summary: {}",
+        turns[report.index].id, report.summary
+    );
+    lines.push(Line::raw(chrome::caption(&label, width)));
+    lines.push(Line::raw(report.meter(width)));
 }
 
 fn lines_bytes(lines: &Vec<Line<'static>>, plain: &Vec<String>, title: &String) -> usize {
@@ -242,7 +257,7 @@ fn render_snapshot(
     width: u16,
     remote_omitted: Option<usize>,
 ) -> std::result::Result<ViewCache, String> {
-    let (turns, limited) = bounded_turns(&snapshot.turns);
+    let (turns, limited, report) = bounded_turns(&snapshot.turns);
     let resources = crate::tui::agent_resources::LoadedResourceSummary::default()
         .with_context_blocks(&snapshot.context_blocks);
     let mut lines = vec![Line::raw(format!(
@@ -275,6 +290,7 @@ fn render_snapshot(
             "[Recent transcript display; earlier/oversized content remains in history/export.]"
         }));
     }
+    report_preview(&mut lines, &turns, report, width);
     lines.extend(super::super::agent_view::settled_lines(
         &turns, &resources, ui, None, width, false,
     ));
@@ -326,10 +342,14 @@ impl Ui {
             self.notice = "Select a saved branch to open its read-only view; Enter still activates the Agent.".into();
             return;
         };
+        self.open_local_agent_view(session, branch);
+    }
+
+    pub(super) fn open_local_agent_view(&mut self, session: String, branch: String) -> bool {
         let Some(store_id) = self.snapshot.store_id.clone() else {
             self.notice =
                 "Read-only Agent views require an existing local SQLite State reader.".into();
-            return;
+            return false;
         };
         let target = Target::AgentView {
             store_id,
@@ -345,11 +365,26 @@ impl Ui {
         {
             self.input = false;
             self.notice = "Read-only Agent view opened; active Agent and draft unchanged.".into();
+            true
+        } else {
+            false
         }
     }
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
     pub(super) fn discover_remote_agents(&mut self, id: &str) -> bool {
+        if !self.request_remote_agents(id) {
+            return false;
+        }
+        self.open_palette();
+        if let Some(palette) = &mut self.palette {
+            let _ = palette.set(">remote agent view");
+        }
+        true
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn request_remote_agents(&mut self, id: &str) -> bool {
         let Some(selection) = self
             .remote_catalog
             .as_ref()
@@ -365,9 +400,14 @@ impl Ui {
                 );
             return false;
         };
-        if self.remote_agent_pending.is_some() {
-            self.notice = "Remote Agent discovery already pending.".into();
-            return false;
+        // Reuse the same pending read. A different explicit selection supersedes
+        // it only after the bounded executor accepts the new generation.
+        if self
+            .remote_agent_pending
+            .as_ref()
+            .is_some_and(|p| p.2 == id)
+        {
+            return true;
         }
         let Some(generation) = self.agent_view_generation.checked_add(1) else {
             self.notice = "Agent view request IDs exhausted.".into();
@@ -413,10 +453,6 @@ impl Ui {
             return false;
         }
         self.remote_agent_pending = Some((generation, started, id.to_owned()));
-        self.open_palette();
-        if let Some(palette) = &mut self.palette {
-            let _ = palette.set(">remote agent view");
-        }
         self.notice = "Discovering authorized remote Agents…".into();
         true
     }
@@ -435,7 +471,7 @@ impl Ui {
                     }) =>
             {
                 self.notice = format!(
-                    "{} authorized remote Agents · select a read-only view in the palette",
+                    "{} authorized remote Agents · read only",
                     listing.targets.len()
                 );
                 self.remote_agent_listing = Some(Discovery {
@@ -465,13 +501,24 @@ impl Ui {
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
     pub(super) fn open_remote_agent(&mut self, selected: &str) -> bool {
+        let Some((generation, index)) = selected
+            .split_once(':')
+            .and_then(|(g, i)| Some((g.parse().ok()?, i.parse().ok()?)))
+        else {
+            self.notice = "Invalid remote Agent selection.".into();
+            return false;
+        };
+        self.inspect_remote_agent(generation, index)
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn inspect_remote_agent(&mut self, generation: u64, index: usize) -> bool {
         let Some(target) = (|| {
-            let (generation, index) = selected.split_once(':')?;
             let entry = self.remote_agent_listing()?;
-            if generation.parse::<u64>().ok()? != entry.generation {
+            if generation != entry.generation {
                 return None;
             }
-            let item = entry.listing.targets.get(index.parse::<usize>().ok()?)?;
+            let item = entry.listing.targets.get(index)?;
             Some(Target::AgentView {
                 store_id: entry.listing.store_id.clone(),
                 session_id: item.session_id.clone(),
@@ -514,7 +561,6 @@ impl Ui {
             view.live = false;
         }
         self.rendered.remove(&tab);
-        self.selectable_views.remove(&tab);
         if let Some(cancel) = self.find_cancel.remove(&tab) {
             cancel.store(true, Ordering::Release);
         }
@@ -524,16 +570,7 @@ impl Ui {
             find.selected = 0;
             find.choosing = false;
         }
-        self.saved_selections.remove(&tab);
-        if self
-            .text_selection
-            .as_ref()
-            .is_some_and(|selection| selection.tab == tab)
-        {
-            self.text_selection = None;
-            self.selection_dragging = false;
-            self.selection_moved = false;
-        }
+        self.discard_selection(tab);
     }
 
     pub(super) fn reconcile_agent_views(&mut self) {
@@ -581,7 +618,7 @@ impl Ui {
     #[cfg(all(feature = "net", feature = "surfaces"))]
     fn suspend_remote_agent(&mut self, id: Id, failure: ReadFailure, cancel: bool) {
         self.clear_agent_view_content(id);
-        self.find.remove(&id);
+        self.forget_find(id);
         self.scroll.remove(&id);
         let view = self.agent_views.get_mut(&id).expect("remote view checked");
         if cancel {
@@ -870,7 +907,7 @@ impl Ui {
                     result
                 } else if let (Some(reader), Some((turns, resources, pending, answer, tools, branch))) = (reader.as_ref(), live_data) {
                     reader.authorized_title(&branch_target).map_err(|error| ViewError::Other(error.to_string())).map(|title| {
-                        let (turns, limited) = bounded_turns(&turns);
+                        let (turns, limited, report) = bounded_turns(&turns);
                         let pending = aw::presentation::tail_text(&pending, 8 * 1024);
                         let answer = aw::presentation::tail_text(&answer, 16 * 1024);
                         let tools_size = serde_json::to_vec(&tools).map_or(MAX_RENDER_INPUT + 1, |bytes| bytes.len());
@@ -878,6 +915,7 @@ impl Ui {
                         let mut lines = vec![Line::raw(format!("Read only · {title} · {branch} · exact current Agent branch")),
                             Line::raw(format!("Session {} · branch {}", target.session_id, target.branch_id))];
                         if limited { lines.push(Line::raw("[Recent transcript display; full history/export is unchanged.]")); }
+                        report_preview(&mut lines, &turns, report, width);
                         lines.extend(super::super::agent_view::settled_lines(&turns, &resources, &ui, None, width, false));
                         if !pending.is_empty() {
                             let inner = usize::from(width).saturating_sub(usize::from(ui.workspace_output_padding) * 2).max(1);
@@ -1125,7 +1163,10 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn seed(store: &SessionStore, owner: &PrincipalId, member: &PrincipalId, word: &str) -> Target {
-        let answer = format!("answer {word}\n{}", "readable row\n".repeat(40));
+        let answer = format!(
+            "answer {word}\n{}## Summary\nReady for review.\n## Todo\n- [x] Fix\n- [ ] Verify",
+            "readable row\n".repeat(40)
+        );
         let turn = super::super::render_tests::turn_with_trace(
             &format!("question {word}"),
             &answer,
@@ -1408,6 +1449,9 @@ mod tests {
         let (ta, tb) = read_two(&mut ui, a, b);
         assert!(ui.agent_view_plain(ta).join("\n").contains("ALPHA"));
         assert!(!ui.agent_view_plain(ta).join("\n").contains("BETA"));
+        let rows = ui.agent_view_plain(ta);
+        assert!(rows[2].contains("Summary: Ready for review."));
+        assert!(rows[3].contains("1/2 done"));
         assert!(ui.agent_view_plain(tb).join("\n").contains("BETA"));
         assert!(!ui.can_submit && !ui.input, "pinned views have no composer");
         ui.scroll.get_mut(&ta).unwrap().scroll(5);
@@ -1500,6 +1544,7 @@ mod tests {
         replies(&mut ui, 1);
         assert!(ui.agent_view_plain(ta).join("\n").contains("unavailable"));
         assert!(!ui.agent_view_plain(ta).join("\n").contains("ALPHA"));
+        assert!(!ui.agent_view_plain(ta).join("\n").contains("1/2 done"));
         assert!(ui.find[&ta].matches.is_empty());
         assert!(!ui.saved_selections.contains_key(&ta));
         assert!(!ui.selectable_views.contains_key(&ta));
@@ -1615,8 +1660,10 @@ mod tests {
             None,
             None,
         );
-        turn.answer.push_str("LATEST ANSWER");
-        let (turns, limited) = bounded_turns(&[turn]);
+        turn.answer
+            .push_str("\n## Summary\nIncomplete\n## Todo\n- [ ] LATEST ANSWER");
+        let (turns, limited, report) = bounded_turns(&[turn]);
+        assert!(report.is_none());
         assert!(limited);
         assert!(turns[0].answer.ends_with("LATEST ANSWER"));
         assert!(turns[0].context_messages.is_empty());

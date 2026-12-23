@@ -34,13 +34,27 @@ pub struct SlashCommand {
     pub supports_inline_args: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceView {
+    #[default]
+    Default,
+    Sessions,
+    Files,
+    Git,
+    Activity,
+    Dashboard,
+    Center,
+    Automations,
+    Machines,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TuiTarget {
     Compat,
     Scrollback,
     Inline,
     Fullscreen,
-    Workspace,
+    Workspace(WorkspaceView),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TuiRequest {
@@ -54,7 +68,7 @@ impl TuiTarget {
             "scrollback" => Some(Self::Scrollback),
             "inline" => Some(Self::Inline),
             "fullscreen" => Some(Self::Fullscreen),
-            "workspace" => Some(Self::Workspace),
+            "workspace" => Some(Self::Workspace(WorkspaceView::Default)),
             _ => None,
         }
     }
@@ -64,15 +78,27 @@ impl TuiTarget {
             Self::Scrollback => Some(aw::config::TuiMode::Scrollback),
             Self::Inline => Some(aw::config::TuiMode::Inline),
             Self::Fullscreen => Some(aw::config::TuiMode::Fullscreen),
-            Self::Workspace => None,
+            Self::Workspace(_) => None,
         }
     }
 }
 pub const TUI_USAGE: &str = "/tui fullscreen|compat|workspace";
 pub fn tui_request(line: &str) -> Option<Result<TuiRequest, &'static str>> {
     let trimmed = line.trim();
-    if trimmed == "/workspace" {
-        return Some(Ok(TuiRequest::Switch(TuiTarget::Workspace)));
+    let view = match trimmed {
+        "/workspace" => Some(WorkspaceView::Default),
+        "/sessions" if cfg!(feature = "workspace") => Some(WorkspaceView::Sessions),
+        "/files" if cfg!(feature = "workspace") => Some(WorkspaceView::Files),
+        "/git" if cfg!(feature = "workspace") => Some(WorkspaceView::Git),
+        "/activity" if cfg!(feature = "workspace") => Some(WorkspaceView::Activity),
+        "/dashboard" if cfg!(feature = "workspace") => Some(WorkspaceView::Dashboard),
+        "/center" if cfg!(feature = "workspace") => Some(WorkspaceView::Center),
+        "/automations" if cfg!(feature = "workspace") => Some(WorkspaceView::Automations),
+        "/machines" if cfg!(feature = "workspace") => Some(WorkspaceView::Machines),
+        _ => None,
+    };
+    if let Some(view) = view {
+        return Some(Ok(TuiRequest::Switch(TuiTarget::Workspace(view))));
     }
     let mut parts = trimmed.split_whitespace();
     if parts.next() != Some("/tui") {
@@ -197,11 +223,74 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         surface: CommandSurface::Agent,
         supports_inline_args: false,
     },
+    #[cfg(feature = "workspace")]
+    SlashCommand {
+        name: "files",
+        usage: "/files",
+        description: "browse files without changing the Agent root",
+        surface: CommandSurface::Both,
+        supports_inline_args: false,
+    },
+    #[cfg(feature = "workspace")]
+    SlashCommand {
+        name: "git",
+        usage: "/git",
+        description: "inspect changes in the Git navigator",
+        surface: CommandSurface::Both,
+        supports_inline_args: false,
+    },
+    #[cfg(feature = "workspace")]
+    SlashCommand {
+        name: "activity",
+        usage: "/activity",
+        description: "show tools and events for this conversation",
+        surface: CommandSurface::Both,
+        supports_inline_args: false,
+    },
+    #[cfg(feature = "workspace")]
+    SlashCommand {
+        name: "dashboard",
+        usage: "/dashboard",
+        description: "show the conversation overview",
+        surface: CommandSurface::Both,
+        supports_inline_args: false,
+    },
+    #[cfg(feature = "workspace")]
+    SlashCommand {
+        name: "center",
+        usage: "/center",
+        description: "open Command Center · sessions, agents and Watch",
+        surface: CommandSurface::Both,
+        supports_inline_args: false,
+    },
+    #[cfg(feature = "workspace")]
+    SlashCommand {
+        name: "automations",
+        usage: "/automations",
+        description: "review, pause or resume schedules and see automated sessions",
+        surface: CommandSurface::Both,
+        supports_inline_args: false,
+    },
+    #[cfg(feature = "workspace")]
+    SlashCommand {
+        name: "machines",
+        usage: "/machines",
+        description: "inspect local and configured remote workspace targets",
+        surface: CommandSurface::Both,
+        supports_inline_args: false,
+    },
     SlashCommand {
         name: "minimal",
         usage: "/minimal",
         description: "return from Workspace to Agent using its configured TUI mode",
         surface: CommandSurface::Workspace,
+        supports_inline_args: false,
+    },
+    SlashCommand {
+        name: "connections",
+        usage: "/connections",
+        description: "Manage provider profiles, models and defaults",
+        surface: CommandSurface::Both,
         supports_inline_args: false,
     },
     SlashCommand {
@@ -449,6 +538,8 @@ pub struct WorkspaceCommand {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceCommandContext {
     pub terminal_focused: bool,
+    pub document_return: bool,
+    pub file_focused: bool,
     pub diff_focused: bool,
     pub navigator_focused: bool,
     pub has_recovery: bool,
@@ -471,8 +562,10 @@ impl WorkspaceCommand {
             | "terminal-promote"
             | "terminal-dock"
             | "terminal-dock-cancel" => context.terminal_focused,
-            "stage" | "unstage" | "hunk-next" | "hunk-prev" | "reviewed" | "comment"
-            | "send-review" => context.diff_focused,
+            "back-document" => context.document_return,
+            "files-reveal" => context.file_focused,
+            "git-reveal" | "stage" | "unstage" | "hunk-next" | "hunk-prev" | "reviewed"
+            | "comment" | "send-review" => context.diff_focused,
             "filter" => context.navigator_focused,
             "recover-draft" | "discard-recovery" => context.has_recovery,
             "layout-save" | "layout-load" => context.has_layout_file,
@@ -499,6 +592,12 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
         label: "Focus Agent",
         description: "open/focus the current agent composer",
         shortcut: "Esc then i",
+    },
+    WorkspaceCommand {
+        command: "connections",
+        label: "Connections",
+        description: "add, edit, test or remove local provider profiles",
+        shortcut: "",
     },
     WorkspaceCommand {
         command: "settings",
@@ -555,6 +654,24 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
         shortcut: "Ctrl+Shift+E / Alt+E → Alt+2",
     },
     WorkspaceCommand {
+        command: "back-document",
+        label: "Back to Document",
+        description: "return to the file or Review that opened this navigator",
+        shortcut: "Alt+Left",
+    },
+    WorkspaceCommand {
+        command: "files-reveal",
+        label: "Reveal in Files",
+        description: "select the focused file in its original folder",
+        shortcut: "",
+    },
+    WorkspaceCommand {
+        command: "git-reveal",
+        label: "Reveal in Git",
+        description: "select the focused Review's change or branch in its original checkout",
+        shortcut: "",
+    },
+    WorkspaceCommand {
         command: "files-open ",
         label: "Open Files folder…",
         description: "browse another local folder read only without changing the Agent",
@@ -599,7 +716,31 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
     WorkspaceCommand {
         command: "terminal-start",
         label: "New Terminal",
-        description: "explicitly launch a trusted local shell",
+        description: "use the default terminal target and startup settings",
+        shortcut: "Ctrl+Shift+`",
+    },
+    WorkspaceCommand {
+        command: "terminal-start-session",
+        label: "New session terminal",
+        description: "use the session execution boundary",
+        shortcut: "",
+    },
+    WorkspaceCommand {
+        command: "terminal-start-host",
+        label: "New host terminal",
+        description: "open an unsandboxed shell on the execution host",
+        shortcut: "",
+    },
+    WorkspaceCommand {
+        command: "terminal-start-clean",
+        label: "New clean terminal",
+        description: "session boundary without user startup files",
+        shortcut: "",
+    },
+    WorkspaceCommand {
+        command: "terminal-start-settings",
+        label: "Terminal settings…",
+        description: "target, shell, startup, directory and host confirmation",
         shortcut: "",
     },
     WorkspaceCommand {
@@ -711,7 +852,7 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
         command: "find",
         label: "Find in Focused View",
         description: "incrementally find text and jump among matches",
-        shortcut: "/",
+        shortcut: "/ or Ctrl+F",
     },
     WorkspaceCommand {
         command: "pin",
@@ -759,19 +900,19 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
         command: "hunk-next",
         label: "Next Diff Hunk",
         description: "jump to the next hunk in the focused diff",
-        shortcut: "",
+        shortcut: "]",
     },
     WorkspaceCommand {
         command: "hunk-prev",
         label: "Previous Diff Hunk",
         description: "jump to the previous hunk in the focused diff",
-        shortcut: "",
+        shortcut: "[",
     },
     WorkspaceCommand {
         command: "reviewed",
         label: "Toggle Reviewed",
         description: "mark/unmark the current review snapshot as reviewed",
-        shortcut: "",
+        shortcut: "r",
     },
     WorkspaceCommand {
         command: "comment ",
@@ -877,7 +1018,7 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
     },
     WorkspaceCommand {
         command: "quit-discard",
-        label: "Quit and Discard Draft",
+        label: "Quit and Discard All Drafts",
         description: "explicitly discard unsent/recovery text; live terminals still block",
         shortcut: "",
     },
@@ -889,7 +1030,7 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
     },
     WorkspaceCommand {
         command: "quit-all",
-        label: "Quit, Discard Draft, and Terminate Terminals",
+        label: "Quit, Discard All Drafts, and Terminate Terminals",
         description: "explicitly confirm both unsent-text discard and terminal termination",
         shortcut: "",
     },
@@ -909,7 +1050,7 @@ pub fn cycle_selection(selection: usize, len: usize, forward: bool) -> usize {
     }
 }
 
-fn fuzzy_score(candidate: &str, query: &str) -> Option<usize> {
+pub(super) fn fuzzy_score(candidate: &str, query: &str) -> Option<usize> {
     if query.is_empty() {
         return Some(0);
     }
@@ -973,8 +1114,8 @@ pub fn slash_matches(text: &str, workspace: bool) -> Vec<&'static SlashCommand> 
 
 #[cfg(feature = "workspace")]
 fn workspace_action_has_slash_equivalent(action: &WorkspaceCommand) -> bool {
-    let verb = action.command.split_whitespace().next().unwrap_or("");
-    canonical_slash_name(verb).is_some_and(|canonical| {
+    // A specific action such as "git branches" is distinct from opening /git.
+    canonical_slash_name(action.command.trim()).is_some_and(|canonical| {
         SLASH_COMMANDS
             .iter()
             .any(|spec| spec.name == canonical && spec.available(true))
@@ -1100,6 +1241,7 @@ Tab          complete selected slash command
 Ctrl+P/N     previous/next prompt history
 Ctrl+Shift+P open unified command palette, preserving the draft
 o (Sessions) open selected branch as a read-only Agent view; Enter activates
+w (Sessions) add/remove selected branch in Command Center → Watch
 F1           command palette; /keymap opens this guide
 PgUp/PgDn    read conversation · End returns to latest (fullscreen)
 F6/F7        toggle thinking activity / tool details during live work
@@ -1120,17 +1262,19 @@ Home/End     line start/end
 pub const WORKSPACE_KEYMAP: &str = "\
 Workspace
   Ctrl+Shift+P / F1   command palette
+  Ctrl+K C            Command Center · sessions, automations and machines
   :                   command palette (navigation mode)
   Ctrl+Shift+E         Files (outside terminal focus)
   Ctrl+Shift+G         Source Control (outside terminal focus)
   Alt+E               focus Explorer; Alt+W focus main content
   Alt+1..9            choose Explorer view or main tab by position
-  Ctrl+`             focus existing terminal
+  Ctrl+`             focus a terminal or show launch choices
+  Ctrl+Shift+`       new terminal using saved preferences
   Ctrl+Tab            next tab
   Ctrl+Shift+Tab      previous tab
   Ctrl+W              close current non-terminal view
   Ctrl+\\\\             split active editor right
-  Ctrl+K R            toggle Review layout
+  Ctrl+K R            toggle Code review dashboard
   Ctrl+K A / D / T    focus Agent / Diff / terminal
   Ctrl+K Z            maximize or restore the focused pane
   Ctrl+R              refresh focused view
@@ -1141,6 +1285,8 @@ Workspace
 Navigation surfaces
   ↑ ↓ ← →             navigate
   h j k l             Helix/Vim-style navigation
+  / or Ctrl+F         find in view or filter Explorer
+  n / N               next / previous matching row
   Enter               open/select or expand/collapse
   t                   toggle Tree / List where supported
   mouse               click/focus/open; drag split borders to resize
@@ -1249,7 +1395,10 @@ mod tests {
         assert_eq!(TuiTarget::parse("scrollback"), Some(TuiTarget::Scrollback));
         assert_eq!(TuiTarget::parse("inline"), Some(TuiTarget::Inline));
         assert_eq!(TuiTarget::parse("fullscreen"), Some(TuiTarget::Fullscreen));
-        assert_eq!(TuiTarget::parse("workspace"), Some(TuiTarget::Workspace));
+        assert_eq!(
+            TuiTarget::parse("workspace"),
+            Some(TuiTarget::Workspace(WorkspaceView::Default))
+        );
         for old in ["scrollback", "inline", "fullscreen", "agent"] {
             assert!(SLASH_COMMANDS.iter().all(|spec| spec.name != old));
         }
@@ -1257,12 +1406,11 @@ mod tests {
         assert_eq!(tui_request("/tui"), Some(Ok(TuiRequest::Show)));
         assert_eq!(
             tui_request("/tui workspace"),
-            Some(Ok(TuiRequest::Switch(TuiTarget::Workspace)))
+            Some(Ok(TuiRequest::Switch(TuiTarget::Workspace(
+                WorkspaceView::Default
+            ))))
         );
-        assert_eq!(
-            tui_request("/workspace"),
-            Some(Ok(TuiRequest::Switch(TuiTarget::Workspace)))
-        );
+        assert_eq!(tui_request("/workspace"), tui_request("/tui workspace"));
         assert_eq!(tui_request("/tui nope"), Some(Err(TUI_USAGE)));
         assert!(exact_slash_command("/minimal", false).is_none());
         #[cfg(feature = "workspace")]
@@ -1402,11 +1550,7 @@ mod tests {
         for slash in SLASH_COMMANDS.iter().filter(|spec| spec.available(true)) {
             assert!(
                 actions.iter().all(|action| {
-                    action
-                        .command
-                        .split_whitespace()
-                        .next()
-                        .is_none_or(|verb| canonical_slash_name(verb) != Some(slash.name))
+                    canonical_slash_name(action.command.trim()) != Some(slash.name)
                 }),
                 "{} must appear under / Commands, not > Actions",
                 slash.name

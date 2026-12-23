@@ -9,6 +9,16 @@ pub(super) enum Scope {
     Archived,
 }
 
+impl Scope {
+    pub(super) fn includes(self, session: &SavedSession) -> bool {
+        match self {
+            Self::User => !session.archived && !session.autonomous,
+            Self::Archived => session.archived,
+            Self::Autonomous => !session.archived && session.autonomous,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Unsaved,
@@ -42,10 +52,7 @@ pub(super) fn rows(input: Projection<'_>) -> Vec<Row> {
     let included_ids = input
         .sessions
         .iter()
-        .filter(|session| {
-            session.archived == want_archived
-                && (want_archived || session.autonomous == want_autonomous)
-        })
+        .filter(|session| input.scope.includes(session))
         .map(|session| session.id.as_str())
         .collect::<BTreeSet<_>>();
     let child_ids = input
@@ -65,19 +72,16 @@ pub(super) fn rows(input: Projection<'_>) -> Vec<Row> {
         && (query.is_empty() || "new".contains(&query))
     {
         out.push(Row {
-            label: "New ○".into(),
+            label: "Draft".into(),
             target: Target::Unsaved,
         });
     }
 
     for session in input.sessions {
-        if session.archived != want_archived
-            || (!want_archived && session.autonomous != want_autonomous)
-        {
+        if !input.scope.includes(session) {
             continue;
         }
-        let title_matches = session.title.to_lowercase().contains(&query)
-            || session.directory.to_lowercase().contains(&query);
+        let title_matches = matches_session(session, &query);
 
         if input.list {
             push_list_row(&mut out, session, title_matches, &query, &input);
@@ -113,15 +117,12 @@ pub(super) fn rows(input: Projection<'_>) -> Vec<Row> {
             continue;
         }
 
-        let collapsed = input.collapsed.contains(&session.id);
+        // Even a single branch is a real target: the title folds the session;
+        // Main opens its writer. A search temporarily reveals matching rows.
+        let collapsed = query.is_empty() && input.collapsed.contains(&session.id);
         let active = input.active_session == Some(session.id.as_str());
         out.push(Row {
-            label: format!(
-                "{}{} {}",
-                if active { "◆" } else { " " },
-                if collapsed { "▸" } else { "▾" },
-                session.title
-            ),
+            label: format!("{} {}", if collapsed { "▸" } else { "▾" }, session.title),
             target: Target::Root {
                 session: session.id.clone(),
             },
@@ -130,7 +131,13 @@ pub(super) fn rows(input: Projection<'_>) -> Vec<Row> {
             continue;
         }
 
-        push_branch_tree(&mut out, session, active, input.active_branch, &query);
+        push_branch_tree(
+            &mut out,
+            session,
+            active,
+            input.active_branch,
+            if title_matches { "" } else { &query },
+        );
         let mut subagent_seen = BTreeSet::new();
         push_subagents(
             &mut out,
@@ -145,6 +152,31 @@ pub(super) fn rows(input: Projection<'_>) -> Vec<Row> {
         );
     }
     out
+}
+
+pub(super) fn matches_session(session: &SavedSession, query: &str) -> bool {
+    query.is_empty()
+        || session.title.to_lowercase().contains(query)
+        || session.directory.to_lowercase().contains(query)
+}
+
+pub(super) fn primary_branch<'a>(
+    session: &'a SavedSession,
+    active_session: Option<&str>,
+    active_branch: &str,
+) -> Option<&'a SavedBranch> {
+    if active_session == Some(session.id.as_str()) {
+        session
+            .branches
+            .iter()
+            .find(|branch| branch.id == active_branch)
+    } else {
+        session
+            .branches
+            .iter()
+            .find(|branch| branch.name == "main")
+            .or_else(|| session.branches.first())
+    }
 }
 
 fn push_list_row(
@@ -166,17 +198,8 @@ fn push_list_row(
             .branches
             .iter()
             .find(|branch| branch.name.to_lowercase().contains(query))
-    } else if input.active_session == Some(session.id.as_str()) {
-        session
-            .branches
-            .iter()
-            .find(|branch| branch.id == input.active_branch)
     } else {
-        session
-            .branches
-            .iter()
-            .find(|branch| branch.name == "main")
-            .or_else(|| session.branches.first())
+        primary_branch(session, input.active_session, input.active_branch)
     };
     if let Some(branch) = branch {
         out.push(Row {
@@ -250,8 +273,12 @@ fn push_branch_tree(
                     label: format!(
                         "  {}{connector} {}{}",
                         "  ".repeat(depth),
-                        if active { "◆ " } else { "" },
-                        branch.name
+                        if active { "● " } else { "" },
+                        if branch.name == "main" {
+                            "Main"
+                        } else {
+                            &branch.name
+                        }
                     ),
                     target: Target::Branch {
                         session: self.session_id.to_owned(),
@@ -398,7 +425,7 @@ fn push_subagents(
         }
 
         let child_active = input.active_session == Some(child.id.as_str());
-        let collapsed = input.collapsed.contains(&child.id);
+        let collapsed = query.is_empty() && input.collapsed.contains(&child.id);
         let state = match relation.state.as_str() {
             "running" => "●",
             "completed" => "✓",
@@ -415,13 +442,7 @@ fn push_subagents(
             label: format!(
                 "{} └─ {}{} {} · d{} · {}",
                 "  ".repeat(depth),
-                if child_active {
-                    "*"
-                } else if collapsed {
-                    ">"
-                } else {
-                    "v"
-                },
+                if collapsed { "▸ " } else { "▾ " },
                 state,
                 child.title,
                 relation.depth,
@@ -445,11 +466,15 @@ fn push_subagents(
                         "{}   └─ {}{}",
                         "  ".repeat(depth),
                         if child_active && input.active_branch == branch.id {
-                            "* "
+                            "● "
                         } else {
                             ""
                         },
-                        branch.name,
+                        if branch.name == "main" {
+                            "Main"
+                        } else {
+                            &branch.name
+                        },
                     ),
                     target: Target::Branch {
                         session: child.id.clone(),
@@ -518,7 +543,7 @@ mod tests {
         });
         assert!(visible
             .iter()
-            .any(|row| { matches!(&row.target, Target::Root { session } if session == "child") }));
+            .any(|row| { matches!(&row.target, Target::Branch { session, branch } if session == "child" && branch == "main") }));
         assert!(!visible.iter().any(|row| row.label.contains("parent")));
     }
 

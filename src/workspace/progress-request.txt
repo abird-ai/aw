@@ -1,0 +1,1 @@
+End each reply with a brief running summary under the heading ## Summary, then a flat Markdown checklist under ## Todo. Use - [x] for finished items and - [ ] for remaining work. Include the entire list each time.

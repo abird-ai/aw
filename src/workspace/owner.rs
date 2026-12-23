@@ -4,7 +4,7 @@ use crate::{runtime, Host};
 use aw::{AgentEvent, CancellationToken, Error, Result};
 use aw_agent_core::Turn;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -62,7 +62,8 @@ pub struct Snapshot {
     pub session_title: Option<String>,
     pub title_target: Option<Arc<aw_store::AgentSnapshot>>,
     pub branch: String,
-    pub model: String,
+    pub model: Option<String>,
+    pub model_choices: Arc<[crate::tui::completion::Value]>,
     pub profile: String,
     pub provider: String,
     pub effort: String,
@@ -71,6 +72,9 @@ pub struct Snapshot {
     /// Lossless current Agent binding for same-root disclosure admission.
     /// `root` above is display text; Files retain their own launch capability.
     pub agent_root: Option<PathBuf>,
+    /// Configured tool site, not the provider or a human browsing target.
+    pub execution_site: String,
+    pub working_directory: PathBuf,
     pub tools: String,
     pub needs_inspection: bool,
     pub turns: Arc<Vec<Turn>>,
@@ -80,11 +84,14 @@ pub struct Snapshot {
     pub turn_started: Option<std::time::Instant>,
     pub live_tools: Vec<aw_agent_core::ToolRecord>,
     pub rejected_prompt: String,
+    pub rejected_error: Option<String>,
     pub rejected_revision: u64,
     pub activity: VecDeque<String>,
     /// P6-8C opt-in factual, ephemeral v2 UI-only EventRail, never Agent
     /// messages, paid receipts, or a second durable Session event log.
     pub event_rail: Option<aw_ui_extension::status_events::EventRail>,
+    #[cfg(feature = "pipelines")]
+    pub schedules: Option<Arc<[aw_store::ScheduleSummary]>>,
     pub sessions: Vec<SavedSession>,
     pub subagents: Vec<SavedSubagent>,
     pub delegation_budget: Option<SavedDelegationBudget>,
@@ -98,6 +105,19 @@ pub struct Snapshot {
     pub session_tps: Option<f64>,
 }
 impl Snapshot {
+    pub fn before_first_turn(&self) -> bool {
+        self.session.is_none()
+            && self.turns.is_empty()
+            && self.pending_prompt.is_empty()
+            && self.live_tools.is_empty()
+            && !self.busy
+            && !self.needs_inspection
+    }
+
+    pub fn model_label(&self) -> &str {
+        self.model.as_deref().unwrap_or("not configured")
+    }
+
     fn new(host: &Host) -> Self {
         Self {
             generation: 0,
@@ -110,12 +130,12 @@ impl Snapshot {
             session_title: None,
             title_target: None,
             branch: "main".into(),
-            model: host
-                .settings
-                .profile
-                .model
-                .clone()
-                .unwrap_or_else(|| "not configured".into()),
+            model_choices: crate::completions::models(
+                &host.settings.profile_name,
+                &host.settings.profile,
+            )
+            .into(),
+            model: host.settings.profile.model.clone(),
             profile: host.settings.profile_name.clone(),
             provider: host.settings.profile.kind.label().into(),
             effort: host
@@ -131,6 +151,8 @@ impl Snapshot {
             ),
             root: host.tools.root.display().to_string(),
             agent_root: host.tools.root.canonicalize().ok(),
+            execution_site: host.tools.execution_site.clone(),
+            working_directory: host.context.working_directory.clone(),
             tools: host.tools.mode.to_string(),
             needs_inspection: false,
             turns: Arc::new(vec![]),
@@ -140,9 +162,12 @@ impl Snapshot {
             turn_started: None,
             live_tools: Vec::new(),
             rejected_prompt: String::new(),
+            rejected_error: None,
             rejected_revision: 0,
             activity: VecDeque::new(),
             event_rail: None,
+            #[cfg(feature = "pipelines")]
+            schedules: None,
             sessions: vec![],
             subagents: vec![],
             delegation_budget: None,
@@ -156,6 +181,17 @@ impl Snapshot {
             session_tps: None,
         }
     }
+    // Volatile observations belong to the selected branch, not the window.
+    fn clear_branch_views(&mut self) {
+        self.activity.clear();
+        self.rejected_error = None;
+        self.event_rail = None;
+        self.auxiliary_output = None;
+        self.tree.clear();
+        self.context_output.clear();
+        self.live_tools.clear();
+    }
+
     fn activity(&mut self, line: String) {
         while self.activity.len() >= 256 {
             self.activity.pop_front();
@@ -210,6 +246,11 @@ pub enum Command {
     Switch(String),
     New,
     Title(Arc<aw_store::AgentSnapshot>, crate::TitleEdit),
+    #[cfg(feature = "pipelines")]
+    SetSchedulePaused {
+        expected: Box<aw_store::ScheduleSummary>,
+        paused: bool,
+    },
     SetSessionsArchived {
         sessions: Vec<String>,
         archived: bool,
@@ -227,28 +268,35 @@ pub enum Command {
     GitIndex(super::git::IndexRequest),
     Stop,
 }
+#[derive(Default)]
+struct PendingUi {
+    settings: Option<aw::config::UiConfig>,
+    watch: Option<BTreeSet<aw::config::WorkspaceBranch>>,
+}
+
 pub struct Worker {
     pub projection: Projection,
     tx: mpsc::SyncSender<Command>,
-    pending_ui: Arc<Mutex<Option<aw::config::UiConfig>>>,
+    pending_ui: Arc<Mutex<PendingUi>>,
     thread: Option<thread::JoinHandle<Host>>,
 }
-fn apply_pending_ui(
-    host: &mut Host,
-    view: &Projection,
-    pending_ui: &Arc<Mutex<Option<aw::config::UiConfig>>>,
-) {
-    let next = pending_ui
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    if let Some(ui) = next {
-        if let Err(error) = host.apply_ui(ui) {
-            view.change(|snapshot| {
-                snapshot.status = crate::terminal::safe_text(&error.to_string());
-                snapshot.activity(format!("error: {}", snapshot.status));
-            });
-        }
+fn apply_pending_ui(host: &mut Host, view: &Projection, pending_ui: &Mutex<PendingUi>) {
+    let PendingUi { settings, watch } = std::mem::take(
+        &mut *pending_ui
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    if settings.is_none() && watch.is_none() {
+        return;
+    }
+    if let Some(watch) = watch {
+        host.file_config.workspace_watch = watch;
+    }
+    if let Err(error) = host.apply_ui(settings.unwrap_or_else(|| host.ui.clone())) {
+        view.change(|snapshot| {
+            snapshot.status = crate::terminal::safe_text(&error.to_string());
+            snapshot.activity(format!("error: {}", snapshot.status));
+        });
     }
 }
 
@@ -271,7 +319,7 @@ impl Worker {
             branch_reader: Arc::new(Mutex::new(branch_reader)),
         };
         let view = projection.clone();
-        let pending_ui = Arc::new(Mutex::new(None));
+        let pending_ui = Arc::new(Mutex::new(PendingUi::default()));
         let owner_pending_ui = pending_ui.clone();
         let worker=thread::Builder::new().name("aw-workspace-owner".into()).spawn(move||{
             let mut host=host;
@@ -306,13 +354,23 @@ impl Worker {
         })
     }
     pub fn persist_ui(&self, ui: aw::config::UiConfig) -> Result<()> {
+        self.queue_ui(|pending| pending.settings = Some(ui))
+    }
+
+    pub fn persist_watch(&self, watch: BTreeSet<aw::config::WorkspaceBranch>) -> Result<()> {
+        self.queue_ui(|pending| pending.watch = Some(watch))
+    }
+
+    fn queue_ui(&self, update: impl FnOnce(&mut PendingUi)) -> Result<()> {
         if self.projection.snapshot().fatal {
             return Err(Error::Storage("workspace owner failed; exit and recover"));
         }
-        *self
-            .pending_ui
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ui);
+        update(
+            &mut self
+                .pending_ui
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
         match self.tx.try_send(Command::PersistUiWake) {
             Ok(()) | Err(mpsc::TrySendError::Full(Command::PersistUiWake)) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => Ok(()),
@@ -435,28 +493,32 @@ fn saved_workspace_sessions(
     Ok((sessions, subagents, reader))
 }
 
-fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
-    let current = host.persistent.as_ref().map(|p| p.view());
-    let source: Result<Option<(aw_store::SessionStore, aw_agent_core::PrincipalId)>> = (|| {
-        if host.store_backend != crate::resources_cli::SessionStoreBackendArg::Sqlite {
+fn workspace_source(
+    host: &mut Host,
+) -> Result<Option<(aw_store::SessionStore, aw_agent_core::PrincipalId)>> {
+    if host.store_backend != crate::resources_cli::SessionStoreBackendArg::Sqlite {
+        return Ok(None);
+    }
+    if host.persistent.is_none() && host.sqlite_store.is_none() {
+        let Some(path) = host.state_dir.as_ref() else {
+            return Ok(None);
+        };
+        // Do not initialize missing State merely to browse a saved view.
+        if !path.join("sessions.sqlite3").try_exists()? {
             return Ok(None);
         }
-        if host.persistent.is_none() && host.sqlite_store.is_none() {
-            let Some(path) = host.state_dir.as_ref() else {
-                return Ok(None);
-            };
-            // Do not initialize missing State merely to browse a saved view.
-            if !path.join("sessions.sqlite3").try_exists()? {
-                return Ok(None);
-            }
-        }
-        let store = host.sqlite_store()?;
-        let actor = match &host.persistent {
-            Some(saved) => saved.actor.clone(),
-            None => aw::sessions::actor(&host.context, false)?,
-        };
-        Ok(Some((store, actor)))
-    })();
+    }
+    let store = host.sqlite_store()?;
+    let actor = match &host.persistent {
+        Some(saved) => saved.actor.clone(),
+        None => aw::sessions::actor(&host.context, false)?,
+    };
+    Ok(Some((store, actor)))
+}
+
+fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
+    let current = host.persistent.as_ref().map(|p| p.view());
+    let source = workspace_source(host);
     let current_budget = match (&host.persistent, &current) {
         (Some(persistent), Some(Ok(current))) => persistent
             .store
@@ -475,9 +537,17 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         _ => None,
     };
     let mut session_projection = None;
+    #[cfg(feature = "pipelines")]
+    let mut schedules = None;
+    let mut store_actor = None;
     let reader = match source {
         Ok(Some((store, actor))) => {
+            store_actor = Some(actor.as_str().to_owned());
             if with_sessions {
+                #[cfg(feature = "pipelines")]
+                {
+                    schedules = store.schedule_summaries(&actor).ok().map(Arc::from);
+                }
                 match saved_workspace_sessions(&store, &actor) {
                     Ok((sessions, subagents, reader)) => {
                         session_projection = Some((sessions, subagents));
@@ -516,16 +586,28 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         _ => None,
     };
     let agent_root = host.tools.root.canonicalize().ok();
+    let reload_models = with_sessions || {
+        let previous = view.data.lock().unwrap_or_else(|e| e.into_inner());
+        previous.profile != host.settings.profile_name
+            || previous.model != host.settings.profile.model
+    };
+    let model_choices = reload_models
+        .then(|| crate::completions::models(&host.settings.profile_name, &host.settings.profile));
     view.change(|s| {
+        if let Some(models) = model_choices {
+            s.model_choices = models.into();
+        }
         s.session_title = title_target.as_ref().map(|target| target.title.clone());
         s.title_target = title_target;
+        // Never carry an inventory across a change of State or principal.
+        if s.store_id != store_id || store_actor.as_ref().is_some_and(|actor| &s.actor != actor) {
+            session_projection.get_or_insert_with(Default::default);
+        }
+        if let Some(actor) = store_actor {
+            s.actor = actor;
+        }
         s.store_id = store_id;
-        s.model = host
-            .settings
-            .profile
-            .model
-            .clone()
-            .unwrap_or_else(|| "not configured".into());
+        s.model = host.settings.profile.model.clone();
         s.profile = host.settings.profile_name.clone();
         s.provider = host.settings.profile.kind.label().into();
         s.effort = host
@@ -535,6 +617,8 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
             .map_or_else(String::new, |effort| effort.label().into());
         s.root = host.tools.root.display().to_string();
         s.agent_root = agent_root;
+        s.execution_site.clone_from(&host.tools.execution_site);
+        s.working_directory = host.context.working_directory.clone();
         s.tools = host.tools.mode.to_string();
         s.session_tps = host.session_performance.average_output_tps();
         if let Some(a) = &host.agent {
@@ -557,8 +641,7 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
             s.status = e.to_string();
             s.turns = Arc::new(vec![]);
             s.context_blocks.clear();
-            s.tree.clear();
-            s.context_output.clear();
+            s.clear_branch_views();
             s.live.clear();
         }
         if host.persistent.is_none() {
@@ -575,6 +658,10 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         s.delegation_budget = current_budget.clone();
         s.loaded_resources = host.loaded_resources.with_context_blocks(&s.context_blocks);
         if let Some((sessions, subagents)) = session_projection {
+            #[cfg(feature = "pipelines")]
+            {
+                s.schedules = schedules;
+            }
             s.sessions = sessions;
             s.subagents = subagents;
         }
@@ -592,6 +679,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 s.turn_started = Some(started);
                 s.live_tools.clear();
                 s.pending_prompt = prompt.clone();
+                s.rejected_error = None;
                 s.auxiliary_output = None;
                 s.status = "Preparing request with current account/tool grants".into();
                 s.performance = None;
@@ -602,6 +690,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     s.pending_prompt.clear();
                     s.live.clear();
                     s.rejected_prompt = prompt.clone();
+                    s.rejected_error = Some(crate::terminal::safe_text(&error.to_string()));
                     s.rejected_revision = s.rejected_revision.wrapping_add(1);
                     s.activity(
                         "Prompt was not admitted; rejected input preserved for recovery".into(),
@@ -665,7 +754,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                                                 .ok();
                                         }
                                         let ctx = aw_ui_extension::Context {
-                                            model: s.model.clone(),
+                                            model: s.model_label().into(),
                                             profile: s.profile.clone(),
                                             provider: s.provider.clone(),
                                             effort: s.effort.clone(),
@@ -744,10 +833,13 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                                             } else if s.live_tools.len() < 32 {
                                                 s.live_tools.push(record.clone());
                                             }
+                                            s.status = "Continuing turn".into();
                                             s.activity(format!(
-                                                "tool {}: {:?}",
+                                                "tool {}: {}",
                                                 aw::presentation::tool_label(record),
-                                                record.status
+                                                crate::tui::agent_chrome::factual_tool_status(
+                                                    record
+                                                )
                                             ));
                                         }
                                         AgentEvent::InvocationFinished { record, .. } => {
@@ -795,6 +887,10 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             {
                 view.change(|s| {
                     s.rejected_prompt = recovery;
+                    s.rejected_error = result
+                        .as_ref()
+                        .err()
+                        .map(|e| crate::terminal::safe_text(&e.to_string()));
                     s.rejected_revision = s.rejected_revision.wrapping_add(1);
                 });
             }
@@ -840,6 +936,20 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             });
         }
         Command::Refresh => refresh(host, view, true),
+        #[cfg(feature = "pipelines")]
+        Command::SetSchedulePaused { expected, paused } => {
+            let result = workspace_source(host).and_then(|source| {
+                let (store, actor) = source.ok_or(Error::Denied("schedule State unavailable"))?;
+                store.schedule_set_paused_reviewed(&actor, &expected, paused)
+            });
+            // Republish even on conflicts. Never retry against the new generation.
+            refresh(host, view, true);
+            result?;
+            view.change(|s| {
+                let action = if paused { "Paused" } else { "Resumed" };
+                s.status = format!("{action} · {}", expected.name);
+            });
+        }
         Command::Tree => {
             let p = host.stored()?;
             let branches = p.branches()?;
@@ -885,8 +995,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             view.change(|s| {
                 s.pending_prompt.clear();
                 s.live.clear();
-                s.auxiliary_output = None;
-                s.tree.clear();
+                s.clear_branch_views();
                 s.status = "New agent; current account/tool grants unchanged".into();
             });
             refresh(host, view, true);
@@ -949,8 +1058,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             };
             host.activate_saved_session(p)?;
             view.change(|s| {
-                s.auxiliary_output = None;
-                s.tree.clear();
+                s.clear_branch_views();
                 s.status =
                     "Loaded selected Agent using its saved directory, tool root, profile and model"
                         .into();
@@ -960,16 +1068,15 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             let next = host.stored()?.switch_branch(&branch)?;
             host.replace(next)?;
             view.change(|s| {
-                s.auxiliary_output = None;
-                s.tree.clear();
+                s.clear_branch_views();
+                s.status = "Switched conversation branch".into();
             });
         }
         Command::Fork { name, at } => {
             let next = host.stored()?.fork(&name, at.as_deref())?;
             host.replace(next)?;
             view.change(|s| {
-                s.auxiliary_output = None;
-                s.tree.clear();
+                s.clear_branch_views();
                 s.status = "Fork created at current safe boundary; no files copied".into();
             });
         }
@@ -1139,9 +1246,12 @@ mod branch_reader_tests {
             let initial = view.snapshot();
             assert_eq!(initial.agent_root, Some(original.canonicalize().unwrap()));
             assert_ne!(initial.agent_root, Some(PathBuf::from(&initial.root)));
+            assert_eq!(initial.execution_site, "local");
             host.tools.root = resumed.clone();
+            host.tools.execution_site = "builder".into();
             refresh(&mut host, &view, false);
             let refreshed = view.snapshot();
+            assert_eq!(refreshed.execution_site, "builder");
             assert_eq!(refreshed.agent_root, Some(resumed.canonicalize().unwrap()));
             assert_ne!(refreshed.agent_root, Some(PathBuf::from(&refreshed.root)));
             assert!(!original.join("state").exists());
@@ -1224,7 +1334,9 @@ mod branch_reader_tests {
             )
             .is_err());
             let selected = view.snapshot().title_target.unwrap();
+            view.change(|s| s.activity("previous conversation".into()));
             execute(&mut host, &view, Command::New).unwrap();
+            assert!(view.snapshot().activity.is_empty());
             assert!(execute(
                 &mut host,
                 &view,

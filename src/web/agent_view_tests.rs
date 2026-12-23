@@ -97,7 +97,6 @@ fn read_fixture_with_storage(durable: bool) -> ReadFixture {
         None,
         ApplicationScope {
             workspace_options: None,
-            address: HOST.parse().unwrap(),
             browser: resolve_browser_origin(HOST.parse().unwrap(), None).unwrap(),
             pairing_code: CODE.into(),
             local_owner_uid: context.effective_uid,
@@ -194,6 +193,16 @@ async fn unsaved_catalog_and_exact_branches_share_owner_without_activation_or_ef
     assert_eq!(catalog["source_epoch"], before_snapshot["instance"]);
     assert_eq!(catalog["sessions"].as_array().unwrap().len(), 2);
     assert!(!catalog.to_string().contains("system_prompt"));
+    let first = catalog["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == a.id)
+        .unwrap();
+    assert_eq!(first["fork_parents"][&alternate.id], main.id);
+    assert_eq!(first["automation"], false);
+    #[cfg(feature = "pipelines")]
+    assert_eq!(catalog["rules"], serde_json::json!([]));
     let _held_agent = f.state.0.session.agent.lock().await;
     for (session, branch) in [
         (&a.id, &main.id),
@@ -472,7 +481,6 @@ async fn first_prompt_admits_original_unsaved_target_and_retries_without_another
         None,
         ApplicationScope {
             workspace_options: None,
-            address: HOST.parse().unwrap(),
             browser: resolve_browser_origin(HOST.parse().unwrap(), None).unwrap(),
             pairing_code: CODE.into(),
             local_owner_uid: local.context.effective_uid,

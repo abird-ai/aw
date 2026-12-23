@@ -44,6 +44,8 @@ mod source_retention_rpc;
 #[cfg(all(feature = "team", target_os = "linux"))]
 mod team;
 mod view_projection;
+#[cfg(all(feature = "web", target_os = "linux"))]
+mod web_service;
 // Opt-in host-only Actor/child services. 9C gates authenticated stdio
 // owner operations behind an explicit exact durable Session selection.
 #[allow(dead_code)]
@@ -79,6 +81,7 @@ use std::{
 #[command(
     name = "aw",
     version,
+    styles = cli_styles(),
     about = "One agentic workspace binary: chat by default, durable resources and local/remote roles on demand.",
     long_about = None,
     args_conflicts_with_subcommands = true,
@@ -369,7 +372,8 @@ enum TopCommand {
         #[command(subcommand)]
         command: Option<resources_cli::AgentCommand>,
     },
-    /// Open the local browser Workspace.
+    /// Open the browser Workspace (loopback by default).
+    #[command(args_conflicts_with_subcommands = true)]
     Web {
         #[command(flatten)]
         args: WebCommandCliArgs,
@@ -736,6 +740,59 @@ impl OwnerTargetCliArgs {
     }
 }
 
+const DEFAULT_WEB_PORT: u16 = 8787;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum WebModeArg {
+    #[default]
+    Auto,
+    Local,
+    Paired,
+    Trusted,
+}
+
+impl WebModeArg {
+    fn local_settings(self, listen: SocketAddr, shared_owner: bool) -> Result<bool> {
+        match self {
+            Self::Auto => Ok(!shared_owner && listen.ip().is_loopback()),
+            Self::Local if shared_owner => Err(Error::Config(
+                "aw agent --web-serve always requires pairing; use aw web for local Settings".into(),
+            )),
+            Self::Trusted if shared_owner => Err(Error::Config(
+                "--web-mode trusted is available only on standalone aw web".into(),
+            )),
+            Self::Local | Self::Trusted => Ok(true),
+            Self::Paired => Ok(false),
+        }
+    }
+}
+
+fn parse_web_listen(value: &str) -> std::result::Result<SocketAddr, &'static str> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    const USAGE: &str = "expected IP, IP:PORT, [IPv6]:PORT or :PORT (0 lets the OS choose)";
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return Ok(address);
+    }
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let ip = if value.eq_ignore_ascii_case("localhost") {
+        loopback
+    } else if let Ok(ip) = value.parse::<IpAddr>() {
+        ip
+    } else if let Some(ip) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        IpAddr::V6(ip.parse::<Ipv6Addr>().map_err(|_| USAGE)?)
+    } else if let Some((host, port)) = value.split_once(':') {
+        if (!host.is_empty() && !host.eq_ignore_ascii_case("localhost"))
+            || !port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(USAGE);
+        }
+        return Ok(SocketAddr::new(loopback, port.parse().map_err(|_| USAGE)?));
+    } else {
+        return Err(USAGE);
+    };
+    Ok(SocketAddr::new(ip, DEFAULT_WEB_PORT))
+}
+
 #[derive(clap::Args, Debug, Default)]
 #[command(next_help_heading = "Web & sharing")]
 pub(crate) struct WebCliArgs {
@@ -747,13 +804,38 @@ pub(crate) struct WebCliArgs {
         requires = "tool_root"
     )]
     bash_sandbox: Option<PathBuf>,
-    /// Browser listener address; in agent mode requires --serve-web.
+    /// Browser access: auto (default) uses local Settings on loopback and pairing elsewhere.
+    /// Local gives anyone who can reach the listener owner access without pairing.
+    /// Paired requires a code even on loopback. Trusted remembers up to four HTTPS owner browsers for 30 days each.
+    #[arg(long, value_enum)]
+    web_mode: Option<WebModeArg>,
+    /// PEM certificate chain for --web-mode trusted.
+    #[arg(long, value_name = "FILE")]
+    web_tls_cert: Option<PathBuf>,
+    /// Owner-only PEM private key file for --web-mode trusted.
+    #[arg(long, value_name = "FILE")]
+    web_tls_key: Option<PathBuf>,
+    /// Trusted HTTPS via the local Tailscale CLI. Bind the node's Tailscale IP unless --web-listen is given.
+    /// Calls tailscale cert; issuance publishes the node DNS name in public certificate logs.
+    #[arg(long, conflicts_with_all = ["web_tls_cert", "web_tls_key"])]
+    web_tailscale_cert: bool,
+    /// Save standalone web launch defaults to config.toml instead of starting a listener.
+    #[arg(long, conflicts_with = "web_reset_trust")]
+    web_save_defaults: bool,
+    /// Skip saved [web] defaults for this launch (other configuration still applies).
     #[arg(long)]
+    web_ignore_defaults: bool,
+    /// Revoke all remembered browsers and issue a fresh pairing code on this trusted start.
+    #[arg(long)]
+    web_reset_trust: bool,
+    /// Bind IP[:PORT] (default 127.0.0.1:8787). :PORT uses loopback; port 0 lets the OS choose.
+    /// Use 0.0.0.0 or [::] for all interfaces. Access is set by --web-mode.
+    #[arg(long, value_parser = parse_web_listen, value_name = "ADDRESS")]
     listen: Option<SocketAddr>,
-    /// Exact browser-visible loopback origin, e.g. http://127.0.0.1:18787 for an SSH forward.
-    /// Defaults to the listener's actual http://host:port.
-    #[arg(long = "browser-origin", value_name = "HTTP_LOOPBACK_ORIGIN")]
-    browser_origin: Option<String>,
+    /// Pin one HTTPS origin for trusted, or repeat for HTTP. Include auto to also allow the default local names and IP.
+    /// Use http://HOST:0 for the bound port, or an explicit port for a forward.
+    #[arg(long = "browser-origin", value_name = "auto|ORIGIN")]
+    browser_origin: Vec<String>,
     /// Explicitly allow browser-originated model turns to use current tool grants.
     #[arg(long)]
     allow_web_tools: bool,
@@ -763,12 +845,12 @@ pub(crate) struct WebCliArgs {
     /// Review each direct local Bash command before it can start.
     #[arg(long)]
     web_approve_bash: bool,
-    /// Grant the browser Files/Git workspace view over the selected local root.
-    #[arg(long)]
-    web_workspace: bool,
-    /// Grant the browser UNSANDBOXED terminal surface.
-    #[arg(long)]
-    allow_web_terminals: bool,
+    /// Grant Files/Git over the selected local root. Use =false to disable.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    web_workspace: Option<bool>,
+    /// Grant UNSANDBOXED browser terminals. Use =false to disable.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    allow_web_terminals: Option<bool>,
     #[arg(long = "web-site")]
     web_sites: Vec<String>,
     /// Owner-private JSON definition for one remote read-only Workspace target. Repeatable.
@@ -1035,8 +1117,16 @@ enum AppModeArg {
 }
 
 #[derive(clap::Args, Debug)]
-#[cfg_attr(target_os = "linux", command(mut_arg("bash_sandbox", |arg| arg.requires("print"))))]
 struct RootRunCliArgs {
+    /// Owner-private SSH terminal profile for the selected MCP execution site.
+    #[cfg(all(feature = "workspace", unix))]
+    #[arg(
+        long = "workspace-ssh-terminal",
+        value_name = "PRIVATE_JSON",
+        requires = "execution_site",
+        conflicts_with_all = ["print", "web"]
+    )]
+    ssh_terminal: Option<PathBuf>,
     #[command(flatten)]
     startup: AgentStartupArgs,
     #[command(flatten)]
@@ -1098,8 +1188,16 @@ pub(crate) struct OpenCliArgs {
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct WorkspaceOpenCliArgs {
+    /// Owner-private SSH terminal profile for the selected MCP execution site.
+    #[cfg(all(feature = "workspace", unix))]
+    #[arg(long = "workspace-ssh-terminal", value_name = "PRIVATE_JSON", requires = "execution_site")]
+    ssh_terminal: Option<PathBuf>,
     #[command(flatten)]
     run: OpenCliArgs,
+    /// Pin the local session's Linux Bash isolation profile.
+    #[cfg(target_os = "linux")]
+    #[arg(long = "tools-bash-sandbox", value_name = "FILE", requires = "tool_root")]
+    bash_sandbox: Option<PathBuf>,
     /// Explicit private layout file; only view descriptors, never draft/history/secrets.
     #[arg(long)]
     workspace_layout: Option<PathBuf>,
@@ -1308,6 +1406,9 @@ struct AgentCliArgs {
 
 #[derive(clap::Args, Debug)]
 struct WebCommandCliArgs {
+    #[cfg(all(feature = "web", target_os = "linux"))]
+    #[command(subcommand)]
+    command: Option<web_service::Command>,
     #[command(flatten)]
     provider: ProviderCliArgs,
     #[command(flatten)]
@@ -1428,12 +1529,23 @@ pub(crate) struct RunArgs {
     account: Option<String>,
     open_workspace_ui: bool,
     agent_mode: bool,
+    #[cfg(all(feature = "workspace", unix))]
+    ssh_terminal: Option<PathBuf>,
     #[cfg(feature = "workspace")]
     workspace_layout: Option<PathBuf>,
     #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
     workspace_remote_targets: Vec<PathBuf>,
+    #[cfg(feature = "web")]
+    web_launch: aw::web::WebLaunch,
+    web_mode: Option<WebModeArg>,
+    web_tls_cert: Option<PathBuf>,
+    web_tls_key: Option<PathBuf>,
+    web_tailscale_cert: bool,
+    web_reset_trust: bool,
+    web_save_defaults: bool,
+    web_ignore_defaults: bool,
     listen: Option<SocketAddr>,
-    browser_origin: Option<String>,
+    browser_origin: Vec<String>,
     profile: Option<String>,
     model: Option<String>,
     base_url: Option<String>,
@@ -1466,8 +1578,8 @@ pub(crate) struct RunArgs {
     allow_web_tools: bool,
     web_approve_write: bool,
     web_approve_bash: bool,
-    web_workspace: bool,
-    allow_web_terminals: bool,
+    web_workspace: Option<bool>,
+    allow_web_terminals: Option<bool>,
     web_sites: Vec<String>,
     #[cfg(all(feature = "net", feature = "surfaces"))]
     web_remote_targets: Vec<PathBuf>,
@@ -1514,6 +1626,66 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
+    fn apply_web_defaults(&mut self, saved: &config::WebConfig) -> Result<()> {
+        use clap::ValueEnum;
+        let mode = WebModeArg::from_str(saved.mode.as_deref().unwrap_or("auto"), false)
+            .map_err(|_| Error::Config("invalid [web].mode".into()))?;
+        let listen = saved.listen.as_deref().map(parse_web_listen).transpose()
+            .map_err(|message| Error::Config(format!("[web].listen: {message}")))?;
+        let mode_changed = self.web_mode.is_some_and(|choice| choice != mode);
+        let address_changed = self.listen.is_some() && self.listen != listen;
+        self.web_mode.get_or_insert(mode);
+        self.listen = self.listen.or(listen);
+
+        // A different access mode must not inherit an incompatible TLS source,
+        // origin, or workspace grant. Never carry permissions to a new bind.
+        if !mode_changed {
+            if self.browser_origin.is_empty() {
+                self.browser_origin.clone_from(&saved.browser_origins);
+            }
+            if !(self.web_tailscale_cert || self.web_tls_cert.is_some() || self.web_tls_key.is_some()) {
+                if saved.tailscale_cert && (saved.tls_cert.is_some() || saved.tls_key.is_some()) {
+                    return Err(Error::Config("choose one [web] TLS source".into()));
+                }
+                for path in [&saved.tls_cert, &saved.tls_key].into_iter().flatten() {
+                    if !path.is_absolute() {
+                        return Err(Error::Config("saved TLS paths must be absolute".into()));
+                    }
+                }
+                self.web_tailscale_cert = saved.tailscale_cert;
+                self.web_tls_cert.clone_from(&saved.tls_cert);
+                self.web_tls_key.clone_from(&saved.tls_key);
+            }
+            if !address_changed || saved.workspace == Some(false) {
+                self.web_workspace = self.web_workspace.or(saved.workspace);
+            }
+            if !address_changed && self.web_workspace != Some(false) {
+                self.allow_web_terminals.get_or_insert(saved.allow_terminals);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "web")]
+    fn web_defaults(&self) -> Result<config::WebConfig> {
+        use clap::ValueEnum;
+        for path in [&self.web_tls_cert, &self.web_tls_key].into_iter().flatten() {
+            if !path.is_absolute() {
+                return Err(Error::Config("use absolute paths when saving TLS defaults".into()));
+            }
+        }
+        Ok(config::WebConfig {
+            mode: self.web_mode.unwrap_or_default().to_possible_value().map(|v| v.get_name().to_owned()),
+            listen: self.listen.map(|address| address.to_string()),
+            browser_origins: self.browser_origin.clone(),
+            tls_cert: self.web_tls_cert.clone(),
+            tls_key: self.web_tls_key.clone(),
+            tailscale_cert: self.web_tailscale_cert,
+            workspace: self.web_workspace,
+            allow_terminals: self.allow_web_terminals.unwrap_or(false),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)] // Compose receives already-typed argument groups from the single canonical Clap tree.
     fn compose(
         prompt: Vec<String>,
@@ -1632,6 +1804,17 @@ impl RunArgs {
             workspace_layout,
             #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
             workspace_remote_targets: Vec::new(),
+            #[cfg(all(feature = "workspace", unix))]
+            ssh_terminal: None,
+            #[cfg(feature = "web")]
+            web_launch: aw::web::WebLaunch::default(),
+            web_mode: web_options.web_mode,
+            web_tls_cert: web_options.web_tls_cert,
+            web_tls_key: web_options.web_tls_key,
+            web_tailscale_cert: web_options.web_tailscale_cert,
+            web_reset_trust: web_options.web_reset_trust,
+            web_save_defaults: web_options.web_save_defaults,
+            web_ignore_defaults: web_options.web_ignore_defaults,
             listen: web_options.listen,
             browser_origin: web_options.browser_origin,
             profile: provider.profile,
@@ -1758,6 +1941,10 @@ impl RootRunCliArgs {
         );
         run.agent_ref = self.startup.agent_ref;
         run.app_mode = self.mode;
+        #[cfg(all(feature = "workspace", unix))]
+        {
+            run.ssh_terminal = self.ssh_terminal;
+        }
         run.turn_options = self.turn_options;
         run.output = self.output;
         run.diagnostics_protocol = self.diagnostics_protocol;
@@ -1958,11 +2145,11 @@ fn persist_profile_update(
     file_config: &mut config::FileConfig,
     profiles: &mut BTreeMap<String, Profile>,
     update: config::ProfileUpdate,
+    key: Option<&aw::connection_keys::ApiKey>,
 ) -> Result<(String, Profile)> {
     let name = update.name.clone();
-    let before = file_config.clone();
     let (next, profile) = config::apply_profile_update(file_config, update)?;
-    *file_config = config::save_changes(config_path, &before, &next)?;
+    *file_config = aw::connection_keys::save_changes(config_path, file_config, &next, key)?;
     *profiles = file_config.connections();
     Ok((name, profile))
 }
@@ -2120,6 +2307,14 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             }
             Some(resources_cli::WorkspaceCommand::Open { name, args }) => {
                 let mut run = args.run.into_run(args.workspace_layout);
+                #[cfg(target_os = "linux")]
+                {
+                    run.bash_sandbox = args.bash_sandbox;
+                }
+                #[cfg(all(feature = "workspace", unix))]
+                {
+                    run.ssh_terminal = args.ssh_terminal;
+                }
                 run.workspace = Some(name);
                 #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
                 {
@@ -2316,6 +2511,9 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             Some(command) => resources_cli::agent(command),
             None => run_agent(args.into_run()),
         },
+        #[cfg(all(feature = "web", target_os = "linux"))]
+        TopCommand::Web { args } => web_service::dispatch(args),
+        #[cfg(not(all(feature = "web", target_os = "linux")))]
         TopCommand::Web { args } => run_agent(args.into_run()),
     }
 }
@@ -2336,7 +2534,7 @@ fn run_agent(args: RunArgs) -> Result<u8> {
 }
 
 fn run_agent_with_shell_containment(
-    args: RunArgs,
+    mut args: RunArgs,
     local_shell_containment: aw_tools_adapter::process::ContainmentRequirement,
 ) -> Result<u8> {
     #[cfg(feature = "mcp-server")]
@@ -2510,7 +2708,65 @@ fn run_agent_with_shell_containment(
             "process extensions require native single-user Agent mode; not web/owner",
         ));
     }
-    let local_single_web = wants_web && !wants_owner;
+    let standalone_web = wants_web && !wants_owner;
+    if !standalone_web && (args.web_save_defaults || args.web_ignore_defaults) {
+        return Err(Error::Config("web defaults apply only to standalone aw web".into()));
+    }
+    let launch_config = if standalone_web {
+        let cfg = aw::connection_keys::load(args.config.as_deref())?;
+        #[cfg(all(feature = "web", target_os = "linux"))]
+        if args.web_launch.is_service() {
+            web_service::require_defaults(&cfg)?;
+        }
+        if !args.web_ignore_defaults {
+            if let Some(saved) = &cfg.web {
+                args.apply_web_defaults(saved)?;
+            }
+        }
+        Some(cfg)
+    } else {
+        None
+    };
+    let web_listen = args.listen
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], DEFAULT_WEB_PORT)));
+    // Resolve policy before choosing the principal, opening state or granting workspace views.
+    let owner_settings_web = wants_web
+        && args.web_mode.unwrap_or_default().local_settings(web_listen, wants_owner)?;
+    let paired_web = standalone_web && !owner_settings_web;
+    let trusted_web = wants_web && args.web_mode == Some(WebModeArg::Trusted);
+    let local_single_web = owner_settings_web && !trusted_web;
+    let web_workspace = args.web_workspace.unwrap_or(local_single_web && cfg!(feature = "surfaces"));
+    let web_terminals = args.allow_web_terminals.unwrap_or(false);
+    if !trusted_web
+        && (args.web_tls_cert.is_some() || args.web_tls_key.is_some()
+            || args.web_tailscale_cert || args.web_reset_trust)
+    {
+        return Err(Error::Config(
+            "--web-tls-cert, --web-tls-key, --web-tailscale-cert and --web-reset-trust require --web-mode trusted".into(),
+        ));
+    }
+    #[cfg(feature = "web")]
+    let trusted_listener = if trusted_web {
+        if args.no_state || args.store_backend != resources_cli::SessionStoreBackendArg::Sqlite {
+            return Err(Error::Config("--web-mode trusted requires durable SQLite state".into()));
+        }
+        Some(if args.web_tailscale_cert {
+            aw::web::TrustedWeb::tailscale(
+                args.listen, DEFAULT_WEB_PORT, &args.browser_origin, args.web_reset_trust,
+            )?
+        } else {
+            let (Some(cert), Some(key)) = (&args.web_tls_cert, &args.web_tls_key) else {
+                return Err(Error::Config(
+                    "--web-mode trusted requires HTTPS: supply --web-tls-cert and --web-tls-key, or use --web-tailscale-cert".into(),
+                ));
+            };
+            aw::web::TrustedWeb::new(
+                web_listen, &args.browser_origin, cert, key, args.web_reset_trust,
+            )?
+        })
+    } else {
+        None
+    };
     if !args.device_links.is_empty()
         && (!wants_owner || args.no_state || args.device_links.len() > 4)
     {
@@ -2607,9 +2863,9 @@ fn run_agent_with_shell_containment(
     if wants_workspace && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
         return Err(Error::Config("aw workspace open requires a terminal; use aw --workspace-id NAME --output-print for one-shot runs".into()));
     }
-    if (args.listen.is_some() || args.browser_origin.is_some()) && !wants_web {
+    if !wants_web && (args.web_mode.is_some() || args.listen.is_some() || !args.browser_origin.is_empty()) {
         return Err(Error::Config(
-            "--listen/--browser-origin require web mode".into(),
+            "--web-mode/--web-listen/--web-browser-origin require aw web, --web-open or aw agent --web-serve".into(),
         ));
     }
     if args.web && !args.prompt.is_empty() {
@@ -2740,20 +2996,19 @@ fn run_agent_with_shell_containment(
             "perform session management separately from starting the web owner".into(),
         ));
     }
-    if (args.web_workspace || args.allow_web_terminals || !args.web_sites.is_empty()) && !wants_web
+    if (args.web_workspace.is_some() || args.allow_web_terminals.is_some() || !args.web_sites.is_empty()) && !wants_web
     {
         return Err(Error::Config("web workspace flags require web mode".into()));
     }
     #[cfg(not(feature = "surfaces"))]
-    if args.web_workspace || args.allow_web_terminals || !args.web_sites.is_empty() {
+    if web_workspace || web_terminals || !args.web_sites.is_empty() {
         return Err(Error::Config(
             "this build omits human workspace surfaces; Files/Git/terminal/site browser controls are unavailable"
                 .into(),
         ));
     }
-    if (args.allow_web_terminals || !args.web_sites.is_empty())
-        && !args.web_workspace
-        && !local_single_web
+    if (web_terminals || !args.web_sites.is_empty())
+        && !web_workspace
     {
         return Err(Error::Config(
             "enable --web-workspace explicitly first".into(),
@@ -2761,9 +3016,9 @@ fn run_agent_with_shell_containment(
     }
     #[cfg(all(feature = "net", feature = "surfaces"))]
     if !args.web_remote_targets.is_empty() {
-        if !local_single_web {
+        if !local_single_web || !web_workspace {
             return Err(Error::Config(
-                "--web-remote-target is currently supported only by local single-user aw web"
+                "--web-remote-target is currently supported only by local single-user aw web with its workspace enabled"
                     .into(),
             ));
         }
@@ -2773,6 +3028,20 @@ fn run_agent_with_shell_containment(
             ));
         }
     }
+    #[cfg(not(feature = "web"))]
+    if args.web_save_defaults {
+        return Err(Error::Config("this build disabled the web feature".into()));
+    }
+    #[cfg(feature = "web")]
+    if args.web_save_defaults {
+        aw::web::validate_launch_origins(web_listen, &args.browser_origin, trusted_web)?;
+        let cfg = launch_config.as_ref().expect("standalone web config");
+        let mut next = cfg.clone();
+        next.web = Some(args.web_defaults()?);
+        config::save_changes(args.config.as_deref(), cfg, &next)?;
+        eprintln!("Saved standalone web defaults. Run aw web to start; no listener started.");
+        return Ok(0);
+    }
     if let Some(message) = args.resources.action(
         args.config.as_deref(),
         args.directory.as_deref().unwrap_or(Path::new(".")),
@@ -2780,7 +3049,10 @@ fn run_agent_with_shell_containment(
         println!("{message}");
         return Ok(0);
     }
-    let cfg = config::load(args.config.as_deref())?;
+    let cfg = match launch_config {
+        Some(cfg) => cfg,
+        None => aw::connection_keys::load(args.config.as_deref())?,
+    };
     let ui_config = cfg.ui.clone();
     let mut file_config = cfg.clone();
     let mut profiles = file_config.connections();
@@ -2806,7 +3078,8 @@ fn run_agent_with_shell_containment(
     }
     let initial_ctx =
         ExecutionContext::capture(args.directory.as_deref().unwrap_or(Path::new(".")))?;
-    let actor = sessions::actor(&initial_ctx, false)?;
+    // Resolve saved Sessions as the same principal that will serve requests.
+    let actor = sessions::actor(&initial_ctx, paired_web)?;
     let directory = if args.no_state {
         None
     } else {
@@ -2849,7 +3122,7 @@ fn run_agent_with_shell_containment(
     let mut rpc_definitions = None;
     let mut store = if !using_jsonl
         && (managing
-            || (local_single_web && directory.is_some())
+            || (owner_settings_web && directory.is_some())
             || exact_target
             || args.resume
             || args.import.is_some()
@@ -3068,7 +3341,19 @@ fn run_agent_with_shell_containment(
 
     let mut screen = tui::terminal_session::AppScreen::default();
     let mode = args.tui_mode_override.unwrap_or(file_config.ui.tui_mode);
-    let should_onboard = profile.model.is_none()
+    // A directory can be inspected before choosing a provider or starting a Session.
+    #[cfg(feature = "workspace")]
+    let browse_workspace = wants_workspace
+        && args.workspace.is_none()
+        && args.domain.is_none()
+        && args.workspace_layout.is_none()
+        && !exact_target
+        && !args.resume
+        && args.prompt.is_empty();
+    #[cfg(not(feature = "workspace"))]
+    let browse_workspace = false;
+    let should_onboard = !browse_workspace
+        && profile.model.is_none()
         && (wants_workspace || mode != config::TuiMode::Compat)
         && args.output != aw::headless::Output::Jsonl
         && startup.is_none()
@@ -3087,12 +3372,13 @@ fn run_agent_with_shell_containment(
         let mut discover_models =
             |profile: &Profile| runtime()?.block_on(aw::discovery::discover_models(profile));
         match tui::onboarding::run_with_discovery(&file_config, &mut discover_models)? {
-            tui::onboarding::OnboardingOutcome::Save(update) => {
+            tui::onboarding::OnboardingOutcome::Save(update, key) => {
                 let (saved_name, saved_profile) = persist_profile_update(
                     args.config.as_deref(),
                     &mut file_config,
                     &mut profiles,
                     update,
+                    key.as_ref(),
                 )?;
                 profile_name = saved_name;
                 profile = saved_profile;
@@ -3119,6 +3405,7 @@ fn run_agent_with_shell_containment(
                             &mut file_config,
                             &mut profiles,
                             update,
+                            None,
                         )?;
                         profile_name = saved_name;
                         profile = saved_profile;
@@ -3229,10 +3516,7 @@ fn run_agent_with_shell_containment(
         .execution_site_binding()?
         .map(|binding| binding.site)
         .unwrap_or_else(|| "local".to_owned());
-    let host_shell = args
-        .bash
-        .as_deref()
-        .or(option_env!("AW_DEFAULT_BASH").map(Path::new));
+    let host_shell = host_bash(args.bash.as_deref());
     #[cfg(target_os = "linux")]
     let model_shell = host_shell.filter(|_| bash_sandbox.is_none());
     #[cfg(not(target_os = "linux"))]
@@ -3281,7 +3565,7 @@ fn run_agent_with_shell_containment(
         ));
     }
     #[cfg(feature = "web")]
-    let local_web_store = if local_single_web {
+    let local_web_store = if owner_settings_web {
         store.clone()
     } else {
         None
@@ -3290,14 +3574,12 @@ fn run_agent_with_shell_containment(
     #[cfg(feature = "workspace")]
     let mut native_actor = None;
     if let Some(s) = store.take() {
-        // Local single-user web is a configuration/control surface even before
-        // inference exists. Do not manufacture a durable binding with a fake
-        // model; the first admitted prompt creates the real session lazily.
-        let defer_local_web_session = local_single_web
+        // Never create a durable binding for a browser's placeholder account.
+        let defer_web_session = standalone_web
             && settings.profile.model.is_none()
             && saved.is_none()
             && args.import.is_none();
-        if !defer_local_web_session {
+        if !defer_web_session {
             let binding = sessions::binding(&settings, &ctx, &tool_options)?;
             if let Some(file) = &args.import {
                 let bytes = read_bounded(file, aw_store::MAX_EXPORT_BYTES)?;
@@ -3395,7 +3677,7 @@ fn run_agent_with_shell_containment(
     if wants_host {
         #[cfg(feature = "web")]
         {
-            if local_single_web {
+            if owner_settings_web {
                 let mut tool_options = tool_options;
                 if let Some(store) = local_web_store
                     .as_ref()
@@ -3513,7 +3795,7 @@ fn run_agent_with_shell_containment(
                     }
                 };
                 #[cfg(feature = "surfaces")]
-                let workspace = {
+                let workspace = if web_workspace {
                     let mut sites = Vec::new();
                     for (n, value) in args.web_sites.iter().enumerate() {
                         let (label, url) = value.split_once('=').ok_or_else(|| {
@@ -3534,9 +3816,11 @@ fn run_agent_with_shell_containment(
                             .unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
                         bash: host_shell.unwrap_or(Path::new("/bin/bash")).to_owned(),
                         actor: agent.actor().as_str().to_owned(),
-                        allow_terminals: args.allow_web_terminals,
+                        allow_terminals: web_terminals,
                         sites,
                     })
+                } else {
+                    None
                 };
                 #[cfg(not(feature = "surfaces"))]
                 let workspace = None;
@@ -3567,16 +3851,21 @@ fn run_agent_with_shell_containment(
                     #[cfg(feature = "surfaces")]
                     remote_workspace_router,
                 };
-                runtime()?.block_on(aw::web::serve_single_user_origin(
-                    agent,
-                    persistent,
-                    workspace,
-                    local,
-                    args.listen
-                        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8787))),
-                    args.browser_origin.clone(),
-                    interrupt(),
-                ))?;
+                if let Some(listener) = trusted_listener {
+                    runtime()?.block_on(args.web_launch.serve_trusted(
+                        listener, agent, persistent, workspace, local, interrupt(),
+                    ))?;
+                } else {
+                    runtime()?.block_on(args.web_launch.serve_local(
+                        agent,
+                        persistent,
+                        workspace,
+                        local,
+                        web_listen,
+                        args.browser_origin,
+                        interrupt(),
+                    ))?;
+                }
                 return Ok(0);
             }
             let mut host = Host::new(
@@ -3673,7 +3962,7 @@ fn run_agent_with_shell_containment(
                 )?;
             }
             #[cfg(feature = "surfaces")]
-            let workspace = if args.web_workspace {
+            let workspace = if web_workspace {
                 let mut sites = Vec::new();
                 for (n, value) in args.web_sites.iter().enumerate() {
                     let (label, url) = value.split_once('=').ok_or_else(|| {
@@ -3694,7 +3983,7 @@ fn run_agent_with_shell_containment(
                         .unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
                     bash: host_shell.unwrap_or(Path::new("/bin/bash")).to_owned(),
                     actor: agent.actor().as_str().to_owned(),
-                    allow_terminals: args.allow_web_terminals,
+                    allow_terminals: web_terminals,
                     sites,
                 })
             } else {
@@ -3705,14 +3994,7 @@ fn run_agent_with_shell_containment(
             #[cfg(target_os = "linux")]
             if wants_owner {
                 let owner_runtime = runtime()?;
-                let http = if wants_web {
-                    Some(
-                        args.listen
-                            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8787))),
-                    )
-                } else {
-                    None
-                };
+                let http = wants_web.then_some(web_listen);
                 let owner_socket = args.socket.clone().unwrap_or_else(|| {
                     directory
                         .as_ref()
@@ -3747,7 +4029,7 @@ fn run_agent_with_shell_containment(
                     workspace,
                     socket: &owner_socket,
                     http,
-                    browser_origin: args.browser_origin.clone(),
+                    browser_origin: args.browser_origin,
                     control: if args.server_control {
                         let control = host.control_port.take().ok_or(Error::Denied(
                             "--server-control requires the original durable SQLite Agent",
@@ -3927,13 +4209,12 @@ fn run_agent_with_shell_containment(
                 })?;
                 return Ok(0);
             }
-            runtime()?.block_on(aw::web::serve_with_workspace_origin(
+            runtime()?.block_on(args.web_launch.serve_paired(
                 agent,
                 host.persistent,
                 workspace,
-                args.listen
-                    .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8787))),
-                args.browser_origin.clone(),
+                web_listen,
+                args.browser_origin,
                 interrupt(),
             ))?;
             return Ok(0);
@@ -3990,6 +4271,10 @@ fn run_agent_with_shell_containment(
     host.context_compaction_policy = args.context_compaction_policy.clone();
     host.context_compaction_policy.validate()?;
     host.mcp = args.mcp.clone();
+    #[cfg(all(feature = "workspace", unix))]
+    if let Some(path) = args.ssh_terminal {
+        host.ssh_terminal = Some(workspace::terminals::SshBinding::load(path, &host)?);
+    }
     host.extensions = args.extensions.clone();
     if let Some(mode) = args.tui_mode_override {
         host.ui.tui_mode = mode;
@@ -4025,7 +4310,7 @@ fn run_agent_with_shell_containment(
         let router = awnet::remote_workspace_registry::RemoteWorkspaceTargetRegistry::connect_private_configs(
             store, actor.clone(), state_dir, &args.workspace_remote_targets,
         )?;
-        host.workspace_remote_router = Some(router);
+        host.workspace_remote_router = Some(Arc::new(workspace::RemoteRoutes::new(router)));
     }
     if args.context_compact_now {
         if args.store_backend != resources_cli::SessionStoreBackendArg::Jsonl || args.no_state {
@@ -4213,8 +4498,13 @@ fn run_agent_with_shell_containment(
     #[cfg(feature = "workspace")]
     if wants_workspace {
         screen.fullscreen(true)?;
-        let returned =
-            run_workspace_with_provider_setup(host, &mut profiles, initial.take(), String::new())?;
+        let returned = run_workspace_with_provider_setup(
+            host,
+            &mut profiles,
+            initial.take(),
+            String::new(),
+            if browse_workspace { tui::commands::WorkspaceView::Files } else { tui::commands::WorkspaceView::Default },
+        )?;
         if returned.quit {
             return returned.host.finish_tui(screen);
         }
@@ -4638,12 +4928,14 @@ struct Host {
     workspace_layout_file: Option<PathBuf>,
     #[cfg(feature = "workspace")]
     workspace_terminals: Option<workspace::terminals::Pool>,
+    #[cfg(all(feature = "workspace", unix))]
+    ssh_terminal: Option<std::sync::Arc<workspace::terminals::SshBinding>>,
     #[cfg(feature = "workspace")]
     workspace_file_scopes: Option<workspace::files::Scopes>,
     #[cfg(feature = "workspace")]
     workspace_git_contexts: Option<workspace::git::Contexts>,
     #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
-    workspace_remote_router: Option<Arc<dyn aw_surfaces::RemoteWorkspaceTargetRouter>>,
+    workspace_remote_router: Option<Arc<workspace::RemoteRoutes>>,
 }
 
 struct StdioAgentClosePort {
@@ -6523,19 +6815,14 @@ impl Host {
         self.config_persistence.flush()
     }
 
-    fn apply_profile_update(
-        &mut self,
-        profiles: &mut BTreeMap<String, Profile>,
-        update: config::ProfileUpdate,
-    ) -> Result<()> {
-        let name = update.name.clone();
-        let (next, profile) = config::apply_profile_update(&self.file_config, update)?;
-        self.file_config = next;
-        self.config_persistence.queue(self.file_config.clone())?;
-        *profiles = self.file_config.connections();
+    fn activate_profile(&mut self, name: String, profile: Profile) -> Result<()> {
         self.settings.profile_name = name;
         self.settings.profile = profile;
+        self.shell_return.clear();
+        self.initial_compaction = None;
         self.agent = None;
+        self.agent_jobs_owner = None;
+        self.agent_vault_port = None;
         self.agent_job_runtime = None;
         self.agent_close_owner = None;
         self.agent_create_owner = None;
@@ -6670,6 +6957,8 @@ impl Host {
             workspace_layout_file: None,
             #[cfg(feature = "workspace")]
             workspace_terminals: None,
+            #[cfg(all(feature = "workspace", unix))]
+            ssh_terminal: None,
             #[cfg(feature = "workspace")]
             workspace_file_scopes: None,
             #[cfg(feature = "workspace")]
@@ -6991,7 +7280,10 @@ impl Host {
             bash_sandbox: bash_sandbox.as_ref(),
             ..host_tools
         };
-        let configured = if self.settings.profile.oauth_connector.is_some() {
+        let unconfigured_browser = web && self.settings.profile.model.is_none();
+        let configured = if unconfigured_browser {
+            aw::unconfigured_browser_execution_with_runtime(&self.settings, &self.context, host_tools)?
+        } else if self.settings.profile.oauth_connector.is_some() {
             #[cfg(feature = "oidc")]
             {
                 if web {
@@ -7037,6 +7329,19 @@ impl Host {
             self.runtime = Some(aw::agent_lifecycle::build_agent_runtime(true)?);
         }
         let mut agent = configured.agent;
+        // Without a journal there is no later Session registration. The
+        // sandbox path may have already bound this exact live owner.
+        if mode == AgentHostMode::Foreground
+            && !web
+            && self.state_dir.is_none()
+            && !self.has_persistence()
+            && build_tools.execution_site == "local"
+            && agent.execution_binding().is_none()
+        {
+            if let Some(jobs) = &job_runtime {
+                jobs.bind_memory_owner(&mut agent)?;
+            }
+        }
         agent.set_pre_dispatch_retries(self.pre_dispatch_retries)?;
         if !self.mcp.is_empty() {
             if self.runtime.is_none() {
@@ -7056,7 +7361,7 @@ impl Host {
                 .ok_or(Error::Storage("missing extension runtime"))?
                 .block_on(aw_extensions::attach(&mut agent, &self.extensions))?;
         }
-        if !self.has_persistence() {
+        if !unconfigured_browser && !self.has_persistence() {
             if let Some(_state_path) = &self.state_dir {
                 let binding = sessions::binding(&self.settings, &self.context, &self.tools)?;
                 let title = self
@@ -8030,10 +8335,14 @@ impl Host {
     }
 
     fn choose_resume_session(&mut self, feedback: &mut tui::feedback::Feedback) -> Result<Option<String>> {
+        let mut authority = None;
         let rows = match self.store_backend {
             resources_cli::SessionStoreBackendArg::Sqlite => {
                 let actor = sessions::actor(&self.context, false)?;
-                self.sqlite_store()?.list(&actor)?
+                let store = self.sqlite_store()?;
+                let rows = store.list(&actor)?;
+                authority = Some((store, actor));
+                rows
             }
             resources_cli::SessionStoreBackendArg::Jsonl => {
                 #[cfg(feature = "jsonl")]
@@ -8049,12 +8358,19 @@ impl Host {
         let choices = rows
             .into_iter()
             .take(200)
-            .map(|session| tui::picker::Choice {
-                id: session.id,
-                label: terminal::safe_text(&session.title),
-                detail: session.binding.working_directory.display().to_string(),
+            .map(|session| {
+                let autonomous = match &authority {
+                    Some((store, actor)) => store.session_is_autonomous(actor, &session.id)?,
+                    None => false,
+                };
+                Ok(tui::picker::Choice {
+                    id: session.id,
+                    label: terminal::safe_text(&session.title),
+                    detail: session.binding.working_directory.display().to_string(),
+                    autonomous,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         if choices.is_empty() {
             feedback.line(format_args!("No saved Sessions."));
             return Ok(None);
@@ -8193,7 +8509,7 @@ impl Host {
                     terminal::safe_text(&answer)
                 ));
             }
-            "/keymap" => feedback.line(format_args!("{}", tui::commands::INLINE_KEYMAP)),
+            "/keymap" => feedback.help(&self.ui, tui::commands::INLINE_KEYMAP)?,
             "/context-flow" => {
                 let command:aw::context_flow::Command=serde_json::from_str(rest).map_err(|_|Error::Config("/context-flow {typed JSON command}; see .agents/docs/CONTEXT-FLOW-IMPLEMENTATION.md".into()))?;
                 let result = self.context_action(command, interrupt())?;
@@ -9190,6 +9506,7 @@ fn chatgpt_plan_profile_update(
         default_model: Some(model),
         models: models.into_iter().map(|model| model.slug).collect(),
         api_key_env: None,
+        api_key_id: None,
         oauth_connector: Some(connector_id),
         oauth_host_id: Some(host_id),
         allow_insecure_http: false,
@@ -9199,64 +9516,22 @@ fn chatgpt_plan_profile_update(
     }))
 }
 
-fn configure_provider_interactively(
-    host: &mut Host,
-    profiles: &mut BTreeMap<String, Profile>,
-) -> Result<bool> {
-    let mut discover_models =
-        |profile: &Profile| runtime()?.block_on(aw::discovery::discover_models(profile));
-    match tui::onboarding::run_with_discovery(&host.file_config, &mut discover_models)? {
-        tui::onboarding::OnboardingOutcome::Save(update) => {
-            host.apply_profile_update(profiles, update)?;
-            Ok(true)
-        }
-        tui::onboarding::OnboardingOutcome::ChatGptPlan { profile_name } => {
-            #[cfg(not(feature = "oidc"))]
-            let _ = &profile_name;
-            #[cfg(feature = "oidc")]
-            {
-                let actor = sessions::actor(&host.context, false)?;
-                let host_id =
-                    ensure_chatgpt_host_id(host.config_path.as_deref(), &mut host.file_config)?;
-                if let Some(update) = chatgpt_plan_profile_update(
-                    host.sqlite_store()?,
-                    &actor,
-                    &host.file_config,
-                    host_id,
-                    profile_name,
-                )? {
-                    host.apply_profile_update(profiles, update)?;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-            #[cfg(not(feature = "oidc"))]
-            {
-                Err(Error::Config(
-                    "this build disabled Sign in with ChatGPT support".into(),
-                ))
-            }
-        }
-        tui::onboarding::OnboardingOutcome::Skip => Ok(false),
-    }
-}
-
 #[cfg(feature = "workspace")]
 fn run_workspace_with_provider_setup(
     mut host: Host,
     profiles: &mut BTreeMap<String, Profile>,
     mut initial: Option<String>,
     mut draft: String,
+    mut view: tui::commands::WorkspaceView,
 ) -> Result<workspace::Returned> {
     loop {
-        let returned = workspace::run(host, initial.take(), draft)?;
+        let returned = workspace::run(host, initial.take(), draft, std::mem::take(&mut view))?;
         if returned.quit || !returned.configure_provider {
             return Ok(returned);
         }
         host = returned.host;
         draft = returned.draft;
-        let _ = configure_provider_interactively(&mut host, profiles)?;
+        tui::connections::run(&mut host, profiles)?;
     }
 }
 
@@ -9267,23 +9542,27 @@ fn interactive(
     mut draft: String,
     mut screen: tui::terminal_session::AppScreen,
 ) -> Result<u8> {
-    // Restore bounded input recall from this exact authorized Session.
-    // No secondary unmanaged plaintext history database is created.
-    let mut history = host
-        .agent
-        .as_ref()
-        .map(|agent| {
-            agent
-                .turns()
-                .iter()
-                .filter(|t| !t.prompt.is_empty())
-                .rev()
-                .take(128)
-                .map(|t| t.prompt.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    history.reverse();
+    // Input recall belongs to this exact authorized Session, including
+    // after a Workspace handoff. Never persist a second plaintext history.
+    let recall = |host: &Host| {
+        let mut history = host
+            .agent
+            .as_ref()
+            .map(|agent| {
+                agent
+                    .turns()
+                    .iter()
+                    .filter(|t| !t.prompt.is_empty())
+                    .rev()
+                    .take(128)
+                    .map(|t| t.prompt.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        history.reverse();
+        history
+    };
+    let mut history = recall(&host);
     let mut next = initial;
     let mut preserved_editor: Option<aw_editor::Editor> = None;
     let mut presenter = None;
@@ -9326,6 +9605,7 @@ fn interactive(
                     .map(|agent| agent.turns().to_vec())
                     .unwrap_or_default();
                 let context = tui::inline::ComposerContext {
+                    choices: host.prompt_choices(&profiles),
                     resources: host.loaded_resource_summary(),
                     cwd: &cwd,
                     profile: &profile,
@@ -9391,29 +9671,29 @@ fn interactive(
                         preserved_editor = Some(next_draft);
                         continue;
                     }
-                    tui::inline::ReadOutcome::ConfigureProvider {
-                        draft: next_draft,
-                        ui,
-                    } => {
-                        if ui != current_ui {
-                            host.apply_ui(ui)?;
-                        }
-                        draft = next_draft.text().to_owned();
-                        preserved_editor = Some(next_draft);
-                        presenter = None;
-                        if configure_provider_interactively(&mut host, &mut profiles)? {
-                            history.clear();
-                        }
-                        continue;
-                    }
                 }
             }
         };
         if line.trim().is_empty() {
             continue;
         }
+        if line.trim() == "/connections" {
+            presenter = None;
+            if host.ui.tui_mode == config::TuiMode::Compat {
+                feedback.line(format_args!(
+                    "Use /profile or /tui fullscreen for connection settings."
+                ));
+            } else if tui::connections::run(&mut host, &mut profiles)? {
+                history.clear();
+            }
+            continue;
+        }
         remember_interactive_input(&mut history, &line);
-        if let Some(request) = tui::commands::tui_request(&line) {
+        // JSONL keeps its own /sessions file listing, not the SQLite library.
+        if let Some(request) = tui::commands::tui_request(&line).filter(|_| {
+            line.trim() != "/sessions"
+                || host.store_backend == resources_cli::SessionStoreBackendArg::Sqlite
+        }) {
             presenter = None;
             let target = match request {
                 Ok(tui::commands::TuiRequest::Switch(target)) => target,
@@ -9443,8 +9723,13 @@ fn interactive(
                     &mut profiles,
                     None,
                     std::mem::take(&mut draft),
+                    match target {
+                        tui::commands::TuiTarget::Workspace(view) => view,
+                        _ => unreachable!("Agent presentations handled above"),
+                    },
                 )?;
                 host = returned.host;
+                history = recall(&host);
                 draft = returned.draft;
                 if returned.quit {
                     break;
@@ -9474,7 +9759,7 @@ fn interactive(
         }
         let prompt = match terminal::parse_input(&line) {
             Input::Help => {
-                feedback.line(format_args!("{}", tui::commands::slash_help(false)));
+                feedback.help(&host.ui, &tui::commands::slash_help(false))?;
                 feedback.line(format_args!("{HELP_FOOTER}"));
                 continue;
             }
@@ -9594,35 +9879,18 @@ fn interactive(
                 continue;
             }
             Input::Profile(Some(name)) => {
-                if host.agent.as_ref().is_some_and(Agent::needs_reconciliation) {
-                    feedback.line(format_args!(
-                        "Inspect and acknowledge uncertain effects before switching profile."
-                    ));
-                    continue;
-                }
-                if let Some(p) = profiles.get(name) {
-                    let mut next = p.clone();
-                    host.file_config.bind_model_policy(name, &mut next);
-                    if let Err(error) = model_cli::apply_startup(&mut next, None, None, true)
-                        .and_then(|_| next.validate())
-                    {
+                match host.select_connection(name, &profiles) {
+                    Ok(()) => {
+                        history.clear();
+                        feedback.line(format_args!(
+                            "Started a fresh context for the new provider/profile."
+                        ));
+                    }
+                    Err(error) => {
                         feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
-                        continue;
-                    }
-                    host.settings.profile = next;
-                    host.settings.profile_name = name.into();
-                    host.agent = None;
-                    host.persistent = None;
-                    #[cfg(feature = "jsonl")]
-                    {
-                        host.jsonl_persistent = None;
-                    }
-                    history.clear();
-                    feedback.line(format_args!("Next prompt creates a new session; old context is not disclosed to the new endpoint."));
-                } else {
-                    feedback.line(format_args!("Unknown current profile."));
-                    if !palette_command {
-                        draft = line.clone();
+                        if !palette_command {
+                            draft = line;
+                        }
                     }
                 }
                 continue;
@@ -9738,7 +10006,7 @@ fn interactive(
                 draft = line.clone();
             }
             presenter = None;
-            if configure_provider_interactively(&mut host, &mut profiles)? {
+            if host.configure_missing_model(&mut profiles)? {
                 history.clear();
             }
             continue;
@@ -9776,6 +10044,7 @@ fn interactive(
             .unwrap_or_default();
         let prompt_for_ui = prompt.clone();
         let context = tui::inline::ComposerContext {
+            choices: host.live_choices(&profiles),
             resources: host.loaded_resource_summary(),
             cwd: &cwd,
             profile: &profile,
@@ -10043,6 +10312,21 @@ mod phase54_cli_tests {
         assert!(agent.parameters["properties"]
             .get("harness_revision")
             .is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_only_shell_has_its_original_live_job_owner() {
+        let temp = SelectionRoot(crate::test_support::temp_dir("memory-shell"));
+        let mut host = model_selection_host(&temp.0, aw::ToolMode::Trusted, &["bash"], false);
+        host.state_dir = None;
+        host.tools.bash = host_bash(None).map(Path::to_owned);
+        host.ensure(false, "memory shell").unwrap();
+        let agent = host.agent.as_ref().unwrap();
+        assert!(!agent.is_journaled());
+        assert!(agent.execution_binding().is_some());
+        assert!(host.agent_job_runtime.as_ref().unwrap().belongs_to_tools(&agent.tool_binding_authority()));
+        assert!(!temp.0.join("state").exists());
     }
 
     #[test]
@@ -12175,39 +12459,112 @@ mod phase54_cli_tests {
         }
     }
 
+    #[test]
+    fn web_listen_defaults_omitted_fields_but_preserves_port_zero() {
+        for (value, expected) in [
+            ("0.0.0.0", "0.0.0.0:8787"),
+            ("0.0.0.0:0", "0.0.0.0:0"),
+            ("192.0.2.1:14000", "192.0.2.1:14000"),
+            (":0", "127.0.0.1:0"),
+            ("localhost:1234", "127.0.0.1:1234"),
+            ("::1", "[::1]:8787"),
+            ("[::]", "[::]:8787"),
+            ("[::]:0", "[::]:0"),
+        ] {
+            assert_eq!(parse_web_listen(value).unwrap(), expected.parse().unwrap());
+        }
+        for invalid in ["", "http://127.0.0.1", "127.0.0.1:", ":65536", "0.0.0.0:-1"] {
+            assert!(parse_web_listen(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn standalone_web_defaults_respect_explicit_overrides() {
+        let Some(TopCommand::Web { args }) = cli_taxonomy::parse::<Cli>([
+            "aw", "web", "--web-workspace=false", "--web-allow-terminals=false",
+            "--web-listen", "0.0.0.0:0",
+        ]).command else { panic!("expected web"); };
+        let mut run = args.into_run();
+        let saved = config::WebConfig {
+            mode: Some("trusted".into()), listen: Some("100.100.10.2".into()),
+            tailscale_cert: true, workspace: Some(true), allow_terminals: true,
+            ..Default::default()
+        };
+        run.apply_web_defaults(&saved).unwrap();
+        let merged = run.web_defaults().unwrap();
+        assert!(merged.tailscale_cert);
+        assert_eq!(merged.listen.as_deref(), Some("0.0.0.0:0"));
+        assert_eq!(merged.workspace, Some(false));
+        assert!(!merged.allow_terminals);
+
+        let Some(TopCommand::Web { args }) = cli_taxonomy::parse::<Cli>([
+            "aw", "web", "--web-listen", "0.0.0.0",
+        ]).command else { panic!("expected web"); };
+        let mut shifted = args.into_run();
+        shifted.apply_web_defaults(&saved).unwrap();
+        assert_eq!(shifted.web_workspace, None);
+        assert_ne!(shifted.allow_web_terminals, Some(true));
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn web_mode_respects_listener_and_owner_boundaries() {
+        let local = parse_web_listen("[::1]:0").unwrap();
+        let network = parse_web_listen("0.0.0.0:0").unwrap();
+        let mode = |value: &str| {
+            let Some(TopCommand::Web { args }) = parse(&["aw", "web", "--web-mode", value]).command else {
+                panic!("expected web");
+            };
+            args.into_run().web_mode.unwrap()
+        };
+        let auto = mode("auto");
+        assert_eq!(auto, WebModeArg::default());
+        assert!(auto.local_settings(local, false).unwrap());
+        assert!(!auto.local_settings(network, false).unwrap());
+        assert!(!auto.local_settings(local, true).unwrap());
+
+        let forced = mode("local");
+        assert!(forced.local_settings(local, false).unwrap());
+        assert!(forced.local_settings(network, false).unwrap());
+        assert!(forced.local_settings(local, true).is_err());
+        assert!(!mode("paired").local_settings(local, false).unwrap());
+        let trusted = mode("trusted");
+        assert!(trusted.local_settings(network, false).unwrap());
+        assert!(trusted.local_settings(local, true).is_err());
+    }
+
     #[cfg(feature = "web")]
     #[test]
     fn web_listener_and_browser_origin_are_independent_optional_inputs() {
-        let cli = parse(&[
-            "aw",
-            "web",
-            "--listen",
-            "127.0.0.1:8787",
-            "--browser-origin",
-            "http://127.0.0.1:18787",
-        ]);
-        match cli.command {
-            Some(TopCommand::Web { args }) => {
-                assert_eq!(
-                    args.web_options.listen,
-                    Some("127.0.0.1:8787".parse().unwrap())
-                );
-                assert_eq!(
-                    args.web_options.browser_origin.as_deref(),
-                    Some("http://127.0.0.1:18787")
-                );
-            }
-            _ => panic!("web listener/browser origin must remain typed web inputs"),
+        for mode in ["web", "agent"] {
+            let cli = cli_taxonomy::parse::<Cli>([
+                "aw",
+                mode,
+                "--web-listen",
+                "0.0.0.0:0",
+                "--web-browser-origin",
+                "auto",
+                "--web-browser-origin=http://lab.example:0",
+            ]);
+            let options = match cli.command {
+                Some(TopCommand::Web { args }) => args.web_options,
+                Some(TopCommand::Agent {
+                    args,
+                    command: None,
+                }) => args.web_options,
+                _ => panic!("web options must remain typed inputs"),
+            };
+            assert_eq!(options.listen, Some("0.0.0.0:0".parse().unwrap()));
+            assert_eq!(options.browser_origin, ["auto", "http://lab.example:0"]);
         }
 
-        let cli = parse(&["aw", "web"]);
-        match cli.command {
-            Some(TopCommand::Web { args }) => {
-                assert!(args.web_options.listen.is_none());
-                assert!(args.web_options.browser_origin.is_none());
-            }
-            _ => panic!("web defaults must leave listener/origin derivation to runtime"),
-        }
+        let Some(TopCommand::Web { args }) = parse(&["aw", "web"]).command else {
+            panic!("expected web");
+        };
+        assert!(args.web_options.web_mode.is_none());
+        assert!(args.web_options.listen.is_none());
+        assert!(args.web_options.browser_origin.is_empty());
     }
 
     #[cfg(all(feature = "net", feature = "surfaces"))]

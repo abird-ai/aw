@@ -3,6 +3,8 @@
 No model requests, user profiles, credentials or terminal emulator required.
 """
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 import os
 from pathlib import Path
 import select
@@ -10,7 +12,9 @@ import signal
 import subprocess
 import tempfile
 import termios
+from threading import Thread
 import time
+import tomllib
 import unittest
 
 
@@ -20,9 +24,14 @@ LEAVE = b"\x1b[?1049l"
 
 
 class NativeTerminal(unittest.TestCase):
-    def launch(self, *args):
+    def launch(self, *args, unconfigured=False, env=None):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        self.config = self.home / ".config/abird/aw/config.toml"
+        defaults = [] if unconfigured else ["--state-memory-only", "--model-id", "fixture"]
+        if unconfigured:
+            (self.home / "example.txt").write_text("PreviewOnly")
         self.master, self.slave = os.openpty()
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
@@ -30,9 +39,9 @@ class NativeTerminal(unittest.TestCase):
         self.original = termios.tcgetattr(self.slave)
         self.output = bytearray()
         self.child = subprocess.Popen(
-            [AW, "--state-memory-only", "--model-id", "fixture", *args],
+            [AW, *defaults, *args],
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
-            cwd=home.name, env={"HOME": home.name, "TERM": "xterm-256color"},
+            cwd=home.name, env={"HOME": home.name, "TERM": "xterm-256color", **(env or {})},
             start_new_session=True,
         )
         self.addCleanup(self.stop)
@@ -63,16 +72,356 @@ class NativeTerminal(unittest.TestCase):
         self.launch()
         self.expect(b"Ask")
         self.expect(b"TUI:", b"/tui\r")
-        self.expect(b"Projects", b"/workspace\r")
+        self.expect(b"Sessions", b"/workspace\r")
+        self.expect(b"Back", b"\x1bea")  # Alt+E, then a in Sessions
+        self.expect(b"Recent", b"\x1b")
+        self.expect(b"commands", b"\x1bw")
         termios.tcsetwinsize(self.slave, (24, 80))
         self.child.send_signal(signal.SIGWINCH)
         self.expect(b"Sidebar")
-        self.expect(b"Ask", b"/minimal\r")
+        # Wait for the resized composer to paint before sending Enter.
+        self.expect("↑↓".encode(), b"/")
+        self.expect(b"Ask", b"minimal\r")
         self.expect(LEAVE, b"/quit\r")
         self.finished(0)
         self.assertEqual(self.output.count(ENTER), 1)
         self.assertEqual(self.output.count(LEAVE), 1)
         self.assertTrue(self.output.endswith(LEAVE))
+
+    def test_sessions_and_command_center_before_setup(self):
+        self.launch(unconfigured=True)
+        self.expect(b"skip")
+        self.expect(b"Ask", b"\x1b")
+        self.expect(b"draft", b"/sessions\r")
+        self.expect(b"Watch", b"\x0bc")  # Ctrl+K C
+        self.expect(b"Rules", b"\t")
+        self.expect(b"#automation", b"\x1b[C")  # History
+        self.expect(b"draft", b"\x1b")
+        self.expect(b"commands", b"\x1bw")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+        self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
+
+    def test_machines_open_local_files_from_a_narrow_window(self):
+        self.launch()
+        self.expect(b"Ask")
+        (self.home / "place.txt").write_text("LocalPreview")
+        self.expect(b"This machine", b"/machines\r")
+        termios.tcsetwinsize(self.slave, (16, 54))
+        self.child.send_signal(signal.SIGWINCH)
+        self.expect(b"Machine")
+        # Resize invalidates hit targets. Wait for the selected Files hint
+        # before pressing Enter rather than racing the first narrow paint.
+        self.expect(b"unchanged", b"\x1b[C")  # Sessions → Files
+        self.expect(b"place.txt", b"\r")
+        self.expect(b"LocalPreview", b"\r")
+        self.expect(b"Ask", b"\x1b1")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+
+    def test_reveal_in_files_selects_the_document_in_its_parent(self):
+        self.launch()
+        self.expect(b"Ask")
+        folder = self.home / "src"
+        folder.mkdir()
+        (folder / "aa.txt").write_text("FirstSiblingBody")
+        (folder / "needle.txt").write_text("PickedMiddleFile")
+        (folder / "zz.txt").write_text("NextSiblingBody")
+        self.expect(b"Sessions", b"/workspace\r")
+        self.expect(b"PickedMiddleFile", b"\x1bOP>file src/needle.txt\r")
+        self.expect(b"zz.txt", b"\x1bOP>reveal\r")
+        # Down and Enter must open the sibling after needle.txt, not the first row.
+        self.expect(b"NextSiblingBody", b"\x1b[B\r")
+        self.expect(LEAVE, b"\x1bOP/quit\r")
+        self.finished(0)
+
+    def test_rules_review_pause_and_resume_without_starting_a_run(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = {"HOME": home.name}
+
+        def cli(*args):
+            return json.loads(subprocess.check_output(
+                [AW, *args, "--output-json"], cwd=home.name, env=env,
+            ))
+
+        path = Path(home.name) / "pipeline.json"
+        path.write_text('{"name":"demo","steps":[{"kind":"emit","id":"out"}]}')
+        pipeline = cli("pipeline", "define", path)
+        binding = cli("pipeline", "bind", pipeline["pipeline_id"],
+                      "--pipeline-scope", "user", "--pipeline-scope-id", "self")
+        rule = cli("schedule", "define", "DailyHealth", "--schedule-binding", binding["id"],
+                   "--schedule-every-seconds", "3600", "--schedule-overlap", "skip", "PrivateFixture")
+        self.launch("--model-id", "fixture", unconfigured=True, env=env)
+        self.expect(b"Ask")
+        self.expect(b"draft", b"/workspace\r")
+        self.expect(b"UnsentText", b"UnsentText")
+        self.expect(b"Watch", b"\x0bc")
+        self.expect(b"DailyHealth", b"\t")
+        self.expect(b"Cancel", b"\r")
+        self.assertIn(rule["id"].encode(), self.output)
+        self.expect(b"Upcoming", b"\x1b")
+        self.expect(b"Cancel", b"\r")
+        termios.tcsetwinsize(self.slave, (9, 36))
+        self.child.send_signal(signal.SIGWINCH)
+        self.expect(b"Enlarge")
+        self.expect(b"DailyHealth", b"y\x1b")  # unseen changes cannot be confirmed
+        termios.tcsetwinsize(self.slave, (20, 64))
+        self.child.send_signal(signal.SIGWINCH)
+        self.expect(b"Binding")
+        self.expect(b"Cancel", b"\r")
+        # Wait for the owner's footer, not the earlier group repaint. Diff
+        # painting over “Saving schedule…” can split “Paused” or the name
+        # on resume, so match the contiguous part of each completion.
+        self.expect("· DailyHealth".encode(), b"y")
+        self.expect(b"Cancel", b"\r")
+        self.expect("Resumed ·".encode(), b"y")
+        self.expect(b"UnsentText", b"\x1b")
+        self.expect(LEAVE, b"\x15/quit\r")
+        self.finished(0)
+        self.assertNotIn(b"PrivateFixture", self.output)
+        saved = cli("schedule", "show", rule["id"])
+        self.assertEqual((saved["state"], saved["generation"]), ("active", 3))
+        self.assertGreater(saved["next_due_at"], rule["next_due_at"])
+        self.assertEqual(cli("schedule", "occurrences", rule["id"]), [])
+
+    def test_watch_remembers_a_fork_without_resuming_it(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = {"HOME": home.name}
+        config = Path(home.name) / ".config/abird/aw/config.toml"
+
+        def session(*args):
+            return json.loads(subprocess.check_output(
+                [AW, "session", *args, "--output-json"], cwd=home.name, env=env,
+            ))
+
+        # Seed real history without submitting a prompt or opening a provider.
+        fixture = Path(home.name) / "fixture.jsonl"
+        fixture.write_text(
+            '{"type":"session","version":3,"id":"s","cwd":"/tmp"}\n'
+            '{"type":"message","id":"00000001","parentId":null,'
+            '"message":{"role":"user","content":"WatchFixture","timestamp":0}}\n'
+            '{"type":"message","id":"00000002","parentId":"00000001",'
+            '"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],'
+            '"model":"fixture","stopReason":"stop","timestamp":0}}\n'
+        )
+        saved = session("import", fixture)
+        sid = saved["session"]["id"]
+        fork = session("fork", sid, "ReviewFork")
+
+        def enter():
+            self.launch("--model-id", "fixture", unconfigured=True, env=env)
+            self.expect(b"Ask")
+            self.expect(b"ReviewFork", b"/sessions\r")
+
+        def leave():
+            self.expect(b"ReviewFork", b"\x1b")
+            self.expect(b"commands", b"\x1bw")
+            self.expect(LEAVE, b"/quit\r")
+            self.finished(0)
+            return tomllib.loads(config.read_text()).get("workspace_watch", [])
+
+        enter()
+        self.expect("★".encode(), b"jjw")  # title → Main → fork
+        self.expect(b"Watch", b"\x0bc")
+        self.expect(b"ReviewFork", b"/reviewfork\r")  # search reveals non-primary branches
+        self.expect(b"Watch", b"\x1b")  # clear the filter before changing views
+        self.expect(b"ReviewFork", b"\x1b[D")
+        entry, = leave()
+        self.assertEqual(set(entry), {"store", "actor", "session", "branch"})
+        self.assertEqual((entry["session"], entry["branch"]), (sid, fork["branch"]["id"]))
+
+        enter()
+        self.expect(b"Watch", b"\x0bc")
+        self.expect(b"ReviewFork", b"\x1b[D")
+        self.expect(b"Nothing", b" ")  # differential paint skips unchanged spaces
+        self.assertEqual(leave(), [])
+
+    def test_browse_before_setup_and_cancel_first_send(self):
+        self.launch("w", unconfigured=True)
+        self.expect(b"example.txt")
+        self.assertNotIn(b"Connections", self.output)
+        termios.tcsetwinsize(self.slave, (24, 80))
+        self.child.send_signal(signal.SIGWINCH)
+        self.expect(b"Main")
+        self.expect(b"PreviewOnly", b"\r")
+        self.expect(b"Start here", b"\x1b")
+        self.expect(b"Nothing", b"s")  # differential repaint can split “Nothing sent”
+        # Wait for the empty manager's body, not a Connections shortcut or title.
+        self.expect(b"endpoint.", b"UnsentDraft\r")
+        self.assertIn(b"Connections", self.output)
+        self.expect(b"UnsentDraft", b"\x1b")
+        self.expect(b"Ask", b"\x15")  # clear the draft, not the owner refresh
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+        self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
+        self.assertFalse(self.config.exists())
+
+    def test_saved_shell_is_launched_only_for_new_workspace_terminals(self):
+        self.launch()
+        self.expect(b"Ask")
+        shell = self.home / "test shell"
+        shell.write_text("#!/bin/sh\nprintf 'SHELL_ARGS=%s\\n' \"$#\"\n")
+        shell.chmod(0o700)
+        self.expect(b"Connections", b"/settings\r")
+        # A differential repaint can move the cursor between words.
+        self.expect(b"absolute", b"shell\r")
+        self.expect(b"shell", b"\x1b[200~" + os.fsencode(shell) + b"\x1b[201~")
+        self.expect(b"Choose", b"\r")
+        self.expect(b"Ask", b"\x1b")
+        # The sidebar header paints before the owner's initial refresh settles.
+        self.expect(b"draft", b"/workspace\r")
+        self.assertNotIn(b"SHELL_ARGS=", self.output)
+        self.expect(b"Exited(0)", b"\x1bOP>terminal-start\r")
+        self.assertIn(b"SHELL_ARGS=0", self.output)
+        self.expect(b"Ask", b"\x1b1")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+        self.assertEqual(tomllib.loads(self.config.read_text())["ui"]["terminal_shell"], str(shell))
+
+    def test_workspace_reports_rejected_bash_pin_and_restores_draft(self):
+        self.launch("--tools-mode", "full", "--tools-allow", "bash",
+                    "--tools-bash", "/missing/aw-test/bash")
+        self.expect(b"Ask")
+        self.expect(b"draft", b"/workspace\r")
+        self.expect(b"AW_BASH", b"UnsentQuestion\r")
+        self.assertIn(b"Request rejected", self.output)
+        self.expect(b"Ask", b"\x15")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+
+    def test_user_and_clean_terminals_are_independent_of_agent_bash(self):
+        bash = next((p for p in ("/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash")
+                     if os.access(p, os.X_OK)), None)
+        if not bash:
+            self.skipTest("no system Bash")
+        self.launch("--tools-bash", "/missing/agent/bash",
+                    env={"SHELL": bash, "AW_TEST_SECRET": "must-not-inherit"})
+        (self.home / ".bashrc").write_text('echo "USER_RC:$AW_TEST_SECRET:ready"\n')
+        self.expect(b"Ask")
+        self.expect(b"draft", b"/workspace\r")
+        self.expect(b"USER_RC::ready", b"\x1bOP>terminal-start\r")
+        self.expect(b"Exited(0)", b"exit\r")
+        start = len(self.output)
+        self.expect(b"Running", b"\x1bOP>terminal-start-clean\r")
+        self.expect(b"Exited(0)", b"exit\r")
+        self.assertNotIn(b"USER_RC", self.output[start:])
+        self.expect(b"Ask", b"\x1b1")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+
+    def test_ssh_terminal_needs_visible_consent_and_current_private_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp).resolve() / "ssh.json"
+            endpoint = "https://example.invalid/worker"
+            policy = dict(execution_site="builder=worker", endpoint=endpoint,
+                          host="127.0.0.1", user="test", port=2222,
+                          session=dict(kind="sandbox", subsystem="test-pty",
+                                       shell="bash", directory="/workspace"))
+            profile.write_text(json.dumps(policy))
+            profile.chmod(0o600)
+            self.launch("--mcp-http", f"worker={endpoint}", "--mcp-auth-env", "worker=TEST_TOKEN",
+                        "--mcp-execution-site", "builder=worker", "--workspace-ssh-terminal", profile)
+            self.expect(b"Ask")
+            self.expect(b"draft", b"/workspace\r")
+            self.expect(b"independent", b"\x1bOP>terminal-start-host\r")
+            self.expect(b"test-pty", b"\x1bOP>terminal-start\r")
+            self.assertIn(b"test@127.0.0.1:2222", self.output)
+            self.expect(b"cancelled", b"\x1b")
+            self.expect(b"test-pty", b"\x1bOP>terminal-start\r")
+            # Withdrawal between paint and approval must never reach OpenSSH.
+            profile.unlink()
+            self.expect(b"unavailable", b"y")
+            self.assertNotIn(b"Running", self.output)
+            self.expect(LEAVE, b"/quit\r")
+            self.finished(0)
+
+    def test_connections_keep_startup_default_and_current_context_separate(self):
+        requests = []
+        credentials = []
+
+        class Catalog(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                credentials.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"models":[{"name":"first"},{"name":"second"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Catalog)
+        self.addCleanup(server.server_close)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}".encode()
+
+        self.launch()
+        self.expect(b"Ask")
+        self.expect(b"saved", b"/connections\r")
+        self.expect(b"choices", b"a")
+        self.expect(b"Paste or type", b"ollama local\r\x15desk\r\x15" + url + b"\r")
+        key = b"fixture-api-key-only"
+        self.expect(b"Saved", b"\x1b[200~" + key + b"\x1b[201~\rfirst\r\r")
+        self.assertNotIn(key, self.output)
+        self.assertNotIn(key, self.config.read_bytes())
+        config = tomllib.loads(self.config.read_text())
+        self.assertEqual(config["profiles"]["desk"]["model"], "first")
+        self.assertNotIn("default_profile", config)
+        generation = config["profiles"]["desk"]["api_key_id"]
+        items = self.home / ".local/state/abird/aw/connections/secrets/items"
+        item, = items.iterdir()
+        self.assertNotIn(key, item.read_bytes())
+        self.expect(b"startup", b"d")
+        self.assertEqual(tomllib.loads(self.config.read_text())["default_profile"], "desk")
+        self.expect(b"fixture", b"\x1b")
+
+        self.expect(b"saved", b"/connections\r")
+        self.expect(b"Saved", b"e\r\r\x15changed\r\r")
+        self.assertEqual(tomllib.loads(self.config.read_text())["profiles"]["desk"]["model"], "changed")
+        self.assertEqual(tomllib.loads(self.config.read_text())["profiles"]["desk"]["api_key_id"], generation)
+        self.expect(b"confirm", b"t")
+        self.assertEqual(requests, [])
+        self.expect(b"reached", b"y")
+        self.expect(b"Saved", b"e\rfixture-replacement\r\r\r")
+        self.assertFalse(item.exists())
+        self.expect(b"confirm", b"m")
+        self.expect(b"Choose", b"y")
+        self.expect(b"Saved", b"second\r")
+        self.assertEqual(requests, ["/api/tags", "/api/tags"])
+        self.assertEqual(tomllib.loads(self.config.read_text())["profiles"]["desk"]["model"], "second")
+        self.assertEqual(credentials, ["Bearer fixture-api-key-only", "Bearer fixture-replacement"])
+        self.expect(b"fixture", b"\x1b")
+
+        self.expect(b"Connections", b"/settings\r")
+        self.expect(b"saved", b"\r")
+        self.expect(b"confirm", b"u")
+        self.expect(b"second", b"y")
+        # Completion can show the other cached ID without another /api/tags.
+        self.expect(b"first", b"/model ")
+        self.assertEqual(requests, ["/api/tags", "/api/tags"])
+        self.expect(b"draft", b"\x15/workspace\r")
+        # The endpoint can appear before the Connections controls are ready.
+        start = len(self.output)
+        self.expect(b"manage", b"/connections\r")
+        self.assertIn(url, self.output[start:])
+        self.expect(b"confirm", b"r")
+        self.expect(b"Removed", b"y")
+        config = tomllib.loads(self.config.read_text())
+        self.assertFalse(list(items.iterdir()))
+        self.assertNotIn("desk", config.get("profiles", {}))
+        self.assertNotIn("default_profile", config)
+        self.expect(b"Sessions", b"\x1b")
+        self.expect(b"Ask", b"/minimal\r")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+        self.assertEqual(requests, ["/api/tags", "/api/tags"])
+        self.assertEqual(self.output.count(ENTER), 1)
+        self.assertEqual(self.output.count(LEAVE), 1)
 
     def test_compat_interrupt_while_waiting_for_input(self):
         self.launch("--tui-mode", "compat")

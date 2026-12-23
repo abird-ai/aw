@@ -226,7 +226,7 @@ pub(crate) fn apply_startup(
 }
 
 fn profile(scope: &Scope) -> Result<(String, Profile, Cache)> {
-    let mut file = config::load(scope.config.as_deref())?;
+    let mut file = aw::connection_keys::load(scope.config.as_deref())?;
     file.model_scope = config::ModelScope {
         organization: scope.organization.clone(),
         user: Some(aw::PrincipalId::new(aw_platform::local_principal()?)?),

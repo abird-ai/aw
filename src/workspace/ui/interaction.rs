@@ -2,6 +2,42 @@
 //! Agent composer editing still delegates to the shared `tui::composer::Interaction`.
 use super::*;
 
+impl FindState {
+    // "n" is always Next, including while choosing a label.
+    pub(super) const LABELS: &str = "asdfghjklqwertyuiopzxcvbm1234567890";
+
+    pub(super) fn position(&self) -> String {
+        if self.matches.is_empty() {
+            "No matches".into()
+        } else {
+            format!("{} of {}", self.selected + 1, self.matches.len())
+        }
+    }
+
+    pub(super) fn notice(&self) -> String {
+        if self.committed || self.matches.is_empty() {
+            Ui::find_notice(self.matches.len())
+        } else {
+            format!("Match {} · n/N", self.position())
+        }
+    }
+
+    // Reindex on projection changes, but scroll only for a user action.
+    pub(super) fn reindex(&mut self, lines: &[String]) {
+        self.matches.clear();
+        if !self.query.is_empty() {
+            let lowered = self.query.to_lowercase();
+            self.matches.extend(
+                lines.iter().enumerate().filter_map(|(row, line)| {
+                    line.to_lowercase().contains(&lowered).then_some(row)
+                }),
+            );
+        }
+        self.selected = self.selected.min(self.matches.len().saturating_sub(1));
+        self.choosing = self.committed && !self.matches.is_empty();
+    }
+}
+
 impl Ui {
     pub(super) fn navigator_page(&mut self, down: bool) -> bool {
         let pane = self.layout.focused;
@@ -42,6 +78,13 @@ impl Ui {
                 let Some(tab) = self.layout.active(pane).map(|tab| tab.id) else {
                     return;
                 };
+                if matches!(
+                    self.layout.tabs[&tab].target,
+                    Target::Terminal { .. } | Target::Settings
+                ) {
+                    self.notice = "Find is unavailable in this view.".into();
+                    return;
+                }
                 let current = self
                     .find
                     .get(&tab)
@@ -56,36 +99,55 @@ impl Ui {
             self.notice = error.to_string();
             return;
         }
+        let origin = match target {
+            SearchTarget::Main { tab } if self.layout.tabs[&tab].target == Target::Conversation => {
+                Some((
+                    self.scroll
+                        .get(&tab)
+                        .copied()
+                        .unwrap_or_else(Viewport::following_end),
+                    self.input,
+                ))
+            }
+            _ => None,
+        };
+        self.input = false;
         self.search = Some(SearchState {
             editor,
             target,
+            origin,
             original,
         });
     }
 
-    pub(super) fn searchable_lines(&mut self, tab: Id) -> Vec<String> {
-        let Some(target) = self.layout.tabs.get(&tab).map(|tab| tab.target.clone()) else {
-            return Vec::new();
+    // Bracketed paste belongs to the active search editor, never the draft or PTY.
+    pub(super) fn paste_search(&mut self, text: &str, browser: &Browser) {
+        let Some(search) = self.search.as_mut() else {
+            return;
         };
-        if let Target::File { scope_id, path } = &target {
-            return self
-                .file_view_lines(&FileKey::new(scope_id.clone(), path.clone()))
-                .into_iter()
-                .map(|line| {
-                    line.spans
-                        .into_iter()
-                        .map(|span| span.content.into_owned())
-                        .collect()
-                })
-                .collect();
+        if let Err(error) = search.editor.insert(&text.replace(['\r', '\n', '\t'], " ")) {
+            self.notice = error.to_string();
+            return;
         }
-        let width = self
-            .selectable_views
-            .get(&tab)
-            .map(|view| view.area.width)
-            .or_else(|| self.rendered.get(&tab).map(|rendered| rendered.width))
-            .unwrap_or(120);
-        self.rendered_lines(tab, &target, width).as_ref().clone()
+        self.apply_search_editor();
+        self.sync_file_filter(browser);
+    }
+
+    fn sync_file_filter(&mut self, browser: &Browser) {
+        let pane = self.layout.focused;
+        if matches!(
+            self.layout.panes.get(&pane),
+            Some(Pane::Navigator {
+                kind: Navigator::Files
+            })
+        ) {
+            let query = self
+                .nav
+                .get(&(pane, Navigator::Files))
+                .map(|n| n.filter.clone())
+                .unwrap_or_default();
+            self.search_file_filter(browser, pane, &query);
+        }
     }
 
     pub(super) fn schedule_find(
@@ -147,20 +209,12 @@ impl Ui {
         let agent_lines =
             matches!(target, Target::AgentView { .. }).then(|| self.agent_view_plain(tab));
         let lowered = query.to_lowercase();
-        let file_lines = match &target {
-            Target::File { scope_id, path } => self
-                .file_lines
-                .get(&FileKey::new(scope_id.clone(), path.clone()))
-                .cloned(),
-            _ => None,
-        };
-        let file_path = match &target {
-            Target::File { path, .. } => Some(path.clone()),
-            _ => None,
-        };
-        let file_context = match &target {
+        let file = match &target {
             Target::File { scope_id, path } => {
-                Some(self.file_key_context(&FileKey::new(scope_id.clone(), path.clone())))
+                let key = FileKey::new(scope_id.clone(), path.clone());
+                self.file_lines
+                    .get(&key)
+                    .map(|lines| (lines.clone(), self.file_key_context(&key)))
             }
             _ => None,
         };
@@ -192,9 +246,8 @@ impl Ui {
                             matches.push(index);
                         }
                     }
-                } else if let (Some(_path), Some(lines)) = (file_path, file_lines) {
-                    let header = file_context.unwrap_or_default().to_lowercase();
-                    if header.contains(&lowered) {
+                } else if let Some((lines, header)) = file {
+                    if header.to_lowercase().contains(&lowered) {
                         matches.push(0);
                     }
                     for (index, line) in lines.iter().enumerate() {
@@ -227,10 +280,10 @@ impl Ui {
                             .to_lowercase()
                             .contains(&lowered)
                         {
-                            matches.push(index + 2);
+                            matches.push(index + git_views::REVIEW_HEADER_ROWS);
                         }
                     }
-                    let base = 2 + review.lines.len();
+                    let base = git_views::REVIEW_HEADER_ROWS + review.lines.len();
                     for (index, comment) in comments.iter().enumerate() {
                         if cancel.load(Ordering::Acquire) {
                             return;
@@ -295,42 +348,33 @@ impl Ui {
         let Some(target) = self.layout.tabs.get(&tab).map(|tab| tab.target.clone()) else {
             return;
         };
-        if self.schedule_find(tab, target, query.clone(), choosing) {
+        if self.schedule_find(tab, target.clone(), query.clone(), choosing) {
             return;
         }
-        let lowered = query.to_lowercase();
-        let matches = if lowered.is_empty() {
-            Vec::new()
-        } else {
-            self.searchable_lines(tab)
-                .iter()
-                .enumerate()
-                .filter_map(|(index, line)| line.to_lowercase().contains(&lowered).then_some(index))
-                .collect::<Vec<_>>()
-        };
-        let selected = self.find.get(&tab).map_or(0, |state| {
-            state.selected.min(matches.len().saturating_sub(1))
-        });
-        self.find.insert(
-            tab,
-            FindState {
-                query,
-                matches: matches.clone(),
-                selected,
-                choosing: choosing && !matches.is_empty(),
-                committed: choosing,
-            },
-        );
-        if let Some(row) = matches.get(selected) {
-            self.jump_to_row(tab, *row);
+        let width = self
+            .selectable_views
+            .get(&tab)
+            .map(|view| view.area.width)
+            .or_else(|| self.rendered.get(&tab).map(|view| view.width))
+            .unwrap_or(120);
+        let mut state = self.find.remove(&tab).unwrap_or_default();
+        if state.query != query {
+            state.selected = 0;
+        }
+        state.query = query;
+        state.committed = choosing;
+        state.reindex(&self.rendered_lines(tab, &target, width, None));
+        if let Some(&row) = state.matches.get(state.selected) {
+            self.jump_to_row(tab, row);
         }
         if choosing {
-            self.notice = Self::find_notice(matches.len());
+            self.notice = Self::find_notice(state.matches.len());
         }
+        self.find.insert(tab, state);
     }
 
     pub(super) fn apply_search_editor(&mut self) {
-        let Some(search) = self.search.clone() else {
+        let Some(search) = self.search.as_ref() else {
             return;
         };
         let query = search.editor.text().to_owned();
@@ -371,7 +415,18 @@ impl Ui {
                             }
                         }
                     }
-                    SearchTarget::Main { tab } => self.update_find(tab, search.original, false),
+                    SearchTarget::Main { tab } => {
+                        self.update_find(tab, search.original, false);
+                        if let Some((viewport, input)) = search.origin {
+                            self.scroll.insert(tab, viewport);
+                            self.reading.remove(&tab);
+                            self.input = input
+                                && self
+                                    .layout
+                                    .active(self.layout.focused)
+                                    .is_some_and(|t| t.id == tab);
+                        }
+                    }
                 }
                 self.notice.clear();
                 true
@@ -420,16 +475,13 @@ impl Ui {
         };
         state.choosing = false;
         state.committed = false;
-        let row = state.matches.get(state.selected).copied();
-        let _ = state;
-        if let Some(row) = row {
-            self.jump_to_row(tab, row);
-        }
+        let row = state.matches[state.selected];
+        self.notice = state.notice();
+        self.jump_to_row(tab, row);
         true
     }
 
     pub(super) fn flash_jump(&mut self, key: char) -> bool {
-        const LABELS: &str = "asdfghjklqwertyuiopzxcvbnm1234567890";
         let Some(tab) = self.layout.active(self.layout.focused).map(|tab| tab.id) else {
             return false;
         };
@@ -439,7 +491,10 @@ impl Ui {
         if !state.choosing {
             return false;
         }
-        let Some(index) = LABELS.chars().position(|candidate| candidate == key) else {
+        let Some(index) = FindState::LABELS
+            .chars()
+            .position(|candidate| candidate == key)
+        else {
             return false;
         };
         let Some(row) = state.matches.get(index).copied() else {
@@ -448,8 +503,18 @@ impl Ui {
         state.selected = index;
         state.choosing = false;
         state.committed = false;
+        self.notice = state.notice();
         self.jump_to_row(tab, row);
         true
+    }
+
+    pub(super) fn settings_active(&self) -> bool {
+        matches!(
+            self.layout
+                .active(self.layout.focused)
+                .map(|tab| &tab.target),
+            Some(Target::Settings)
+        )
     }
 
     pub(super) fn settings_input(&mut self, action: SettingsInput) {
@@ -469,7 +534,18 @@ impl Ui {
                 }
             }
             SettingsInput::ProviderSetup => {
-                self.settings = None;
+                if !self.can_leave_workspace() {
+                    return;
+                }
+                // The exit barrier waits for pending owner work, including
+                // the projection refresh issued on entering Workspace.
+                if self.snapshot.busy || !self.recovery.is_empty() {
+                    self.notice = "Finish current work and resolve rejected input before managing connections".into();
+                    return;
+                }
+                if self.settings.is_some() {
+                    self.settings_input(SettingsInput::Close);
+                }
                 self.exit = Some(Exit::ConfigureProvider);
             }
             SettingsInput::Handled => {}
@@ -497,20 +573,55 @@ impl Ui {
     pub(super) fn activate_control(&mut self, control: Control) {
         self.last_tab_click = None;
         match control {
+            Control::Connect => self.settings_input(SettingsInput::ProviderSetup),
+            Control::StartHere(pane) => {
+                if !self.can_start_here(pane) {
+                    self.notice =
+                        "Browse only · start a draft in the Agent’s local launch folder".into();
+                    return;
+                }
+                self.chrome.leave_dashboard(self.group());
+                self.open(Target::Conversation);
+                if self
+                    .layout
+                    .active(self.layout.focused)
+                    .is_some_and(|tab| matches!(tab.target, Target::Conversation))
+                {
+                    self.notice = format!(
+                        "Draft · local · {} · Nothing sent",
+                        aw_editor::display(&self.snapshot.root)
+                    );
+                }
+            }
+            Control::Center(page) => self.show_center(page),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Control::MachineLocation => self.show_focused_machine(),
+            Control::Dashboard(group) => {
+                if let Some(agent) = self.review_tab(group, ReviewSlot::Agent) {
+                    self.focus_tab(agent);
+                } else {
+                    self.open(Target::Conversation);
+                }
+                self.chrome.dashboard = Some((self.group(), Dashboard::Overview));
+            }
             Control::Review(group) => {
                 let Some(agent) = self.review_tab(group, ReviewSlot::Agent) else {
                     return;
                 };
-                self.chrome.review = Some(group);
                 self.maximized = false;
                 self.chrome.zoom_return = None;
+                if self.reviewing(group) {
+                    self.chrome.dashboard = None;
+                    return;
+                }
+                self.chrome.dashboard = Some((group, Dashboard::CodeReview));
                 if !self.reviewing(group) || self.layout.focused != group {
                     self.focus_tab(agent);
                 }
             }
             Control::Slot(group, slot) => {
                 if let Some(tab) = self.review_tab(group, slot) {
-                    self.chrome.review = Some(group);
+                    self.chrome.dashboard = Some((group, Dashboard::CodeReview));
                     self.focus_tab(tab);
                 } else {
                     match slot {
@@ -540,7 +651,7 @@ impl Ui {
                     self.apply(Action::Pin { tab, pinned: true });
                     if self.reviewing(group) {
                         self.chrome.breakout = Some((group, tab));
-                        self.chrome.review = None;
+                        self.chrome.dashboard = None;
                     }
                     self.maximized = false;
                     self.chrome.zoom_return = None;
@@ -548,16 +659,38 @@ impl Ui {
                 }
             }
             Control::Resize(split, delta) => self.chrome.resize(split, delta),
-            Control::Projects(pane) => {
-                self.apply(Action::Focus(pane));
-                self.set_navigator(Navigator::Sessions);
-            }
+            Control::Library(scope) => self.set_library(scope),
+            Control::Settings => self.open_settings(),
+            Control::HideSidebar => self.set_explorer_placement(ExplorerPlacement::Hidden),
             Control::Recents(pane) => {
                 self.focus_navigator_kind(pane, Navigator::Sessions);
                 self.chrome.recents = Some(pane);
                 self.chrome.recent_index = 0;
             }
-            Control::Activity => self.open(Target::Activity),
+            Control::Activity => self.show_activity(false),
+            Control::Progress => self.show_activity(true),
+            Control::DraftProgress(group) => {
+                let Some(agent) = self.review_tab(group, ReviewSlot::Agent) else {
+                    return;
+                };
+                if !self.draft.is_empty()
+                    || !self.recovery.is_empty()
+                    || self.snapshot.busy
+                    || self.switching
+                {
+                    self.notice =
+                        "Progress request needs an empty, idle composer. Draft preserved.".into();
+                    return;
+                }
+                let request = include_str!("../progress-request.txt").trim();
+                if let Err(error) = self.draft.set(request) {
+                    self.notice = error.to_string();
+                    return;
+                }
+                self.focus_tab(agent);
+                self.composer.reset_after_external_edit();
+                self.notice = "Draft only · edit before sending".into();
+            }
             Control::Navigator(kind) => self.set_navigator(kind),
             Control::Palette => self.open_palette(),
             Control::Terminals => {
@@ -574,13 +707,14 @@ impl Ui {
             Control::StartPicker => self.picker(">terminal-start"),
             Control::Explorer => self.focus_explorer(),
             Control::Main => self.focus_main(),
+            Control::BackDocument => {
+                self.back_to_document();
+            }
         }
     }
 
     pub(super) fn select_or_close_tab(&mut self, group: Id, tab: Id, now: Instant) {
-        if self.chrome.review == Some(group) {
-            self.chrome.review = None;
-        }
+        self.chrome.leave_dashboard(group);
         self.maximized = false;
         self.chrome.zoom_return = None;
         let double = self.last_tab_click.is_some_and(|(g, t, at)| {
@@ -619,12 +753,15 @@ impl Ui {
                 | Hit::NavigatorDisplay { pane, kind, .. }
                 | Hit::NavigatorKind { pane, kind },
             ) => self.scroll_navigator(pane, kind, down),
-            Some(Hit::SessionScope { pane, .. } | Hit::SessionMultiSelect { pane }) => {
+            Some(Hit::SessionMultiSelect { pane }) => {
                 self.scroll_navigator(pane, Navigator::Sessions, down)
             }
-            Some(Hit::TextView { tab, .. } | Hit::Control(Control::FocusTab(tab))) => {
-                self.scroll_tab(tab, down)
-            }
+            Some(
+                Hit::TextView { tab, .. }
+                | Hit::Activity { tab, .. }
+                | Hit::Review { tab, .. }
+                | Hit::Control(Control::FocusTab(tab)),
+            ) => self.scroll_tab(tab, down),
             Some(Hit::Composer(group)) => {
                 if let Some(agent) = self.review_tab(group, ReviewSlot::Agent) {
                     self.scroll_tab(agent, down);
@@ -717,7 +854,14 @@ impl Ui {
     }
 
     pub(super) fn mouse(&mut self, event: MouseEvent, worker: &Worker, browser: &Browser) {
+        if self.terminal_confirmation.is_some() {
+            return;
+        }
         let point = (event.column, event.row);
+        if self.center.is_open() {
+            self.center_mouse(event, worker, browser);
+            return;
+        }
         if self.palette.is_some()
             && !matches!(
                 event.kind,
@@ -851,6 +995,44 @@ impl Ui {
         }
         match hit {
             Hit::Control(control) => self.activate_control(control),
+            Hit::Activity {
+                tab,
+                link,
+                generation,
+            } => self.activity_click(tab, link, generation),
+            Hit::Review {
+                tab,
+                verb,
+                generation,
+            } => {
+                if generation == self.layout_generation && self.git_tab_bindings.contains_key(&tab)
+                {
+                    if self
+                        .layout
+                        .active(self.layout.focused)
+                        .is_none_or(|t| t.id != tab)
+                    {
+                        self.focus_tab(tab);
+                    }
+                    if self
+                        .layout
+                        .active(self.layout.focused)
+                        .is_some_and(|t| t.id == tab)
+                    {
+                        self.command(verb, worker, browser);
+                    }
+                }
+            }
+            Hit::Reveal(generation) => {
+                if generation == self.layout_generation {
+                    let verb = if self.review_id().is_some() {
+                        "git-reveal"
+                    } else {
+                        "files-reveal"
+                    };
+                    self.command(verb, worker, browser);
+                }
+            }
             Hit::Divider { split, axis, span } => {
                 self.resize_drag = Some(ResizeDrag {
                     split,
@@ -873,9 +1055,11 @@ impl Ui {
             }
             Hit::NavigatorKind { pane, kind } => {
                 self.apply(Action::Focus(pane));
-                self.set_navigator(kind);
                 if kind == Navigator::Sessions {
+                    self.set_library(SessionScope::User);
                     self.owner(worker, Command::Refresh, false);
+                } else {
+                    self.set_navigator(kind);
                 }
             }
             Hit::NavigatorDisplay {
@@ -886,13 +1070,7 @@ impl Ui {
                 self.focus_navigator_kind(pane, kind);
                 self.set_navigator_display(browser, pane, kind, display);
             }
-            Hit::SessionScope { pane, scope } => {
-                self.focus_navigator_kind(pane, Navigator::Sessions);
-                let state = self.nav.entry((pane, Navigator::Sessions)).or_default();
-                state.session_scope = scope;
-                state.selected = 0;
-                state.selected_sessions.clear();
-            }
+            Hit::NewConversation => self.new_conversation(worker),
             Hit::SessionMultiSelect { pane } => {
                 self.focus_navigator_kind(pane, Navigator::Sessions);
                 let state = self.nav.entry((pane, Navigator::Sessions)).or_default();
@@ -980,14 +1158,15 @@ impl Ui {
                 }
             }
             Hit::SlashRow { group, row } => {
+                if self.switching {
+                    return;
+                }
                 self.apply(Action::Focus(group));
                 self.input = true;
-                let choices = slash_matches(self.draft.text(), true);
-                if let Some(spec) = choices.get(row.min(choices.len().saturating_sub(1))) {
-                    let completed = complete_slash(self.draft.text(), spec);
-                    let _ = self.draft.set(completed);
+                let choices = self.snapshot.completions(self.draft.text());
+                if let Some(item) = choices.get(row) {
+                    let _ = self.draft.set(item.complete(self.draft.text()));
                     self.composer.reset_after_external_edit();
-                    self.composer.selected = row;
                 }
             }
             Hit::Settings { group } => {
@@ -1057,6 +1236,14 @@ impl Ui {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if self.terminal_confirmation.is_some() {
+            self.confirm_terminal_key(key);
+            return;
+        }
+        if self.center.is_open() {
+            self.center_key(key, worker, browser);
+            return;
+        }
         if palette::is_open_key(&key) {
             self.open_palette();
             return;
@@ -1065,29 +1252,10 @@ impl Ui {
             return;
         }
         if self.search_key(key) {
-            if matches!(
-                self.layout.panes.get(&self.layout.focused),
-                Some(Pane::Navigator {
-                    kind: Navigator::Files
-                })
-            ) {
-                let pane = self.layout.focused;
-                let query = self
-                    .nav
-                    .get(&(pane, Navigator::Files))
-                    .map(|state| state.filter.clone())
-                    .unwrap_or_default();
-                self.search_file_filter(browser, pane, &query);
-            }
+            self.sync_file_filter(browser);
             return;
         }
-        let settings_active = matches!(
-            self.layout
-                .active(self.layout.focused)
-                .map(|tab| &tab.target),
-            Some(Target::Settings)
-        );
-        if settings_active {
+        if self.settings_active() {
             let previous_ui = self.ui_config.clone();
             let previous_theme = self.ui_config.theme;
             let settings = self.settings.get_or_insert_with(SettingsState::default);
@@ -1096,6 +1264,7 @@ impl Ui {
                 self.refresh_file_highlights_for_theme();
             }
             if self.ui_config != previous_ui {
+                self.rendered.clear();
                 if let Err(error) = worker.persist_ui(self.ui_config.clone()) {
                     self.notice = error.to_string();
                 }
@@ -1115,15 +1284,12 @@ impl Ui {
         if let Some(started) = self.chord.take() {
             if chord_is_live(started) {
                 match key.code {
+                    KeyCode::Char('c' | 'C') => {
+                        self.notice.clear();
+                        self.show_center(center::Page::Sessions);
+                    }
                     KeyCode::Char('r' | 'R') => {
-                        let group = self.group();
-                        if self.reviewing(group) {
-                            self.chrome.review = None;
-                            self.maximized = false;
-                            self.chrome.zoom_return = None;
-                        } else {
-                            self.activate_control(Control::Review(group));
-                        }
+                        self.activate_control(Control::Review(self.group()));
                         self.notice.clear();
                     }
                     KeyCode::Char(c @ ('a' | 'A' | 'd' | 'D' | 't' | 'T')) => {
@@ -1150,6 +1316,12 @@ impl Ui {
                 return;
             }
         }
+        if is_ctrl_shift_char(&key, '`') || is_ctrl_shift_char(&key, '~') {
+            if key.kind == KeyEventKind::Press {
+                self.request_terminal("terminal-start");
+            }
+            return;
+        }
         if is_ctrl_char(&key, '`') {
             self.toggle_terminal();
             return;
@@ -1171,6 +1343,10 @@ impl Ui {
             match key.code {
                 KeyCode::Char('e' | 'E') => {
                     self.focus_explorer();
+                    return;
+                }
+                KeyCode::Left if self.return_document().is_some() => {
+                    self.back_to_document();
                     return;
                 }
                 KeyCode::Char('w' | 'W') => {
@@ -1207,6 +1383,8 @@ impl Ui {
             match key.code {
                 KeyCode::F(6) => {
                     self.ui_config.show_thinking = !self.ui_config.show_thinking;
+                    self.rendered
+                        .retain(|_, view| view.target != Target::Conversation);
                     self.notice = format!(
                         "Thinking activity {}",
                         if self.ui_config.show_thinking {
@@ -1219,6 +1397,8 @@ impl Ui {
                 }
                 KeyCode::F(7) => {
                     self.ui_config.show_tool_calls = !self.ui_config.show_tool_calls;
+                    self.rendered
+                        .retain(|_, view| view.target != Target::Conversation);
                     self.notice = format!(
                         "Tool details {}",
                         if self.ui_config.show_tool_calls {
@@ -1260,7 +1440,7 @@ impl Ui {
         if is_ctrl_char(&key, 'k') {
             self.chord = Some(Instant::now());
             self.notice =
-                "Ctrl+K…  R Review · A Agent · D Diff · T Terminal · Z maximize · S save layout"
+                "Ctrl+K…  C Command Center · R Code review · A Agent · D Diff · T Terminal · Z maximize · S save layout"
                     .into();
             return;
         }
@@ -1330,23 +1510,19 @@ impl Ui {
             }
             return;
         }
-        if !self.input && key.modifiers.is_empty() {
-            if let KeyCode::Char('/') = key.code {
+        if !self.input {
+            if (key.modifiers == KeyModifiers::CONTROL && is_ctrl_char(&key, 'f'))
+                || (key.modifiers.is_empty() && key.code == KeyCode::Char('/'))
+            {
                 self.start_search();
                 return;
             }
-            if let KeyCode::Char('n') = key.code {
-                if self.cycle_find(true) {
-                    return;
-                }
-            }
-            if let KeyCode::Char('N') = key.code {
-                if self.cycle_find(false) {
-                    return;
-                }
-            }
             if let KeyCode::Char(label) = key.code {
-                if self.flash_jump(label) {
+                if KeyModifiers::SHIFT.contains(key.modifiers) && label.eq_ignore_ascii_case(&'n') {
+                    if self.cycle_find(label == 'n' && key.modifiers.is_empty()) {
+                        return;
+                    }
+                } else if key.modifiers.is_empty() && self.flash_jump(label) {
                     return;
                 }
             }
@@ -1366,6 +1542,40 @@ impl Ui {
                 return;
             }
             KeyCode::Esc => {
+                if self.back_to_center_draft() {
+                    return;
+                }
+                if self.back_to_activity() {
+                    return;
+                }
+                if let Some(nav) = self.preview_navigator() {
+                    self.reveal_explorer();
+                    self.apply(Action::Focus(nav));
+                    return;
+                }
+                if matches!(
+                    self.layout.panes.get(&pane),
+                    Some(Pane::Navigator {
+                        kind: Navigator::Sessions
+                    })
+                ) {
+                    let state = self.nav.entry((pane, Navigator::Sessions)).or_default();
+                    if state.multi_select {
+                        state.multi_select = false;
+                        state.selected_sessions.clear();
+                        self.notice.clear();
+                        return;
+                    }
+                    if state.session_scope != SessionScope::User {
+                        self.set_library(SessionScope::User);
+                        return;
+                    }
+                    if !state.filter.is_empty() {
+                        state.filter.clear();
+                        state.selected = 0;
+                        return;
+                    }
+                }
                 self.input = false;
                 self.composer.reset_after_external_edit();
                 self.close_help_on_escape();
@@ -1396,6 +1606,15 @@ impl Ui {
         if let Some(Pane::Navigator { kind }) = self.layout.panes.get(&self.layout.focused).cloned()
         {
             let pane = self.layout.focused;
+            if matches!(kind, Navigator::Files | Navigator::Git)
+                && self.snapshot.before_first_turn()
+                && key.code == KeyCode::Char('s')
+                && key.modifiers.is_empty()
+                && key.kind == KeyEventKind::Press
+            {
+                self.activate_control(Control::StartHere(pane));
+                return;
+            }
             if kind == Navigator::Git {
                 let n = self.git.panes.entry(pane).or_default();
                 match key.code {
@@ -1429,6 +1648,19 @@ impl Ui {
                 KeyCode::Char('r') if kind == Navigator::Sessions => {
                     self.activate_control(Control::Recents(pane))
                 }
+                KeyCode::Char('a') if kind == Navigator::Sessions => {
+                    self.set_library(SessionScope::Archived)
+                }
+                KeyCode::Char(' ') if kind == Navigator::Sessions => {
+                    self.toggle_selected_session(pane)
+                }
+                KeyCode::Char('w')
+                    if kind == Navigator::Sessions
+                        && key.modifiers.is_empty()
+                        && key.kind == KeyEventKind::Press =>
+                {
+                    self.watch_selected_branch(pane, worker)
+                }
                 KeyCode::Char('o') if kind == Navigator::Sessions => {
                     self.open_selected_agent_view()
                 }
@@ -1439,7 +1671,7 @@ impl Ui {
                         .is_none_or(|state| state.session_scope != SessionScope::Archived);
                     self.set_selected_sessions_archived(pane, worker, archived);
                 }
-                KeyCode::Char(' ') | KeyCode::Enter
+                KeyCode::Enter
                     if kind == Navigator::Sessions
                         && self
                             .nav
@@ -1478,9 +1710,20 @@ impl Ui {
             self.layout.active(self.layout.focused).map(|t| &t.target),
             Some(Target::Conversation)
         );
+        if self.activity_key(key) {
+            return;
+        }
         if conversation && self.input {
+            if self.switching {
+                self.notice = "Switching Agent · wait to edit the draft".into();
+                return;
+            }
             let history = self.prompt_history();
-            match self.composer.handle(&mut self.draft, key, &history, true) {
+            let choices = self.snapshot.completions(self.draft.text());
+            match self
+                .composer
+                .handle(&choices, &mut self.draft, key, &history)
+            {
                 Ok(ComposerAction::Handled) => {}
                 Ok(ComposerAction::OpenSettings) => self.open_settings(),
                 Ok(ComposerAction::Submit(_)) => self.send_draft(worker, browser),
@@ -1503,8 +1746,25 @@ impl Ui {
                         *n = n.saturating_add(4);
                     }
                 }
+                KeyCode::Char(c @ ('[' | ']' | 'r'))
+                    if key.modifiers.is_empty()
+                        && matches!(
+                            self.layout
+                                .active(self.layout.focused)
+                                .map(|tab| &tab.target),
+                            Some(Target::Diff { .. })
+                        ) =>
+                {
+                    let verb = match c {
+                        'r' => "reviewed",
+                        ']' => "hunk-next",
+                        _ => "hunk-prev",
+                    };
+                    self.command(verb, worker, browser);
+                }
                 KeyCode::Char('i') if conversation => {
                     self.input = true;
+                    self.reconcile_activity_link();
                     if let Some(t) = self.layout.active(self.layout.focused) {
                         self.scroll.entry(t.id).or_default().end();
                     }
@@ -1517,6 +1777,13 @@ impl Ui {
             }
         }
     }
+    pub(super) fn new_conversation(&mut self, worker: &Worker) {
+        if self.snapshot.before_first_turn() || self.owner(worker, Command::New, true) {
+            self.chrome.leave_dashboard(self.group());
+            self.open(Target::Conversation);
+        }
+    }
+
     pub(super) fn open_palette(&mut self) {
         if self.palette.is_some() {
             return;
@@ -1554,9 +1821,10 @@ impl Ui {
 
     pub(super) fn sync_palette_file_search(&mut self, browser: &Browser, raw_query: &str) {
         let parsed = palette::parse(raw_query);
-        if parsed
-            .category
-            .is_none_or(|category| category == PaletteCategory::Files)
+        // Unqualified command text never leaves the local palette.
+        if parsed.category == Some(PaletteCategory::Files)
+            || (parsed.category.is_none()
+                && !super::super::files::remote_scope(&self.palette_file_scope))
         {
             self.search_palette_files(browser, parsed.text);
         } else {
@@ -1891,6 +2159,14 @@ impl Ui {
             Navigator::Git => None,
         };
         let Some(selected) = selected else {
+            let state = &self.nav[&(pane, kind)];
+            if kind == Navigator::Sessions
+                && state.session_scope == SessionScope::User
+                && state.filter.is_empty()
+                && self.snapshot.before_first_turn()
+            {
+                self.new_conversation(worker);
+            }
             return;
         };
 
@@ -1928,7 +2204,22 @@ impl Ui {
                         self.list_files(browser, pane, entry.path);
                     }
                 }
-                EntryKind::File => self.read_file(browser, entry.path),
+                EntryKind::File => {
+                    // Explicit open on a folded rail must reveal the result.
+                    // Wide previews keep the explorer ready for the next row.
+                    let group = self.group();
+                    let folded = self.pane_visible(pane) && !self.pane_visible(group);
+                    let key = FileKey::new(self.current_file_scope(), entry.path);
+                    self.read_file_key(browser, key.clone());
+                    if folded
+                        && self
+                            .layout
+                            .active(group)
+                            .is_some_and(|tab| tab.target == key.target())
+                    {
+                        self.focus_main();
+                    }
+                }
                 EntryKind::Unsupported => {
                     self.notice = "Unsupported/symlink/hardlinked entry was not followed.".into()
                 }
@@ -1944,6 +2235,13 @@ impl Ui {
                 }
             }
             NavigatorItem::SessionBranch { session, branch } => {
+                if self.nav[&(pane, Navigator::Sessions)].session_scope == SessionScope::Archived {
+                    self.notice = "Delete restores this session to its library".into();
+                    return;
+                }
+                if self.focus_current_agent(&session, &branch) {
+                    return;
+                }
                 if self.owner(worker, Command::Resume { session, branch }, true) {
                     self.open(Target::Conversation);
                 }
@@ -1964,6 +2262,7 @@ mod tests {
             ui.search = Some(SearchState {
                 editor,
                 target: SearchTarget::Main { tab },
+                origin: None,
                 original: String::new(),
             });
             assert!(ui.search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));

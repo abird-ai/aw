@@ -127,7 +127,7 @@ pub(super) fn encode_snapshot(
 }
 
 pub(super) async fn read(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<ReadRequest>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(request) =
@@ -176,6 +176,34 @@ pub(super) async fn read(
         .into_response())
 }
 
+// Only the standalone owner sees its schedule inventory. Never serialize the
+// schedule itself: its input, occurrence credentials and authority stay local.
+#[cfg(feature = "pipelines")]
+fn rules(app: &AppState, store: &SessionStore) -> Option<Vec<serde_json::Value>> {
+    if app.0.owned_sessions_only || app.0.local_settings.is_none() {
+        return None;
+    }
+    require_owner_settings(app).ok()?;
+    let rules = store.schedule_summaries(&app.0.session.actor).ok()?;
+    Some(
+        rules
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "name": crate::presentation::safe_text(&r.name),
+                    "pipeline": crate::presentation::safe_text(&r.pipeline),
+                    "binding": crate::presentation::safe_text(&r.binding),
+                    "interval_seconds": r.interval_seconds,
+                    "overlap": r.overlap_policy,
+                    "next_due_ms": r.next_due_at / 1000,
+                    "paused": r.paused,
+                    "last_state": r.last_state,
+                })
+            })
+            .collect(),
+    )
+}
+
 pub(super) async fn catalog(app: &AppState) -> ApiResult<Response> {
     let source_epoch = lock(&app.0.session.state).snapshot.instance.clone();
     live(app, &source_epoch)?;
@@ -194,29 +222,63 @@ pub(super) async fn catalog(app: &AppState) -> ApiResult<Response> {
         let actor = &owner.0.session.actor;
         let store_id = store.store_id().map_err(api_error)?;
         let mut rows = Vec::new();
-        let mut sessions = Vec::new();
+        let mut sessions = BTreeMap::new();
         for session in store.list(actor).map_err(api_error)?.into_iter().take(512) {
             if owner.0.owned_sessions_only && session.owner != *actor { continue; }
-            let mut branches = store.branches(actor, &session.id).map_err(api_error)?.into_iter().take(128).collect::<Vec<_>>();
+            let mut branches = store.branches(actor, &session.id).map_err(api_error)?;
+            branches.truncate(128);
+            let mut forks = BTreeMap::new();
+            if branches.len() > 1 {
+                // Resolve the Store's navigation hints before sanitizing labels.
+                let mut names = BTreeMap::<String, String>::new();
+                let navigation = store.branch_navigation(actor, &session.id).map_err(api_error)?;
+                for branch in navigation.into_iter().take(branches.len()) {
+                    if let Some(parent) = branch.parent_name.as_ref().and_then(|name| names.get(name)) {
+                        forks.insert(branch.id.clone(), parent.clone());
+                    }
+                    names.insert(branch.name, branch.id);
+                }
+            }
             for branch in &mut branches { branch.name = crate::presentation::safe_text(&branch.name); }
-            sessions.push(session.id.clone());
+            sessions.insert(session.id.clone(), rows.len());
             rows.push(serde_json::json!({
                 "id":session.id,
                 "title":crate::presentation::safe_text(&session.title),
                 "updated_at":session.updated_at,
                 "imported":session.imported,
                 "directory":crate::presentation::safe_text(&session.binding.working_directory.display().to_string()),
+                "automation":store.session_is_autonomous(actor, &session.id).map_err(api_error)?,
+                "fork_parents":forks,
                 "branches":branches
             }));
         }
-        let body = serde_json::to_vec(&serde_json::json!({"store_id":store_id,"source_epoch":source_epoch,"sessions":rows}))
+        // A parent grant alone does not admit a child (or vice versa).
+        if sessions.len() > 1 {
+            for edge in store.visible_subagents(actor).map_err(api_error)? {
+                let Some(&child) = sessions.get(&edge.child_session_id) else { continue };
+                let Some(&parent) = sessions.get(&edge.parent_session_id) else { continue };
+                let Some(branches) = rows[parent]["branches"].as_array() else { continue };
+                if branches.iter().any(|b| b["id"] == edge.parent_branch_id) {
+                    rows[child]["parent"] = serde_json::json!({
+                        "session_id":edge.parent_session_id,
+                        "branch_id":edge.parent_branch_id,
+                        "state":crate::presentation::safe_text(&edge.state),
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "pipelines")]
+        let rules = rules(&owner, &store);
+        #[cfg(not(feature = "pipelines"))]
+        let rules: Option<()> = None;
+        let body = serde_json::to_vec(&serde_json::json!({"store_id":store_id,"source_epoch":source_epoch,"sessions":rows,"rules":rules}))
             .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "Agent catalog could not be encoded"))?;
         if body.len() > MAX_RESPONSE_BYTES {
             return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Agent catalog exceeds the bounded metadata budget"));
         }
         // Discovery preserves authorized metadata for remote targets. Only the
         // transcript endpoint requires a local execution target; no fallback.
-        for id in sessions {
+        for id in sessions.into_keys() {
             if owner.0.owned_sessions_only && store.session(actor, &id).map_err(api_error)?.owner != *actor {
                 return Err(ApiError(StatusCode::FORBIDDEN, "Agent catalog authority changed"));
             }

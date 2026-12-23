@@ -530,7 +530,7 @@ fn perform(app: &AppState, command: QuestionCommand) -> Result<serde_json::Value
 }
 
 pub(in crate::web) async fn handle(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<QuestionCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let Json(command) =

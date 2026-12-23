@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from uuid import uuid4
@@ -16,6 +17,8 @@ from test_web_steer import BrowserClient, BrowserOwner, composer_api, until, web
 
 
 ENDPOINT = "prompts/approval"
+REPORT_REQUEST = "Summarize in one sentence and include a checklist."
+REPORT = "## Summary\nAddition fixed and tested.\n\n## Todo\n- [x] Fix addition\n- [ ] Review the diff"
 
 
 class WriteProvider(Provider):
@@ -68,13 +71,28 @@ class CodingProvider(Provider):
             assert self.server.marker in messages[-1]["content"]
             self.completion(answer=self.server.marker)
         elif number == 9:
-            assert users[-1] == "Summarize in one sentence."
-            self.completion(answer="Addition fixed and tested.")
+            assert users[-1] == REPORT_REQUEST
+            self.completion(answer=REPORT)
         elif number == 10:
+            assert not self.offered and len(users) == 1
+            envelope = json.loads(users[0])
+            assert envelope["focus"] == "Describe test coverage."
+            assert self.server.marker in str(envelope["evidence"])
+            assert "original local draft" not in users[0]
+            self.completion(answer="## Summary\nArithmetic covered.\n## Todo\n- [x] Check addition")
+        elif number == 11:
             self.completion(tool=("write", self.server.proposals[1]))
-        else:
-            assert number == 11
+        elif number == 12:
             self.completion(tool=("ask_user", {"question": "Continue working?", "wait_for": "More edits"}))
+        elif number == 13:
+            assert users == ["Repair the arithmetic."] and "a - b" not in str(messages)
+            self.completion(tool=("read", {"path": "calc.py"}))
+        elif number == 14:
+            assert "a - b" in messages[-1]["content"]
+            self.completion(tool=("write", self.server.proposals[0]))
+        else:
+            assert number == 15
+            self.completion(answer="Direct repair completed.")
 
 
 def rendered_repair(root, aw, provider, env, options, chrome, path, fixed):
@@ -110,6 +128,7 @@ def rendered_repair(root, aw, provider, env, options, chrome, path, fixed):
                     [aw, "attach", "--server-socket", root / "owner.sock", "--attach-snapshot"],
                     env=env, cwd=root, timeout=15)
                 saved = json.loads(snapshot)["saved"]["session_id"]
+                phase("coding_center")
             finally:
                 for name in ("release-tool", "release-check"):
                     (repo / name).touch(exist_ok=True)
@@ -119,13 +138,61 @@ def rendered_repair(root, aw, provider, env, options, chrome, path, fixed):
         first, followup, declined, stopped = history
         assert first["answer"] == provider.marker and first["outcome"] == "completed"
         assert [r["status"] for r in first["tool_records"] if r["call"]["name"] == "write"] == ["succeeded"]
-        assert followup["id"] != first["id"] and followup["prompt"] == "Summarize in one sentence."
-        assert followup["answer"] == "Addition fixed and tested."
+        assert followup["id"] != first["id"] and followup["prompt"] == REPORT_REQUEST
+        assert followup["answer"] == REPORT
         assert declined["outcome"] == "failed" and not declined["tool_records"]
         assert stopped["outcome"] == "cancelled"
-        assert path.read_text() == fixed and file_version(path) == version and provider.calls == 11
+        assert path.read_text() == fixed and file_version(path) == version and provider.calls == 12
     print("PASS: rendered repair, steer, queue, clarification, reviewed write after reply loss, "
-          "retest, Git Review, decline, Stop and cold Session recovery.")
+          "retest, Git Review, decline, Stop, pinned report, summary receipt recovery and cold Session recovery.")
+    if sys.platform == "linux":
+        rendered_first_send(root / "standalone", aw, provider, chrome)
+
+
+def rendered_first_send(root, aw, provider, chrome):
+    # Paired agent browsers do not have the standalone owner's file history.
+    from test_remote_workspace import rendered_browser
+
+    repo = root / "checkout"
+    repo.mkdir(parents=True)
+    env = owner_env(root)
+    env["AW_GIT"] = shutil.which("git")
+    path = repo / "calc.py"
+    path.write_text(provider.proposals[1]["content"])
+    for command in (("init", "-q"), ("add", "--", path.name)):
+        subprocess.run([env["AW_GIT"], *command], cwd=repo, env=env, check=True)
+    original = file_version(path)
+    index = (repo / ".git" / "index").read_bytes()
+    options = dict(workspace=repo, single_user=True, extra_args=("--web-workspace",))
+    with BrowserOwner(root, aw, provider, env, **options) as web:
+        with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
+            phase("coding_browse", str(repo))
+        view = web.api("session")
+        assert view["saved"] is None and not view["turns"] and provider.calls == 12
+    assert file_version(path) == original and (repo / ".git" / "index").read_bytes() == index
+    options["extra_args"] += ("--web-allow-tools", "--tools-mode", "full", "--tools-allow", "read,write",
+                              "--web-approve-write")
+    with BrowserOwner(root, aw, provider, env, **options) as web:
+        web.api("settings/profile", {"name": "llama", "kind": "openai",
+                "base_url": f"http://127.0.0.1:{provider.server_port}/v1",
+                "default_model": "fixture", "models": ["fixture"], "make_default": True})
+        with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
+            phase("coding_launch", str(repo))
+            fixed = provider.proposals[0]["content"]
+            assert path.read_text() == fixed
+            phase("coding_files")
+            path.write_text(fixed + "# independent editor\n")
+            phase("coding_external")
+            path.write_text(fixed)
+            phase("coding_restored")
+            path.write_text(provider.proposals[1]["content"])
+            phase("coding_reverted")
+            path.rename(repo / "moved.py")
+            phase("coding_missing")
+            assert (repo / ".git" / "index").read_bytes() == index
+        view = web.api("session")
+        assert view["saved"] and len(view["turns"]) == 1 and provider.calls == 15
+    print("PASS: local owner browse, cancelled setup, first send without attachment and concurrent file inspection.")
 
 
 def file_version(path):

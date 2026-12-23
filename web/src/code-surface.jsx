@@ -1,6 +1,7 @@
-import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { reviewToDocuments } from "./review.js";
+import { createEffect, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
-import { Decoration, EditorView, drawSelection, lineNumbers } from "@codemirror/view";
+import { Decoration, EditorView, drawSelection, lineNumbers, showPanel } from "@codemirror/view";
 import { MergeView } from "@codemirror/merge";
 import { createHighlighterCore } from "@shikijs/core";
 import { createJavaScriptRegexEngine } from "@shikijs/engine-javascript";
@@ -29,29 +30,19 @@ const highlighter = createHighlighterCore({
   engine: createJavaScriptRegexEngine(),
 });
 
-const setShiki = StateEffect.define();
-const shikiField = StateField.define({
-  create: () => Decoration.none,
-  update(value, transaction) {
-    value = value.map(transaction.changes);
-    for (const effect of transaction.effects) {
-      if (effect.is(setShiki)) value = effect.value;
-    }
-    return value;
-  },
-  provide: field => EditorView.decorations.from(field),
-});
-
-const setFind = StateEffect.define();
-const findField = StateField.define({
-  create: () => Decoration.none,
-  update(value, transaction) {
-    value = value.map(transaction.changes);
-    for (const effect of transaction.effects) if (effect.is(setFind)) value = effect.value;
-    return value;
-  },
-  provide: field => EditorView.decorations.from(field),
-});
+function decorationField(effectType) {
+  return StateField.define({
+    create: () => Decoration.none,
+    update(value, transaction) {
+      value = value.map(transaction.changes);
+      for (const effect of transaction.effects) if (effect.is(effectType)) value = effect.value;
+      return value;
+    },
+    provide: field => EditorView.decorations.from(field),
+  });
+}
+const setShiki = StateEffect.define(), setFind = StateEffect.define(), setHunk = StateEffect.define();
+const shikiField = decorationField(setShiki), findField = decorationField(setFind), hunkField = decorationField(setHunk);
 
 const editorTheme = EditorView.theme({
   "&": {
@@ -240,9 +231,26 @@ function labelAttributes(label) {
   });
 }
 
-function extensions(label, labelCompartment) {
+function diffSide(numbers, label) {
+  if (!numbers && !label) return lineNumbers();
   return [
-    lineNumbers(),
+    hunkField,
+    numbers ? lineNumbers({ formatNumber: line => {
+      const n = numbers[line - 1];
+      return Number.isSafeInteger(n) && n > 0 ? String(n) : "";
+    } }) : lineNumbers(),
+    showPanel.of(() => {
+      const dom = document.createElement("div");
+      dom.className = "review-side";
+      dom.textContent = label;
+      return { dom, top: true };
+    }),
+  ];
+}
+
+function extensions(label, labelCompartment, gutter = lineNumbers()) {
+  return [
+    gutter,
     EditorView.cspNonce.of(styleNonce),
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
@@ -268,24 +276,22 @@ function createCodeFind(views) {
   const [limited, setLimited] = createSignal(false);
   let input;
 
-  function paint(reveal = false) {
-    const all = matches();
+  function paint(all, current, reveal = false) {
     for (const view of views()) {
       if (view.destroyed) continue;
       const ranges = all.flatMap((match, index) => match.view === view
-        ? [Decoration.mark({ class: index === selected() ? "code-find-current" : "code-find-match" }).range(match.from, match.to)] : []);
+        ? [Decoration.mark({ class: index === current ? "code-find-current" : "code-find-match" }).range(match.from, match.to)] : []);
       view.dispatch({ effects: setFind.of(Decoration.set(ranges, true)) });
     }
-    const match = all[selected()];
+    const match = all[current];
     if (reveal && match && !match.view.destroyed) match.view.dispatch({
       selection: { anchor: match.from, head: match.to },
       effects: EditorView.scrollIntoView(match.from, { y: "center" }),
     });
   }
 
-  function rebuild(reveal = false) {
+  function rebuild(reveal = false, value = query(), index = selected()) {
     const found = [];
-    const value = query();
     let capped = false;
     if (value) {
       const expression = new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
@@ -301,27 +307,26 @@ function createCodeFind(views) {
     }
     setMatches(found);
     setLimited(capped);
-    setSelected(found.length ? Math.min(Math.max(0, selected()), found.length - 1) : -1);
-    paint(reveal);
+    const current = found.length ? Math.min(Math.max(0, index), found.length - 1) : -1;
+    setSelected(current);
+    paint(found, current, reveal);
   }
 
   function change(value) {
-    setQuery(value.slice(0, 512));
-    setSelected(0);
-    rebuild(true);
+    const needle = value.slice(0, 512);
+    setQuery(needle);
+    rebuild(true, needle, 0);
   }
   function step(direction) {
     const length = matches().length;
     if (!length) return;
-    setSelected((selected() + direction + length) % length);
-    paint(true);
+    const next = (selected() + direction + length) % length;
+    setSelected(next);
+    paint(matches(), next, true);
   }
   function clear() {
     setQuery("");
-    setMatches([]);
-    setSelected(-1);
-    setLimited(false);
-    paint();
+    rebuild(false, "", -1);
   }
   function focus() { input?.focus(); input?.select(); }
   function focusRestored() { input?.focus({ preventScroll: true }); }
@@ -332,12 +337,11 @@ function createCodeFind(views) {
     // Never implicitly reveal the first match: the independently restored
     // viewport, caret and pane focus are the explicit presentation authority.
     setQuery(queryValue);
-    setSelected(selectedIndex);
-    rebuild(false);
+    rebuild(false, queryValue, selectedIndex);
   }
   function Toolbar() {
     return <div class="code-find" role="search" aria-label="Find in this document">
-      <input ref={input} aria-label="Find in this document" placeholder="Find in this document" maxlength="512" value={query()}
+      <input ref={element => { input = element; }} aria-label="Find in this document" placeholder="Find in this document" maxlength="512" value={query()}
         onInput={event => change(event.currentTarget.value)} onKeyDown={event => {
           if (event.isComposing) return;
           if (event.key === "Enter") { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
@@ -419,7 +423,9 @@ function ownEditorLifecycle(props, host, views, find) {
     }
   }
   const keydown = event => {
-    if (event.defaultPrevented || event.isComposing || event.altKey || props.active === false
+    const review = host()?.closest(".review-diff-pane");
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || props.active === false
+      || (review && !review.contains(event.target)) || host()?.closest("[hidden], [inert]")
       || !((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f")
       || [...document.querySelectorAll("dialog[open], [role=dialog]")]
         .some(dialog => !dialog.closest("[hidden]") && dialog.getClientRects().length)) return;
@@ -427,9 +433,9 @@ function ownEditorLifecycle(props, host, views, find) {
     find.focus();
   };
   const findTarget = () => props.inline ? host() : window;
-  onMount(() => findTarget()?.addEventListener("keydown", keydown));
-  createEffect(() => {
-    if (props.active === false) clearOwnedSelection(host());
+  onSettled(() => findTarget()?.addEventListener("keydown", keydown));
+  createEffect(() => props.active, active => {
+    if (active === false) clearOwnedSelection(host());
     else queueMicrotask(() => {
       if (props.active === false) return;
       attach();
@@ -464,7 +470,7 @@ export function CodeFile(props) {
     if (view) void applyShiki(view, props.path || "");
   };
 
-  onMount(() => {
+  onSettled(() => {
     mounted = true;
     currentPath = props.path || "";
     view = new EditorView({
@@ -484,9 +490,7 @@ export function CodeFile(props) {
     window.addEventListener(THEME_EVENT, recolor);
   });
 
-  createEffect(() => {
-    const text = props.text || "";
-    const path = props.path || "";
+  createEffect(() => [props.text || "", props.path || ""], ([text, path]) => {
     if (!mounted || !view) return;
     const fileChanged = currentPath !== path;
     const textChanged = view.state.doc.toString() !== text;
@@ -513,9 +517,22 @@ export function CodeFile(props) {
     scrubEditor(retired);
     retired?.destroy();
   });
+  function readSelection() {
+    if (!view || props.active === false || props.onCheckAccess?.() === false) return null;
+    const { doc, selection } = view.state;
+    if (selection.ranges.length !== 1 || doc.toString() !== props.text.replace(/\r\n?/g, "\n")) return null;
+    const { from, to } = selection.main;
+    return { from, to, first: doc.lineAt(from).number, last: doc.lineAt(Math.max(from, to - 1)).number };
+  }
   return <div class="code-document">
-    <find.Toolbar />
-    <div class="code-editor" ref={host} onCopy={event => {
+    <div class="file-tools">
+      <find.Toolbar />
+      <Show when={props.onAsk}>
+        <button class="ask-file" type="button" aria-haspopup="dialog"
+          title="Review the selection or entire file before sending" onClick={() => props.onAsk(readSelection)}>Ask about…</button>
+      </Show>
+    </div>
+    <div class="code-editor" ref={element => { host = element; }} onCopy={event => {
       if (props.active === false || props.onCheckAccess?.() === false) {
         event.preventDefault();
         clearOwnedSelection(host);
@@ -541,6 +558,46 @@ export function CodeDiff(props) {
     void applyShiki(merge.b, path());
   };
 
+  const [summary, setSummary] = createSignal(null);
+  const [selected, setSelected] = createSignal(-1);
+  const current = () => summary()?.hunks[selected()];
+  const position = () => {
+    const count = summary()?.hunks.length ?? 0;
+    if (current()) return `Hunk ${selected() + 1}/${count}`;
+    return count ? count + (count === 1 ? " hunk" : " hunks") : "No text hunks";
+  };
+  const description = () => current()
+    ? [current().header, current().file].filter(Boolean).join(" · ")
+    : props.review?.basis;
+
+  function stepHunk(direction) {
+    const hunks = summary()?.hunks;
+    if (!hunks?.length || !merge || props.active === false || currentSource !== source()
+      || props.onCheckAccess?.() === false) return;
+    const next = selected() < 0 ? (direction > 0 ? 0 : hunks.length - 1)
+      : (selected() + direction + hunks.length) % hunks.length;
+    setSelected(next);
+    const hunk = hunks[next];
+    for (const [view, number] of [[merge.a, hunk.before], [merge.b, hunk.after]]) {
+      if (!number) {
+        view.dispatch({ effects: setHunk.of(Decoration.none) });
+        continue;
+      }
+      const { from } = view.state.doc.line(number);
+      view.dispatch({ effects: [
+        setHunk.of(Decoration.set([Decoration.line({ class: "review-hunk-start" }).range(from)])),
+        EditorView.scrollIntoView(from, { y: "start", yMargin: 8, x: "start" }),
+      ] });
+    }
+  }
+
+  function hunkKey(event) {
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
+      || !summary()?.hunks.length || (event.key !== "[" && event.key !== "]")) return;
+    event.preventDefault();
+    stepHunk(event.key === "]" ? 1 : -1);
+  }
+
   const rerender = () => {
     if (!mounted || !host) return;
     if (merge && currentSource === source()) return;
@@ -550,27 +607,33 @@ export function CodeDiff(props) {
     merge?.destroy();
     host.replaceChildren();
     const pair = props.documents ?? reviewToDocuments(props.review);
+    setSelected(-1);
+    setSummary(pair.summary ?? null);
+    const before = pair.beforeLabel ?? (pair.oldLines && "Before");
+    const after = pair.afterLabel ?? (pair.newLines && "After");
     merge = new MergeView({
       parent: host,
       a: {
         doc: pair.before,
-        extensions: extensions(`Before ${path()}`),
+        extensions: extensions(`${before || "Before"} ${path()}`, null, diffSide(pair.oldLines, before)),
       },
       b: {
         doc: pair.after,
-        extensions: extensions(`After ${path()}`),
+        extensions: extensions(`${after || "After"} ${path()}`, null, diffSide(pair.newLines, after)),
       },
       orientation: "a-b",
       highlightChanges: true,
       gutter: true,
-      collapseUnchanged: { margin: 3, minSize: 7 },
+      // Git excerpts already omit unchanged spans. Folding them again can
+      // hide the header's exact landing row or a Find match.
+      collapseUnchanged: pair.summary ? undefined : { margin: 3, minSize: 7 },
     });
     lifecycle.attach();
     recolor();
     find.rebuild();
   };
 
-  onMount(() => {
+  onSettled(() => {
     mounted = true;
     rerender();
     props.onPresentationReady?.({
@@ -579,10 +642,7 @@ export function CodeDiff(props) {
     });
     window.addEventListener(THEME_EVENT, recolor);
   });
-  createEffect(() => {
-    void source();
-    rerender();
-  });
+  createEffect(source, () => { rerender(); });
   onCleanup(() => {
     props.onPresentationReady?.(null);
     window.removeEventListener(THEME_EVENT, recolor);
@@ -594,44 +654,31 @@ export function CodeDiff(props) {
 
   return <div class="code-document">
     <find.Toolbar />
-    <div class="code-diff" ref={host} onCopy={event => {
+    <Show when={summary()}>{info =>
+      <div class="review-hunks" role="group" aria-label="Review hunks">
+        <Show when={info().truncated}><strong>Partial</strong></Show>
+        <Show when={info().binary}><strong>Binary</strong></Show>
+        <span role="status">{position()}</span>
+        <Show when={info().hunks.length}>
+          <span class="review-counts">+{info().added} −{info().removed}</span>
+        </Show>
+        <span class="review-hunk-range" title={description()}>{description()}</span>
+        <button type="button" class="review-mark" aria-label="Reviewed" aria-pressed={String(Boolean(props.reviewed))}
+          title="Mark only this snapshot in this window. No approval or staging."
+          onClick={() => { if (props.active && currentSource === source()) props.onToggleReviewed(currentSource); }}>
+          {props.reviewed ? "✓ " : ""}Reviewed
+        </button>
+        <Show when={info().hunks.length}>
+          <button class="mini-icon" type="button" aria-label="Previous hunk" title="Previous hunk ([)" onClick={() => stepHunk(-1)}>↑</button>
+          <button class="mini-icon" type="button" aria-label="Next hunk" title="Next hunk (])" onClick={() => stepHunk(1)}>↓</button>
+        </Show>
+      </div>
+    }</Show>
+    <div class="code-diff" onKeyDown={hunkKey} ref={element => { host = element; }} onCopy={event => {
       if (props.active === false || props.onCheckAccess?.() === false) {
         event.preventDefault();
         clearOwnedSelection(host);
       }
     }} />
   </div>;
-}
-
-function reviewToDocuments(review = {}) {
-  const before = [];
-  const after = [];
-  let sawHunk = false;
-  for (const line of review.lines || []) {
-    const kind = String(line.kind || "").toLowerCase();
-    let text = String(line.text || "");
-    if (kind === "header" || kind === "notice") continue;
-    if (kind === "hunk") {
-      if (sawHunk) {
-        before.push("⋯");
-        after.push("⋯");
-      }
-      sawHunk = true;
-      continue;
-    }
-    if (text.startsWith("+") || text.startsWith("-") || text.startsWith(" ")) {
-      text = text.slice(1);
-    }
-    if (kind === "added") after.push(text);
-    else if (kind === "removed") before.push(text);
-    else {
-      before.push(text);
-      after.push(text);
-    }
-  }
-  if (!before.length && !after.length) {
-    const raw = (review.lines || []).map(line => String(line.text || "")).join("\n");
-    return { before: raw, after: raw };
-  }
-  return { before: before.join("\n"), after: after.join("\n") };
 }

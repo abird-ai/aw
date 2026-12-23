@@ -324,10 +324,7 @@ impl Live {
         cancel: &CancellationToken,
     ) -> Result<AuxiliaryResult> {
         self.require_live(app)?;
-        let expiry = match app.1 {
-            Authority::Browser => lock(&app.0.auth).session_expires,
-            _ => None,
-        };
+        let expiry = lock(&app.0.auth).expires_for(app.1);
         let cancelled = async {
             let expires = async {
                 if let Some(expiry) = expiry {
@@ -358,7 +355,7 @@ impl Live {
 }
 
 pub(super) async fn handle(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Command>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let Json(command) =

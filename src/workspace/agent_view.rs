@@ -2,6 +2,12 @@ use super::owner::Snapshot;
 use crate::tui::performance::PerformanceStats;
 use ratatui::text::Line;
 
+#[derive(Clone)]
+pub(super) struct Transcript {
+    pub lines: Vec<Line<'static>>,
+    pub starts: Vec<usize>,
+}
+
 pub(super) fn settled_lines(
     turns: &[aw::conversation::Turn],
     resources: &crate::tui::agent_resources::LoadedResourceSummary,
@@ -10,39 +16,46 @@ pub(super) fn settled_lines(
     width: u16,
     highlight_code: bool,
 ) -> Vec<Line<'static>> {
-    let header = crate::tui::agent_chrome::AgentHeader::from_resources(resources);
-    crate::tui::agent_chrome::transcript_lines(crate::tui::agent_chrome::TranscriptProjection {
-        header: &header,
-        header_mode: crate::tui::agent_chrome::HeaderMode::Embedded,
-        turns,
-        pending: None,
-        live: None,
-        ui,
-        width: usize::from(width),
-        padding_x: ui.workspace_output_padding,
-        last_performance: performance,
-        highlight_code,
-    })
+    transcript(turns, resources, ui, performance, width, highlight_code).lines
 }
 
-pub(super) fn lines(
+pub(super) fn transcript(
+    turns: &[aw::conversation::Turn],
+    resources: &crate::tui::agent_resources::LoadedResourceSummary,
+    ui: &aw::config::UiConfig,
+    performance: Option<&PerformanceStats>,
+    width: u16,
+    highlight_code: bool,
+) -> Transcript {
+    let mut starts = Vec::with_capacity(turns.len());
+    let header = crate::tui::agent_chrome::AgentHeader::from_resources(resources);
+    let lines = crate::tui::agent_chrome::transcript_with_offsets(
+        crate::tui::agent_chrome::TranscriptProjection {
+            header: &header,
+            header_mode: crate::tui::agent_chrome::HeaderMode::Embedded,
+            turns,
+            pending: None,
+            live: None,
+            ui,
+            width: usize::from(width),
+            padding_x: ui.workspace_output_padding,
+            last_performance: performance,
+            highlight_code,
+        },
+        |row| starts.push(row),
+    );
+    Transcript { lines, starts }
+}
+
+pub(super) fn append_live(
+    lines: &mut Vec<Line<'static>>,
     snapshot: &Snapshot,
     ui: &aw::config::UiConfig,
     width: u16,
-    highlight_code: bool,
-) -> Vec<Line<'static>> {
+) {
     let inner_width = usize::from(width)
         .saturating_sub(usize::from(ui.workspace_output_padding).saturating_mul(2))
         .max(1);
-    let mut lines = settled_lines(
-        &snapshot.turns,
-        &snapshot.loaded_resources,
-        ui,
-        snapshot.performance.as_ref(),
-        width,
-        highlight_code,
-    );
-
     if let Some(answer) = snapshot.auxiliary_output.as_deref() {
         if !lines.is_empty() {
             lines.push(Line::default());
@@ -68,5 +81,4 @@ pub(super) fn lines(
         crate::tui::agent_chrome::inset_lines(&mut live_lines, ui.workspace_output_padding);
         lines.extend(live_lines);
     }
-    lines
 }

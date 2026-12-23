@@ -135,6 +135,7 @@ class SeedProvider(Provider):
 
 class AgentSeedProvider(Provider):
     def respond(self, request, number):
+        assert "different local source" not in json.dumps(request)
         assert number in (1, 2, 3, 4)
         self.completion(answer={1: "Committed remote answer.", 2: "Private serving-owner answer."}.get(number, "Original local Session."))
 
@@ -591,7 +592,7 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                 original_sessions = nodes.run("a", "session", "list")
                 old_grants = {row["grant_id"] for row in nodes.run("b", "identity", "remote-view-grants", workspace)}
                 with nodes.serve("b", *agent_auth) as (_, finish, _):
-                    with native_workspace(root / "a", aw, env, agent_config, provider) as tui:
+                    with native_workspace(root / "a", aw, env, agent_config, provider, browse_first=True) as tui:
                         finish()
                         native_grant, = [row for row in nodes.run("b", "identity", "remote-view-grants", workspace)
                                          if row["grant_id"] not in old_grants and row["state"] == "active"]

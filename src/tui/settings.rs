@@ -1,5 +1,11 @@
-use super::palette::menu;
+use super::{
+    editor::{edit_key, is_plain_enter, EditMode},
+    palette::menu,
+};
+#[cfg(feature = "workspace")]
+use aw::config::{HostConfirmation, ShellStartup, TerminalDirectory, TerminalTarget};
 use aw::config::{StatusItem, StatusLineConfig, StatusRegion, ThemeMode, TuiMode, UiConfig};
+use aw_editor::Editor;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Margin, Rect},
@@ -18,6 +24,16 @@ enum SettingKey {
     AgentOutputPadding,
     WorkspaceEditorPadding,
     WorkspaceOutputPadding,
+    #[cfg(feature = "workspace")]
+    TerminalShell,
+    #[cfg(feature = "workspace")]
+    TerminalTarget,
+    #[cfg(feature = "workspace")]
+    TerminalStartup,
+    #[cfg(feature = "workspace")]
+    TerminalDirectory,
+    #[cfg(feature = "workspace")]
+    TerminalConfirm,
     Autocomplete,
     Performance,
     Ttft,
@@ -39,6 +55,13 @@ struct Row {
 pub struct SettingsState {
     selected: usize,
     filter: String,
+    shell: Option<ShellEditor>,
+}
+
+#[derive(Default)]
+struct ShellEditor {
+    path: Editor,
+    error: Option<String>,
 }
 
 pub enum SettingsInput {
@@ -103,9 +126,9 @@ fn rows(ui: &UiConfig) -> Vec<Row> {
     vec![
         Row {
             key: SettingKey::ProviderSetup,
-            label: "Provider & model…",
+            label: "Connections…",
             value: "Open".into(),
-            description: "Set up a provider and model. Secrets stay in the environment or SecretStore.",
+            description: "Add, edit, test or remove provider profiles. Choose models and defaults.",
         },
         Row {
             key: SettingKey::Theme,
@@ -155,6 +178,54 @@ fn rows(ui: &UiConfig) -> Vec<Row> {
             label: "Workspace output padding",
             value: ui.workspace_output_padding.to_string(),
             description: "Horizontal content/transcript padding (0–3) inside Workspace.",
+        },
+        #[cfg(feature = "workspace")]
+        Row {
+            key: SettingKey::TerminalShell,
+            label: "Terminal shell",
+            value: ui.terminal_shell.clone().unwrap_or_else(|| "Auto (user shell)".into()),
+            description: "Choose a trusted host shell for new terminals. Sandboxes keep their pinned Bash. Agent tools stay unchanged.",
+        },
+        #[cfg(feature = "workspace")]
+        Row {
+            key: SettingKey::TerminalTarget,
+            label: "Terminal target",
+            value: match ui.terminal.target {
+                TerminalTarget::Session => "Session",
+                TerminalTarget::Host => "Host",
+            }.into(),
+            description: "Session follows execution isolation. Host runs outside the sandbox.",
+        },
+        #[cfg(feature = "workspace")]
+        Row {
+            key: SettingKey::TerminalStartup,
+            label: "Terminal startup",
+            value: match ui.terminal.startup {
+                ShellStartup::User => "User configuration",
+                ShellStartup::Login => "Login",
+                ShellStartup::Clean => "Clean",
+            }.into(),
+            description: "User loads interactive settings. Login reads login files. Clean skips user profiles.",
+        },
+        #[cfg(feature = "workspace")]
+        Row {
+            key: SettingKey::TerminalDirectory,
+            label: "Terminal directory",
+            value: match ui.terminal.directory {
+                TerminalDirectory::Session => "Session",
+                TerminalDirectory::SelectedGit => "Selected Git",
+            }.into(),
+            description: "Start in the session directory or the focused local Git root. Sandboxes use /workspace.",
+        },
+        #[cfg(feature = "workspace")]
+        Row {
+            key: SettingKey::TerminalConfirm,
+            label: "Terminal host confirmation",
+            value: match ui.terminal.confirm_host {
+                HostConfirmation::LeavingSandbox => "Leaving sandbox",
+                HostConfirmation::Always => "Always",
+            }.into(),
+            description: "Confirm before opening a host terminal. Required when leaving a sandbox.",
         },
         Row {
             key: SettingKey::Autocomplete,
@@ -266,6 +337,12 @@ impl Row {
         match self.key {
             SettingKey::ProviderSetup => "Provider & model",
             SettingKey::WorkspaceEditorPadding | SettingKey::WorkspaceOutputPadding => "Workspace",
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalShell
+            | SettingKey::TerminalTarget
+            | SettingKey::TerminalStartup
+            | SettingKey::TerminalDirectory
+            | SettingKey::TerminalConfirm => "Workspace",
             SettingKey::AgentEditorPadding
             | SettingKey::AgentOutputPadding
             | SettingKey::Thinking
@@ -278,6 +355,16 @@ impl Row {
     fn options(&self) -> &'static [&'static str] {
         match self.key {
             SettingKey::ProviderSetup => &[],
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalShell => &[],
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalTarget => &["Session", "Host"],
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalStartup => &["User configuration", "Login", "Clean"],
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalDirectory => &["Session", "Selected Git"],
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalConfirm => &["Leaving sandbox", "Always"],
             SettingKey::Theme => &["System", "Light", "Dark"],
             SettingKey::TuiMode => &["Fullscreen", "Compat"],
             SettingKey::AgentEditorPadding
@@ -347,11 +434,21 @@ impl SettingsLayout {
 }
 
 impl SettingsState {
+    #[cfg(feature = "workspace")]
+    pub(crate) fn terminal() -> Self {
+        Self {
+            filter: "terminal".into(),
+            ..Self::default()
+        }
+    }
     fn filtered(&self, ui: &UiConfig) -> Vec<Row> {
         let query = self.filter.to_ascii_lowercase();
         rows(ui)
             .into_iter()
             .filter(|row| {
+                if query == "terminal" {
+                    return row.label.starts_with("Terminal ");
+                }
                 query.is_empty()
                     || row.label.to_ascii_lowercase().contains(&query)
                     || row.description.to_ascii_lowercase().contains(&query)
@@ -364,9 +461,46 @@ impl SettingsState {
         self.selected = self.selected.min(len.saturating_sub(1));
     }
 
-    fn change(ui: &mut UiConfig, key: SettingKey) {
+    fn change(&mut self, ui: &mut UiConfig, key: SettingKey) -> SettingsInput {
         match key {
-            SettingKey::ProviderSetup => {}
+            SettingKey::ProviderSetup => return SettingsInput::ProviderSetup,
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalShell => {
+                let mut shell = ShellEditor::default();
+                if let Some(path) = &ui.terminal_shell {
+                    shell.error = shell.path.set(path).err().map(|e| e.to_string());
+                }
+                self.shell = Some(shell);
+            }
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalTarget => {
+                ui.terminal.target = match ui.terminal.target {
+                    TerminalTarget::Session => TerminalTarget::Host,
+                    TerminalTarget::Host => TerminalTarget::Session,
+                }
+            }
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalStartup => {
+                ui.terminal.startup = match ui.terminal.startup {
+                    ShellStartup::User => ShellStartup::Login,
+                    ShellStartup::Login => ShellStartup::Clean,
+                    ShellStartup::Clean => ShellStartup::User,
+                }
+            }
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalDirectory => {
+                ui.terminal.directory = match ui.terminal.directory {
+                    TerminalDirectory::Session => TerminalDirectory::SelectedGit,
+                    TerminalDirectory::SelectedGit => TerminalDirectory::Session,
+                }
+            }
+            #[cfg(feature = "workspace")]
+            SettingKey::TerminalConfirm => {
+                ui.terminal.confirm_host = match ui.terminal.confirm_host {
+                    HostConfirmation::LeavingSandbox => HostConfirmation::Always,
+                    HostConfirmation::Always => HostConfirmation::LeavingSandbox,
+                }
+            }
             SettingKey::Theme => {
                 ui.theme = match ui.theme {
                     ThemeMode::System => ThemeMode::Light,
@@ -403,10 +537,55 @@ impl SettingsState {
             SettingKey::ToolCalls => ui.show_tool_calls = !ui.show_tool_calls,
             SettingKey::Status(item) => toggle_status(ui, item),
         }
+        SettingsInput::Handled
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if let Some(shell) = &mut self.shell {
+            let text = text.trim_end_matches(['\r', '\n']);
+            shell.error = if text.chars().any(char::is_control) {
+                Some("Paste one executable path, without line breaks.".into())
+            } else {
+                shell.path.insert(text).err().map(|e| e.to_string())
+            };
+        }
+    }
+
+    fn edit_shell(&mut self, key: KeyEvent, ui: &mut UiConfig) {
+        let Some(shell) = self.shell.as_mut() else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.shell = None,
+            KeyCode::Char('c') if ctrl => self.shell = None,
+            KeyCode::Char('u') if ctrl => {
+                shell.path.clear();
+                shell.error = None;
+            }
+            _ if is_plain_enter(&key) => {
+                let path = shell.path.text();
+                let path = (!path.is_empty()).then_some(path);
+                if let Err(error) = path.map(UiConfig::validate_terminal_shell).transpose() {
+                    shell.error = Some(error.to_string());
+                    return;
+                }
+                ui.terminal_shell = path.map(str::to_owned);
+                self.shell = None;
+            }
+            _ => {
+                shell.error = edit_key(&mut shell.path, key, EditMode::SingleLine)
+                    .err()
+                    .map(|error| error.to_string());
+            }
+        }
     }
 
     #[cfg(feature = "workspace")]
     pub fn click(&mut self, area: Rect, y: u16, ui: &mut UiConfig) -> SettingsInput {
+        if self.shell.is_some() {
+            return SettingsInput::Handled;
+        }
         let visible = self.filtered(ui);
         self.clamp(visible.len());
         let layout = SettingsLayout::new(area);
@@ -418,14 +597,14 @@ impl SettingsState {
         };
         let row = &visible[index];
         self.selected = index;
-        if row.key == SettingKey::ProviderSetup {
-            return SettingsInput::ProviderSetup;
-        }
-        Self::change(ui, row.key);
-        SettingsInput::Handled
+        self.change(ui, row.key)
     }
 
     pub fn handle(&mut self, key: KeyEvent, ui: &mut UiConfig) -> SettingsInput {
+        if self.shell.is_some() {
+            self.edit_shell(key, ui);
+            return SettingsInput::Handled;
+        }
         let visible = self.filtered(ui);
         self.clamp(visible.len());
         match key.code {
@@ -443,10 +622,7 @@ impl SettingsState {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 if let Some(row) = visible.get(self.selected) {
-                    if row.key == SettingKey::ProviderSetup {
-                        return SettingsInput::ProviderSetup;
-                    }
-                    Self::change(ui, row.key);
+                    return self.change(ui, row.key);
                 }
             }
             KeyCode::Backspace => {
@@ -472,14 +648,39 @@ impl SettingsState {
 
     pub fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, ui: &UiConfig) {
         let palette = crate::tui::theme::palette_for(ui);
-        let visible = self.filtered(ui);
-        self.clamp(visible.len());
         if area.is_empty() {
             return;
         }
         frame.buffer_mut().set_style(area, palette.base_style());
         let layout = SettingsLayout::new(area);
         let area = layout.area;
+        if let Some(shell) = &self.shell {
+            let body = menu::search_page(
+                frame,
+                area,
+                palette,
+                (
+                    Line::styled("Terminal shell", palette.markdown_strong_style()),
+                    "Workspace",
+                ),
+                (&shell.path, "Auto (user shell)"),
+                "Leave empty to use Auto. Existing terminals and Agent tools are unchanged.",
+                &[("Enter", "save"), ("Ctrl+U", "clear"), ("Esc", "cancel")],
+            );
+            let (text, color) = match &shell.error {
+                Some(message) => (message.as_str(), palette.warning),
+                None => ("Enter the absolute path to a trusted shell executable, without arguments. New terminals run it with your user permissions.", palette.muted),
+            };
+            frame.render_widget(
+                Paragraph::new(text)
+                    .style(Style::default().fg(color))
+                    .wrap(Wrap { trim: true }),
+                body,
+            );
+            return;
+        }
+        let visible = self.filtered(ui);
+        self.clamp(visible.len());
         let current = visible.get(self.selected);
         if area.height >= 2 {
             let mut title = vec![Span::styled("Settings", palette.markdown_strong_style())];
@@ -537,8 +738,10 @@ impl SettingsState {
                     SettingKey::AgentOutputPadding => "Agent output",
                     SettingKey::WorkspaceEditorPadding => "WS input",
                     SettingKey::WorkspaceOutputPadding => "WS output",
+                    #[cfg(feature = "workspace")]
+                    SettingKey::TerminalShell => "Shell",
                     SettingKey::Autocomplete => "Suggestions",
-                    SettingKey::ProviderSetup => "Provider…",
+                    SettingKey::ProviderSetup => "Connections…",
                     _ => row.label.strip_prefix("Status · ").unwrap_or(row.label),
                 }
             } else {
@@ -652,7 +855,7 @@ mod tests {
             ui.tui_mode = legacy;
             assert_eq!(settings.filtered(&ui)[0].value, format!("{legacy:?}"));
             assert_eq!(ui.tui_mode, legacy);
-            SettingsState::change(&mut ui, SettingKey::TuiMode);
+            settings.change(&mut ui, SettingKey::TuiMode);
             assert_eq!(ui.tui_mode, TuiMode::Fullscreen);
         }
     }
@@ -723,14 +926,46 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn shell_edits_require_an_absolute_path_and_explicit_save() {
+        let mut settings = SettingsState {
+            filter: "shell".into(),
+            ..Default::default()
+        };
+        let mut ui = UiConfig::default();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let clear = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        settings.handle(enter, &mut ui);
+        settings.paste("relative/bash");
+        settings.handle(enter, &mut ui);
+        assert!(settings.shell.as_ref().unwrap().error.is_some());
+        assert_eq!(ui.terminal_shell, None);
+        settings.handle(clear, &mut ui);
+        let path = std::env::current_exe().unwrap();
+        let path = path.to_str().unwrap();
+        settings.paste(path);
+        settings.handle(enter, &mut ui);
+        assert_eq!(ui.terminal_shell.as_deref(), Some(path));
+        settings.handle(enter, &mut ui);
+        settings.handle(clear, &mut ui);
+        settings.handle(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut ui);
+        assert_eq!(ui.terminal_shell.as_deref(), Some(path));
+        settings.handle(enter, &mut ui);
+        settings.handle(clear, &mut ui);
+        settings.handle(enter, &mut ui);
+        assert_eq!(ui, UiConfig::default());
+    }
+
     #[test]
     fn theme_cycles_system_light_dark_without_touching_execution_settings() {
         let mut ui = UiConfig::default();
-        SettingsState::change(&mut ui, SettingKey::Theme);
+        let mut settings = SettingsState::default();
+        settings.change(&mut ui, SettingKey::Theme);
         assert_eq!(ui.theme, ThemeMode::Light);
-        SettingsState::change(&mut ui, SettingKey::Theme);
+        settings.change(&mut ui, SettingKey::Theme);
         assert_eq!(ui.theme, ThemeMode::Dark);
-        SettingsState::change(&mut ui, SettingKey::Theme);
+        settings.change(&mut ui, SettingKey::Theme);
         assert_eq!(ui.theme, ThemeMode::System);
     }
 
@@ -750,7 +985,7 @@ mod tests {
     fn changing_status_item_preserves_rows_and_order_of_remaining_items() {
         let mut ui = UiConfig::default();
         let before = ui.status_lines.clone();
-        SettingsState::change(&mut ui, SettingKey::Status(StatusItem::Agent));
+        SettingsState::default().change(&mut ui, SettingKey::Status(StatusItem::Agent));
         assert!(!status_enabled(&ui, StatusItem::Agent));
 
         let expected = before

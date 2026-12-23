@@ -1,4 +1,4 @@
-//! Phase 3: paired loopback owner with optional durable session/branch state.
+//! Local and paired browser owners with optional durable session/branch state.
 //! Authorized opaque account/model IDs may be selected. Tools require host grants.
 //! The original private Actor accepts bounded media. Reconnecting reads its receipt.
 use aw_agent_core::{
@@ -7,13 +7,13 @@ use aw_agent_core::{
 };
 use aw_store::SessionStore;
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::sse::Event,
     response::{Html, IntoResponse, Response, Sse},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use futures_util::{stream, FutureExt};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
+    net::TcpListener,
     sync::{broadcast, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
@@ -40,6 +41,14 @@ use crate::{
     LocalToolOptions,
 };
 mod agent_view;
+#[cfg(target_os = "linux")]
+pub mod service;
+mod trusted;
+use trusted::devices;
+pub use trusted::TrustedWeb;
+mod origin;
+pub use origin::validate_launch_origins;
+use origin::{announce_web, resolve_browser_origin, BrowserOrigin, BrowserOrigins, WebDestination};
 #[cfg(target_os = "linux")]
 mod approval;
 #[cfg(target_os = "linux")]
@@ -83,7 +92,7 @@ mod workspace {
     }
 
     pub(super) async fn action(
-        State(app): State<AppState>,
+        Extension(app): Extension<AppState>,
         _payload: std::result::Result<
             Json<serde_json::Value>,
             axum::extract::rejection::JsonRejection,
@@ -102,23 +111,23 @@ mod workspace {
     }
 
     pub(super) async fn remote_capabilities(
-        State(app): State<AppState>,
+        Extension(app): Extension<AppState>,
         _payload: std::result::Result<
             Json<serde_json::Value>,
             axum::extract::rejection::JsonRejection,
         >,
     ) -> ApiResult<Json<serde_json::Value>> {
-        action(State(app), _payload).await
+        action(Extension(app), _payload).await
     }
 
     pub(super) async fn remote_action(
-        State(app): State<AppState>,
+        Extension(app): Extension<AppState>,
         _payload: std::result::Result<
             Json<serde_json::Value>,
             axum::extract::rejection::JsonRejection,
         >,
     ) -> ApiResult<Json<serde_json::Value>> {
-        action(State(app), _payload).await
+        action(Extension(app), _payload).await
     }
 
     pub(super) async fn script() -> impl IntoResponse {
@@ -163,6 +172,7 @@ struct AppState(Arc<AppInner>, Authority);
 #[derive(Clone, Copy)]
 enum Authority {
     Browser,
+    Trusted(u64),
     Local(u32),
     LocalWeb,
 }
@@ -177,10 +187,9 @@ struct AppInner {
     #[cfg(target_os = "linux")]
     local_control_retired: CancellationToken,
     owned_sessions_only: bool,
-    authority: String,
-    origin: String,
-    cookie_name: String,
+    browser: BrowserOrigins,
     auth: Mutex<Auth>,
+    trust: Option<trusted::Trust>,
     session: Arc<Session>,
     shutdown: CancellationToken,
     event_slots: Arc<Semaphore>,
@@ -282,6 +291,13 @@ impl From<LocalWebOptions> for LocalSettingsState {
     }
 }
 
+struct PendingInvite {
+    hash: [u8; 32],
+    expires: Instant,
+    issuer: Authority,
+    id: u64,
+}
+
 struct Auth {
     pairing_hash: [u8; 32],
     pairing_expires: Instant,
@@ -290,10 +306,11 @@ struct Auth {
     /// Secondary distinct HttpOnly cookies share this owner's expiry and
     /// revocation. They do not add an Actor, provider or grant.
     sibling_cookie_hashes: Vec<[u8; 32]>,
-    invite: Option<([u8; 32], Instant)>,
+    invite: Option<PendingInvite>,
     invite_issuances: Vec<Instant>,
     session_expires: Option<Instant>,
     failures: Vec<Instant>,
+    devices: Vec<devices::Device>,
 }
 struct Session {
     agent: Arc<tokio::sync::Mutex<Agent>>,
@@ -349,6 +366,8 @@ impl ForegroundRun {
 }
 
 struct SessionState {
+    #[cfg(all(feature = "surfaces", target_os = "linux"))]
+    files: workspace::files::Activity,
     snapshot: Snapshot,
     next_run: u64,
     running: Option<ForegroundRun>,
@@ -370,6 +389,8 @@ struct SettingsProfileView {
     dialect: config::Dialect,
     local: Option<config::ModelContract>,
     profile: config::Profile,
+    stored_key: bool,
+    credential_available: bool,
     builtin: bool,
     is_default: bool,
 }
@@ -384,7 +405,25 @@ struct SettingsView {
     #[serde(skip_serializing_if = "Option::is_none")]
     notice: Option<String>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionAuth {
+    Keep,
+    Key,
+    Environment,
+    None,
+}
+
+impl<'de> Deserialize<'de> for crate::connection_keys::ApiKey {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Self::new(zeroize::Zeroizing::new(String::deserialize(deserializer)?))
+            .map_err(|_| serde::de::Error::custom("invalid API key"))
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsProfileCommand {
     name: String,
@@ -396,6 +435,8 @@ struct SettingsProfileCommand {
     default_model: Option<String>,
     #[serde(default)]
     models: Vec<String>,
+    auth: Option<ConnectionAuth>,
+    api_key: Option<crate::connection_keys::ApiKey>,
     api_key_env: Option<String>,
     #[serde(default)]
     allow_insecure_http: bool,
@@ -575,6 +616,9 @@ struct WireEvent {
 #[serde(deny_unknown_fields)]
 struct PairCommand {
     code: String,
+    #[serde(default)]
+    trust: bool,
+    name: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -585,6 +629,11 @@ struct PromptCommand {
     /// Canonical native submission must use the original durable Actor.
     #[serde(skip)]
     canonical_agent: Option<aw_control::AgentRef>,
+    /// Admission precondition only; never a target selector or part of the Input.
+    #[cfg(feature = "surfaces")]
+    expected_draft_scope: Option<String>,
+    #[cfg(feature = "surfaces")]
+    reviewed_file: Option<workspace::ReviewedFile>,
     #[cfg(feature = "structured-output")]
     #[serde(default, deserialize_with = "prompt_input::present_schema")]
     output_schema: Option<Box<serde_json::value::RawValue>>,
@@ -724,72 +773,12 @@ fn safe_json(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.split(';').next().unwrap_or("").trim() == "application/json")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct BrowserOrigin {
-    authority: String,
-    origin: String,
-    cookie_name: String,
-}
-
-fn resolve_browser_origin(address: SocketAddr, configured: Option<&str>) -> Result<BrowserOrigin> {
-    let authority = if let Some(value) = configured {
-        let uri = value.parse::<axum::http::Uri>().map_err(|_| {
-            Error::Config("--browser-origin must be an absolute http:// loopback origin".into())
-        })?;
-        if uri.scheme_str() != Some("http")
-            || uri.authority().is_none()
-            || uri
-                .path_and_query()
-                .is_some_and(|value| value.as_str() != "/")
-        {
-            return Err(Error::Config(
-                "--browser-origin must be exactly http://LOOPBACK[:PORT] with no path/query/fragment"
-                    .into(),
-            ));
-        }
-        let raw = uri.authority().expect("checked authority").as_str();
-        if raw.contains('@') {
-            return Err(Error::Config(
-                "--browser-origin must not contain credentials".into(),
-            ));
-        }
-        let parsed = uri.authority().expect("checked authority");
-        let host = parsed.host().trim_matches(['[', ']']);
-        let canonical_host = match host.parse::<std::net::IpAddr>() {
-            Ok(ip) if ip.is_loopback() => match ip {
-                std::net::IpAddr::V4(_) => ip.to_string(),
-                std::net::IpAddr::V6(_) => format!("[{ip}]"),
-            },
-            Ok(_) => {
-                return Err(Error::Config(
-                    "--browser-origin host must be loopback".into(),
-                ))
-            }
-            Err(_) if host.eq_ignore_ascii_case("localhost") => "localhost".into(),
-            Err(_) => {
-                return Err(Error::Config(
-                    "--browser-origin host must be localhost or a loopback IP".into(),
-                ))
-            }
-        };
-        match parsed.port_u16() {
-            Some(port) => format!("{canonical_host}:{port}"),
-            None => canonical_host,
-        }
-    } else {
-        address.to_string()
-    };
-    let origin = format!("http://{authority}");
-    let digest = Sha256::digest(authority.as_bytes());
-    let suffix = digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok(BrowserOrigin {
-        authority,
-        origin,
-        cookie_name: format!("aw_session_{suffix}"),
+async fn bind_web(listen: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(listen).await.map_err(|error| {
+        Error::Io(std::io::Error::new(
+            error.kind(),
+            format!("cannot listen on {listen}: {error}"),
+        ))
     })
 }
 
@@ -831,40 +820,100 @@ pub async fn serve_with_workspace_origin<C>(
     persistence: Option<PersistentSession>,
     options: Option<WorkspaceOptions>,
     listen: SocketAddr,
-    configured_browser_origin: Option<String>,
+    configured_browser_origin: impl IntoIterator<Item = String>,
     shutdown: C,
 ) -> Result<()>
 where
     C: Future<Output = ()> + Send + 'static,
 {
-    if !listen.ip().is_loopback() {
-        return Err(Error::Config(
-            "web binds only to a numeric loopback address".into(),
-        ));
+    WebLaunch::default()
+        .serve_paired(
+            agent,
+            persistence,
+            options,
+            listen,
+            configured_browser_origin,
+            shutdown,
+        )
+        .await
+}
+
+/// Foreground by default, even when a parent process is itself supervised.
+#[derive(Debug, Default)]
+pub struct WebLaunch {
+    #[cfg(target_os = "linux")]
+    notify: Option<std::os::unix::net::UnixDatagram>,
+}
+
+impl WebLaunch {
+    fn ready(self, _app: &AppState, code: Option<&str>) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(notify) = self.notify {
+            return service::ready(notify, _app, code.is_some());
+        }
+        if let Some(code) = code {
+            eprintln!("Pairing code (one use, expires in 5 minutes): {code}");
+        }
+        Ok(())
     }
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    let address = listener.local_addr()?;
-    let browser = resolve_browser_origin(address, configured_browser_origin.as_deref())?;
-    let pairing_code = random_token()?;
-    let durable = persistence.is_some();
-    let (router, app) = application_with_workspace_origin(
-        agent,
-        persistence,
-        options,
-        address,
-        &pairing_code,
-        Some(browser.clone()),
-    )?;
-    if browser.origin == format!("http://{address}") {
-        eprintln!("aw web: {}", browser.origin);
-    } else {
-        eprintln!("aw web: {} (listening on http://{address})", browser.origin);
+
+    pub async fn serve_paired<C>(
+        self,
+        agent: Agent,
+        persistence: Option<PersistentSession>,
+        options: Option<WorkspaceOptions>,
+        listen: SocketAddr,
+        configured_browser_origin: impl IntoIterator<Item = String>,
+        shutdown: C,
+    ) -> Result<()>
+    where
+        C: Future<Output = ()> + Send + 'static,
+    {
+        let listener = bind_web(listen).await?;
+        let address = listener.local_addr()?;
+        let browser = resolve_browser_origin(address, configured_browser_origin)?;
+        let pairing_code = random_token()?;
+        let durable = persistence.is_some();
+        let (router, app) = application_with_workspace_origin(
+            agent,
+            persistence,
+            options,
+            address,
+            &pairing_code,
+            Some(browser),
+        )?;
+        announce_web(address, &app.0.browser);
+        self.ready(&app, Some(&pairing_code))?;
+        if lock(&app.0.session.state).snapshot.accounts.is_empty() {
+            eprintln!("No model configured. Set up a default in local aw /connections or pass --model-id and restart.");
+        } else {
+            let mode = if durable {
+                "durable history"
+            } else {
+                "memory only"
+            };
+            eprintln!(
+                "Paired browser · {mode}. Only explicitly granted accounts and tools are available."
+            );
+        }
+        serve_browser(listener, router, app, shutdown).await
     }
-    eprintln!("Pairing code (one use, expires in 5 minutes): {pairing_code}");
-    eprintln!("Private loopback owner · {}. Current accounts/tools only; browser provider keys are never collected.",if durable{"durable history"}else{"explicit memory-only mode"});
+}
+
+async fn serve_browser<L, C>(listener: L, router: Router, app: AppState, shutdown: C) -> Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: std::fmt::Debug,
+    WebDestination:
+        for<'a> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
+    C: Future<Output = ()> + Send + 'static,
+{
     // Expired browser authority cannot leave a shell control surface live.
     let expiry_app = app.clone();
     let watchdog = tokio::spawn(async move {
+        if matches!(expiry_app.1, Authority::LocalWeb) {
+            return; // No pairing or browser credentials to expire.
+        }
         loop {
             tokio::select! { _=expiry_app.0.shutdown.cancelled()=>break, _=tokio::time::sleep(Duration::from_secs(5))=>{} }
             let expired = {
@@ -872,21 +921,29 @@ where
                 auth.used && !auth_alive_at(&auth)
             };
             if expired {
+                if expiry_app.0.trust.is_some() {
+                    if let Some(token) = &lock(&expiry_app.0.session.state).running {
+                        token.cancel();
+                    }
+                }
                 shutdown_browser_resources(&expiry_app).await;
                 break;
             }
         }
     });
     let stop = app.clone();
-    let served = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            stop.0.shutdown.cancel();
-            if let Some(token) = &lock(&stop.0.session.state).running {
-                token.cancel();
-            }
-        })
-        .await;
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<WebDestination>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        stop.0.shutdown.cancel();
+        if let Some(token) = &lock(&stop.0.session.state).running {
+            token.cancel();
+        }
+    })
+    .await;
     app.0.shutdown.cancel();
     watchdog.abort();
     shutdown_browser_resources(&app).await;
@@ -904,10 +961,9 @@ where
     Ok(())
 }
 
-/// Same-user numeric-loopback web UI. This intentionally has no pairing step:
-/// it is the local user's own control surface, protected by loopback binding,
-/// strict Host/Origin/Sec-Fetch checks and browser same-origin policy. Team and
-/// `aw agent --serve-web` browser grants continue to use explicit pairing.
+/// Single-user owner UI without pairing. Every client that can reach the
+/// listener has owner access, including over a network or wildcard bind.
+/// Host and Origin checks protect browser requests, not client identity.
 pub async fn serve_single_user<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
@@ -928,55 +984,73 @@ pub async fn serve_single_user_origin<C>(
     options: Option<WorkspaceOptions>,
     local: LocalWebOptions,
     listen: SocketAddr,
-    configured_browser_origin: Option<String>,
+    configured_browser_origin: impl IntoIterator<Item = String>,
     shutdown: C,
 ) -> Result<()>
 where
     C: Future<Output = ()> + Send + 'static,
 {
-    if !listen.ip().is_loopback() {
-        return Err(Error::Config(
-            "web binds only to a numeric loopback address".into(),
-        ));
+    WebLaunch::default()
+        .serve_local(
+            agent,
+            persistence,
+            options,
+            local,
+            listen,
+            configured_browser_origin,
+            shutdown,
+        )
+        .await
+}
+
+impl WebLaunch {
+    /// Serve unpaired owner access on the requested address. See [`serve_single_user`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve_local<C>(
+        self,
+        agent: Agent,
+        persistence: Option<PersistentSession>,
+        options: Option<WorkspaceOptions>,
+        local: LocalWebOptions,
+        listen: SocketAddr,
+        configured_browser_origin: impl IntoIterator<Item = String>,
+        shutdown: C,
+    ) -> Result<()>
+    where
+        C: Future<Output = ()> + Send + 'static,
+    {
+        let listener = bind_web(listen).await?;
+        let address = listener.local_addr()?;
+        let browser = resolve_browser_origin(address, configured_browser_origin)?;
+        let code = random_token()?; // retained only for shared router construction; never shown/used.
+        let uid = local.context.effective_uid;
+        let (router, app) = application_scoped(
+            agent,
+            persistence,
+            ApplicationScope {
+                workspace_options: options,
+                browser,
+                pairing_code: code,
+                local_owner_uid: uid,
+                owned_sessions_only: false,
+                authority: Authority::LocalWeb,
+                local_settings: Some(local),
+            },
+        )?;
+        announce_web(address, &app.0.browser);
+        if !address.ip().is_loopback() {
+            eprintln!(
+                "Warning: --web-mode local gives anyone who can reach {address} owner access \
+                 without pairing, including Settings and enabled tools."
+            );
+        } else {
+            eprintln!(
+                "Local single-user mode · no pairing · configure providers/models in Settings."
+            );
+        }
+        self.ready(&app, None)?;
+        serve_browser(listener, router, app, shutdown).await
     }
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    let address = listener.local_addr()?;
-    let browser = resolve_browser_origin(address, configured_browser_origin.as_deref())?;
-    let code = random_token()?; // retained only for shared router construction; never shown/used.
-    let uid = local.context.effective_uid;
-    let (router, app) = application_scoped(
-        agent,
-        persistence,
-        ApplicationScope {
-            workspace_options: options,
-            address,
-            browser: browser.clone(),
-            pairing_code: code,
-            local_owner_uid: uid,
-            owned_sessions_only: false,
-            authority: Authority::LocalWeb,
-            local_settings: Some(local),
-        },
-    )?;
-    if browser.origin == format!("http://{address}") {
-        eprintln!("aw web: {}", browser.origin);
-    } else {
-        eprintln!("aw web: {} (listening on http://{address})", browser.origin);
-    }
-    eprintln!("Local single-user mode · no pairing · configure providers/models in Settings.");
-    let stop = app.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            stop.0.shutdown.cancel();
-            if let Some(token) = &lock(&stop.0.session.state).running {
-                token.cancel();
-            }
-        })
-        .await?;
-    app.0.shutdown.cancel();
-    shutdown_browser_resources(&app).await;
-    Ok(())
 }
 
 /// One Unix-principal owner for native clients and an explicitly enabled paired
@@ -1004,7 +1078,7 @@ pub async fn serve_local_owner_origin<C>(
     options: Option<WorkspaceOptions>,
     socket: &std::path::Path,
     http: Option<SocketAddr>,
-    configured_browser_origin: Option<String>,
+    configured_browser_origin: impl IntoIterator<Item = String>,
     shutdown: C,
 ) -> Result<()>
 where
@@ -1027,11 +1101,11 @@ where
 
 /// Listener configuration for the existing same-user owner.
 #[cfg(target_os = "linux")]
-pub struct LocalOwnerOptions<'a> {
+pub struct LocalOwnerOptions<'a, Origins = Option<String>> {
     pub workspace: Option<WorkspaceOptions>,
     pub socket: &'a std::path::Path,
     pub http: Option<SocketAddr>,
-    pub browser_origin: Option<String>,
+    pub browser_origin: Origins,
     /// Original Store, Unix principal and Agent used for the selected Control methods.
     pub control: Option<Arc<aw_host::Control<crate::agent_jobs::Router>>>,
 }
@@ -1225,7 +1299,7 @@ impl From<LocalControlSelection> for LocalControlOptions {
 pub async fn serve_local_owner_with_options<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
-    options: LocalOwnerOptions<'_>,
+    options: LocalOwnerOptions<'_, impl IntoIterator<Item = String>>,
     shutdown: C,
 ) -> Result<()>
 where
@@ -1247,7 +1321,7 @@ where
 pub async fn serve_local_owner_with_writes<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
-    options: LocalOwnerOptions<'_>,
+    options: LocalOwnerOptions<'_, impl IntoIterator<Item = String>>,
     writes: aw_client::local::JobWrites,
     shutdown: C,
 ) -> Result<()>
@@ -1272,7 +1346,7 @@ where
 pub async fn serve_local_owner_with_control<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
-    options: LocalOwnerOptions<'_>,
+    options: LocalOwnerOptions<'_, impl IntoIterator<Item = String>>,
     selection: LocalControlSelection,
     shutdown: C,
 ) -> Result<()>
@@ -1287,7 +1361,7 @@ where
 pub async fn serve_local_owner_with_selection<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
-    options: LocalOwnerOptions<'_>,
+    options: LocalOwnerOptions<'_, impl IntoIterator<Item = String>>,
     selection: LocalControlOptions,
     shutdown: C,
 ) -> Result<()>
@@ -1302,7 +1376,7 @@ where
 pub async fn serve_local_owner_with_actor<C>(
     agent: Agent,
     persistence: Option<PersistentSession>,
-    options: LocalOwnerOptions<'_>,
+    options: LocalOwnerOptions<'_, impl IntoIterator<Item = String>>,
     selection: LocalControlOptions,
     actor_owner: Option<crate::actor_owner::Service>,
     shutdown: C,
@@ -1342,12 +1416,7 @@ where
     let bound =
         aw_client::local::BoundSocket::bind(socket).map_err(|e| Error::Config(e.to_string()))?;
     let listener = if let Some(address) = http {
-        if !address.ip().is_loopback() {
-            return Err(Error::Config(
-                "shared owner HTTP is numeric-loopback only".into(),
-            ));
-        }
-        Some(tokio::net::TcpListener::bind(address).await?)
+        Some(bind_web(address).await?)
     } else {
         None
     };
@@ -1355,12 +1424,13 @@ where
         Some(l) => l.local_addr()?,
         None => SocketAddr::from(([127, 0, 0, 1], 0)),
     };
-    if listener.is_none() && configured_browser_origin.is_some() {
+    let mut configured_browser_origin = configured_browser_origin.into_iter().peekable();
+    if listener.is_none() && configured_browser_origin.peek().is_some() {
         return Err(Error::Config(
             "browser origin requires an enabled owner HTTP listener".into(),
         ));
     }
-    let browser = resolve_browser_origin(address, configured_browser_origin.as_deref())?;
+    let browser = resolve_browser_origin(address, configured_browser_origin)?;
     let code = random_token()?;
     let (router, app) = application_configured_origin(
         agent,
@@ -1368,7 +1438,7 @@ where
         options,
         address,
         &code,
-        Some(browser.clone()),
+        Some(browser),
         Some(uid),
     )?;
     if actor_owner.is_some() {
@@ -1449,11 +1519,7 @@ where
     eprintln!("aw owner: {} · unix:{uid}", socket.display());
     eprintln!("Attach uses explicitly configured OWNER accounts/tools; no client credentials are uploaded or inferred.");
     if listener.is_some() {
-        if browser.origin == format!("http://{address}") {
-            eprintln!("aw web: {}", browser.origin);
-        } else {
-            eprintln!("aw web: {} (listening on http://{address})", browser.origin);
-        }
+        announce_web(address, &app.0.browser);
         eprintln!("Pairing code (one use, expires in 5 minutes): {code}");
         eprintln!("EXPLICIT GRANT: pairing this browser uses the same Unix-owner principal, saved-session access and configured account authority.");
     }
@@ -1462,9 +1528,12 @@ where
     let stop = app.0.shutdown.clone();
     let browser = async move {
         if let Some(listener) = listener {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move { stop.cancelled().await })
-                .await
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<WebDestination>(),
+            )
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
         } else {
             std::future::pending::<std::io::Result<()>>().await
         }
@@ -1536,7 +1605,7 @@ fn retire_local_control(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "oidc"))]
 fn application(
     agent: Agent,
     address: SocketAddr,
@@ -1555,8 +1624,7 @@ fn application_with_state(
 }
 struct ApplicationScope {
     workspace_options: Option<WorkspaceOptions>,
-    address: SocketAddr,
-    browser: BrowserOrigin,
+    browser: BrowserOrigins,
     pairing_code: String,
     local_owner_uid: Option<u32>,
     owned_sessions_only: bool,
@@ -1587,7 +1655,7 @@ fn application_with_workspace_origin(
     workspace_options: Option<WorkspaceOptions>,
     address: SocketAddr,
     pairing_code: &str,
-    browser: Option<BrowserOrigin>,
+    browser: Option<BrowserOrigins>,
 ) -> Result<(Router, AppState)> {
     application_configured_origin(
         agent,
@@ -1624,7 +1692,7 @@ fn application_configured_origin(
     workspace_options: Option<WorkspaceOptions>,
     address: SocketAddr,
     pairing_code: &str,
-    browser: Option<BrowserOrigin>,
+    browser: Option<BrowserOrigins>,
     local_owner_uid: Option<u32>,
 ) -> Result<(Router, AppState)> {
     application_scoped(
@@ -1632,8 +1700,10 @@ fn application_configured_origin(
         persistence,
         ApplicationScope {
             workspace_options,
-            address,
-            browser: browser.unwrap_or(resolve_browser_origin(address, None)?),
+            browser: match browser {
+                Some(policy) => policy,
+                None => resolve_browser_origin(address, None)?,
+            },
             pairing_code: pairing_code.to_owned(),
             local_owner_uid,
             owned_sessions_only: false,
@@ -1643,10 +1713,28 @@ fn application_configured_origin(
     )
 }
 fn application_scoped(
-    mut agent: Agent,
+    agent: Agent,
     persistence: Option<PersistentSession>,
     scope: ApplicationScope,
 ) -> Result<(Router, AppState)> {
+    application_with_trust(agent, persistence, scope, None)
+}
+
+fn application_with_trust(
+    mut agent: Agent,
+    persistence: Option<PersistentSession>,
+    scope: ApplicationScope,
+    trust: Option<(trusted::Trust, bool)>,
+) -> Result<(Router, AppState)> {
+    // The listener determines browser origins, not which principal serves requests.
+    let valid_authority = match scope.authority {
+        Authority::LocalWeb => scope.local_settings.is_some() && trust.is_none(),
+        Authority::Browser => scope.local_settings.is_some() == trust.is_some(),
+        Authority::Local(_) | Authority::Trusted(_) => false,
+    };
+    if !valid_authority || !valid_token(&scope.pairing_code) {
+        return Err(Error::Config("invalid web authority for listener".into()));
+    }
     let store = persistence.as_ref().map(|p| p.store.clone()).or_else(|| {
         scope
             .local_settings
@@ -1687,7 +1775,6 @@ fn application_scoped(
         .and_then(|settings| settings.remote_workspace_router.clone());
     let ApplicationScope {
         workspace_options,
-        address,
         browser,
         pairing_code,
         local_owner_uid,
@@ -1710,9 +1797,6 @@ fn application_scoped(
     let needs_reconciliation = agent.needs_reconciliation();
     let context_checkpoint = agent.history_state().summary.is_some();
     let context_blocks = agent.history_state().context_blocks;
-    if !address.ip().is_loopback() || !valid_token(&pairing_code) {
-        return Err(Error::Config("invalid local web bootstrap".into()));
-    }
     let actor = agent.actor().clone();
     let accounts = agent.provider_accounts();
     let identity = agent.default_identity().ok().or_else(|| {
@@ -1772,6 +1856,28 @@ fn application_scoped(
         }
     }
     let (event_tx, _) = broadcast::channel(128);
+    let mut auth = Auth {
+        pairing_hash: hash(pairing_code.as_bytes()),
+        pairing_expires: Instant::now() + PAIR_TTL,
+        used: false,
+        cookie_hash: None,
+        sibling_cookie_hashes: Vec::new(),
+        invite: None,
+        invite_issuances: Vec::new(),
+        session_expires: None,
+        failures: Vec::new(),
+        devices: Vec::new(),
+    };
+    let trust = if let Some((trust, reset)) = trust {
+        if reset {
+            trust.forget()?;
+        } else {
+            trust.restore(&mut auth)?;
+        }
+        Some(trust)
+    } else {
+        None
+    };
     let state = AppState(
         Arc::new(AppInner {
             local_owner_uid,
@@ -1780,20 +1886,9 @@ fn application_scoped(
             #[cfg(target_os = "linux")]
             local_control_retired: CancellationToken::new(),
             owned_sessions_only,
-            authority: browser.authority,
-            origin: browser.origin,
-            cookie_name: browser.cookie_name,
-            auth: Mutex::new(Auth {
-                pairing_hash: hash(pairing_code.as_bytes()),
-                pairing_expires: Instant::now() + PAIR_TTL,
-                used: false,
-                cookie_hash: None,
-                sibling_cookie_hashes: Vec::new(),
-                invite: None,
-                invite_issuances: Vec::new(),
-                session_expires: None,
-                failures: Vec::new(),
-            }),
+            browser,
+            trust,
+            auth: Mutex::new(auth),
             session: Arc::new(Session {
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 persistence: Mutex::new(persistence),
@@ -1806,6 +1901,8 @@ fn application_scoped(
                 actor,
                 events: event_tx,
                 state: Mutex::new(SessionState {
+                    #[cfg(all(feature = "surfaces", target_os = "linux"))]
+                    files: Default::default(),
                     snapshot: Snapshot {
                         instance: random_token()?,
                         sequence: 0,
@@ -1889,6 +1986,7 @@ fn application_scoped(
         .route("/api/settings",get(settings_view))
         .route("/api/settings/profile",post(settings_profile))
         .route("/api/settings/model",post(settings_model))
+        .route("/api/settings/catalog",post(settings_catalog))
         .route("/api/settings/profile/remove",post(settings_profile_remove))
         .route("/api/settings/default",post(settings_default))
         .route("/api/settings/ui",post(settings_ui))
@@ -1898,6 +1996,7 @@ fn application_scoped(
         .route("/api/settings/chatgpt/finish", post(settings_chatgpt_finish))
         .route("/healthz",get(||async {Json(serde_json::json!({"service":"aw","phase":7,"version":env!("CARGO_PKG_VERSION")}))}))
         .route("/api/pair",post(pair))
+        .route("/api/browser/devices", get(devices::list).post(devices::change))
         .route("/api/browser/invite",post(browser_invite))
         .route("/api/browser/invite/revoke",post(revoke_browser_invite))
         .route("/api/session",get(snapshot))
@@ -1918,6 +2017,13 @@ fn application_scoped(
         .route("/api/cancel",post(cancel))
         .route("/api/reset",post(reset))
         .route("/api/logout",post(logout));
+    #[cfg(all(feature = "surfaces", target_os = "linux"))]
+    let router = router
+        .route("/api/workspace/files", post(workspace::files::activity))
+        .route(
+            "/api/workspace/file-history",
+            post(workspace::files::history),
+        );
     #[cfg(feature = "prompt-media")]
     let router = router.route(
         "/api/prompts/attachment",
@@ -1935,6 +2041,7 @@ fn application_scoped(
         );
     #[cfg(feature = "surfaces")]
     let router = router
+        .route("/api/workspace/git-snapshot", post(workspace::git_snapshot))
         .route("/api/dock/register", post(dock::register))
         .route("/api/dock/prepare", post(dock::prepare))
         .route("/api/dock/prepare-review", post(dock::prepare_review))
@@ -1949,11 +2056,10 @@ fn application_scoped(
         .route("/api/dock/cancel", post(dock::cancel));
     let router = router
         .layer(DefaultBodyLimit::max(API_BODY_LIMIT))
-        .layer(middleware::from_fn_with_state(state.clone(), boundary))
-        .with_state(state.clone());
+        .layer(middleware::from_fn_with_state(state.clone(), boundary));
     Ok((router, state))
 }
-async fn index() -> ApiResult<Response> {
+async fn index(Extension(app): Extension<AppState>) -> ApiResult<Response> {
     let template = include_str!("../web/dist/index.html");
     if !template.contains(STYLE_NONCE_PLACEHOLDER) {
         return Err(ApiError(
@@ -1967,7 +2073,14 @@ async fn index() -> ApiResult<Response> {
             "secure randomness unavailable",
         )
     })?;
-    let mut response = Html(template.replace(STYLE_NONCE_PLACEHOLDER, &nonce)).into_response();
+    let mut html = template.replace(STYLE_NONCE_PLACEHOLDER, &nonce);
+    if app.0.trust.is_some() {
+        html = html.replace(
+            "</head>",
+            r#"<meta name="aw-trusted-browser" content="true"></head>"#,
+        );
+    }
+    let mut response = Html(html).into_response();
     response.extensions_mut().insert(HtmlStyleNonce(nonce));
     Ok(response)
 }
@@ -2033,11 +2146,27 @@ async fn styles() -> impl IntoResponse {
     )
 }
 
-async fn boundary(State(app): State<AppState>, request: Request, next: Next) -> Response {
-    let denied = check_boundary(&app, &request);
+async fn boundary(State(app): State<AppState>, mut request: Request, next: Next) -> Response {
+    let checked = check_boundary(&app, &request);
     let mut policy = app.0.csp.clone();
-    let mut response = match denied {
-        Ok(()) => next.run(request).await,
+    let mut response = match checked {
+        Ok((site, authority)) => {
+            request
+                .extensions_mut()
+                .insert(AppState(app.0.clone(), authority));
+            request.extensions_mut().insert(site);
+            next.run(request).await
+        }
+        Err(ApiError(StatusCode::FORBIDDEN, origin::UNKNOWN_HOST))
+            if request.method() == Method::GET && request.uri().path() == "/" =>
+        {
+            let help = if app.0.trust.is_some() {
+                "Open the HTTPS URL printed by aw."
+            } else {
+                origin::HOST_HELP
+            };
+            (StatusCode::FORBIDDEN, help).into_response()
+        }
         Err(e) => e.into_response(),
     };
     if let Some(HtmlStyleNonce(nonce)) = response.extensions_mut().remove::<HtmlStyleNonce>() {
@@ -2068,21 +2197,32 @@ async fn boundary(State(app): State<AppState>, request: Request, next: Next) -> 
     );
     response
 }
-fn check_http_metadata(app: &AppState, request: &Request) -> ApiResult<()> {
+fn check_http_metadata<'a>(
+    app: &'a AppState,
+    request: &'a Request,
+) -> ApiResult<&'a Arc<BrowserOrigin>> {
     let h = request.headers();
-    if h.get_all(header::HOST).iter().count() != 1
-        || h.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(app.0.authority.as_str())
-    {
-        return Err(ApiError(StatusCode::FORBIDDEN, "unrecognized host"));
+    let site = app.0.browser.select(request)?;
+    let authority = site.authority.as_str();
+    let scheme = if app.0.trust.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    if request.uri().scheme_str().is_some_and(|s| s != scheme) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "unrecognized scheme"));
     }
     if let Some(a) = request.uri().authority() {
-        if a.as_str() != app.0.authority {
+        if a.as_str() != authority {
             return Err(ApiError(StatusCode::FORBIDDEN, "unrecognized authority"));
         }
     }
-    let origin = h.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    let origin = h
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix(scheme)?.strip_prefix("://"));
     if h.get_all(header::ORIGIN).iter().count() > 1
-        || (h.contains_key(header::ORIGIN) && origin != Some(app.0.origin.as_str()))
+        || (h.contains_key(header::ORIGIN) && origin != Some(authority))
     {
         return Err(ApiError(StatusCode::FORBIDDEN, "origin denied"));
     }
@@ -2091,7 +2231,7 @@ fn check_http_metadata(app: &AppState, request: &Request) -> ApiResult<()> {
     }
     if request.uri().path().starts_with("/api/")
         && request.method() != Method::GET
-        && (origin != Some(app.0.origin.as_str())
+        && (origin != Some(authority)
             || h.get_all(header::CONTENT_TYPE).iter().count() != 1
             || !safe_json(h))
     {
@@ -2100,23 +2240,47 @@ fn check_http_metadata(app: &AppState, request: &Request) -> ApiResult<()> {
             "same-origin JSON request required",
         ));
     }
-    Ok(())
+    Ok(site)
 }
-fn check_boundary(app: &AppState, request: &Request) -> ApiResult<()> {
-    check_http_metadata(app, request)?;
+fn check_boundary(app: &AppState, request: &Request) -> ApiResult<(Arc<BrowserOrigin>, Authority)> {
+    let site = check_http_metadata(app, request)?;
     let path = request.uri().path();
-    if path.starts_with("/api/")
+    let authority = if path.starts_with("/api/")
         && path != "/api/pair"
         && matches!(app.1, Authority::Browser)
-        && !authenticated(app, request.headers())
     {
-        return Err(ApiError(
+        browser_authority(app, request.headers(), site).ok_or(ApiError(
             StatusCode::UNAUTHORIZED,
             "pair this browser first",
-        ));
-    }
-    Ok(())
+        ))?
+    } else {
+        app.1
+    };
+    Ok((site.clone(), authority))
 }
+fn session_cookie(
+    app: &AppState,
+    site: &BrowserOrigin,
+    token: &str,
+    lifetime: u64,
+) -> ApiResult<HeaderValue> {
+    let secure = if app.0.trust.is_some() {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={lifetime}{secure}",
+        site.cookie_name,
+    ))
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot set browser cookie",
+        )
+    })
+}
+
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut found = None;
     for header in headers.get_all(header::COOKIE).iter() {
@@ -2132,21 +2296,28 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     }
     found
 }
-fn authenticated(app: &AppState, headers: &HeaderMap) -> bool {
+#[cfg(all(feature = "team", target_os = "linux"))]
+fn authenticated(app: &AppState, headers: &HeaderMap, site: &BrowserOrigin) -> bool {
+    browser_authority(app, headers, site).is_some()
+}
+
+fn browser_authority(
+    app: &AppState,
+    headers: &HeaderMap,
+    site: &BrowserOrigin,
+) -> Option<Authority> {
     if app.0.shutdown.is_cancelled() {
-        return false;
+        return None;
     }
-    let Some(token) = cookie_value(headers, &app.0.cookie_name) else {
-        return false;
-    };
-    if !valid_token(token) {
-        return false;
+    let token = cookie_value(headers, &site.cookie_name).filter(|t| valid_token(t))?;
+    let digest = site.cookie_hash(token);
+    let mut auth = lock(&app.0.auth);
+    if let Some(trust) = &app.0.trust {
+        return trust.authenticate(&mut auth, &digest);
     }
-    let auth = lock(&app.0.auth);
     if !auth_alive_at(&auth) {
-        return false;
+        return None;
     }
-    let digest = hash(token.as_bytes());
     let primary = auth
         .cookie_hash
         .is_some_and(|h| bool::from(h.ct_eq(&digest)));
@@ -2155,10 +2326,12 @@ fn authenticated(app: &AppState, headers: &HeaderMap) -> bool {
         .sibling_cookie_hashes
         .iter()
         .fold(false, |accepted, h| accepted | bool::from(h.ct_eq(&digest)));
-    primary | sibling
+    (primary | sibling).then_some(Authority::Browser)
 }
+
 fn auth_alive_at(auth: &Auth) -> bool {
-    auth.cookie_hash.is_some() && auth.session_expires.is_some_and(|t| Instant::now() < t)
+    auth.active_devices() != 0
+        || (auth.cookie_hash.is_some() && auth.session_expires.is_some_and(|t| Instant::now() < t))
 }
 fn auth_alive(app: &AppState) -> bool {
     if app.0.shutdown.is_cancelled() {
@@ -2166,34 +2339,45 @@ fn auth_alive(app: &AppState) -> bool {
     }
     match app.1 {
         Authority::Browser => auth_alive_at(&lock(&app.0.auth)),
+        Authority::Trusted(_) => lock(&app.0.auth).expires_for(app.1).is_some(),
         Authority::Local(uid) => app.0.local_owner_uid == Some(uid),
         Authority::LocalWeb => true,
     }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EmptyBrowserInvite {}
+struct BrowserInvite {
+    #[serde(default)]
+    trust: bool,
+}
+
+fn check_invite_access(app: &AppState, trust: bool) -> ApiResult<()> {
+    if matches!(app.1, Authority::Browser | Authority::Trusted(_)) && app.0.trust.is_some() == trust
+    {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "invitation must match the authenticated browser role",
+        ))
+    }
+}
 
 /// Explicit user-authorized second-browser invitation. The random code is
 /// shown only to the already authenticated owner; never placed in a URL,
 /// response cookie, journal, log or saved State. It adds a same-principal
 /// browser cookie, not an Actor, Session, provider or File-root grant.
 async fn browser_invite(
-    State(app): State<AppState>,
-    payload: std::result::Result<Json<EmptyBrowserInvite>, axum::extract::rejection::JsonRejection>,
+    Extension(app): Extension<AppState>,
+    payload: std::result::Result<Json<BrowserInvite>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Response> {
-    if !matches!(app.1, Authority::Browser) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "second-browser pairing requires an already paired browser owner",
-        ));
-    }
-    let Json(_) = payload.map_err(|_| {
+    let Json(cmd) = payload.map_err(|_| {
         ApiError(
             StatusCode::BAD_REQUEST,
             "invalid browser invitation request",
         )
     })?;
+    check_invite_access(&app, cmd.trust)?;
     let code = random_token().map_err(|_| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2210,7 +2394,12 @@ async fn browser_invite(
             "owner pairing has expired",
         ));
     }
-    if auth.sibling_cookie_hashes.len() + 1 >= MAX_OWNER_BROWSER_SESSIONS
+    let count = if cmd.trust {
+        auth.active_devices()
+    } else {
+        auth.sibling_cookie_hashes.len() + 1
+    };
+    if count >= MAX_OWNER_BROWSER_SESSIONS
         || auth.invite_issuances.len() >= MAX_BROWSER_INVITES_PER_MINUTE
     {
         return Err(ApiError(
@@ -2219,8 +2408,8 @@ async fn browser_invite(
         ));
     }
     let remaining = auth
-        .session_expires
-        .expect("active owner has expiry")
+        .expires_for(app.1)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "owner pairing expired"))?
         .saturating_duration_since(now);
     let lifetime = remaining.min(PAIR_TTL);
     if lifetime.is_zero() {
@@ -2231,45 +2420,77 @@ async fn browser_invite(
     }
     // Only the newest explicit invitation can be used. Rotating a code
     // revokes the older still-unconsumed code without touching existing tabs.
-    auth.invite = Some((hash(code.as_bytes()), now + lifetime));
+    let id = getrandom::u64().map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "invitation identity randomness unavailable",
+        )
+    })?;
+    auth.invite = Some(PendingInvite {
+        hash: hash(code.as_bytes()),
+        expires: now + lifetime,
+        issuer: app.1,
+        id,
+    });
     auth.invite_issuances.push(now);
-    Ok(Json(serde_json::json!({
+    if cmd.trust {
+        devices::changed(&app);
+    }
+    let mut response = serde_json::json!({
         "code":code,
         "expires_in_seconds":lifetime.as_secs(),
-        "role":"same_owner_browser",
+        "role":if cmd.trust {"trusted_owner_browser"} else {"same_owner_browser"},
         "max_browsers":MAX_OWNER_BROWSER_SESSIONS,
-    }))
-    .into_response())
+    });
+    if cmd.trust {
+        response["invite_id"] = id.to_string().into();
+    }
+    Ok(Json(response).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeInvite {
+    #[serde(default)]
+    trust: bool,
+    invite_id: Option<String>,
 }
 
 /// Explicitly invalidate an unused secondary-browser invitation. Hiding a
 /// code in the UI must not leave a still-valid invisible owner access token.
 async fn revoke_browser_invite(
-    State(app): State<AppState>,
-    payload: std::result::Result<Json<EmptyBrowserInvite>, axum::extract::rejection::JsonRejection>,
+    Extension(app): Extension<AppState>,
+    payload: std::result::Result<Json<RevokeInvite>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Response> {
-    if !matches!(app.1, Authority::Browser) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "browser pairing is not enabled",
-        ));
-    }
-    let Json(_) = payload.map_err(|_| {
+    let Json(cmd) = payload.map_err(|_| {
         ApiError(
             StatusCode::BAD_REQUEST,
             "invalid invitation revocation request",
         )
     })?;
+    check_invite_access(&app, cmd.trust)?;
     let mut auth = lock(&app.0.auth);
-    if !auth.used || !auth_alive_at(&auth) {
+    if !auth.used || auth.expires_for(app.1).is_none() {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "owner pairing expired"));
     }
+    if cmd.trust
+        && !auth
+            .invite
+            .as_ref()
+            .is_some_and(|i| Some(i.id.to_string()) == cmd.invite_id)
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "invitation already changed"));
+    }
     auth.invite = None;
+    if cmd.trust {
+        devices::changed(&app);
+    }
     Ok(Json(serde_json::json!({"revoked":true})).into_response())
 }
 
 async fn pair(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
+    Extension(site): Extension<Arc<BrowserOrigin>>,
     payload: std::result::Result<Json<PairCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Response> {
     if matches!(app.1, Authority::LocalWeb) {
@@ -2280,6 +2501,12 @@ async fn pair(
     }
     let Json(command) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid pairing request"))?;
+    if command.trust != app.0.trust.is_some() || (!command.trust && command.name.is_some()) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "pairing must match the browser access mode",
+        ));
+    }
     let mut auth = lock(&app.0.auth);
     let now = Instant::now();
     auth.failures
@@ -2292,7 +2519,7 @@ async fn pair(
     }
     // One use of the original operator-visible code. Additional browsers
     // require a newly issued explicit invitation from an existing owner
-    // browser. They share the original expiry and global logout/revocation.
+    // browser. Only temporary siblings share expiry and global logout.
     let digest = valid_token(&command.code).then(|| hash(command.code.as_bytes()));
     let initial = digest.is_some_and(|candidate| {
         !auth.used && now < auth.pairing_expires && bool::from(auth.pairing_hash.ct_eq(&candidate))
@@ -2302,15 +2529,18 @@ async fn pair(
             && auth_alive_at(&auth)
             && auth.sibling_cookie_hashes.len() + 1 < MAX_OWNER_BROWSER_SESSIONS
             && auth
-                .invite
-                .as_ref()
-                .is_some_and(|(code, expires)| now < *expires && bool::from(code.ct_eq(&candidate)))
+                .live_invite()
+                .is_some_and(|invite| bool::from(invite.hash.ct_eq(&candidate)))
     });
     if !initial && !invited {
         auth.failures.push(now);
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
-            "pairing code invalid, used or expired; request a new explicit invitation",
+            if app.0.trust.is_some() {
+                "code invalid, used or expired; request a new code from a trusted browser"
+            } else {
+                "pairing code invalid, used or expired; request a new explicit invitation"
+            },
         ));
     }
     let token = random_token().map_err(|_| {
@@ -2319,51 +2549,55 @@ async fn pair(
             "secure randomness unavailable",
         )
     })?;
-    if initial {
-        auth.used = true;
-        auth.cookie_hash = Some(hash(token.as_bytes()));
-        auth.session_expires = Some(now + SESSION_TTL);
+    let digest = site.cookie_hash(&token);
+    let seconds_left = if let Some(trust) = &app.0.trust {
+        trust.enroll(&mut auth, command.name, digest)?;
+        devices::changed(&app);
+        trusted::TTL
     } else {
-        // The original owner-wide session lifetime is never renewed by
-        // inviting another browser profile. Logout revokes every sibling.
-        auth.invite = None;
-        auth.sibling_cookie_hashes.push(hash(token.as_bytes()));
-    }
-    let seconds_left = auth
-        .session_expires
-        .expect("paired owner has expiry")
-        .saturating_duration_since(now)
-        .as_secs()
-        .max(1);
-    let cookie = format!(
-        "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={seconds_left}",
-        app.0.cookie_name,
-    );
+        if initial {
+            auth.used = true;
+            auth.cookie_hash = Some(digest);
+            auth.session_expires = Some(now + SESSION_TTL);
+        } else {
+            auth.invite = None;
+            auth.sibling_cookie_hashes.push(digest);
+        }
+        auth.session_expires
+            .expect("paired owner has expiry")
+            .saturating_duration_since(now)
+            .as_secs()
+            .max(1)
+    };
+
     let mut response = Json(serde_json::json!({
         "paired":true, "same_owner":true, "secondary_browser":invited
     }))
     .into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|_| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "cannot create browser session",
-            )
-        })?,
+        session_cookie(&app, &site, &token, seconds_left)?,
     );
     Ok(response)
+}
+
+fn require_owner_settings(app: &AppState) -> ApiResult<()> {
+    if matches!(app.1, Authority::LocalWeb)
+        || (matches!(app.1, Authority::Trusted(_)) && auth_alive(app))
+    {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "settings require a local or trusted owner browser",
+        ))
+    }
 }
 
 fn local_settings_guard(
     app: &AppState,
 ) -> ApiResult<std::sync::MutexGuard<'_, LocalSettingsState>> {
-    if !matches!(app.1, Authority::LocalWeb) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "settings are available only in local single-user web mode",
-        ));
-    }
+    require_owner_settings(app)?;
     let settings = app.0.local_settings.as_ref().ok_or(ApiError(
         StatusCode::FORBIDDEN,
         "local settings are unavailable",
@@ -2377,10 +2611,19 @@ fn publish_local_file_config(
     settings: &mut LocalSettingsState,
     next: config::FileConfig,
 ) -> ApiResult<()> {
-    let committed = config::save_changes(
+    publish_connection(settings, next, None)
+}
+
+fn publish_connection(
+    settings: &mut LocalSettingsState,
+    next: config::FileConfig,
+    key: Option<&crate::connection_keys::ApiKey>,
+) -> ApiResult<()> {
+    let committed = crate::connection_keys::save_changes(
         settings.config_path.as_deref(),
         &settings.file_config,
         &next,
+        key,
     )
     .map_err(api_error)?;
     settings.file_config = committed;
@@ -2399,7 +2642,13 @@ fn settings_projection(settings: &LocalSettingsState) -> SettingsView {
                 .model
                 .as_deref()
                 .and_then(|id| profile.resolve_model(id).ok()),
-            profile: profile.clone(),
+            stored_key: profile.api_key_id.is_some(),
+            credential_available: crate::connection_keys::available(name, profile),
+            profile: {
+                let mut view = profile.clone();
+                view.api_key_id = None;
+                view
+            },
             builtin: config::Preset::named(name).is_some()
                 && !settings.file_config.profiles.contains_key(name),
             is_default: settings.file_config.default_profile.as_deref() == Some(name.as_str()),
@@ -2427,7 +2676,11 @@ fn settings_projection(settings: &LocalSettingsState) -> SettingsView {
             .clone()
             .or_else(config::default_config_path)
             .map(|path| path.display().to_string()),
-        ui: settings.file_config.ui.clone(),
+        ui: config::UiConfig {
+            terminal_shell: None,
+            terminal: Default::default(),
+            ..settings.file_config.ui.clone()
+        },
         local_single_user: true,
         notice: None,
     }
@@ -2496,30 +2749,22 @@ fn settings_idle(app: &AppState) -> ApiResult<()> {
 }
 
 fn chatgpt_setup_projection(app: &AppState) -> ApiResult<Option<ChatGptSetupState>> {
-    if !matches!(app.1, Authority::LocalWeb) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "ChatGPT setup is available only in local single-user web mode",
-        ));
-    }
+    require_owner_settings(app)?;
     Ok(lock(&app.0.chatgpt_setup).clone())
 }
 
 async fn settings_chatgpt_status(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
 ) -> ApiResult<Json<serde_json::Value>> {
     Ok(Json(serde_json::json!({
         "setup": chatgpt_setup_projection(&app)?
     })))
 }
 
-async fn settings_chatgpt_start(State(app): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    if !matches!(app.1, Authority::LocalWeb) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "ChatGPT setup is available only in local single-user web mode",
-        ));
-    }
+async fn settings_chatgpt_start(
+    Extension(app): Extension<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_owner_settings(&app)?;
     settings_idle(&app)?;
 
     #[cfg(not(feature = "oidc"))]
@@ -2560,6 +2805,7 @@ async fn settings_chatgpt_start(State(app): State<AppState>) -> ApiResult<Json<s
             })
             .map_err(api_error)?;
             settings.file_config = committed;
+            crate::connection_keys::bind(&mut settings.file_config);
             settings.profiles = settings.file_config.connections();
             let referenced_connectors = settings
                 .file_config
@@ -2793,18 +3039,13 @@ async fn settings_chatgpt_start(State(app): State<AppState>) -> ApiResult<Json<s
 }
 
 async fn settings_chatgpt_cancel(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<
         Json<ChatGptSetupCommand>,
         axum::extract::rejection::JsonRejection,
     >,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if !matches!(app.1, Authority::LocalWeb) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "ChatGPT setup is available only in local single-user web mode",
-        ));
-    }
+    require_owner_settings(&app)?;
     let Json(command) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid ChatGPT setup request"))?;
     let (setup, connector_exists) = {
@@ -2867,7 +3108,7 @@ async fn settings_chatgpt_cancel(
 }
 
 async fn settings_chatgpt_finish(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<
         Json<ChatGptSetupCommand>,
         axum::extract::rejection::JsonRejection,
@@ -2931,6 +3172,7 @@ async fn settings_chatgpt_finish(
                     default_model: Some(model),
                     models,
                     api_key_env: None,
+                    api_key_id: None,
                     oauth_connector: Some(setup.connector_id.clone()),
                     oauth_host_id: Some(setup.host_id.clone()),
                     allow_insecure_http: false,
@@ -2974,7 +3216,7 @@ async fn settings_chatgpt_finish(
     }
 }
 
-async fn settings_view(State(app): State<AppState>) -> ApiResult<Json<SettingsView>> {
+async fn settings_view(Extension(app): Extension<AppState>) -> ApiResult<Json<SettingsView>> {
     let settings = local_settings_guard(&app)?;
     Ok(Json(settings_projection(&settings)))
 }
@@ -2982,7 +3224,7 @@ async fn settings_view(State(app): State<AppState>) -> ApiResult<Json<SettingsVi
 /// Explicit local inspection only. Never return the cache's credential
 /// verifier, probe another model, refresh, or change the active selection.
 async fn settings_model(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     Json(command): Json<SettingsNameCommand>,
 ) -> ApiResult<Json<crate::catalog::ModelDetail>> {
     let profile = local_settings_guard(&app)?
@@ -3010,8 +3252,132 @@ async fn settings_model(
         .ok_or(ApiError(StatusCode::NOT_FOUND, "model unavailable"))
 }
 
+struct ConnectionDraft {
+    next: config::FileConfig,
+    profile: config::Profile,
+    key: Option<crate::connection_keys::ApiKey>,
+}
+
+fn connection_draft(
+    settings: &LocalSettingsState,
+    command: SettingsProfileCommand,
+    preview: bool,
+) -> ApiResult<ConnectionDraft> {
+    let name = command.name.clone();
+    let existing = settings.file_config.profiles.get(&name);
+    if command.create_only && existing.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "A saved profile already uses that name. Choose another name.",
+        ));
+    }
+    if existing.is_some_and(|profile| profile.oauth_connector.is_some()) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "OAuth-backed ChatGPT profiles must be managed through ChatGPT account controls",
+        ));
+    }
+    let key = command.api_key;
+    let stored = existing.and_then(|p| p.api_key_id.as_ref());
+    let api_key_id = match (command.auth, key.as_ref(), command.api_key_env.as_deref()) {
+        (Some(ConnectionAuth::Keep), None, None)
+            if existing.is_some_and(|p| {
+                p.base_url == command.base_url && p.kind == command.kind && p.api_key_id.is_some()
+            }) =>
+        {
+            stored.cloned()
+        }
+        (Some(ConnectionAuth::Key), Some(key), None) => Some(key.id(&name)),
+        (Some(ConnectionAuth::Environment), None, Some(env)) if !env.is_empty() => None,
+        (Some(ConnectionAuth::None), None, None) => None,
+        // Older clients cannot silently drop a stored credential.
+        (None, None, _) if stored.is_none() => None,
+        _ => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Choose one credential source. Re-enter the key after changing servers.",
+            ))
+        }
+    };
+    let (token_field, include_usage) = settings
+        .profiles
+        .get(&name)
+        .filter(|p| p.kind == command.kind && p.base_url == command.base_url)
+        .map(|p| (p.token_field, p.include_usage))
+        .unwrap_or_else(|| config::Preset::wire_defaults(command.kind, &command.base_url));
+    // A draft needs no default model to fetch the list to choose from.
+    let mut current;
+    let config = if preview {
+        current = settings.file_config.clone();
+        current.default_profile = None;
+        &current
+    } else {
+        &settings.file_config
+    };
+    let (next, profile) = config::apply_profile_update(
+            config,
+            config::ProfileUpdate {
+                name: command.name,
+                dialect: command.dialect,
+                kind: command.kind,
+                base_url: command.base_url,
+                default_model: command.default_model,
+                models: command.models,
+                api_key_id,
+                api_key_env: command.api_key_env,
+                oauth_connector: None,
+                oauth_host_id: None,
+                allow_insecure_http: command.allow_insecure_http,
+                token_field,
+                include_usage,
+                make_default: !preview && command.make_default,
+            },
+        )
+    .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Check the connection name, endpoint, credential source and model. Saved keys require HTTPS or loopback."))?;
+    Ok(ConnectionDraft { next, profile, key })
+}
+
+async fn settings_catalog(
+    Extension(app): Extension<AppState>,
+    payload: std::result::Result<
+        Json<SettingsProfileCommand>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> ApiResult<Json<Vec<String>>> {
+    let Json(command) =
+        payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid connection or API key."))?;
+    let ConnectionDraft { profile, key, .. } = {
+        let settings = local_settings_guard(&app)?;
+        connection_draft(&settings, command, true)?
+    };
+    let models = if let Some(key) = key {
+        key.models(&profile).await
+    } else {
+        crate::catalog::Cache::default_user()
+            .map_err(api_error)?
+            .refresh_models(&profile)
+            .await
+    };
+    models.map(Json).map_err(|error| match error {
+        Error::Http {
+            status: 401 | 403, ..
+        } => ApiError(
+            StatusCode::BAD_GATEWAY,
+            "Provider refused catalog access. Check the credential and its permissions.",
+        ),
+        Error::Denied(_) => ApiError(
+            StatusCode::BAD_REQUEST,
+            "Online discovery is unavailable for this connection. Enter a model manually.",
+        ),
+        _ => ApiError(
+            StatusCode::BAD_GATEWAY,
+            "Could not load models. Check the endpoint and credential, or enter a model manually.",
+        ),
+    })
+}
+
 async fn settings_profile(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<
         Json<SettingsProfileCommand>,
         axum::extract::rejection::JsonRejection,
@@ -3024,45 +3390,8 @@ async fn settings_profile(
     let name = command.name.clone();
     let (idle_timeout, profile) = {
         let mut settings = local_settings_guard(&app)?;
-        let existing = settings.file_config.profiles.get(&name);
-        if command.create_only && existing.is_some() {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "A saved profile already uses that name. Choose another name.",
-            ));
-        }
-        if existing.is_some_and(|profile| profile.oauth_connector.is_some()) {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "OAuth-backed ChatGPT profiles must be managed through ChatGPT account controls",
-            ));
-        }
-        let (token_field, include_usage) = settings
-            .profiles
-            .get(&name)
-            .filter(|p| p.kind == command.kind && p.base_url == command.base_url)
-            .map(|p| (p.token_field, p.include_usage))
-            .unwrap_or_else(|| config::Preset::wire_defaults(command.kind, &command.base_url));
-        let (next, profile) = config::apply_profile_update(
-            &settings.file_config,
-            config::ProfileUpdate {
-                name: command.name,
-                dialect: command.dialect,
-                kind: command.kind,
-                base_url: command.base_url,
-                default_model: command.default_model,
-                models: command.models,
-                api_key_env: command.api_key_env,
-                oauth_connector: None,
-                oauth_host_id: None,
-                allow_insecure_http: command.allow_insecure_http,
-                token_field,
-                include_usage,
-                make_default: command.make_default,
-            },
-        )
-        .map_err(api_error)?;
-        publish_local_file_config(&mut settings, next)?;
+        let ConnectionDraft { next, profile, key } = connection_draft(&settings, command, false)?;
+        publish_connection(&mut settings, next, key.as_ref())?;
         (settings.settings.idle_timeout, profile)
     };
     {
@@ -3075,7 +3404,7 @@ async fn settings_profile(
 }
 
 async fn settings_profile_remove(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<
         Json<SettingsNameCommand>,
         axum::extract::rejection::JsonRejection,
@@ -3086,19 +3415,10 @@ async fn settings_profile_remove(
     let _admission = app.0.session.admission.lock().await;
     settings_idle(&app)?;
 
-    let oauth_connector = {
-        let settings = local_settings_guard(&app)?;
-        settings
-            .file_config
-            .profiles
-            .get(&command.name)
-            .ok_or(ApiError(
-                StatusCode::BAD_REQUEST,
-                "only configured profile overrides can be removed",
-            ))?
-            .oauth_connector
-            .clone()
-    };
+    let (next, oauth_connector) = local_settings_guard(&app)?
+        .file_config
+        .without_profile(&command.name)
+        .map_err(api_error)?;
     #[cfg(feature = "oidc")]
     let mut removal_notice = None;
     #[cfg(not(feature = "oidc"))]
@@ -3116,16 +3436,9 @@ async fn settings_profile_remove(
             )
         };
         let store = current_store(&app)?;
-        let remote_confirmed =
-            crate::oidc_flow::chatgpt_plan_disconnect(&store, &actor, &connector_id)
-                .await
-                .map_err(api_error)?;
-        if !remote_confirmed {
-            removal_notice = Some(
-                "ChatGPT was disconnected locally, but remote OAuth revocation was not confirmed. Review app access in ChatGPT settings."
-                    .into(),
-            );
-        }
+        removal_notice = crate::oidc_flow::disconnect_profile(&store, &actor, &connector_id)
+            .await
+            .map_err(api_error)?;
     }
     #[cfg(not(feature = "oidc"))]
     if oauth_connector.is_some() {
@@ -3137,16 +3450,6 @@ async fn settings_profile_remove(
 
     {
         let mut settings = local_settings_guard(&app)?;
-        let mut next = settings.file_config.clone();
-        if next.profiles.remove(&command.name).is_none() {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "only configured profile overrides can be removed",
-            ));
-        }
-        if next.default_profile.as_deref() == Some(command.name.as_str()) {
-            next.default_profile = None;
-        }
         publish_local_file_config(&mut settings, next)?;
     }
     app.0
@@ -3162,7 +3465,7 @@ async fn settings_profile_remove(
 }
 
 async fn settings_default(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<
         Json<SettingsNameCommand>,
         axum::extract::rejection::JsonRejection,
@@ -3174,18 +3477,10 @@ async fn settings_default(
     settings_idle(&app)?;
     {
         let mut settings = local_settings_guard(&app)?;
-        let profile = settings
-            .profiles
-            .get(&command.name)
-            .ok_or(ApiError(StatusCode::BAD_REQUEST, "unknown profile"))?;
-        if profile.model.is_none() {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "profile has no explicit default model",
-            ));
-        }
-        let mut next = settings.file_config.clone();
-        next.default_profile = Some(command.name);
+        let next = settings
+            .file_config
+            .with_default_profile(&command.name)
+            .map_err(api_error)?;
         publish_local_file_config(&mut settings, next)?;
     }
     refresh_profile_projection(&app)?;
@@ -3194,7 +3489,7 @@ async fn settings_default(
 }
 
 async fn settings_ui(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<SettingsUiCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<SettingsView>> {
     let Json(command) =
@@ -3234,6 +3529,8 @@ async fn settings_ui(
         workspace_output_padding: command
             .workspace_output_padding
             .unwrap_or(current_ui.workspace_output_padding),
+        terminal_shell: current_ui.terminal_shell,
+        terminal: current_ui.terminal,
         autocomplete_max_visible: command.autocomplete_max_visible,
         show_performance: command.show_performance,
         show_ttft: command.show_ttft,
@@ -3250,7 +3547,7 @@ async fn settings_ui(
     Ok(Json(settings_projection(&settings)))
 }
 
-async fn snapshot(State(app): State<AppState>) -> ApiResult<Json<Snapshot>> {
+async fn snapshot(Extension(app): Extension<AppState>) -> ApiResult<Json<Snapshot>> {
     context_flow::visible(&app).await?;
     let persistent = lock(&app.0.session.persistence).clone();
     let hints = if let Some(p) = persistent {
@@ -3272,7 +3569,7 @@ async fn snapshot(State(app): State<AppState>) -> ApiResult<Json<Snapshot>> {
         .collect();
     Ok(Json(snapshot))
 }
-async fn accounts(State(app): State<AppState>) -> ApiResult<Json<Vec<AccountChoice>>> {
+async fn accounts(Extension(app): Extension<AppState>) -> ApiResult<Json<Vec<AccountChoice>>> {
     Ok(Json(
         app.0
             .session
@@ -3537,7 +3834,7 @@ struct PromptReceiptRequest {
 }
 
 async fn prompt_receipt(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<
         Json<PromptReceiptRequest>,
         axum::extract::rejection::JsonRejection,
@@ -3619,7 +3916,7 @@ async fn read_prompt_receipt(app: &AppState, request_id: String) -> ApiResult<se
 }
 
 async fn prompt(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<PromptCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<Receipt>)> {
     let Json(command) = payload.map_err(|error| {
@@ -3815,6 +4112,11 @@ async fn admit_prompt(
                 "unsaved target changed; refresh",
             ));
         }
+    }
+    #[cfg(feature = "surfaces")]
+    if command.reviewed_file.is_some() || command.expected_draft_scope.is_some() {
+        idle_revision(&app, expected_revision)?;
+        workspace::check_prompt_scope(&app, &command, !options.is_empty()).await?;
     }
     let persistence = if command.canonical_agent.is_some() {
         Some(current_persistence(&app)?)
@@ -4032,6 +4334,8 @@ async fn admit_prompt(
                     .await
             }
         };
+        #[cfg(all(feature = "surfaces", target_os = "linux"))]
+        let run = workspace::files::observe(&driver_app, run_id, run);
         let result = std::panic::AssertUnwindSafe(run)
             .catch_unwind()
             .await
@@ -4094,7 +4398,7 @@ async fn admit_prompt(
     Ok((StatusCode::ACCEPTED, Json(receipt)))
 }
 async fn cancel(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<CancelCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let Json(command) =
@@ -4188,6 +4492,10 @@ fn update_projection(
     let prior = state.snapshot.needs_reconciliation;
     state.snapshot.prompt_attachments = private_actor && cfg!(feature = "prompt-media");
     state.snapshot.structured_answers = private_actor && cfg!(feature = "structured-output");
+    #[cfg(all(feature = "surfaces", target_os = "linux"))]
+    {
+        state.files = Default::default();
+    }
     state.snapshot.turns = agent.turns().to_vec();
     state.snapshot.saved = saved;
     state.snapshot.context_checkpoint = agent.history_state().summary.is_some();
@@ -4330,6 +4638,10 @@ async fn change_view_with_membership(
         // shared history into the UI only.
         let mut state = lock(&app.0.session.state);
         let prior = state.snapshot.needs_reconciliation;
+        #[cfg(all(feature = "surfaces", target_os = "linux"))]
+        {
+            state.files = Default::default();
+        }
         state.snapshot.turns = history.turns;
         state.snapshot.prompt_attachments = false;
         state.snapshot.structured_answers = false;
@@ -4361,7 +4673,7 @@ async fn change_view_with_membership(
     Ok(Json(snapshot))
 }
 async fn reset(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<ResetCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Snapshot>> {
     let Json(command) =
@@ -4385,7 +4697,7 @@ async fn reset(
     Ok(Json(update_projection(&app, &agent, None, true)))
 }
 async fn acknowledge(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<AcknowledgeCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Snapshot>> {
     let Json(command) =
@@ -4439,7 +4751,7 @@ async fn acknowledge(
         }
     }
     agent.acknowledge_reconciliation(match app.1 {
-        Authority::Browser => "Paired browser explicitly confirms inspection of interrupted effects/imported history",
+        Authority::Browser | Authority::Trusted(_) => "Paired browser explicitly confirms inspection of interrupted effects/imported history",
         Authority::Local(_) => "Authenticated same-UID native client explicitly confirms inspection of interrupted effects/imported history",
         Authority::LocalWeb => "Local single-user browser explicitly confirms inspection of interrupted effects/imported history",
     }).await.map_err(api_error)?;
@@ -4457,26 +4769,28 @@ async fn acknowledge(
     };
     Ok(Json(update_projection(&app, &agent, saved, false)))
 }
-async fn session_list(State(app): State<AppState>) -> ApiResult<Response> {
+async fn session_list(Extension(app): Extension<AppState>) -> ApiResult<Response> {
     agent_view::catalog(&app).await
 }
-async fn branch_list(State(app): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+async fn branch_list(Extension(app): Extension<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let p = current_persistence(&app)?;
     let branches = store_work(move || p.branches()).await?;
     Ok(Json(serde_json::json!({"branches":branches})))
 }
-async fn tree_view(State(app): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+async fn tree_view(Extension(app): Extension<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let p = current_persistence(&app)?;
     let view=store_work(move||Ok(serde_json::json!({"nodes":p.store.tree(&p.actor,p.handle.session_id())?,"branches":p.branches()?}))).await?;
     Ok(Json(view))
 }
-async fn stored_usage(State(app): State<AppState>) -> ApiResult<Json<aw_store::StoredUsage>> {
+async fn stored_usage(
+    Extension(app): Extension<AppState>,
+) -> ApiResult<Json<aw_store::StoredUsage>> {
     let p = current_persistence(&app)?;
     Ok(Json(
         store_work(move || p.store.usage(&p.actor, p.handle.session_id())).await?,
     ))
 }
-async fn export_view(State(app): State<AppState>) -> ApiResult<Response> {
+async fn export_view(Extension(app): Extension<AppState>) -> ApiResult<Response> {
     let p = current_persistence(&app)?;
     let bytes = store_work(move || p.store.export_jsonl(&p.actor, p.handle.session_id())).await?;
     Ok((
@@ -4492,7 +4806,7 @@ async fn export_view(State(app): State<AppState>) -> ApiResult<Response> {
         .into_response())
 }
 async fn open_session(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<OpenCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Snapshot>> {
     let Json(c) = payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid open request"))?;
@@ -4504,7 +4818,7 @@ async fn open_session(
     .await
 }
 async fn fork_session(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<ForkCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Snapshot>> {
     let Json(c) = payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid fork request"))?;
@@ -4516,14 +4830,17 @@ async fn fork_session(
     .await
 }
 async fn checkpoint(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<CheckpointCommand>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Snapshot>> {
     let Json(c) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid checkpoint request"))?;
     change_view(&app, c.expected_revision, ViewChange::Checkpoint(c.summary)).await
 }
-async fn logout(State(app): State<AppState>) -> ApiResult<Response> {
+async fn logout(
+    Extension(app): Extension<AppState>,
+    Extension(site): Extension<Arc<BrowserOrigin>>,
+) -> ApiResult<Response> {
     if matches!(app.1, Authority::LocalWeb) {
         return Ok(Json(serde_json::json!({
             "locked": false,
@@ -4531,32 +4848,37 @@ async fn logout(State(app): State<AppState>) -> ApiResult<Response> {
         }))
         .into_response());
     }
-    {
+    let last = {
         let mut auth = lock(&app.0.auth);
-        auth.cookie_hash = None;
-        auth.sibling_cookie_hashes.clear();
-        auth.invite = None;
-    }
-    shutdown_browser_resources(&app).await;
-    let _ = app.0.session.events.send(WireEvent {
-        sequence: 0,
-        kind: "auth_expired",
-        data: serde_json::json!({}),
-    });
-    if app.0.local_owner_uid.is_none() {
-        if let Some(token) = &lock(&app.0.session.state).running {
-            token.cancel();
+        if app.0.trust.is_some() {
+            devices::logout(&app, &mut auth)?
+        } else {
+            auth.cookie_hash = None;
+            auth.sibling_cookie_hashes.clear();
+            auth.invite = None;
+            true
+        }
+    };
+    let shared_owner = app.0.local_owner_uid.is_some() && app.0.trust.is_none();
+    if last {
+        shutdown_browser_resources(&app).await;
+        let _ = app.0.session.events.send(WireEvent {
+            sequence: 0,
+            kind: "auth_expired",
+            data: serde_json::json!({}),
+        });
+        if !shared_owner {
+            if let Some(token) = &lock(&app.0.session.state).running {
+                token.cancel();
+            }
         }
     }
-    let mut response=Json(serde_json::json!({"locked":true,"restart_owner_to_pair":true,"local_owner_continues":app.0.local_owner_uid.is_some()})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&format!(
-            "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-            app.0.cookie_name
-        ))
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot clear cookie"))?,
-    );
+    let mut response = Json(serde_json::json!({
+        "locked": true, "restart_owner_to_pair": last, "local_owner_continues": shared_owner || !last
+    })).into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, session_cookie(&app, &site, "", 0)?);
     Ok(response)
 }
 struct EventStream {
@@ -4568,7 +4890,7 @@ struct EventStream {
     terminated: bool,
 }
 async fn events(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
 ) -> ApiResult<Sse<impl futures_util::Stream<Item = std::result::Result<Event, Infallible>>>> {
     context_flow::visible(&app).await?;
     let permit = app
@@ -4618,8 +4940,15 @@ async fn events(
                 value=s.receiver.recv()=>Some(value),
                 _=tokio::time::sleep(Duration::from_secs(15))=>None,
             };
+            if !auth_alive(&s.app) {
+                s.terminated = true;
+                return Some((Ok(Event::default().event("auth_expired").data("{}")), s));
+            }
             match next {
                 None => return Some((Ok(Event::default().comment("keepalive")), s)),
+                Some(Ok(event)) if event.kind == "devices_changed" => {
+                    return Some((Ok(Event::default().event("devices_changed").data("{}")), s));
+                }
                 Some(Ok(event)) => {
                     if context_flow::visible(&s.app).await.is_err() {
                         s.terminated = true;
@@ -4798,6 +5127,18 @@ mod tests {
     fn app_with_browser_origin(
         configured_origin: Option<&str>,
     ) -> (Router, AppState, Arc<AtomicUsize>) {
+        let address = HOST.parse().unwrap();
+        paired_app_at(
+            address,
+            configured_origin
+                .map(|value| resolve_browser_origin(address, Some(value.into())).unwrap()),
+        )
+    }
+
+    fn paired_app_at(
+        address: SocketAddr,
+        browser: Option<BrowserOrigins>,
+    ) -> (Router, AppState, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let agent = Agent::builder(
             Arc::new(Echo(calls.clone())),
@@ -4805,26 +5146,47 @@ mod tests {
         )
         .build()
         .unwrap();
-        let address = HOST.parse().unwrap();
-        let browser =
-            configured_origin.map(|origin| resolve_browser_origin(address, Some(origin)).unwrap());
         let (r, s) =
             application_with_workspace_origin(agent, None, None, address, CODE, browser).unwrap();
         (r, s, calls)
     }
     fn local_app() -> (Router, AppState, PathBuf) {
-        local_app_with_targets(Vec::new())
+        local_app_at(HOST.parse().unwrap(), Vec::new())
     }
 
-    fn local_app_with_targets(
+    fn local_app_at(
+        address: SocketAddr,
         #[cfg(feature = "surfaces")] remote_workspace_targets: Vec<RemoteWorkspaceTargetDescriptor>,
         #[cfg(not(feature = "surfaces"))] remote_workspace_targets: Vec<()>,
     ) -> (Router, AppState, PathBuf) {
         let root =
             std::env::temp_dir().join(format!("aw-local-web-test-{}", random_token().unwrap()));
         std::fs::create_dir_all(&root).unwrap();
+        let (agent, local) = local_fixture(root.clone(), remote_workspace_targets);
+        let uid = local.context.effective_uid;
+        let (router, state) = application_scoped(
+            agent,
+            None,
+            ApplicationScope {
+                workspace_options: None,
+                browser: resolve_browser_origin(address, None).unwrap(),
+                pairing_code: CODE.to_owned(),
+                local_owner_uid: uid,
+                owned_sessions_only: false,
+                authority: Authority::LocalWeb,
+                local_settings: Some(local),
+            },
+        )
+        .unwrap();
+        (router, state, root)
+    }
+
+    fn local_fixture(
+        root: PathBuf,
+        #[cfg(feature = "surfaces")] remote_workspace_targets: Vec<RemoteWorkspaceTargetDescriptor>,
+        #[cfg(not(feature = "surfaces"))] remote_workspace_targets: Vec<()>,
+    ) -> (Agent, LocalWebOptions) {
         let context = ExecutionContext::capture(&root).unwrap();
-        let uid = context.effective_uid;
         let profile = config::builtins().remove("ollama").unwrap();
         let settings = config::Settings {
             profile_name: "ollama".into(),
@@ -4881,22 +5243,184 @@ mod tests {
         };
         #[cfg(not(feature = "surfaces"))]
         let _ = remote_workspace_targets;
-        let (router, state) = application_scoped(
-            agent,
-            None,
-            ApplicationScope {
-                workspace_options: None,
-                address: HOST.parse().unwrap(),
-                browser: resolve_browser_origin(HOST.parse().unwrap(), None).unwrap(),
-                pairing_code: CODE.to_owned(),
-                local_owner_uid: uid,
-                owned_sessions_only: false,
-                authority: Authority::LocalWeb,
-                local_settings: Some(local),
-            },
-        )
-        .unwrap();
-        (router, state, root)
+        (agent, local)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trusted_browser_requires_consent_and_survives_only_until_revocation() {
+        let root = std::env::temp_dir().join(random_token().unwrap());
+        let address = HOST.parse().unwrap();
+        let origin = format!("https://{HOST}");
+        let start = |site| {
+            let store = SessionStore::open(&root).unwrap();
+            let (agent, mut local) = local_fixture(root.clone(), Vec::new());
+            local.state_dir = Some(root.clone());
+            local.store = Some(store);
+            trusted::application(agent, None, None, local, address, site, false)
+        };
+        let settings = |cookie| {
+            request_at_origin(
+                "GET",
+                "/api/settings",
+                serde_json::Value::Null,
+                cookie,
+                &origin,
+            )
+        };
+        let (router, app, code) = start(None).unwrap();
+        let pair = |consent| {
+            request_at_origin(
+                "POST",
+                "/api/pair",
+                serde_json::json!({"code":code,"trust":consent}),
+                None,
+                &origin,
+            )
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(settings(None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router.clone().oneshot(pair(false)).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = router.clone().oneshot(pair(true)).await.unwrap();
+        let header = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            header.starts_with("__Host-")
+                && header.contains("; Secure")
+                && header.contains("; HttpOnly")
+        );
+        let cookie = Some(header.split(';').next().unwrap());
+        assert_eq!(
+            router.oneshot(pair(true)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        drop(app);
+
+        assert!(matches!(
+            start(Some("https://localhost:8787")),
+            Err(Error::Denied(_))
+        ));
+        let (router, app, _) = start(None).unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(settings(cookie))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let post =
+            |path: &str| request_at_origin("POST", path, serde_json::json!({}), cookie, &origin);
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(post("/api/browser/invite"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let issue = request_at_origin(
+            "POST",
+            "/api/browser/invite",
+            serde_json::json!({"trust":true}),
+            cookie,
+            &origin,
+        );
+        let invitation = router.clone().oneshot(issue).await.unwrap();
+        let body = to_bytes(invitation.into_body(), 8192).await.unwrap();
+        let invitation: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let redeem = || {
+            request_at_origin(
+                "POST",
+                "/api/pair",
+                serde_json::json!({
+                    "code":invitation["code"], "trust":true, "name":"Tablet"
+                }),
+                None,
+                &origin,
+            )
+        };
+        let second = router.clone().oneshot(redeem()).await.unwrap();
+        let second = second.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            router.clone().oneshot(redeem()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // The second profile sees the same roster from its own perspective.
+        let path = "/api/browser/devices";
+        let list = request_at_origin("GET", path, serde_json::Value::Null, Some(&second), &origin);
+        let response = router.clone().oneshot(list).await.unwrap();
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        let roster: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let devices = roster["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0]["current"], false);
+        assert_eq!(devices[1]["name"], "Tablet");
+        assert_eq!(devices[1]["current"], true);
+        assert!(devices
+            .iter()
+            .all(|device| device.get("cookie_hash").is_none()));
+        let revoke = request_at_origin(
+            "POST",
+            path,
+            serde_json::json!({"action":"revoke", "id":devices[0]["id"]}),
+            Some(&second),
+            &origin,
+        );
+        assert_eq!(
+            router.oneshot(revoke).await.unwrap().status(),
+            StatusCode::OK
+        );
+        drop(app);
+        let (router, app, _) = start(None).unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(settings(cookie))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(settings(Some(&second)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let logout = request_at_origin(
+            "POST",
+            "/api/logout",
+            serde_json::json!({}),
+            Some(&second),
+            &origin,
+        );
+        assert_eq!(
+            router.oneshot(logout).await.unwrap().status(),
+            StatusCode::OK
+        );
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn request(method: &str, path: &str, body: serde_json::Value, cookie: Option<&str>) -> Request {
@@ -4912,7 +5436,8 @@ mod tests {
     ) -> Request {
         let authority = origin
             .strip_prefix("http://")
-            .expect("test browser origin must be http");
+            .or_else(|| origin.strip_prefix("https://"))
+            .expect("expected browser origin");
         let mut b = Request::builder()
             .method(method)
             .uri(path)
@@ -5045,7 +5570,7 @@ mod tests {
             agents: false,
             expires_at: 123456789,
         };
-        let (router, _, root) = local_app_with_targets(vec![descriptor.clone()]);
+        let (router, _, root) = local_app_at(HOST.parse().unwrap(), vec![descriptor.clone()]);
         let response = router
             .oneshot(request(
                 "GET",
@@ -5087,7 +5612,7 @@ mod tests {
             agents: false,
             expires_at: 123456789,
         };
-        let (router, _, root) = local_app_with_targets(vec![descriptor.clone()]);
+        let (router, _, root) = local_app_at(HOST.parse().unwrap(), vec![descriptor.clone()]);
 
         let response = router
             .clone()
@@ -5160,6 +5685,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn local_settings_key_is_write_only_and_cannot_follow_a_moved_profile() {
+        let (_, app, root) = local_app();
+        let mut settings = local_settings_guard(&app).unwrap();
+        let mut body = serde_json::json!({
+            "name":"desk", "kind":"openai", "base_url":"https://example.invalid/v1",
+            "auth":"key", "api_key":"fixture-not-a-key", "default_model":"fixture"
+        });
+        let draft = |s: &LocalSettingsState, body: &serde_json::Value| {
+            connection_draft(s, serde_json::from_value(body.clone()).unwrap(), false)
+        };
+        let initial = draft(&settings, &body).unwrap();
+        settings.file_config = initial.next;
+        settings.profiles = settings.file_config.connections();
+        let projection = serde_json::to_string(&settings_projection(&settings)).unwrap();
+        assert!(!projection.contains("fixture-not-a-key") && !projection.contains("api_key_id"));
+        body["api_key_env"] = "UNRELATED".into();
+        assert!(draft(&settings, &body).is_err());
+        body["api_key_env"] = serde_json::Value::Null;
+        body["api_key"] = serde_json::Value::Null;
+        body["auth"] = "keep".into();
+        let kept = draft(&settings, &body).unwrap();
+        assert_eq!(kept.profile.api_key_id, initial.profile.api_key_id);
+        body["base_url"] = "https://other.invalid/v1".into();
+        assert!(draft(&settings, &body).is_err());
+        drop(settings);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -5276,7 +5830,15 @@ mod tests {
 
     #[tokio::test]
     async fn local_settings_ui_round_trips_shared_tui_preferences() {
-        let (router, _, root) = local_app();
+        let (router, app, root) = local_app();
+        let shell = root.join("native-shell").display().to_string();
+        {
+            let mut settings = local_settings_guard(&app).unwrap();
+            let mut next = settings.file_config.clone();
+            next.ui.terminal_shell = Some(shell.clone());
+            next.ui.terminal.startup = config::ShellStartup::Login;
+            publish_local_file_config(&mut settings, next).unwrap();
+        }
         let response = router
             .clone()
             .oneshot(request(
@@ -5307,6 +5869,8 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(value["ui"].get("terminal_shell").is_none());
+        assert!(value["ui"].get("terminal").is_none());
         assert_eq!(value["ui"]["tui_mode"], "fullscreen");
         assert_eq!(value["ui"]["theme"], "dark");
         assert_eq!(value["ui"]["editor_padding_x"], 0);
@@ -5328,6 +5892,8 @@ mod tests {
         );
 
         let loaded = config::load(Some(&root.join("config.toml"))).unwrap();
+        assert_eq!(loaded.ui.terminal_shell, Some(shell));
+        assert_eq!(loaded.ui.terminal.startup, config::ShellStartup::Login);
         assert_eq!(loaded.ui.tui_mode, config::TuiMode::Fullscreen);
         assert_eq!(loaded.ui.theme, config::ThemeMode::Dark);
         assert_eq!(loaded.ui.autocomplete_max_visible, 7);
@@ -5373,6 +5939,22 @@ mod tests {
     async fn paired_browser_cannot_mutate_local_settings() {
         let (router, _, _) = app();
         let cookie = paired(&router).await;
+        for path in ["/api/settings/profile", "/api/settings/catalog"] {
+            let denied = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    path,
+                    serde_json::json!({
+                        "name":"test", "kind":"ollama", "base_url":"http://127.0.0.1:9",
+                        "auth":"key", "api_key":"fixture-not-a-key"
+                    }),
+                    Some(&cookie),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
         let response = router
             .oneshot(request(
                 "GET",
@@ -5389,19 +5971,29 @@ mod tests {
     fn browser_origin_accepts_only_exact_loopback_http_origins() {
         let address: SocketAddr = HOST.parse().unwrap();
         let default = resolve_browser_origin(address, None).unwrap();
-        assert_eq!(default.authority, HOST);
-        assert_eq!(default.origin, format!("http://{HOST}"));
+        assert_eq!(default.primary.authority, HOST);
 
-        let forwarded = resolve_browser_origin(address, Some("http://127.0.0.1:18787")).unwrap();
-        assert_eq!(forwarded.authority, "127.0.0.1:18787");
-        assert_eq!(forwarded.origin, "http://127.0.0.1:18787");
-        assert_ne!(forwarded.cookie_name, default.cookie_name);
+        let forwarded =
+            resolve_browser_origin(address, Some("http://127.0.0.1:18787".into())).unwrap();
+        assert_eq!(forwarded.primary.authority, "127.0.0.1:18787");
+        assert_ne!(forwarded.primary.cookie_name, default.primary.cookie_name);
 
-        let localhost = resolve_browser_origin(address, Some("http://LOCALHOST:18787/")).unwrap();
-        assert_eq!(localhost.authority, "localhost:18787");
-        assert_eq!(localhost.origin, "http://localhost:18787");
+        let localhost =
+            resolve_browser_origin(address, Some("http://LOCALHOST:18787/".into())).unwrap();
+        assert_eq!(localhost.primary.authority, "localhost:18787");
 
+        assert_eq!(
+            resolve_browser_origin("[::]:80".parse().unwrap(), None)
+                .unwrap()
+                .primary
+                .authority,
+            "[::1]"
+        );
         for value in [
+            "http://127.0.0.1:99999",
+            "http://*.example:0",
+            "http://0.0.0.0:0",
+            "http://127.0.0.1:18787/#fragment",
             "https://127.0.0.1:18787",
             "http://192.168.1.10:18787",
             "http://user@127.0.0.1:18787",
@@ -5409,8 +6001,180 @@ mod tests {
             "http://127.0.0.1:18787/?query=1",
         ] {
             assert!(
-                resolve_browser_origin(address, Some(value)).is_err(),
+                resolve_browser_origin(address, ["auto".into(), value.into()]).is_err(),
                 "{value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wildcard_uses_the_accepted_destination_and_selected_access_mode() {
+        let listen = "0.0.0.0:49152".parse().unwrap();
+        let policy = BrowserOrigins::automatic(
+            listen,
+            Some("Dev-Box"),
+            "192.0.2.12 dev-box.example.ts.net dev.lan # ignore.example\n192.0.2.13 other.lan",
+        );
+        let (router, _, _) = paired_app_at(listen, Some(policy));
+        let destination = "192.0.2.12:49152";
+        let origin = format!("http://{destination}");
+        let session = |origin: &str| {
+            let mut req =
+                request_at_origin("GET", "/api/session", serde_json::Value::Null, None, origin);
+            req.extensions_mut().insert(ConnectInfo(WebDestination::new(
+                destination.parse().unwrap(),
+            )));
+            req
+        };
+        for name in [
+            &origin,
+            "http://dev-box:49152",
+            "http://dev-box.example.ts.net:49152",
+            "http://dev.lan:49152",
+        ] {
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(session(name))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED,
+                "{name}"
+            );
+        }
+        for name in [
+            "127.0.0.1:49152",
+            "localhost:49152",
+            "other.lan:49152",
+            "ignore.example:49152",
+            "dev-box:49153",
+        ] {
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(session(&format!("http://{name}")))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "{name}"
+            );
+        }
+        let mut local = session("http://localhost:49152");
+        local
+            .extensions_mut()
+            .insert(ConnectInfo(WebDestination::new(
+                "127.0.0.1:49152".parse().unwrap(),
+            )));
+        assert_eq!(
+            router.oneshot(local).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let (pinned, _, _) = paired_app_at(
+            listen,
+            Some(resolve_browser_origin(listen, Some("http://Lab.Example:0".into())).unwrap()),
+        );
+        let req = session("http://lab.example:49152");
+        assert_eq!(
+            pinned.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            pinned.oneshot(session(&origin)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let (local, _, root) = local_app_at(listen, Vec::new());
+        assert_eq!(
+            local
+                .clone()
+                .oneshot(session(&origin))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            local
+                .oneshot(session("http://localhost:49152"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_origin_aliases_do_not_share_origins_or_pairing_cookies() {
+        let address = "192.0.2.12:49152".parse().unwrap();
+        const FIRST: &str = "http://dev.lan:49152";
+        const SECOND: &str = "http://dev.example.ts.net:49152";
+        let aliases = ["http://dev.lan:0", SECOND];
+        let policy = resolve_browser_origin(address, aliases.map(String::from)).unwrap();
+        let (router, _, _) = paired_app_at(address, Some(policy));
+        let session = |origin: &str, cookie: Option<&str>| {
+            request_at_origin(
+                "GET",
+                "/api/session",
+                serde_json::Value::Null,
+                cookie,
+                origin,
+            )
+        };
+        let send = |req| router.clone().oneshot(req);
+        let numeric = "http://192.0.2.12:49152";
+        assert_eq!(
+            send(session(numeric, None)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(session(SECOND, None)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let pairing = || {
+            request_at_origin(
+                "POST",
+                "/api/pair",
+                serde_json::json!({"code": CODE}),
+                None,
+                FIRST,
+            )
+        };
+        let mut mixed = pairing();
+        mixed
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_static(SECOND));
+        assert_eq!(send(mixed).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let response = send(pairing()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        assert_eq!(
+            send(session(FIRST, Some(cookie))).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(session(SECOND, Some(cookie))).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let policy = resolve_browser_origin(address, ["auto", SECOND].map(String::from)).unwrap();
+        let (auto, _, _) = paired_app_at(address, Some(policy));
+        for origin in [numeric, SECOND] {
+            assert_eq!(
+                auto.clone()
+                    .oneshot(session(origin, None))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
             );
         }
     }
@@ -5419,8 +6183,7 @@ mod tests {
     async fn explicit_browser_origin_supports_different_ssh_forward_port() {
         const FORWARDED: &str = "http://127.0.0.1:18787";
         let (router, state, _) = app_with_browser_origin(Some(FORWARDED));
-        assert_eq!(state.0.authority, "127.0.0.1:18787");
-        assert_eq!(state.0.origin, FORWARDED);
+        assert_eq!(state.0.browser.primary.authority, "127.0.0.1:18787");
 
         let response = router
             .clone()
@@ -5460,7 +6223,7 @@ mod tests {
         assert!(response.headers()[header::SET_COOKIE]
             .to_str()
             .unwrap()
-            .starts_with(&format!("{}=", state.0.cookie_name)));
+            .starts_with(&format!("{}=", state.0.browser.primary.cookie_name)));
     }
 
     #[tokio::test]
@@ -5754,12 +6517,22 @@ mod tests {
         assert_eq!(c.load(Ordering::SeqCst), 0);
     }
     #[test]
-    fn refuses_nonloopback_configuration() {
+    fn local_web_requires_owner_settings() {
         let calls = Arc::new(AtomicUsize::new(0));
         let a = Agent::builder(Arc::new(Echo(calls)), AgentOptions::new("p", "m"))
             .build()
             .unwrap();
-        assert!(application(a, "0.0.0.0:8787".parse().unwrap(), CODE).is_err());
+        let address = "0.0.0.0:8787".parse().unwrap();
+        let scope = ApplicationScope {
+            workspace_options: None,
+            browser: resolve_browser_origin(address, None).unwrap(),
+            pairing_code: CODE.to_owned(),
+            local_owner_uid: None,
+            owned_sessions_only: false,
+            authority: Authority::LocalWeb,
+            local_settings: None,
+        };
+        assert!(application_scoped(a, None, scope).is_err());
     }
     #[tokio::test]
     async fn forged_principal_and_credentials_are_not_prompt_fields() {
@@ -6420,6 +7193,20 @@ mod tests {
             std::fs::write(p.join("sample.rs"), "<script>not HTML</script>\n").unwrap();
             Self(p)
         }
+        fn options(&self) -> WorkspaceOptions {
+            WorkspaceOptions {
+                root: self.0.clone(),
+                git: std::env::var_os("AW_GIT")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
+                bash: std::path::PathBuf::from("/bin/bash"),
+                actor: "not-a-browser-supplied-actor".into(),
+                allow_terminals: false,
+                sites: vec![
+                    aw_surfaces::Site::new("docs", "Docs", "https://docs.example.test/").unwrap(),
+                ],
+            }
+        }
     }
     #[cfg(feature = "surfaces")]
     impl Drop for SurfaceFixture {
@@ -6437,18 +7224,7 @@ mod tests {
         )
         .build()
         .unwrap();
-        let options = WorkspaceOptions {
-            root: root.0.clone(),
-            git: std::env::var_os("AW_GIT")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
-            bash: std::path::PathBuf::from("/bin/bash"),
-            actor: "not-a-browser-supplied-actor".into(),
-            allow_terminals: false,
-            sites: vec![
-                aw_surfaces::Site::new("docs", "Docs", "https://docs.example.test/").unwrap(),
-            ],
-        };
+        let options = root.options();
         let (r, s) =
             application_with_workspace(agent, None, Some(options), HOST.parse().unwrap(), CODE)
                 .unwrap();
@@ -6463,9 +7239,17 @@ mod tests {
             cookie: &str,
             body: serde_json::Value,
         ) -> (StatusCode, serde_json::Value) {
+            workspace_post(router, cookie, "/api/workspace/action", body).await
+        }
+        async fn workspace_post(
+            router: &Router,
+            cookie: &str,
+            path: &str,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
             let response = router
                 .clone()
-                .oneshot(request("POST", "/api/workspace/action", body, Some(cookie)))
+                .oneshot(request("POST", path, body, Some(cookie)))
                 .await
                 .unwrap();
             let status = response.status();
@@ -6521,9 +7305,19 @@ mod tests {
             let (status, catalog) = capabilities(&router, &cookie).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(catalog["instance"], before["instance"]);
+            assert!(catalog["draft_scope"].is_null());
             let caps = &catalog["capabilities"];
             let scope = caps["view_root"]["id"].as_str().unwrap();
             assert_ne!(scope, "root");
+            assert_eq!(catalog["git_snapshots"], false);
+            let head = serde_json::json!({"source_id":caps["source_id"],"scope_id":scope,
+                "request":{"op":"snapshot_head"}});
+            assert_eq!(
+                workspace_post(&router, &cookie, "/api/workspace/git-snapshot", head)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
             let _held_agent = state.0.session.agent.lock().await;
             let (status, file) = reply(
                 &router,
@@ -6587,6 +7381,7 @@ mod tests {
                 serde_json::json!({"op":"file","path":"sample.rs","root":"/other"}),
                 serde_json::json!({"op":"terminal_start","request_id":"x","confirmed":true,"rows":24,"cols":80}),
                 serde_json::json!({"op":"git_list","mode":"changes","context":"root"}),
+                serde_json::json!({"op":"snapshot_head"}),
             ] {
                 assert_eq!(
                     reply(&router, &cookie, view(caps, scope, request)).await.0,
@@ -6598,6 +7393,121 @@ mod tests {
                 before
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        fn file_owner() -> (Router, AppState, Arc<AtomicUsize>, SurfaceFixture) {
+            let root = SurfaceFixture::new();
+            let (_, local) = local_fixture(root.0.clone(), Vec::new());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let agent = Agent::builder(
+                Arc::new(Echo(calls.clone())),
+                AgentOptions::new("fixture", "test-model"),
+            )
+            .build()
+            .unwrap();
+            let (router, state) = application_scoped(
+                agent,
+                None,
+                ApplicationScope {
+                    workspace_options: Some(root.options()),
+                    browser: resolve_browser_origin(HOST.parse().unwrap(), None).unwrap(),
+                    pairing_code: CODE.to_owned(),
+                    local_owner_uid: None,
+                    owned_sessions_only: false,
+                    authority: Authority::LocalWeb,
+                    local_settings: Some(local),
+                },
+            )
+            .unwrap();
+            (router, state, calls, root)
+        }
+
+        #[tokio::test]
+        async fn file_question_checks_the_whole_version_and_the_reviewed_bytes() {
+            let (router, state, calls, root) = file_owner();
+            let (_, catalog) = capabilities(&router, "").await;
+            let caps = &catalog["capabilities"];
+            let scope = catalog["draft_scope"].as_str().unwrap();
+            let path = root.0.join("sample.rs");
+            let text = "abc雪\r\nother";
+            std::fs::write(&path, text).unwrap();
+            let (_, file) = reply(
+                &router,
+                "",
+                view(
+                    caps,
+                    scope,
+                    serde_json::json!({"op":"file","path":"sample.rs"}),
+                ),
+            )
+            .await;
+            let identity = lock(&state.0.session.state)
+                .snapshot
+                .identity
+                .clone()
+                .unwrap();
+            let submit = |prompt: &str| {
+                router.clone().oneshot(request(
+                    "POST",
+                    "/api/prompts",
+                    serde_json::json!({
+                        "request_id":"question", "expected_revision":0, "prompt":prompt,
+                        "account_id":identity.account_id, "model":identity.model,
+                        "reviewed_file":{"source_id":caps["source_id"], "scope_id":scope,
+                            "path":"sample.rs", "sha256":file["result"]["file_sha256"],
+                            "start":3, "end":6}
+                    }),
+                    None,
+                ))
+            };
+            assert_eq!(
+                submit("Explain\nabc").await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+            std::fs::write(&path, "abc雪\r\nchanged elsewhere").unwrap();
+            assert_eq!(
+                submit("Explain\n雪").await.unwrap().status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                submit("Explain\n雪").await.unwrap().status(),
+                StatusCode::ACCEPTED
+            );
+        }
+
+        #[tokio::test]
+        async fn start_here_checks_the_original_directory_before_admission() {
+            let (router, state, calls, root) = file_owner();
+            let (_, catalog) = capabilities(&router, "").await;
+            let scope = catalog["draft_scope"].as_str().unwrap();
+            assert_eq!(scope, catalog["capabilities"]["view_root"]["id"]);
+            let submit = |expected| {
+                router.clone().oneshot(request(
+                    "POST",
+                    "/api/prompts",
+                    serde_json::json!({"request_id":"here","expected_revision":0,
+                        "prompt":"hello","expected_draft_scope":expected}),
+                    None,
+                ))
+            };
+            assert_eq!(submit("root").await.unwrap().status(), StatusCode::CONFLICT);
+            local_settings_guard(&state).unwrap().tools.root = std::env::temp_dir();
+            assert!(capabilities(&router, "").await.1["draft_scope"].is_null());
+            assert_eq!(submit(scope).await.unwrap().status(), StatusCode::CONFLICT);
+            local_settings_guard(&state).unwrap().tools.root = root.0.clone();
+
+            let retired = SurfaceFixture(root.0.with_extension("retired"));
+            std::fs::rename(&root.0, &retired.0).unwrap();
+            std::fs::create_dir(&root.0).unwrap();
+            assert_eq!(submit(scope).await.unwrap().status(), StatusCode::CONFLICT);
+            assert!(capabilities(&router, "").await.1["draft_scope"].is_null());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(lock(&state.0.session.state).snapshot.revision, 0);
+            std::fs::remove_dir(&root.0).unwrap();
+            std::fs::rename(&retired.0, &root.0).unwrap();
+            assert_eq!(submit(scope).await.unwrap().status(), StatusCode::ACCEPTED);
         }
 
         #[tokio::test]
@@ -6697,6 +7607,182 @@ mod tests {
             let (status, catalog) = capabilities(&router, &cookie).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert!(catalog.get("capabilities").is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn owner_snapshot_reads_only_the_committed_file_in_the_selected_scope() {
+            let (router, _, calls, root) = file_owner();
+            git(&root.0, &["init", "-b", "main"]);
+            git(&root.0, &["config", "user.name", "Fixture"]);
+            git(&root.0, &["config", "user.email", "f@example.invalid"]);
+            git(&root.0, &["add", "sample.rs"]);
+            git(&root.0, &["commit", "-m", "base"]);
+            let base = git(&root.0, &["rev-parse", "HEAD"]);
+            std::fs::write(root.0.join("sample.rs"), "second").unwrap();
+            git(
+                &root.0,
+                &[
+                    "commit",
+                    "--author=Writer <writer@example.invalid>",
+                    "--date=1700000000 -0330",
+                    "-am",
+                    "second",
+                    "-m",
+                    "Body <tag>",
+                ],
+            );
+            std::fs::write(root.0.join("sample.rs"), "uncommitted").unwrap();
+            let (_, catalog) = capabilities(&router, "").await;
+            assert_eq!(catalog["git_snapshots"], true);
+            let caps = &catalog["capabilities"];
+            let scope = caps["view_root"]["id"].as_str().unwrap();
+            let read = |scope: &str, request: serde_json::Value| {
+                let body = serde_json::json!({"source_id":caps["source_id"],"scope_id":scope,"request":request});
+                workspace_post(&router, "", "/api/workspace/git-snapshot", body)
+            };
+            let (status, opened) = read(scope, serde_json::json!({"op":"snapshot_head"})).await;
+            assert_eq!(status, StatusCode::OK);
+            let pin = &opened["result"];
+            assert_eq!(pin["commit"], git(&root.0, &["rev-parse", "HEAD"]));
+            let file = serde_json::json!({"op":"snapshot_blob","snapshot_id":pin["snapshot_id"],"path":"sample.rs"});
+            assert_eq!(read("root", file.clone()).await.0, StatusCode::FORBIDDEN);
+            let (status, blob) = read(scope, file).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(blob["result"]["text"], "second");
+            assert_eq!(blob["result"]["commit"], pin["commit"]);
+            let compare = |commit: &str| {
+                serde_json::json!({"op":"snapshot_commit_blob",
+                "snapshot_id":pin["snapshot_id"],"path":"sample.rs","commit":commit})
+            };
+            let (status, previous) = read(scope, compare(&base)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(previous["result"]["snapshot_id"], pin["snapshot_id"]);
+            assert_eq!(previous["result"]["text"], "<script>not HTML</script>\n");
+            assert_eq!(previous["result"]["commit"], base);
+            git(&root.0, &["commit", "-am", "later"]);
+            let later = git(&root.0, &["rev-parse", "HEAD"]);
+            assert_eq!(read(scope, compare(&later)).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(read(scope, compare(&base)).await.1, previous);
+            std::fs::write(root.0.join("not-committed.rs"), "local").unwrap();
+            let find = |query: &str| {
+                serde_json::json!({"op":"snapshot_file_search",
+                "snapshot_id":pin["snapshot_id"],"query":query,"page":0})
+            };
+            assert_eq!(read("root", find(".rs")).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(read(scope, find("")).await.0, StatusCode::BAD_REQUEST);
+            let (status, found) = read(scope, find(".RS")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                found["result"],
+                serde_json::json!({"kind":"file_search",
+                "snapshot_id":pin["snapshot_id"],"commit":pin["commit"],"query":".RS",
+                "page":0,"paths":["sample.rs"],"more":false,"incomplete":false})
+            );
+            let commits = serde_json::json!({"op":"snapshot_commits","snapshot_id":pin["snapshot_id"],"page":0});
+            assert_eq!(read("root", commits.clone()).await.0, StatusCode::FORBIDDEN);
+            let (status, page) = read(scope, commits).await;
+            assert_eq!(status, StatusCode::OK);
+            let log = &page["result"];
+            assert_eq!(log["commit"], pin["commit"]);
+            assert_eq!(log["entries"].as_array().unwrap().len(), 2);
+            assert_eq!(log["entries"][0]["commit"], pin["commit"]);
+            assert_eq!(log["entries"][1]["commit"], base);
+            assert_eq!(log["more"], false);
+            let search = |query: &str| {
+                serde_json::json!({"op":"snapshot_commits",
+                "snapshot_id":pin["snapshot_id"],"page":0,"query":query})
+            };
+            assert_eq!(read("root", search("base")).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(read(scope, search("a\nb")).await.0, StatusCode::BAD_REQUEST);
+            let (_, found) = read(scope, search("BASE")).await;
+            assert_eq!(found["result"]["query"], "BASE");
+            assert_eq!(found["result"]["commit"], pin["commit"]);
+            assert_eq!(
+                found["result"]["entries"],
+                serde_json::json!([log["entries"][1]])
+            );
+            let (_, by_id) = read(scope, search(&base)).await;
+            assert_eq!(by_id["result"]["entries"], found["result"]["entries"]);
+            let (_, absent) = read(scope, search(&later)).await;
+            assert_eq!(absent["result"]["entries"], serde_json::json!([]));
+            let history = serde_json::json!({"op":"snapshot_history","snapshot_id":pin["snapshot_id"],"path":"sample.rs","page":0});
+            assert_eq!(read("root", history.clone()).await.0, StatusCode::FORBIDDEN);
+            let (status, rows) = read(scope, history).await;
+            assert_eq!(status, StatusCode::OK);
+            let history = &rows["result"];
+            assert_eq!(history["commit"], pin["commit"]);
+            assert_eq!(history["entries"][0]["commit"], pin["commit"]);
+            assert_eq!(history["entries"][1]["commit"], base);
+            assert_eq!(history["more"], false);
+            let overview = |commit: &str| {
+                serde_json::json!({"op":"snapshot_overview","snapshot_id":pin["snapshot_id"],
+                    "page":0,"commit":commit})
+            };
+            let query = overview(pin["commit"].as_str().unwrap());
+            assert_eq!(read("root", query.clone()).await.0, StatusCode::FORBIDDEN);
+            assert_eq!(read(scope, overview(&later)).await.0, StatusCode::FORBIDDEN);
+            let (status, listed) = read(scope, query).await;
+            assert_eq!(status, StatusCode::OK);
+            let files = &listed["result"];
+            assert_eq!(files["parent"], base);
+            assert_eq!(files["commit"], pin["commit"]);
+            assert_eq!(
+                files["details"]["author"],
+                serde_json::json!({
+                    "name":"Writer", "email":"writer@example.invalid", "timestamp":1700000000, "offset":"-0330"
+                })
+            );
+            assert_eq!(files["details"]["committer"]["name"], "Fixture");
+            assert_eq!(files["details"]["message"], "second\n\nBody <tag>\n");
+            assert_eq!(
+                files["entries"],
+                serde_json::json!([{"path":"sample.rs","status":"M"}])
+            );
+            let change = |commit: &str| {
+                serde_json::json!({"op":"snapshot_change","snapshot_id":pin["snapshot_id"],
+                    "path":"sample.rs","commit":commit})
+            };
+            let selected = change(pin["commit"].as_str().unwrap());
+            assert_eq!(
+                read("root", selected.clone()).await.0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(read(scope, change(&later)).await.0, StatusCode::FORBIDDEN);
+            let (status, response) = read(scope, selected).await;
+            assert_eq!(status, StatusCode::OK);
+            let diff = &response["result"];
+            assert_eq!(diff["parent"], base);
+            assert_eq!(diff["commit"], pin["commit"]);
+            assert_eq!(diff["before"]["text"], previous["result"]["text"]);
+            assert_eq!(diff["after"]["text"], "second");
+            // The new tip cannot be used through the old pin, but a second
+            // authorized handle in this scope can supply it independently.
+            let (_, newest) = read(scope, serde_json::json!({"op":"snapshot_head"})).await;
+            let mut pair = overview(&base);
+            pair["base"] = serde_json::json!({"snapshot_id":pin["snapshot_id"],"commit":later});
+            assert_eq!(read(scope, pair.clone()).await.0, StatusCode::FORBIDDEN);
+            pair["base"]["snapshot_id"] = newest["result"]["snapshot_id"].clone();
+            let (status, page) = read(scope, pair.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["result"]["base"], pair["base"]);
+            assert!(page["result"].get("parent").is_none());
+            assert!(page["result"].get("details").is_none());
+            assert_eq!(page["result"]["entries"], files["entries"]);
+            let mut invalid = pair.clone();
+            invalid["base"] = serde_json::Value::Null;
+            assert_eq!(read(scope, invalid).await.0, StatusCode::BAD_REQUEST);
+            let mut file = change(&base);
+            file["base"] = pair["base"].clone();
+            let (status, pair_diff) = read(scope, file.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(pair_diff["result"]["before"]["text"], "uncommitted");
+            assert_eq!(pair_diff["result"]["after"], diff["before"]);
+            file["base"]["commit"] = serde_json::json!(base);
+            assert_eq!(read(scope, file).await.0, StatusCode::BAD_REQUEST);
+            let (_, root) = read(scope, change(&base)).await;
+            assert_eq!(root["result"]["before"], serde_json::Value::Null);
+            assert_eq!(root["result"]["after"], diff["before"]);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
 
@@ -7175,11 +8261,12 @@ mod tests {
         assert!(app.contains("Status rows"));
         assert!(app.contains("status_lines"));
         assert!(app.contains("Save presentation"));
-        assert!(app.contains("TPS / performance"));
-        assert!(styles.contains("--sidebar-width: 292px"));
-        assert!(app.contains(r#"localStorage.getItem("aw.sidebar.width")) || 292"#));
+        assert!(app.contains("uiDraft().show_performance"));
+        assert!(styles.contains("--sidebar-width: 260px"));
+        assert!(app.contains(r#"localStorage.getItem("aw.sidebar.width")) || 260"#));
         assert!(styles.contains("--green: #72bd8c"));
-        assert!(styles.contains(".command-bar"));
+        assert!(styles.contains(".workspace-chrome"));
+        assert!(styles.contains(".command-palette"));
         assert!(styles.contains(".document-tabs"));
         assert!(styles.contains(".sidebar-resizer"));
         assert!(styles.contains(".navigator-search"));

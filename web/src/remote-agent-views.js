@@ -60,13 +60,17 @@ export async function discoverRemoteAgents(descriptor, capabilities, execute, { 
   return Object.freeze({ route, store_id: result.store_id, targets: Object.freeze(targets), expiresAt: expiry });
 }
 
+export function remoteAgentResource(listing, item) {
+  return { store_id: listing.store_id, source_epoch: listing.route.source_id,
+    session_id: item.session_id, branch_id: item.branch_id };
+}
+
 export function remoteAgentReader(listing, descriptor, item, execute, { admitted = () => true, now = Date.now } = {}) {
   if (!listing.targets.includes(item) || listing.route.target_id !== descriptor.id || now() >= listing.expiresAt) {
     throw denied("Remote Agent selection expired; refresh explicitly.");
   }
   const route = listing.route;
-  const target = Object.freeze({ store_id: listing.store_id, source_epoch: route.source_id,
-    session_id: item.session_id, branch_id: item.branch_id });
+  const target = Object.freeze(remoteAgentResource(listing, item));
   const read = async (exact, { signal } = {}) => {
     const expires_in_ms = remaining(descriptor, now);
     if (!admitted() || Object.keys(target).some(key => exact[key] !== target[key])) throw denied("Exact remote Agent target unavailable.");

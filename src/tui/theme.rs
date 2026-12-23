@@ -117,7 +117,7 @@ impl Palette {
     }
 
     pub fn menu_usage_style(self) -> Style {
-        self.text_style()
+        Style::default().fg(self.code)
     }
 
     pub fn menu_description_style(self) -> Style {
@@ -506,14 +506,18 @@ impl Palette {
     }
 }
 
+pub(super) fn color_disabled() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var("TERM").is_ok_and(|value| value == "dumb")
+}
+
 /// Apply only already parsed/validated semantic accent metadata. A project
 /// palette cannot inject terminal commands or modify status/color authority.
 pub fn palette_for(ui: &aw::config::UiConfig) -> Palette {
     if ui.theme == ThemeMode::System
         && ui.theme_accent.is_none()
         && std::io::stdout().is_terminal()
-        && (std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
-            || std::env::var("TERM").is_ok_and(|value| value == "dumb"))
+        && color_disabled()
     {
         return Palette::default();
     }

@@ -1,6 +1,8 @@
 mod cli_taxonomy;
 mod compaction_cli;
+mod completions;
 mod config_persistence;
+mod connections;
 mod extension_cli;
 mod mcp_cli;
 mod model_cli;
@@ -30,6 +32,16 @@ impl From<TuiModeArg> for aw::config::TuiMode {
     }
 }
 
+fn cli_styles() -> clap::builder::Styles {
+    use clap::builder::styling::AnsiColor;
+    let heading = AnsiColor::Green.on_default().bold();
+    clap::builder::Styles::styled()
+        .header(heading)
+        .usage(heading)
+        .literal(AnsiColor::Cyan.on_default().bold())
+        .placeholder(AnsiColor::Magenta.on_default())
+}
+
 fn sync_agent_presenter(
     presenter: &mut Option<tui::inline::AgentPresenter>,
     screen: &mut tui::terminal_session::AppScreen,
@@ -43,7 +55,7 @@ fn sync_agent_presenter(
     let fullscreen = mode == aw::config::TuiMode::Fullscreen;
     screen.fullscreen(fullscreen)?;
     feedback.set_fullscreen(fullscreen);
-    let notice = feedback.present(ui.theme)?;
+    let notice = feedback.present(ui)?;
     if presenter.is_none() {
         *presenter = Some(tui::inline::AgentPresenter::enter(mode)?);
         tui::terminal_session::maybe_test_panic_after_terminal_enter();
@@ -62,6 +74,15 @@ const SYSTEM: &str = concat!(
     "write creates or replaces a file; edit takes path and edits:[[old,new,all?],...]. ",
     "Failures/cancellation do not undo effects."
 );
+
+// Preserve explicit pins (including invalid ones) for the tool preflight.
+// Only unconfigured callers may fall back to known system locations.
+fn host_bash(configured: Option<&std::path::Path>) -> Option<&std::path::Path> {
+    let pin = configured.or(option_env!("AW_DEFAULT_BASH").map(std::path::Path::new));
+    #[cfg(unix)]
+    let pin = pin.or_else(|| aw_platform::system_bash());
+    pin
+}
 
 #[cfg(feature = "durable")]
 include!("main_full.rs");

@@ -74,9 +74,9 @@ impl HttpProvider {
         credential: Zeroizing<String>,
         idle_timeout: Duration,
     ) -> Result<Self> {
-        if profile.api_key_env.is_some() {
+        if profile.api_key_env.is_some() || profile.api_key_id.is_some() {
             return Err(Error::Config(
-                "SecretStore-backed provider profile must not also select api_key_env".into(),
+                "explicit provider credential cannot be combined with a profile key".into(),
             ));
         }
         if credential.trim().is_empty() || credential.contains(['\r', '\n']) {
@@ -119,6 +119,17 @@ impl HttpProvider {
             pinned_env_credential: tokio::sync::OnceCell::new(),
             idle_timeout,
         })
+    }
+
+    async fn selected_key(&self) -> Result<Option<Zeroizing<String>>> {
+        if let Some(name) = &self.profile.api_key_env {
+            return self.selected_env_credential(name).await.map(Some);
+        }
+        self.profile
+            .api_key_id
+            .as_ref()
+            .map(|k| k.resolve(&self.profile))
+            .transpose()
     }
 
     async fn selected_env_credential(&self, name: &str) -> Result<Zeroizing<String>> {
@@ -409,11 +420,8 @@ impl HttpProvider {
         }
         drop(body);
         let request = self.adapter.inference_headers(request, agent, vision)?;
-        let env_key = match &self.profile.api_key_env {
-            Some(name) => Some(self.selected_env_credential(name).await?),
-            None => None,
-        };
-        let key = env_key
+        let selected = self.selected_key().await?;
+        let key = selected
             .as_ref()
             .or(self.credential.as_ref())
             .map(|k| k.as_str());
@@ -428,7 +436,7 @@ impl HttpProvider {
             .meter
             .as_ref()
             .map(|meter| meter.begin(&self.profile, model, turn, key));
-        drop(env_key);
+        drop(selected);
         let response = request.send().await.map_err(crate::transport)?;
         if !response.status().is_success() {
             return Err(Error::http(response.status().as_u16()));

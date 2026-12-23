@@ -1,5 +1,6 @@
-import { createEffect, createMemo, createSignal, ErrorBoundary, lazy, on, Show, Suspense } from "solid-js";
+import { createEffect, createMemo, createSignal, Errored, lazy, Show, Loading } from "solid-js";
 import { api } from "./api.js";
+import { escapeHidden, escapedLines, needsEscapes, quoted } from "./review.js";
 
 const CodeDiff = lazy(() => import("./code-surface.jsx").then(({ CodeDiff }) => ({ default: CodeDiff })));
 
@@ -39,7 +40,7 @@ export function createToolApproval({ snapshot, target, visible, online, expire }
     if (saved?.session_id === session_id && saved.branch_id === branch_id &&
         (!actor || actor.request_id === saved.request_id)) return {...saved, actor: null};
     return null;
-  }, null, {equals: (a, b) => a?.actor === b?.actor && a?.session_id === b?.session_id &&
+  }, {equals: (a, b) => a?.actor === b?.actor && a?.session_id === b?.session_id &&
     a?.branch_id === b?.branch_id && a?.request_id === b?.request_id &&
     a?.call_id === b?.call_id && a?.request_sha256 === b?.request_sha256});
   let version = 0;
@@ -93,7 +94,7 @@ export function createToolApproval({ snapshot, target, visible, online, expire }
     }
   }
 
-  createEffect(on(source, original => {
+  createEffect(source, original => {
     reset();
     if (!original) return;
     if (original.actor) {
@@ -101,7 +102,7 @@ export function createToolApproval({ snapshot, target, visible, online, expire }
       try { sessionStorage.setItem(storageKey, JSON.stringify(saved)); } catch {}
     }
     void inspect();
-  }));
+  });
 
   async function decide(action, proposal) {
     const original = source();
@@ -127,22 +128,6 @@ export function createToolApproval({ snapshot, target, visible, online, expire }
   return {source, receipt, error, busy, clear, inspect, decide};
 }
 
-// JSON preserves exact line endings, trailing spaces and tabs. Escape invisible format controls too.
-const hidden = /[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f]/u;
-function escapeHidden(text) {
-  return text.replace(/[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f]/gu, char =>
-    char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
-}
-
-function quoted(text) {
-  return escapeHidden(JSON.stringify(text));
-}
-
-// Keep line endings visible while preserving the line structure of the comparison.
-function escapedLines(text) {
-  return (text.match(/[^\n]*\n|[^\n]+$/gu) || []).map(quoted).join("\n");
-}
-
 function FileProposal(props) {
   const proposal = props.proposal;
   const base = proposal.review_base;
@@ -151,7 +136,6 @@ function FileProposal(props) {
   const canCompare = typeof before === "string";
   const changed = base?.status === "changed";
   const [comparing, setComparing] = createSignal(canCompare);
-  const needsEscapes = text => hidden.test(text) || /[\0-\x08\x0b-\x1f]/u.test(text);
   const [escaped, setEscaped] = createSignal(needsEscapes(proposal.content) || (canCompare && needsEscapes(before)));
   const documents = createMemo(() => comparing() ? {
     before: escaped() ? escapedLines(before) : before,
@@ -174,8 +158,8 @@ function FileProposal(props) {
     <div class="approval-content-label">
       <Show when={canCompare} fallback={<strong>Proposed contents</strong>}>
         <div class="question-actions" role="group" aria-label="File preview">
-          <button type="button" aria-pressed={comparing()} onClick={() => setComparing(true)}>Changes</button>
-          <button type="button" aria-pressed={!comparing()} onClick={() => setComparing(false)}>Proposed contents</button>
+          <button type="button" aria-pressed={String(comparing())} onClick={() => setComparing(true)}>Changes</button>
+          <button type="button" aria-pressed={String(!comparing())} onClick={() => setComparing(false)}>Proposed contents</button>
         </div>
       </Show>
       <label><input type="checkbox" checked={escaped()} onChange={e => setEscaped(e.currentTarget.checked)} />Show escaped text</label>
@@ -188,11 +172,11 @@ function FileProposal(props) {
       <Show when={before !== proposal.content} fallback={<p>{addition ? "Create empty file" : "Contents are identical"}</p>}>
         <div class="approval-diff">
           <strong>{addition ? "New file" : "Original"} → Proposed</strong>
-          <ErrorBoundary fallback={<p role="status">Diff unavailable. Select Proposed contents to inspect the replacement.</p>}>
-            <Suspense fallback={<p role="status">Loading diff…</p>}>
+          <Errored fallback={<p role="status">Diff unavailable. Select Proposed contents to inspect the replacement.</p>}>
+            <Loading fallback={<p role="status">Loading diff…</p>}>
               <CodeDiff documents={documents()} path={proposal.path} inline />
-            </Suspense>
-          </ErrorBoundary>
+            </Loading>
+          </Errored>
         </div>
       </Show>
     </Show>
@@ -202,7 +186,7 @@ function FileProposal(props) {
 function BashProposal(props) {
   const proposal = props.proposal;
   const {command, ...options} = proposal.arguments;
-  const [escaped, setEscaped] = createSignal(hidden.test(command) || /[\x00-\x1f]|\s$/u.test(command));
+  const [escaped, setEscaped] = createSignal(needsEscapes(command, /[\x00-\x1f]|\s$/u));
   return <>
     <dl>
       <dt>Execution</dt><dd>{proposal.sandboxed ? "Linux sandbox" : "Local Bash with the owner’s OS permissions"}</dd>
@@ -244,7 +228,7 @@ export function ToolApproval(props) {
   const approval = props.approval;
   return <Show when={props.active && approval.source() && (approval.receipt() || approval.error())}>
     <section class="turn-questions" aria-label={approval.receipt()?.tool === "bash" ? "Bash command approval" : "File write approval"}>
-      <div class="turn-question tool-approval">
+      <div class="turn-question tool-approval" tabindex="-1">
         <Show when={approval.receipt()} keyed>{result => <>
           <strong role="status">{statusText(result)}</strong>
           <Show when={result.status === "pending"}><Proposal approval={approval} proposal={result} /></Show>

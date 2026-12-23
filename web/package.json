@@ -14,13 +14,14 @@
     "@shikijs/engine-javascript": "^4.5.0",
     "@shikijs/langs": "^4.5.0",
     "@shikijs/themes": "^4.5.0",
+    "@solidjs/web": "2.0.6",
     "markdown-it": "15.0.2",
-    "solid-js": "1.9.15",
+    "solid-js": "2.0.6",
     "yjs": "13.6.33"
   },
   "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
     "esbuild": "0.28.2",
-    "vite": "8.3.2",
-    "vite-plugin-solid": "2.11.14"
+    "vite": "8.4.5"
   }
 }

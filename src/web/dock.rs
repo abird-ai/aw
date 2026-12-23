@@ -258,7 +258,7 @@ async fn reauthorize_view(app: &AppState, ticket: &Ticket) -> ApiResult<()> {
 }
 
 pub(super) async fn register(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Empty>, JsonRejection>,
 ) -> ApiResult<Response> {
     let _ = body(payload)?;
@@ -310,7 +310,7 @@ struct PrepareOrigin {
     presentation: Option<Presentation>,
 }
 pub(super) async fn prepare(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Prepare>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -330,7 +330,7 @@ pub(super) async fn prepare(
     .await
 }
 pub(super) async fn prepare_review(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<PrepareReview>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -460,7 +460,7 @@ fn retrieve(app: &AppState, request: &Envelope, origin: bool) -> ApiResult<Ticke
 }
 
 pub(super) async fn inspect(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -489,7 +489,7 @@ pub(super) async fn inspect(
 }
 
 pub(super) async fn accept(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -524,7 +524,7 @@ pub(super) async fn accept(
 /// hiding its failure for 90 seconds. It cannot revoke an already Accepted
 /// receiver; the source remains authoritative for final Release/Cancel.
 pub(super) async fn decline(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -555,7 +555,7 @@ pub(super) async fn decline(
 /// authenticated request. Old accept replies and mere registration cannot
 /// authorize origin closure; this is intentionally non-durable.
 pub(super) async fn confirm(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -601,7 +601,7 @@ pub(super) async fn confirm(
 /// confirmation challenge. The server verifies exact ticket, source, owner
 /// epoch, authenticated browser, and live window on every observation.
 pub(super) async fn heartbeat(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: Request,
 ) -> ApiResult<Response> {
     use axum::extract::FromRequest;
@@ -636,7 +636,7 @@ pub(super) async fn heartbeat(
 /// Old proofs cannot revive a retired window, and retiring one receiver never
 /// retires a different Session/source/recipient.
 pub(super) async fn retire(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -671,7 +671,7 @@ pub(super) async fn retire(
 }
 
 pub(super) async fn status(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -707,7 +707,7 @@ pub(super) async fn status(
 }
 
 pub(super) async fn release(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
@@ -765,7 +765,7 @@ pub(super) async fn release(
 }
 
 pub(super) async fn cancel(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;

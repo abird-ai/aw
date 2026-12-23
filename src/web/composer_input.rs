@@ -382,14 +382,14 @@ async fn execute_command(app: AppState, action: Action, command: Command) -> Api
 }
 
 pub(super) async fn steer(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: Payload,
 ) -> ApiResult<Json<Status>> {
     handle(app, Action::Steer, payload).await
 }
 
 pub(super) async fn followup(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: Payload,
 ) -> ApiResult<Json<Status>> {
     handle(app, Action::Followup, payload).await

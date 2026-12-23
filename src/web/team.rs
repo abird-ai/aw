@@ -335,8 +335,7 @@ fn application_configured(
             Some(member.persistence),
             super::ApplicationScope {
                 workspace_options: None,
-                address,
-                browser: super::resolve_browser_origin(address, None)?,
+                browser: BrowserOrigins::pinned(origin::http_authority(address)),
                 pairing_code: code.to_owned(),
                 local_owner_uid: None,
                 owned_sessions_only: true,
@@ -411,7 +410,7 @@ fn authenticated_entry(team: &TeamState, headers: &HeaderMap) -> Option<Entry> {
         .0
         .entries
         .iter()
-        .filter(|e| authenticated(&e.app, headers))
+        .filter(|e| authenticated(&e.app, headers, &e.app.0.browser.primary))
         .collect::<Vec<_>>();
     if matches.len() == 1 {
         Some((*matches[0]).clone())
@@ -427,7 +426,7 @@ async fn route(team: &TeamState, request: Request) -> ApiResult<Response> {
         ));
     }
     let common = &team.0.entries[0].app;
-    check_http_metadata(common, &request)?;
+    let site = check_http_metadata(common, &request)?.clone();
     let _permit = team
         .0
         .requests
@@ -491,7 +490,7 @@ async fn route(team: &TeamState, request: Request) -> ApiResult<Response> {
         if team.0.stop.is_cancelled() {
             return Err(ApiError(StatusCode::UNAUTHORIZED, "team owner stopped"));
         }
-        return pair(State(entry.app), Ok(Json(command))).await;
+        return pair(Extension(entry.app), Extension(site), Ok(Json(command))).await;
     }
     if path == "/healthz" && (method == Method::GET || method == Method::HEAD) {
         return Ok(Json(serde_json::json!({"service":"aw","phase":38,"mode":"invite-only-team","version":env!("CARGO_PKG_VERSION")})).into_response());

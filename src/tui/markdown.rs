@@ -323,7 +323,7 @@ fn inline_spans(input: &str, palette: Palette, base: Style) -> Vec<Span<'static>
     spans
 }
 
-fn fence(line: &str) -> Option<(char, usize, &str)> {
+pub(crate) fn fence(line: &str) -> Option<(char, usize, &str)> {
     let trimmed = line.trim_start();
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
@@ -354,20 +354,26 @@ fn list_indent(line: &str) -> usize {
         .min(4)
 }
 
+pub(crate) fn checkbox(content: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = content.strip_prefix("[ ] ") {
+        Some((false, rest))
+    } else {
+        content
+            .strip_prefix("[x] ")
+            .or_else(|| content.strip_prefix("[X] "))
+            .map(|rest| (true, rest))
+    }
+}
+
 fn unordered(line: &str) -> Option<(String, &str)> {
     let depth = list_indent(line);
     let trimmed = line.trim_start();
     for marker in ["- ", "* ", "+ "] {
         if let Some(content) = trimmed.strip_prefix(marker) {
-            let (glyph, content) = if let Some(rest) = content.strip_prefix("[ ] ") {
-                ("☐", rest)
-            } else if let Some(rest) = content
-                .strip_prefix("[x] ")
-                .or_else(|| content.strip_prefix("[X] "))
-            {
-                ("☑", rest)
-            } else {
-                ("•", content)
+            let (glyph, content) = match checkbox(content) {
+                Some((true, rest)) => ("☑", rest),
+                Some((false, rest)) => ("☐", rest),
+                None => ("•", content),
             };
             return Some((format!("{}{} ", "  ".repeat(depth), glyph), content));
         }

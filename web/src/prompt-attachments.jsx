@@ -1,4 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
+import { Icon } from "./icons.jsx";
 
 const mediaTypes = ".png,.jpg,.jpeg,.gif,.webp,.wav,.mp3,.ogg,.opus,.flac,.m4a,.mp4,.webm";
 
@@ -76,23 +77,27 @@ export function PromptAttachments(props) {
   return <Show when={props.enabled || props.files.length || props.schemaEnabled || props.schema}>
     <div class="prompt-attachments">
       <Show when={props.enabled}>
-        <input type="file" ref={picker} hidden multiple accept={mediaTypes}
+        <input type="file" ref={element => { picker = element; }} hidden multiple accept={mediaTypes}
           onChange={event => {
             props.add(event.currentTarget.files);
             event.currentTarget.value = "";
           }} />
         <button class="quiet" type="button" disabled={props.locked} onClick={() => picker.click()}
-          title="Choose images, audio or video. Static images up to 8 MiB, all media up to 32 MiB.">Attach media</button>
+          aria-label="Attach media" title="Choose images, audio or video. Static images up to 8 MiB, all media up to 32 MiB.">
+          <Icon name="attach" size={16} /><span>Attach media</span>
+        </button>
       </Show>
       <Show when={props.schemaEnabled && !props.schema}>
-        <input type="file" ref={schemaPicker} hidden accept=".json,application/json" aria-label="Choose answer schema"
+        <input type="file" ref={element => { schemaPicker = element; }} hidden accept=".json,application/json" aria-label="Choose answer schema"
           onChange={event => {
             const file = event.currentTarget.files[0];
             if (file) props.selectSchema(file);
             event.currentTarget.value = "";
           }} />
         <button class="quiet" type="button" disabled={props.locked} onClick={() => schemaPicker.click()}
-          title="Choose a JSON Schema for this Turn’s final answer from a Responses API profile.">Choose answer schema</button>
+          aria-label="Choose answer schema" title="Choose a JSON Schema for this Turn’s final answer from a Responses API profile.">
+          <Icon name="schema" size={16} /><span>Choose answer schema</span>
+        </button>
       </Show>
       <Show when={props.schema}>{file =>
         <button class="quiet attachment-file" type="button" title={`Remove answer schema ${file().name}`}

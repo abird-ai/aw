@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acceptSnapshot, acceptDelta, canSend, pendingCancelTarget, pendingSteerTarget, questionCallIds, canAnswerQuestion, restoreSteerIds, steerStatus, followupStatus, followupResumeTarget, followupInspectionTarget, canSteerText, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from '../web/model.js';
+import { exchangeDrafts } from '../web/src/branch-drafts.js';
+import { randomUUID, acceptSnapshot, acceptDelta, canSend, pendingCancelTarget, pendingSteerTarget, questionCallIds, canAnswerQuestion, restoreSteerIds, steerStatus, followupStatus, followupResumeTarget, followupInspectionTarget, canSteerText, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from '../web/model.js';
 const snapshot = (extra={}) => ({ instance:'i', sequence:0, revision:0, turns:[], model:'fixture', profile:'test', pending:null, ...extra });
+test('LAN HTTP request IDs work without secure-context randomUUID', () => {
+  const source = { getRandomValues: bytes => bytes.fill(0xff) };
+  assert.equal(randomUUID(source), 'ffffffff-ffff-4fff-bfff-ffffffffffff');
+});
 test('send disabled before pairing', () => assert.equal(canSend(null,false,'hello'),false));
 test('send disabled while busy', () => {
   assert.equal(canSend(snapshot({busy:true}),false,'hello'),false);
@@ -114,6 +119,21 @@ test('saved submission binds exact branch and session without copying owner meta
 test('malformed saved target is rejected on snapshot',()=>assert.throws(()=>acceptSnapshot(null,snapshot({saved:{session_id:'s'}}))));
 test('same branch live revision does not retarget existing draft',()=>assert.equal(draftTargetChanged(saved(),saved({sequence:4,revision:8}),'draft'),false));
 test('different saved branch requires draft retarget consent',()=>assert.equal(draftTargetChanged(saved(),saved({saved:{session_id:'session-a',branch_id:'branch-b',head:'node-b'}}),'draft'),true));
+test('branch draft exchange is reversible and never evicts or overwrites another draft', () => {
+  const left = { text: 'original', selection: [2, 4, 'backward'] };
+  const right = { text: '', files: { media: [{ name: 'private.png' }], schema: null } };
+  const full = new Map(Array.from({length: 16}, (_, i) => ['branch-' + i, right]));
+  const next = exchangeDrafts(full, 'left', 'branch-0', left);
+  assert.equal(next.incoming, right);
+  assert.equal(next.drafts.get('left'), left);
+  assert.equal(next.drafts.has('branch-0'), false);
+  assert.equal(full.get('branch-0'), right); // The owner can still reject this switch.
+  assert.equal(exchangeDrafts(next.drafts, 'branch-0', 'left', right).incoming, left);
+  assert.throws(() => exchangeDrafts(full, 'left', null, left), /16 drafts/);
+  assert.throws(() => exchangeDrafts(full, null, 'branch-0', left), /already has/);
+  assert.throws(() => exchangeDrafts(full, 'branch-0', 'left', left), /other draft/);
+  assert.throws(() => exchangeDrafts(new Map(), 'left', null, { text: 'é'.repeat(65537) }), /128 KiB/);
+});
 test('new owner with old draft requires explicit recovery',()=>assert.equal(draftTargetChanged(saved(),saved({instance:'new-owner'}),'draft'),true));
 test('empty draft needs no retarget warning',()=>assert.equal(draftTargetChanged(saved(),saved({instance:'new-owner'}),'  '),false));
 test('first authorized snapshot does not invent a previous draft target',()=>assert.equal(draftTargetChanged(null,saved(),'draft'),false));

@@ -1,4 +1,4 @@
-import { acceptSnapshot, acceptDelta, canSend, sessionBusy, isSubmitKey, submission, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '/model.js';
+import { randomUUID, acceptSnapshot, acceptDelta, canSend, sessionBusy, isSubmitKey, submission, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel } from '/model.js';
 const $ = id => document.getElementById(id);
 let state = null, source = null, posting = false, pendingSubmission = null, refresh = null, refreshAgain = false;
 let chosenAccount = null, selectionMissing = false, draftTargetStale = false, branchesFor = null, retryOperation = null;
@@ -239,7 +239,7 @@ async function send(body) {
 }
 $('compose').addEventListener('submit', event => {
   event.preventDefault(); if (!canSend(state, posting, $('prompt').value) || pendingSubmission || selectionMissing || draftTargetStale) return;
-  const body=submission(state, $('prompt').value, crypto.randomUUID(), chosenAccount); if(retryOperation) body.retry_operation_id=retryOperation; send(body); retryOperation=null;
+  const body=submission(state, $('prompt').value, randomUUID(), chosenAccount); if(retryOperation) body.retry_operation_id=retryOperation; send(body); retryOperation=null;
 });
 $('prompt').addEventListener('keydown', event => { if (isSubmitKey(event)) { event.preventDefault(); $('compose').requestSubmit(); } });
 $('prompt').addEventListener('input', controls);

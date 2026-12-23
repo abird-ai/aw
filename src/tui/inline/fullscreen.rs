@@ -1,8 +1,8 @@
 //! Alternate-screen Agent. Only an explicit reading gesture moves the bookmark;
 //! reflow, composer growth and new output project it into the current frame.
 use super::{
-    command_palette, extension_lines, owned_transcript_lines, slash_matches, ComposerContext,
-    OwnedDrawState, INLINE_KEYMAP_POPUP,
+    command_palette, extension_lines, owned_transcript_lines, ComposerContext, OwnedDrawState,
+    INLINE_KEYMAP_POPUP,
 };
 use crate::tui::{
     agent_chrome, composer, markdown,
@@ -271,7 +271,7 @@ impl Reader {
         let matches = if self.modal {
             Vec::new()
         } else {
-            slash_matches(editor.text(), false)
+            state.context.choices.matches(editor.text())
         };
         let popup = matches.len().min(usize::from(ui.autocomplete_max_visible)) as u16;
         let (above, below) = extension_lines(ui, state.context, area.width);

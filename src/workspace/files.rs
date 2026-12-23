@@ -165,15 +165,24 @@ impl Scopes {
             .and_then(|access| access.binding.grant.local_root())
     }
     #[cfg(all(feature = "net", feature = "surfaces"))]
-    pub fn remote_label(&self, scope_id: &ScopeId) -> Option<&str> {
+    fn remote_files(&self, scope_id: &ScopeId) -> Option<&remote::Files> {
         let access = self
             .bindings
             .get(scope_id)
             .filter(|access| access.is_valid())?;
         match &access.binding.grant.reader {
-            Reader::Remote(files) => Some(files.label()),
+            Reader::Remote(files) => Some(files),
             Reader::Local { .. } => None,
         }
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub fn remote_label(&self, scope_id: &ScopeId) -> Option<String> {
+        self.remote_files(scope_id).map(remote::Files::label)
+    }
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    pub(super) fn fresh_remote(&self, scope_id: &ScopeId) -> Option<&super::remote::Reader> {
+        let files = self.remote_files(scope_id)?;
+        files.failure().is_none().then_some(&files.reader)
     }
     #[cfg(all(feature = "net", feature = "surfaces"))]
     pub(super) fn expired_remote(&self) -> Vec<(ScopeId, super::remote::ReadFailure)> {

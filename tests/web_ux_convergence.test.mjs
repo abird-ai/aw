@@ -1,7 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { toolPresentation } from '../web/src/tool-presentation.js';
+import { activityHistory, activityState, toolPresentation } from '../web/src/tool-presentation.js';
+import { reviewToDocuments } from '../web/src/review.js';
+import { sessionReport } from '../web/src/session-report.js';
+
+test('dashboard uses one completed public report, never examples, partial lists or recovery text', () => {
+  const answer = '## Summary\nReady for review.\n\n## Todo\n- [x] Read tests\n- [ ] Verify';
+  const turn = { id: 1, outcome: 'completed', answer };
+  const report = sessionReport([turn,
+    { ...turn, id: 2, answer: '~~~markdown\n' + answer + '\n~~~' },
+    { ...turn, id: 3, answer: answer + '\n  - [ ] Nested' },
+    { ...turn, id: 4, needs_reconciliation: true },
+    { ...turn, id: 5, outcome: 'failed' },
+  ]);
+  assert.equal(report.turn, turn);
+  assert.equal(report.summary, 'Ready for review.');
+  assert.equal(report.done, 1);
+  assert.deepEqual(report.tasks[1], { done: false, label: 'Verify' });
+  assert.equal(sessionReport([{ ...turn, prompt: answer, answer: '## Summary\nOne' },
+    { ...turn, answer: '## Todo\n- [x] Two' }]), null);
+  assert.equal(sessionReport([{ ...turn, answer: answer + '\n- [x] More'.repeat(127) }]), null);
+  assert.equal(sessionReport([turn, ...Array(64).fill({ outcome: 'failed' })]), null);
+});
 
 const css = fs.readFileSync(new URL('../web/src/styles.css', import.meta.url), 'utf8');
 const main = fs.readFileSync(new URL('../web/src/main.jsx', import.meta.url), 'utf8');
@@ -64,6 +85,57 @@ test('tool outcomes have explicit factual labels independent of color or symbols
   assert.equal(toolPresentation({status:'X'.repeat(5_000)}).status,'unknown');
 });
 
+test('Now prioritizes attention and questions, respecting hidden tool details', () => {
+  const running = { status: 'running', call: { name: 'bash' }, execution_site: 'builder' };
+  const question = { status: 'running', effect: 'control', call: { id: 'q', name: 'ask_user', arguments: { wait_for: 'decision' } } };
+  const pending = { tool_records: [running] };
+  assert.equal(activityState({ pending }), 'Working');
+  const now = () => activityState({ pending }, null, true);
+  assert.equal(now(), 'Running bash · builder');
+  pending.tool_records.push({ ...running });
+  assert.equal(now(), '2 tool calls running');
+  pending.tool_records.push(question);
+  assert.equal(now(), 'Question pending');
+  pending.approval = { call_id: 'write' };
+  assert.equal(now(), 'Approval pending');
+  assert.equal(activityState({ pending, needs_reconciliation: true }, null, true), 'Needs attention');
+});
+
+test('Activity filters bounded history without losing the turn that contained a tool error', () => {
+  const failed = { status: 'succeeded', output: { is_error: true } };
+  const ok = { status: 'succeeded' };
+  const turns = [
+    { outcome: 'failed' },
+    { outcome: 'completed', tool_records: [...Array(140).fill(ok), failed] },
+    { outcome: 'completed', tool_records: [ok] },
+    { outcome: 'incomplete' },
+  ];
+  const history = activityHistory(turns, true);
+  assert.equal(history.omitted, true);
+  assert.deepEqual(history.rows.map(row => row.index), [3, 1]);
+  assert.equal(history.rows[1].turn, turns[1]);
+  assert.deepEqual(history.rows[1].tools, [failed]);
+  assert.equal(activityHistory(Array(65).fill(turns[3])).rows.length, 64);
+});
+
+test('Review maps separated hunks to the exact old and new line numbers, including one-sided edits', () => {
+  const pair = reviewToDocuments({ truncated: true, lines: [
+    { kind: 'header', text: 'diff --git a/a b/a' },
+    { kind: 'hunk', text: '@@ -0,0 +1 @@' },
+    { kind: 'added', text: '+@@ literal', new: 1 },
+    { kind: 'hunk', text: '@@ -80,2 +81 @@' },
+    { kind: 'context', text: ' carried', old: 80, new: 81 },
+    { kind: 'removed', text: '-gone', old: 81 },
+  ] });
+  assert.deepEqual(pair.summary.hunks.map(h => [h.before, h.after]), [[null, 1], [2, 3]]);
+  assert.deepEqual(pair.oldLines, [null, 80, 81]);
+  assert.deepEqual(pair.newLines, [1, null, 81]);
+  assert.equal(pair.after, '@@ literal\n⋯\ncarried');
+  assert.equal(pair.summary.truncated, true);
+  assert.equal(pair.summary.added, 1);
+  assert.equal(pair.summary.removed, 1);
+});
+
 test('compact tool visuals preserve words, no color-only result or unbounded unknown', () => {
   assert.match(css,/\.tool-row\.failure\s*\{\s*--tool-tone:\s*var\(--tool-failure\)/);
   assert.match(css,/\.tool-row\.success\s*\{\s*--tool-tone:\s*var\(--tool-success\)/);
@@ -72,12 +144,19 @@ test('compact tool visuals preserve words, no color-only result or unbounded unk
   assert.match(css,/\.code-diff\s+\.cm-mergeView/);
 });
 
-test('Build is an explicit local-terminal saved layout, independent of the active Files/Git target', () => {
-  assert.match(main,/workspaceLocalSource\(\)\?\.terminals/);
-  assert.match(main,/id:\s*"build-layout",\s*kind:\s*"build-layout",\s*title:\s*"Build"/);
-  assert.match(main,/<BuildLayout[\s\S]*?enabled=\{\(\) => Boolean\(workspaceLocalSource\(\)\?\.terminals\)\}/);
-  assert.match(terminals,/class="[^"]*build-start-terminal[^"]*"[\s\S]*?onClick=\{\(\) => void start\(\)\}/);
-  assert.match(terminals,/class="[^"]*build-add-terminal[^"]*"[\s\S]*?onClick=\{\(\) => void start\(\)\}/);
+test('Code review is a Dashboard preset over the current conversation, not another tab or writer', () => {
+  assert.doesNotMatch(main, /review-layout|build-layout|Message Agent in Review/);
+  assert.match(main, /Dashboard · Code review/);
+  assert.match(main, /showDashboard\(null, "code-review"\)/);
+  assert.match(main, /<CodeReviewPanes active=\{codeReview\(\)\}/);
+});
+
+test('Terminals opens on demand, independent of the active Files/Git target', () => {
+  assert.match(main, /workspaceLocalSource\(\)\?\.terminals/);
+  assert.match(main, /function showTerminals\(\)[\s\S]*?if \(!terminalsEnabled\(\)\) return false;[\s\S]*?upsertTab\(\{ id: "terminals"/);
+  assert.match(main, /<TerminalGrid .*enabled=\{terminalsEnabled\}/);
+  assert.match(terminals,/class="[^"]*terminals-start[^"]*"[\s\S]*?onClick=\{\(\) => void start\(\)\}/);
+  assert.match(terminals,/class="[^"]*terminals-add[^"]*"[\s\S]*?onClick=\{\(\) => void start\(\)\}/);
   assert.doesNotMatch(terminals,/createEffect\([\s\S]{0,220}?terminal_start/,
     'reactive presentation must not start a terminal');
 });
@@ -86,8 +165,8 @@ test('ActiveTarget retargets only follower Workspace reads while breakout become
   assert.match(main,/api\("\/api\/workspace\/target\/capabilities",\s*\{\s*target_id:\s*target\.id\s*\}/);
   assert.match(main,/api\("\/api\/workspace\/target\/action",\s*\{\s*target_id:\s*targetId,\s*command:\s*body\s*\}/);
   assert.match(main,/function installWorkspaceSource\([\s\S]*?followerSnapshot\(\)/);
-  assert.match(main,/workspaceViews\.pinDocument\([\s\S]*?workspace-pin:/);
-  assert.match(main,/if \(!document\.delegated && !document\.pinned && !pinWorkspaceDocument\(id\)\)/);
+  assert.match(main,/function workspacePin\(\)[\s\S]*?workspaceReaderFor\(mode, target\)[\s\S]*?workspace-pin:/);
+  assert.match(main,/if \(!document\.delegated && !document\.pinned\)[\s\S]*?workspaceViews\.pinDocument\(id, reader, authorityKey\)/);
   assert.match(main,/workspaceViews\.unpinDocument\(id\)/);
   assert.match(main,/workspace-target-switch/);
   assert.doesNotMatch(main,/selectWorkspaceTarget[\s\S]{0,1600}?openSession\(/,
@@ -101,5 +180,5 @@ test('terminal pane visibility is separate from retained input ownership', () =>
   assert.match(terminals,/if \(\(active\(\) \|\| controlled\(\)\) && terminalId\(\)\) void refreshScreen\(\)/);
   assert.match(terminals,/disabled=\{controlled\(\)\}[\s\S]*?Release input before switching terminals/);
   assert.match(terminals,/toggleMax=\{\(\) => setMaximizedId\(maximized\(\) \? null : id\)\}/);
-  assert.match(css,/\.build-grid\.max-terminal\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0, 1fr\)/);
+  assert.match(css,/\.terminals-grid\.max-terminal\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0, 1fr\)/);
 });

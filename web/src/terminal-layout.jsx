@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
+import { randomUUID } from "../model.js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 
 function valueOf(value) {
   return typeof value === "function" ? value() : value;
@@ -33,7 +34,7 @@ export function TerminalTile(props) {
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [stopArmed, setStopArmed] = createSignal(false);
-  const clientId = "webterm_" + crypto.randomUUID().replaceAll("-", "");
+  const clientId = "webterm_" + randomUUID().replaceAll("-", "");
   let polling;
   let inputQueue = Promise.resolve();
   let reading = false, disposed = false;
@@ -98,7 +99,7 @@ export function TerminalTile(props) {
       setLease({ token: result.lease, next: result.next_sequence, sending: false });
       setControlNotice("");
       setError("");
-      await refreshScreen();
+      onSettled(() => { if (terminalId() === id && !disposed) void refreshScreen(); });
     } catch (cause) {
       if (current(id, null)) setError(cause.message || "Input claim unconfirmed; inspect before retrying.");
     } finally {
@@ -176,7 +177,7 @@ export function TerminalTile(props) {
     }
   }
 
-  createEffect(on(terminalId, (id, previous) => {
+  createEffect(terminalId, (id, previous) => {
     if (previous && previous !== id) {
       const control = lease();
       setLease(null);
@@ -187,15 +188,15 @@ export function TerminalTile(props) {
     setError("");
     setStopArmed(false);
     if (id && active()) queueMicrotask(() => void refreshScreen());
-  }));
-
-  createEffect(on(controlled, value => props.onControlChange?.(value)));
-
-  createEffect(() => {
-    if ((active() || controlled()) && terminalId()) queueMicrotask(() => void refreshScreen());
   });
 
-  onMount(() => {
+  createEffect(controlled, value => { props.onControlChange?.(value); });
+
+  createEffect(() => (active() || controlled()) && terminalId(), id => {
+    if (id) queueMicrotask(() => void refreshScreen());
+  });
+
+  onSettled(() => {
     polling = setInterval(() => {
       if ((active() || controlled()) && terminalId()) void refreshScreen();
     }, 750);
@@ -237,7 +238,7 @@ export function TerminalTile(props) {
       <Show when={controlNotice()}><div class="terminal-notice" role="status">{controlNotice()}</div></Show>
       <Show when={error()}><div class="terminal-notice">{error()}</div></Show>
       <div class={"terminal-screen " + (controlled() ? "controlled" : "viewer")}
-        tabIndex={terminalId() ? 0 : -1}
+        tabindex={terminalId() ? 0 : -1}
         aria-label={controlled() ? "Terminal input" : "Read-only terminal screen"}
         onKeyDown={onKeyDown} onPaste={onPaste}>
         <Show when={screen()} fallback={<div class="terminal-placeholder">No terminal screen yet.</div>}>
@@ -285,7 +286,7 @@ function useTerminalInventory(props) {
     try {
       const result = await request({
         op: "terminal_start",
-        request_id: "webterm_" + crypto.randomUUID().replaceAll("-", ""),
+        request_id: "webterm_" + randomUUID().replaceAll("-", ""),
         context: "root",
         confirmed: true,
         rows: 18,
@@ -301,16 +302,16 @@ function useTerminalInventory(props) {
     }
   }
 
-  createEffect(() => {
-    if (!enabled()) {
+  createEffect(() => [enabled(), active()], ([allowed, visible]) => {
+    if (!allowed) {
       setTerminals([]);
       setError("");
       return;
     }
-    if (active()) queueMicrotask(() => void load());
+    if (visible) queueMicrotask(() => void load());
   });
 
-  onMount(() => {
+  onSettled(() => {
     polling = setInterval(() => {
       if (enabled() && active()) void load();
     }, 1000);
@@ -326,9 +327,7 @@ export function TerminalPane(props) {
   const [controlled, setControlled] = createSignal(false);
   const selected = createMemo(() => inventory.terminals().find(item => item.id === terminalId()) || null);
 
-  createEffect(() => {
-    const list = inventory.terminals();
-    const current = terminalId();
+  createEffect(() => [inventory.terminals(), terminalId()], ([list, current]) => {
     if (!current || !list.some(item => item.id === current)) setTerminalId(list[0]?.id || "");
   });
 
@@ -371,14 +370,13 @@ export function TerminalPane(props) {
   );
 }
 
-export function BuildLayout(props) {
+export function TerminalGrid(props) {
   const inventory = useTerminalInventory(props);
   const [maximizedId, setMaximizedId] = createSignal(null);
   const active = () => inventory.active();
 
-  createEffect(() => {
-    const live = new Set(inventory.terminals().map(item => item.id));
-    if (maximizedId() && !live.has(maximizedId())) setMaximizedId(null);
+  createEffect(() => [inventory.terminals(), maximizedId()], ([list, id]) => {
+    if (id && !list.some(item => item.id === id)) setMaximizedId(null);
   });
 
   async function start() {
@@ -386,25 +384,25 @@ export function BuildLayout(props) {
   }
 
   return (
-    <div class="build-layout" hidden={!active()}>
+    <div class="terminals-layout" hidden={!active()}>
       <Show when={inventory.enabled()} fallback={
         <div class="terminal-unavailable">
           <strong>PTY unavailable in this browser</strong>
-          <span>Build is a view over retained real terminals. Start the owner with <code>--web-allow-terminals</code>; no fake terminal is rendered.</span>
+          <span>Local terminals require <code>--web-allow-terminals</code> on the owner.</span>
         </div>
       }>
         <Show when={inventory.error()}><div class="terminal-notice">{inventory.error()}</div></Show>
-        <div class="build-grid" classList={{
+        <div class={["terminals-grid", {
           "one-terminal": inventory.terminals().length === 1,
           "two-terminals": inventory.terminals().length === 2,
           "max-terminal": Boolean(maximizedId()),
-        }}>
+        }]}>
           <For each={inventory.terminals().map(item => item.id)}>
             {id => {
               const terminal = createMemo(() => inventory.terminals().find(item => item.id === id) || null);
               const maximized = () => maximizedId() === id;
               return (
-                <section class="build-terminal-pane" hidden={Boolean(maximizedId()) && !maximized()}>
+                <section class="terminals-tile" hidden={Boolean(maximizedId()) && !maximized()}>
                   <TerminalTile pane terminal={terminal}
                     title={() => shortTerminalLabel(terminal())}
                     active={() => active() && (!maximizedId() || maximized())}
@@ -417,17 +415,17 @@ export function BuildLayout(props) {
             }}
           </For>
           <Show when={!inventory.terminals().length}>
-            <div class="build-empty">
-              <strong>No retained terminals</strong>
-              <span>Build never starts a PTY implicitly. Start one explicitly to add it to this saved layout.</span>
-              <button class="quiet build-start-terminal" type="button" disabled={inventory.busy()} onClick={() => void start()}>
+            <div class="terminals-empty">
+              <strong>No local terminals</strong>
+              <span>Start a shell on the local owner. Closing this tab leaves the shell running.</span>
+              <button class="quiet terminals-start" type="button" disabled={inventory.busy()} onClick={() => void start()}>
                 {inventory.busy() ? "Starting…" : "Start terminal"}
               </button>
             </div>
           </Show>
         </div>
         <Show when={inventory.terminals().length > 0 && inventory.terminals().length < 4 && !maximizedId()}>
-          <button class="build-add-terminal" type="button" disabled={inventory.busy()} onClick={() => void start()}>
+          <button class="terminals-add" type="button" disabled={inventory.busy()} onClick={() => void start()}>
             <span aria-hidden="true">＋</span> Terminal
           </button>
         </Show>

@@ -655,6 +655,10 @@ pub(super) async fn route(
             let prompt_command = PromptCommand {
                 resume_revision: None,
                 canonical_agent: None,
+                #[cfg(feature = "surfaces")]
+                expected_draft_scope: None,
+                #[cfg(feature = "surfaces")]
+                reviewed_file: None,
                 #[cfg(feature = "prompt-media")]
                 attachments: Vec::new(),
                 #[cfg(feature = "structured-output")]
@@ -668,11 +672,8 @@ pub(super) async fn route(
                 branch_id: Some(target.branch_id.clone()),
                 retry_operation_id: None,
             };
-            let (status, Json(receipt)) = prompt(
-                axum::extract::State(entry.app.clone()),
-                Ok(Json(prompt_command)),
-            )
-            .await?;
+            let (status, Json(receipt)) =
+                prompt(axum::Extension(entry.app.clone()), Ok(Json(prompt_command))).await?;
             // HTTP acceptance only reserves the exact request. The journal
             // begin transaction marks the shared candidate admitted when it
             // actually creates the prompt node/run and advances the branch.

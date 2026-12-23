@@ -11,8 +11,8 @@ use super::{
 };
 use crate::tui::{
     commands::{
-        complete_slash, exact_slash_command, slash_matches, workspace_matches,
-        WorkspaceCommandContext, WORKSPACE_KEYMAP,
+        exact_slash_command, slash_matches, workspace_matches, WorkspaceCommandContext,
+        WorkspaceView, WORKSPACE_KEYMAP,
     },
     composer::{Action as ComposerAction, Interaction as ComposerInteraction},
     editor::{edit_key, EditMode},
@@ -53,16 +53,24 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod activity;
 mod agent_views;
 mod async_work;
+mod center;
 mod chrome;
 mod commands;
+mod drafts;
 mod files_views;
 mod git_views;
 mod interaction;
+mod progress;
 mod render;
+mod reveal;
+mod tab_labels;
+mod terminal_launch;
 
-use chrome::{Chrome, Control, ReviewSlot, Split};
+use chrome::{Chrome, Control, Dashboard, ReviewSlot, Split};
+use tab_labels::TabLabels;
 
 const KEY_CHORD_TIMEOUT: Duration = Duration::from_millis(1500);
 const LIST_VIEW_ICON: &str = "≡";
@@ -86,8 +94,11 @@ fn relative_age(updated_at_micros: i64) -> String {
 
 const HELP: &str = "The workspace uses familiar VS Code/Helix-style navigation and the same slash-command registry as inline mode.
 
-Ctrl+K then R toggles Review. Ctrl+K then A, D or T focuses Agent, Diff or Terminal. Empty panes lead to Git or the terminal picker; they never launch a command.
-F1 → Review also works from a terminal. Drag a divider or use F1 → Resize. In Sessions, r toggles Recents.
+Ctrl+K then R toggles the Code review dashboard. Ctrl+K then A, D or T focuses Agent, Diff or Terminal. Empty panes lead to Git or the terminal picker; they never launch a command.
+F1 → Dashboard · Code review also works from a terminal. Drag a divider or use F1 → Resize.
+Command Center: /center · /automations · /machines. Esc returns to the workspace.
+Dashboard: /dashboard shows the latest Agent report. In Activity press p for the full summary and checklist.
+Sessions: / search · t list/tree · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +131,7 @@ enum SearchTarget {
 struct SearchState {
     editor: Editor,
     target: SearchTarget,
+    origin: Option<(Viewport, bool)>,
     original: String,
 }
 
@@ -144,6 +156,7 @@ struct NavState {
     incomplete: bool,
     display: NavDisplay,
     session_scope: SessionScope,
+    library_return: Option<(String, usize)>,
     search_query: String,
     search_results: Vec<Entry>,
     search_pending: Option<u64>,
@@ -158,6 +171,17 @@ struct NavState {
 
 #[derive(Clone, Debug)]
 enum Hit {
+    Reveal(u64),
+    Review {
+        tab: Id,
+        verb: &'static str,
+        generation: u64,
+    },
+    Activity {
+        tab: Id,
+        link: activity::Link,
+        generation: u64,
+    },
     Pane(Id),
     Control(Control),
     NavigatorKind {
@@ -169,10 +193,7 @@ enum Hit {
         kind: Navigator,
         display: NavDisplay,
     },
-    SessionScope {
-        pane: Id,
-        scope: SessionScope,
-    },
+    NewConversation,
     SessionMultiSelect {
         pane: Id,
     },
@@ -542,6 +563,7 @@ struct Rendered {
     target: Target,
     width: u16,
     revision: u64,
+    activity_turns: Vec<(usize, usize)>,
     lines: Arc<Vec<String>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -587,6 +609,7 @@ enum Job {
     List {
         pane: Id,
         path: String,
+        reveal: Option<String>,
         token: FileToken,
     },
     Read {
@@ -658,7 +681,7 @@ impl ConversationRenderKey {
 
 struct ConversationCache {
     key: ConversationRenderKey,
-    lines: Arc<Vec<Line<'static>>>,
+    transcript: Arc<super::agent_view::Transcript>,
 }
 
 struct ConversationPending {
@@ -691,7 +714,7 @@ enum UiBackgroundResult {
     Conversation {
         generation: u64,
         key: ConversationRenderKey,
-        result: std::result::Result<Vec<Line<'static>>, String>,
+        result: std::result::Result<super::agent_view::Transcript, String>,
     },
     Find {
         tab: Id,
@@ -747,6 +770,8 @@ fn navigator_branch(item: &NavigatorItem) -> Option<&str> {
 pub struct Ui {
     pub layout: Workspace,
     pub draft: Editor,
+    parked: BTreeMap<aw::config::WorkspaceBranch, Editor>,
+    switching: bool,
     pub layout_file: Option<PathBuf>,
     pub root: PathBuf,
     pub file_scopes: Scopes,
@@ -763,9 +788,11 @@ pub struct Ui {
     git_epoch: u64,
     git_bindings: Vec<(Id, Id, GitContextId)>,
     git_tab_bindings: BTreeMap<Id, (String, Option<Id>)>,
+    hunks: BTreeMap<Id, git_views::Hunks>,
     terminal_pool: Option<terminals::Pool>,
-    shell: PathBuf,
+    execution: terminals::Execution,
     terminal_pending: bool,
+    terminal_confirmation: Option<terminal_launch::Confirmation>,
     terminal_scroll: BTreeMap<Id, usize>,
     terminal_areas: BTreeMap<Id, Rect>,
     rendered: BTreeMap<Id, Rendered>,
@@ -804,9 +831,13 @@ pub struct Ui {
     composer: ComposerInteraction,
     chord: Option<Instant>,
     terminal_return: Option<(Id, Option<Id>)>,
+    document_return: Option<reveal::Return>,
+    activity: activity::History,
+    report: std::cell::OnceCell<Option<progress::Report>>,
     notice: String,
     maximized: bool,
     chrome: Chrome,
+    pub(super) center: center::Center,
     explorer_placement: ExplorerPlacement,
     search: Option<SearchState>,
     find: BTreeMap<Id, FindState>,
@@ -894,17 +925,22 @@ impl Ui {
         };
         let (background_tx, background_rx) = tokio::sync::mpsc::channel(64);
         let mut ui = Self {
-            chrome: Chrome::new(&layout),
+            chrome: Chrome::new(),
+            center: center::Center::default(),
             layout,
             draft: editor,
+            parked: BTreeMap::new(),
+            switching: false,
             layout_file,
             git: git::Views::new_with_contexts(git_contexts, background.clone()),
             git_epoch: 1,
             git_bindings: Vec::new(),
             git_tab_bindings: BTreeMap::new(),
+            hunks: BTreeMap::new(),
             terminal_pool: None,
-            shell: PathBuf::from("/bin/bash"),
+            execution: terminals::Execution::default(),
             terminal_pending: false,
+            terminal_confirmation: None,
             terminal_scroll: BTreeMap::new(),
             terminal_areas: BTreeMap::new(),
             root,
@@ -954,6 +990,9 @@ impl Ui {
             composer: ComposerInteraction::default(),
             chord: None,
             terminal_return: None,
+            document_return: None,
+            activity: activity::History::default(),
+            report: Default::default(),
             notice: String::new(),
             maximized: false,
             explorer_placement,
@@ -982,9 +1021,9 @@ impl Ui {
         ui.reconcile_layout_state();
         Ok(ui)
     }
-    pub fn attach_terminals(&mut self, pool: terminals::Pool, shell: PathBuf) {
+    pub fn attach_terminals(&mut self, pool: terminals::Pool, execution: terminals::Execution) {
         self.terminal_pool = Some(pool);
-        self.shell = shell;
+        self.execution = execution;
     }
 
     pub fn schedule_initial_layout_load(&mut self) {
@@ -1087,14 +1126,17 @@ impl Ui {
         match self.layout.panes.get(&self.layout.focused).cloned() {
             Some(Pane::Navigator { .. }) => {
                 if let Some((kind, _)) = Self::navigator_order().get(number - 1).copied() {
-                    self.set_navigator(kind);
                     if kind == Navigator::Sessions {
+                        self.set_library(SessionScope::User);
                         self.owner(worker, Command::Refresh, false);
+                    } else {
+                        self.set_navigator(kind);
                     }
                 }
             }
             Some(Pane::Group { tabs, .. }) => {
                 if let Some(tab) = tabs.get(number - 1).copied() {
+                    self.chrome.leave_dashboard(self.layout.focused);
                     self.apply(Action::Select {
                         group: self.layout.focused,
                         tab,
@@ -1109,6 +1151,12 @@ impl Ui {
             }
             None => {}
         }
+    }
+
+    fn pane_visible(&self, id: Id) -> bool {
+        self.hit_regions
+            .iter()
+            .any(|region| matches!(region.hit, Hit::Pane(pane) if pane == id))
     }
 
     fn hit(&mut self, area: Rect, hit: Hit) {
@@ -1305,21 +1353,26 @@ impl Ui {
                 return;
             }
         }
-        self.notice =
-            "No live terminal view. Use Ctrl+Shift+P → New Terminal to launch one explicitly."
-                .into();
+        self.activate_control(Control::StartPicker);
     }
 
     fn palette_context(&self) -> WorkspaceCommandContext {
         WorkspaceCommandContext {
             terminal_focused: self.terminal().is_some(),
+            document_return: self.return_document().is_some(),
+            file_focused: matches!(
+                self.layout
+                    .active(self.layout.focused)
+                    .map(|tab| &tab.target),
+                Some(Target::File { .. })
+            ),
             diff_focused: self.review_id().is_some(),
             navigator_focused: matches!(
                 self.layout.panes.get(&self.layout.focused),
                 Some(Pane::Navigator { .. })
             ),
             has_recovery: !self.recovery.is_empty(),
-            has_unsent_text: !self.draft.is_empty() || !self.recovery.is_empty(),
+            has_unsent_text: self.has_unsent_text(),
             has_live_terminals: self
                 .terminal_pool
                 .as_ref()
@@ -1374,31 +1427,18 @@ impl Ui {
         let mut items = self.chrome_choices(parsed.category, query);
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if include(PaletteCategory::Actions) && !query.is_empty() {
-            for target in self
-                .remote_catalog
-                .as_ref()
-                .map_or(&[][..], |catalog| catalog.targets())
-            {
-                for (allowed, name, verb) in [
-                    (target.files, "Files", "files-remote"),
-                    (target.git, "Git", "git-remote"),
-                    (target.agents, "Agents", "agent-remote"),
-                ] {
-                    if !allowed {
-                        continue;
-                    }
-                    let label = format!("Remote {name} · {}", target.label);
-                    if let Some(score) = palette_fuzzy_score(&label, query) {
-                        items.push(PaletteItem {
-                            category: PaletteCategory::Actions,
-                            label,
-                            description:
-                                "Read-only remote Workspace; local Agent and PTY unchanged".into(),
-                            shortcut: String::new(),
-                            target: PaletteTarget::Command(format!("{verb} {}", target.id)),
-                            score,
-                        });
-                    }
+            for (host, name, command) in self.remote_surfaces() {
+                let label = format!("Remote {name} · {host}");
+                if let Some(score) = palette_fuzzy_score(&label, query) {
+                    items.push(PaletteItem {
+                        category: PaletteCategory::Actions,
+                        label,
+                        description: "Read-only remote Workspace; local Agent and PTY unchanged"
+                            .into(),
+                        shortcut: String::new(),
+                        target: PaletteTarget::Command(command),
+                        score,
+                    });
                 }
             }
         }
@@ -1406,17 +1446,19 @@ impl Ui {
         if include(PaletteCategory::Actions) {
             if let Some(entry) = self.remote_agent_listing() {
                 for (index, target) in entry.listing.targets.iter().enumerate() {
+                    // Put the distinguishing text first: the palette label is at most 30 cells.
                     let label = format!(
-                        "Remote Agent view · {} · {}",
+                        "{} · {}",
                         aw_workspace::editor::display(&target.title),
                         aw_workspace::editor::display(&target.branch_name)
                     );
-                    if let Some(score) = palette_fuzzy_score(&label, query) {
+                    let machine = &entry.listing.machine;
+                    let search = format!("Remote Agent view · {label} · {machine}");
+                    if let Some(score) = palette_fuzzy_score(&search, query) {
                         items.push(PaletteItem {
                             category: PaletteCategory::Actions,
                             label,
-                            description: "Read-only committed transcript; Local Agent unchanged"
-                                .into(),
+                            description: format!("Read-only remote Agent · {machine}"),
                             shortcut: String::new(),
                             target: PaletteTarget::Command(format!(
                                 "agent-remote-open {}:{index}",
@@ -1431,10 +1473,31 @@ impl Ui {
         if include(PaletteCategory::Actions) {
             let action_limit = if query.is_empty() { 8 } else { 20 };
             for (index, action) in actions.into_iter().take(action_limit).enumerate() {
+                let default_host =
+                    self.ui_config.terminal.target == aw::config::TerminalTarget::Host;
+                let label = match action.command {
+                    "terminal-start" if default_host => "New host terminal",
+                    "terminal-start" => "New session terminal",
+                    "terminal-start-host" if default_host && query == "terminal-start" => continue,
+                    "terminal-start-session" if !default_host && query == "terminal-start" => {
+                        continue
+                    }
+                    _ => action.label,
+                };
                 items.push(PaletteItem {
                     category: PaletteCategory::Actions,
-                    label: action.label.to_owned(),
-                    description: action.description.to_owned(),
+                    label: label.to_owned(),
+                    description: match action.command {
+                        "terminal-start"
+                        | "terminal-start-session"
+                        | "terminal-start-host"
+                        | "terminal-start-clean"
+                            if query == "terminal-start" =>
+                        {
+                            self.terminal_hint(action.command)
+                        }
+                        _ => action.description.to_owned(),
+                    },
                     shortcut: action.shortcut.to_owned(),
                     target: PaletteTarget::Command(action.command.to_owned()),
                     score: index,
@@ -1537,9 +1600,19 @@ impl Ui {
         }
 
         if include(PaletteCategory::Sessions) {
+            let automation = crate::tui::picker::automation_query(raw_query);
+            let scope = if automation.is_some() {
+                SessionScope::Autonomous
+            } else {
+                SessionScope::User
+            };
+            let query = automation.unwrap_or(query);
             let session_limit = if query.is_empty() { 8 } else { 24 };
             let mut session_items = Vec::new();
             for session in &self.snapshot.sessions {
+                if !scope.includes(session) {
+                    continue;
+                }
                 for branch in &session.branches {
                     let label = session.title.clone();
                     let description = format!("{} · {}", branch.name, session.directory);
@@ -1552,7 +1625,11 @@ impl Ui {
                         session_items.push(PaletteItem {
                             category: PaletteCategory::Sessions,
                             label,
-                            description,
+                            description: if session.autonomous {
+                                format!("#automation · {description}")
+                            } else {
+                                description
+                            },
                             shortcut: String::new(),
                             target: PaletteTarget::Session {
                                 session: session.id.clone(),
@@ -1594,6 +1671,14 @@ impl Ui {
             }
             let mut agent_items = Vec::new();
             for (session_id, state) in agents {
+                if self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == session_id && (s.archived || s.autonomous))
+                {
+                    continue;
+                }
                 let label = self.session_title(&session_id);
                 let description = format!("{state} · {session_id}");
                 let branch = if self.snapshot.session.as_ref() == Some(&session_id) {
@@ -1636,12 +1721,15 @@ impl Ui {
         if include(PaletteCategory::Windows) {
             let window_limit = if query.is_empty() { 8 } else { 24 };
             let mut window_items = Vec::new();
+            let labels = self.tab_labels();
             for (tab_id, tab) in &self.layout.tabs {
                 let Some(group) = self.layout.group_for(*tab_id) else {
                     continue;
                 };
-                let label = self.tab_label(&tab.target, tab.pinned);
+                let name = &labels[tab_id];
+                let label = name.text(25);
                 let description = match &tab.target {
+                    _ if name.unavailable => "View unavailable".into(),
                     Target::Conversation => "Agent".into(),
                     Target::SessionTree => "Durable session tree".into(),
                     Target::ContextFlow => "Context and provenance".into(),
@@ -1663,6 +1751,11 @@ impl Ui {
                         branch_id,
                         ..
                     } => format!("Read only · {session_id} · {branch_id}"),
+                };
+                let description = if name.hint.is_empty() {
+                    description
+                } else {
+                    format!("{} · {description}", name.hint)
                 };
                 if let Some(score) =
                     palette_resource_score(PaletteCategory::Windows, &label, &description, query)
@@ -1694,7 +1787,8 @@ impl Ui {
                     .filter_map(|(index, terminal)| {
                         let label = format!("Terminal {}", index + 1);
                         let description = format!(
-                            "{:?} · {}",
+                            "{} · {:?} · {}",
+                            terminal.site,
                             terminal.status(),
                             aw_workspace::editor::display(&terminal.root.display().to_string())
                         );
@@ -1724,14 +1818,24 @@ impl Ui {
                 (a.category, a.score, &a.label).cmp(&(b.category, b.score, &b.label))
             });
         } else {
+            // An exact action outranks a match in another action's description.
+            let exact = |item: &PaletteItem| {
+                item.category == PaletteCategory::Actions && item.label.eq_ignore_ascii_case(query)
+            };
             items.sort_by(|a, b| {
-                (a.score, a.category, &a.label).cmp(&(b.score, b.category, &b.label))
+                (!exact(a), a.score, a.category, &a.label).cmp(&(
+                    !exact(b),
+                    b.score,
+                    b.category,
+                    &b.label,
+                ))
             });
         }
         items
     }
 
     fn reconcile_layout_state(&mut self) {
+        self.reconcile_activity_link();
         self.chrome.reconcile(&self.layout);
         self.reconcile_file_views();
         self.reconcile_agent_views();
@@ -1787,6 +1891,9 @@ impl Ui {
             .panes
             .retain(|id, _| self.layout.panes.contains_key(id));
         self.reconcile_git_views();
+        if self.document_return.is_some() && self.return_document().is_none() {
+            self.document_return = None;
+        }
         self.terminal_scroll
             .retain(|id, _| self.layout.tabs.contains_key(id));
         if self.terminal_return.is_some_and(|(pane, tab)| {
@@ -1806,7 +1913,7 @@ impl Ui {
             Ok(()) => {
                 if return_to_review {
                     if let Some(agent) = self.review_tab(previous, ReviewSlot::Agent) {
-                        self.chrome.review = Some(previous);
+                        self.chrome.dashboard = Some((previous, Dashboard::CodeReview));
                         let _ = self.layout.apply(Action::Select {
                             group: previous,
                             tab: agent,
@@ -2086,6 +2193,43 @@ impl Ui {
         );
     }
 
+    pub(super) fn show_view(&mut self, view: WorkspaceView) {
+        match view {
+            WorkspaceView::Default => {}
+            WorkspaceView::Sessions => self.set_library(SessionScope::User),
+            WorkspaceView::Files => self.set_navigator(Navigator::Files),
+            WorkspaceView::Git => self.set_navigator(Navigator::Git),
+            WorkspaceView::Activity => self.open(Target::Activity),
+            WorkspaceView::Dashboard => self.activate_control(Control::Dashboard(self.group())),
+            WorkspaceView::Center => self.show_center(center::Page::Sessions),
+            WorkspaceView::Automations => self.show_center(center::Page::Automations),
+            WorkspaceView::Machines => self.show_center(center::Page::Machines),
+        }
+    }
+
+    fn set_library(&mut self, scope: SessionScope) {
+        self.set_navigator(Navigator::Sessions);
+        let pane = self.layout.focused;
+        let state = self.nav.entry((pane, Navigator::Sessions)).or_default();
+        if state.session_scope == scope {
+            return;
+        }
+        // Leave the ordinary library's search and cursor in place while browsing
+        // a separate collection. A selection must never cross that boundary.
+        if state.session_scope == SessionScope::User {
+            state.library_return = Some((std::mem::take(&mut state.filter), state.selected));
+        }
+        (state.filter, state.selected) = if scope == SessionScope::User {
+            state.library_return.take().unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        state.session_scope = scope;
+        state.multi_select = false;
+        state.selected_sessions.clear();
+        self.notice.clear();
+    }
+
     fn set_navigator(&mut self, kind: Navigator) {
         if kind == Navigator::Sessions {
             self.chrome.recents = None;
@@ -2129,9 +2273,73 @@ impl Ui {
             self.notice = "Git views are explicit human reads; model/root remain unchanged".into();
         }
     }
+    fn discard_selection(&mut self, tab: Id) {
+        self.selectable_views.remove(&tab);
+        self.saved_selections.remove(&tab);
+        if self
+            .text_selection
+            .as_ref()
+            .is_some_and(|selection| selection.tab == tab)
+        {
+            self.text_selection = None;
+            self.selection_dragging = false;
+            self.selection_moved = false;
+        }
+    }
+
+    fn forget_find(&mut self, id: Id) {
+        if matches!(self.search.as_ref().map(|s| &s.target), Some(SearchTarget::Main {tab}) if *tab == id)
+        {
+            self.search = None;
+        }
+        if let Some(state) = self.find.remove(&id) {
+            if self.notice == state.notice() {
+                self.notice.clear();
+            }
+        }
+    }
+
+    fn set_snapshot(&mut self, snapshot: Snapshot) {
+        if !Arc::ptr_eq(&self.snapshot.turns, &snapshot.turns) {
+            self.report.take();
+        }
+        if self.snapshot.store_id != snapshot.store_id
+            || self.snapshot.actor != snapshot.actor
+            || self.snapshot.session != snapshot.session
+            || self.snapshot.branch_id != snapshot.branch_id
+        {
+            self.center.forget_return();
+            if self.switching {
+                self.exchange_branch_drafts(&snapshot);
+            }
+            // A current Agent tab follows the writer. Never reuse the old
+            // branch's Find editor, selection or reading position in a new one.
+            let tabs: Vec<_> = self
+                .layout
+                .tabs
+                .values()
+                .filter(|tab| matches!(tab.target, Target::Conversation | Target::Activity))
+                .map(|tab| tab.id)
+                .collect();
+            for id in tabs {
+                self.forget_find(id);
+                self.rendered.remove(&id);
+                self.reading.remove(&id);
+                self.scroll.remove(&id);
+                self.horizontal.remove(&id);
+                self.discard_selection(id);
+            }
+        }
+        self.switching &= snapshot.state_pending;
+        self.snapshot = snapshot;
+    }
+
     fn owner(&mut self, worker: &Worker, command: Command, changes_target: bool) -> bool {
-        if changes_target && (!self.draft.is_empty() || !self.recovery.is_empty()) {
-            self.notice="Draft/recovery preserved: submit or explicitly clear it before changing the session/branch.".into();
+        if self.switching {
+            self.notice = "Wait for the current Agent selection".into();
+            return false;
+        }
+        if changes_target && !self.can_change_branch(&command) {
             return false;
         }
         if let Err(e) = worker.send(command) {
@@ -2139,7 +2347,8 @@ impl Ui {
             false
         } else {
             self.notice.clear();
-            self.snapshot = worker.projection.snapshot();
+            self.switching = changes_target;
+            self.set_snapshot(worker.projection.snapshot());
             true
         }
     }
@@ -2254,11 +2463,23 @@ impl Ui {
             .get(&(pane, Navigator::Sessions))
             .expect("session navigator state exists while rendering");
         let include_unsaved = self.snapshot.session.is_none()
+            && (!self.snapshot.before_first_turn() || !self.draft.is_empty())
             && self
                 .layout
                 .tabs
                 .values()
                 .any(|tab| matches!(tab.target, Target::Conversation));
+        let watched = self
+            .center
+            .watch
+            .iter()
+            .filter(|key| {
+                state.session_scope == SessionScope::User
+                    && self.snapshot.store_id.as_ref() == Some(&key.store)
+                    && self.snapshot.actor == key.actor
+            })
+            .map(|key| (key.session.as_str(), key.branch.as_str()))
+            .collect::<BTreeSet<_>>();
         session_nav::rows(session_nav::Projection {
             sessions: &self.snapshot.sessions,
             subagents: &self.snapshot.subagents,
@@ -2271,15 +2492,19 @@ impl Ui {
             include_unsaved,
         })
         .into_iter()
-        .map(|row| NavigatorRow {
-            label: row.label,
-            item: match row.target {
+        .map(|row| {
+            let mut label = row.label;
+            let item = match row.target {
                 session_nav::Target::Unsaved => NavigatorItem::UnsavedSession,
                 session_nav::Target::Root { session } => NavigatorItem::SessionRoot { session },
                 session_nav::Target::Branch { session, branch } => {
+                    if watched.contains(&(session.as_str(), branch.as_str())) {
+                        label = format!("★ {}", label.strip_prefix("  ").unwrap_or(&label));
+                    }
                     NavigatorItem::SessionBranch { session, branch }
                 }
-            },
+            };
+            NavigatorRow { label, item }
         })
         .collect()
     }
@@ -2398,15 +2623,21 @@ pub async fn event_loop(
     let mut last = tokio::time::Instant::now() - Duration::from_millis(20);
     let mut last_subagent_refresh = tokio::time::Instant::now();
     let mut last_animation = tokio::time::Instant::now();
+    let send_initial = initial.is_some();
     if let Some(prompt) = initial {
         ui.open(Target::Conversation);
         ui.draft
             .set(prompt)
             .map_err(|e| Error::Config(e.to_string()))?;
-        terminal.draw(|f| ui.draw(f))?;
-        ui.send_draft(worker, browser);
     } else {
         ui.owner(worker, Command::Refresh, false);
+    }
+    // Paint once, after subscribing and requesting the library. A placeholder
+    // snapshot must not advertise an empty, ready workspace before refresh.
+    terminal.draw(|f| ui.draw(f))?;
+    ui.schedule_visible_background_work();
+    if send_initial {
+        ui.send_draft(worker, browser);
     }
     loop {
         if ui.snapshot.fatal {
@@ -2464,13 +2695,21 @@ pub async fn event_loop(
                 #[cfg(all(feature = "net", feature = "surfaces"))]
                 ui.expire_remote_documents();
                 match event{Some(Ok(Event::Key(key)))=>ui.key(key,worker,browser),Some(Ok(Event::Paste(text)))=>{
-                if let Some(p)=&mut ui.palette{if let Err(e)=p.paste(&text){ui.notice=e.to_string();}else{let query=p.text().to_owned();ui.sync_palette_file_search(browser,&query);}}
+                if ui.terminal_confirmation.is_some() { /* Never forward paste to a hidden terminal or draft. */ }
+                else if ui.center.is_open(){ui.center.paste(&text);}
+                else if let Some(p)=&mut ui.palette{if let Err(e)=p.paste(&text){ui.notice=e.to_string();}else{let query=p.text().to_owned();ui.sync_palette_file_search(browser,&query);}}
+                else if ui.search.is_some(){ui.paste_search(&text,browser);}
+                else if ui.settings_active(){if let Some(settings)=&mut ui.settings{settings.paste(&text);}}
                 else if ui.terminal_paste(&text){}
+                else if ui.switching && ui.input {ui.notice="Switching Agent · paste not inserted".into();}
                 else if ui.input&&matches!(ui.layout.active(ui.layout.focused).map(|t|&t.target),Some(Target::Conversation)){if let Err(e)=ui.draft.insert(&text){ui.notice=e.to_string();}else{ui.composer.reset_after_external_edit();}}
-            },Some(Ok(Event::Mouse(mouse)))=>ui.mouse(mouse,worker,browser),Some(Ok(Event::Resize(..)))=>{ui.can_submit=false;ui.resize_drag=None;ui.hit_regions.clear();},Some(Ok(_))=>{},Some(Err(e))=>return Err(e.into()),None=>return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"terminal event stream closed")))}dirty=true;},
-            changed=watch.changed()=>{if changed.is_err(){return Err(Error::Storage("workspace owner disconnected"));}ui.snapshot=worker.projection.snapshot();ui.expire_agent_views();
+            },Some(Ok(Event::Mouse(mouse)))=>ui.mouse(mouse,worker,browser),Some(Ok(Event::Resize(..)))=>{ui.can_submit=false;ui.resize_drag=None;ui.hit_regions.clear();ui.center.invalidate_hits();if let Some(c)=&mut ui.terminal_confirmation{c.visible=false;}},Some(Ok(_))=>{},Some(Err(e))=>return Err(e.into()),None=>return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"terminal event stream closed")))}dirty=true;},
+            changed=watch.changed()=>{if changed.is_err(){return Err(Error::Storage("workspace owner disconnected"));}ui.set_snapshot(worker.projection.snapshot());ui.expire_agent_views();
                 if ui.snapshot.rejected_revision!=ui.recovery_seen{
                     ui.recovery_seen=ui.snapshot.rejected_revision;
+                    if ui.exit == Some(Exit::ConfigureProvider) {
+                        ui.exit = None;
+                    }
                     if ui.draft.is_empty(){let _=ui.draft.set(ui.snapshot.rejected_prompt.clone());ui.composer.reset_after_external_edit();ui.notice="Preflight failed; rejected input returned to your composer. No automatic retry.".into();}
                     else{ui.recovery=ui.snapshot.rejected_prompt.clone();ui.notice="Preflight failed. Newer draft retained; recover-draft can restore the older input explicitly.".into();}
                 }
@@ -2484,7 +2723,7 @@ pub async fn event_loop(
             },
             _=tokio::time::sleep_until(subagent_refresh_deadline),if poll_subagents=>{
                 last_subagent_refresh=tokio::time::Instant::now();
-                if worker.send(Command::Refresh).is_ok(){ui.snapshot=worker.projection.snapshot();}
+                if worker.send(Command::Refresh).is_ok(){ui.set_snapshot(worker.projection.snapshot());}
                 dirty=true;
             },
             _=tokio::time::sleep_until(animation_deadline),if animate_progress=>{
@@ -2565,6 +2804,36 @@ fn truncate_cells(text: &str, max: usize) -> String {
     out.push('…');
     out
 }
+impl Snapshot {
+    fn completions(&self, text: &str) -> Vec<crate::tui::completion::Suggestion<'_>> {
+        use crate::tui::completion::{suggestions, Suggestion, Value};
+        suggestions(text, true, |name, parent| match name {
+            "model" => self.model_choices.iter().map(Value::suggestion).collect(),
+            "resume" if parent.is_empty() => self
+                .sessions
+                .iter()
+                .filter(|s| SessionScope::User.includes(s))
+                .map(|s| Suggestion::value(&s.id, &s.title))
+                .collect(),
+            "resume" | "switch" => {
+                let session = if name == "switch" {
+                    self.session.as_deref()
+                } else {
+                    Some(parent)
+                };
+                self.sessions
+                    .iter()
+                    .find(|s| Some(s.id.as_str()) == session && !s.archived)
+                    .into_iter()
+                    .flat_map(|s| &s.branches)
+                    .map(|b| Suggestion::value(&b.name, "Branch"))
+                    .collect()
+            }
+            _ => Vec::new(),
+        })
+    }
+}
+
 fn wrap(text: &str, width: u16) -> Vec<String> {
     let text = aw_workspace::editor::display(text);
     let mut out = vec![String::new()];
@@ -2652,13 +2921,16 @@ mod tests {
                 session_title: None,
                 title_target: None,
                 branch: "main".into(),
-                model: "fixture".into(),
+                model: Some("fixture".into()),
+                model_choices: Default::default(),
                 profile: "fixture".into(),
                 provider: "fixture".into(),
                 effort: String::new(),
                 actor: "unix:fixture".into(),
                 root: "/tmp".into(),
                 agent_root: Some(PathBuf::from("/tmp")),
+                execution_site: "local".into(),
+                working_directory: "/tmp".into(),
                 tools: "off".into(),
                 needs_inspection: false,
                 turns: Arc::new(vec![]),
@@ -2668,9 +2940,12 @@ mod tests {
                 turn_started: None,
                 live_tools: vec![],
                 rejected_prompt: String::new(),
+                rejected_error: None,
                 rejected_revision: 0,
                 activity: std::collections::VecDeque::new(),
                 event_rail: None,
+                #[cfg(feature = "pipelines")]
+                schedules: None,
                 sessions: vec![],
                 subagents: vec![],
                 delegation_budget: None,
@@ -2801,13 +3076,16 @@ mod render_tests {
             session_title: None,
             title_target: None,
             branch: "main".into(),
-            model: "fixture".into(),
+            model: Some("fixture".into()),
+            model_choices: Default::default(),
             profile: "fixture-account".into(),
             provider: "fixture".into(),
             effort: String::new(),
             actor: "unix:fixture".into(),
             root: "/tmp".into(),
             agent_root: Some(PathBuf::from("/tmp")),
+            execution_site: "local".into(),
+            working_directory: "/tmp".into(),
             tools: "off".into(),
             needs_inspection: false,
             turns: Arc::new(vec![]),
@@ -2817,9 +3095,12 @@ mod render_tests {
             turn_started: None,
             live_tools: vec![],
             rejected_prompt: String::new(),
+            rejected_error: None,
             rejected_revision: 0,
             activity: VecDeque::new(),
             event_rail: None,
+            #[cfg(feature = "pipelines")]
+            schedules: None,
             sessions: vec![],
             subagents: vec![],
             delegation_budget: None,
@@ -2949,7 +3230,7 @@ mod render_tests {
         let previous = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
         assert!(matches!(
             ui.composer
-                .handle(&mut ui.draft, previous, &history, true)
+                .handle(&[], &mut ui.draft, previous, &history)
                 .unwrap(),
             ComposerAction::Handled
         ));
@@ -2957,7 +3238,7 @@ mod render_tests {
 
         let next = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
         ui.composer
-            .handle(&mut ui.draft, next, &history, true)
+            .handle(&[], &mut ui.draft, next, &history)
             .unwrap();
         assert_eq!(ui.draft.text(), "scratch");
     }
@@ -2982,6 +3263,64 @@ mod render_tests {
                 aw_agent_core::ToolOutput::text("hello")
             }),
         }
+    }
+
+    #[test]
+    fn activity_problem_opens_exact_wrapped_turn_and_returns_without_touching_draft() {
+        use aw::conversation::Outcome;
+        let mut ui = model();
+        ui.draft.set("unsent draft").unwrap();
+        ui.snapshot.turns = Arc::new(
+            (1..=18)
+                .map(|id| {
+                    let mut turn = turn_with_trace(
+                        "same prompt",
+                        &format!("answer {id} {}", "long ".repeat(60)),
+                        Outcome::Completed,
+                        None,
+                        None,
+                    );
+                    turn.id = id;
+                    if id == 8 {
+                        turn.tool_records
+                            .push(tool_record(aw_agent_core::ToolStatus::Succeeded, true));
+                    }
+                    turn
+                })
+                .collect(),
+        );
+        ui.open(Target::Activity);
+        let tab = ui.layout.active(ui.layout.focused).unwrap().id;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(ui.activity_key(key(KeyCode::Char('f'))));
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let rows = &ui.rendered[&tab];
+        assert_eq!(rows.activity_turns, vec![(0, 7)]);
+        let text = rows.lines.join("\n");
+        assert!(text.contains("failed") && !text.contains("echo hello") && !text.contains("boom"));
+        assert!(ui.activity_key(key(KeyCode::Up)));
+        assert!(ui.activity_key(key(KeyCode::Enter)));
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let chat = ui.layout.active(ui.layout.focused).unwrap().id;
+        let displayed = ui.selectable_views[&chat].lines.join("\n");
+        assert!(displayed.contains("answer 8 ") && !displayed.contains("answer 7 "));
+        assert!(!ui.input && ui.back_to_activity());
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, tab);
+        assert_eq!(ui.selected_activity_turn(tab), Some(7));
+        assert!(ui.activity_key(key(KeyCode::Enter)));
+        ui.open(Target::SessionTree);
+        ui.open(Target::Conversation);
+        ui.input = false;
+        assert!(!ui.back_to_activity(), "unrelated navigation ends the link");
+        ui.open(Target::Activity);
+        assert_eq!(ui.draft.text(), "unsent draft");
+        let generation = ui.snapshot.generation;
+        ui.snapshot.generation += 1;
+        ui.snapshot.turns = Arc::new(ui.snapshot.turns.as_ref().clone());
+        ui.activity_click(tab, activity::Link::Turn(7), generation);
+        assert_eq!(ui.selected_activity_turn(tab), None);
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, tab);
     }
 
     #[test]
@@ -3099,7 +3438,7 @@ mod render_tests {
         let tab = ui.layout.active(group).unwrap().id;
         let styled = ui.conversation_view_lines(72);
         let visible = crate::tui::markdown::plain_lines(&styled);
-        let cached = ui.rendered_lines(tab, &Target::Conversation, 72);
+        let cached = ui.rendered_lines(tab, &Target::Conversation, 72, None);
         assert_eq!(visible, *cached);
         let joined = visible.join("\n");
         assert!(joined.contains("Result"));
@@ -3217,6 +3556,14 @@ mod render_tests {
             ui.layout.active(group).map(|tab| &tab.target),
             Some(Target::File { path, .. }) if path == "src/lib.rs"
         ));
+        ui.focus_main();
+        assert_eq!(ui.preview_navigator(), Some(explorer));
+        ui.apply(Action::SetNavigator {
+            pane: explorer,
+            kind: Navigator::Sessions,
+        });
+        ui.focus_main();
+        assert_eq!(ui.preview_navigator(), None);
     }
 
     #[test]
@@ -3454,6 +3801,7 @@ mod render_tests {
         });
         let state = ui.nav.entry((explorer, Navigator::Sessions)).or_default();
         state.display = NavDisplay::List;
+        ui.apply(Action::Focus(explorer));
         ui.snapshot.session = Some("running-session".into());
         ui.snapshot.branch = "main".into();
         ui.snapshot.branch_id = Some("main".into());
@@ -3624,6 +3972,32 @@ mod render_tests {
         assert_eq!(cells[marker + 2].symbol(), "/");
         assert_eq!(cells[marker + 2].fg, palette.accent);
         assert!(cells[marker + 2].modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            buffer[(selected.x + marker as u16 + 2, selected.y + 1)].fg,
+            palette.code
+        );
+
+        ui.snapshot.model_choices = vec![
+            crate::tui::completion::Value::new("current", "Current model"),
+            crate::tui::completion::Value::new("vendor/next", "Configured model"),
+        ]
+        .into();
+        ui.draft.set("/model ").unwrap();
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        let second = ui
+            .hit_regions
+            .iter()
+            .find(|r| matches!(r.hit, Hit::SlashRow { row: 1, .. }))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row = (0..buf.area.width)
+            .map(|x| buf[(x, second.area.y)].symbol())
+            .collect::<String>();
+        assert!(row.contains("vendor/next"));
+        assert_eq!(
+            ui.snapshot.completions(ui.draft.text())[1].complete(ui.draft.text()),
+            "/model vendor/next"
+        );
     }
 
     #[test]
@@ -3638,7 +4012,7 @@ mod render_tests {
             .iter()
             .map(|c| c.symbol())
             .collect::<String>();
-        assert!(text.contains("Agent"));
+        assert!(text.contains("Conversation"));
         assert!(text.contains("draft remains local"));
         assert!(ui.can_submit);
     }
@@ -3732,7 +4106,7 @@ mod render_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains("Agent: Bird research"));
+        assert!(text.contains("Bird research") && text.contains("Conversation"));
         assert!(matches!(
             ui.layout.active(ui.group()).map(|tab| &tab.target),
             Some(Target::Conversation)
@@ -3766,11 +4140,14 @@ mod render_tests {
             scope_id: ScopeId::launch(),
             path: "a.txt".into(),
         };
-        let first = ui.rendered_lines(9, &target, 80);
-        let second = ui.rendered_lines(9, &target, 80);
+        let first = ui.rendered_lines(9, &target, 80, None);
+        let second = ui.rendered_lines(9, &target, 80, None);
         assert!(Arc::ptr_eq(&first, &second));
         ui.file_revision += 1;
-        assert!(!Arc::ptr_eq(&first, &ui.rendered_lines(9, &target, 80)));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &ui.rendered_lines(9, &target, 80, None)
+        ));
     }
 
     #[test]
@@ -3809,6 +4186,33 @@ mod render_tests {
                 <= u16::from(ui.ui_config.autocomplete_max_visible).saturating_add(2),
             "slash suggestions must stay attached immediately above the composer"
         );
+    }
+
+    #[test]
+    fn terminal_actions_fail_closed_for_remote_execution_and_unseen_host_consent() {
+        let mut ui = model();
+        ui.execution = terminals::Execution::Remote;
+        for action in [
+            "terminal-start",
+            "terminal-start-host",
+            "terminal-start-clean",
+        ] {
+            assert!(!ui.request_terminal(action));
+            assert!(ui.notice.contains("no authorized interactive PTY"));
+        }
+        ui.execution = terminals::Execution::Local;
+        ui.ui_config.terminal.confirm_host = aw::config::HostConfirmation::Always;
+        assert!(ui.request_terminal("terminal-start-host"));
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        ui.confirm_terminal_key(yes);
+        assert!(ui.terminal_confirmation.is_some());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        assert!(ui.terminal_confirmation.as_ref().unwrap().visible);
+        ui.snapshot.session = Some("other".into());
+        ui.confirm_terminal_key(yes);
+        assert!(ui.notice.contains("Session changed"));
+        assert!(ui.terminal_confirmation.is_none() && !ui.terminal_pending);
     }
 
     #[test]
@@ -4859,7 +5263,7 @@ mod render_tests {
             .insert((explorer, Navigator::Sessions), NavState::default());
         let rows = ui.session_rows(explorer);
         assert!(rows.iter().any(|row| {
-            row.label == "New ○" && matches!(row.item, NavigatorItem::UnsavedSession)
+            row.label == "Draft" && matches!(row.item, NavigatorItem::UnsavedSession)
         }));
         ui.nav
             .entry((explorer, Navigator::Sessions))
@@ -4871,8 +5275,7 @@ mod render_tests {
             .any(|row| matches!(row.item, NavigatorItem::UnsavedSession)));
     }
 
-    #[test]
-    fn sessions_subtitle_switches_user_autonomous_and_tree_groups_forks() {
+    pub(super) fn model_with_fork() -> Ui {
         let mut ui = model();
         ui.snapshot.sessions = vec![
             crate::workspace::owner::SavedSession {
@@ -4914,8 +5317,29 @@ mod render_tests {
         let explorer = ui.explorer_pane().unwrap();
         ui.nav
             .insert((explorer, Navigator::Sessions), NavState::default());
+        ui.snapshot.store_id = Some("fixture".into());
+        ui
+    }
+
+    #[test]
+    fn automation_is_opt_in_and_the_session_tree_preserves_forks() {
+        let mut ui = model_with_fork();
+        let explorer = ui.explorer_pane().unwrap();
         let user_rows = ui.session_rows(explorer);
         assert!(user_rows.iter().any(|row| row.label.contains("User work")));
+        let is_auto = |item: &PaletteItem| matches!(&item.target, PaletteTarget::Session { session, .. } if session == "auto-session");
+        assert!(!ui.palette_items("Autonomous run").iter().any(is_auto));
+        let completions = ui.snapshot.completions("/resume ");
+        assert!(completions
+            .iter()
+            .any(|item| item.description == "User work"));
+        assert!(!completions.iter().any(|item| item.name == "auto-session"));
+        assert!(ui.palette_items("#automation").iter().any(is_auto));
+        assert!(ui.palette_items("#automation auto").iter().any(is_auto));
+        assert!(!ui
+            .palette_items("#automation User work")
+            .iter()
+            .any(is_auto));
         assert!(user_rows.iter().any(|row| row.label.contains("└─ feature")));
         assert!(!user_rows
             .iter()
@@ -4929,11 +5353,21 @@ mod render_tests {
             .iter()
             .any(|row| row.label.contains("Autonomous run")));
         assert!(!auto_rows.iter().any(|row| row.label.contains("User work")));
+        assert_eq!(auto_rows.len(), 2);
+        assert!(matches!(
+            auto_rows[0].item,
+            NavigatorItem::SessionRoot { .. }
+        ));
+        assert!(auto_rows[1].label.contains("└─ Main"));
+        ui.set_navigator(Navigator::Files);
+        assert!(matches!(
+            ui.palette_items("Sessions")
+                .first()
+                .map(|item| &item.target),
+            Some(PaletteTarget::Control(Control::Library(SessionScope::User)))
+        ));
 
-        ui.nav
-            .entry((explorer, Navigator::Sessions))
-            .or_default()
-            .session_scope = SessionScope::User;
+        ui.set_library(SessionScope::User);
         let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
         terminal.draw(|f| ui.draw(f)).unwrap();
         let text = terminal
@@ -4943,14 +5377,14 @@ mod render_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains("User"));
-        assert!(text.contains("Autonomous"));
+        assert!(text.contains("User work"));
+        assert!(!text.contains("Autonomous"));
         // The title owns project + branch; Help retains the exact browsing root.
         let title = (0..120)
             .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
             .collect::<String>();
         assert!(
-            title.contains("aw  /  tmp") && title.contains("◆ main"),
+            title.contains("aw  /  tmp") && !title.contains("◆ main"),
             "{title}"
         );
         assert!(!text.contains("cwd /tmp"));
@@ -4958,6 +5392,21 @@ mod render_tests {
             .content_lines(&Target::Help, 120)
             .iter()
             .any(|line| line.contains("Explicit human browsing root: /tmp")));
+        for name in ["Command Center", "Automations", "Machines", "Settings"] {
+            assert!(text.contains(name), "{name}");
+        }
+        ui.show_center(center::Page::Sessions);
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("User work") && text.contains("Watch 0"));
+        assert!(!text.contains("Autonomous run"));
+        assert_eq!(ui.draft.text(), "draft remains local");
     }
 
     #[test]
@@ -5007,16 +5456,18 @@ mod render_tests {
 
         let visible = ui.session_rows(explorer);
         assert!(visible.iter().any(|row| {
-            matches!(&row.item, NavigatorItem::SessionRoot { session } if session == "child")
+            matches!(&row.item, NavigatorItem::SessionBranch { session, branch } if session == "child" && branch == "main")
         }));
         assert!(!visible
             .iter()
             .any(|row| row.label.contains("Archived parent")));
 
-        ui.nav
-            .get_mut(&(explorer, Navigator::Sessions))
-            .unwrap()
-            .session_scope = SessionScope::Archived;
+        assert!(!ui
+            .palette_items("Archived parent")
+            .iter()
+            .any(|item| matches!(
+            &item.target, PaletteTarget::Session { session, .. } if session == "parent")));
+        ui.activate_control(Control::Library(SessionScope::Archived));
         let archived = ui.session_rows(explorer);
         assert!(archived
             .iter()
@@ -5368,42 +5819,54 @@ mod render_tests {
     }
 
     #[test]
-    fn session_scope_rendered_label_is_inside_its_mouse_hit_region() {
+    fn library_has_one_rail_and_archive_has_its_own_back_action() {
         let mut ui = model();
-        let explorer = ui.explorer_pane().unwrap();
-        ui.nav
-            .insert((explorer, Navigator::Sessions), NavState::default());
-        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        ui.draft.clear();
+        let pane = ui.explorer_pane().unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(149, 75)).unwrap();
         terminal.draw(|frame| ui.draw(frame)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let mut found = None;
-        for y in 0..buffer.area.height {
-            let line = (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>();
-            if let Some(byte_x) = line.find("Autonomous") {
-                let cell_x = UnicodeWidthStr::width(&line[..byte_x]) as u16;
-                found = Some((cell_x, y));
-                break;
-            }
+        let screen = |t: &Terminal<TestBackend>| {
+            t.backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let body = screen(&terminal);
+        assert!(body.contains("Sessions") && body.contains("+ New") && body.contains("Search  F1"));
+        for old in [
+            "Projects",
+            "Autonomous",
+            "Archived",
+            "New ○",
+            "No activity yet",
+            "Start a conversation",
+        ] {
+            assert!(!body.contains(old), "{old}");
         }
-        let (x, y) = found.expect("Autonomous label rendered");
-        let hit = ui
+        assert_eq!(body.matches("Activity").count(), 1);
+        assert!(ui
             .hit_regions
             .iter()
-            .find(|region| {
-                matches!(
-                    region.hit,
-                    Hit::SessionScope {
-                        scope: SessionScope::Autonomous,
-                        ..
-                    }
-                )
-            })
-            .expect("Autonomous hit region");
-        assert!(hit.area.x <= x);
-        assert!(hit.area.x.saturating_add(hit.area.width) >= x + "Autonomous".len() as u16);
-        assert_eq!(hit.area.y, y);
+            .any(|r| matches!(r.hit, Hit::NewConversation)));
+        ui.nav.get_mut(&(pane, Navigator::Sessions)).unwrap().filter = "original".into();
+        let archive = ui
+            .palette_items(">Archive")
+            .into_iter()
+            .find(|i| i.label == "Archive")
+            .unwrap();
+        let PaletteTarget::Control(archive) = archive.target else {
+            panic!("expected archive action")
+        };
+        ui.activate_control(archive);
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        let body = screen(&terminal);
+        assert!(body.contains("Archive is empty") && body.contains("‹ Back"));
+        assert!(!body.contains("original") && !body.contains("+ New"));
+        assert!(ui.hit_regions.iter().any(|r| matches!(r.hit, Hit::NavigatorKind { pane: id, kind: Navigator::Sessions } if id == pane)));
+        ui.set_library(SessionScope::User);
+        assert_eq!(ui.nav[&(pane, Navigator::Sessions)].filter, "original");
     }
 
     #[test]
@@ -5445,6 +5908,73 @@ mod render_tests {
             .collect::<String>();
         assert!(edit.contains("draft remains local"));
         assert!(!edit.contains("Message ·"));
+    }
+
+    #[test]
+    fn conversation_find_tracks_projection_without_moving_the_reader_or_draft() {
+        let mut ui = model();
+        ui.open(Target::Conversation);
+        let tab = ui.layout.active(ui.layout.focused).unwrap().id;
+        let turns = (0..9)
+            .map(|id| {
+                let mut turn = turn_with_trace(
+                    "find the answer",
+                    &format!("{}\n\nNeedle {id}", "wide paragraph ".repeat(27)),
+                    aw::conversation::Outcome::Completed,
+                    None,
+                    None,
+                );
+                turn.id = id;
+                turn
+            })
+            .collect();
+        ui.snapshot.turns = Arc::new(turns);
+        let mut wide = Terminal::new(TestBackend::new(145, 36)).unwrap();
+        wide.draw(|frame| ui.draw(frame)).unwrap();
+        let bottom = ui.scroll[&tab];
+        ui.input = true;
+        ui.start_search();
+        assert!(!ui.input);
+        for c in "needle".chars() {
+            ui.search_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_ne!(ui.scroll[&tab], bottom);
+        ui.search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ui.input);
+        assert_eq!(ui.scroll[&tab], bottom);
+
+        ui.input = false;
+        ui.update_find(tab, "NEEDLE".into(), true);
+        let original = ui.find[&tab].matches.clone();
+        assert_eq!(original.len(), 9);
+        assert!(ui.cycle_find(false));
+        let mut narrow = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        narrow.draw(|frame| ui.draw(frame)).unwrap();
+        let state = &ui.find[&tab];
+        assert_ne!(original, state.matches);
+        assert_eq!(state.selected, 8);
+        for &row in &state.matches {
+            assert!(ui.rendered[&tab].lines[row].contains("Needle"));
+        }
+        assert!(ui.cycle_find(true));
+        assert_eq!(ui.find[&tab].selected, 0);
+        let reading = ui.scroll[&tab].offset();
+        let mut live = ui.snapshot.clone();
+        live.generation += 1;
+        live.pending_prompt = "new needle".into();
+        ui.set_snapshot(live);
+        narrow.draw(|frame| ui.draw(frame)).unwrap();
+        assert_eq!(ui.find[&tab].matches.len(), 10);
+        assert_eq!(ui.notice, "Match 1 of 10 · n/N");
+        assert_eq!(ui.scroll[&tab].offset(), reading);
+
+        ui.start_search();
+        let mut next = ui.snapshot.clone();
+        next.branch_id = Some("other".into());
+        ui.set_snapshot(next);
+        assert!(!ui.find.contains_key(&tab) && ui.search.is_none());
+        assert!(!ui.rendered.contains_key(&tab) && !ui.scroll.contains_key(&tab));
+        assert_eq!(ui.draft.text(), "draft remains local");
     }
 
     #[test]
@@ -5608,6 +6138,12 @@ mod render_tests {
             path: "a/very/long/path/that/forces/the/tab/strip/to/fold.rs".into(),
         });
         let group = ui.group();
+        let original = ui.layout.active(group).unwrap().id;
+        assert_eq!(ui.tab_labels()[&original].text(24), "fold.rs");
+        ui.open(Target::File {
+            scope_id: ScopeId::launch(),
+            path: "other/to/fold.rs".into(),
+        });
         let mut terminal = Terminal::new(TestBackend::new(28, 24)).unwrap();
         terminal.draw(|f| ui.draw(f)).unwrap();
         let rows = ui
@@ -5622,8 +6158,22 @@ mod render_tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(rows.len(), 1, "narrow tabs retain one header row");
         let active = ui.layout.active(group).unwrap().id;
-        assert!(ui.hit_regions.iter().any(|region| matches!(region.hit,
-            Hit::GroupTab { group: candidate, tab } if candidate == group && tab == active)));
+        let hit = ui
+            .hit_regions
+            .iter()
+            .find(|region| {
+                matches!(region.hit,
+            Hit::GroupTab { group: candidate, tab } if candidate == group && tab == active)
+            })
+            .unwrap()
+            .area;
+        let painted = (hit.x..hit.right())
+            .map(|x| terminal.backend().buffer()[(x, hit.y)].symbol())
+            .collect::<String>();
+        assert!(painted.contains("fold.rs · other/to"), "{painted}");
+        assert_eq!(ui.tab_labels()[&original].text(24), "fold.rs · strip/to");
+        ui.apply(Action::CloseTab { group, tab: active });
+        assert_eq!(ui.tab_labels()[&original].text(24), "fold.rs");
     }
 
     #[test]

@@ -423,7 +423,7 @@ pub fn auxiliary_lines(
 
 /// Text is the authoritative outcome, even in monochrome/16-color terminals.
 /// A misleading "succeeded" tool status with an error output is a failure.
-pub(super) fn factual_tool_status(record: &aw_agent_core::ToolRecord) -> &'static str {
+pub(crate) fn factual_tool_status(record: &aw_agent_core::ToolRecord) -> &'static str {
     use aw_agent_core::ToolStatus::*;
     match record.status {
         Denied => "denied",
@@ -612,6 +612,14 @@ pub fn live_lines(
 }
 
 pub fn transcript_lines(state: TranscriptProjection<'_>) -> Vec<Line<'static>> {
+    transcript_with_offsets(state, |_| {})
+}
+
+/// Report prompt starts in the same coordinates as the rendered transcript.
+pub(crate) fn transcript_with_offsets(
+    state: TranscriptProjection<'_>,
+    mut start: impl FnMut(usize),
+) -> Vec<Line<'static>> {
     let TranscriptProjection {
         header,
         header_mode,
@@ -641,6 +649,7 @@ pub fn transcript_lines(state: TranscriptProjection<'_>) -> Vec<Line<'static>> {
         if !out.is_empty() {
             out.push(Line::default());
         }
+        start(out.len());
         out.extend(prompt_lines(&turn.prompt, ui, content_width));
         out.push(Line::default());
         let stats = if index + 1 == turns.len() {

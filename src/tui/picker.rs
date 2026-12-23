@@ -19,6 +19,7 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub detail: String,
+    pub autonomous: bool,
 }
 
 pub fn choose(
@@ -80,12 +81,24 @@ pub fn choose(
     }
 }
 
+/// Match a whole tag, not a title, substring or id prefix.
+pub(crate) fn automation_query(query: &str) -> Option<&str> {
+    let query = query.trim();
+    let tag = query.split_whitespace().next()?;
+    tag.eq_ignore_ascii_case("#automation")
+        .then(|| query[tag.len()..].trim_start())
+}
+
 fn filtered_indices(choices: &[Choice], query: &str) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
+    let automation = automation_query(query);
+    let query = automation.unwrap_or(query).trim().to_lowercase();
     choices
         .iter()
         .enumerate()
         .filter_map(|(index, choice)| {
+            if choice.autonomous != automation.is_some() {
+                return None;
+            }
             (query.is_empty()
                 || choice.label.to_lowercase().contains(&query)
                 || choice.detail.to_lowercase().contains(&query)
@@ -118,7 +131,14 @@ fn draw(
         area,
         palette,
         (Line::styled(title, palette.markdown_strong_style()), &count),
-        (query, "Filter sessions…"),
+        (
+            query,
+            if choices.iter().any(|c| c.autonomous) {
+                "Filter sessions… · #automation for automated work"
+            } else {
+                "Filter sessions…"
+            },
+        ),
         note,
         &[
             ("↑↓", "move"),
@@ -157,6 +177,7 @@ mod tests {
                 id: format!("session-{i}"),
                 label: format!("Draft {i}"),
                 detail: format!("/repo/{i}"),
+                autonomous: false,
             })
             .collect();
         let mut query = Editor::default();
@@ -194,16 +215,27 @@ mod tests {
                 id: "s_1".into(),
                 label: "Alpha".into(),
                 detail: "/repo/main".into(),
+                autonomous: false,
             },
             Choice {
                 id: "s_2".into(),
                 label: "Beta".into(),
                 detail: "/other".into(),
+                autonomous: false,
+            },
+            Choice {
+                id: "s_3".into(),
+                label: "Alpha".into(),
+                detail: "/repo/nightly".into(),
+                autonomous: true,
             },
         ];
         assert_eq!(filtered_indices(&choices, "alpha"), vec![0]);
         assert_eq!(filtered_indices(&choices, "repo"), vec![0]);
         assert_eq!(filtered_indices(&choices, "s_2"), vec![1]);
         assert_eq!(filtered_indices(&choices, ""), vec![0, 1]);
+        assert_eq!(filtered_indices(&choices, "#automation"), vec![2]);
+        assert_eq!(filtered_indices(&choices, "#Automation nightly"), vec![2]);
+        assert!(filtered_indices(&choices, "#automation main").is_empty());
     }
 }

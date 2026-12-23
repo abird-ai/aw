@@ -22,12 +22,35 @@ aw workspace
 aw web
 ```
 
+[`aw web`](.agents/docs/CLI.md#51-aw-web) defaults to `127.0.0.1:8787` and
+`--web-mode auto`: local Settings on loopback, pairing on network listeners.
+Use `--web-mode paired` to require a code even on loopback. Explicit
+`--web-mode local` gives anyone who can reach the listener owner access
+without pairing. HTTP is unencrypted. `--web-listen :0` picks a free local port.
+For remote owner Settings, [`--web-mode trusted`](.agents/docs/CLI.md#trusted-browser-standalone-https)
+requires HTTPS and remembers up to four browser profiles for 30 days each.
+Use **Settings → Devices & Access** to pair, rename or revoke a browser.
+On a Tailscale node with HTTPS enabled, `aw web --web-mode trusted --web-tailscale-cert`
+binds its private IP and requests its certificate. Issuance puts the node's DNS
+name in public certificate logs. Append [`--web-save-defaults`](.agents/docs/CLI.md#saved-web-defaults)
+to save the launch settings instead of starting a listener. Then use `aw web`.
+On Linux with systemd, run [`aw web service install`](.agents/docs/CLI.md#background-web-service-linux)
+from the intended workspace, then `aw web service start`. Use `aw web service pair`
+for the first code. `aw web service enable` starts AW with your user manager,
+normally at login. For startup before login, `aw web service enable-boot`
+also enables lingering for **all services under your account**.
+
 On first launch, choose a provider and model. Work with local inference, hosted
-APIs or a configured ZeroGravity endpoint. Run `aw --provider-list-profiles`
-to see [provider presets](crates/aw-providers/README.md#choose-a-provider) and saved profiles offline.
+APIs or a configured ZeroGravity endpoint. In Agent or Workspace, open
+`/connections` to add, edit or test a connection. **Make default** applies to
+future launches. **Use connection** starts a fresh conversation.
+Run `aw --provider-list-profiles` to see [provider presets](crates/aw-providers/README.md#choose-a-provider)
+and saved profiles offline.
 
 The Agent opens fullscreen. Press `F1` for commands, `PgUp` to read earlier
 messages, or `/workspace` to review changes alongside the conversation.
+Use `/sessions` for the SQLite session tree, `/center` for Command Center,
+and `/automations` for pipeline schedules and automated session history.
 `/minimal` returns to Agent. `/quit` restores the shell and may print a short
 result. Use `AW_TUI_RETURN=silent aw` to leave nothing behind, or
 `aw --tui-mode compat` for an append-only terminal. [Terminal controls](.agents/docs/CLI.md#native-terminal-modes)

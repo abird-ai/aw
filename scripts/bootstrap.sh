@@ -20,7 +20,7 @@ else
   cargo metadata --locked --no-deps --format-version 1 >/dev/null
 fi
 # Browser model tests import these packages directly on a fresh checkout.
-npm ci --prefix web --ignore-scripts --no-audit --no-fund
+npm ci --prefix web --include=dev --ignore-scripts --no-audit --no-fund
 printf '\nPrepared locked Cargo/web dependencies. Gate:\n'
 printf '  cargo fmt --all -- --check && cargo test --workspace --locked\n'
 printf '  node --test tests/web_model.test.mjs tests/web_workspace.test.mjs tests/web_context_flow.test.mjs tests/web_multiplayer.test.mjs tests/web_agent_parity.test.mjs tests/web_rich_markdown.test.mjs\n'

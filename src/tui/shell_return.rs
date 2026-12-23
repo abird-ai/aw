@@ -192,6 +192,12 @@ impl crate::Host {
 }
 
 impl ShellReturn {
+    pub fn clear(&mut self) {
+        self.status = None;
+        self.answer = None;
+        self.resume = None;
+    }
+
     pub fn not_sent(&mut self) {
         self.status = Some("not sent");
         self.answer = None;

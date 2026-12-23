@@ -33,6 +33,10 @@ struct Mount {
 pub(super) fn check_matches(matches: &clap::ArgMatches) -> std::result::Result<(), clap::Error> {
     let matches = match matches.subcommand() {
         Some(("agent" | "web", owner)) => owner,
+        Some(("workspace", workspace)) => match workspace.subcommand() {
+            Some(("open", open)) => open,
+            _ => return Ok(()),
+        },
         Some(_) => return Ok(()),
         None => matches,
     };
@@ -51,10 +55,7 @@ pub(super) fn select(args: &super::RunArgs) -> Result<Option<BashSandbox>> {
     let Some(path) = args.bash_sandbox.as_deref() else {
         return Ok(None);
     };
-    if args.app_mode != super::AppModeArg::Agent
-        || args.subagents
-        || args.mcp.execution_site_binding()?.is_some()
-    {
+    if args.subagents || args.mcp.execution_site_binding()?.is_some() {
         return Err(Error::Config(
             "--tools-bash-sandbox requires a local Agent without delegated execution".into(),
         ));

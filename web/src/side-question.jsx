@@ -1,4 +1,4 @@
-import { createEffect, createSignal, on, Show } from "solid-js";
+import { createEffect, createSignal, onSettled, Show } from "solid-js";
 import { api } from "./api.js";
 import { renderMarkdown } from "./markdown.js";
 import { canAnswerQuestion, isSubmitKey } from "../model.js";
@@ -50,11 +50,11 @@ export function createSideQuestion({ target, generation, visible, online, expire
     return lookup();
   }
 
-  createEffect(on(target, () => { clear(); setDraft(""); setOpened(null); }));
-  createEffect(on([target, visible, online, generation], () => {
+  createEffect(target, () => { clear(); setDraft(""); setOpened(null); });
+  createEffect(() => [target(), visible(), online(), generation()], () => {
     if (source()) void inspect();
     else clear();
-  }));
+  });
 
   async function submit(action, text) {
     const original = source();
@@ -89,7 +89,10 @@ export function createSideQuestion({ target, generation, visible, online, expire
     } finally {
       if (active === epoch) {
         setBusy(false);
-        if (refreshPending) { refreshPending = false; void inspect(); }
+        if (refreshPending) {
+          refreshPending = false;
+          onSettled(() => { if (active === epoch) void inspect(); });
+        }
       }
     }
   }
@@ -98,8 +101,9 @@ export function createSideQuestion({ target, generation, visible, online, expire
   function open(focus = false) {
     setOpened(true);
     setReceipt(null);
-    if (focus) queueMicrotask(() => { if (editor?.isConnected) editor.focus(); });
-    return inspect();
+    if (focus) onSettled(() => { if (editor?.isConnected) editor.focus(); });
+    if (busy()) { refreshPending = true; return; }
+    return lookup();
   }
   return {
     target, draft, setDraft, expanded, receipt, error, busy, clear, inspect, source,

@@ -84,7 +84,7 @@ fn surface_binding(
         owner: app.0.session.actor.clone(),
         recipient: recipient.clone(),
         source_id: target.source_id.clone(),
-        site: app.0.authority.clone(),
+        site: app.0.browser.primary.authority.clone(),
         resource,
         parent: delegation::ParentAuthority::Surface {
             owner_epoch: target.owner_epoch.clone(),

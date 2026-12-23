@@ -10,18 +10,167 @@ impl TerminalRoot {
     pub(super) fn launch(
         self,
         pool: terminals::Pool,
-        shell: PathBuf,
+        shell: terminals::Shell,
         owner: String,
     ) -> std::result::Result<String, String> {
         if let Some(access) = self.access {
             access.validate_binding().map_err(|error| format!("Git repository changed or unavailable; reconnect before starting a terminal: {error}"))?;
         }
-        pool.launch(self.path, shell, owner)
+        pool.launch_shell(self.path, shell, owner)
             .map_err(|error| error.to_string())
     }
 }
 
+// Positions are display rows of typed hunks in one retained Review. Scroll
+// offsets alone cannot distinguish two hunks visible in the same viewport.
+pub(super) const REVIEW_HEADER_ROWS: usize = 2;
+
+#[derive(Default)]
+pub(super) struct Hunks {
+    starts: Vec<usize>,
+    selected: Option<usize>,
+    added: usize,
+    removed: usize,
+    truncated: bool,
+}
+
+impl Hunks {
+    fn new(review: git::ReviewDisplay<'_>) -> Self {
+        let mut hunks = Self {
+            truncated: review.truncated_display,
+            ..Self::default()
+        };
+        for (index, line) in review.lines.iter().enumerate() {
+            match line.kind {
+                aw_git::LineKind::Hunk => hunks.starts.push(index + REVIEW_HEADER_ROWS),
+                aw_git::LineKind::Added => hunks.added += 1,
+                aw_git::LineKind::Removed => hunks.removed += 1,
+                _ => {}
+            }
+        }
+        hunks
+    }
+
+    fn step(&mut self, forward: bool, top: usize, height: usize) -> Option<usize> {
+        let len = self.starts.len();
+        if len == 0 {
+            return None;
+        }
+        let visible = top..top.saturating_add(height);
+        let index = match self.selected.filter(|&i| visible.contains(&self.starts[i])) {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None if forward => self.starts.partition_point(|&row| row < top) % len,
+            None => (self.starts.partition_point(|&row| row < top) + len - 1) % len,
+        };
+        self.selected = Some(index);
+        Some(self.starts[index])
+    }
+}
+
 impl Ui {
+    fn review_hunks(&mut self, tab: Id) -> Option<&mut Hunks> {
+        let Target::Diff { review } = &self.layout.tabs.get(&tab)?.target else {
+            return None;
+        };
+        let entry = self.git.reviews.get(review)?;
+        Some(
+            self.hunks
+                .entry(tab)
+                .or_insert_with(|| Hunks::new(entry.display())),
+        )
+    }
+
+    pub(super) fn step_hunk(&mut self, forward: bool) -> bool {
+        let Some(active) = self.layout.active(self.layout.focused).cloned() else {
+            return false;
+        };
+        let tab = active.id;
+        let top = self.scroll.get(&tab).map_or(0, Viewport::offset);
+        let height = self
+            .selectable_views
+            .get(&tab)
+            .map_or(1, |view| usize::from(view.area.height));
+        let Some(row) = self
+            .review_hunks(tab)
+            .and_then(|hunks| hunks.step(forward, top, height))
+        else {
+            self.notice = "No text hunks in the focused Review".into();
+            return false;
+        };
+        self.horizontal.remove(&tab);
+        // Leave room for the edit after the hunk's leading context.
+        let viewport = self.configure_active_viewport(tab, &active.target);
+        viewport.home();
+        viewport.scroll(row as isize);
+        self.notice.clear();
+        true
+    }
+
+    pub(super) fn hunk_bar(
+        &mut self,
+        frame: &mut Frame<'_>,
+        tab: Id,
+        area: &mut Rect,
+    ) -> Option<usize> {
+        let hunks = self.review_hunks(tab)?;
+        let selected = hunks.selected.map(|i| hunks.starts[i]);
+        if area.height < 4 || area.width < 16 {
+            return selected;
+        }
+        let mut bar = chrome::take_rows(area, 1);
+        let count = hunks.starts.len();
+        let position = match hunks.selected {
+            Some(index) => format!("Hunk {}/{count}", index + 1),
+            None if count == 1 => "1 hunk".into(),
+            None if count == 0 => "No text hunks".into(),
+            None => format!("{count} hunks"),
+        };
+        let partial = if hunks.truncated { "Partial · " } else { "" };
+        let summary = format!("{partial}{position}  +{} −{}", hunks.added, hunks.removed);
+        let generation = self.layout_generation;
+        let hit = |verb| {
+            Some(Hit::Review {
+                tab,
+                verb,
+                generation,
+            })
+        };
+        let reviewed = self
+            .git_tab_bindings
+            .get(&tab)
+            .is_some_and(|(id, _)| self.git.reviewed.contains(id));
+        if bar.width >= 38 {
+            let mark = if reviewed {
+                "r ✓ Reviewed"
+            } else {
+                "r □ Reviewed"
+            };
+            self.right_label(frame, &mut bar, mark, hit("reviewed"));
+        }
+        if count > 0 {
+            let full = bar.width >= 36;
+            self.right_label(
+                frame,
+                &mut bar,
+                if full { "] Next" } else { "]" },
+                hit("hunk-next"),
+            );
+            self.right_label(
+                frame,
+                &mut bar,
+                if full { "[ Prev" } else { "[" },
+                hit("hunk-prev"),
+            );
+        }
+        let palette = crate::tui::theme::palette_for(&self.ui_config);
+        frame.render_widget(
+            Paragraph::new(summary).style(Style::default().fg(palette.muted)),
+            bar,
+        );
+        selected
+    }
+
     pub(super) fn owned_navigator(&self) -> Option<Id> {
         let container = self
             .layout
@@ -64,7 +213,7 @@ impl Ui {
     pub(super) fn git_context_label(&self, context: &GitContextId) -> String {
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if let Some(label) = self.git.fresh_remote_label(context) {
-            return aw_workspace::editor::display(label);
+            return aw_workspace::editor::display(&label);
         }
         if git::remote_id(&context.0) {
             return "Remote Git".into();
@@ -167,7 +316,7 @@ impl Ui {
         for (tab, review, resource_changed) in changed {
             if resource_changed {
                 if git::remote_id(&review) {
-                    self.find.remove(&tab);
+                    self.forget_find(tab);
                 }
                 self.discard_git_derived(tab);
             } else if self.find_cancel.contains_key(&tab) {
@@ -176,6 +325,10 @@ impl Ui {
                 }
             }
         }
+        self.git
+            .reviewed
+            .retain(|id| self.git.reviews.contains_key(id));
+        self.hunks.retain(|tab, _| bindings.contains_key(tab));
         self.git_tab_bindings = bindings;
         self.diff_highlights
             .retain(|id, _| self.git.review_access(id).is_some());
@@ -209,6 +362,7 @@ impl Ui {
     }
 
     fn discard_git_derived(&mut self, tab: Id) {
+        self.hunks.remove(&tab);
         if let Some(cancel) = self.find_cancel.remove(&tab) {
             cancel.store(true, Ordering::Release);
         }
@@ -217,21 +371,12 @@ impl Ui {
             find.matches.clear();
             find.selected = 0;
         }
-        self.saved_selections.remove(&tab);
-        self.selectable_views.remove(&tab);
+        self.discard_selection(tab);
         self.rendered.remove(&tab);
-        if self
-            .text_selection
-            .as_ref()
-            .is_some_and(|selection| selection.tab == tab)
-        {
-            self.text_selection = None;
-            self.selection_dragging = false;
-            self.selection_moved = false;
-        }
     }
 
     pub(super) fn reset_git_lifetime(&mut self) {
+        self.document_return = None;
         self.git_epoch = self.git_epoch.saturating_add(1);
         self.diff_highlights.clear();
         let tabs = self
@@ -245,7 +390,11 @@ impl Ui {
         }
     }
 
-    pub(super) fn terminal_git_root(&self) -> std::result::Result<TerminalRoot, String> {
+    pub(super) fn terminal_root(&self, use_git: bool) -> std::result::Result<TerminalRoot, String> {
+        let session = || TerminalRoot {
+            path: self.snapshot.working_directory.clone(),
+            access: None,
+        };
         if self.layout.active(self.layout.focused).is_some_and(|tab| {
             matches!(
                 tab.target,
@@ -271,6 +420,9 @@ impl Ui {
                     "Remote Git is read-only; focus a Local view before starting a terminal."
                         .into(),
                 );
+            }
+            if !use_git {
+                return Ok(session());
             }
             let access = self.git.contexts.access(context).ok_or_else(|| {
                 "Git repository unavailable. Reconnect it before starting a terminal.".to_string()
@@ -300,6 +452,9 @@ impl Ui {
                         .into(),
                 );
             }
+            if !use_git {
+                return Ok(session());
+            }
             let access = self.git.review_access(review).ok_or_else(|| {
                 "Git review unavailable. Reopen it before starting a terminal.".to_string()
             })?;
@@ -315,10 +470,7 @@ impl Ui {
                 access: Some(access),
             });
         }
-        Ok(TerminalRoot {
-            path: self.root.clone(),
-            access: None,
-        })
+        Ok(session())
     }
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
@@ -542,6 +694,19 @@ impl Ui {
                 };
                 let focused = self.layout.focused;
                 let input = self.input;
+                // Folded Explorer: show the requested Review only while the
+                // originating row still has focus. Respect explicit zoom.
+                let follow = focused == origin.pane
+                    && !self.maximized
+                    && self.pane_visible(focused)
+                    && !self.pane_visible(group)
+                    && matches!(
+                        self.layout.panes.get(&focused),
+                        Some(Pane::Navigator {
+                            kind: Navigator::Git
+                        })
+                    )
+                    && self.git.selection_matches(focused, &review);
                 self.apply(Action::Open {
                     group,
                     target: Target::Diff {
@@ -549,8 +714,10 @@ impl Ui {
                     },
                     pinned: false,
                 });
-                self.apply(Action::Focus(focused));
-                self.input = input;
+                if !follow || self.review_id().as_deref() != Some(&review) {
+                    self.apply(Action::Focus(focused));
+                    self.input = input;
+                }
                 self.schedule_diff_highlight(&review);
             }
         }
@@ -584,9 +751,7 @@ mod tests {
                 a: base.join("checkout alpha雪"),
                 b: base.join("checkout betaλ"),
                 base,
-                git: std::env::var_os("AW_GIT")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| "/usr/bin/git".into()),
+                git: git::fixture_git(),
             };
             std::fs::create_dir(&repo.a).unwrap();
             repo.run(&repo.a, &["init", "-b", "main"]);
@@ -653,6 +818,7 @@ mod tests {
         let mut snapshot = super::super::render_tests::projection();
         snapshot.root = repo.a.display().to_string();
         snapshot.agent_root = Some(repo.a.clone());
+        snapshot.working_directory = repo.a.clone();
         let mut ui = Ui::new(
             Workspace::default(),
             "draft 界 keep caret".into(),
@@ -727,6 +893,60 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn next_hunk_advances_even_when_both_headers_fit_without_scrolling() {
+        let repo = Repo::new();
+        let path = repo.a.join("src/lib.rs");
+        let contents = (0..120)
+            .map(|row| {
+                if matches!(row, 12 | 103) {
+                    format!("// EDIT {row}\n")
+                } else {
+                    format!("// BASE {row}\n")
+                }
+            })
+            .collect::<String>();
+        std::fs::write(&path, contents).unwrap();
+        let mut ui = fixture(&repo);
+        let pane = ui.layout.focused;
+        let group = ui.group();
+        request_review(&mut ui, pane);
+        settle(&mut ui);
+        let (tab, review) = review_tab(&ui, group);
+        ui.apply(Action::Focus(group));
+        assert!(draw(&mut ui).contains("2 hunks  +2 −2"));
+        std::fs::write(path, "unrelated replacement\n").unwrap();
+        for (forward, expected) in [(true, 1), (true, 2), (true, 1), (false, 2)] {
+            assert!(ui.step_hunk(forward));
+            assert!(draw(&mut ui).contains(&format!("Hunk {expected}/2")));
+            assert_eq!(ui.scroll[&tab].offset(), 0);
+        }
+        assert_eq!(review_tab(&ui, group).1, review);
+        assert_eq!(ui.draft.text(), "draft 界 keep caret");
+        ui.apply(Action::CloseTab { group, tab });
+        assert!(!ui.hunks.contains_key(&tab));
+    }
+
+    #[test]
+    fn folded_git_only_follows_the_row_that_requested_the_review() {
+        let repo = Repo::new();
+        let mut ui = fixture(&repo);
+        let pane = ui.layout.focused;
+        let group = ui.group();
+        let mut terminal = Terminal::new(TestBackend::new(38, 24)).unwrap();
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        assert!(ui.pane_visible(pane) && !ui.pane_visible(group));
+
+        request_review(&mut ui, pane);
+        ui.git.panes.get_mut(&pane).unwrap().selected = 0;
+        settle(&mut ui);
+        assert_eq!(ui.layout.focused, pane, "cursor moved while loading");
+        request_review(&mut ui, pane);
+        settle(&mut ui);
+        assert_eq!(ui.layout.focused, group);
+        assert_eq!(ui.preview_navigator(), Some(pane));
     }
 
     #[test]
@@ -818,6 +1038,9 @@ mod tests {
         ui.git.panes.get_mut(&b).unwrap().filter = "src".into();
         let text = draw(&mut ui);
         assert!(text.contains("checkout alpha雪") && text.contains("checkout betaλ"));
+        let labels = ui.tab_labels();
+        assert_eq!(labels[&a_tab].text(48), "Diff: lib.rs · checkout alpha雪");
+        assert_eq!(labels[&b_tab].text(48), "Diff: lib.rs · checkout betaλ");
         assert!(text.contains("ALPHA雪") && text.contains("BETAλ"));
         assert_eq!(ui.find[&a_tab].query, "ALPHA雪");
         assert_eq!(ui.find[&b_tab].query, "BETAλ");
@@ -892,11 +1115,22 @@ mod tests {
         ui.git_response(reply);
         ui.git.set_mode(a, git::Mode::Changes).unwrap();
         settle(&mut ui);
-        assert_eq!(ui.terminal_git_root().unwrap().path, repo.b);
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.b);
+        assert_eq!(
+            ui.terminal_root(false).unwrap().path,
+            ui.snapshot.working_directory
+        );
         request_review(&mut ui, a);
         let reply = next(&mut ui);
         ui.git_response(reply);
         let (_, new_review) = review_tab(&ui, group);
+        let header = draw(&mut ui).chars().take(480).collect::<String>();
+        assert!(
+            header.contains("View: local")
+                && header.contains("checkout betaλ")
+                && header.contains("Agent tools: local"),
+            "{header}"
+        );
         assert_ne!(old_review, new_review);
         assert_eq!(
             ui.git
@@ -916,6 +1150,29 @@ mod tests {
                 .root(),
             repo.b
         );
+        // The former navigator now owns beta. Reveal alpha without reusing it.
+        let browser = Browser::new(ui.background.clone());
+        let beta = ui.layout.git_context_for(a).unwrap().clone();
+        ui.apply(Action::Select {
+            group,
+            tab: old_tab,
+        });
+        assert_eq!(ui.palette_items(">reveal")[0].label, "Reveal in Git");
+        ui.reveal_document(&browser, "git-reveal").unwrap();
+        let original = ui.layout.focused;
+        assert_ne!(original, a);
+        assert_eq!(ui.return_document(), Some((group, old_tab)));
+        assert_eq!(ui.layout.git_context_for(a), Some(&beta));
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.a);
+        ui.apply(Action::Focus(a));
+        settle(&mut ui);
+        assert_eq!(ui.layout.focused, a);
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.b);
+        let nav = &ui.git.panes[&original];
+        assert!(
+            matches!(&nav.rows()[nav.selected].item, git::Item::Change(c) if c.path.label() == "src/lib.rs")
+        );
+        assert_eq!(ui.snapshot.agent_root.as_ref(), Some(&repo.a));
         let head_a = repo.run(&repo.a, &["rev-parse", "HEAD"]);
         let head_b = repo.run(&repo.b, &["rev-parse", "HEAD"]);
         let file_a = std::fs::read(repo.a.join("src/lib.rs")).unwrap();
@@ -946,7 +1203,70 @@ mod tests {
             group,
             tab: old_tab,
         });
-        assert_eq!(ui.terminal_git_root().unwrap().path, repo.a);
+        // The pinned Review owns its checkout even after the navigator changes.
+        let header = draw(&mut ui).chars().take(480).collect::<String>();
+        assert!(
+            header.contains("checkout alpha雪") && !header.contains("checkout betaλ"),
+            "{header}"
+        );
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.a);
+    }
+
+    #[test]
+    fn reveal_git_selects_exact_change_group_and_branch_across_modes() {
+        let repo = Repo::new();
+        repo.run(&repo.a, &["add", "src/lib.rs"]);
+        std::fs::write(repo.a.join("src/lib.rs"), "also unstaged\n").unwrap();
+        let mut ui = fixture(&repo);
+        let browser = Browser::new(ui.background.clone());
+        let pane = ui.layout.focused;
+        let group = ui.group();
+        let nav = ui.git.panes.get_mut(&pane).unwrap();
+        nav.display = git::Display::Tree;
+        nav.selected = nav
+            .rows()
+            .iter()
+            .position(|row| {
+                matches!(&row.item,
+            git::Item::Change(c) if c.group == aw_git::ChangeGroup::Unstaged)
+            })
+            .unwrap();
+        ui.git.open(pane).unwrap();
+        settle(&mut ui);
+        let nav = ui.git.panes.get_mut(&pane).unwrap();
+        nav.filter = "hidden".into();
+        nav.collapsed.extend([
+            "group:Unstaged".into(),
+            "Unstaged/src".into(),
+            "Staged/src".into(),
+        ]);
+        ui.apply(Action::Focus(group));
+        ui.reveal_document(&browser, "git-reveal").unwrap();
+        assert_eq!(ui.layout.focused, pane);
+        let nav = &ui.git.panes[&pane];
+        assert!(nav.collapsed.contains("Staged/src"));
+        assert!(
+            matches!(&nav.rows()[nav.selected].item, git::Item::Change(c) if c.group == aw_git::ChangeGroup::Unstaged)
+        );
+
+        ui.git.set_mode(pane, git::Mode::Branches).unwrap();
+        settle(&mut ui);
+        let nav = ui.git.panes.get_mut(&pane).unwrap();
+        nav.selected = nav
+            .rows()
+            .iter()
+            .position(|row| matches!(&row.item, git::Item::Branch(b) if !b.current))
+            .unwrap();
+        let expected = nav.rows()[nav.selected].item.clone();
+        ui.git.open(pane).unwrap();
+        settle(&mut ui);
+        ui.git.set_mode(pane, git::Mode::Changes).unwrap();
+        settle(&mut ui);
+        ui.apply(Action::Focus(group));
+        ui.reveal_document(&browser, "git-reveal").unwrap();
+        settle(&mut ui);
+        let nav = &ui.git.panes[&pane];
+        assert_eq!(nav.rows()[nav.selected].item, expected);
     }
 
     #[test]
@@ -1193,12 +1513,14 @@ mod tests {
             let mut ui = fixture(&repo);
             let b = open_other(&mut ui, &repo);
             let context = ui.layout.git_context_for(b).unwrap().clone();
-            let root = ui.terminal_git_root().unwrap();
+            let root = ui.terminal_root(true).unwrap();
             let pool = terminals::Pool::new();
             let worker_pool = pool.clone();
-            let shell = std::env::var_os("AW_BASH")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| "/bin/bash".into());
+            let shell = terminals::Shell::Local {
+                path: None,
+                startup: aw::config::ShellStartup::Clean,
+                confirm: false,
+            };
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel();
             let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -1244,14 +1566,14 @@ mod tests {
         let a_context = ui.layout.git_context_for(a).unwrap().clone();
         let b = open_other(&mut ui, &repo);
         let b_context = ui.layout.git_context_for(b).unwrap().clone();
-        assert_eq!(ui.terminal_git_root().unwrap().path, repo.b);
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.b);
         ui.git.panes.get_mut(&b).unwrap().filter = "lib".into();
         ui.apply(Action::SetNavigator {
             pane: b,
             kind: Navigator::Sessions,
         });
         assert!(ui.git.contexts.access(&b_context).is_some());
-        assert_eq!(ui.terminal_git_root().unwrap().path, repo.a);
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.a);
         ui.apply(Action::SetNavigator {
             pane: b,
             kind: Navigator::Git,
@@ -1259,9 +1581,9 @@ mod tests {
         ui.git.ensure(b);
         settle(&mut ui);
         assert_eq!(ui.git.panes[&b].filter, "lib");
-        assert_eq!(ui.terminal_git_root().unwrap().path, repo.b);
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.b);
         ui.apply(Action::Focus(a));
-        assert_eq!(ui.terminal_git_root().unwrap().path, repo.a);
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.a);
         assert_eq!(ui.layout.git_context_for(a), Some(&a_context));
         let unavailable = GitContextId("saved-external-context".into());
         ui.apply(Action::SetGitContext {
@@ -1275,7 +1597,7 @@ mod tests {
         ui.apply(Action::Focus(b));
         ui.git.ensure(b);
         assert!(ui.git.panes[&b].notice.contains("unavailable"));
-        assert!(ui.terminal_git_root().is_err());
+        assert!(ui.terminal_root(true).is_err());
         assert_eq!(
             ui.git_context_label(ui.layout.git_context_for(b).unwrap()),
             "checkout betaλ · saved label [unavailable]"
@@ -1286,7 +1608,7 @@ mod tests {
         ui.git_response(grant);
         ui.git.ensure(b);
         settle(&mut ui);
-        assert_eq!(ui.terminal_git_root().unwrap().path, repo.b);
+        assert_eq!(ui.terminal_root(true).unwrap().path, repo.b);
         assert_eq!(ui.layout.git_context_for(a), Some(&a_context));
     }
 }

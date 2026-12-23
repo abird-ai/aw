@@ -53,11 +53,11 @@ class NativeWorkspace:
     def plain(self):
         return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", self.output).decode(errors="replace")
 
-    def redraw(self):
+    def redraw(self, width=220, height=None):
         # Ratatui sends only changed cells; resizing requests a complete frame.
         self.output.clear()
-        self.rows = 49 if self.rows == 48 else 48
-        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, 220, 0, 0))
+        self.rows = height or (49 if self.rows == 48 else 48)
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, width, 0, 0))
         self.process.send_signal(signal.SIGWINCH)
         self.drain(.35)
 
@@ -71,7 +71,7 @@ class NativeWorkspace:
             if self.process.poll() is not None:
                 break
             self.redraw()
-        raise AssertionError((text, self.process.poll(), self.plain()[-2000:]))
+        raise AssertionError((text, self.process.poll(), " ".join(self.plain().split())[-3000:]))
 
     def type(self, text):
         for byte in text.encode():
@@ -99,16 +99,24 @@ class NativeWorkspace:
     def initial(self, root, marker):
         self.contains("Original local Session.")
         print("Native: original Session rendered.", flush=True)
+        self.action("/activity")
+        self.contains("Enter Open turn")
+        os.write(self.master, b"\x1b[A\r")
+        self.contains("Esc Back to Activity")
+        self.redraw()
+        self.contains("Original local Session.")
+        os.write(self.master, b"\x1b")
+        self.contains("Enter Open turn")
         self.action("!Agent")
         self.type("draft-LEFT-RIGHT")
         os.write(self.master, b"\x1b[D" * 5)
         self.action(">terminal-start")
-        self.contains("shell ready.")
+        self.contains("Running · Host")
         self.type("echo $$ > native-before.pid\r")
         self.wait((root / "native-before.pid").exists, "original shell PID")
         pid = (root / "native-before.pid").read_text()
         print("Native: original live shell started.", flush=True)
-        self.action(">files")
+        self.action("/files")
         self.action(">file remote.txt")
         self.contains("different local source")
         before = self.save()
@@ -155,10 +163,30 @@ class NativeWorkspace:
         self.focus(remote_group)
         return remote_group, local_group, remote_scope, terminal, pid
 
-    def open_remote_agent(self, exact):
-        self.action(">remote agents")
-        self.contains("authorized remote Agents")
+    def open_remote_agent(self, exact, center=False):
+        if center:
+            os.write(self.master, b"\x0bc")
+            self.contains("Command Center")
+            os.write(self.master, b"/\x1b[200~fixture remote\x1b[201~\r")
+            self.contains("Filter: fixture remote")
+            os.write(self.master, b"m")
+            self.contains("Filter sessions by machine")
+            os.write(self.master, b"\x1b[B")
+            self.drain()
+            os.write(self.master, b"\r")
+            self.contains("Recent only")
+            self.redraw()
+            self.contains("Filter: fixture remote")
+        else:
+            self.action(">remote agents")
+            self.contains("authorized remote Agents")
         self.contains("Fixture remote Agent")
+        if center:
+            for size in [(105, 32), (80, 24)]:
+                self.redraw(*size)
+                self.wait(lambda: "FixtureremoteAgent" in "".join(self.plain().split()),
+                          f"filtered branch at {size}", seconds=3)
+                assert "Resume" not in self.plain() and "New session" not in self.plain()
         os.write(self.master, b"\r")
         self.drain(.3)
         self.contains("Committed remote answer.")
@@ -172,31 +200,63 @@ class NativeWorkspace:
         return group, tab
 
     def agent_initial(self, root, exact):
+        # A human preview is not an attachment or a new execution binding.
+        self.contains("Conversation")
+        self.action("/files")
+        self.contains("Start here")
+        self.action(">file remote.txt")
+        self.contains("different local source")
+        preview = self.save()
+        file, = [t for t in preview["tabs"].values() if t["target"]["kind"] == "file"]
+        group, = [int(key) for key, pane in preview["panes"].items() if file["id"] in pane.get("tabs", [])]
+        self.focus(group)
+        if not file["pinned"]:
+            self.action(">pin")
+        self.action("/files")
+        self.contains("Start here")
+        os.write(self.master, b"s")
+        self.contains("Nothing sent")
+        self.type("Create the original native Session.\r")
         self.contains("Original local Session.")
         self.action("!Agent")
         self.type("draft-LEFT-RIGHT")
         os.write(self.master, b"\x1b[D" * 5)
+        self.action(">find")
+        self.contains("Type to search")
+        os.write(self.master, b"\x1b[200~original local\x1b[201~")
+        self.contains("1 of 1")
+        os.write(self.master, b"\rN")
+        self.contains("Match 1 of 1")
         self.action(">terminal-start")
-        self.contains("shell ready.")
+        self.contains("Running · Host")
         self.type("echo $$ > native-agent.pid\r")
         self.wait((root / "native-agent.pid").exists, "original Agent shell PID")
         pid = (root / "native-agent.pid").read_text()
         before = self.save()
         terminal, = {t["target"]["terminal"] for t in before["tabs"].values() if t["target"]["kind"] == "terminal"}
+        pin = before["tabs"][str(file["id"])]
+        assert pin["pinned"] and pin["target"] == file["target"]
         self.action("!Agent")
-        group, tab = self.open_remote_agent(exact)
+        group, tab = self.open_remote_agent(exact, center=True)
         self.action(">terminal-start")
         self.contains("Remote Agent view is read-only")
         self.action(">refresh")
         self.contains("Committed remote answer.")
-        self.action("!Agent")
+        os.write(self.master, b"\x1b")
+        self.drain(.3)
         self.type("CHECK")
         self.contains("draft-LEFT-CHECKRIGHT")
-        return group, tab, terminal, pid
+        return group, tab, terminal, pid, pin
+
+    def select_pin(self, group, tab):
+        # A local remote.txt pin can also match a title search for “Remote”.
+        self.focus(group)
+        tabs = self.save()["panes"][str(group)]["tabs"]
+        os.write(self.master, b"\x1b" + str(tabs.index(tab["id"]) + 1).encode())
+        self.drain()
 
     def agent_unavailable(self, identities):
-        self.focus(identities[0])
-        self.action("!Remote")
+        self.select_pin(*identities[:2])
         self.action(">refresh")
         self.contains("target unavailable")
         self.redraw()
@@ -209,9 +269,8 @@ class NativeWorkspace:
         self.contains("draft-LEFT-CHECKRIGHT")
 
     def agent_replacement(self, identities, exact):
-        group, old, _, _ = identities
-        self.focus(group)
-        self.action("!Remote")
+        group, old, _, _, _ = identities
+        self.select_pin(group, old)
         self.action(">refresh")
         self.contains("source changed")
         self.redraw()
@@ -227,9 +286,7 @@ class NativeWorkspace:
         group, pinned = fresh
         self.action("!Agent")
         self.wait(lambda: time.time_ns() // 1000 >= expires_at - 10_000_000, "near Agent deadline", 70)
-        self.focus(group)
-        tabs = self.save()["panes"][str(group)]["tabs"]
-        os.write(self.master, b"\x1b" + str(tabs.index(pinned["id"]) + 1).encode())
+        self.select_pin(group, pinned)
         self.contains("snapshot stale")
         self.redraw()
         assert "Committed remote answer." not in self.plain()
@@ -237,7 +294,7 @@ class NativeWorkspace:
         self.contains("Committed remote answer.")
 
     def agent_unadmitted(self, root, identities, fresh, reason):
-        _, old, terminal, pid = identities
+        _, old, terminal, pid, pin = identities
         group, new = fresh
         self.focus(group)
         if reason == "grant expired":
@@ -250,6 +307,20 @@ class NativeWorkspace:
         assert "Committed remote answer." not in self.plain()
         self.action("!Agent")
         self.contains("draft-LEFT-CHECKRIGHT")
+        self.action("/fork alternate")
+        self.contains("Draft kept in Workspace")
+        self.redraw()
+        assert "draft-LEFT-CHECKRIGHT" not in self.plain()
+        self.type("alternate-draft")
+        os.write(self.master, b"\x1b[D" * 5)
+        self.action("/switch main")
+        self.contains("Draft restored")
+        self.type("MAIN")
+        self.contains("draft-LEFT-CHECKMAINRIGHT")
+        self.action("/switch alternate")
+        self.contains("Draft restored")
+        self.type("OTHER")
+        self.contains("alternate-OTHERdraft")
         self.action(">terminal-open 1")
         self.type("echo $$ > native-agent-denied.pid\r")
         self.wait((root / "native-agent-denied.pid").exists, "same shell after Agent denial")
@@ -257,6 +328,7 @@ class NativeWorkspace:
         layout = self.save()
         assert layout["tabs"][str(old["id"])] == old
         assert layout["tabs"][str(new["id"])] == new
+        assert layout["tabs"][str(pin["id"])] == pin
         assert {t["target"]["terminal"] for t in layout["tabs"].values() if t["target"]["kind"] == "terminal"} == {terminal}
         self.action(">quit-all")
         self.wait(lambda: self.process.poll() is not None, "native exit")
@@ -294,6 +366,10 @@ class NativeWorkspace:
     def git_initial(self, root, exported, marker, pause_peer):
         nav, context, group, pinned = self.pin_remote_change("+newer")
         self.action(">maximize")
+        os.write(self.master, b"]")
+        self.contains("Hunk 1/1")
+        os.write(self.master, b"r")
+        self.contains("✓ Reviewed")
         # No mutation, feedback injection or Local terminal from a remote Review.
         self.action(">stage")
         self.contains("Remote Review is read-only")
@@ -377,15 +453,16 @@ class NativeWorkspace:
         self.action(">maximize")
         # Select the original tab by its stable position in this group.
         self.focus(group)
-        self.action(">maximize")
         layout = self.save()
         tabs = layout["panes"][str(group)]["tabs"]
         index = tabs.index(pinned["id"]) + 1
         os.write(self.master, b"\x1b" + str(index).encode())
         self.drain()
+        self.action(">maximize")  # Changing tabs leaves the previous zoom.
         self.contains("snapshot stale")
         self.redraw()
         assert "+newer" not in self.plain() and marker not in self.plain()
+        assert "✓ Reviewed" not in self.plain()
         self.action(">refresh")
         self.contains("Exact remote Review verified; snapshot unchanged")
         self.redraw()
@@ -434,7 +511,7 @@ class NativeWorkspace:
 
 
 @contextmanager
-def native_workspace(root, aw, env, config, provider):
+def native_workspace(root, aw, env, config, provider, *, browse_first=False):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 220, 0, 0))
     before = termios.tcgetattr(slave)
@@ -445,9 +522,11 @@ def native_workspace(root, aw, env, config, provider):
             "--workspace-remote-target", config,
             "--provider-profile", "llama", "--model-id", "fixture",
             "--provider-base-url", f"http://127.0.0.1:{provider.server_port}/v1",
-            "--tools-mode", "off", "Create the original native Session."]
+            "--tools-mode", "off"]
+    if not browse_first:
+        args.append("Create the original native Session.")
     try:
-        with subprocess.Popen(args, cwd=root, env={**env, "TERM": "xterm-256color"},
+        with subprocess.Popen(args, cwd=root, env={**env, "TERM": "xterm-256color", "SHELL": env["AW_BASH"]},
                               stdin=slave, stdout=slave, stderr=slave,
                               start_new_session=True) as process:
             try:

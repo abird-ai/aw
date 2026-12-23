@@ -8,7 +8,7 @@
 
 use aw::{Error, Result};
 use crossterm::{
-    cursor::{Hide, MoveTo, MoveToColumn, Show},
+    cursor::{Hide, MoveTo, Show},
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -269,6 +269,21 @@ fn restore_owner(owner: u64, retain_alternate: bool) {
     }
 }
 
+/// Erase transient rows without committing a screenful of UI to scrollback.
+/// Some terminals (including tmux) save the entire screen on ED from (0, 0).
+pub(super) fn clear_primary_from(row: u16, height: u16) -> io::Result<()> {
+    let mut out = io::stdout();
+    if row == 0 {
+        crossterm::queue!(out, MoveTo(0, 0), Clear(ClearType::CurrentLine))?;
+        if height > 1 {
+            crossterm::queue!(out, MoveTo(0, 1), Clear(ClearType::FromCursorDown))?;
+        }
+        execute!(out, MoveTo(0, 0))
+    } else {
+        execute!(out, MoveTo(0, row), Clear(ClearType::FromCursorDown))
+    }
+}
+
 fn restore_flags(flags: u32) {
     if flags == 0 {
         return;
@@ -302,12 +317,7 @@ fn restore_flags(flags: u32) {
             .and_then(|value| u16::try_from(value).ok())
             .unwrap_or_else(|| height.saturating_sub(1))
             .min(height.saturating_sub(1));
-        let _ = execute!(
-            out,
-            MoveTo(0, row),
-            Clear(ClearType::FromCursorDown),
-            MoveToColumn(0)
-        );
+        let _ = clear_primary_from(row, height);
     }
     let _ = out.flush();
     if flags & RAW != 0 {

@@ -6,21 +6,129 @@ use aw_surfaces::{
 use aw_workspace::RemoteAgentSource;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 type Router = Arc<dyn RemoteWorkspaceTargetRouter>;
 
-pub(super) struct Catalog {
+// Readers may outlive a Workspace presentation. Share only bounded, typed
+// outcomes with the next catalog; never cache peer text or view content here.
+pub(crate) struct Routes {
     router: Router,
+    recent: Mutex<BTreeMap<(String, Family), Observation>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Checking,
+    Reading,
+    Checked,
+    Read,
+    Failed(Code),
+    Expired,
+    Stale,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Observation {
+    sequence: u64,
+    pub at: Instant,
+    pub outcome: Outcome,
+}
+
+impl Routes {
+    pub(crate) fn new(router: Router) -> Self {
+        Self {
+            router,
+            recent: Mutex::default(),
+        }
+    }
+
+    fn observe<T>(
+        &self,
+        id: &str,
+        family: Family,
+        opening: bool,
+        request: impl FnOnce() -> Result<T, ReadFailure>,
+    ) -> Result<T, ReadFailure> {
+        let key = (id.to_owned(), family);
+        let sequence = {
+            let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            let sequence = recent
+                .get(&key)
+                .map_or(1, |last| last.sequence.wrapping_add(1));
+            recent.insert(
+                key.clone(),
+                Observation {
+                    sequence,
+                    at: Instant::now(),
+                    outcome: if opening {
+                        Outcome::Checking
+                    } else {
+                        Outcome::Reading
+                    },
+                },
+            );
+            sequence
+        };
+        let result = request();
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        // Concurrent reads of one family can finish in reverse order.
+        if let Some(last) = recent
+            .get_mut(&key)
+            .filter(|last| last.sequence == sequence)
+        {
+            last.outcome = match &result {
+                Err(error) => error.outcome(),
+                Ok(_) if last.at.elapsed() >= super::REMOTE_VIEW_FRESHNESS => Outcome::Stale,
+                Ok(_) if opening => Outcome::Checked,
+                Ok(_) => Outcome::Read,
+            };
+            last.at = Instant::now();
+        }
+        result
+    }
+}
+
+pub(super) struct Catalog {
+    routes: Arc<Routes>,
     targets: Vec<RemoteWorkspaceTargetDescriptor>,
 }
 impl Catalog {
-    pub(super) fn new(router: Router) -> Self {
-        let targets = router.descriptors();
-        Self { router, targets }
+    pub(super) fn new(routes: Arc<Routes>) -> Self {
+        let targets = routes.router.descriptors();
+        Self { routes, targets }
+    }
+
+    pub(super) fn latest(
+        &self,
+        target: &RemoteWorkspaceTargetDescriptor,
+        family: Family,
+    ) -> Option<Observation> {
+        if !family.allowed(target) || !target_active(target) || !self.targets.contains(target) {
+            return None;
+        }
+        self.routes
+            .recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(target.id.clone(), family))
+            .copied()
     }
     pub(super) fn targets(&self) -> &[RemoteWorkspaceTargetDescriptor] {
         &self.targets
+    }
+    // Only a presentation ordinal, never a routing key.
+    pub(super) fn title(&self, index: usize) -> String {
+        let label = &self.targets[index].label;
+        if self.targets.len() > 1 {
+            format!("#{} · {label}", index + 1)
+        } else {
+            label.clone()
+        }
     }
     /// A retained descriptor is resolved only through this live, privately
     /// admitted catalog. No capability refresh or source replacement here.
@@ -45,12 +153,12 @@ impl Catalog {
         Some(selection.bind(&source.source_id, &source.scope_id, "Agents"))
     }
     pub(super) fn select(&self, id: &str, family: Family) -> Option<Selection> {
-        let target = self
-            .targets
-            .iter()
-            .find(|target| target.id == id && family.allowed(target) && target_active(target))?;
+        let (index, target) = self.targets.iter().enumerate().find(|(_, target)| {
+            target.id == id && family.allowed(target) && target_active(target)
+        })?;
         Some(Selection {
-            router: self.router.clone(),
+            routes: self.routes.clone(),
+            title: self.title(index),
             target: target.clone(),
             family,
         })
@@ -58,29 +166,31 @@ impl Catalog {
 }
 
 pub(in crate::workspace) struct Selection {
-    router: Router,
+    routes: Arc<Routes>,
+    title: String,
     target: RemoteWorkspaceTargetDescriptor,
     family: Family,
 }
 #[derive(Clone)]
 pub struct Reader {
-    router: Router,
+    routes: Arc<Routes>,
     target_id: String,
     family: Family,
     source_id: String,
     scope_id: String,
-    label: String,
+    machine: String,
+    scope_label: String,
     expires_at: i64,
 }
 
-fn target_active(target: &RemoteWorkspaceTargetDescriptor) -> bool {
-    grant_active(target.expires_at)
+pub(super) fn target_active(target: &RemoteWorkspaceTargetDescriptor) -> bool {
+    !remaining(target.expires_at).is_zero()
 }
-fn grant_active(expires_at: i64) -> bool {
+pub(super) fn remaining(expires_at: i64) -> Duration {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .is_some_and(|now| now.as_micros() < expires_at.max(0) as u128)
+        .map(|now| Duration::from_micros(expires_at.max(0) as u64).saturating_sub(now))
+        .unwrap_or_default()
 }
 
 pub(super) fn identifier(value: &str) -> bool {
@@ -93,10 +203,27 @@ pub(super) fn identifier(value: &str) -> bool {
 
 impl Selection {
     pub(super) fn open(self) -> Result<Reader, String> {
+        self.routes
+            .observe(&self.target.id, self.family, true, || self.open_checked())
+            .map_err(|error| {
+                let (reason, action) = error.outcome().description();
+                format!(
+                    "{} · {}: {reason}. {action}",
+                    self.title,
+                    self.family.label()
+                )
+            })
+    }
+
+    fn open_checked(&self) -> Result<Reader, ReadFailure> {
+        if !target_active(&self.target) {
+            return Err(ReadFailure::GrantExpired);
+        }
         let cap = self
+            .routes
             .router
             .capabilities(&self.target.id)
-            .map_err(|e| e.message.to_owned())?;
+            .map_err(|e| ReadFailure::Read(e.code, e.message))?;
         let source = cap["source_id"].as_str().filter(|s| identifier(s));
         let scope = cap["view_root"]["id"].as_str().filter(|s| identifier(s));
         let label = cap["view_root"]["label"]
@@ -109,34 +236,47 @@ impl Selection {
             || cap["git_write"] != false
             || cap["terminals"] != false
         {
-            return Err("remote Workspace capability is not read-only".into());
+            return Err(ReadFailure::Read(
+                Code::Denied,
+                "remote Workspace capability is not read-only",
+            ));
         }
         if !target_active(&self.target) {
-            return Err("remote Workspace grant expired".into());
+            return Err(ReadFailure::GrantExpired);
         }
         Ok(self.bind(source, scope, label))
     }
-    fn bind(self, source: &str, scope: &str, label: &str) -> Reader {
+    fn bind(&self, source: &str, scope: &str, label: &str) -> Reader {
         Reader {
-            router: self.router,
-            target_id: self.target.id,
+            routes: self.routes.clone(),
+            target_id: self.target.id.clone(),
             family: self.family,
             source_id: source.into(),
             scope_id: scope.into(),
-            label: format!("Remote · {} · {}", self.target.label, label),
+            machine: self.target.label.clone(),
+            scope_label: label.into(),
             expires_at: self.target.expires_at,
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Family {
     Files,
     Git,
     Agents,
 }
 impl Family {
-    fn allowed(self, target: &RemoteWorkspaceTargetDescriptor) -> bool {
+    pub(super) const ALL: [Self; 3] = [Self::Files, Self::Git, Self::Agents];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Git => "Git",
+            Self::Agents => "Agents",
+        }
+    }
+    pub(super) fn allowed(self, target: &RemoteWorkspaceTargetDescriptor) -> bool {
         match self {
             Self::Files => target.files,
             Self::Git => target.git,
@@ -158,7 +298,53 @@ pub enum ReadFailure {
     GrantExpired,
     Read(Code, &'static str),
 }
+impl Outcome {
+    pub(super) fn description(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Checking => ("Checking access…", "Waiting for the permission check"),
+            Self::Reading => ("Reading…", "Waiting for the requested view"),
+            Self::Checked => (
+                "Access checked",
+                "Permission check only · not a connection test",
+            ),
+            Self::Read => (
+                "Read succeeded",
+                "A past read does not guarantee availability",
+            ),
+            Self::Expired => ("Grant expired", "Reopen with a new grant"),
+            Self::Stale => ("No timely reply", "Refresh the original view to retry"),
+            Self::Failed(Code::Denied) => (
+                "Access denied",
+                "Check access, then reopen with a valid grant",
+            ),
+            Self::Failed(Code::SourceChanged) => {
+                ("Source changed", "Open a new view; old pins stay separate")
+            }
+            Self::Failed(Code::ScopeChanged) => {
+                ("Scope changed", "Reopen the intended view from Machines")
+            }
+            Self::Failed(Code::Unavailable) => {
+                ("Unavailable", "Check the peer, then retry explicitly")
+            }
+            Self::Failed(Code::Conflict) => {
+                ("Conflict", "Refresh the original view before retrying")
+            }
+            Self::Failed(Code::Limit) => ("Read limit reached", "Try a smaller request"),
+            Self::Failed(Code::Invalid) => {
+                ("Invalid response", "Check compatibility before retrying")
+            }
+        }
+    }
+}
+
 impl ReadFailure {
+    fn outcome(self) -> Outcome {
+        match self {
+            Self::Read(code, _) => Outcome::Failed(code),
+            Self::Stale => Outcome::Stale,
+            Self::GrantExpired => Outcome::Expired,
+        }
+    }
     pub(super) fn retryable(self) -> bool {
         matches!(
             self,
@@ -190,10 +376,23 @@ impl From<ReadFailure> for String {
 
 impl Reader {
     pub(super) fn expired(&self) -> bool {
-        !grant_active(self.expires_at)
+        remaining(self.expires_at).is_zero()
     }
-    pub(super) fn label(&self) -> &str {
-        &self.label
+    pub(in crate::workspace) fn observe<T>(
+        &self,
+        request: impl FnOnce() -> Result<T, ReadFailure>,
+    ) -> Result<T, ReadFailure> {
+        self.routes
+            .observe(&self.target_id, self.family, false, request)
+    }
+    pub(super) fn target_id(&self) -> &str {
+        &self.target_id
+    }
+    pub(super) fn scope_label(&self) -> &str {
+        &self.scope_label
+    }
+    pub(super) fn label(&self) -> String {
+        format!("Remote · {} · {}", self.machine, self.scope_label)
     }
     pub(super) fn same_source(&self, other: &Self) -> bool {
         self.target_id == other.target_id && self.source_id == other.source_id
@@ -229,6 +428,7 @@ impl Reader {
             return Err(ReadFailure::GrantExpired);
         }
         let result = self
+            .routes
             .router
             .execute(
                 &self.target_id,
@@ -270,7 +470,7 @@ impl Reader {
             {
                 let mut next = self.clone();
                 next.scope_id = scope.into();
-                next.label = format!("Remote · {label}");
+                next.scope_label = label.into();
                 Ok(next)
             }
             _ => Err("invalid remote Git worktree reply".into()),
@@ -289,6 +489,7 @@ struct AgentList {
 }
 
 pub(super) struct AgentCatalog {
+    pub machine: String,
     pub source: RemoteAgentSource,
     pub store_id: String,
     pub targets: Vec<aw_store::WorkspaceAgentTarget>,
@@ -322,6 +523,10 @@ struct AgentSnapshot {
 
 impl Reader {
     pub(super) fn agent_targets(&self) -> Result<AgentCatalog, String> {
+        self.observe(|| self.agent_inventory())
+            .map_err(String::from)
+    }
+    fn agent_inventory(&self) -> Result<AgentCatalog, ReadFailure> {
         let list: AgentList = serde_json::from_value(self.execute(ViewRequest::Agents)?)
             .map_err(|_| "invalid remote Agent inventory")?;
         let mut ids = std::collections::BTreeSet::new();
@@ -341,6 +546,7 @@ impl Reader {
             return Err("invalid remote Agent inventory binding".into());
         }
         Ok(AgentCatalog {
+            machine: self.machine.clone(),
             source: RemoteAgentSource {
                 target_id: self.target_id.clone(),
                 source_id: self.source_id.clone(),
@@ -354,6 +560,13 @@ impl Reader {
     /// Adapt only authorized visible Turns to the existing transcript renderer.
     /// No runtime handle, context, provider metadata or tools cross this boundary.
     pub(super) fn read_agent(
+        &self,
+        target: &super::branch_view::Target,
+    ) -> Result<(super::branch_view::Snapshot, usize), ReadFailure> {
+        self.observe(|| self.agent_snapshot(target))
+    }
+
+    fn agent_snapshot(
         &self,
         target: &super::branch_view::Target,
     ) -> Result<(super::branch_view::Snapshot, usize), ReadFailure> {

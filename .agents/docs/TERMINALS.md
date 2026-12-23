@@ -141,13 +141,88 @@ target std/core in the connector, not demonstrated successful.
 
 ## Ownership and explicit launch
 
-The native workspace retains a `Pool` in its existing application Host. `terminal-start` is a deliberate request to launch the configured absolute shell. No shell starts on application launch, a layout restore, opening Git, or merely asking for terminal help. Model tools may remain off while a human deliberately starts a terminal: these are different authorities.
+The native Workspace retains a PTY pool in the existing application Host.
+Only a deliberate launch starts a shell. Opening Git, focusing a tab and
+restoring a layout never do. Human PTYs are independent of model tool grants.
 
-Default launch uses the selected Git review root if one exists, otherwise the original agent root. It labels that creation root and actor. Selecting another worktree afterward does not change the PTY; the shell can change its own directory normally. The service does not infer a new agent context from shell output or escape sequences.
+- **Session** (default): start at the active Session working directory, or
+  the new run's directory before the first turn. A local, unsandboxed
+  Session runs on the host. **Selected Git** opts into the focused local
+  repository or review root, revalidated before launch.
+- With a [Linux Bash profile](CLI.md#run-bash-in-a-linux-sandbox), Session
+  starts the pinned Bash at `/workspace` in a fresh Bubblewrap instance with
+  the same read-only runtime, writable exceptions and network isolation.
+  It gets a private PTY and empty `/tmp/home`, never the host's startup
+  files or a project's `.bashrc`. No sharing of processes or temporary files
+  with Agent jobs. Requires Linux PTY peer and close-range CLOEXEC support.
+- **Host** runs outside that sandbox. Leaving it always requires confirmation,
+  even when Host is saved as default. A rejected or unavailable sandbox never
+  opens a host terminal. Remote views are read-only; a remote tool binding
+  alone supplies no interactive SSH authority. Neither opens a local substitute.
+- [Terminal shell](WORKSPACE.md#local-git-and-terminal-shell) selects the
+  host executable. **User configuration** starts an interactive shell;
+  **Login** requests login startup; **Clean** skips user profiles (Bash:
+  `--noprofile --norc -i`). Unknown executables run without arguments only
+  in User mode. **New clean terminal** uses the Session boundary once.
+- The footer identifies Host or Sandbox, shell, user and machine, and launch
+  directory. Changing views, worktrees or settings never retargets a PTY.
+  AW does not infer a new Agent context from shell output or escape sequences.
 
 Up to four retained resources exist, independent of tab views. `close-tab` hides a view; `terminal-open ID_OR_NUMBER` reattaches. `terminal-stop` stops the selected resource; `terminal-forget` removes an exited one. A single locally focused view owns keyboard input; one visible view (preferably the focused duplicate) supplies size, avoiding repeated conflicting resizes from duplicate tabs.
 
 Leaving workspace for the same inline Host retains live PTYs and output draining. Re-entering can reopen them; switching presentation does not rerun commands. Application quit asks for explicit terminal termination; unsent drafts are separately protected. Restart cannot restore a dead process from SQLite or a saved view ID. The separate web-owner launch has no terminal transport added in this phase.
+
+## SSH terminals
+
+The native Unix [SSH terminal option](CLI.md#ssh-terminals-for-a-remote-execution-site)
+selects an owner-private JSON file outside the working directory and tool root.
+Use a canonical absolute path, owner-only directory (0700) and file (0600).
+The execution site, server ID and HTTP endpoint must match the configured
+tool route exactly. They are checks, not sources of SSH credentials.
+
+For a Session whose tools run on the ordinary remote host:
+
+```json
+{
+  "execution_site": "builder=tools",
+  "endpoint": "https://builder.example/mcp",
+  "user": "dev", "host": "builder.example", "port": 22,
+  "session": {"kind": "host"},
+  "host_shell": {"program": "/bin/bash", "directory": "/srv/project"}
+}
+```
+
+- **Host** requires `host_shell`. The remote account shell must support
+  POSIX-style quoting, `test -t`, `cd` and `exec`. Session with kind
+  `host` uses that same route. Kind `unavailable` permits Host only.
+  The local shell setting and selected Git checkout never supply remote paths.
+- For an isolated Session, replace `session` with the object below. Omit
+  `host_shell` unless the human may also open an ordinary remote shell.
+  A subsystem name is an SSH server configuration, not a client command.
+  The server operator must provision and enforce the Session’s actual isolation,
+  shell and directory. AW displays the declared boundary; it cannot attest it.
+  Login and Clean require their own named subsystems or are refused.
+
+```json
+{
+  "kind": "sandbox", "subsystem": "project-pty",
+  "shell": "bash", "directory": "/workspace",
+  "clean_subsystem": "project-pty-clean"
+}
+```
+
+Every connection requires a visible confirmation. The launch worker rechecks
+the private file before spawning OpenSSH. Changing/removing it blocks new
+launches, not an existing SSH process. Reopen with a matching profile after
+changing Session directories. A remote read-only Files, Git or Agent view
+cannot initiate this connection.
+
+OpenSSH uses its standard account key files and already trusted host keys.
+Use a direct host name or address (default port 22). No SSH config aliases,
+interactive authentication, agent socket, forwarding, escape commands or
+automatic trust. No MCP token is passed to SSH. The retained PTY owns the
+SSH client. A rejected connection or subsystem exits there; AW does not retry
+or substitute another shell. Disconnect does not prove remote work stopped.
 
 ## Public Rust API
 
@@ -174,7 +249,7 @@ The displayed viewport comes from terminal cells and styles, not raw escape sequ
 
 OSC/DCS/APC/PM payloads are discarded by a bounded filter. A small allowlist of device/cursor report replies serves ordinary terminal clients. No child title/clipboard/image/window request becomes an aw command, host clipboard operation, provider credential read or UI action. Unhandled parser callbacks do not implement arbitrary host effects. Display controls/bidi instructions are not emitted as physical-terminal actions.
 
-The focused terminal receives ordinary Ctrl+C, Ctrl+W, Ctrl+\\, Tab, Escape, Enter, arrows and text; these remain child input rather than workspace/editor commands. The only native workspace chords intercepted before PTY passthrough are the small documented global set: `Ctrl+Shift+P`/`F1` for the command palette, `Ctrl+\`` to return to/focus workspace terminal context, `Ctrl+Tab` / `Ctrl+Shift+Tab` for content tabs, and the contextual Explorer/main focus family: `Alt+E`, `Alt+W`, and `Alt+1..9`. Number keys select Sessions/Files/Git while Explorer is focused or content tabs while the main group is focused. Other layout/agent actions are available from the palette instead of an obscure terminal prefix. Terminal PageUp/PageDown go to the child; use the palette's terminal scroll/live commands for aw's scrollback.
+The focused terminal receives ordinary Ctrl+C, Ctrl+W, Ctrl+\\, Tab, Escape, Enter, arrows and text; these remain child input rather than workspace/editor commands. The only native workspace chords intercepted before PTY passthrough are the small documented global set: `Ctrl+Shift+P`/`F1` for the command palette, `Ctrl+\`` to return to/focus workspace terminal context, `Ctrl+Shift+\`` to launch the configured terminal, `Ctrl+Tab` / `Ctrl+Shift+Tab` for content tabs, and the contextual Explorer/main focus family: `Alt+E`, `Alt+W`, and `Alt+1..9`. Number keys select Sessions/Files/Git while Explorer is focused or content tabs while the main group is focused. Other layout/agent actions are available from the palette instead of an obscure terminal prefix. Terminal PageUp/PageDown go to the child; use the palette's terminal scroll/live commands for aw's scrollback.
 
 A paste is at most64 KiB, forbids embedded control characters other than line endings/tabs, and requires the child to enable bracketed paste for multiline content. Otherwise multiline paste is explicitly refused rather than executing accidental shell commands. Queued input is bounded to128 KiB; full queues reject with a visible result, not an implicit replay. Not every modifier/keyboard-protocol combination is supported; unsupported encodings are not treated as agent commands.
 
@@ -188,7 +263,7 @@ Input/output and terminal process effects are not durable model-tool journal ent
 
 ## Trust and credentials
 
-This is **an unsandboxed shell with the native user's OS permissions**. Initial environment inherits only selected ordinary PATH/HOME/locale values; token variables, BASH_ENV/ENV, loader overrides and agent sockets are not inherited. Bash is launched without profile/rc scripts. Those choices reduce surprising startup behavior but do not confine same-user file/process/network access or prevent deliberately reading local credentials.
+**Host** shells have the native user's OS permissions. The initial environment allows PATH, HOME, locale and terminal values; User and Login also allow ordinary user and XDG configuration paths. Provider token variables, BASH_ENV/ENV, loader overrides and agent sockets are not forwarded. Startup files can run code and load credentials. Clean is a startup preference, not isolation.
 
 Keeping provider keys out of core descriptors and transport does not protect them from arbitrary same-UID shell code. Strong isolation requires an OS/container/runner boundary, not a terminal widget or LLM guardian. No remote browser or multiplayer viewer gains terminal authority through the new native service.
 

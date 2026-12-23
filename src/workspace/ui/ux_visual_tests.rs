@@ -17,8 +17,8 @@ mod ux_v15_native {
             None,
         )]);
         match scene {
-            "review" => {}
-            "agent" => ui.chrome.review = None,
+            "review" => ui.activate_control(Control::Review(ui.group())),
+            "agent" => {}
             "activity" => ui.open(Target::Activity),
             "settings" => ui.open(Target::Settings),
             "sessions-tree" => ui.open(Target::SessionTree),
@@ -114,6 +114,116 @@ mod ux_v15_native {
     }
 
     #[test]
+    fn dashboard_progress_uses_one_completed_public_answer_and_follows_the_branch() {
+        use aw::conversation::Outcome;
+        let mut ui = fixture("agent", aw::config::ThemeMode::Dark);
+        let mut snapshot = ui.snapshot.clone();
+        let answer = "Changes below.\n\n## Summary\nBuild ready.\n\n## Todo\n- [x] Compile\n- [ ] Test the editor";
+        let other = "## Summary\nNot evidence\n## Todo\n- [x] Publish";
+        let mut turns = vec![
+            turn_with_trace("Request", answer, Outcome::Completed, None, None),
+            turn_with_trace(
+                other,
+                &format!("```md\n{other}\n```"),
+                Outcome::Completed,
+                None,
+                Some(other),
+            ),
+            turn_with_trace("Later", other, Outcome::Failed, None, None),
+        ];
+        turns[1].id = 2;
+        turns[2].id = 3;
+        snapshot.turns = Arc::new(turns);
+        ui.set_snapshot(snapshot);
+        let draft = ui.draft.clone();
+        ui.activate_control(Control::Dashboard(ui.group()));
+        for (width, height) in [(160, 45), (105, 32), (80, 24)] {
+            let screen = paint(&mut ui, width, height);
+            assert!(
+                screen.contains("1/2 done") && screen.contains("Summary · Turn 1"),
+                "{screen}"
+            );
+        }
+        click(&mut ui, Control::Progress);
+        let screen = paint(&mut ui, 80, 24);
+        assert!(
+            screen.contains("[ ] Test the editor") && !screen.contains("Publish"),
+            "{screen}"
+        );
+        let mut next = ui.snapshot.clone();
+        next.generation += 1;
+        next.branch_id = Some("another".into());
+        next.turns = Arc::new(Vec::new());
+        ui.set_snapshot(next);
+        let screen = paint(&mut ui, 80, 24);
+        assert!(screen.contains("No recent Agent report") && !screen.contains("Test the editor"));
+        assert_eq!(ui.draft, draft);
+        ui.draft.set("unfinished").unwrap();
+        ui.activate_control(Control::DraftProgress(ui.group()));
+        assert_eq!(ui.draft.text(), "unfinished");
+        ui.draft.set(String::new()).unwrap();
+        ui.activate_control(Control::DraftProgress(ui.group()));
+        assert!(ui.input && ui.draft.text().contains("## Todo") && ui.jobs.is_empty());
+    }
+
+    #[test]
+    fn dashboard_borrows_the_conversation_and_projects_only_factual_tool_metadata() {
+        use aw_agent_core::{ToolCall, ToolEffect, ToolOutput, ToolRecord, ToolStatus};
+        let mut ui = fixture("agent", aw::config::ThemeMode::Dark);
+        let group = ui.group();
+        Arc::make_mut(&mut ui.snapshot.turns)[0]
+            .tool_records
+            .push(ToolRecord {
+                call: ToolCall {
+                    id: "1".into(),
+                    name: "check".into(),
+                    arguments: serde_json::json!({"command": "private argument"}),
+                },
+                authored: None,
+                effect: ToolEffect::Process,
+                execution_site: "fixture-site".into(),
+                status: ToolStatus::Succeeded,
+                output: Some(ToolOutput::error("private output")),
+            });
+        let layout = ui.layout.clone();
+        let draft = ui.draft.clone();
+        paint(&mut ui, 160, 45);
+        click(&mut ui, Control::Dashboard(group));
+        for (w, h) in [(160, 45), (80, 24)] {
+            let overview = paint(&mut ui, w, h);
+            assert!(overview.contains("Overview") && overview.contains("Code review"));
+            assert!(overview.contains("1 issue") && overview.contains("Turn 1"));
+            assert!(ui.can_submit && ui.jobs.is_empty() && ui.terminal_pool.is_none());
+            assert_eq!(ui.layout, layout);
+            assert_eq!(ui.draft, draft);
+        }
+        click(&mut ui, Control::Review(group));
+        assert!(ui.reviewing(group) && !ui.overview(group));
+        paint(&mut ui, 160, 45);
+        click(&mut ui, Control::Dashboard(group));
+        assert!(!ui.reviewing(group) && ui.overview(group));
+        paint(&mut ui, 160, 45);
+        click(&mut ui, Control::Activity);
+        let activity = paint(&mut ui, 105, 32);
+        assert!(
+            activity.contains("failed")
+                && activity.contains("check")
+                && activity.contains("fixture-site")
+        );
+        assert!(!activity.contains("private"));
+        assert!(!ui.can_submit && !ui.overview(group));
+        let mut running = ui.snapshot.turns[0].tool_records[0].clone();
+        running.status = ToolStatus::Running;
+        running.output = None;
+        ui.snapshot.busy = true;
+        ui.snapshot.generation += 1;
+        ui.snapshot.live_tools.push(running);
+        let activity = paint(&mut ui, 105, 32);
+        assert!(activity.contains("Running check · fixture-site") && !activity.contains("private"));
+        assert_eq!(ui.draft, draft);
+    }
+
+    #[test]
     fn review_reflows_exact_tabs_preserving_draft_focus_and_terminal_geometry() {
         let mut ui = model();
         let group = ui.group();
@@ -141,7 +251,8 @@ mod ux_v15_native {
         let diff_area = ui.selectable_views[&diff].area;
         let terminal = ui.terminal_areas[&pty];
         assert_eq!(agent_area.right() + 1, diff_area.x);
-        assert_eq!(terminal.x, agent_area.x);
+        assert_eq!(terminal.x, diff_area.x);
+        assert!(agent_area.bottom() > diff_area.bottom());
         assert_eq!(terminal.right(), diff_area.right());
         assert!(terminal.y > diff_area.bottom());
         assert_eq!(
@@ -153,17 +264,17 @@ mod ux_v15_native {
         assert!(ui.input && ui.can_submit);
         click(&mut ui, Control::ZoomTab(agent));
         let maximized = paint(&mut ui, 160, 45);
-        assert!(maximized.contains("Restore") && maximized.contains("Projects"));
+        assert!(maximized.contains("Restore") && maximized.contains("Sessions"));
         assert!(ui.terminal_sizes().is_empty());
         assert!(!ui.selectable_views.contains_key(&diff));
         click(&mut ui, Control::ZoomTab(agent));
         let medium = paint(&mut ui, 105, 32);
-        assert!(medium.contains("Projects") && medium.contains("2 panes hidden"));
+        assert!(medium.contains("Sessions") && medium.contains("2 panes hidden"));
         assert_eq!(ui.layout, layout);
         assert!(ui.terminal_sizes().is_empty());
         click(&mut ui, Control::Slot(group, ReviewSlot::Diff));
         let narrow = paint(&mut ui, 80, 24);
-        assert!(!narrow.contains("Projects"));
+        assert!(!narrow.contains("Sessions"));
         assert!(narrow.contains("Review no longer cached"));
         assert_eq!(ui.layout.active(group).unwrap().id, diff);
         assert!(!ui.can_submit && !ui.selectable_views.contains_key(&agent));
@@ -185,6 +296,7 @@ mod ux_v15_native {
     #[test]
     fn reading_anchor_survives_rewrap_full_page_clamp_and_composer_growth() {
         let mut ui = model();
+        ui.activate_control(Control::Review(ui.group()));
         let agent = ui.layout.active(ui.group()).unwrap().id;
         let answer = (0..700)
             .map(|n| format!("word{n:04}"))
@@ -249,8 +361,9 @@ mod ux_v15_native {
         });
         let diff = ui.layout.active(group).unwrap().id;
         let count = ui.layout.tabs.len();
+        ui.activate_control(Control::Review(group));
         paint(&mut ui, 160, 45);
-        let choice = ui.palette_items("!Review");
+        let choice = ui.palette_items("!Dashboard");
         assert!(choice.iter().any(
             |item| matches!(item.target, PaletteTarget::Control(Control::Review(id)) if id == group)
         ));
@@ -271,9 +384,25 @@ mod ux_v15_native {
     fn review_drag_targets_the_painted_divider_and_empty_actions_only_offer_work() {
         let mut ui = model();
         let layout = ui.layout.clone();
+        let group = ui.group();
+        let plain = paint(&mut ui, 160, 45);
+        assert!(!plain.contains("Review") && !plain.contains("Browse Git changes"));
+        let preset = ui
+            .palette_items("!Dashboard")
+            .into_iter()
+            .find(|item| item.label == "Dashboard · Code review")
+            .unwrap();
+        let PaletteTarget::Control(control) = preset.target else {
+            panic!("expected a layout action")
+        };
+        ui.activate_control(control);
+        assert!(ui.reviewing(group));
+        ui.activate_control(control);
+        assert!(!ui.reviewing(group));
+        ui.activate_control(control);
         let wide = paint(&mut ui, 160, 45);
         assert!(wide.contains("Browse Git changes") && wide.contains("Start a terminal…"));
-        for split in [Split::Documents, Split::Terminal, Split::Sidebar] {
+        for split in [Split::Documents, Split::Terminal] {
             let (start, span, axis) = ui
                 .hit_regions
                 .iter()

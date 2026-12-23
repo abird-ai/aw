@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { randomUUID } from "../model.js";
 
 const LOCAL = Symbol("aw-local-draft");
 const REMOTE = Symbol("aw-remote-draft");
@@ -122,7 +123,7 @@ export function createSharedDraftClient(options) {
 
     updateObserver = (update, origin) => {
       if (origin !== LOCAL) return;
-      const updateId = "web-" + (++localSequence) + "-" + crypto.randomUUID();
+      const updateId = "web-" + (++localSequence) + "-" + randomUUID();
       const body = {
         draft_id: snapshot.draft_id,
         generation: snapshot.generation,

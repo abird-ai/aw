@@ -23,6 +23,40 @@ impl Command<'_> {
     }
 }
 
+pub(crate) fn methods(
+    profile: &Profile,
+    policy: &CompactionPolicy,
+    jsonl: bool,
+) -> (&'static str, Vec<(&'static str, Method)>) {
+    let settings = profile.selected_compaction().unwrap_or_default();
+    let enabled = policy.mode != CompactionMode::Off;
+    let default = if !enabled {
+        "off"
+    } else if let Some(method) = settings.method {
+        method.name()
+    } else if jsonl {
+        "summary"
+    } else {
+        "off"
+    };
+    let mut methods = vec![("off", Method::Off)];
+    if enabled {
+        methods.push((
+            "recent",
+            Method::Recent {
+                keep: settings.keep_recent.unwrap_or(policy.keep_recent),
+            },
+        ));
+        if jsonl || default == "summary" {
+            methods.push(("summary", Method::Summary));
+        }
+        if let Some(compact_threshold) = settings.compact_threshold {
+            methods.push(("in-band", Mode::InBand { compact_threshold }.method()));
+        }
+    }
+    (default, methods)
+}
+
 pub fn configure(
     agent: Option<&mut Agent>,
     profile: &Profile,
@@ -55,17 +89,7 @@ pub fn configure(
         }
         Some(choice) => choice,
         None => {
-            let settings = profile.selected_compaction().unwrap_or_default();
-            let enabled = policy.mode != CompactionMode::Off;
-            let default = if !enabled {
-                "off"
-            } else if let Some(method) = settings.method {
-                method.name()
-            } else if jsonl {
-                "summary"
-            } else {
-                "off"
-            };
+            let (default, methods) = methods(profile, policy, jsonl);
             let mut menu = Menu::new(default, move |access| {
                 if access.controller != &owner || access.identity.actor != owner {
                     return Err(Error::Denied("compaction requires the local Session owner"));
@@ -74,21 +98,9 @@ pub fn configure(
                     return Err(Error::Denied("summary requires a durable JSONL Session"));
                 }
                 Ok(())
-            })
-            .with("off", Method::Off)?;
-            if enabled {
-                menu = menu.with(
-                    "recent",
-                    Method::Recent {
-                        keep: settings.keep_recent.unwrap_or(policy.keep_recent),
-                    },
-                )?;
-                if jsonl || default == "summary" {
-                    menu = menu.with("summary", Method::Summary)?;
-                }
-                if let Some(compact_threshold) = settings.compact_threshold {
-                    menu = menu.with("in-band", Mode::InBand { compact_threshold }.method())?;
-                }
+            });
+            for (name, method) in methods {
+                menu = menu.with(name, method)?;
             }
             agent.install_compaction_with(&selected, menu, name)?
         }

@@ -80,6 +80,13 @@ pub struct Nav {
     #[cfg(all(feature = "net", feature = "surfaces"))]
     remote_inventory: Option<(std::time::Instant, remote::Inventory)>,
 }
+const CHANGE_GROUPS: [ChangeGroup; 4] = [
+    ChangeGroup::Conflicts,
+    ChangeGroup::Staged,
+    ChangeGroup::Unstaged,
+    ChangeGroup::Untracked,
+];
+
 struct ChangeRow {
     path: String,
     status: String,
@@ -171,6 +178,44 @@ impl Nav {
             });
         }
     }
+    fn reveal(&mut self, item: Item) -> Result<(), String> {
+        let missing = "Original item no longer in this Git inventory";
+        let parents = match &item {
+            Item::Change(change) => {
+                if !self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.changes.contains(change))
+                {
+                    return Err(missing.into());
+                }
+                Some((change.group, change.path.label()))
+            }
+            Item::Branch(branch) if self.branches.contains(branch) => None,
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Item::Remote(selection) => CHANGE_GROUPS
+                .into_iter()
+                .find(|group| Some(group.label()) == selection.item.group.as_deref())
+                .map(|group| (group, aw_workspace::editor::display(&selection.item.label))),
+            _ => return Err(missing.into()),
+        };
+        self.filter.clear();
+        if let Some((group, path)) = parents {
+            self.collapsed.remove(&format!("group:{group:?}"));
+            if self.display == Display::Tree {
+                for (i, _) in path.match_indices('/') {
+                    self.collapsed.remove(&format!("{group:?}/{}", &path[..i]));
+                }
+            }
+        }
+        self.selected = self
+            .rows()
+            .iter()
+            .position(|row| row.item == item)
+            .ok_or(missing)?;
+        Ok(())
+    }
+
     pub fn set_display(&mut self, display: Display) {
         let selected = self.rows().get(self.selected).map(|r| r.item.clone());
         self.display = display;
@@ -202,12 +247,7 @@ impl Nav {
         match self.mode {
             Mode::Changes => {
                 if let Some(status) = &self.status {
-                    for group in [
-                        ChangeGroup::Conflicts,
-                        ChangeGroup::Staged,
-                        ChangeGroup::Unstaged,
-                        ChangeGroup::Untracked,
-                    ] {
+                    for group in CHANGE_GROUPS {
                         self.change_rows(
                             &mut out,
                             group,
@@ -398,7 +438,7 @@ impl Contexts {
             .and_then(|a| a.local_repo().map(Repository::root))
     }
     #[cfg(all(feature = "net", feature = "surfaces"))]
-    pub fn remote_label(&self, id: &GitContextId) -> Option<&str> {
+    pub fn remote_label(&self, id: &GitContextId) -> Option<String> {
         self.bindings
             .get(id)
             .filter(|a| a.is_valid())?
@@ -543,7 +583,9 @@ impl IndexRequest {
 
 #[derive(Clone)]
 enum Job {
-    Refresh,
+    Refresh {
+        reveal: Option<String>,
+    },
     Review(Change),
     Select(Worktree),
     Compare(Branch),
@@ -553,7 +595,7 @@ enum Job {
 struct Request {
     access: Option<Access>,
     launch_identity: Option<Arc<aw_platform::DirectoryIdentity>>,
-    git: PathBuf,
+    git: Option<PathBuf>,
     root: PathBuf,
     mode: Mode,
     job: Job,
@@ -578,6 +620,11 @@ enum ReadError {
     #[cfg(all(feature = "net", feature = "surfaces"))]
     Remote(remote_reader::ReadFailure),
 }
+impl From<aw_git::Error> for ReadError {
+    fn from(error: aw_git::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
 impl ReadError {
     fn message(self) -> String {
         match self {
@@ -599,15 +646,17 @@ enum Data {
         status: Option<Status>,
         worktrees: Vec<Worktree>,
         branches: Vec<Branch>,
+        reveal: Option<String>,
     },
     Review {
         review: Review,
+        branch: Option<Branch>,
     },
     Grant(Grant),
     #[cfg(all(feature = "net", feature = "surfaces"))]
     RemoteInventory(remote::Inventory),
     #[cfg(all(feature = "net", feature = "surfaces"))]
-    RemoteReview(remote::Review, [u8; 32]),
+    RemoteReview(remote::Review, [u8; 32], Option<remote::ItemId>),
 }
 pub enum Event {
     Opened {
@@ -635,7 +684,26 @@ pub enum Event {
         result: Result<(), String>,
     },
 }
-fn execute(request: &Request) -> aw_git::Result<Data> {
+fn configured_git() -> Option<PathBuf> {
+    std::env::var_os("AW_GIT")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from))
+}
+
+fn git_program(configured: Option<&Path>) -> Result<&Path, String> {
+    aw_platform::local_program(
+        configured,
+        &["/usr/bin/git", "/bin/git", "/run/current-system/sw/bin/git"],
+    )
+    .ok_or_else(|| "Set AW_GIT=/path/to/git".into())
+}
+
+#[cfg(test)]
+pub(super) fn fixture_git() -> PathBuf {
+    git_program(configured_git().as_deref()).unwrap().to_owned()
+}
+
+fn execute(request: &Request) -> Result<Data, ReadError> {
     let check_launch = || -> aw_git::Result<()> {
         if let Some(identity) = &request.launch_identity {
             if !identity.is_current(&request.root)? {
@@ -652,15 +720,20 @@ fn execute(request: &Request) -> aw_git::Result<Data> {
                 "remote Git cannot execute Local operations",
             ))?
             .clone(),
-        Some(_) => return Err(aw_git::Error::Stale),
-        None => Repository::discover(&request.git, &request.root)?,
+        Some(_) => return Err(aw_git::Error::Stale.into()),
+        None => {
+            let git = git_program(request.git.as_deref()).map_err(ReadError::Other)?;
+            Repository::discover(git, &request.root)?
+        }
     };
     let data: aw_git::Result<Data> = match &request.job {
         Job::Review(change) => Ok(Data::Review {
             review: repo.review(change)?,
+            branch: None,
         }),
         Job::Compare(branch) => Ok(Data::Review {
             review: repo.compare(branch)?,
+            branch: Some(branch.clone()),
         }),
         Job::Select(worktree) => Ok(Data::Grant(Grant::Local(
             repo.select_worktree(&worktree.path)?,
@@ -669,7 +742,7 @@ fn execute(request: &Request) -> aw_git::Result<Data> {
         Job::RemoteOpen(_) => Err(aw_git::Error::Invalid(
             "remote Git requires a remote binding",
         )),
-        Job::Refresh => {
+        Job::Refresh { reveal } => {
             let (status, worktrees, branches) = match request.mode {
                 Mode::Changes => (Some(repo.status()?), vec![], vec![]),
                 Mode::Worktrees => (None, repo.worktrees()?, vec![]),
@@ -680,6 +753,7 @@ fn execute(request: &Request) -> aw_git::Result<Data> {
                 status,
                 worktrees,
                 branches,
+                reveal: reveal.clone(),
             })
         }
     };
@@ -691,7 +765,7 @@ fn execute(request: &Request) -> aw_git::Result<Data> {
 // owns the raw patch suitable for an explicit index effect; Access owns the repository.
 #[derive(Clone)]
 pub enum ReviewEntry {
-    Local(Arc<Review>),
+    Local(Arc<Review>, Option<Branch>),
     #[cfg(all(feature = "net", feature = "surfaces"))]
     Remote(Arc<remote::Review>),
 }
@@ -717,7 +791,7 @@ impl ReviewDisplay<'_> {
 impl ReviewEntry {
     pub fn display(&self) -> ReviewDisplay<'_> {
         match self {
-            Self::Local(r) => ReviewDisplay {
+            Self::Local(r, _) => ReviewDisplay {
                 id: &r.id,
                 root_label: r.root.to_string_lossy(),
                 path_label: &r.path_label,
@@ -740,7 +814,7 @@ impl ReviewEntry {
     }
     fn local_review(&self) -> Option<&Review> {
         match self {
-            Self::Local(review) => Some(review),
+            Self::Local(review, _) => Some(review),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Self::Remote(_) => None,
         }
@@ -754,25 +828,25 @@ fn execute_read(request: &Request) -> Result<Data, ReadError> {
             if !access.is_valid() {
                 return Err(ReadError::Other("remote Git scope retired".into()));
             }
-            let result = match &request.job {
-                Job::Refresh => {
+            let result = reader.observe(|| match &request.job {
+                Job::Refresh { reveal: None } => {
                     remote::Inventory::read(reader, request.mode).map(Data::RemoteInventory)
                 }
                 Job::RemoteOpen(selection) => remote::open(reader, selection),
                 _ => Err("remote Git cannot execute Local operations".into()),
-            };
+            });
             if !access.is_valid() {
                 return Err(ReadError::Other("remote Git scope retired".into()));
             }
             return result.map_err(ReadError::Remote);
         }
     }
-    execute(request).map_err(|e| ReadError::Other(e.to_string()))
+    execute(request)
 }
 
 pub struct Views {
     pub contexts: Contexts,
-    git: PathBuf,
+    git: Option<PathBuf>,
     background: Executor,
     reply_tx: tokio::sync::mpsc::Sender<Reply>,
     reply_rx: tokio::sync::mpsc::Receiver<Reply>,
@@ -795,10 +869,7 @@ impl Views {
         Self::new_with_contexts(Contexts::new(root), background)
     }
     pub fn new_with_contexts(contexts: Contexts, background: Executor) -> Self {
-        let git = std::env::var_os("AW_GIT")
-            .map(PathBuf::from)
-            .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/usr/bin/git"));
+        let git = configured_git();
         let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(32);
         Self {
             contexts,
@@ -1091,6 +1162,7 @@ impl Views {
         };
         let git = self.git.clone();
         self.request_root(origin, reconnect, move || {
+            let git = git_program(git.as_deref())?;
             (|| -> aw_git::Result<Repository> {
                 let check = || -> aw_git::Result<()> {
                     if let Some((root, identity, _)) = &launch_check {
@@ -1184,7 +1256,7 @@ impl Views {
         }) {
             return Err("Remote Git read still pending".into());
         }
-        self.request(pane, Job::Refresh)
+        self.request(pane, Job::Refresh { reveal: None })
     }
     pub fn ensure(&mut self, pane: Id) {
         let nav = self.panes.entry(pane).or_default();
@@ -1205,6 +1277,75 @@ impl Views {
         nav.loaded = false;
         self.refresh(pane)
     }
+    fn source_item(&self, pane: Id, id: &str) -> Result<(Mode, Item), String> {
+        let access = self.review_access(id).ok_or("Review no longer available")?;
+        let nav = self
+            .panes
+            .get(&pane)
+            .filter(|nav| {
+                nav.origin.is_some() && nav.access.as_ref().is_some_and(|a| a.same_binding(&access))
+            })
+            .ok_or("Original Git checkout unavailable")?;
+        if nav.pending.is_some() {
+            return Err("Git request still pending · try Reveal again when it finishes".into());
+        }
+        let (mode, item) = match &self.reviews[id] {
+            ReviewEntry::Local(_, Some(branch)) => (Mode::Branches, Item::Branch(branch.clone())),
+            ReviewEntry::Local(review, None) => {
+                let change = review
+                    .change
+                    .clone()
+                    .ok_or("Original Git change unavailable")?;
+                (Mode::Changes, Item::Change(change))
+            }
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            ReviewEntry::Remote(_) => {
+                let missing = "Original remote Git inventory unavailable";
+                self.fresh_review(id).ok_or(missing)?;
+                self.fresh_navigator(pane, access.context_id())
+                    .ok_or(missing)?;
+                let source = &self.remote_pins[id].source;
+                let (_, inventory) = nav.remote_inventory.as_ref().ok_or(missing)?;
+                (nav.mode, inventory.selection(source).ok_or(missing)?)
+            }
+        };
+        Ok((mode, item))
+    }
+
+    pub fn selection_matches(&self, pane: Id, id: &str) -> bool {
+        let Ok((mode, item)) = self.source_item(pane, id) else {
+            return false;
+        };
+        let nav = &self.panes[&pane];
+        nav.loaded
+            && nav.mode == mode
+            && nav
+                .rows()
+                .get(nav.selected)
+                .is_some_and(|row| row.item == item)
+    }
+
+    /// Select the exact source row, never a path label or the current cursor.
+    pub fn reveal(&mut self, pane: Id, id: &str) -> Result<(), String> {
+        let (mode, item) = self.source_item(pane, id)?;
+        let nav = self.panes.get_mut(&pane).expect("verified navigator");
+        if nav.loaded && nav.mode == mode {
+            return nav.reveal(item);
+        }
+        // Only local modes may be reloaded. The normal origin, binding and
+        // ticket checks fence this selection just like an explicit Refresh.
+        nav.select_mode(mode);
+        nav.selected = 0;
+        nav.filter.clear();
+        nav.loaded = false;
+        self.request(
+            pane,
+            Job::Refresh {
+                reveal: Some(id.to_owned()),
+            },
+        )
+    }
+
     pub fn open(&mut self, pane: Id) -> std::result::Result<(), String> {
         let nav = self.panes.entry(pane).or_default();
         if nav.pending.is_some() {
@@ -1334,6 +1475,7 @@ impl Views {
                 status,
                 worktrees,
                 branches,
+                reveal,
             } => {
                 if self.contexts.access(&context_id).is_none() {
                     if let Err(error) = self.contexts.bind(context_id.clone(), Grant::Local(repo)) {
@@ -1343,6 +1485,8 @@ impl Views {
                 }
                 let access = self.contexts.access(&context_id)?;
                 let nav = self.panes.get_mut(&origin.pane)?;
+                // A later filter or cursor move wins over a pending Reveal.
+                let reveal = reveal.filter(|_| nav.filter.is_empty() && nav.selected == 0);
                 let selected = nav.rows().get(nav.selected).map(|row| row.item.clone());
                 if status.is_some() {
                     nav.select_mode(Mode::Changes);
@@ -1359,15 +1503,24 @@ impl Views {
                         .position(|row| row.item == item)
                         .unwrap_or(0);
                 }
-                nav.notice =
-                    "Enter opens a diff / chooses existing worktree / compares a branch".into();
+                nav.notice.clear();
+                if let Some(id) = reveal {
+                    if let Err(error) = self.reveal(origin.pane, &id) {
+                        self.panes.get_mut(&origin.pane)?.notice = error;
+                    }
+                }
                 None
             }
-            Data::Review { review } => {
+            Data::Review { review, branch } => {
                 let access = self.contexts.access(&context_id)?;
                 let id = review.id.clone();
                 access.local_repo()?;
-                self.store_review(origin, access, id, ReviewEntry::Local(Arc::new(review)))
+                self.store_review(
+                    origin,
+                    access,
+                    id,
+                    ReviewEntry::Local(Arc::new(review), branch),
+                )
             }
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Data::RemoteInventory(inventory) => {
@@ -1377,7 +1530,7 @@ impl Views {
                 None
             }
             #[cfg(all(feature = "net", feature = "surfaces"))]
-            Data::RemoteReview(review, digest) => {
+            Data::RemoteReview(review, digest, source) => {
                 let access = self.contexts.access(&context_id)?;
                 let id = format!("{}_{}", context_id.0, review.id);
                 if id.len() > 128 {
@@ -1392,6 +1545,7 @@ impl Views {
                     return None;
                 }
                 let pin = remote::Pin {
+                    source: source?,
                     id: review.id.clone(),
                     digest,
                     checked: Some(pending.started),
@@ -1627,10 +1781,7 @@ mod capability_tests {
             let root = parent.join("main");
             let other = parent.join("other");
             fs::create_dir(&root).unwrap();
-            let git = std::env::var_os("AW_GIT")
-                .map(PathBuf::from)
-                .or_else(|| option_env!("AW_DEFAULT_GIT").map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("/usr/bin/git"));
+            let git = fixture_git();
             let fixture = Self {
                 parent,
                 root,
@@ -1820,7 +1971,8 @@ mod capability_tests {
             denied: AtomicBool::new(false),
             changed_projection: AtomicBool::new(false),
         });
-        let catalog = remote_reader::Catalog::new(route.clone());
+        let catalog =
+            remote_reader::Catalog::new(Arc::new(remote_reader::Routes::new(route.clone())));
         assert!(catalog
             .select("rwt_fixture", remote_reader::Family::Files)
             .is_none());
@@ -1853,6 +2005,24 @@ mod capability_tests {
             panic!("expected exact remote Review");
         };
         assert_ne!(local, remote_review);
+        assert_eq!(
+            views.fresh_navigator(21, &remote).unwrap().0.target_id(),
+            "rwt_fixture"
+        );
+        assert_eq!(
+            views.fresh_review(&remote_review).unwrap().target_id(),
+            "rwt_fixture"
+        );
+        assert!(views.fresh_review(&local).is_none());
+        let nav = views.panes.get_mut(&21).unwrap();
+        let source = nav.rows()[nav.selected].item.clone();
+        nav.selected = 0;
+        nav.filter = "hidden".into();
+        assert!(views.reveal(11, &remote_review).is_err());
+        views.reveal(21, &remote_review).unwrap();
+        let nav = &views.panes[&21];
+        assert_eq!(nav.rows()[nav.selected].item, source);
+        assert!(nav.pending.is_none());
         assert_eq!(
             views.reviews[&local].display().id,
             views.reviews[&remote_review].display().id
@@ -1899,6 +2069,10 @@ mod capability_tests {
         assert!(views.panes[&21].filter.is_empty());
         assert!(views.panes[&21].rows().is_empty());
         assert!(views.panes[&21].pending.is_none());
+        assert!(views.fresh_navigator(21, &remote).is_none());
+        assert!(views.reveal(21, &remote_review).is_err());
+        assert!(views.panes[&21].pending.is_none());
+        assert!(views.fresh_review(&remote_review).is_some());
         assert!(views.review_access(&remote_review).is_some());
 
         // The owner already answered. Expire this pending ticket before the UI
@@ -1918,29 +2092,45 @@ mod capability_tests {
             views.response(response),
             Some(Event::ReviewChecked { result: Ok(()), .. })
         ));
-        let pin = &views.remote_pins[&remote_review];
-        route.changed_projection.store(true, Ordering::Release);
+        // Finish an older read after a newer denial. Machines must keep the denial.
+        let reader = views
+            .contexts
+            .access(&remote)
+            .unwrap()
+            .remote()
+            .unwrap()
+            .clone();
+        let older = reader.observe(|| {
+            let pin = &views.remote_pins[&remote_review];
+            route.changed_projection.store(true, Ordering::Release);
+            let held = remote::Review::reread(&reader, pin.id.clone(), pin.digest);
+            route.changed_projection.store(false, Ordering::Release);
+            route.denied.store(true, Ordering::Release);
+            views.refresh_review(&remote_review).unwrap();
+            let response = reply(&mut views);
+            assert!(matches!(
+                views.response(response),
+                Some(Event::ReviewChecked { result: Err(_), .. })
+            ));
+            held
+        });
         assert!(matches!(
-            remote::Review::reread(
-                views.contexts.access(&remote).unwrap().remote().unwrap(),
-                pin.id.clone(),
-                pin.digest
-            ),
+            older,
             Err(remote_reader::ReadFailure::Read(
                 RemoteWorkspaceTargetErrorCode::ScopeChanged,
                 _
             ))
         ));
-        route.changed_projection.store(false, Ordering::Release);
-        route.denied.store(true, Ordering::Release);
-        views.refresh_review(&remote_review).unwrap();
-        let response = reply(&mut views);
-        assert!(matches!(
-            views.response(response),
-            Some(Event::ReviewChecked { result: Err(_), .. })
-        ));
         assert!(!views.reviews.contains_key(&remote_review));
         assert!(views.contexts.access(&remote).is_none());
+        assert!(views.fresh_review(&remote_review).is_none());
+        assert_eq!(
+            catalog
+                .latest(&catalog.targets()[0], remote_reader::Family::Git)
+                .unwrap()
+                .outcome,
+            remote_reader::Outcome::Failed(RemoteWorkspaceTargetErrorCode::Denied)
+        );
         assert!(views
             .refresh_review(&remote_review)
             .unwrap_err()

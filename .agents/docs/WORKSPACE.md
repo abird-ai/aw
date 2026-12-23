@@ -5,21 +5,132 @@
 - `aw`: headerless fullscreen Agent. The shell owns its scrollback, aw owns
   the conversation and each child terminal owns its own grid. See
   [terminal modes and exit behavior](CLI.md#native-terminal-modes).
-- `aw workspace`, `aw w`, `/workspace` or `/tui workspace`: the multi-pane
-  surface. `/minimal` returns to the configured Agent presentation. Both use
-  the same Host, Session, draft, model selection, grants and command registry.
-- Review is a view of the group's Agent, Diff and terminal tabs, not a Session.
-  It uses existing resources. Empty slots lead to Git or terminal selection;
-  opening Review never launches a shell or runs tests.
-- `Ctrl+K R` toggles Review; `Ctrl+K A/D/T` selects a tile. `Ctrl+K Z`
+- Bare `aw w` / `aw workspace` focuses **Files → All files** in the launch
+  directory. No setup or saved conversation is required. Explicit prompts,
+  resume targets, named Workspaces and layout files keep their launch behavior.
+- **Enter** opens a folder or previews a file or Git change. A wide sidebar
+  keeps focus. A folded sidebar shows the preview; a delayed Git result only
+  takes focus if its row is still selected. **Esc** from an unpinned, unzoomed
+  preview focuses the matching navigator in its container without clearing
+  filters. **Pin** keeps the document open without attaching it to a message
+  or changing the Agent's root.
+- Before the first turn, press `s` or click **Start here** in Files or Git
+  Changes to focus the unsent draft in the local launch folder. The folder
+  must match the Agent’s current execution binding. Other checkouts, remote
+  roots and historical comparisons remain browse-only. No attachment or
+  Session is created by this action.
+- `Alt+W` focuses the main view. Choose **Conversation** to draft. Without a
+  model, Send opens Connections and keeps the text unsent. After connecting,
+  review the draft and send again.
+- `/workspace` or `/tui workspace` opens the multi-pane surface on the same
+  Host. `/files`, `/git`, `/activity` and `/dashboard` go directly to a view.
+  `/minimal` returns to the configured Agent presentation.
+- **Dashboard → Overview** keeps the composer and transcript beside current
+  or latest turn tools and the [Agent's progress report](#agent-progress).
+  Small screens stack the summary and progress bar above the transcript.
+  **Now** opens Activity: current work, recent events and up to 64 recent
+  turns / 128 recorded tools from this branch. A running foreground tool
+  names its execution site. The feed isn't a background Job or wait inventory.
+- In **Activity**, press **f** or click the filter to switch between All and
+  Problems. A completed turn can include a failed, denied or interrupted tool.
+  Use **↑/↓** then **Enter**, or click a turn number, to inspect its prompt in
+  Conversation. **Esc** goes back; **i** returns to the composer. Inspection
+  does not switch writers, change the draft or acknowledge uncertain effects.
+- In a focused Git diff, **[** and **]** go to the previous and next hunk.
+  The counter wraps and tracks the selected hunk even if several fit on
+  screen. The buttons and F1 commands use the same selection. **+ / −**
+  count displayed additions and removals; **Partial** means the Review
+  is truncated. Press **r** or click **Reviewed** to mark that exact
+  snapshot locally. This neither stages a change nor approves a tool.
+- **Dashboard → Code review** arranges the group's existing Conversation,
+  Diff and terminal views. No separate Review tab, automatic layout change
+  or shell launch. Empty slots lead to Git or the terminal picker.
+- `Ctrl+K R` toggles this preset; `Ctrl+K A/D/T` selects a tile. `Ctrl+K Z`
   maximizes/restores. In a focused terminal use `F1` instead of child chords.
   Drag dividers or search for Resize in the palette. Open a preview to pin
   that same document. Restore returns to the previous focus.
-- Wide Review tiles the Agent and Diff over a terminal. At 105×32 the
+- The wide preset keeps Conversation left and Diff above Terminal right. At 105×32 the
   sidebar stays and tabs switch folded companions. At 80×24 only the focused
   pane is shown (`Alt+E` sidebar, `Alt+W` main). Geometry adapts to available
   cells; folding doesn't close tabs, overwrite split ratios, or zero-size PTYs.
-  The paired sidebar combines Projects/Recents with Activity/Git/Files.
+- **Sessions** (`/sessions` on SQLite, or `F1 → Sessions`) shows the tree.
+  **Enter** on a title folds it. Choose **Main** or a fork to activate it;
+  `o` on a branch opens a read-only view. Even a single branch has its
+  own row. Child agents nest under their parents. Search reveals matches
+  without discarding folds. Use **+ New**, `/` to filter, `t` to switch
+  Tree/List or `r` for recent tabs.
+- **Command Center** (`/center`, Workspace `Ctrl+K C`) is global, not a
+  per-conversation Dashboard. **Tab** switches Sessions, Automations and
+  Machines; **←/→** changes views; **Esc** returns to the same workspace.
+  Use **List** or **Board** to see current work and saved sessions.
+  **/** or **Ctrl+F** filters by title, folder or branch, including forks.
+  **Enter** applies the filter; **Esc** cancels editing or clears a filter.
+  The filter follows List, Board and Watch. Automations → History searches
+  only automation sessions. With a card selected, **Enter** focuses the
+  current conversation or opens another read-only; `r` requests a writer
+  switch subject to draft and owner checks. A child's **Run recorded** label
+  reports the saved state, not evidence of a live Job.
+- **Branch drafts** stay in this native Workspace only. Resume, New, Switch
+  and Fork keep up to four inactive saved-branch editors, including caret
+  and undo. Command Center marks **Draft** on visible branches. Resume the
+  exact branch to continue; inspecting it never reveals its unsent text.
+  **Esc** from a branch inspected from Conversation returns to the original
+  draft if its owner and branch still match. Unsaved or rejected input
+  must be resolved before changing branches. Finish or clear other drafts
+  before leaving Workspace for the Agent or connection setup. **Quit and
+  Discard All Drafts** also discards inactive drafts.
+- With a remote Agents reader, press `m` in Command Center → Sessions.
+  **Filter sessions by machine** lists local work and eligible sources,
+  separately from opening Files/Git in Machines. Choose a source to read
+  its recent branches. **/** searches titles and branches; **F5** rechecks
+  access. **Enter** inspects a branch without moving the writer or terminal.
+  The read-only tab stays pinned when you return to the draft.
+- **Watch** remembers exact branches across restarts. **Space** or ☆ toggles
+  the branch shown on a card. To watch a different fork without activating
+  it, select its row in **Sessions** and press `w`. ★ marks watched rows.
+  Open Command Center and press **←** from List to see Watch; **Space**
+  removes the selected branch. Only visible regular sessions count. Archiving
+  hides a star; restoring brings it back. A missing fork never falls back to
+  Main. Native config stores up to 128 `[[workspace_watch]]` entries (Store,
+  actor, Session and branch IDs only). Watching grants no access and starts
+  no work.
+- The header separates the focused **View** from **Agent tools**. A
+  single shared local root keeps the normal project title. With multiple
+  machines or distinct roots, compare the displayed folder or checkout
+  with the Agent's configured tool site. A pinned Review follows its own
+  checkout, not the current Git navigator. A terminal shows its launch
+  directory; the PTY footer identifies the shell and site.
+- Click **Remote view ▾** to inspect that exact view in Machines. A remote
+  Agent tab identifies its machine, not a guessed checkout. An unavailable
+  remote view shows no old path or active shortcut. On short screens the
+  location replaces the project title rather than reducing the pane height.
+- **Machines** (`/machines`) groups views by configured target, not by
+  display name. **↑/↓** or click a machine name to select it. **←/→**
+  chooses a view; **Enter** or click a view label to open it. **Esc**
+  returns without opening a view. Local **Files** and **Git** use the
+  launch folder, not the last remote source or another worktree.
+- Remote cards show the time left and only offer granted **Files**, **Git**
+  and **Agents** readers. Numbers distinguish same-name grants, not durable
+  IDs. Expired grants have no actions. Opening a reader rechecks access
+  without changing Agent execution, the draft or terminal placement.
+- Select a machine to inspect permissions. **Not granted** means the view
+  is outside this grant; **Not checked** means no request yet. **←/→**
+  selects a granted view for a recovery hint. The last check or read and
+  its age follow that grant and view across inline switches in this process.
+  A past success does not imply current connectivity or fresh content.
+  Browsing never probes, retries or renews a grant. In the command palette,
+  use **@ Files** to search a remote folder. General queries stay local.
+- **↩** returns to an open remote view. Press **←** from the first reader
+  to reach the last shortcut, then **Enter**, or click the shortcut.
+  Folder and Git return to the original navigator; File, Review and Agent
+  select the existing tab in its own group. Only fresh views are offered.
+  A closed, replaced or stale view never falls back to opening a new one.
+  Returning does not request a refresh; visible Agent views resume their
+  normal refresh cadence.
+- **Archive** is separate: `F1 → Archive` or `a` in Sessions. `Space` selects
+  rows. `Delete` archives in Sessions and restores in Archive. **‹ Back**
+  returns to the original list and filter. Archives are excluded from
+  ordinary session suggestions and searches.
 - Prompts have an accent marker; answers use hanging bullets. Tool rows retain
   factual status, bounded details and text labels. The shared neutral editor
   grows to five wrapped rows. The stock footer gives up secondary fields before
@@ -38,7 +149,9 @@ Workspace keeps one authoritative `Ui` state machine, but the implementation is 
 ```text
 src/workspace/ui.rs                  application façade, view-model types, construction,
                                      core layout/navigation state, typed projections, tests
-src/workspace/ui/chrome.rs           responsive Review, paired sidebar and contextual controls
+src/workspace/ui/chrome.rs           navigation, single sidebar and contextual controls
+src/workspace/ui/chrome/dashboard.rs conversation overview and preset switch
+src/workspace/ui/center.rs           global sessions, schedules, history and machines
 src/workspace/ui/commands.rs         resolved human command execution
 src/workspace/ui/interaction.rs      keyboard/mouse/search/palette/composer/viewport interaction
 src/workspace/ui/async_work.rs       bounded Files/search/highlight/background coordination
@@ -56,6 +169,32 @@ See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-20
 Files/Git/Sessions remain the only navigator kinds. The current default orders them **Sessions / Files / Git**, uses a 22.5% Explorer split, and keeps Agent + Activity in the initial content group. Files and Sessions both expose Tree/List projection; Session tree mode nests every durable branch/fork beneath its Session, while Files loads directories lazily as the user expands them. Git exposes Changes/Worktrees/Branches and Tree/List projection for changes; change groups such as Staged/Unstaged/Untracked/Conflicts can be folded independently. Opening an existing worktree changes only that Git pane's human review context. Every content group accepts Conversation, read-only AgentView, SessionTree, Activity, File, Diff, Terminal, Settings and Help. `aw-workspace::Target` stores bounded opaque IDs for review/terminal references, not an executable command, provider key, root grant or live process. File and Diff each have a separate compatible unpinned preview slot; neither can replace a terminal/conversation/pinned view.
 
 Moving a tab preserves its ID/resource. Hiding/closing terminal tabs does not terminate the process. Layout load restores structure, but unknown old resource IDs are unavailable; it never silently launches a shell or stages a diff. Existing private root-bound opt-in layout save/load, eight-pane/32-tab/two-navigators-per-kind constraints and responsive focused-pane fallback remain.
+
+## Finding automated work
+
+- **Automations** (`/automations`) → **Rules** lists the current user's
+  pipeline schedules, grouped by upcoming/paused. **F5** refreshes.
+  Select a rule and press **Enter** or click the card to review **Pause**
+  or **Resume**. **Y** confirms a fully visible review; **Esc** cancels.
+  The owner checks the exact actor, Store, restore generation, rule ID,
+  generation and due time. A conflict refreshes the list without retrying.
+- Pausing does not cancel admitted work. Resuming keeps a future deadline
+  or waits one interval after a missed deadline. Neither action reads the
+  pipeline input or starts a scheduler. Cadence, overlap, binding and input
+  are fixed at definition; use [`aw schedule define`](CLI.md#phase-67-governed-schedules)
+  for a different rule.
+- **History**, **Sessions → #automation**, `F1 → #automation` or
+  `F1 → Automation history` shows automated sessions.
+  Add search terms after the tag. The standalone `/resume` picker accepts
+  the same filter. Ordinary lists and searches omit these results.
+- This is a derived library tag, not a new session type. It includes the
+  existing autonomous-operation group and, with pipelines, the caller's
+  [scheduled work](CLI.md#phase-67-governed-schedules) when the first
+  journaled turn is linked to an actual scheduled Agent step. A later
+  scheduled turn, notification or matching title does not establish origin.
+- The original session, branches, authorized history and retained tool
+  results remain in place. This does not add raw terminal capture, expand
+  retention, or change explicit ID lookup or `aw session list`.
 
 ## Read-only Agent views
 
@@ -108,8 +247,34 @@ slots remain separate; moving or splitting a file view preserves its exact
 folder and relative path, viewport and Find state.
 
 Folders have independent identities, so two `src/lib.rs` tabs from different
-folders show their own content and search results. Folder captions put the name
-first and retain the full location. Opening or reconnecting a Files folder never
+folders show their own content and search results. When document titles collide,
+tabs across groups, Recent tabs and **F1 → ! Windows** add the distinguishing
+folder or checkout, plus machine for remote copies. For example,
+`lib.rs · api/src` and `lib.rs · web/src`. A number distinguishes copies when
+space or identical labels leave them ambiguous. Unique names stay short.
+Unavailable remote documents reveal no saved path or title in these pickers.
+
+Focus a document and use **F1 → Reveal**:
+
+- **Reveal in Files** (`files-reveal`) selects the file in its original
+  folder, clearing that navigator's filter. It expands cached parents or
+  lists the immediate parent if the tree hasn't been loaded.
+- **Reveal in Git** (`git-reveal`) selects the Review's original change
+  (including Staged vs Unstaged) or compared branch. A remote Review requires
+  its original live inventory and item; Reveal never guesses by name.
+
+Choose **‹ Back to document**, **F1 → Back to document** (`back-document`),
+or press **Alt+Left** in the revealed navigator
+to return to the original tab, including its Find state and scroll position.
+The link expires on focus change, replacement, closure, or loss of access.
+**Alt+W** still focuses the navigator's usual document group.
+
+Moving a tab doesn't change its destination. If the original local navigator
+closed or switched checkouts, Reveal can open a separate pane using the
+document's retained access. It never reconnects a folder or changes Agent tools.
+
+Folder captions put the name first and retain the full location.
+Opening or reconnecting a Files folder never
 changes the current Agent, its draft/caret, execution directory or tool grants.
 Human folders also survive switching to Agent and back, even if an Agent was
 resumed in a different directory.
@@ -130,6 +295,31 @@ view closes. Existing pane/tab/navigator limits remain.
 On Windows, scoped directory handles prevent folder/ancestor rename or deletion
 while retained; ordinary file edits remain possible. Windows-target compilation
 and actual Windows execution are separate verification gates.
+
+## Local Git and terminal shell
+
+- **+ Terminal ▾** or **F1 → `>terminal-start`**: open a session terminal,
+  a host terminal, a clean session terminal, or Terminal settings.
+  **Ctrl+Shift+\`** uses saved defaults where the terminal reports the chord.
+  **Ctrl+\`** toggles focus or shows choices; it never spawns a process.
+- In native `/settings`, search **terminal**. Defaults: **Session** target,
+  **Auto (user shell)**, **User configuration**, **Session** directory,
+  confirm **Leaving sandbox**. Choose **Always** to confirm all host launches.
+  A sandbox exit always requires a separate **Y**. **Esc** cancels.
+- **Terminal shell**: an absolute executable, no arguments. **Enter** saves;
+  **Ctrl+U**, **Enter** restores Auto. Unix Auto uses `$SHELL`, the account
+  shell, then the Bash fallback. A pinned sandbox always uses its own Bash.
+- [SSH terminals](TERMINALS.md#ssh-terminals) use a separate private profile
+  for the execution site. Confirm the displayed destination with **Y**.
+  A remote view alone is never permission to open a shell.
+- Preferences (`[ui].terminal_shell`, `[ui.terminal]`) apply to new native
+  terminals, not running processes, Agent tools, browser terminals or
+  persistent broker launches. [Boundaries and startup](TERMINALS.md#ownership-and-explicit-launch).
+- Git checks `AW_GIT`; Agent Bash checks `--tools-bash` / `AW_BASH`.
+  Both use packaged defaults or known system paths including
+  `/run/current-system/sw/bin` on NixOS. No project or `PATH` search.
+  Invalid explicit pins fail rather than falling back. Rejected requests
+  show the error in Conversation and preserve the input without retrying.
 
 ## Scoped Git repositories
 
@@ -174,17 +364,24 @@ Each Git pane independently selects Changes/Worktrees/Branches, remembers subvie
 
 Git indexes are manually writable through explicit `stage`/`unstage` on a freshly verified snapshot. These commands serialize with the native owner, but external shells/PTYS are independent. A result can be stale/unsupported/uncertain; the UI does not auto-retry. [Git details](GIT.md).
 
-A terminal has its own explicit creation root and real child. It keeps running while hidden or while returning to inline, until explicitly stopped or the application owner exits. Ordinary terminal keys are not intercepted as composer/model actions. New shell launch requires `terminal-start`; `terminal`/`Ctrl+\`` only focus or toggle an already-running terminal and never launch one implicitly. [Terminal details](TERMINALS.md).
+A terminal has its own explicit creation root and real child. It keeps running while hidden or while returning to inline, until explicitly stopped or the application owner exits. Ordinary terminal keys are not intercepted as composer/model actions. Use the [terminal menu](#local-git-and-terminal-shell) for an explicit launch. [Terminal details](TERMINALS.md).
 
 ## Interaction
 
 `Ctrl+Shift+P` or `F1` opens the searchable, context-sensitive Workspace command palette; `:` opens it from navigation mode. The typed namespaces are **`> Actions`**, **`! Windows`**, **`@ Files`**, **`# Sessions`**, **`& Agents`**, **`$ Terminals`**, and **`/ Commands`**. `/ Commands` is exactly the same canonical slash registry used by the Agent composer; canonical slash commands are deliberately omitted from `> Actions` rather than duplicated. Up/Down wraps in both palette and slash menus, and aliases such as `/clone`, `/side`, and `/open` canonicalize without dropping inline arguments. Current slash additions include `/think`, `/theme`, `/settings`, `/title-generate`, `/btw`/`/side`, and `/resume`/`/open`; no-argument `/resume` opens the Session picker/palette. `Ctrl+P/N` are prompt-history keys inside the Agent composer; the Workspace palette accepts the traditional collapsed Ctrl+P terminal fallback only in navigation mode. Metadata-rich Ctrl+Shift+P and F1 remain global, but plain Ctrl+P is never stolen while the embedded Agent composer or a child PTY owns input. `Alt+E` moves focus to Explorer and `Alt+W` to the main content group; Alt+1..9 remains contextual. `Ctrl+Shift+E` / `Ctrl+Shift+G`, terminal toggle, tab cycling, split/refresh/maximize/save-layout shortcuts remain. In Agent, `Esc` leaves editing and `i` re-enters the composer. F6/F7 change presentation only, never execution.
 
-The embedded Workspace Agent now consumes the same `tui::composer::Interaction` reducer as standalone Scrollback/Inline/Fullscreen. Slash completion, history/scratch restoration, multiline motion, Settings and ordinary editor mutation therefore have one implementation rather than parallel per-application reducers. Workspace prompt history is a bounded projection of the latest 128 authoritative turns; it is presentation state only.
+Open [Connections](CLI.md#manage-connections) from `/connections`, `F1` or
+Settings. Workspace waits for the owner to settle before handing off the
+terminal and keeps the draft and running terminals. Editing a saved profile
+does not change the active Agent.
 
-Git commands: `git changes|worktrees|branches`, `git list|tree`, `filter TEXT`, `refresh`; navigate with arrows/j/k and Enter. `t` toggles Tree/List in Files, Sessions and **Git Changes only**. Worktrees and Branches do not show a meaningless List/Tree control. The mouse/keyboard display control is icon-only (with ordinary Unicode text-symbol fallback rather than requiring a Nerd Font). Folder/session/change-group Enter folds or expands the corresponding tree. Worktrees are discovered from real Git metadata and selecting one switches only that Git navigator context. `comment ROW TEXT`, `send-review`, `reviewed`, `hunk-next`, `hunk-prev`, `stage`, `unstage` operate on the active snapshot.
+The embedded Workspace Agent and standalone Scrollback/Inline/Fullscreen share `tui::composer::Interaction` for slash completion, history/scratch restoration, multiline motion, Settings and editor mutation. They pass matching commands or argument values to `tui::composer::draw_slash`; the visible window follows the selection. Workspace completes models from the owner’s offline projection and Sessions and branches from the existing navigator data. Clicking a suggestion only edits the draft. Workspace prompt history is a bounded projection of the latest 128 authoritative turns; it is presentation state only.
 
-Files List mode is a directory browser, not a flattened tree: Enter on a directory descends into it, nested directories show `../` first to return to the parent, and switching Tree → List keeps the current directory. File preview clicks keep Explorer focus while activating the unpinned preview tab. Sessions expose **User / Autonomous / Archived** scopes plus Tree/List projection. Delete in User/Autonomous archives the selected visible Session(s) for the current stable user; Delete in Archived restores them. This is local presentation state in append-only `session.view.changed` events with explicit `sync_scope=local`, not Session deletion or security-audit authority. A multi-select archive/restore is one bounded atomic store transaction: every target is authorized before any view event is committed, so the user action cannot partially apply. The active Agent cannot archive itself; filtering clears multi-select and archive targets are intersected with visible rows; a visible child of an archived parent is promoted to a top-level root; List branch filtering resumes the branch that actually matched. Legacy owner-only `session.hidden/restored` state is a compatibility fallback only for that historical owner. The compact two-line list shows title/state then age/turn count/branch with running/completed indicators. When the current Agent is not yet durable, User Sessions shows muted `New ○` without persisting it. Mouse hit regions derive from rendered geometry; content tabs use target-specific colors, `●` only for actual dirty/pending state, double-click close for non-terminals, and `Ctrl+W` remains the keyboard close.
+Inline and Scrollback grow from the first row they own, scrolling shell output up rather than overwriting it. They reuse cleared rows when the menu reopens. Inserting permanent output resets that boundary.
+
+Git commands: `git changes|worktrees|branches`, `git list|tree`, `filter TEXT`, `refresh`; navigate with arrows/j/k and Enter. `t` toggles Tree/List in Files, Sessions and **Git Changes only**. Worktrees and Branches do not show a meaningless List/Tree control. Sessions has labeled Tree/List controls; Files and Git use Unicode symbols. Folder/session/change-group Enter folds or expands the corresponding tree. Worktrees are discovered from real Git metadata and selecting one switches only that Git navigator context. `comment ROW TEXT`, `send-review`, `reviewed`, `hunk-next`, `hunk-prev`, `stage`, `unstage` operate on the active snapshot.
+
+Files List mode is a directory browser, not a flattened tree: Enter on a directory descends into it, nested directories show `../` first to return to the parent, and switching Tree → List keeps the current directory. File preview clicks keep Explorer focus while activating the unpinned preview tab. Sessions expose **User / Autonomous / Archived** scopes plus Tree/List projection. Delete in User/Autonomous archives the selected visible Session(s) for the current stable user; Delete in Archived restores them. This is local presentation state in append-only `session.view.changed` events with explicit `sync_scope=local`, not Session deletion or security-audit authority. A multi-select archive/restore is one bounded atomic store transaction: every target is authorized before any view event is committed, so the user action cannot partially apply. The active Agent cannot archive itself; filtering clears multi-select and archive targets are intersected with visible rows; a visible child of an archived parent is promoted to a top-level root; List branch filtering resumes the branch that actually matched. Legacy owner-only `session.hidden/restored` state is a compatibility fallback only for that historical owner. The compact two-line list shows title/state then age/turn count/branch with running/completed indicators. An unsent conversation appears as a local draft without persisting it. Mouse hit regions derive from rendered geometry; content tabs use target-specific colors, `●` only for actual dirty/pending state, double-click close for non-terminals, and `Ctrl+W` remains the keyboard close.
 
 Read-only File tabs use lazy **Syntect** syntax highlighting after the bounded file has already been loaded by the explicit workspace file reader. The workspace augments Syntect defaults with embedded TOML and Nix grammars; filename/content detection maps `Cargo.lock` to TOML, `flake.lock` and valid JSON-shaped unknown lock/data files to JSON, and `.nix` to Nix. Diff views reuse the same syntax projection for code while retaining Git semantic add/remove backgrounds and colored metadata. Syntect selects a matching light/dark theme from the effective UI theme, and already-open file caches are re-highlighted immediately when the user changes the theme. Highlighting has no filesystem/model/provider authority, is cached/projected from already-loaded human data, and falls back to sanitized plain text when no useful syntax/theme match exists.
 
@@ -192,9 +389,23 @@ Fullscreen panes share thin dividers instead of stacked borders. The composer
 and slash menu share their geometry with the hit map. Settings opens in a
 Workspace tab; standalone Agent uses an overlay.
 
-Mouse-wheel scrolling works over main content panes as well as Explorer rows. In navigation mode `/` opens an incremental filter for the focused Sessions/Files/Git list; Files filtering uses the existing bounded rooted `WorkspaceFiles::search`, so matches can come from collapsed/unvisited directories rather than only the lazy tree cache; in a main content view it opens incremental text find. Enter on main-view find exposes flash-style single-key labels (`[a]`, `[s]`, …) for visible/ordered matches, while `n` / `N` cycles next/previous. Filtering and find are human presentation state only and never become model context.
+Mouse-wheel scrolling works over content panes and Explorer rows. In
+navigation mode, **/** or **Ctrl+F** searches the focused view. In the
+composer **Ctrl+F** still moves the caret; an embedded terminal keeps its keys.
+**F1 → Find in Focused View** also works from the Agent composer.
 
-Terminal commands: `terminal-start`, `terminals`, `terminal-open ID_OR_NUMBER`, `terminal-stop`, `terminal-forget [ID]`, `terminal-scroll OFFSET`, `terminal-live`. The group focused by a terminal receives ordinary key/paste events. Ctrl+C, Ctrl+W, Ctrl+\\, Esc, Tab, Enter and shell/editor chords stay with the child; only the small documented global workspace chords (palette/help, terminal toggle, tab cycling and direct navigator focus) are intercepted. Stop does not rewind command effects. `cancel-agent` and terminal Ctrl+C are deliberately different.
+- Explorer filters the Sessions, Files or Git list. Files uses the bounded,
+  rooted `WorkspaceFiles::search`, including collapsed or unvisited directories.
+- In text views, type or paste a query. **Enter** labels matching rows
+  (`[a]`, `[s]`, …); use a label or **n** / **N** for next / previous.
+- In Conversation, **Esc** while editing Find restores the prior viewport
+  and input mode. Matches follow rendered rows through reflow and live
+  updates without moving the reader. Changing branches clears the current
+  Agent's Find state, not the independent pins.
+
+Search text stays out of the Agent draft and model context.
+
+Terminal commands: `terminal-start`, `terminal-start-session`, `terminal-start-host`, `terminal-start-clean`, `terminal-start-settings`, `terminals`, `terminal-open ID_OR_NUMBER`, `terminal-stop`, `terminal-forget [ID]`, `terminal-scroll OFFSET`, `terminal-live`. The group focused by a terminal receives ordinary key/paste events. Ctrl+C, Ctrl+W, Ctrl+\\, Esc, Tab, Enter and shell/editor chords stay with the child; only the small documented global workspace chords (palette/help, terminal toggle, tab cycling and direct navigator focus) are intercepted. Stop does not rewind command effects. `cancel-agent` and terminal Ctrl+C are deliberately different.
 
 The original `split`, `add-nav`, `move-pane`, `move-tab`, `focus`, `resize`, `maximize`, `pin`, layout-save/load, session management, recovery and draft controls remain. Restoring or moving views cannot grant tools, change actor, or authorize a context transfer.
 
@@ -205,6 +416,45 @@ Input/paint never run blocking Git or PTY launch. Git stdout/stderr/row count/ti
 Returning to Agent keeps the same settled Agent/Host and retained PTYs. Quit actions are context-sensitive: ordinary `quit` appears only when no unsent/recovery text or live terminals need confirmation; `quit-discard` confirms unsent text, `quit-terminals` confirms terminal termination, and `quit-all` is shown only when both confirmations are required. A host/raw-mode cleanup guard restores the physical terminal on ordinary returns/errors; abrupt process death cannot be repaired by Drop. Disowned child processes may require external inspection.
 
 Git comments/markers and terminal histories are memory-only. The current SQLite schema is v33. Phase 38 introduced v21 shared-prompt draft state, Phase 39 added bounded pipeline state at v22, the unnumbered post-Phase-39 repair restored legacy coordination shape at v23, Phase 40 added separate routing/affinity receipts at v24, Phase 41 adds bounded child-Session relations at v25, Phase 42 adds isolated child execution bindings at v26, Phase 43 adds durable root delegation envelopes/budget accounting at v27, Phase 44 adds bounded recursive lineage at v28, Phase 45 adds governed child-routing receipts at v29, and Phase 46 adds bounded team-template/run/join receipts at v30, Phase 49 adds planner operation/task/join receipts at v31, and Phase 50 adds guardian review/approval/release receipts at v32; none of these makes workspace layout/Git/PTY state model context. Manual index/PTY activity is not part of the native model-tool durable journal. The post-Phase37 design adaptation adds a local SecretStore-backed **Sign in with ChatGPT** provider path through OpenAI Responses; it does not make OAuth credentials part of workspace layout state and does not turn the Chat Completions adapter into a subscription adapter. Broader shared workspace geometry/files/PTY control, current-directory shell integration and remote personal-inference expansion remain separate concerns.
+
+## Agent progress
+
+- Native: `/dashboard` → **Summary** or **F1 → Session progress**. In
+  Activity, **p** switches between Progress and All. Select the report's
+  turn with **↑** then **Enter** to see the source. **Esc** returns.
+- Read-only native Agent tabs include the report's turn, summary preview
+  and progress bar in the transcript header when a complete report fits
+  in the bounded history (up to 16 turns / 64 KiB). Clipped answers never
+  supply a report. The preview expires with the view.
+- [Browser](BROWSER-WORKSPACE.md): **Agent → Dashboard**. Select the turn
+  number to see the original answer on the current or pinned branch.
+- **Draft progress request** in F1 (native) or the dashboard's instructions
+  (browser) inserts an editable example in an empty, idle composer. Edit
+  it to describe what to track. Use the normal account/model and Send
+  controls. There is no timer or automatic send.
+- For a different model, use the browser's explicit
+  [branch summary](BROWSER-WORKSPACE.md#branch-summaries). Review the
+  evidence before sending. This result is separate from the Agent's
+  replies and never changes its history.
+- End the public reply with these two Markdown sections. Each update
+  replaces the whole report, not individual tasks:
+
+```md
+## Summary
+The change is implemented. The Windows check is still pending.
+
+## Todo
+- [x] Add the regression test
+- [ ] Verify on Windows
+```
+
+The latest matching completed answer on this branch supplies both sections.
+Use a flat list of 1–128 items, one per line. The view checks up to 64
+recent turns and 256 KiB of completed answers, skipping turns that require
+reconciliation. Fenced examples, prompts, streaming fragments and tool
+output do not count. The source turn remains visible when later replies
+lack a report. The bar counts checked items, not verified work, elapsed
+time or overall completion. No separate task database or checkpoint.
 
 ## Validation
 

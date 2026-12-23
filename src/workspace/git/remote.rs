@@ -17,13 +17,21 @@ pub struct Selection {
 pub(super) struct Inventory {
     inventory_id: String,
     context: String,
+    #[serde(default)]
+    root: String,
     mode: GitMode,
     items: Vec<aw_surfaces::Item>,
 }
 
-// Keep the original owner ID and a commitment to the exact displayed
+pub(super) struct ItemId {
+    inventory: String,
+    item: String,
+}
+
+// Keep the original owner IDs and a commitment to the exact displayed
 // projection, not its plaintext, while the tab is suspended.
 pub(super) struct Pin {
+    pub source: ItemId,
     pub id: String,
     pub digest: [u8; 32],
     pub checked: Option<Instant>,
@@ -82,19 +90,24 @@ impl Inventory {
                 return Err("invalid remote Git inventory item".into());
             }
             if mode == GitMode::Changes
-                && ![
-                    aw_git::ChangeGroup::Conflicts,
-                    aw_git::ChangeGroup::Staged,
-                    aw_git::ChangeGroup::Unstaged,
-                    aw_git::ChangeGroup::Untracked,
-                ]
-                .iter()
-                .any(|g| item.group.as_deref() == Some(g.label()))
+                && !super::CHANGE_GROUPS
+                    .iter()
+                    .any(|g| item.group.as_deref() == Some(g.label()))
             {
                 return Err("invalid remote Git change group".into());
             }
         }
         Ok(inventory)
+    }
+
+    pub(super) fn selection(&self, id: &ItemId) -> Option<Item> {
+        if self.inventory_id != id.inventory {
+            return None;
+        }
+        Some(Item::Remote(Selection {
+            inventory_id: self.inventory_id.clone(),
+            item: self.items.iter().find(|item| item.id == id.item)?.clone(),
+        }))
     }
 
     pub(super) fn rows(&self, nav: &Nav) -> Vec<Row> {
@@ -110,12 +123,7 @@ impl Inventory {
             })
         };
         if self.mode == GitMode::Changes {
-            for group in [
-                aw_git::ChangeGroup::Conflicts,
-                aw_git::ChangeGroup::Staged,
-                aw_git::ChangeGroup::Unstaged,
-                aw_git::ChangeGroup::Untracked,
-            ] {
+            for group in super::CHANGE_GROUPS {
                 let items = self.items.iter().filter(|item| {
                     item.group.as_deref() == Some(group.label())
                         && item.label.to_lowercase().contains(&query)
@@ -175,7 +183,7 @@ impl Review {
         if digest != expected {
             return Err(changed_review());
         }
-        Ok(Data::RemoteReview(review, digest))
+        Ok(Data::RemoteReview(review, digest, None))
     }
 }
 
@@ -193,7 +201,11 @@ pub(super) fn open(reader: &Reader, selection: &Selection) -> Result<Data, ReadF
             .selected_worktree(&value)
             .map(|reader| Data::Grant(Grant::Remote(reader)));
     }
-    Review::decode(value).map(|(review, digest)| Data::RemoteReview(review, digest))
+    let source = ItemId {
+        inventory: selection.inventory_id.clone(),
+        item: selection.item.id.clone(),
+    };
+    Review::decode(value).map(|(review, digest)| Data::RemoteReview(review, digest, Some(source)))
 }
 
 pub(super) fn stale(start: Instant) -> bool {
@@ -247,10 +259,35 @@ fn recovery(failure: ReadFailure) -> &'static str {
     }
 }
 impl super::Views {
+    pub(in crate::workspace) fn fresh_navigator(
+        &self,
+        pane: aw_workspace::Id,
+        context: &aw_workspace::GitContextId,
+    ) -> Option<(&Reader, &str)> {
+        let nav = self.panes.get(&pane)?;
+        let access = nav.access.as_ref()?;
+        let reader = access.remote()?;
+        let (at, inventory) = nav.remote_inventory.as_ref()?;
+        (nav.loaded
+            && access.context_id() == context
+            && access.is_valid()
+            && !reader.expired()
+            && !stale(*at))
+        .then_some((reader, inventory.root.as_str()))
+    }
+
+    pub(in crate::workspace) fn fresh_review(&self, id: &str) -> Option<&Reader> {
+        let checked = self.remote_pins.get(id)?.checked?;
+        let access = self.review_access.get(id)?;
+        let reader = access.remote()?;
+        (access.is_valid() && !reader.expired() && !stale(checked) && self.reviews.contains_key(id))
+            .then_some(reader)
+    }
+
     pub(in crate::workspace) fn fresh_remote_label(
         &self,
         id: &aw_workspace::GitContextId,
-    ) -> Option<&str> {
+    ) -> Option<String> {
         if !super::remote_id(&id.0) {
             return None;
         }
@@ -306,7 +343,9 @@ impl super::Views {
             if !access.is_valid() || stale(pending.started) {
                 return Err(super::ReadError::Remote(ReadFailure::Stale));
             }
-            Review::reread(&reader, raw, digest).map_err(super::ReadError::Remote)
+            reader
+                .observe(|| Review::reread(&reader, raw, digest))
+                .map_err(super::ReadError::Remote)
         })?;
         self.remote_pins.get_mut(id).expect("pin checked").pending = Some(pending);
         Ok(())
@@ -330,7 +369,7 @@ impl super::Views {
         pin.pending = None;
         let result = at_publication(result, pending, access.remote()?)
             .and_then(|data| match data {
-                Data::RemoteReview(review, digest)
+                Data::RemoteReview(review, digest, None)
                     if digest == pin.digest && review.id == pin.id =>
                 {
                     self.reviews

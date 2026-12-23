@@ -1,6 +1,7 @@
 use super::{
     agent_chrome::{activity_line, composer_placeholder, truncate_cells},
-    commands::{complete_slash, cycle_selection, exact_slash_command, slash_matches, SlashCommand},
+    commands::{canonical_slash_name, cycle_selection, slash_query},
+    completion::Suggestion,
     editor::{edit_key, is_plain_enter, EditMode},
     palette::menu,
     theme::palette_for,
@@ -131,6 +132,16 @@ pub fn draw(
         &[("i", "edit"), ("F1", "palette")]
     } else if options.recall {
         &[("↑", "recall")]
+    } else if cfg!(feature = "workspace") && !options.workspace {
+        &[
+            ("/", "commands"),
+            ("F1", "palette"),
+            ("/sessions", ""),
+            ("/center", ""),
+            ("/automations", ""),
+            ("/files", ""),
+            ("/git", ""),
+        ]
     } else {
         &[("/", "commands"), ("F1", "palette")]
     };
@@ -142,14 +153,22 @@ pub fn draw(
             _ => key,
         };
         let gap = if hint.spans.is_empty() { "" } else { "   " };
-        if used + 3 + hint.width() + gap.len() + key.width() + 1 + label.len()
+        if used
+            + 3
+            + hint.width()
+            + gap.len()
+            + key.width()
+            + usize::from(!label.is_empty())
+            + label.len()
             > usize::from(inner.width)
         {
             break;
         }
         hint.spans
             .push(Span::styled(format!("{gap}{key}"), p.editor_style()));
-        hint.spans.push(Span::styled(format!(" {label}"), muted));
+        if !label.is_empty() {
+            hint.spans.push(Span::styled(format!(" {label}"), muted));
+        }
     }
     if !hint.spans.is_empty() {
         let width = hint.width() as u16;
@@ -162,7 +181,7 @@ pub fn draw(
 pub fn draw_slash(
     frame: &mut Frame<'_>,
     area: Rect,
-    matches: &[&SlashCommand],
+    matches: &[Suggestion<'_>],
     selected: usize,
     ui: &aw::config::UiConfig,
     workspace: bool,
@@ -185,13 +204,25 @@ pub fn draw_slash(
         .max(17);
     for (i, spec) in matches[start..end].iter().enumerate() {
         let active = start + i == selected;
-        let label = format!("/{}", spec.name);
+        let label = if spec.command.is_some() {
+            format!("/{}", spec.name)
+        } else {
+            spec.name.to_owned()
+        };
         let label_width = label.width();
-        let usage = spec
-            .usage
-            .split_once(" or ")
-            .map_or(spec.usage, |(_, form)| form);
-        let show_usage = active && usage != label && width >= column + 24 + usage.width();
+        // Even a one-row popup should distinguish the viewport from the full list.
+        let position = (active && visible.len() < matches.len())
+            .then(|| format!(" {}/{} ", selected + 1, matches.len()))
+            .filter(|text| width >= 2 + label_width + 1 + text.len());
+        let width = width - position.as_ref().map_or(0, |text| text.len() + 1);
+        let usage = spec.command.map_or("", |command| {
+            command
+                .usage
+                .split_once(" or ")
+                .map_or(command.usage, |(_, form)| form)
+        });
+        let show_usage =
+            active && !usage.is_empty() && usage != label && width >= column + 24 + usage.width();
         let mut row = Line::from(vec![
             Span::styled(
                 if !active {
@@ -212,7 +243,9 @@ pub fn draw_slash(
                 },
             ),
         ]);
-        let more = if start + i + 1 == end && end < matches.len() {
+        let more = if position.is_some() {
+            ""
+        } else if start + i + 1 == end && end < matches.len() {
             if p.plain() {
                 "v more"
             } else {
@@ -236,11 +269,10 @@ pub fn draw_slash(
         if room >= 6 {
             row.spans
                 .push(Span::raw(" ".repeat(column.saturating_sub(label_width))));
-            let description = if spec.description.width() <= room {
-                spec.description.to_owned()
-            } else {
-                format!("{}…", truncate_cells(spec.description, room - 1).trim_end())
-            };
+            let mut description = aw_editor::display(spec.description).replace(['\n', '\r'], " ");
+            if description.width() > room {
+                description = format!("{}…", truncate_cells(&description, room - 1).trim_end());
+            }
             row.spans.push(Span::styled(
                 description,
                 if active { p.text_style() } else { quiet },
@@ -249,7 +281,17 @@ pub fn draw_slash(
         if !tail.is_empty() {
             let gap = width.saturating_sub(row.width() + tail.width());
             row.spans.push(Span::raw(" ".repeat(gap)));
-            row.spans.push(Span::styled(tail, quiet));
+            row.spans.push(Span::styled(
+                tail,
+                if show_usage { p.branch } else { p.code },
+            ));
+        }
+        if let Some(position) = position {
+            row.spans.push(Span::raw(
+                " ".repeat((width + 1).saturating_sub(row.width())),
+            ));
+            row.spans
+                .push(Span::styled(position, p.menu_selected_style()));
         }
         frame.render_widget(
             Paragraph::new(row),
@@ -262,6 +304,7 @@ pub fn draw_slash(
 #[derive(Clone, Debug, Default)]
 pub struct Interaction {
     pub selected: usize,
+    navigated: bool,
     history_at: Option<usize>,
     scratch: String,
 }
@@ -277,110 +320,93 @@ pub enum Action {
 impl Interaction {
     pub fn reset_after_external_edit(&mut self) {
         self.selected = 0;
+        self.navigated = false;
         self.history_at = None;
     }
 
     pub fn handle_live(
         &mut self,
+        slash: &[Suggestion<'_>],
         editor: &mut Editor,
         key: KeyEvent,
-        workspace: bool,
     ) -> Result<Action> {
-        let slash = slash_matches(editor.text(), workspace);
-        if !slash.is_empty() {
-            match key.code {
-                KeyCode::Up => {
-                    self.selected = cycle_selection(self.selected, slash.len(), false);
-                    return Ok(Action::Handled);
-                }
-                KeyCode::Down => {
-                    self.selected = cycle_selection(self.selected, slash.len(), true);
-                    return Ok(Action::Handled);
-                }
-                KeyCode::Tab => {
-                    if let Some(spec) = slash.get(self.selected.min(slash.len() - 1)) {
-                        editor
-                            .set(complete_slash(editor.text(), spec))
-                            .map_err(|error| Error::Config(error.to_string()))?;
-                    }
-                    self.selected = 0;
-                    return Ok(Action::Handled);
-                }
-                _ => {}
-            }
-        }
-
-        if is_plain_enter(&key) && editor.text().trim() == "/settings" {
-            editor.clear();
-            self.selected = 0;
-            return Ok(Action::OpenSettings);
-        }
-
-        if is_plain_enter(&key) {
-            return Ok(Action::SubmitWhileBusy);
-        }
-
-        edit_key(editor, key, EditMode::Composer)
-            .map_err(|error| Error::Config(error.to_string()))?;
-        self.selected = 0;
-        Ok(Action::Handled)
+        self.handle_key(slash, editor, key, &[], true)
     }
 
     pub fn handle(
         &mut self,
+        slash: &[Suggestion<'_>],
         editor: &mut Editor,
         key: KeyEvent,
         history: &[String],
-        workspace: bool,
     ) -> Result<Action> {
-        if key.modifiers.contains(KeyModifiers::CONTROL)
+        self.handle_key(slash, editor, key, history, false)
+    }
+
+    fn handle_key(
+        &mut self,
+        slash: &[Suggestion<'_>],
+        editor: &mut Editor,
+        key: KeyEvent,
+        history: &[String],
+        busy: bool,
+    ) -> Result<Action> {
+        if !busy
+            && key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::SHIFT)
             && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('n'))
         {
             self.history(editor, history, key.code == KeyCode::Char('p'))?;
             self.selected = 0;
+            self.navigated = false;
             return Ok(Action::Handled);
         }
 
-        let slash = slash_matches(editor.text(), workspace);
-        if !slash.is_empty() {
+        if let Some(item) = slash.get(self.selected.min(slash.len().saturating_sub(1))) {
             match key.code {
-                KeyCode::Up => {
-                    self.selected = cycle_selection(self.selected, slash.len(), false);
-                    return Ok(Action::Handled);
-                }
-                KeyCode::Down => {
-                    self.selected = cycle_selection(self.selected, slash.len(), true);
-                    return Ok(Action::Handled);
-                }
-                KeyCode::Tab => {
-                    if let Some(spec) = slash.get(self.selected.min(slash.len() - 1)) {
-                        editor
-                            .set(complete_slash(editor.text(), spec))
-                            .map_err(|error| Error::Config(error.to_string()))?;
-                    }
-                    self.selected = 0;
+                KeyCode::Up | KeyCode::Down => {
+                    self.selected =
+                        cycle_selection(self.selected, slash.len(), key.code == KeyCode::Down);
+                    self.navigated = true;
                     return Ok(Action::Handled);
                 }
                 KeyCode::Esc => {
                     if editor.text() == "/" {
                         editor.clear();
+                    } else if item.command.is_none() && editor.text().ends_with(' ') {
+                        editor
+                            .set(editor.text().trim_end().to_owned())
+                            .map_err(|e| Error::Config(e.to_string()))?;
                     }
-                    self.selected = 0;
+                    self.reset_after_external_edit();
                     return Ok(Action::Handled);
                 }
-                KeyCode::Enter if is_plain_enter(&key) => {
-                    if let Some(spec) = slash.get(self.selected.min(slash.len() - 1)) {
-                        let exact = exact_slash_command(editor.text(), workspace)
-                            .is_some_and(|exact| exact.name == spec.name);
-                        if !exact {
-                            editor
-                                .set(complete_slash(editor.text(), spec))
-                                .map_err(|error| Error::Config(error.to_string()))?;
-                            self.selected = 0;
-                            if spec.supports_inline_args {
-                                return Ok(Action::Handled);
-                            }
+                KeyCode::Tab => {
+                    editor
+                        .set(item.complete(editor.text()))
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    self.reset_after_external_edit();
+                    return Ok(Action::Handled);
+                }
+                KeyCode::Enter if !busy && is_plain_enter(&key) => {
+                    // Never turn an untouched default or a manually typed ID into
+                    // a different model, a provider refresh or a policy change.
+                    let choose = match item.command {
+                        Some(spec) => {
+                            slash_query(editor.text()).and_then(canonical_slash_name)
+                                != Some(spec.name)
+                        }
+                        None => self.navigated,
+                    };
+                    if choose {
+                        let completed = item.complete(editor.text());
+                        let more = completed.ends_with(' ');
+                        editor
+                            .set(completed)
+                            .map_err(|e| Error::Config(e.to_string()))?;
+                        self.reset_after_external_edit();
+                        if more {
+                            return Ok(Action::Handled);
                         }
                     }
                 }
@@ -396,6 +422,9 @@ impl Interaction {
         }
 
         if is_plain_enter(&key) {
+            if busy {
+                return Ok(Action::SubmitWhileBusy);
+            }
             let value = editor.text().to_owned();
             if !value.trim().is_empty() {
                 return Ok(Action::Submit(value));
@@ -403,7 +432,8 @@ impl Interaction {
             return Ok(Action::Handled);
         }
 
-        if slash.is_empty() {
+        self.navigated = false;
+        if !busy && slash.is_empty() {
             match key.code {
                 KeyCode::Up if editor.text().contains('\n') => {
                     editor.vertical(false);
@@ -472,6 +502,7 @@ impl Interaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::completion::Choices;
     use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
@@ -513,7 +544,12 @@ mod tests {
         assert_eq!(buf[(3, 2)].fg, p.accent);
         assert_eq!(buf[(5, 2)].fg, p.editor_muted);
         let row = (1..81).map(|x| buf[(x, 2)].symbol()).collect::<String>();
-        assert!(row.contains("› Ask anything…") && row.ends_with("F1 palette  "));
+        assert!(row.contains("› Ask anything…") && row.contains("F1 palette"));
+        if cfg!(feature = "workspace") {
+            assert!(row.contains("/sessions   /center"));
+        } else {
+            assert!(row.ends_with("F1 palette  "));
+        }
         editor.set("hi\n🐦x").unwrap();
         terminal
             .draw(|frame| {
@@ -566,7 +602,8 @@ mod tests {
     #[test]
     fn slash_window_follows_selection_and_keeps_command_usage_reachable() {
         let ui = aw::config::UiConfig::default();
-        let matches = slash_matches("/", false);
+        let choices = Choices::default();
+        let matches = choices.matches("/");
         let selected = matches.len() - 1;
         let mut terminal = Terminal::new(TestBackend::new(110, 5)).unwrap();
         terminal
@@ -591,46 +628,104 @@ mod tests {
     #[test]
     fn slash_and_history_selection_wrap_and_share_one_state_machine() {
         let mut state = Interaction::default();
+        let choices = Choices::default();
         let mut editor = Editor::default();
         editor.set("/").unwrap();
         state
-            .handle(&mut editor, key(KeyCode::Up), &[], false)
+            .handle(
+                &choices.matches(editor.text()),
+                &mut editor,
+                key(KeyCode::Up),
+                &[],
+            )
             .unwrap();
-        assert!(state.selected > 0);
+        assert_eq!(state.selected, choices.matches("/").len() - 1);
         state
-            .handle(&mut editor, key(KeyCode::Down), &[], false)
+            .handle(
+                &choices.matches(editor.text()),
+                &mut editor,
+                key(KeyCode::Down),
+                &[],
+            )
             .unwrap();
+        assert_eq!(state.selected, 0);
 
         editor.set("draft").unwrap();
         let history = vec!["first".into(), "second".into()];
         state
             .handle(
+                &[],
                 &mut editor,
                 KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
                 &history,
-                false,
             )
             .unwrap();
         assert_eq!(editor.text(), "second");
         state
             .handle(
+                &[],
                 &mut editor,
                 KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
                 &history,
-                false,
             )
             .unwrap();
         assert_eq!(editor.text(), "draft");
     }
 
     #[test]
+    fn completing_values_preserves_manual_input_and_never_runs_an_untouched_default() {
+        let mut choices = Choices::default();
+        choices.add("model", || {
+            ["alpha", "vendor/bravo:2", "charlie"]
+                .into_iter()
+                .map(|id| crate::tui::completion::Value::new(id, "Configured model"))
+                .collect()
+        });
+        let mut state = Interaction::default();
+        let mut editor = Editor::default();
+        let mut press = |editor: &mut Editor, code| {
+            state
+                .handle(&choices.matches(editor.text()), editor, key(code), &[])
+                .unwrap()
+        };
+        editor.set("/mo").unwrap();
+        assert_eq!(press(&mut editor, KeyCode::Tab), Action::Handled);
+        assert_eq!(editor.text(), "/model ");
+        press(&mut editor, KeyCode::Down);
+        assert_eq!(press(&mut editor, KeyCode::Tab), Action::Handled);
+        assert_eq!(editor.text(), "/model vendor/bravo:2");
+        editor.set("/model bra").unwrap();
+        assert_eq!(
+            press(&mut editor, KeyCode::Enter),
+            Action::Submit("/model bra".into())
+        );
+        editor.set("/models ").unwrap();
+        assert_eq!(
+            press(&mut editor, KeyCode::Enter),
+            Action::Submit("/models ".into())
+        );
+        editor.set("/think ").unwrap();
+        press(&mut editor, KeyCode::Up);
+        assert_eq!(
+            press(&mut editor, KeyCode::Enter),
+            Action::Submit("/think max".into())
+        );
+    }
+
+    #[test]
     fn settings_and_submit_are_semantic_actions() {
         let mut state = Interaction::default();
+        let choices = Choices::default();
         let mut editor = Editor::default();
         editor.set("/settings").unwrap();
         assert_eq!(
             state
-                .handle(&mut editor, key(KeyCode::Enter), &[], false)
+                .handle(
+                    &choices.matches(editor.text()),
+                    &mut editor,
+                    key(KeyCode::Enter),
+                    &[]
+                )
                 .unwrap(),
             Action::OpenSettings
         );
@@ -639,7 +734,12 @@ mod tests {
         editor.set("hello").unwrap();
         assert_eq!(
             state
-                .handle(&mut editor, key(KeyCode::Enter), &[], false)
+                .handle(
+                    &choices.matches(editor.text()),
+                    &mut editor,
+                    key(KeyCode::Enter),
+                    &[]
+                )
                 .unwrap(),
             Action::Submit("hello".into())
         );

@@ -1,6 +1,7 @@
 // Lazy, plain-DOM context workflow. Opening/browsing never invokes a model.
 // No provider credentials, arbitrary actor fields, automatic summarization or
 // paid retries. Server snapshots and receipts remain authoritative.
+import { randomUUID } from './model.js';
 export function uniqueSources(values) {
   const seen = new Set(); return values.filter(value => {
     const key = JSON.stringify([value.session_id, value.branch, value.head ?? null, value.selection]);
@@ -19,6 +20,19 @@ export function preparation(snapshot, sources, {compact = false, keep = 2, focus
   return {op:'prepare',request:{target:target||targetOf(snapshot),sources:compact?[]:chosen,
     kind:compact?{kind:'compact',keep_recent_turns:keep}:{kind:'import'}, focus,
     max_input_bytes:524288,max_output_bytes:32768,timeout_seconds:120}};
+}
+// Dashboard summaries pin the current projection; no other source or application.
+export function branchPreparation(snapshot, focus) {
+  const {session_id, branch_id, head} = targetOf(snapshot);
+  return preparation(snapshot, [{session_id, branch:branch_id, head, selection:{kind:'standalone'}}], {focus});
+}
+export function matchesBranchPlan(snapshot, plan) {
+  if (!snapshot?.identity?.actor || plan?.actor !== snapshot.identity.actor || !plan.id ||
+      plan.kind?.kind !== 'import' || plan.sources?.length !== 1 || !plan.evidence?.length) return false;
+  const target = targetOf(snapshot);
+  return [plan.target, plan.sources[0]].every(value =>
+    Object.keys(target).every(key => value?.[key] === target[key])) &&
+    plan.sources[0].selection?.kind === 'standalone';
 }
 export function application(artifact, target, mode, requestId, name = '') {
   if (!artifact?.id || !target || !requestId) throw new Error('An artifact and exact target are required.');
@@ -41,7 +55,7 @@ export function orderedHistory(snapshot) {
 function node(tag, text = '', props = {}) {const el=document.createElement(tag);if(text)el.textContent=text;Object.assign(el,props);return el;}
 function label(text, control) {const el=node('label',text);control.setAttribute('aria-label',text);el.append(control);return el;}
 function choose(entries) {const el=node('select');for(const [value,title]of entries)el.append(node('option',title,{value}));return el;}
-function uid(){return 'ctx-'+crypto.randomUUID();}
+function uid(){return 'ctx-'+randomUUID();}
 export function createContextFlow({api,getSnapshot,getChoice,refresh,guardTarget}) {
   let dialog=null,plan=null,digest='',artifact=null,sources=[],request=null,epoch=0,pollTimer=null,busy=false;
   function clearTimer(){if(pollTimer!==null)clearTimeout(pollTimer);pollTimer=null;}

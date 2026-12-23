@@ -18,6 +18,8 @@ enum Message {
 }
 
 pub struct Service {
+    path: Option<PathBuf>,
+    baseline: Arc<Mutex<config::FileConfig>>,
     tx: mpsc::SyncSender<Message>,
     latest: Arc<Mutex<Option<config::FileConfig>>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -35,14 +37,38 @@ impl Service {
         let worker_error = last_error.clone();
         let baseline = Arc::new(Mutex::new(initial));
         let worker_baseline = baseline.clone();
-        let thread =
-            thread::spawn(move || worker(path, rx, worker_latest, worker_baseline, worker_error));
+        let worker_path = path.clone();
+        let thread = thread::spawn(move || {
+            worker(
+                worker_path,
+                rx,
+                worker_latest,
+                worker_baseline,
+                worker_error,
+            )
+        });
         Self {
+            path,
+            baseline,
             tx,
             latest,
             last_error,
             thread: Some(thread),
         }
+    }
+
+    /// Explicit profile edits must report conflicts before changing the live
+    /// selection. Never leave a failed removal queued for retry on shutdown.
+    pub fn commit(
+        &mut self,
+        next: &config::FileConfig,
+        key: Option<&aw::connection_keys::ApiKey>,
+    ) -> Result<()> {
+        self.flush()?;
+        let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        aw::connection_keys::save_changes(self.path.as_deref(), &baseline, next, key)?;
+        baseline.clone_from(next);
+        Ok(())
     }
 
     pub fn queue(&self, next: config::FileConfig) -> Result<()> {
@@ -214,6 +240,35 @@ fn current_result(last_error: &Arc<Mutex<Option<String>>>) -> std::result::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_connection_change_is_not_retried_by_a_later_ui_save() {
+        let root = std::env::temp_dir().join(format!("aw-connection-cas-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.toml");
+        let mut initial = config::FileConfig::default();
+        initial
+            .add_connection("local", initial.connection("ollama").unwrap())
+            .unwrap();
+        config::save_changes(Some(&path), &Default::default(), &initial).unwrap();
+        let mut writer = Service::new(Some(path.clone()), initial.clone());
+        let mut external = initial.clone();
+        external.profiles.get_mut("local").unwrap().model = Some("external".into());
+        config::save_changes(Some(&path), &initial, &external).unwrap();
+        let (removed, _) = initial.without_profile("local").unwrap();
+        assert!(writer.commit(&removed, None).is_err());
+        let mut stale_default = initial.clone();
+        stale_default.default_profile = Some("local".into());
+        assert!(writer.commit(&stale_default, None).is_err());
+        initial.ui.editor_padding_x = 2;
+        writer.queue(initial).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let saved = config::load(Some(&path)).unwrap();
+        assert_eq!(saved.profiles, external.profiles);
+        assert_eq!(saved.ui.editor_padding_x, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn failed_write_retains_latest_snapshot_for_explicit_retry() {

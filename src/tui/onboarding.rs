@@ -6,6 +6,7 @@ use super::{
 };
 use aw::{
     config::{FileConfig, Preset, Profile, ProfileUpdate, ProviderKind, PRESETS},
+    connection_keys::ApiKey,
     Error, Result,
 };
 use aw_editor::Editor;
@@ -20,6 +21,7 @@ use ratatui::{
 };
 use std::io::{self, IsTerminal};
 use unicode_width::UnicodeWidthStr;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderChoice {
@@ -139,21 +141,26 @@ enum Step {
     Choose,
     Name,
     Endpoint,
-    ApiEnv,
+    Credentials,
     Discovering,
     Models,
     Model,
     Confirm,
 }
 
-#[derive(Debug)]
 struct Wizard {
     step: Step,
+    // First launch selects a default. The manager only edits saved settings.
+    manage: bool,
+    editing: Option<Profile>,
     selected: usize,
     choice: Option<ProviderChoice>,
     profile_name: String,
     endpoint: String,
     api_key_env: String,
+    key_entry: bool,
+    input: Zeroizing<String>,
+    key: Option<ApiKey>,
     model: String,
     models: Vec<String>,
     model_selected: usize,
@@ -166,11 +173,16 @@ impl Default for Wizard {
     fn default() -> Self {
         Self {
             step: Step::Choose,
+            manage: false,
+            editing: None,
             selected: 0,
             choice: None,
             profile_name: String::new(),
             endpoint: String::new(),
             api_key_env: String::new(),
+            key_entry: false,
+            input: Zeroizing::new(String::new()),
+            key: None,
             model: String::new(),
             models: Vec::new(),
             model_selected: 0,
@@ -182,7 +194,7 @@ impl Default for Wizard {
 }
 
 pub enum OnboardingOutcome {
-    Save(ProfileUpdate),
+    Save(ProfileUpdate, Option<ApiKey>),
     ChatGptPlan { profile_name: String },
     Skip,
 }
@@ -198,10 +210,47 @@ fn unique_name(config: &FileConfig, base: &str) -> String {
 }
 
 impl Wizard {
+    fn manage(edit: Option<(&str, &Profile)>) -> Result<Self> {
+        let mut wizard = Self {
+            manage: true,
+            ..Self::default()
+        };
+        if let Some((name, profile)) = edit {
+            if profile.oauth_connector.is_some() {
+                return Err(Error::Denied(
+                    "Choose a saved ChatGPT model or disconnect to change accounts",
+                ));
+            }
+            wizard.editing = Some(profile.clone());
+            wizard.profile_name = name.into();
+            wizard.endpoint = profile.base_url.clone();
+            wizard.api_key_env = profile.api_key_env.clone().unwrap_or_default();
+            wizard.key_entry = cfg!(feature = "durable") && profile.api_key_env.is_none();
+            wizard.model = profile.model.clone().unwrap_or_default();
+            wizard
+                .editor
+                .set(wizard.endpoint.clone())
+                .map_err(|e| Error::Config(e.to_string()))?;
+            wizard.step = Step::Endpoint;
+        }
+        Ok(wizard)
+    }
+
+    fn choices(&self) -> impl Iterator<Item = ProviderChoice> {
+        let query = self.editor.text().trim().to_ascii_lowercase();
+        let manage = self.manage;
+        ProviderChoice::all().filter(move |choice| {
+            if *choice == ProviderChoice::Skip && manage {
+                return false;
+            }
+            query.is_empty()
+                || choice.title().to_ascii_lowercase().contains(&query)
+                || choice.preset().is_some_and(|p| p.name.contains(&query))
+        })
+    }
+
     fn select(&mut self, config: &FileConfig) -> Option<OnboardingOutcome> {
-        let choice = ProviderChoice::all()
-            .nth(self.selected)
-            .expect("valid choice");
+        let choice = self.choices().nth(self.selected)?;
         if choice == ProviderChoice::Skip {
             return Some(OnboardingOutcome::Skip);
         }
@@ -216,6 +265,8 @@ impl Wizard {
         self.profile_name = unique_name(config, preset.name);
         self.endpoint = preset.base_url.to_owned();
         self.api_key_env = preset.api_key_env.unwrap_or("").to_owned();
+        self.key_entry = cfg!(feature = "durable")
+            && !std::env::var_os(&self.api_key_env).is_some_and(|v| !v.is_empty());
         self.model.clear();
         self.models.clear();
         self.model_selected = 0;
@@ -228,27 +279,77 @@ impl Wizard {
         self.step = Step::Name;
     }
 
+    fn kind(&self) -> Option<ProviderKind> {
+        self.editing
+            .as_ref()
+            .map(|p| p.kind)
+            .or_else(|| self.choice.and_then(ProviderChoice::preset).map(|p| p.kind))
+    }
+
     fn requires_key(&self) -> bool {
         self.choice
             .and_then(ProviderChoice::preset)
             .is_some_and(|p| p.api_key_env.is_some())
     }
 
+    fn stored_key(&self) -> Option<aw::config::StoredKey> {
+        if !self.key_entry {
+            return None;
+        }
+        if let Some(key) = &self.key {
+            return Some(key.id(&self.profile_name));
+        }
+        self.editing
+            .as_ref()
+            .filter(|p| p.base_url == self.endpoint)?
+            .api_key_id
+            .clone()
+    }
+
+    fn clear_input(&mut self) {
+        self.input.zeroize();
+        self.key = None;
+        self.notice.clear();
+    }
+
+    fn append_secret(&mut self, text: &str) {
+        if self.input.len() + text.len() > ApiKey::MAX_LEN
+            || !text.bytes().all(|c| c.is_ascii_graphic())
+        {
+            self.clear_input();
+            self.notice =
+                "Enter one key without spaces (up to 8192 bytes), or Ctrl+U to clear.".into();
+            return;
+        }
+        self.notice.clear();
+        self.key = None;
+        // Don't leave partial keys behind when the string grows.
+        if self.input.is_empty() {
+            self.input.reserve_exact(ApiKey::MAX_LEN);
+        }
+        self.input.push_str(text);
+    }
+
     fn input_prompt(&self) -> &'static str {
         match self.step {
             Step::Name => "Connection name (unique profile ID)",
-            Step::Endpoint if self.choice == Some(ProviderChoice::Azure) => {
+            Step::Endpoint if self.kind() == Some(ProviderKind::Azure) => {
                 "Resource origin (https://RESOURCE.openai.azure.com)"
             }
-            Step::ApiEnv if self.choice == Some(ProviderChoice::Azure) => {
+            Step::Credentials if self.key_entry && self.stored_key().is_some() => {
+                "Replace API key (blank keeps it)"
+            }
+            Step::Credentials if self.key_entry && self.requires_key() => "API key",
+            Step::Credentials if self.key_entry => "API key (optional)",
+            Step::Credentials if self.kind() == Some(ProviderKind::Azure) => {
                 "Azure API key environment variable"
             }
-            Step::Model if self.choice == Some(ProviderChoice::Azure) => {
+            Step::Model if self.kind() == Some(ProviderKind::Azure) => {
                 "Azure deployment name (not the model family)"
             }
             Step::Endpoint => "Provider base URL",
-            Step::ApiEnv if self.requires_key() => "API key environment variable",
-            Step::ApiEnv => "API key environment variable (optional)",
+            Step::Credentials if self.requires_key() => "API key environment variable",
+            Step::Credentials => "API key environment variable (optional)",
             Step::Model => "Enter a model ID",
             _ => "",
         }
@@ -275,8 +376,7 @@ impl Wizard {
                     let _ = self.editor.set(self.endpoint.clone());
                     self.step = Step::Endpoint;
                 } else {
-                    let _ = self.editor.set(self.api_key_env.clone());
-                    self.step = Step::ApiEnv;
+                    self.back_to_credentials();
                 }
             }
             Step::Endpoint => {
@@ -284,29 +384,44 @@ impl Wizard {
                     self.notice = "Endpoint is required.".into();
                     return Ok(());
                 }
-                let kind = self
-                    .choice
-                    .and_then(ProviderChoice::preset)
-                    .expect("chosen preset")
-                    .kind;
-                Profile::for_endpoint(kind, &value).endpoint()?;
+                let kind = self.kind().expect("chosen provider");
+                if value != self.endpoint || self.editing.is_none() {
+                    Profile::for_endpoint(kind, &value).endpoint()?;
+                }
                 if !self.endpoint.is_empty() && self.endpoint != value {
+                    self.clear_input();
+                    self.key_entry = cfg!(feature = "durable");
                     self.api_key_env.clear();
+                    self.model.clear();
+                    self.models.clear();
                 }
                 self.endpoint = value;
-                let _ = self.editor.set(self.api_key_env.clone());
-                self.step = Step::ApiEnv;
+                self.back_to_credentials();
             }
-            Step::ApiEnv => {
-                let manual = self.choice == Some(ProviderChoice::Azure);
-                if value.is_empty() && self.requires_key() {
+            Step::Credentials => {
+                let manual = self.manage || self.kind() == Some(ProviderKind::Azure);
+                if self.key_entry {
+                    if self.input.is_empty() && !self.notice.is_empty() {
+                        return Ok(());
+                    }
+                    if !self.input.is_empty() {
+                        self.key = Some(ApiKey::new(std::mem::take(&mut self.input))?);
+                    }
+                    if self.requires_key() && self.stored_key().is_none() {
+                        self.notice =
+                            "Paste an API key or press Tab for an environment variable.".into();
+                        return Ok(());
+                    }
+                } else if value.is_empty() && self.requires_key() {
                     self.notice = "Enter the environment variable name, not the key.".into();
                     return Ok(());
+                } else {
+                    self.api_key_env = value;
                 }
-                self.api_key_env = value;
                 self.discovery_profile()?;
                 self.editor.clear();
                 self.step = if manual {
+                    let _ = self.editor.set(self.model.clone());
                     Step::Model
                 } else {
                     Step::Discovering
@@ -318,7 +433,7 @@ impl Wizard {
                     return Ok(());
                 }
                 aw::config::validate_model(&value)?;
-                if self.choice == Some(ProviderChoice::Azure) {
+                if self.kind() == Some(ProviderKind::Azure) {
                     self.discovery_profile()?.inference_endpoint(&value)?;
                 }
                 self.model = value;
@@ -333,13 +448,23 @@ impl Wizard {
     }
 
     fn discovery_profile(&self) -> Result<Profile> {
-        let preset = self
-            .choice
-            .and_then(ProviderChoice::preset)
-            .ok_or_else(|| Error::Config("provider choice missing".into()))?;
-        let mut profile = Profile::for_endpoint(preset.kind, &self.endpoint);
-        profile.dialect = preset.dialect;
+        let mut profile = if let Some(original) = &self.editing {
+            let mut profile = original.clone();
+            if self.endpoint != original.base_url {
+                profile.apply_api_overrides(None, Some(&self.endpoint), None)?;
+            }
+            profile
+        } else {
+            let preset = self
+                .choice
+                .and_then(ProviderChoice::preset)
+                .ok_or_else(|| Error::Config("provider choice missing".into()))?;
+            let mut profile = Profile::for_endpoint(preset.kind, &self.endpoint);
+            profile.dialect = preset.dialect;
+            profile
+        };
         profile.api_key_env = self.key_reference();
+        profile.api_key_id = self.stored_key();
         profile.validate()?;
         Ok(profile)
     }
@@ -397,10 +522,24 @@ impl Wizard {
 
     fn key_reference(&self) -> Option<String> {
         let name = self.api_key_env.trim();
-        (!name.is_empty()).then(|| name.to_owned())
+        (!self.key_entry && !name.is_empty()).then(|| name.to_owned())
     }
 
     fn update(&self) -> ProfileUpdate {
+        if let Some(original) = &self.editing {
+            let mut update = ProfileUpdate::from_profile(&self.profile_name, original);
+            if self.endpoint != original.base_url {
+                update.base_url.clone_from(&self.endpoint);
+                update.allow_insecure_http = false;
+                update.models.clear();
+                (update.token_field, update.include_usage) =
+                    Preset::wire_defaults(original.kind, &self.endpoint);
+            }
+            update.default_model = Some(self.model.clone());
+            update.api_key_env = self.key_reference();
+            update.api_key_id = self.stored_key();
+            return update;
+        }
         let preset = self
             .choice
             .and_then(ProviderChoice::preset)
@@ -415,31 +554,41 @@ impl Wizard {
             // A discovered catalog is not an allowlist. Only the confirmed ID is selected.
             models: Vec::new(),
             api_key_env: self.key_reference(),
+            api_key_id: self.stored_key(),
             oauth_connector: None,
             oauth_host_id: None,
             allow_insecure_http: false,
             token_field,
             include_usage,
-            make_default: true,
+            make_default: !self.manage,
         }
     }
 
     fn back_to_credentials(&mut self) {
-        let _ = self.editor.set(self.api_key_env.clone());
-        self.step = Step::ApiEnv;
+        self.editor.clear();
+        if !self.key_entry {
+            let _ = self.editor.set(self.api_key_env.clone());
+        }
+        self.step = Step::Credentials;
     }
 
     fn back(&mut self) {
         match self.step {
             Step::Choose => {}
-            Step::Name => self.step = Step::Choose,
+            Step::Name => {
+                self.selected = 0;
+                self.editor.clear();
+                self.step = Step::Choose;
+            }
             Step::Endpoint => self.edit_name(),
-            Step::ApiEnv => {
-                let preset = self
-                    .choice
-                    .and_then(ProviderChoice::preset)
-                    .expect("preset");
-                if preset.custom_endpoint {
+            Step::Credentials => {
+                self.clear_input();
+                if self.editing.is_some()
+                    || self
+                        .choice
+                        .and_then(ProviderChoice::preset)
+                        .is_some_and(|p| p.custom_endpoint)
+                {
                     let _ = self.editor.set(self.endpoint.clone());
                     self.step = Step::Endpoint;
                 } else {
@@ -537,11 +686,7 @@ fn draw_models(
         }
         _ => "Choosing a model does not send a prompt.".to_owned(),
     };
-    let esc = if manual {
-        "back"
-    } else {
-        "cancel sign-in setup"
-    };
+    let esc = if manual { "back" } else { "cancel" };
     let list = menu::search_page(
         frame,
         area,
@@ -589,52 +734,44 @@ fn draw_models(
     }
 }
 
-fn draw_providers(frame: &mut Frame<'_>, selected: usize, colors: Palette) {
+fn draw_providers(frame: &mut Frame<'_>, wizard: &Wizard, colors: Palette) {
     let area = menu::page(frame, colors, 25);
-    if area.is_empty() {
-        return;
-    }
-    let gap = u16::from(area.height >= 10);
-    let header = u16::from(area.height >= 2);
-    let footer = u16::from(area.height >= 3);
-    let intro = u16::from(area.height >= 7 && area.width >= 40);
-    let note = u16::from(area.height >= 6);
-    let count = ProviderChoice::all().count();
-    if header != 0 {
-        let mut title = Vec::new();
-        if area.width >= 30 {
-            title.extend([
-                Span::styled("aw", colors.user_marker_style()),
-                Span::styled("  ·  ", colors.faint),
-            ]);
-        }
-        title.push(Span::styled(
-            "Choose a provider",
-            colors.markdown_strong_style(),
-        ));
-        let right = format!("Setup  /  Provider    {} / {count}", selected + 1);
-        menu::heading(frame, menu::row(area, 0), Line::from(title), &right, colors);
-    }
-    if intro != 0 {
-        let text = if area.width >= 58 {
-            "Pick where requests will go. You can also skip setup."
-        } else {
-            "Pick where requests will go."
-        };
-        frame.render_widget(
-            Line::styled(text, colors.muted),
-            menu::row(area, header + gap),
-        );
-    }
-    let top = header + intro + gap * (1 + intro);
-    let list = Rect {
-        y: area.y + top,
-        height: area.height - top - note - footer - 2 * gap,
-        ..area
+    let selected = wizard.selected;
+    let count = wizard.choices().count();
+    let title = if wizard.manage {
+        "Add connection"
+    } else {
+        "Choose a provider"
     };
+    let note = match wizard.choices().nth(selected) {
+        Some(ProviderChoice::Builtin(p)) if area.width >= 40 && p.api_key_env.is_some() => {
+            p.base_url
+        }
+        Some(choice) => choice.description(),
+        None => "",
+    };
+    let list = menu::search_page(
+        frame,
+        area,
+        colors,
+        (
+            Line::styled(title, colors.markdown_strong_style()),
+            &format!("{count} choices"),
+        ),
+        (&wizard.editor, "Search providers or APIs…"),
+        note,
+        &[
+            ("↑↓", "move"),
+            ("Enter", "continue"),
+            ("Esc", if wizard.manage { "cancel" } else { "skip" }),
+            ("PgUp/PgDn", "page"),
+        ],
+    );
     let range = menu::window(count, selected, list.height);
-    let choices = ProviderChoice::all().enumerate().skip(range.start);
-    for (rect, (index, choice)) in list.rows().zip(choices) {
+    for (rect, (index, choice)) in list
+        .rows()
+        .zip(wizard.choices().enumerate().skip(range.start))
+    {
         let column = if rect.width >= 40 {
             (rect.width / 2).clamp(26, 34)
         } else {
@@ -650,52 +787,26 @@ fn draw_providers(frame: &mut Frame<'_>, selected: usize, colors: Palette) {
             Span::styled(choice.description(), colors.muted),
         );
     }
-    if note != 0 {
-        let choice = ProviderChoice::all()
-            .nth(selected)
-            .expect("selected provider");
-        let detail = match choice {
-            ProviderChoice::Builtin(p) if area.width >= 40 && p.api_key_env.is_some() => p.base_url,
-            _ if area.width < 40 => choice.description(),
-            _ => "",
-        };
-        menu::cell(
-            frame,
-            menu::row(area, top + list.height + gap),
-            detail,
-            Style::default().fg(colors.muted),
-        );
-    }
-    if footer != 0 {
-        menu::hints(
-            frame,
-            menu::row(area, area.height - 1),
-            colors,
-            &[
-                ("↑↓", "move"),
-                ("Enter", "continue"),
-                ("Esc", "skip"),
-                ("PgUp/PgDn", "page"),
-            ],
-        );
+    if count == 0 {
+        frame.render_widget(Line::styled("No matching providers", colors.muted), list);
     }
 }
 
 fn draw_review(frame: &mut Frame<'_>, area: Rect, wizard: &mut Wizard, colors: Palette) -> bool {
     let mut lines = Vec::new();
-    let kind = wizard
-        .choice
-        .and_then(ProviderChoice::preset)
-        .expect("preset")
-        .kind;
+    let kind = wizard.kind().expect("provider selected");
     for (label, value) in [
         ("Profile", wizard.profile_name.as_str()),
         ("Provider", kind.label()),
         ("Endpoint", wizard.endpoint.as_str()),
         ("Model", wizard.model.as_str()),
         (
-            "Key env",
-            if wizard.api_key_env.is_empty() {
+            "Auth",
+            if wizard.key.is_some() {
+                "New API key · SecretStore"
+            } else if wizard.stored_key().is_some() {
+                "Keep stored key"
+            } else if wizard.key_entry || wizard.api_key_env.is_empty() {
                 "None"
             } else {
                 wizard.api_key_env.as_str()
@@ -728,9 +839,13 @@ fn draw_review(frame: &mut Frame<'_>, area: Rect, wizard: &mut Wizard, colors: P
 }
 
 fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
-    let provider = wizard.choice.map_or("", ProviderChoice::title);
+    let provider = if wizard.editing.is_some() {
+        wizard.profile_name.as_str()
+    } else {
+        wizard.choice.map_or("", ProviderChoice::title)
+    };
     let title = match wizard.step {
-        Step::Choose => return draw_providers(frame, wizard.selected, colors),
+        Step::Choose => return draw_providers(frame, wizard, colors),
         Step::Models => {
             return draw_models(
                 frame,
@@ -744,7 +859,7 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
         }
         Step::Confirm => "Save this profile?",
         Step::Discovering => "Discovering available models…",
-        Step::ApiEnv if frame.area().width < 44 => {
+        Step::Credentials if !wizard.key_entry && frame.area().width < 44 => {
             if wizard.requires_key() {
                 "Key variable name"
             } else {
@@ -784,7 +899,9 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
     let mut scroll = false;
     match wizard.step {
         Step::Discovering => {
-            let key = if wizard.api_key_env.is_empty() {
+            let key = if wizard.stored_key().is_some() {
+                "Using API key"
+            } else if wizard.key_entry || wizard.api_key_env.is_empty() {
                 "No credential"
             } else {
                 "Credential via environment"
@@ -811,6 +928,25 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
                 ..body
             };
         }
+        Step::Credentials if wizard.key_entry => {
+            let masked = if !wizard.input.is_empty() {
+                "••••••••"
+            } else if wizard.key.is_some() {
+                "New API key entered"
+            } else if wizard.stored_key().is_some() {
+                "Stored key · type to replace"
+            } else {
+                "Paste or type a key…"
+            };
+            menu::cell(
+                frame,
+                menu::row(body, 0),
+                masked,
+                colors.user_marker_style(),
+            );
+            body.y += 1 + gap;
+            body.height = body.height.saturating_sub(1 + gap);
+        }
         _ => {
             menu::field(frame, menu::row(body, 0), colors, &wizard.editor, "", None);
             body.y += 1 + gap;
@@ -821,10 +957,41 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
         aw_editor::display(&wizard.notice)
     } else {
         match wizard.step {
-            Step::ApiEnv if wizard.choice == Some(ProviderChoice::Azure) => {
-                "Variable name only, not the key.".to_owned()
+            Step::Credentials if wizard.key_entry => {
+                let action = if wizard.manage || wizard.kind() == Some(ProviderKind::Azure) {
+                    "Stored locally on save. No request while editing.".to_owned()
+                } else {
+                    format!(
+                        "Enter loads models from {}. Stored locally only on save.",
+                        aw_editor::display(&wizard.endpoint)
+                    )
+                };
+                format!("Tab: environment variable · Ctrl+U: clear\n{action}")
             }
-            Step::ApiEnv => format!(
+            Step::Credentials if wizard.manage || wizard.kind() == Some(ProviderKind::Azure) => {
+                if wizard
+                    .editing
+                    .as_ref()
+                    .is_some_and(|p| p.api_key_id.is_some())
+                {
+                    "Enter a variable name or leave blank for no authentication. Saving removes the stored key.".to_owned()
+                } else {
+                    "Variable name only, not the key. No request while editing.".to_owned()
+                }
+            }
+            Step::Endpoint if wizard.editing.is_some() => {
+                "Changing servers clears credentials, model settings and custom CA.".to_owned()
+            }
+            Step::Model if wizard.manage && wizard.kind() != Some(ProviderKind::Azure) => {
+                format!(
+                    "Enter a model ID or press Ctrl+R to load models from {}.",
+                    aw_editor::display(&wizard.endpoint)
+                )
+            }
+            Step::Confirm if wizard.manage => {
+                "Saves this connection only. Use it or make it default separately.".to_owned()
+            }
+            Step::Credentials => format!(
                 "Variable name only, not the key.\nEnter loads models and may contact {}.",
                 aw_editor::display(&wizard.endpoint)
             ),
@@ -849,7 +1016,29 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
         } else {
             "continue"
         };
-        let mut keys = vec![("Enter", enter), ("Esc", "back"), ("Ctrl+C", "skip")];
+        let back = if wizard.editing.is_some() && wizard.step == Step::Endpoint {
+            "cancel"
+        } else {
+            "back"
+        };
+        let mut keys = vec![
+            ("Enter", enter),
+            ("Esc", back),
+            ("Ctrl+C", if wizard.manage { "cancel" } else { "skip" }),
+        ];
+        if wizard.step == Step::Credentials && cfg!(feature = "durable") {
+            keys.insert(
+                0,
+                (
+                    "Tab",
+                    if wizard.key_entry {
+                        "use env"
+                    } else {
+                        "use key"
+                    },
+                ),
+            );
+        }
         if scroll {
             keys.insert(0, ("↑↓", "review"));
         }
@@ -862,14 +1051,24 @@ pub fn choose_chatgpt_model(
     models: &[aw::oidc_flow::ChatGptPlanModel],
     theme_mode: aw::config::ThemeMode,
 ) -> Result<Option<String>> {
+    let rows: Vec<_> = models
+        .iter()
+        .map(|m| (m.display_name.as_str(), m.slug.as_str()))
+        .collect();
+    choose_model("ChatGPT", &rows, theme_mode)
+}
+
+pub(super) fn choose_model(
+    title: &str,
+    models: &[(&str, &str)],
+    theme_mode: aw::config::ThemeMode,
+) -> Result<Option<String>> {
     if models.is_empty() {
-        return Err(Error::Config(
-            "ChatGPT account returned no selectable models".into(),
-        ));
+        return Err(Error::Config("No selectable models in this catalog".into()));
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error::Config(
-            "ChatGPT model selection requires an interactive terminal".into(),
+            "Model selection requires an interactive terminal".into(),
         ));
     }
     let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
@@ -881,14 +1080,9 @@ pub fn choose_chatgpt_model(
         ..Default::default()
     });
     loop {
-        let rows = matching_models(
-            models
-                .iter()
-                .map(|model| (model.display_name.as_str(), model.slug.as_str())),
-            editor.text(),
-        );
+        let rows = matching_models(models.iter().copied(), editor.text());
         terminal
-            .draw(|frame| draw_models(frame, colors, "ChatGPT", &editor, &rows, selected, false))?;
+            .draw(|frame| draw_models(frame, colors, title, &editor, &rows, selected, false))?;
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -917,12 +1111,28 @@ pub fn run_with_discovery(
                 .into(),
         ));
     }
+    run(config, Wizard::default(), discover)
+}
+
+pub(super) fn manage(
+    config: &FileConfig,
+    edit: Option<(&str, &Profile)>,
+) -> Result<OnboardingOutcome> {
+    run(config, Wizard::manage(edit)?, &mut |profile| {
+        crate::runtime()?.block_on(aw::discovery::discover_models(profile))
+    })
+}
+
+fn run(
+    config: &FileConfig,
+    mut wizard: Wizard,
+    discover: &mut dyn FnMut(&Profile) -> Result<Vec<String>>,
+) -> Result<OnboardingOutcome> {
     // The invoking presenter has released input. Drop the terminal before the
     // guard returns the alternate buffer to its owner, including on OAuth handoff.
     let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let colors = palette_for(&config.ui);
-    let mut wizard = Wizard::default();
 
     loop {
         terminal.draw(|frame| draw(frame, &mut wizard, colors))?;
@@ -930,13 +1140,29 @@ pub fn run_with_discovery(
         if wizard.step == Step::Discovering {
             let result = wizard.discovery_profile().and_then(|mut profile| {
                 config.bind_model_policy(&wizard.profile_name, &mut profile);
-                discover(&profile)
+                if let Some(key) = &wizard.key {
+                    crate::runtime()?.block_on(key.models(&profile))
+                } else {
+                    discover(&profile)
+                }
             });
             wizard.apply_discovery(result);
             continue;
         }
 
         let event = event::read()?;
+        if let Event::Paste(text) = event {
+            if wizard.step == Step::Credentials && wizard.key_entry {
+                wizard.append_secret(&Zeroizing::new(text));
+            } else if !matches!(wizard.step, Step::Confirm | Step::Discovering) {
+                if text.chars().any(char::is_control) || wizard.editor.insert(&text).is_err() {
+                    wizard.notice = "Paste a single line within the input limit.".into();
+                }
+                wizard.selected = 0;
+                wizard.model_selected = 0;
+            }
+            continue;
+        }
         let Event::Key(key) = event else {
             continue;
         };
@@ -950,31 +1176,57 @@ pub fn run_with_discovery(
         match wizard.step {
             Step::Choose => match key.code {
                 KeyCode::Esc => return Ok(OnboardingOutcome::Skip),
-                KeyCode::Home => wizard.selected = 0,
-                KeyCode::End => wizard.selected = ProviderChoice::all().count() - 1,
-                KeyCode::PageUp => wizard.selected = wizard.selected.saturating_sub(8),
-                KeyCode::PageDown => {
-                    wizard.selected = (wizard.selected + 8).min(ProviderChoice::all().count() - 1)
-                }
-                KeyCode::Up => wizard.selected = wizard.selected.saturating_sub(1),
-                KeyCode::Down => {
-                    wizard.selected =
-                        (wizard.selected + 1).min(ProviderChoice::all().count().saturating_sub(1))
-                }
                 KeyCode::Enter => {
                     if let Some(outcome) = wizard.select(config) {
                         return Ok(outcome);
                     }
                 }
-                _ => {}
+                _ => {
+                    let len = wizard.choices().count();
+                    model_key(key, &mut wizard.selected, &mut wizard.editor, len)?;
+                }
             },
-            Step::Name | Step::Endpoint | Step::ApiEnv | Step::Model => match key.code {
+            Step::Name | Step::Endpoint | Step::Credentials | Step::Model => match key.code {
+                KeyCode::Esc if wizard.step == Step::Endpoint && wizard.editing.is_some() => {
+                    return Ok(OnboardingOutcome::Skip)
+                }
                 KeyCode::Esc => wizard.back(),
+                KeyCode::Char('r')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && wizard.step == Step::Model
+                        && wizard.kind() != Some(ProviderKind::Azure) =>
+                {
+                    wizard.editor.clear();
+                    wizard.step = Step::Discovering;
+                }
                 KeyCode::Enter => {
                     if let Err(error) = wizard.submit_input(config) {
                         wizard.notice = crate::terminal::safe_text(&error.to_string());
                     }
                 }
+                KeyCode::Tab | KeyCode::BackTab
+                    if wizard.step == Step::Credentials && cfg!(feature = "durable") =>
+                {
+                    wizard.clear_input();
+                    wizard.key_entry = !wizard.key_entry;
+                    wizard.back_to_credentials();
+                }
+                code if wizard.step == Step::Credentials && wizard.key_entry => match code {
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        wizard.clear_input()
+                    }
+                    KeyCode::Backspace => {
+                        wizard.input.pop();
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        wizard.append_secret(c.encode_utf8(&mut [0; 4]))
+                    }
+                    _ => {}
+                },
                 _ => {
                     edit_key(&mut wizard.editor, key, EditMode::SingleLine)
                         .map_err(|error| Error::Config(error.to_string()))?;
@@ -997,7 +1249,7 @@ pub fn run_with_discovery(
                 KeyCode::Enter => {
                     let update = wizard.update();
                     match aw::config::apply_profile_update(config, update.clone()) {
-                        Ok(_) => return Ok(OnboardingOutcome::Save(update)),
+                        Ok(_) => return Ok(OnboardingOutcome::Save(update, wizard.key)),
                         Err(error) => {
                             wizard.notice = error.to_string();
                         }
@@ -1060,6 +1312,42 @@ mod tests {
     }
 
     #[test]
+    fn editing_is_offline_and_moving_does_not_carry_credentials_or_models() {
+        let mut config = FileConfig::default();
+        let mut profile = config.connection("ollama").unwrap();
+        profile.model = Some("old".into());
+        profile.models.push("allowed".into());
+        profile.api_key_env = Some("LOCAL_TOKEN".into());
+        profile.max_tokens = Some(256);
+        config.add_connection("desk", profile.clone()).unwrap();
+        let mut wizard = Wizard::manage(Some(("desk", &profile))).unwrap();
+        for _ in 0..3 {
+            wizard.submit_input(&config).unwrap();
+        }
+        assert_eq!(wizard.step, Step::Confirm);
+        assert!(!wizard.update().make_default);
+        let (_, same) = aw::config::apply_profile_update(&config, wizard.update()).unwrap();
+        assert_eq!(same.max_tokens, Some(256));
+        assert_eq!(same.api_key_env, profile.api_key_env);
+        assert_eq!(same.models, profile.models);
+
+        let mut wizard = Wizard::manage(Some(("desk", &profile))).unwrap();
+        wizard.editor.set("http://127.0.0.1:9191").unwrap();
+        wizard.submit_input(&config).unwrap();
+        assert!(wizard.editor.is_empty());
+        wizard.submit_input(&config).unwrap();
+        assert_eq!(wizard.step, Step::Model);
+        assert!(wizard.editor.is_empty());
+        wizard.editor.set("new").unwrap();
+        wizard.submit_input(&config).unwrap();
+        let (_, moved) = aw::config::apply_profile_update(&config, wizard.update()).unwrap();
+        assert!(moved.api_key_env.is_none());
+        assert!(moved.models.is_empty());
+        assert!(moved.max_tokens.is_none());
+        assert_eq!(moved.model.as_deref(), Some("new"));
+    }
+
+    #[test]
     fn compact_setup_filters_locally_and_confirms_the_exact_catalog_id() {
         let config = FileConfig::default();
         let colors = super::super::theme::palette(aw::config::ThemeMode::Dark);
@@ -1085,6 +1373,7 @@ mod tests {
         assert!(providers.contains("› Ollama Cloud"));
         assert!(providers.contains("OLLAMA_API_KEY"));
         wizard.select(&config);
+        wizard.key_entry = false; // Existing environment-variable flow.
         wizard.submit_input(&config).unwrap();
         wizard.submit_input(&config).unwrap();
         assert_eq!(wizard.step, Step::Discovering);
@@ -1168,6 +1457,7 @@ mod tests {
             ..Default::default()
         };
         wizard.select(&FileConfig::default());
+        wizard.key_entry = false;
         assert_eq!(wizard.step, Step::Name);
         wizard.submit_input(&FileConfig::default()).unwrap();
         assert_eq!(wizard.step, Step::Endpoint);
@@ -1176,7 +1466,7 @@ mod tests {
             .set("https://resource.openai.azure.com")
             .unwrap();
         wizard.submit_input(&FileConfig::default()).unwrap();
-        assert_eq!(wizard.step, Step::ApiEnv);
+        assert_eq!(wizard.step, Step::Credentials);
         wizard.submit_input(&FileConfig::default()).unwrap();
         assert_eq!(wizard.step, Step::Model);
         wizard.editor.set("deployment-one").unwrap();

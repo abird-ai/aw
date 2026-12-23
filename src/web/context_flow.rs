@@ -24,15 +24,17 @@ pub(super) async fn script() -> impl IntoResponse {
     )
 }
 /// Minimal authorized recovery metadata; never returns protected source content.
-pub(super) async fn recovery(State(app): State<AppState>) -> Json<serde_json::Value> {
+pub(super) async fn recovery(Extension(app): Extension<AppState>) -> Json<serde_json::Value> {
     let state = lock(&app.0.session.state);
     Json(serde_json::json!({"revision":state.snapshot.revision,"busy":state.running.is_some()}))
 }
-pub(super) async fn recipients(State(app): State<AppState>) -> Json<BTreeMap<String, String>> {
+pub(super) async fn recipients(
+    Extension(app): Extension<AppState>,
+) -> Json<BTreeMap<String, String>> {
     Json(lock(&app.0.context_recipients).clone())
 }
 pub(super) async fn cancel_job(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<CancelJob>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let Json(body) =
@@ -52,7 +54,7 @@ pub(super) struct CancelJob {
 }
 
 pub(super) async fn action(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<RequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) =

@@ -59,7 +59,7 @@ structured-output = ["aw-agent-core/structured-output", "aw-store?/structured-ou
 # coordination, multi-user and distributed-resource commands require its full
 # capability set. Session-only JSONL is a separate lightweight backend.
 sqlite = ["dep:aw-store", "aw-host/source-effects"]
-durable = ["sqlite", "tokio/rt-multi-thread", "aw-host/model-tools", "aw-host/harness", "dep:aw-store-api", "dep:sha2", "dep:zeroize", "dep:getrandom", "dep:base64"]
+durable = ["sqlite", "tokio/rt-multi-thread", "aw-host/model-tools", "aw-host/harness", "dep:aw-store-api", "dep:sha2", "dep:getrandom", "dep:base64"]
 jsonl = ["dep:aw-store-jsonl", "dep:aw-store-api", "session-interop"]
 session-interop = ["dep:aw-session-format"]
 
@@ -67,7 +67,7 @@ session-interop = ["dep:aw-session-format"]
 prompt-media = ["prompt-image", "aw-agent-core/prompt-media", "aw-providers/prompt-media"]
 prompt-image = ["aw-agent-core/prompt-image", "aw-providers/prompt-image", "aw-store?/prompt-image"]
 mcp-server = ["durable", "aw-mcp/server"]
-web = ["durable", "dep:aw-client", "dep:axum", "dep:futures-util", "dep:getrandom", "dep:sha2", "dep:subtle"]
+web = ["durable", "dep:aw-client", "dep:axum", "dep:tokio-rustls", "tokio/process", "dep:url", "dep:futures-util", "dep:getrandom", "dep:sha2", "dep:subtle"]
 surfaces = ["dep:aw-surfaces"]
 web-workspace = ["web", "surfaces"]
 workspace = ["durable", "aw-host/git-source-effects", "dep:ed25519-dalek", "dep:aw-workspace", "dep:aw-git", "dep:aw-terminal", "dep:futures-util", "dep:syntect"]
@@ -132,10 +132,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rustyline = { version = "=17.0.2", default-features = false, features = ["custom-bindings"], optional = true }
 tokio = { version = "=1.48.0", features = ["rt", "macros", "net", "time", "signal", "io-util", "sync"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"], optional = true }
 axum = { version = "=0.8.6", optional = true, default-features = false, features = ["http1", "json", "tokio"] }
 getrandom = { version = "=0.3.4", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
-zeroize = { version = "=1.9.0", optional = true }
+zeroize = "=1.9.0"
 reqwest = { version = "=0.12.24", optional = true, default-features = false, features = ["json", "rustls-tls"] }
 ring = { version = "=0.17.14", optional = true }
 url = { version = "=2.5.7", optional = true }

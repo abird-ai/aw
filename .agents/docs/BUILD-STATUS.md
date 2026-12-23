@@ -47,8 +47,10 @@ output or pass the actual path via the probe's override (for example
 
 Linux native terminal smoke (full CLI, Python 3.11+, no model requests):
 `AW_TEST_BINARY=/absolute/path/to/aw python3 tests/native_tui_pty.py -v`.
-It checks screen ownership across Agent/Workspace switches and resize, empty
-exit, and terminal restoration on a signal in compat mode.
+It checks screen ownership across Agent/Workspace switches and resize,
+browsing before setup, draft recovery without a Session database, empty exit,
+Connections against a loopback catalog, a saved shell override on explicit
+terminal launch, and terminal restoration on a signal in compat mode.
 
 ## Validate the current candidate
 

@@ -77,13 +77,21 @@ const selectTarget = value => evaluate(value => {
 }, value);
 const waitText = text => until(() => evaluate(t => document.body.innerText.includes(t), text), "render " + text);
 const requests = () => evaluate(() => window.fixtureRequests);
+async function codeReview() {
+  await click("#workspace-tab-chat");
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll(".doc-tab-target")]
+    .map(tab => tab.textContent.trim()).filter(name => ["Review", "Build"].includes(name))), []);
+  if (!await visible(".dashboard-presets")) await click(".dashboard-toggle");
+  await click(".dashboard-presets button", "Code review");
+  await until(() => visible(".review-grid .composer textarea"), "original Conversation in Code review");
+}
 const terminalPane = ".review-terminal-pane ";
 const draft = "original local draft, never submitted";
 let fileTab, diffTab, freshTab, terminalId, pid, scope, reviewId, originalLease;
 
 async function setDraft() {
   await evaluate(value => {
-    const e = document.querySelector(".review-composer textarea");
+    const e = document.querySelector(".current-agent-panel .composer textarea");
     window.fixtureDraft = e;
     e.focus(); e.value = value;
     e.dispatchEvent(new Event("input", { bubbles: true }));
@@ -91,9 +99,12 @@ async function setDraft() {
   }, draft);
 }
 async function checkDraft() {
-  await tab("Review");
+  await codeReview();
+  await checkSelection();
+}
+async function checkSelection() {
   assert.deepEqual(await evaluate(() => {
-    const e = document.querySelector(".review-composer textarea");
+    const e = document.querySelector(".current-agent-panel .composer textarea");
     return [e === window.fixtureDraft, e.value, e.selectionStart, e.selectionEnd, e.selectionDirection];
   }), [true, draft, 2, 11, "backward"]);
 }
@@ -148,8 +159,21 @@ function CSSescape(value) { return value.replace(/[^a-zA-Z0-9_-]/g, "\\$&"); }
 
 let agentOldTab, agentFreshTab, agentOldScope, memberTab, memberScope;
 const agentPanel = '.pinned-agent-panel:not([hidden])';
+async function filterRemoteSessions() {
+  await click('button[aria-label="Command Center"]');
+  await until(() => visible("#session-machine"), "Session machine filter");
+  await evaluate(t => {
+    const element = document.querySelector("#session-machine");
+    element.value = t;
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  }, target);
+  await until(() => visible(".center-machine-filter button", "Refresh"), "remote filter");
+  assert(!await visible(".command-center .center-new"));
+  assert.equal(await evaluate(() => document.querySelector(".workspace-target-switch")?.value ?? "local"), "local");
+  assert.equal(await evaluate(() => document.querySelector('select[aria-label="Remote Agent target"]')?.value ?? ""), "");
+}
 async function chooseRemoteAgent(expected, title = "Fixture remote Agent", answer = marker) {
-  await click('button[aria-label="Activity"]');
+  await click('button[aria-label="Sessions"]');
   await until(() => evaluate(t => [...document.querySelectorAll('select[aria-label="Remote Agent target"] option')].some(o => o.value === t), target), "Agent descriptor");
   await evaluate(t => {
     const element = document.querySelector('select[aria-label="Remote Agent target"]');
@@ -157,6 +181,9 @@ async function chooseRemoteAgent(expected, title = "Fixture remote Agent", answe
     element.dispatchEvent(new Event("change", { bubbles: true }));
   }, target);
   await click(`button[aria-label^="Open remote read-only view of ${title}"]`);
+  return checkOpenedAgent(expected, answer);
+}
+async function checkOpenedAgent(expected, answer) {
   await until(() => visible(agentPanel, answer), "committed Agent transcript");
   const trace = await requests();
   const record = trace.findLast(r => r.body?.command?.request?.op === "agent" && r.status === 200);
@@ -222,7 +249,7 @@ async function network(offline) {
   await call("Network.emulateNetworkConditions", { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
 }
 async function startPartitionTerminal() {
-  await tab("Review");
+  await codeReview();
   await click(terminalPane + "button", "Start terminal");
   await click(terminalPane + "button", "Take input");
   pid = await shell("PARTITIONBEFORE");
@@ -277,6 +304,84 @@ async function approveBash(command) {
   await click(".tool-approval button", "Approve once");
 }
 
+async function checkSummary() {
+  const current = () => evaluate(async () => (await (await fetch("/api/session")).json()).saved);
+  const original = await current();
+  await compose(draft);
+  await click('button[aria-label="New dashboard"]');
+  await evaluate(() => {
+    const dialog = document.querySelector(".dashboard-editor");
+    const name = dialog.querySelector("input");
+    name.value = "Coverage";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    const select = dialog.querySelectorAll("select")[1];
+    select.selectedIndex = 1;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    const prompt = dialog.querySelector("textarea");
+    prompt.value = "Describe test coverage.";
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(".dashboard-editor button", "Save dashboard");
+  await click('button[aria-label="Edit dashboard"]');
+  await evaluate(() => {
+    const name = document.querySelector(".dashboard-editor input");
+    name.value = "Test coverage";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(".dashboard-editor button", "Save dashboard");
+  await until(() => evaluate(() => document.querySelector(".dashboard-picker select").selectedOptions[0]?.text === "Test coverage"),
+    "renamed dashboard stays selected");
+  const choose = index => evaluate(index => {
+    const picker = document.querySelector(".dashboard-picker select");
+    picker.selectedIndex = index;
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+  }, index);
+  await click('button[aria-label="Close dashboard"]');
+  await click(".dashboard-toggle");
+  await until(() => visible(".checklist-board", "Review the diff"), "saved board layout");
+  assert.equal(await evaluate(() => document.querySelector(".dashboard-picker select").selectedOptions[0].text), "Test coverage");
+  await click(".dashboard-draft", "Summarize with a model…");
+  await until(() => evaluate(() => document.querySelector(".summary-dialog textarea")?.value === "Describe test coverage."
+    && document.querySelector(".summary-dialog select")?.selectedIndex === 1), "dashboard model and prompt");
+  await click(".summary-dialog button", "Review evidence");
+  await click(".summary-dialog summary", "Review source, conversation and tool evidence");
+  await until(() => visible(".summary-dialog pre", marker), "reviewable evidence before sending");
+  await evaluate(() => {
+    const send = window.fetch;
+    window.fetch = async (path, options) => {
+      const response = await send(path, options);
+      if (path === "/api/context/action" && JSON.parse(options.body).command.op === "generate" && response.ok) {
+        throw new TypeError("fixture: summary response lost");
+      }
+      return response;
+    };
+  });
+  await click(".summary-dialog button", "Send evidence & generate");
+  await waitText("fixture: summary response lost");
+  await click('button[aria-label="Close summary"]');
+  await choose(0);
+  await until(() => visible(".dashboard-draft", "Summarize with a model…"), "default view has no request");
+  await choose(1);
+  await click(".dashboard-draft", "Check summary status");
+  await click(".summary-dialog button", "Check status");
+  await click(".summary-dialog button", "View on dashboard");
+  await until(() => visible(".agent-dashboard", "Arithmetic covered."), "recovered separate summary");
+  assert.equal(await evaluate(form => document.querySelector(form + " textarea").value, composer), draft);
+  await choose(0);
+  await until(() => visible(".agent-dashboard", "Review the diff"), "default view has the Agent report");
+  assert(!await visible(".agent-dashboard", "Arithmetic covered."));
+  await choose(1);
+  await until(() => visible(".agent-dashboard", "Arithmetic covered."), "separate result belongs to its dashboard");
+  await click(".dashboard-draft", "Show Agent report");
+  await until(() => visible(".agent-dashboard", "Review the diff"), "original report still available");
+  assert.deepEqual(await current(), original);
+  await evaluate(form => {
+    const box = document.querySelector(form + " textarea");
+    box.value = "";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  }, composer);
+}
+
 const phases = {
   async coding_start(code) {
     await until(() => visible(".pair-card input"), "pairing form");
@@ -289,16 +394,25 @@ const phases = {
     await approveBash("python3 -B test_add.py");
     await approveBash("sh worker.sh");
     await until(() => visible(".tool-row", "bash · running"), "foreground process");
+    await until(() => visible(".now-line", "Running bash"), "Now names the running tool");
+    await click('.nav-tab[aria-label="Activity"]');
+    await until(() => visible(".activity-item", "bash · running"), "live tool in Activity");
+    assert(!(await requests()).some(r => ["files", "git_list"].includes(r.body?.request?.op)),
+      "Agent and Activity must not read unopened Files or Git views");
+    await click('.nav-tab[aria-label="Sessions"]');
     await click(".tool-row.failure summary");
     await waitText("expected seven");
     await compose("Retest the repair.", "Steer");
     await waitText("Steer accepted");
-    await compose("Summarize in one sentence.", "Queue follow-up");
+    await compose("Summarize in one sentence and include a checklist.", "Queue follow-up");
     await waitText("Follow-up queued");
+    assert(await visible(".tool-row.failure .command-output[open] pre", "expected seven"),
+      "steer and follow-up leave the same command output open");
   },
   async coding_question() {
     await approveBash("sh independent.sh");
     await waitText("Which change?");
+    await until(() => visible(".now-line", "Question pending"), "question takes priority over tool activity");
     await compose(draft);
   },
   async coding_approve() {
@@ -331,21 +445,145 @@ const phases = {
     await waitText(marker);
     await waitText("Addition fixed and tested.");
     await waitText("Follow-up settled.");
+    await click(".dashboard-toggle");
+    await until(() => evaluate(() => document.querySelector(".agent-dashboard progress")?.position === 0.5),
+      "completed follow-up checklist");
+    await click('.dashboard-heading button', "Board");
+    await until(() => visible(".checklist-board > :first-child", "Review the diff"), "reported remaining task");
+    assert(await visible(".checklist-board .done", "Fix addition"));
+    await click(".dashboard-source");
+    await until(() => evaluate(() => document.activeElement.matches(".current-agent-panel .message.assistant")
+      && document.activeElement.textContent.includes("Addition fixed and tested.")), "source of the summary");
+    await checkSummary();
+    await click('button[aria-label="Close dashboard"]');
+    await click('button[aria-label="Command Center"]');
+    await click(".center-modes button", "Board");
+    await until(() => evaluate(() => document.querySelector('.center-board [aria-current="true"] progress')?.position === 0.5),
+      "current Agent report on the board");
+    await click('.center-board .session-card[aria-current="true"] button', "Watch");
+    await click(".center-modes button", "Watch 1");
+    await click(".center-list .session-card button", "Go to Agent");
+    await until(() => evaluate(() => !document.querySelector(".command-center[open]")), "return to Agent");
+    await tab("Activity");
+    await until(() => visible(".activity-surface .navigator-status", "1 of 2 done"), "report on Activity");
+    await click(".activity-surface button", "Problems");
+    await click(".activity-surface button.activity-tool.failure");
+    await until(() => evaluate(() => document.activeElement.matches(".current-agent-panel .tool-row.failure")
+      && document.activeElement.textContent.includes("expected seven")), "specific failed call in its turn");
+    await click(".activity-back");
+    await until(() => evaluate(() => document.activeElement.matches(".activity-surface button.activity-tool.failure")),
+      "return to filtered tool");
+    await click("#workspace-tab-chat");
+    await click('.nav-tab[aria-label="Activity"]');
+    await click(".activity-log button", "Problems");
+    await until(() => visible(".activity-item[data-activity-index]", "bash · failed"), "earlier failure in completed turn");
+    await click(".activity-item[data-activity-index] strong", "Fix the failing addition test.");
+    await until(() => evaluate(() => document.activeElement.matches(".current-agent-panel .message.user")
+      && document.activeElement.querySelector(".message-body").textContent === "Fix the failing addition test."), "originating turn");
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "f", code: "KeyF", modifiers: 2 });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "f", code: "KeyF" });
+    await until(() => evaluate(() => document.activeElement.matches(".current-agent-panel .agent-view-find input")), "Find in conversation");
+    await call("Input.insertText", { text: "addition fixed and tested." });
+    await until(() => visible(".current-agent-panel .agent-view-find [role=status]", "1 of 1"), "completed answer match");
+    await click('button[aria-label="Close conversation search"]');
+    await until(() => evaluate(() => document.activeElement.matches(".current-agent-panel .message.user")), "return to the prompt");
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
+    await until(() => evaluate(() => document.activeElement.matches('.activity-item[data-activity-index="0"]')
+      && document.activeElement.textContent.includes("bash · failed")), "return to the same problem");
     await tab("Git");
     await click('button[aria-label="Refresh Git"]');
     await until(() => evaluate(() => {
-      const group = [...document.querySelectorAll(".git-group")].find(el => el.innerText.includes("Unstaged"));
-      const row = group?.nextElementSibling;
-      if (!row?.matches('.git-row[title="calc.py"]')) return false;
+      const group = [...document.querySelectorAll(".git-group")].find(el =>
+        el.getClientRects().length && el.innerText.includes("Unstaged"));
+      const row = group?.nextElementSibling?.querySelector('.git-row[title="calc.py"]');
+      if (!row?.getClientRects().length) return false;
       row.click();
       return true;
     }), "unstaged calc.py");
     await waitText("a + b");
     await waitText("a - b");
+    const review = await activeTab();
+    await click('button[aria-label="Reveal in Git"]');
+    await until(() => evaluate(() => document.activeElement.matches('.git-row[title="calc.py"]')), "exact Git row");
+    await click(".return-document");
+    assert.equal(await activeTab(), review);
     await click("#workspace-tab-chat");
     await compose("Revert the fix.", "Send ↑");
     await click(".tool-approval button", "Decline");
     await waitText("File write declined.");
+  },
+  async coding_browse(root) {
+    await tab("Files");
+    await click('.file-row[data-item="calc.py"]');
+    await waitText("a - b");
+    await click("button.start-here");
+    await until(() => visible("#draft-folder", root), "owner launch directory");
+    await compose(draft);
+    await click(".welcome-actions button", "Set up provider");
+    await click('.modal[aria-label="Settings"] button', "Close");
+    assert.equal(await evaluate(form => document.querySelector(form + " textarea").value, composer), draft);
+    await click(".draft-place button");
+    await waitText("a - b");
+  },
+  async coding_launch(root) {
+    await tab("Files");
+    await click('.file-row[data-item="calc.py"]');
+    await waitText("a - b");
+    const pin = await pinFile();
+    await click("button.start-here");
+    await until(() => visible("#draft-folder", root), "first draft bound to owner");
+    await compose("Repair the arithmetic.", "Send ↑");
+    await until(() => visible(".approval-diff .cm-content", "a + b"), "first repair proposal");
+    await click(".tool-approval button", "Approve once");
+    await waitText("Direct repair completed.");
+    assert(await visible("#" + CSSescape(pin)), "file pin survives first send");
+  },
+  async coding_files() {
+    await tab("Files");
+    await click(".file-filters button", "Touched");
+    await until(() => visible('.file-row[data-item="calc.py"]', "Wrote"), "direct write in Touched");
+    await click('.file-row[data-item="calc.py"]');
+    await click(".file-perspectives button", "Activity");
+    await until(() => visible(".file-events", "call_write_14"), "approved call history");
+    assert(await visible(".file-events", "call_read_13"));
+    await click(".file-events button", "View edit");
+    await until(() => visible(".file-endpoints", "Matches current file"), "current approved version");
+    assert(!await visible(".file-replacement"));
+    await click(".file-git button", "Check Git");
+    await until(async () => await visible(".file-git", "HEAD → index") && await visible(".file-git", "Index → working tree"), "independent Git comparisons");
+  },
+  async coding_external() {
+    await click('button[aria-label="Refresh file history"]');
+    await until(() => visible(".file-history", "not attributed to the Agent"), "external change");
+    assert(await visible(".file-stale"));
+    assert(await visible(".file-endpoints", "Historical version"));
+  },
+  async coding_restored() {
+    await click('button[aria-label="Refresh file history"]');
+    await until(() => visible(".file-endpoints", "Matches current file"), "restored approved version");
+    // Restoring the write does not update the preview opened before first send.
+    assert(await visible(".file-stale"));
+    const after = await evaluate(() => document.querySelector(".file-endpoints span:nth-child(2)").title);
+    await click(".file-stale button", "Refresh source");
+    await until(() => evaluate(version => !!version && [...document.querySelectorAll(".file-version")]
+      .some(e => e.getClientRects().length && e.title === version), after), "explicitly refreshed source");
+    await click(".file-perspectives button", "Changes");
+    await until(() => visible(".file-endpoints", "Matches current file"), "comparison after refresh");
+    assert(!await visible(".file-stale"));
+  },
+  async coding_reverted() {
+    await click('button[aria-label="Refresh file history"]');
+    await until(() => visible(".file-history", "Restored to the version before the first edit."), "reverted preimage");
+    assert(await visible(".file-endpoints", "Historical version"));
+    assert(await visible(".file-stale"));
+  },
+  async coding_missing() {
+    await click('button[aria-label="Refresh file history"]');
+    await until(async () => (await requests()).some(r => r.path === "/api/workspace/file-history" && r.status === 403),
+      "fresh read required after rename");
+    await until(async () => !await visible(".file-endpoints"), "no stale edit attribution after rename");
+    await click("#workspace-tab-chat");
   },
   async coding_decline_stop() {
     await compose("Ask before changing more.", "Send ↑");
@@ -353,8 +591,70 @@ const phases = {
     await click(composer + " button", "Stop");
     await waitText("cancelled");
   },
+  async coding_center() {
+    const current = () => evaluate(async () => {
+      const saved = (await (await fetch("/api/session")).json()).saved;
+      return saved && [saved.session_id, saved.branch_id];
+    });
+    const original = await current();
+    assert(original);
+    await setDraft();
+    const center = async () => {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: "F1", code: "F1" });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: "F1", code: "F1" });
+      await click(".command-menu [role=option] .command-label", "Show Command Center");
+    };
+    await click(".mode-switch", "Minimal");
+    await click(".minimal-status button", "Workspace");
+    await click(".mode-switch", "Minimal");
+    await click('.minimal-status button[aria-label="Command Center"]');
+    await click(".center-new");
+    await until(async () => !await visible(".current-agent-panel", marker), "fresh Agent");
+    const second = "independent draft for the new Agent";
+    await compose(second);
+    await center();
+    await click(".center-modes button", "Watch 1");
+    await click(".session-card button", "Inspect");
+    await until(() => visible(".pinned-agent-panel", marker), "saved answer in read-only view");
+    await click(".dashboard-toggle");
+    await until(() => visible(agentPanel + " .agent-dashboard", "Review the diff"), "read-only checklist");
+    assert(!await visible(agentPanel + " .dashboard-draft"));
+    assert(!await visible(agentPanel + " .dashboard-picker"));
+    await click(agentPanel + " .dashboard-source");
+    await until(() => evaluate(() => document.activeElement.matches(".pinned-agent-panel .message.assistant")
+      && document.activeElement.textContent.includes("Addition fixed and tested.")), "pinned source turn");
+    assert.notDeepEqual(await current(), original);
+    await click(".center-launcher");
+    await click(".center-modes button", "List");
+    await click('.session-card[aria-current="true"] button', "Dashboard");
+    await until(() => visible(".current-agent-panel .agent-dashboard", "Summary & to-dos"), "current dashboard, not the pin");
+    assert(!await visible(".agent-dashboard", "Review the diff"));
+    await click('button[aria-label="Close dashboard"]');
+    assert.equal(await evaluate(form => document.querySelector(form + " textarea").value, composer), second);
+    await click(".center-launcher");
+    await click(".center-modes button", "Drafts 1");
+    await click(".session-card button", "Resume");
+    await until(() => visible(".current-agent-panel", marker), "resumed original conversation");
+    assert.deepEqual(await current(), original);
+    assert.deepEqual(await evaluate(form => {
+      const box = document.querySelector(form + " textarea");
+      return [box.value, box.selectionStart, box.selectionEnd, box.selectionDirection];
+    }, composer), [draft, 2, 11, "backward"]);
+    await click(".dashboard-toggle");
+    await until(() => visible(".agent-dashboard", "Review the diff"), "branch report restored after Resume");
+    await until(() => evaluate(() => document.querySelector(".dashboard-picker select")?.selectedOptions[0]?.text === "Test coverage"),
+      "dashboard selection follows the branch, not its old summary");
+    assert(!await visible(".agent-dashboard", "Arithmetic covered."));
+    assert(!await visible(".dashboard-draft", "Summarize with a model"));
+    await click('button[aria-label="Close dashboard"]');
+    await center();
+    await click(".center-modes button", "Drafts 1");
+    await click(".session-card button", "Resume");
+    await until(() => evaluate((form, expected) => document.querySelector(form + " textarea")?.value === expected,
+      composer, second), "separate draft restored on the other Agent");
+  },
   async crash_offer() {
-    await tab("Review"); await setDraft();
+    await codeReview(); await setDraft();
     await openFile(marker);
     fileTab = await pinFile();
     // Delay the source's one genuine release before transport, not the ACK.
@@ -393,7 +693,7 @@ const phases = {
     loaded = false;
     await call("Page.reload");
     await until(() => loaded, "replacement renderer load");
-    await tab("Review");
+    await codeReview();
     await until(() => visible(terminalPane + ".terminal-screen.viewer", "PARTITIONBEFORE:" + pid), "replacement views original shell");
     assert.equal(await evaluate(() => document.querySelector(".review-terminal-pane select").value), terminalId);
     assert.equal(await evaluate(() => location.hash), "");
@@ -444,6 +744,11 @@ const phases = {
   },
   async agent_unavailable() {
     await agentRead(agentOldTab, agentOldScope, 503, "read unavailable");
+    await filterRemoteSessions();
+    await until(() => evaluate(() => !document.querySelector(".center-machine-filter button")?.disabled), "failed discovery");
+    assert(await visible(".command-center .navigator-empty[role=status]"));
+    assert(!await visible(".command-center .session-card"));
+    await click('button[aria-label="Close Command Center"]');
   },
   async agent_recovered() {
     await agentRead(agentOldTab, agentOldScope, 200, marker);
@@ -451,7 +756,7 @@ const phases = {
   },
   async agent_initial(expected) {
     agentOldScope = expected;
-    await tab("Review");
+    await codeReview();
     assert(!(await requests()).some(r => r.path.startsWith("/api/workspace/target/")));
     await click(terminalPane + "button", "Start terminal");
     await click(terminalPane + "button", "Take input");
@@ -459,7 +764,42 @@ const phases = {
     terminalId = await evaluate(() => document.querySelector(".review-terminal-pane select").value);
     originalLease = (await requests()).find(r => r.body?.op === "terminal_input").body.lease;
     await setDraft();
-    agentOldTab = await chooseRemoteAgent(expected);
+    await filterRemoteSessions();
+    await until(() => visible(".command-center .session-card", "Fixture remote Agent"), "authorized branch");
+    await evaluate(() => {
+      const e = document.querySelector(".command-center .navigator-search input");
+      e.value = "fixture REMOTE"; e.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 780, deviceScaleFactor: 1, mobile: true });
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    const point = await until(() => evaluate(() => {
+      const button = document.querySelector(".command-center .inspect-branch");
+      const dialog = button?.closest("dialog");
+      if (!dialog || button.textContent.trim() !== "Inspect" || dialog.scrollWidth > dialog.clientWidth) return;
+      const { left, top, width, height } = button.getBoundingClientRect();
+      const x = left + width / 2, y = top + height / 2;
+      if (x < 390 && y < 780 && button.contains(document.elementFromPoint(x, y))) return { x, y };
+    }), "visible 390px Inspect target");
+    await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+    await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    agentOldTab = await checkOpenedAgent(expected, marker);
+    assert(await visible(agentPanel + ' button[title="Back to local draft (Esc)"]'));
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
+    await until(() => visible(".current-agent-panel .composer textarea"), "narrow return");
+    await checkSelection();
+    await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await call("Emulation.clearDeviceMetricsOverride");
+    await until(() => visible(".current-agent-panel .composer textarea"), "return to local draft");
+    await checkSelection();
+    await click('button[aria-label="Command Center"]');
+    await click(".center-pins button");
+    assert.equal(await activeTab(), agentOldTab);
+    await click('.nav-tab[aria-label="Activity"]');
+    await click(".activity-item[data-activity-index]");
+    await until(() => evaluate(s => document.activeElement.matches(s + " .message.user"), agentPanel),
+      "read-only turn within its pinned Agent");
+    assert.equal(await activeTab(), agentOldTab);
     await evaluate(s => {
       const e = document.querySelector(s + ' input[type="search"]');
       e.value = "Committed remote";
@@ -502,10 +842,14 @@ const phases = {
     await until(() => visible(agentPanel, "snapshot is stale"), "dormant branch aged out");
     assert(!(await visible(agentPanel, marker)));
     await agentRead(agentFreshTab, scope, 200, marker);
+    await click(".dashboard-toggle");
+    await until(() => visible(agentPanel + " .agent-dashboard", "Read-only"), "authorized remote dashboard");
+    assert(!await visible(agentPanel + " .dashboard-draft"));
     await evaluate(() => { window.fixtureHoldAgent = true; });
     await click(agentRefresh);
     await until(() => evaluate(() => !!window.fixtureRelease), "held successful Agent reply");
     await until(() => visible(agentPanel, "grant expired"), "known grant expiry");
+    assert(!await visible(agentPanel + " .agent-dashboard"));
     await evaluate(() => window.fixtureRelease());
     await checkAgentTerminal();
   },
@@ -519,8 +863,8 @@ const phases = {
     await until(() => evaluate(() => document.querySelector(".workspace-target-switch")?.value === "local"), "local target");
     assert(!(await requests()).some(r => r.path.startsWith("/api/workspace/target/")));
     console.error("Renderer: Local target rendered.");
-    await tab("Review");
-    console.error("Renderer: Review selected.");
+    await codeReview();
+    console.error("Renderer: Code review dashboard selected.");
     await click(terminalPane + "button", "Start terminal");
     console.error("Renderer: PTY start clicked.");
     await click(terminalPane + "button", "Take input");
@@ -535,7 +879,7 @@ const phases = {
     await selectTarget(target);
     await until(async () => (await requests()).some(r =>
       r.path.endsWith("/target/capabilities") && r.status === 200), "remote capability");
-    await until(() => evaluate(() => document.querySelector(".workspace-breadcrumb")?.title.includes("/repo")), "remote breadcrumb");
+    await until(() => evaluate(() => document.querySelector(".center-launcher")?.title.includes("/repo")), "remote breadcrumb");
     console.error("Renderer: Remote source selected.");
     await checkTerminal("AWPTYREMOTE");
     console.error("Renderer: original draft, selection, PTY ID, PID and lease retained on remote selection.");
@@ -548,6 +892,10 @@ const phases = {
     await click('button[aria-label="Break out Diff into a standalone tab"]');
     diffTab = await activeTab();
     assert.notEqual(fileTab, diffTab);
+    await click('.review-hunks button[aria-label="Next hunk"]');
+    await until(() => visible(".review-hunks", "Hunk 1/1"), "exact remote hunk");
+    await click(".review-mark");
+    await until(() => visible('.review-mark[aria-pressed="true"]'), "mark only this remote snapshot");
     console.error("Renderer: independent remote Review pinned.");
     const trace = await requests();
     const review = trace.findLast(r => r.body?.command?.request?.op === "git_open" && r.status === 200);
@@ -603,7 +951,7 @@ const phases = {
   async expiry({ expires_at }) {
     await until(() => evaluate(t => [...document.querySelectorAll('.workspace-target-switch option')].some(o => o.value === t), target), "fresh descriptor");
     await selectTarget(target);
-    await until(() => evaluate(() => document.querySelector(".workspace-breadcrumb")?.title.includes("/repo")), "fresh remote source");
+    await until(() => evaluate(() => document.querySelector(".center-launcher")?.title.includes("/repo")), "fresh remote source");
     await openFile("newer");
     const pinned = await pinFile();
     await evaluate(() => { window.fixtureHoldFile = true; });
@@ -621,12 +969,13 @@ const phases = {
   async replacement(expected) {
     await refresh(diffTab, "review", scope, 403);
     await waitText("This document is unavailable");
+    assert(!(await visible(".review-hunks")), "retired Review also retires its hunk controls and mark");
     assert(!(await evaluate(() => document.body.innerText)).includes(marker));
     await click("#" + CSSescape(fileTab));
     await waitText("Remote source changed");
     assert(await evaluate(() => document.querySelector('.code-surface:not([hidden]) button[aria-label="Refresh document"]').disabled));
     await selectTarget(target);
-    await until(() => evaluate(() => document.querySelector(".workspace-breadcrumb")?.title.includes("/repo")), "replacement breadcrumb");
+    await until(() => evaluate(() => document.querySelector(".center-launcher")?.title.includes("/repo")), "replacement breadcrumb");
     await openFile("newer");
     freshTab = await pinFile();
     assert.notEqual(freshTab, fileTab);

@@ -1,11 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
-const code=await readFile(new URL('../web/context-flow.js',import.meta.url),'utf8');
-const {uniqueSources,targetOf,preparation,application,orderedHistory}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+import {uniqueSources,targetOf,preparation,branchPreparation,matchesBranchPlan,application,orderedHistory} from '../web/context-flow.js';
 const snapshot=()=>({revision:9,saved:{session_id:'s1',branch_id:'b1',head:'n1',branch_revision:4},turns:[]});
 const source=(over={})=>({session_id:'s1',branch:'b2',head:null,selection:{kind:'divergent'},...over});
 const artifact=()=>({id:'ca1',text:'observations'});
+test('dashboard evidence and recovered summaries belong to exactly one settled branch projection', () => {
+  const s = {...snapshot(), identity: {actor: 'author'}};
+  const {request} = branchPreparation(s, 'What needs review?');
+  assert.equal(request.focus, 'What needs review?');
+  assert.deepEqual(request.sources, [{session_id:'s1', branch:'b1', head:'n1', selection:{kind:'standalone'}}]);
+  const pin = {...request.target, selection:request.sources[0].selection};
+  const plan = {id:'p', actor:'author', target:request.target, kind:request.kind, sources:[pin], evidence:[{}]};
+  assert(matchesBranchPlan(s, plan));
+  assert(!matchesBranchPlan(s, {...plan, actor:'other'}));
+  assert(!matchesBranchPlan(s, {...plan, sources:[pin, pin]}));
+  assert(!matchesBranchPlan(s, {...plan, sources:[{...pin, branch_id:'other'}]}));
+  assert(!matchesBranchPlan(s, {...plan, target:{...plan.target, revision:5}}));
+  assert(!matchesBranchPlan({...s, saved:{...s.saved, head:'new'}}, plan));
+});
 test('source duplication uses exact identity not prose',()=>assert.equal(uniqueSources([source(),source()]).length,1));
 test('another branch is independent',()=>assert.equal(uniqueSources([source(),source({branch:'b3'})]).length,2));
 test('same node label in another session is not alias',()=>assert.equal(uniqueSources([source(),source({session_id:'s2'})]).length,2));

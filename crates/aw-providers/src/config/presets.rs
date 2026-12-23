@@ -307,6 +307,7 @@ impl Profile {
             model: None,
             models: Vec::new(),
             api_key_env: None,
+            api_key_id: None,
             oauth_connector: None,
             oauth_host_id: None,
             allow_insecure_http: false,
@@ -407,6 +408,47 @@ impl FileConfig {
         Some(profile)
     }
 
+    /// A startup preference, never a request to switch a running Agent.
+    pub fn with_default_profile(&self, name: &str) -> crate::Result<Self> {
+        let profile = self
+            .connection(name)
+            .ok_or_else(|| crate::Error::Config("unknown profile".into()))?;
+        if profile.model.is_none() {
+            return Err(crate::Error::Config(
+                "profile has no explicit default model".into(),
+            ));
+        }
+        profile.validate()?;
+        let mut next = self.clone();
+        next.default_profile = Some(name.to_owned());
+        Ok(next)
+    }
+
+    /// Removing an override reveals the preset, not another saved account.
+    /// The owner must disconnect the returned OAuth connector before publication.
+    pub fn without_profile(&self, name: &str) -> crate::Result<(Self, Option<String>)> {
+        let mut next = self.clone();
+        let profile = next
+            .profiles
+            .remove(name)
+            .ok_or_else(|| crate::Error::Config("only saved connections can be removed".into()))?;
+        if let Some(id) = profile.oauth_connector.as_deref() {
+            if next
+                .profiles
+                .values()
+                .any(|p| p.oauth_connector.as_deref() == Some(id))
+            {
+                return Err(crate::Error::Conflict(
+                    "another profile uses this OAuth connector",
+                ));
+            }
+        }
+        if next.default_profile.as_deref() == Some(name) {
+            next.default_profile = None;
+        }
+        Ok((next, profile.oauth_connector))
+    }
+
     /// Add a named connection without replacing an existing saved one or
     /// changing the selected default. Persistence and account grants are separate.
     pub fn add_connection(
@@ -451,6 +493,7 @@ impl Profile {
         }
         if changed || base_url.is_some() || key_env.is_some() {
             self.api_key_env = key_env.map(str::to_owned);
+            self.api_key_id = None;
             self.oauth_connector = None;
             self.oauth_host_id = None;
         }

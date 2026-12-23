@@ -69,11 +69,12 @@ impl Files {
             None
         }
     }
-    pub(super) fn label(&self) -> &str {
+    pub(super) fn label(&self) -> String {
         self.reader.label()
     }
     pub(super) fn read(&self, request: Request) -> Content {
-        self.read_exact(request)
+        self.reader
+            .observe(|| self.read_exact(request))
             .unwrap_or_else(Content::RemoteUnavailable)
     }
     fn read_exact(&self, request: Request) -> Result<Content, ReadFailure> {

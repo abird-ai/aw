@@ -73,7 +73,7 @@ pub(super) struct Download {
 }
 
 pub(super) async fn download(
-    State(app): State<AppState>,
+    Extension(app): Extension<AppState>,
     Json(request): Json<Download>,
 ) -> ApiResult<Response> {
     validate_prompt_id(&request.request_id)?;

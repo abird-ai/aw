@@ -366,7 +366,7 @@ fn status_span(item: StatusItem, context: &Context, stock: bool) -> Option<Span>
     }
 }
 
-pub(super) fn compact_path(path: &str) -> String {
+pub(crate) fn compact_path(path: &str) -> String {
     let Some(home) = std::env::var_os("HOME") else {
         return path.to_owned();
     };

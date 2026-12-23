@@ -224,6 +224,9 @@ fn explicit(old: &str, command: &str) -> Option<&'static str> {
             "provider-timeout"
         }
         "listen" if matches!(top, "web" | "agent") || top.is_empty() => "web-listen",
+        "browser-origin" if matches!(top, "web" | "agent") || top.is_empty() => {
+            "web-browser-origin"
+        }
         "refresh" if top == "model" => "model-refresh",
         "seconds" if top == "schedule" => "schedule-seconds",
         "client-secret-file" => "auth-client-secret-file",

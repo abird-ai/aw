@@ -515,7 +515,7 @@ These adapters use their API profiles. Native Ollama and the OAuth connector pro
 
 For example, a schema can require a single string field with `{"type":"object","properties":{"description":{"type":"string"}},"required":["description"],"additionalProperties":false}`. Plain print writes the validated JSON to stdout on success. JSONL includes `data.result.structured_answer` on the settled frame with a `status` of `validated`, `refused`, `incomplete` or `invalid` when the corresponding outcome exists. Only `validated` carries a typed `value`. This value occupies the settled result once. The ordinary text stream stays available through the delta events. Each `attempt_finished` frame carries the provider's available usage. Tool-round progress stays outside the final value.
 
-Image dimensions are limited to 16,384 pixels per side and 32 million pixels total. The schema ceiling is 64 KiB. Use a closed root object with all its properties required. Nested objects, arrays, scalar types, enums and nested `anyOf` are supported. Native Process Jobs such as `bash` need a bound owner. A memory-only schema/image Turn can use a granted file read. The private browser owner accepts both media and a final-answer schema on its keyed SQLite Actor Input. A Rust client can recover the structured result and the original Turn’s usage with `aw attach --server-socket PATH --attach-receipt REQUEST_ID`. Direct CLI media and schema flags use the in-memory path. [Durable browser workflow](BROWSER-WORKSPACE.md#request-a-structured-final-answer) [Runnable loopback check](../../examples/sdk-client/test_responses_input.py)
+Image dimensions are limited to 16,384 pixels per side and 32 million pixels total. The schema ceiling is 64 KiB. Use a closed root object with all its properties required. Nested objects, arrays, scalar types, enums and nested `anyOf` are supported. Native Process Jobs such as `bash` need a bound owner. The local memory-only CLI binds the original Agent to its live Job runtime; neither history nor interruption receipts survive exit. Tool selection and approval still apply. The private browser owner accepts both media and a final-answer schema on its keyed SQLite Actor Input. A Rust client can recover the structured result and the original Turn’s usage with `aw attach --server-socket PATH --attach-receipt REQUEST_ID`. Direct CLI media and schema flags use the in-memory path. [Durable browser workflow](BROWSER-WORKSPACE.md#request-a-structured-final-answer) [Runnable loopback check](../../examples/sdk-client/test_responses_input.py)
 
 Full binary stdio RPC, with provider, tool, model and target flags after the RPC subcommand:
 
@@ -598,13 +598,16 @@ and [filesystem argument changes](TOOLS.md#filesystem-conventions).
 `--tools-parallel model` (default) allows explicit `parallel:true` on independent
 direct reads and permitted shell calls. Writes remain barriers. Resource limits
 never grant access. `--tools-bash` and `--tools-powershell` select trusted
-executables, not sandboxes.
+executables, not sandboxes. On Unix, Agent Bash uses `--tools-bash`, `AW_BASH`, the packaged default, then `/bin/bash`, `/usr/bin/bash` or `/run/current-system/sw/bin/bash`. An invalid pin fails preflight; AW does not search the project, `PATH` or the user's interactive shell.
 
 ### Run Bash in a Linux sandbox
 
-The full Linux CLI accepts an operator-selected Bash sandbox for a one-shot Turn, a local `aw agent` owner or standalone `aw web`. Give the profile an absolute path outside the workspace and mounted runtimes. Its file and parent directory must be private to the invoking user.
+The full Linux CLI accepts an operator-selected Bash sandbox for interactive Agent and native Workspace sessions, a one-shot Turn, a local `aw agent` owner or standalone `aw web`. Give the profile an absolute path outside the workspace and mounted runtimes. Its file and parent directory must be private to the invoking user.
 
 ```sh
+aw --ui-mode workspace --tools-mode full --tools-allow bash \
+  --tools-root "$PWD" --tools-bash-sandbox "$PROFILE"
+
 aw --output-print --tools-mode full --tools-allow bash \
   --tools-root "$PWD" --tools-bash-sandbox "$PROFILE" \
   "Run the repository check and put its output under build/"
@@ -613,7 +616,7 @@ aw web --web-allow-tools --tools-mode full --tools-allow bash \
   --tools-root "$PWD" --tools-bash-sandbox "$PROFILE"
 ```
 
-For a paired owner, use `aw agent --web-serve` with the same web and tool flags. The owner prepares the profile at startup and reuses it across Turns in that workspace. Private child Agents keep their other selected tools. A browser terminal requires its own grant and uses the host shell. Add `--web-approve-bash` to review each direct command on a private SQLite-backed web Turn. [Command review](BROWSER-WORKSPACE.md#approve-a-bash-command)
+Native [session terminals](TERMINALS.md#ownership-and-explicit-launch) follow that profile. Human host terminals require explicit confirmation to leave it. For a paired owner, use `aw agent --web-serve` with the same web and tool flags. The owner prepares the profile at startup and reuses it across Turns in that workspace. Private child Agents keep their other selected tools. A browser terminal requires its own grant and uses the host shell. Add `--web-approve-bash` to review each direct command on a private SQLite-backed web Turn. [Command review](BROWSER-WORKSPACE.md#approve-a-bash-command)
 
 The JSON profile selects the native Bubblewrap launcher on the host, the Bash executable inside the sandbox, and the read-only runtime mounts. For example, the following layout assumes the operator has provided a runtime directory containing Bash and its dependencies. Add explicit mount entries for the loader and libraries at the paths the executable expects.
 
@@ -732,7 +735,8 @@ Reduced builds omit full-product services; they still use the same Agent and cur
 
 - `aw --provider-list-profiles` lists saved profiles and built-in endpoints offline.
   Choose a [preset and key reference](../../crates/aw-providers/README.md#choose-a-provider)
-  in first-run setup or local web Settings. Use a model ID available to that account.
+  in first-run setup, [Connections](#manage-connections) or local web Settings.
+  The full build accepts a masked key directly. Use a model ID available to that account.
 - `aw --provider-profile moonshot --model-id MODEL --tools-mode read-only "Explain this repository"`
   uses Chat Completions. Choose `moonshot-anthropic` for Messages.
   A model name never selects another API, plan, endpoint or key.
@@ -744,11 +748,11 @@ Reduced builds omit full-product services; they still use the same Agent and cur
 
 ### Native Anthropic API key setup (R3a)
 
-A built-in `anthropic` profile selects the native Anthropic Messages API. Provide `ANTHROPIC_API_KEY` through your environment or an explicitly versioned SecretStore-backed provider account in the full build. Then run `aw --provider-profile anthropic --model-id MODEL --output-print "Hello"`. The first-run wizard also offers Claude API (Anthropic). Explicit `--provider-base-url` override clears the default credential reference for safety; supply `--auth-api-key-env ANTHROPIC_API_KEY` again to retain the intended account. Use adaptive effort or an explicit [manual thinking budget](../../crates/aw-providers/README.md#choose-a-request-dialect) on a model that supports it. Subscription OAuth is separate. Tool grants are still explicitly controlled with `--tools-mode` and optional `--tools-allow`, and no implicit model/account reroute is performed.
+A built-in `anthropic` profile selects the native Anthropic Messages API. Paste the API key in Connections (full build), set `ANTHROPIC_API_KEY` in the executor environment or use a versioned provider account. Then run `aw --provider-profile anthropic --model-id MODEL --output-print "Hello"`. The first-run wizard also offers Claude API (Anthropic). Explicit `--provider-base-url` override clears the default credential reference for safety; supply `--auth-api-key-env ANTHROPIC_API_KEY` again to retain the intended account. Use adaptive effort or an explicit [manual thinking budget](../../crates/aw-providers/README.md#choose-a-request-dialect) on a model that supports it. Subscription OAuth is separate. Tool grants are still explicitly controlled with `--tools-mode` and optional `--tools-allow`, and no implicit model/account reroute is performed.
 
 ### Native Gemini API key and model-scoped request path (R3b)
 
-The built-in `gemini` profile uses Google AI Studio `GEMINI_API_KEY` as an explicitly named environment key reference; full-build `aw provider-account create --provider-kind gemini` may instead use the existing versioned SecretStore. Use `aw --provider-profile gemini --model-id gemini-3.8-flash --output-print "Hello"` to call native `/v1beta/models/<model>:streamGenerateContent?alt=sse` with `x-goog-api-key` (never Bearer or URL key). Deliberate `--provider-base-url` changes clear a default key reference: provide `--auth-api-key-env GEMINI_API_KEY` again only after confirming the new destination. The first-run wizard offers Gemini API (Google). Tool outputs require explicit current `--tools-mode` and optional `--tools-allow`; signed Gemini function-call continuation is deliberately not stored in ordinary Session JSONL. See [Gemini 2.5 thinking budgets](../../crates/aw-providers/README.md#choose-a-request-dialect). Interactions API, Vertex credentials, production account compatibility and billing are outside R3b.
+For Google AI Studio, paste a key in Connections (full build) or set the `gemini` preset’s `GEMINI_API_KEY` environment variable; full-build `aw provider-account create --provider-kind gemini` may instead use the existing versioned SecretStore. Use `aw --provider-profile gemini --model-id gemini-3.8-flash --output-print "Hello"` to call native `/v1beta/models/<model>:streamGenerateContent?alt=sse` with `x-goog-api-key` (never Bearer or URL key). Deliberate `--provider-base-url` changes clear a default key reference: provide `--auth-api-key-env GEMINI_API_KEY` again only after confirming the new destination. The first-run wizard offers Gemini API (Google). Tool outputs require explicit current `--tools-mode` and optional `--tools-allow`; signed Gemini function-call continuation is deliberately not stored in ordinary Session JSONL. See [Gemini 2.5 thinking budgets](../../crates/aw-providers/README.md#choose-a-request-dialect). Interactions API, Vertex credentials, production account compatibility and billing are outside R3b.
 
 ### Model policy and discovery scopes
 
@@ -911,8 +915,37 @@ aw workspace list|create|show|archive|writer-* ...
 - `/tui` shows the Agent mode. `/tui fullscreen` and `/tui compat` change it.
   Saved `inline` and `scrollback` modes and explicit CLI or `/tui` selections
   still work as legacy modes. They are not auto-migrated or in the Settings cycle.
+  Both reserve space on the primary screen without painting over shell history.
+- In graphical composers, `/` lists commands for the current view. `↑` and `↓`
+  scroll and wrap through all matches; `Tab` completes the highlighted command.
+  `[ui].autocomplete_max_visible` limits visible rows, not matches. A counter
+  shows the selection’s position when the list overflows and space permits.
+- Type a space after a command to see its choices. For example, `/mo` then
+  `Tab` opens `/model `; type part of an ID to narrow it. `/think ` lists
+  effort levels. `Tab` or a Workspace click fills the draft. `↑`/`↓` then
+  `Enter` submits a selected value. Otherwise Enter keeps your typed argument.
+- `/model ` uses the current profile’s offline catalog. Listing models makes
+  no provider request; `/models refresh` is explicit. Profiles, themes, TUI
+  modes, compaction methods, saved Sessions, branches and approved project
+  resources are suggested where supported and available. Free-form text,
+  paths and JSON remain manual.
+- `/help` and `/keymap` use the UI palette for commands and shortcuts.
+  `aw --help` highlights sections, options and arguments. Redirected help is
+  plain text; set `NO_COLOR=1` to disable automatic coloring.
 - `/workspace` or `/tui workspace` opens [Workspace](WORKSPACE.md) on the same
-  Host. `/minimal` returns to Agent. Minimal builds have no Workspace.
+  Host. Use `/files`, `/git`, `/activity` or `/dashboard` for a specific view.
+  `/minimal` returns to Agent. Minimal builds have no Workspace.
+- `/sessions` opens the SQLite session tree; JSONL keeps its file listing.
+  In Workspace, `Alt+E` focuses the sidebar. Select a title to fold it, a
+  branch to open it, or `t` for List. `F1 → Archive` opens the separate archive.
+- `/center` or Workspace `Ctrl+K C` opens Command Center (List, Board, Watch).
+  `/automations` opens schedule rules and tagged session history;
+  `/machines` groups available views by target. `Tab` switches pages,
+  `←/→` switches views, and `Esc` returns to the workspace.
+- To browse before choosing a model, run `aw w` in a directory. **Enter**
+  previews a file; `Alt+E` focuses the sidebar and `Alt+W` the main view.
+  Sending without a configured model opens Connections. The draft stays
+  unsent until you explicitly submit it again.
 
 On a clean final exit after a foreground prompt, `AW_TUI_RETURN` controls what
 is appended to the invoking shell:
@@ -946,6 +979,15 @@ aw skill update BUNDLE
 Registry/install presence never activates a skill. Runtime activation remains explicit with `--agent-skill NAME` for a registered entry or `--agent-skill NAME=PATH` for a one-run source. Phase-66 bundles contain UTF-8 instruction text only, carry a deterministic SHA-256 integrity digest, install to content-addressed managed local files, and do not contain scripts/WASM/tool grants/provider credentials. The digest is integrity metadata, not a publisher signature. Post-Phase68 hardening resolves relative explicit config paths once before managed installation and serializes no-replace bundle export. All native/web/skill config mutations now share one locked three-way merge authority: unrelated concurrent changes are preserved and stale same-field edits conflict instead of being silently overwritten.
 
 ## Phase 67 governed schedules
+
+In native Workspace, `/automations` → **Rules** → **Enter** reviews a pause
+or resume. **Y** applies that change only; **Esc** cancels. The rule definition
+is immutable. This does not run due occurrences or cancel existing work.
+
+In the native UI, find conversations started by your scheduled Agent tasks
+with [`#automation`](WORKSPACE.md#finding-automated-work) in F1 or the resume
+picker. Use `aw schedule occurrences` for trigger history, including occurrences
+that never started a conversation.
 
 ```text
 aw schedule define NAME --schedule-binding BINDING --schedule-every-seconds N \
@@ -1231,7 +1273,7 @@ aw workspace open gpu-dev --workspace-target fleet
 
 For a FleetWorkspace, changing `--workspace-target` changes the workspace lens/target without moving the Workspace authority itself.
 
-Current owner-admitted native remote Files and Git views (durable SQLite,
+Owner-admitted native remote Files, Git and Agent views (durable SQLite,
 workspace/net/surfaces features):
 
 ```bash
@@ -1239,10 +1281,11 @@ aw workspace open local --workspace-remote-target OWNER_PRIVATE_JSON
 ```
 
 The repeatable flag uses the existing `--web-remote-target` private
-admission configuration. In the native command palette, search
-Remote Files or Remote Git and select an admitted target with the
-corresponding read permission. Each opens a separate read-only scope,
-not an execution-target switch. Git Changes, Worktrees and Branches
+admission configuration. In `/machines`, use ↑/↓ to select a target,
+←/→ to choose a view and Enter to open it. You can also search the
+command palette for Remote Files, Remote Git or Remote Agents. Agents
+lists authorized read-only views for explicit selection. These are
+readers, not execution-target switches. Git Changes, Worktrees and Branches
 use exact remote inventory/item IDs; selecting a worktree binds a new
 Git context. Pinned Reviews retain their original context and immutable
 snapshot; refresh verifies that exact Review rather than reading a
@@ -1251,7 +1294,34 @@ Agent and remote-context terminal launch are refused. A saved layout
 or remote scope ID grants no authority; remote scopes cannot reconnect
 as Local. Existing local Agent and PTYs stay independently selectable.
 A failed remote read retires the affected scope; reopen explicitly.
-Remote Agent/member and broader offline/expiry handling remain open.
+In `/machines`, the selected target shows grant time left, permissions
+and the latest check or read per view in this process. Select a failed
+view with ←/→ for a recovery hint. Browsing does not test reachability,
+retry a read or renew a grant. Choose a **↩** shortcut to focus a fresh
+navigator or tab instead of opening another reader. Press ← from the first
+view to reach the last shortcut. A saved layout alone supplies no shortcuts.
+
+Click **Remote view ▾** in the native header to inspect the focused view
+in Machines. **Agent tools** identifies the configured execution site, not
+the provider or the machine being browsed. Changing focus never changes
+that binding.
+
+### SSH terminals for a remote execution site
+
+On Unix, `--workspace-ssh-terminal /absolute/private/profile.json` adds a
+human PTY route for one explicitly configured `--mcp-execution-site`. Use it
+on the native root command or `aw workspace open NAME`. It neither connects at
+startup nor changes the Agent’s grants. Example for an existing site:
+
+```sh
+aw --ui-mode workspace --mcp-http tools=https://builder.example/mcp \
+  --mcp-auth-env tools=BUILDER_TOKEN --mcp-execution-site builder=tools \
+  --workspace-ssh-terminal "$HOME/.config/abird/aw/builder-terminal.json"
+```
+
+Select **+ Terminal ▾** and check the SSH account, target and directory before
+confirming. The [private profile and server requirements](TERMINALS.md#ssh-terminals)
+are separate from the read-only `--workspace-remote-target` admission above.
 
 ### Discover local Agents
 
@@ -1278,8 +1348,9 @@ aw agent get --state-dir STATE AGENT_REF
 - In a local SQLite Agent UI, `/agent-list [CURSOR]` reads the selected
   Project and `/agent-get [AGENT_REF]` defaults to the selected Agent.
   Neither switches targets. `/status` shows the canonical ref, title and
-  revision. These reads replace SQLite `/sessions`, `/session` and the
-  full binary's root `--session-list`. JSONL keeps its own navigation.
+  revision. Use these reads for SQLite discovery instead of the old text
+  listings. Interactive `/sessions` now opens the Workspace tree in full
+  builds. JSONL keeps its own navigation.
 
 <a id="inspect-an-attached-agents-history"></a>
 
@@ -1667,13 +1738,204 @@ Do not turn `fleet` into a second Workspace namespace.
 
 ### 5.1 `aw web`
 
+With no saved defaults:
+
 ```bash
-aw web
-aw web --workspace-id aw-dev
-aw web --workspace-id gpu-dev --workspace-target pvl-x2
+aw web                                  # 127.0.0.1:8787, auto
+aw web --web-mode auto                   # same as omitting --web-mode
+aw web --web-mode local                  # owner access without pairing on the chosen bind
+aw web --web-mode paired                 # require pairing even on loopback
+aw web --web-listen :0                  # loopback, OS-assigned port
+aw web --web-listen 0.0.0.0             # all IPv4 interfaces, port 8787
+aw web --web-listen 0.0.0.0:0           # all IPv4 interfaces, OS-assigned port
+aw web --web-listen 192.168.1.42:14000  # a specific local interface
+aw web --web-listen '[::]:0'            # IPv6 wildcard, OS-assigned port
 ```
 
-`aw web` is a browser presentation of the same aw resources/runtime. It should attach to an appropriate already-running local runtime when possible or start the required local runtime explicitly; the browser does not become another canonical Session/database owner.
+Choose access with `--web-mode` and the bind address with `--web-listen`.
+The mode applies to the whole listener, not the connecting device or hostname.
+
+| Mode | Loopback bind | Network or wildcard bind |
+| --- | --- | --- |
+| `auto` (default) | Local Settings, no code | Paired browser |
+| `local` | Local Settings, no code | Local Settings, no code |
+| `paired` | Paired browser | Paired browser |
+| `trusted` | HTTPS owner pairing | HTTPS owner pairing |
+
+- **Local mode has no client authentication.** On a network or wildcard bind,
+  anyone who can reach the listener can use the owner's Settings, sessions
+  and enabled tools. AW warns at startup. Host and Origin checks do not
+  restrict which clients can connect.
+- Supply a local IP, `localhost`, or `:PORT`. Omit the port for 8787. Use
+  brackets around IPv6 with a port. Port `0` goes directly to the OS at bind
+  time. AW prints the actual URL; occupied fixed ports fail rather than moving.
+- For an HTTP wildcard bind, open the printed loopback link locally. On another
+  device use `http://<server-IP>:<printed-port>`, **not** `0.0.0.0`.
+  A network listener also accepts the machine's OS hostname and, on Unix,
+  trusted `/etc/hosts` names for the destination IP. `localhost` works on
+  loopback connections. No DNS lookups or Tailscale service are required.
+- Repeat `--web-browser-origin` to allow only the given HTTP origins. Include
+  `auto` to keep the defaults too. `:0` substitutes the actual bound port;
+  omitting the port means HTTP port 80. Each name has its own browser session.
+  A loopback SSH forward can use a different exact local origin, e.g.
+  `http://127.0.0.1:18787`. Origins never change the bind address.
+
+  ```sh
+  # Keep automatic names and add a DNS-only alias (use your own MagicDNS name).
+  aw web --web-listen 0.0.0.0 --web-browser-origin auto \
+    --web-browser-origin http://dev.example.ts.net:0
+  # Only these two names, no numeric URL.
+  aw web --web-listen 0.0.0.0 --web-browser-origin http://dev.lan:0 \
+    --web-browser-origin http://dev.example.ts.net:0
+  ```
+- Paired mode requires the one-use code printed at startup, even from the
+  same machine. Standalone paired browsers do not inherit local Settings
+  or Unix histories. Select a provider/model on the host before serving;
+  add `--web-workspace` to explicitly grant the Files/Git view.
+- **HTTP is unencrypted.** Use trusted networks only. For untrusted networks,
+  keep the bind on loopback and use a secure tunnel. Pairing is not TLS.
+  `aw agent --web-serve` always pairs, even with `auto` on loopback, and
+  rejects `local` and `trusted`. Its code grants the [Unix owner role](LOCAL-OWNER.md).
+  Team listeners are separate.
+
+#### Saved web defaults
+
+Save on the host, then start separately:
+
+```sh
+aw web --web-ignore-defaults --web-mode trusted --web-tailscale-cert \
+  --web-workspace --web-save-defaults
+aw web
+```
+
+- `--web-save-defaults` writes the effective standalone settings to `[web]` in
+  `$XDG_CONFIG_HOME/abird/aw/config.toml` (default `~/.config/abird/aw/config.toml`)
+  or `--config-file`. It doesn't bind, open a session, invoke Tailscale or
+  request a certificate. **Starting** with saved Tailscale HTTPS can publish
+  the node name; see below.
+- `aw web` and `--web-open` read these defaults. CLI values override them.
+  `--web-ignore-defaults` skips this section for one launch. To restore built-in
+  defaults, run `aw web --web-ignore-defaults --web-save-defaults`. This does
+  not revoke browser trust. Shared and team listeners don't inherit this policy.
+- Saved fields: `mode`, `listen`, `browser_origins`, `tailscale_cert` or absolute
+  `tls_cert` and `tls_key` **paths**, `workspace`, `allow_terminals`. Explicit
+  origins replace the list; an explicit TLS source replaces the previous one.
+  Changing mode drops inherited TLS, origins and grants, **not** the saved bind.
+  Changing the bind drops saved Files/Git and terminal grants. Normal local
+  mode still enables Files/Git by default.
+- Use `--web-workspace=false` or `--web-allow-terminals=false` to turn access
+  off. Terminals are **unsandboxed** and require the workspace. Saved grants
+  apply to the root selected at launch; the directory, tool grants, sites,
+  browser credentials and `--web-reset-trust` are not saved here.
+
+#### Trusted browser (standalone HTTPS)
+
+For your own private browser profiles with **owner access**, including compatible
+Unix histories and **Settings → Connections**. Use a dedicated hostname and a
+certificate trusted by your browser. Other HTTPS services on the same host
+can receive its cookies, even on different ports.
+
+```sh
+# Use the Tailscale node's IP, DNS name and certificate.
+aw web --web-mode trusted --web-tailscale-cert
+
+# Or provide the certificate and key yourself, without AW invoking Tailscale.
+aw web --web-mode trusted --web-listen "$(tailscale ip -4):8787" \
+  --web-browser-origin https://dev.example.ts.net:0 \
+  --web-tls-cert /path/to/fullchain.pem --web-tls-key /path/to/private.key
+```
+
+- Requires durable SQLite state. No HTTP fallback. Use a fixed port for
+  the same origin across restarts.
+- **Tailscale:** enable MagicDNS and HTTPS certificates on the tailnet.
+  The user running AW must be allowed to run `tailscale cert`. Issuance
+  publishes the node's DNS name in public certificate transparency logs.
+  AW reads the local node's status and requests the certificate at startup,
+  not on browser visits. Restart to pick up renewed certificates. No PEM
+  files are written by AW. If necessary, set `AW_TAILSCALE` to the absolute
+  path to the trusted CLI.
+- With `--web-tailscale-cert`, AW defaults to the node's Tailscale IPv4
+  address (IPv6 if IPv4 is absent) on port 8787. Open the **printed HTTPS
+  name**, not the IP or short hostname. Explicit `--web-listen` still wins:
+  wildcards expose all interfaces, and port 0 requests a free port.
+  A pinned HTTPS origin must use the same node name.
+- **Manual PEM:** use both `--web-tls-cert` and `--web-tls-key` instead.
+  Keep the owner-only key (e.g. mode 0600) outside workspaces and tool roots.
+  Pin one exact HTTPS origin, not `auto`. Without a pin the certificate must
+  cover the bound IP; wildcards require a pin.
+- Open the printed HTTPS URL, enter the five-minute code, optionally name
+  the browser and confirm trust. Each profile has a fixed 30-day lifetime.
+  Files/Git require `--web-workspace`; tool and terminal grants remain explicit.
+  OAuth callbacks still run on the owner host.
+- **Settings → Devices & Access** shows names, last activity and expiry.
+  Choose **Pair another browser** for a one-use code. Open the same URL on
+  the other device and enter it within five minutes. Keep the panel open.
+  Up to four profiles share one owner's access, not separate accounts.
+- **Revoke** signs out that profile's tabs; **Forget this browser** signs out
+  yours. Other profiles keep working. After forgetting the last one, restart
+  to pair again. If all cookies are lost or you changed origin or launch
+  scope, restart once with `--web-reset-trust` to revoke **all** profiles.
+  Omit the flag on subsequent starts. Switching modes alone does not revoke.
+
+#### Background web service (Linux)
+
+Use the systemd **user** manager, not sudo. Save [web defaults](#saved-web-defaults)
+first. Stop any foreground owner using the same private state or port.
+
+```sh
+# From the directory you want the web server to use:
+aw web service install
+aw web service start
+aw web service status   # serving URL, automatic startup and user lingering
+aw web service pair     # only when first pairing is required
+aw web service enable   # optional: start with the user manager (normally at login)
+```
+
+- `install` writes `aw-web.service` under `$XDG_CONFIG_HOME/systemd/user`
+  (default `~/.config/systemd/user`) and reloads the manager. It neither
+  enables nor starts the unit. It records the current executable and working
+  directory. Use a stable installed binary; reinstall if its path changes.
+  Optionally select `-C DIR`, `--config-file FILE`, `--state-dir DIR` on install.
+- Each start reads the saved `[web]` settings. Missing settings fail startup
+  instead of falling back to an unpaired listener. Use the same directory,
+  config and state as before for remembered trust. The service uses the
+  manager's environment, not a copy of your shell. Ensure dependencies such
+  as Tailscale and any required provider environment are available there.
+- `start` waits for listener readiness. `status` reports the primary URL;
+  for wildcard HTTP use the server IP and the reported port from other machines.
+  Use `journalctl --user -u aw-web.service` for startup errors. Repeated
+  failures are rate limited. Use `restart` to pick up changed settings.
+- `pair` issues a fresh one-use code on the host, valid for five minutes from
+  **request**, not startup. A second request replaces the code. Local mode
+  needs no code. For an already trusted profile, use **Devices & Access**
+  instead. If all trusted cookies are lost, stop the unit, run foreground
+  `aw web --web-reset-trust` in the same scope, pair, then stop it and start
+  the service. Never put the reset flag in the unit.
+- `stop` requests graceful shutdown. `enable` and `disable` change automatic
+  startup for AW only. Closing one terminal doesn't stop the service.
+- `aw web service uninstall` stops, disables and removes the managed unit,
+  not your configuration, history or browser trust. Revoke separately.
+
+**Before login and after the last logout:** use `enable-boot` instead of
+`enable` if you want the user manager to run without a login session.
+
+```sh
+aw web service enable-boot
+aw web service status
+```
+
+- This enables the installed unit and, if needed, asks `loginctl` to enable
+  lingering for **your entire account**. Other enabled user services can also
+  start at boot and remain running after logout. No sudo or other user target.
+  Use `start` separately to run AW now.
+- `status` reports boot startup only when it can verify both persistent unit
+  enablement and lingering. It reports unknown policy when checks fail. If
+  logind denies the change, the unit can still be enabled at login. Check
+  host policy before retrying. Your home, workspace, configuration and any
+  Tailscale connection must be available without an interactive login.
+- Neither `disable` nor `uninstall` turns off lingering. To undo that account-wide
+  change, first check other services, then use `loginctl disable-linger` only if
+  you intend to change the policy for all of them.
 
 ### 5.2 `aw agent`
 
@@ -1774,21 +2036,59 @@ Bare interactive `aw` may start with no configured model. On a TTY, when there i
 
 - Choose a [provider preset](../../crates/aw-providers/README.md#choose-a-provider),
   custom Chat Completions or Responses, Azure OpenAI, ChatGPT subscription or skip.
-- Give each connection a distinct name. For **Ollama local**, **llama.cpp local**
-  or **ZeroGravity local**, confirm the inference URL and optional key reference.
-  **Ollama Cloud** is a separate choice with `OLLAMA_API_KEY`.
-- Confirming the key step uses that connection's fresh cached catalog or
-  requests it. Choose a model or enter its ID manually. Azure takes a deployment
-  name without discovery. Saving sets the default and allows only the confirmed
-  model, not every discovered ID.
+- Name the connection. Confirm the URL for custom or local inference servers.
+  Ollama Cloud is a separate preset from Ollama local.
+- In the full build, paste a key in **API key** (masked), or press `Tab`
+  for an environment variable **name**. Presets with a populated variable
+  start in variable mode. Leave optional credentials blank for local servers.
+- Enter at the first-run key step can contact the selected catalog. Pick a
+  model or type its ID. Azure takes a deployment name without discovery.
+  Saving sets the default and allows only the confirmed model.
 
 Native Ollama and Ollama Cloud profiles default ordinary turns to `think=false` when `think` is omitted so reasoning-capable models return visible assistant content. `think=true` is an explicit opt-in only; provider-private `message.thinking` remains non-transcript continuation data and a thinking-only response with no visible content fails as a protocol error instead of settling a blank Chat turn.
 
 Ordinary profile editing always requires an explicit model and never sends a provider request merely to save configuration. ChatGPT subscription setup is different only after the user explicitly chooses it: aw persists a stable installation host ID, performs dynamic OAuth registration with PKCE/nonce on loopback, stores access/refresh/ID tokens only in SecretStore, retrieves that account's permitted model catalog, and saves the selected model through the same `ProfileUpdate` / `apply_profile_update` authority.
 
-Native `/settings` exposes the same provider editor through **Provider & model…**. Local single-user web Settings uses the same validated profile mutation/persistence authority and can initiate the same dedicated ChatGPT login flow. Raw secret values are never written to ordinary config; non-OAuth profiles persist only environment-variable names/references, while OAuth profile metadata contains only opaque connector/host references.
+### Manage connections
 
-Changing provider/model later from native Settings intentionally starts a fresh model context by dropping the current live Agent/Session handle and stale explicit account selector before the next prompt. Saved history is retained durably but is not silently sent to the newly selected endpoint.
+In Agent or Workspace, open `/connections`, search for it with `F1`, or select
+**Connections…** in `/settings`. In compat mode, switch to `/tui fullscreen` first.
+The list shows saved profiles, not every preset. Select one and press `Enter`
+for actions. `Esc` backs out.
+
+- **A · Add** searches presets and custom APIs. **E · Edit** changes the
+  endpoint, credential and model. Paste a replacement key or leave the
+  masked field blank to keep a saved key. `Ctrl+U` clears the draft.
+  `Tab` switches to an environment variable; leave its name empty to remove
+  authentication where optional. Changing servers clears the credential,
+  model settings and custom CA. Enter a model ID or use `Ctrl+R` to load
+  models. For Azure enter the deployment name. Saving makes no request.
+- **T · Test** requests a fresh catalog after confirmation. Success does not
+  prove inference access or billing status. **M · Discover models** refreshes
+  the catalog and lets you search and save a model. Neither sends a prompt.
+- **D · Make default** selects the startup profile. Neither this nor editing
+  changes a running Agent. **U · Use connection** starts a fresh context after
+  confirmation. Saved history stays on disk and is not sent to the new endpoint.
+- **R · Remove** deletes the saved profile and clears its default if set.
+  It removes a stored key locally, not at the provider. Switch away from a
+  bound Session first. Removing a preset override reveals
+  the original preset; it does not delete environment variables or history.
+
+**Key storage.** The full build writes an opaque `api_key_id` to config and
+uses the owner-only encrypted SecretStore under
+`$XDG_STATE_HOME/abird/aw/connections` (default `~/.local/state/abird/aw/connections`).
+This is personal configuration, independent of a Session’s `--state-dir` or
+memory-only history. Protect the directory: the master key lives alongside
+the encrypted items. Stored keys require HTTPS or loopback, and are bound to
+the connection name, API, address and CA path. Replacement retires the old
+generation; reselect the connection for a fresh context. Reduced builds use
+environment-variable names and never fall back from an inaccessible key.
+
+[Local web Connections](BROWSER-WORKSPACE.md#choose-a-provider) shares
+profile validation, default selection and removal. ChatGPT sign-in uses the dedicated OAuth flow. Tokens stay in
+SecretStore; config holds opaque connector and host references. For ChatGPT,
+`E` picks from saved models and `R` disconnects the account. AW reports if it
+cannot confirm remote revocation.
 
 The Chat Completions adapter remains separate. ChatGPT-subscription OAuth is **never** passed through that adapter: it uses the dedicated Responses adapter with `store:false`, provider-private reasoning hidden from UI/journal, and same-provider opaque encrypted continuation only where needed inside an active tool loop.
 
