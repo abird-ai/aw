@@ -20,12 +20,16 @@ to work alongside UX or leave this implementation to a separate agent.
   distinct. See the [executed checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   before extending [native](WORKSPACE.md#native-surfaces) or
   [browser](BROWSER-WORKSPACE.md#workspace-navigation) behavior.
-- **Next.** Review native no-colour presentation and unresolved owner gates.
-  The browser restart fixture distinguishes a saved write from a file
-  observation, even with the same name and bytes. It checks Changed →
-  Changes → Back with real touch input at 390 px. Native Activity links
-  recorded tools to existing transcript headings. Fixture results are
-  not owner acceptance.
+- **Verified local workflows.** Rebuilt `target/debug/aw`. Native Git shows
+  short refs; Activity opens a recorded tool and returns to the selected row.
+  Browser restart distinguishes a saved write from current file evidence,
+  even with identical bytes. Changed → Changes → Back retained focus at
+  390 px. Native PTY and narrow no-colour checks passed.
+- **Next.** Get [owner review](../plans/session-workspace-ux/TODO.md#owner-review)
+  of the supported workflows and resolve remaining authority boundaries.
+  No new grant or inferred file access. Keep the provider plan next in
+  queue, not in parallel. The combined checkpoint through `dda3aa10`
+  was pushed by request. Later UX commits are local only.
 - **Before switching back**, reconcile the [UX gates](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   against actual results, including native PTY, rendered browser, responsive
   layouts and owner review. Keep unqualified effects disabled. If a required

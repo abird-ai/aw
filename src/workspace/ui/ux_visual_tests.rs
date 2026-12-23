@@ -502,6 +502,10 @@ mod ux_v15_native {
                     if matches!(scene, "file" | "split") {
                         assert!(painted.contains("fn main()"));
                     }
+                    if scene == "sessions-tree" {
+                        assert!(painted.contains("boundaries can fork."));
+                        assert!(painted.contains("never runs recorded tools."));
+                    }
                     if scene == "stale-terminal" {
                         assert!(painted.contains("Terminal not live in this owner"));
                     }

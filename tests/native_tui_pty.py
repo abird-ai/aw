@@ -70,7 +70,14 @@ class NativeTerminal(unittest.TestCase):
         self.assertNotIn(b"\x1b[3J", self.output)
 
     def test_one_screen_across_workspace_resize_and_empty_exit(self):
-        self.launch()
+        self.check_screen_resize({}, "↑↓".encode())
+
+    def test_monochrome_screen_keeps_keyboard_hints_and_focus(self):
+        self.check_screen_resize({"NO_COLOR": "1"}, b"Up/Down")
+        self.assertNotRegex(bytes(self.output), rb"\x1b\[(?:\d+;)*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;\d+)*m")
+
+    def check_screen_resize(self, env, arrows):
+        self.launch(env=env)
         self.expect(b"Ask")
         self.expect(b"TUI:", b"/tui\r")
         self.expect(b"Sessions", b"/workspace\r")
@@ -81,7 +88,7 @@ class NativeTerminal(unittest.TestCase):
         self.child.send_signal(signal.SIGWINCH)
         self.expect(b"Sidebar")
         # Wait for the resized composer to paint before sending Enter.
-        self.expect("↑↓".encode(), b"/")
+        self.expect(arrows, b"/")
         self.expect(b"Ask", b"minimal\r")
         self.expect(LEAVE, b"/quit\r")
         self.finished(0)

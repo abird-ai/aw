@@ -457,7 +457,14 @@ impl Ui {
             Target::Conversation => return self.conversation_lines(width),
             Target::AgentView { .. } => return vec!["Read-only view; use its exact tab projection".into()],
             Target::ContextFlow=>if self.snapshot.context_output.is_empty(){"Use context-action {JSON} in the palette. Start with {\"op\":\"sources\"} or {\"op\":\"target\"}. Prepare/generate/preview/apply are separate. See .agents/docs/CONTEXT-FLOW-IMPLEMENTATION.md. No context action is inferred from navigation.".into()}else{self.snapshot.context_output.clone()},
-            Target::SessionTree=>if self.snapshot.tree.is_empty(){"No tree loaded. Use /tree or the command palette. Only safe completed boundaries can fork.\nThe session tree is not a Git tree; inspecting it never executes recorded tools.".into()}else{self.snapshot.tree.clone()},
+            Target::SessionTree if self.snapshot.tree.is_empty() => return wrap(
+                "No Session tree loaded. Use /tree to load it.\n\
+                 Only safe, completed boundaries can fork.\n\
+                 This is Session history, not Git.\n\
+                 Inspection never runs recorded tools.",
+                width.max(1),
+            ),
+            Target::SessionTree => self.snapshot.tree.clone(),
             Target::Activity=>return self.activity_rows(width).lines,
             Target::File{scope_id,path}=>format!("File: {} — read only; not model context\n\n{}",path,self.files.get(&FileKey::new(scope_id.clone(),path.clone())).map(String::as_str).unwrap_or("Loading explicit local file preview…")),
             Target::Help=>{

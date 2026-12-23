@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `919f227a` — Browser owner restart
+
+- Keep saved tool records separate from current file evidence and exercise
+  touch navigation back to the same Changed row.
+
 ### `f39bedf3` — Native Activity links
 
 - Open an exact recorded tool in Conversation. Keep the originating row
@@ -62,6 +67,19 @@ foreground snapshot is not a Job reader. Local file Activity needs the
 standalone owner, not a paired Agent browser. Review missing owner contracts
 before enabling any F action. Obtain visual and workflow acceptance on both
 surfaces before resuming the main queue.
+
+### Owner review
+
+- Walk the local journeys in `target/debug/aw` on a disposable project.
+  Native: `aw w` → Files → Git → Worktrees; inspect Activity on a saved
+  Session and return with Esc. Check 105×32, 80×24 and `NO_COLOR=1`.
+  Browser: explicit local Workspace owner → Files → Changed → Changes →
+  Back at wide and phone widths. Check inspection vs Resume and draft focus.
+- Confirm visual and workflow acceptance or list changes. This does not
+  authorize effects or close unqualified journeys. Decide whether to scope
+  the first acceptance to existing owner-backed operations. Live Job and
+  wait controls, Fleet fan-out and cross-host effects require their own
+  authority and verification. Do not infer those from working read paths.
 
 ### A · Open a directory without starting a conversation
 
@@ -274,6 +292,18 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
   Touch at 390 px opened Changes and returned focus to that same row.
   Confirmed unchanged replacement, index and provider count. This covers
   loss of owner-local observations, not durable history or process tracing.
+
+**Narrow and monochrome · after `919f227a`**
+
+- Fixed clipped empty Session tree instructions. Loaded tree rows retain
+  their original horizontal navigation. Formatting, full build, Workspace
+  tests (226 passed, one ignored) and native PTY (15) passed. The same
+  resize/return flow uses `Up/Down` in monochrome, with no colour escapes.
+- Ran `ux_v15_native_gallery_preserves_identity_and_resize_state` with
+  TTY stdout and `NO_COLOR=1` (150 frames). Sampled System-theme Activity,
+  Review, Agent, file, Session tree and overflow tabs at 80×24: default
+  foreground/background; both tree instructions visible. Redirected stdout
+  alone does not exercise the native terminal fallback.
 
 The full journeys below remain open. Reuse existing fixtures for combined
 changes, not a new test framework or a gate per helper. Record executed
