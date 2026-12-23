@@ -1,13 +1,12 @@
 # Current handoff — AW programmable harness
 
-## Resume here — finish the session workspace UX first
+## Resume here — provider contracts
 
 **[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
-The agent who was working on the main plans now takes over the UX. Pause
-independent provider, harness, Pi, release and shared-runtime work. Fix a
-shared blocker only as needed for the UX. This supersedes earlier instructions
-to work alongside UX or leave this implementation to a separate agent.
+The owner directed the roadmap to continue from the supported native and
+browser workflows through `af5ced43`. Start with [provider request coverage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+This is a sequencing decision, not final UX acceptance.
 
 - **Continue on `main`.** Work through meaningful batches. Update the owning
   TODO, verify and sign each phase. Report progress, then continue in order.
@@ -25,18 +24,13 @@ to work alongside UX or leave this implementation to a separate agent.
   Browser restart distinguishes a saved write from current file evidence,
   even with identical bytes. Changed → Changes → Back retained focus at
   390 px. Native PTY and narrow no-colour checks passed.
-- **Next.** Get [owner review](../plans/session-workspace-ux/TODO.md#owner-review)
-  of the supported workflows and resolve remaining authority boundaries.
-  No new grant or inferred file access. Keep the provider plan next in
-  queue, not in parallel. The combined checkpoint through `dda3aa10`
-  was pushed by request. Later UX commits are local only.
-- **Before switching back**, reconcile the [UX gates](../plans/session-workspace-ux/TODO.md#tests-and-verification)
-  against actual results, including native PTY, rendered browser, responsive
-  layouts and owner review. Keep unqualified effects disabled. If a required
-  gate needs access or a decision, finish unblocked UX work and ask the owner;
-  do not silently declare completion or resume unrelated plans.
+- **Open UX gates.** [Owner review](../plans/session-workspace-ux/TODO.md#owner-review),
+  [remaining checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
+  and missing owner contracts remain open. Keep live Job/wait, Fleet fan-out
+  and cross-host effects disabled. Only the combined checkpoint through
+  `dda3aa10` was pushed.
 
-## Main plans — resume only after UX acceptance
+## Main plans
 
 Resume from the [active queue](../plans/TODO.md) and each owning TODO.
 These checkpoints preserve context for [Codex / Pi work](../plans/harness-trial-foundations-2026-12-20/PARITY.md).

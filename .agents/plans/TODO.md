@@ -2,12 +2,8 @@
 
 ## Active
 
-**Finish the native and browser session workspace UX first.** The main-plans
-agent takes over this work. Resume the remaining plans in queue order after
-UX acceptance, not in parallel. Keep separately gated work open.
-
-- [~] P1 session-workspace-ux — @pvl — finish and verify the shared user journeys on both surfaces — [TODO](session-workspace-ux/TODO.md)
 - [~] P1 provider-contracts-2026-12-20 — @pvl — layered model policy and live request overrides, HTTP, metering and compaction; snapshot selection and extended operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
+- [!] P1 session-workspace-ux — @pvl — supported workflows checked; owner review, remaining journeys and owner contracts open — [TODO](session-workspace-ux/TODO.md)
 - [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1 local build ready; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)
 - [~] P1 release-readiness — @pvl — [details](release-readiness/TODO.md)

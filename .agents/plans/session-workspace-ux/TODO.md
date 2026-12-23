@@ -7,6 +7,10 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `af5ced43` — Native Session tree guidance
+
+- Keep guidance visible in narrow and monochrome terminals.
+
 ### `919f227a` — Browser owner restart
 
 - Keep saved tool records separate from current file evidence and exercise
@@ -56,7 +60,7 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Uncommitted
 
-**Active · UX first.** [Handoff](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
+**Roadmap resumed by request; acceptance open.** [Handoff](../../docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md).
 The checklist describes whole journeys. An open item can have working parts;
 check the live tree before implementing. Keep the product usable at each step.
 
@@ -66,7 +70,7 @@ end-to-end checks below. The browser
 foreground snapshot is not a Job reader. Local file Activity needs the
 standalone owner, not a paired Agent browser. Review missing owner contracts
 before enabling any F action. Obtain visual and workflow acceptance on both
-surfaces before resuming the main queue.
+surfaces before closing this plan.
 
 ### Owner review
 

@@ -1,18 +1,16 @@
-# AW — next-agent prompt · UX first
+# AW — next-agent prompt · provider contracts
 
 ```text
-In /home/pvl/spaces/abird/src/aw, pause your main-plan work and take over
-session-workspace-ux on existing main. Finish and verify native and browser
-UX first. Only after UX acceptance resume the remaining plans in queue order.
+Continue the main roadmap in /home/pvl/spaces/abird/src/aw on existing main.
 Read AGENTS.md, .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md,
 the opening of .agents/docs/CURRENT_HANDOFF.md and .agents/plans/TODO.md.
-Continue from .agents/plans/session-workspace-ux/TODO.md. Get owner review
-of both surfaces and reconcile the open UX gates. Preserve both agents’ work
-and target/aw-daily/aw. Verify, update handoff notes, sign a local commit
-and report briefly after each meaningful phase. Continue in roadmap order.
+Start with .agents/plans/provider-contracts-2026-12-20/{TODO,README}.md.
+Preserve both agents’ work and target/aw-daily/aw. Verify, update handoff
+notes, sign a local commit and report briefly after each meaningful phase.
+Continue in roadmap order. No push or deployment without explicit approval.
 ```
 
-## UX takeover
+## UX checkpoint
 
 1. Read [plan conventions](../plans/README.md), the [UX design](../plans/session-workspace-ux/README.md)
    and [Across machines](../plans/session-workspace-ux/MACHINES.md). Include
@@ -23,11 +21,11 @@ and report briefly after each meaningful phase. Continue in roadmap order.
    results, changing the Workspace **On** view and choosing where to run are
    different operations. Inspection must not move the writer, pins or PTY.
    Keep same-name targets, unavailable peers and exact draft return covered.
-3. Continue through the remaining [UX journeys and gates](../plans/session-workspace-ux/TODO.md#tests-and-verification).
-   Record results and gaps there. Get owner review. If blocked, finish other
-   authorized UX work and ask rather than skipping gates or changing plans.
+3. The owner directed work to continue after `af5ced43`. Keep [remaining UX
+   gates](../plans/session-workspace-ux/TODO.md#tests-and-verification) and
+   visual review open. Do not enable unqualified effects.
 
-## Working rules for both stages
+## Working rules
 
 - Check [native Workspace](WORKSPACE.md#native-surfaces), [browser navigation](BROWSER-WORKSPACE.md#workspace-navigation)
   and the affected owner protocols against live source. The [UX TODO](../plans/session-workspace-ux/TODO.md)
@@ -57,7 +55,7 @@ rearm the general loop. For long jobs use a terminal wake and 20-minute
 progress checks. Inspect actual output and exit status.
 ```
 
-## Parked main-plan context — after UX acceptance only
+## Main-plan context
 
 ```text
 Use .agents/plans/TODO.md for order. These notes preserve prior progress.
