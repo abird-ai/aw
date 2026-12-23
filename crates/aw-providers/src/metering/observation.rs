@@ -21,6 +21,11 @@ pub struct Breakdown {
     pub video_input: Option<u64>,
     /// Input parts counted at dispatch, independent of the provider's token counts.
     pub input_images: Option<u64>,
+    /// Local dispatch evidence, not provider counters or billable quantities.
+    #[serde(skip)]
+    pub sent_audio: bool,
+    #[serde(skip)]
+    pub sent_video: bool,
     pub image_tokens: Option<u64>,
     pub web_searches: Option<u64>,
 }

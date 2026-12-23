@@ -184,14 +184,12 @@ impl Meter {
             .rates
             .get(model)
             .and_then(|q| q.for_request(destination.as_deref()?, key));
+        let usage = Breakdown {
+            input_images: Some(0),
+            ..Default::default()
+        };
         #[cfg(feature = "prompt-image")]
-        let images = turn.map_or(0, |(_, options)| {
-            u64::from(options.image.is_some()) + options.parts.iter().filter(|part| {
-                matches!(part, aw_agent_core::PromptPart::Media(media) if media.mime_type().starts_with("image/"))
-            }).count() as u64
-        });
-        #[cfg(not(feature = "prompt-image"))]
-        let images = 0;
+        let usage = turn.map_or(usage, |(_, options)| Breakdown::for_prompt(options));
         let report = Attempt {
             id: AttemptId(NEXT.fetch_add(1, Ordering::Relaxed)),
             connection: self.connection.clone(),
@@ -205,10 +203,7 @@ impl Meter {
             outcome: Outcome::Unconfirmed,
             quote,
             observation: Observation {
-                usage: Breakdown {
-                    input_images: Some(images),
-                    ..Default::default()
-                },
+                usage,
                 router: adapter.dialect == Dialect::Openrouter,
                 ..Default::default()
             },
@@ -217,6 +212,26 @@ impl Meter {
             meter: self,
             report: Some(Box::new(report)),
         }
+    }
+}
+
+#[cfg(feature = "prompt-image")]
+impl Breakdown {
+    fn for_prompt(options: &TurnOptions) -> Self {
+        let mut usage = Self::default();
+        let mut images = u64::from(options.image.is_some());
+        for part in &options.parts {
+            if let aw_agent_core::PromptPart::Media(media) = part {
+                match media.mime_type().split_once('/') {
+                    Some(("image", _)) => images += 1,
+                    Some(("audio", _)) => usage.sent_audio = true,
+                    Some(("video", _)) => usage.sent_video = true,
+                    _ => {}
+                }
+            }
+        }
+        usage.input_images = Some(images);
+        usage
     }
 }
 

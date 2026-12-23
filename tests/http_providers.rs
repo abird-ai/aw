@@ -195,6 +195,68 @@ data: {trailer}
     second.record_charge(second.id, charge).unwrap();
 }
 
+#[cfg(feature = "prompt-media")]
+#[tokio::test]
+async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
+    use aw::{
+        catalog::{RateUnit::*, ReportedRate, ReportedTariff},
+        metering::{Gap, Meter},
+    };
+    use aw_agent_core::{Agent, AgentOptions, PromptMedia, PromptPart, TurnOptions};
+    use std::sync::Arc;
+
+    let event = serde_json::json!({
+        "candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}
+    });
+    let (base, request) = fixture(
+        200,
+        "text/event-stream",
+        format!("data: {event}\n\n").into_bytes(),
+    )
+    .await;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let http = HttpProvider::new_with_credential(
+        config::Profile::for_endpoint(config::ProviderKind::Gemini, base),
+        zeroize::Zeroizing::new("fixture".into()),
+        Duration::from_secs(3),
+    )?
+    .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture")).build()?;
+    let video = include_bytes!("../examples/sdk-client/fixtures/pixel.webm");
+    let options = TurnOptions {
+        parts: vec![PromptPart::Media(
+            PromptMedia::from_bytes(video.to_vec()).unwrap(),
+        )],
+        ..Default::default()
+    };
+    let turn = agent
+        .prompt_with_options("Describe", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    let (_, body) = request.await.unwrap();
+    assert_eq!(
+        body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+        "video/webm"
+    );
+    let usage = rx.try_recv().unwrap().observation.usage;
+    assert_eq!(usage.totals.input_tokens, Some(7));
+    assert_eq!(usage.video_input, None);
+
+    let mut tariff = ReportedTariff::default();
+    for unit in [InputToken, OutputToken] {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    let estimate = tariff.estimate(&usage, None);
+    assert_eq!(estimate.total_pico_usd(), None);
+    assert!(estimate.gaps.contains(&Gap::MissingDetail(VideoInputToken)));
+    assert!(!estimate.lines.contains_key(&InputToken));
+    assert_eq!(estimate.subtotal_pico_usd, Some(2_000_000));
+    Ok(())
+}
+
 #[tokio::test]
 async fn openai_stream_and_request_shape() {
     let (base, request) = fixture(200, "text/event-stream", sse("héllo 🐦")).await;

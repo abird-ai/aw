@@ -260,6 +260,10 @@ user's settings elsewhere.
   Anthropic's separate cache counters join ordinary input; Gemini thoughts
   join candidate output. Chat and Responses details already sit inside
   totals. Cache write lifetimes sit inside writes. Never add them again.
+- If a dispatched audio or video part lacks an input token count, a
+  text-only rate card cannot price the ordinary remainder. Check
+  `MissingDetail` and any ambiguous cache overlap. An explicit zero
+  differs from a missing count; other priced lines are not a total.
 - [Estimator](src/metering/estimate.rs): disjoint lines, checked trillionths
   of USD, round the sum once for microUSD display. Price requests, tokens,
   input images and searches only with compatible evidence. Inspect gaps:

@@ -48,6 +48,42 @@ fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
 }
 
 #[test]
+fn omitted_audio_detail_differs_from_zero_on_a_text_card() {
+    let mut tariff = ReportedTariff::default();
+    for unit in [InputToken, OutputToken] {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    let mut usage = Breakdown::from_disjoint_tokens(10, 2, 0, 0, 0, 0).unwrap();
+    usage.sent_audio = true;
+    usage.audio_input = None;
+    let partial = tariff.estimate(&usage, None);
+    assert!(partial.gaps.contains(&Gap::MissingDetail(AudioInputToken)));
+    assert_eq!(partial.subtotal_pico_usd, Some(2_000_000));
+
+    // Subtracting all cached tokens does not prove that no audio was cached.
+    let mut cached = usage.clone();
+    cached.cache_read = Some(10);
+    tariff
+        .per_unit
+        .insert(CacheReadToken, ReportedRate::Usd("0".into()));
+    let unknown = tariff.estimate(&cached, None);
+    assert!(unknown.gaps.contains(&Gap::AmbiguousOverlap));
+    assert_eq!(unknown.total_pico_usd(), None);
+
+    usage.audio_input = Some(0);
+    assert_eq!(
+        tariff.estimate(&usage, None).estimated_micro_usd(),
+        Some(12)
+    );
+    usage.audio_input = Some(3);
+    let partial = tariff.estimate(&usage, None);
+    assert!(partial.gaps.contains(&Gap::MissingRate(AudioInputToken)));
+    assert_eq!(partial.lines[&InputToken].quantity, 7);
+}
+
+#[test]
 fn contradictory_totals_do_not_discard_the_independent_charge() {
     let raw = r#"{"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":5,
         "cost":9999.000000000001,"is_byok":true,

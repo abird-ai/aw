@@ -372,9 +372,12 @@ impl Breakdown {
                     }
                 }
                 units.insert(unit, n);
-            } else if rates.contains_key(&unit) && *total != Some(0) {
-                // Without the subset we don't know how many ordinary
-                // tokens remain. Keep only independently priced lines.
+            } else if (*total != Some(0) && rates.contains_key(&unit))
+                || (unit == AudioInputToken && self.sent_audio)
+                || (unit == VideoInputToken && self.sent_video)
+            {
+                // A sent modality needs a count even on a text-only card.
+                // Without the subset we cannot price the ordinary remainder.
                 *total = None;
                 gaps.insert(Gap::MissingDetail(unit));
             }
@@ -431,8 +434,9 @@ impl Breakdown {
         }
         // Modality and cache counters may overlap. Do not price both sets
         // without knowing their intersection.
-        let visual = self.video_input.unwrap_or(0) > 0 || self.image_tokens.unwrap_or(0) > 0;
-        let audio = self.audio_input.unwrap_or(0) > 0;
+        let visual = self.video_input.map_or(self.sent_video, |n| n > 0)
+            || self.image_tokens.unwrap_or(0) > 0;
+        let audio = self.audio_input.map_or(self.sent_audio, |n| n > 0);
         if (self.cache_read.unwrap_or(0) > 0 && (visual || (audio && self.cached_audio.is_none())))
             || (self.cache_write.unwrap_or(0) > 0 && (audio || visual))
         {

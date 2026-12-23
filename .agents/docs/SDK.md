@@ -1694,7 +1694,9 @@ for attempt in reports.try_iter() {
   check `estimate.gaps` before using a subtotal. `total_pico_usd()` returns
   only complete estimates. OpenRouter credits require explicit
   `CreditPolicy::AtUsdParity` for a nominal comparison. Never add a
-  reported charge to an estimate of the same work.
+  reported charge to an estimate of the same work. Local dispatch markers
+  `sent_audio` and `sent_video` keep missing token details from being
+  treated as ordinary text. These markers are not serialized or billable.
 - A host with independent evidence can call
   `attempt.record_charge(original_id, charge)?` on the retained report.
   A conflicting amount or wrong attempt fails. IDs are process-local.

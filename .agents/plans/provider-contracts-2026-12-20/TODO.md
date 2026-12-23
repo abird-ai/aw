@@ -54,7 +54,8 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Executor-local metering.** Opt-in HTTP reports, pinned scoped
   rates, disjoint usage, conditional tariffs and independent reported
   charges. Handle lost streams, retries and matching late charges in
-  process. CLI estimates use explicit quantities, not stored Turns.
+  process. Missing audio and video counts preclude a full text-only
+  estimate. CLI estimates use explicit quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
   Text and native tool rounds, accepted Turn confirmation and explicit
@@ -65,9 +66,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   supported private methods. No remote RPC or persisted override.
 - [x] **[Admitted snapshot](../../docs/SDK.md#require-a-model-snapshot).**
   SDK (`eba81687`) and [full CLI](../../docs/CLI.md#model-policy-and-discovery-scopes)
-  can require the fresh discovery row for one memory-only Turn. Intersect
-  constraints, revalidate the exact local contract, expiry and dispatch
-  credential. No cache reads in the Agent loop or changes to grants.
+  (`d2d5ceca`) can require a fresh discovery row for one memory-only Turn.
+  Intersect constraints, revalidate the exact local contract, expiry and
+  dispatch credential. No cache reads in the Agent loop or changes to grants.
 
 ## Remaining work
 
@@ -152,6 +153,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Missing media detail: reproduced a false 9 microUSD total for a
+  loopback Gemini video with only 7 input and 2 output tokens reported.
+  After the fix: no total, 2 microUSD output subtotal. Also checked omitted
+  vs zero audio tokens, unpriced audio and unknown cache overlap. Repeated
+  isolated provider media library (112/112) and CLI HTTP tests (20/20),
+  strict Clippy, feature cuts (same two warnings), full build and the CLI
+  snapshot/media fixture above.
 - [x] `cargo test -p aw-providers --features prompt-media --lib` 103/103.
   Includes cache lifetime and overlap, missing subsets excluded from
   subtotals, exact decimal charges, conditional windows, stale rates,
