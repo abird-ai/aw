@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `2e784f12` — Cold Git and concurrent review
+
+- Reopen a missing local preview through its original reader. Cover dirty
+  subdirectories, linked worktree comparison, rename, replacement and deletion.
+
 ### `662259db` — Native and browser Session workspace
 
 - [Native](../../docs/WORKSPACE.md#native-surfaces): browse-first `aw w`,
@@ -209,7 +214,7 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
 - Native `aw w` in a dirty subdirectory: Files stayed inside it. Git showed
   the index-to-working-tree diff and worktree list. No Session database,
   checkout or index change. A longer branch name clipped after the ref
-  prefix at 105×32; address native labels next.
+  prefix at 105×32; see the narrow Git checks below.
 - Standalone Chrome: Git denied implicit access above the directory.
   With the checkout root explicitly selected, a linked worktree comparison
   left Files and **Start here** on the launch root. Rename withdrew the
@@ -221,6 +226,19 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
   rebuilds, native PTY (14) and the Chrome approval command above.
   Still open: native attribution, batches and lost history, unrelated
   temporary files, follow-the-cause and owner review on both surfaces.
+
+**Narrow native Git · after `2e784f12`**
+
+- In Worktrees and Branches, display short local names and distinguish
+  remote-tracking refs with `remote:`. Full refs and original inventory
+  items still drive filtering and selection.
+- `cargo fmt --all -- --check`, full CLI rebuild, isolated `aw-cli --bin aw`
+  Workspace tests (226 passed, one ignored) and native PTY (14) passed.
+  Verified the same `ui/preview` checkout at 105×32 and 80×24 and its
+  Branches row. Unit coverage distinguishes equal local and tracking names.
+- `examples/sdk-client/test_remote_workspace.py --aw "$AW_BIN" --native`
+  passed real branch comparison, worktree selection and retained Review,
+  peer replacement and revocation with the original local shell and draft.
 
 The full journeys below remain open. Reuse existing fixtures for combined
 changes, not a new test framework or a gate per helper. Record executed

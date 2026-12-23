@@ -137,13 +137,12 @@ impl Inventory {
             }
         } else {
             for item in &self.items {
-                let label = format!(
-                    "{} {} {}",
+                if let Some(label) = super::ref_label(
                     item.status.as_deref().unwrap_or(""),
-                    item.label,
-                    item.path.as_deref().unwrap_or("")
-                );
-                if label.to_lowercase().contains(&query) {
+                    &item.label,
+                    item.path.as_deref().unwrap_or(""),
+                    &query,
+                ) {
                     rows.push(Row {
                         label: aw_workspace::editor::display(&label),
                         item: item_row(item),

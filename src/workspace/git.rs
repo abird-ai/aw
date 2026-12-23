@@ -94,6 +94,37 @@ struct ChangeRow {
     item: Item,
 }
 
+// Show the useful part first in a sidebar. The original ref remains searchable
+// and only the inventory item (never this label) selects a comparison.
+fn ref_label(
+    status: &str,
+    reference: &str,
+    detail: impl fmt::Display,
+    query: &str,
+) -> Option<String> {
+    let marker = match status {
+        "current" => "*",
+        "existing" | "compare" => " ",
+        other => other,
+    };
+    let (prefix, name) = if let Some(name) = reference.strip_prefix("refs/remotes/") {
+        // ':' cannot occur in a local branch name.
+        ("remote:", name)
+    } else {
+        (
+            "",
+            reference.strip_prefix("refs/heads/").unwrap_or(reference),
+        )
+    };
+    let label = format!("{marker} {prefix}{name} {detail}");
+    (query.is_empty()
+        || label.to_lowercase().contains(query)
+        || format!("{status} {reference} {detail}")
+            .to_lowercase()
+            .contains(query))
+    .then_some(label)
+}
+
 impl Nav {
     fn change_rows<T>(
         &self,
@@ -267,23 +298,18 @@ impl Nav {
             Mode::Worktrees => {
                 for worktree in &self.worktrees {
                     let root = aw_git::escape_bytes(worktree.path.as_os_str().as_encoded_bytes());
-                    let label = format!(
-                        "{} {} {}{}{}",
-                        if self
-                            .repo
-                            .as_ref()
-                            .is_some_and(|r| r.root() == worktree.path.as_path())
-                        {
-                            "*"
-                        } else {
-                            " "
-                        },
+                    let current = self
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| r.root() == worktree.path.as_path());
+                    let locked = if worktree.locked { " [locked]" } else { "" };
+                    let prunable = if worktree.prunable { " [prunable]" } else { "" };
+                    if let Some(label) = ref_label(
+                        if current { "*" } else { " " },
                         worktree.branch.as_deref().unwrap_or("(detached/bare)"),
-                        root,
-                        if worktree.locked { " [locked]" } else { "" },
-                        if worktree.prunable { " [prunable]" } else { "" }
-                    );
-                    if label.to_lowercase().contains(&query) {
+                        format_args!("{root}{locked}{prunable}"),
+                        &query,
+                    ) {
                         out.push(Row {
                             label: aw_git::escape_bytes(label.as_bytes()),
                             item: Item::Worktree(worktree.clone()),
@@ -293,13 +319,12 @@ impl Nav {
             }
             Mode::Branches => {
                 for branch in &self.branches {
-                    let label = format!(
-                        "{} {}  {}",
+                    if let Some(label) = ref_label(
                         if branch.current { "*" } else { " " },
-                        branch.reference,
-                        branch.object.get(..12).unwrap_or(&branch.object)
-                    );
-                    if label.to_lowercase().contains(&query) {
+                        &branch.reference,
+                        branch.object.get(..12).unwrap_or(&branch.object),
+                        &query,
+                    ) {
                         out.push(Row {
                             label: aw_git::escape_bytes(label.as_bytes()),
                             item: Item::Branch(branch.clone()),
@@ -1680,6 +1705,36 @@ mod tests {
         };
         assert!(n.rows().iter().any(|r| matches!(r.item, Item::Folder(_))));
         assert_eq!(n.rows().len(), 3);
+    }
+    #[test]
+    fn short_labels_distinguish_local_and_tracking_refs_without_changing_selection() {
+        let mut nav = Nav {
+            mode: Mode::Branches,
+            branches: ["refs/heads/origin/main", "refs/remotes/origin/main"]
+                .map(|reference| Branch {
+                    reference: reference.into(),
+                    object: "abcd".into(),
+                    current: false,
+                })
+                .to_vec(),
+            ..Nav::default()
+        };
+        let rows = nav.rows();
+        assert!(rows[0].label.trim_start().starts_with("origin/main "));
+        assert!(rows[1]
+            .label
+            .trim_start()
+            .starts_with("remote:origin/main "));
+        for (query, index) in [
+            ("refs/heads/", 0),
+            ("remote:origin", 1),
+            ("refs/remotes/", 1),
+        ] {
+            nav.filter = query.into();
+            let matching = nav.rows();
+            assert_eq!(matching.len(), 1);
+            assert_eq!(matching[0].item, Item::Branch(nav.branches[index].clone()));
+        }
     }
     #[test]
     fn modes_are_exclusive() {

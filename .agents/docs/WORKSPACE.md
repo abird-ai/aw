@@ -323,6 +323,10 @@ and actual Windows execution are separate verification gates.
 
 ## Scoped Git repositories
 
+In Worktrees and Branches, `*` marks the selected checkout or current
+branch. Local branches show their short names; `remote:` marks remote-tracking
+refs, not a change of machine. Filter by the short name or full Git ref.
+
 Choose **Open Git repository…** (`git-open PATH`) to add a Git navigator and
 its document group. Preview stays with the originating container and preserves
 Explorer focus even if another pane becomes focused while Git is working.

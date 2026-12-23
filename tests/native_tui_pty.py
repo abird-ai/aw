@@ -269,7 +269,7 @@ class NativeTerminal(unittest.TestCase):
         path.write_text("IndexOnly\n")
         (repo / "sibling.txt").write_text("OutsideFilesRoot\n")
         env = {"AW_GIT": shutil.which("git"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
-        for args in (("init", "-qb", "cold"), ("add", "src/one.txt", "sibling.txt"),
+        for args in (("init", "-qb", "ui/preview"), ("add", "src/one.txt", "sibling.txt"),
                      ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")):
             subprocess.run([env["AW_GIT"], *args], env={**env, "HOME": project.name}, cwd=repo, check=True)
         path.write_text("WorkingCopy\n")
@@ -282,7 +282,11 @@ class NativeTerminal(unittest.TestCase):
         self.assertNotIn(b"sibling.txt", self.output)
         self.expect(b"src/one.txt", b"\x1bOP>git changes\r")
         self.expect(b"IndexOnly", b"\x1b[B\r")
-        self.expect(b"refs/heads/cold", b"\x1bOP>git worktrees\r")
+        self.expect(b"* ui/preview", b"\x1bOP>git worktrees\r")
+        termios.tcsetwinsize(self.slave, (24, 80))
+        self.child.send_signal(signal.SIGWINCH)
+        self.expect(b"* ui/preview")
+        self.expect(b"* ui/preview", b"\x1bOP>git branches\r")
         self.expect(LEAVE, b"\x1bOP/quit\r")
         self.finished(0)
         self.assertNotIn(b"OutsideFilesRoot", self.output)
