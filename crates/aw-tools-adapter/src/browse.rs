@@ -56,6 +56,15 @@ impl WorkspaceFiles {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn root_identity(&self) -> Result<(u64, u64)> {
+        crate::platform_fs(self.root.watch_root_identity())
+    }
+
+    pub fn public_path(&self, path: &str) -> bool {
+        path.is_empty() || matches!(self.root.is_private_path(path), Ok(false))
+    }
+
     pub fn read(&self, path: &str) -> Result<String> {
         crate::platform_fs(aw_platform::scoped_fs::validate_path(path))?;
         let _guard = crate::platform_fs(self.root.lock())?;

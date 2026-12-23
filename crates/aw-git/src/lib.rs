@@ -4,6 +4,7 @@
 mod parse;
 mod process;
 mod review;
+pub mod snapshot;
 #[cfg(feature = "source-driver")]
 pub mod source_driver;
 

@@ -257,6 +257,45 @@ async fn find_and_grep_have_orthogonal_discovery_and_content_modes() {
     assert!(text.content.contains("src/deep/code.rs:1:TEST"));
     assert!(text.truncated);
 }
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn direct_file_facts_follow_the_actual_target_and_exclude_failed_edits() {
+    use aw_tools::filesystem::direct::FileFact;
+    use sha2::{Digest, Sha256};
+    let dir = Tree::new();
+    fs::write(dir.path("original"), "one").unwrap();
+    std::os::unix::fs::symlink("original", dir.path("alias")).unwrap();
+    let root = dir.root();
+    let edit = native(root.clone(), FsTool::Edit);
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::native_filesystem::observe_files(
+        Arc::new(move |call, fact| tx.send((call.root_id, fact)).unwrap()),
+        async {
+            let args = json!({"path":"alias","edits":[["one","two"]]});
+            assert!(!call(&edit, args.clone()).await.is_error);
+            assert!(call(&edit, args).await.is_error);
+        },
+    )
+    .await;
+    let (
+        id,
+        FileFact::Published {
+            path,
+            before,
+            after,
+            ..
+        },
+    ) = rx.recv().unwrap()
+    else {
+        panic!("missing edit");
+    };
+    assert_eq!(id, root.watch_root_identity().unwrap());
+    assert_eq!(path, "original");
+    assert_eq!(before, Some(Sha256::digest(b"one").into()));
+    assert_eq!(after, <[u8; 32]>::from(Sha256::digest(b"two")));
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn exact_edit_and_codex_patch_share_atomic_backend() {
     let dir = Tree::new();

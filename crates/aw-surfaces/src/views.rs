@@ -14,7 +14,7 @@ struct ViewEnvelope<'a> {
 }
 
 impl SurfaceHost {
-    fn check_view_budget(&self, scope: &str, result: &Value) -> Result<()> {
+    pub(super) fn check_view_budget(&self, scope: &str, result: &Value) -> Result<()> {
         let envelope = ViewEnvelope {
             source_id: &self.source_id,
             scope_id: scope,
@@ -82,13 +82,7 @@ impl SurfaceHost {
         Ok(json!({"path":path,"text":text,"read_only":true,"context":context}))
     }
 
-    pub(super) fn view(
-        &self,
-        inner: &mut Inner,
-        source: &str,
-        scope: &str,
-        request: ViewRequest,
-    ) -> Result<Value> {
+    pub(super) fn check_scope(&self, inner: &Inner, source: &str, scope: &str) -> Result<()> {
         contract::id_check(source)?;
         contract::id_check(scope)?;
         if source != self.source_id {
@@ -98,6 +92,17 @@ impl SurfaceHost {
         if !inner.contexts.contains_key(scope) {
             return Err(Error::ScopeChanged("unknown view scope"));
         }
+        Ok(())
+    }
+
+    pub(super) fn view(
+        &self,
+        inner: &mut Inner,
+        source: &str,
+        scope: &str,
+        request: ViewRequest,
+    ) -> Result<Value> {
+        self.check_scope(inner, source, scope)?;
         let files = matches!(
             &request,
             ViewRequest::Files { .. } | ViewRequest::File { .. } | ViewRequest::FileSearch { .. }
@@ -257,6 +262,30 @@ impl SurfaceHost {
         Ok(result)
     }
 
+    pub(super) fn listed(
+        inner: &Inner,
+        scope: &str,
+        inventory_id: &str,
+        item_id: &str,
+    ) -> Result<Selected> {
+        contract::id_check(inventory_id)?;
+        contract::id_check(item_id)?;
+        let inventory = inner
+            .inventories
+            .get(inventory_id)
+            .ok_or(Error::Conflict("inventory expired; refresh the navigator"))?;
+        if inventory.scope != scope {
+            return Err(Error::Denied("inventory belongs to another scope"));
+        }
+        inventory
+            .targets
+            .get(item_id)
+            .cloned()
+            .ok_or(Error::Conflict(
+                "item unavailable in this inventory; refresh",
+            ))
+    }
+
     pub(super) fn git_open(
         &self,
         inner: &mut Inner,
@@ -267,22 +296,7 @@ impl SurfaceHost {
         contract::id_check(item_id)?;
         let scoped = scope.is_some();
         let (origin, selected) = if let (Some(scope), Some(id)) = (scope, inventory_id) {
-            contract::id_check(id)?;
-            let inventory = inner
-                .inventories
-                .get(id)
-                .ok_or(Error::Conflict("inventory expired; refresh the navigator"))?;
-            if inventory.scope != scope {
-                return Err(Error::Denied("inventory belongs to another scope"));
-            }
-            let selected = inventory
-                .targets
-                .get(item_id)
-                .cloned()
-                .ok_or(Error::Conflict(
-                    "item unavailable in this inventory; refresh",
-                ))?;
-            (inventory.scope.clone(), selected)
+            (scope.to_owned(), Self::listed(inner, scope, id, item_id)?)
         } else {
             inner
                 .inventories

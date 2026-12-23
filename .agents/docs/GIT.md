@@ -48,11 +48,15 @@ No mutate-all shortcut, per-hunk stage, checkout/commit/fetch/push, arbitrary br
 
 ## Comments and reviewed state
 
-The native UI keeps at most eight snapshots, each with at most32 comments of8192 bytes. A comment records snapshot ID, display row, old/new line references, quote and authored text. `comment ROW TEXT` uses the row numbers printed in the Diff view. `reviewed` is keyed by the content digest, not merely by file path. A changed patch obtains a new snapshot and is not automatically reviewed or re-anchored.
+The native UI keeps at most eight snapshots, each with at most 32 comments of 8192 bytes. A comment records snapshot ID, display row, old/new line references, quote and authored text. `comment ROW TEXT` uses the row numbers printed in the Diff view. `reviewed` is keyed by the content digest, not merely by file path. A changed patch obtains a new snapshot and is not automatically reviewed or re-anchored.
 
 `send-review` copies existing comments to the unsent conversation composer only if the repository root exactly matches the current agent tool root. It does not auto-submit, elevate the comment to system instructions, or switch agent credentials. Comments and markers are memory-only and can expire with the bounded review cache; they are not yet part of durable session review storage.
 
-The raw patch is capped at2 MiB; display rows cap at4096. Escaped/truncated display never changes bytes used for index application. Binary/combined conflict data has an explicit read-only or bounded presentation, not false source-line annotations.
+Hunk navigation uses the retained Review's typed rows, not text search or a
+new read. The browser marks only the open document's exact snapshot. A mark
+does not authorize a write or travel with a docking ticket.
+
+The raw patch is capped at 2 MiB; display rows cap at 4096. Escaped/truncated display never changes bytes used for index application. Binary/combined conflict data has an explicit read-only or bounded presentation, not false source-line annotations.
 
 ## Scoped native Git containers
 
@@ -68,11 +72,12 @@ container/group without coupling their resource roots. Selecting an existing
 verified worktree changes only that Git navigator's context; branch Enter is
 read-only comparison. Files and the current Agent retain their bindings.
 
-An explicit terminal launch uses the focused Git navigator or exact Diff
-repository, otherwise the original human launch context. An unavailable focused
-Git/Diff context refuses launch; it never borrows another container's root.
-The background launch job revalidates the captured Git binding before starting
-the shell. Existing terminals retain their own bindings.
+New terminals default to the Session directory. With **Terminal directory →
+Selected Git**, a host shell uses the focused local Git navigator or exact
+Diff repository. The launch worker revalidates that binding; an unavailable
+selection cannot borrow another container's root. Sandboxes keep their own
+workspace. Remote views never start a local shell. Existing terminals retain
+their own bindings. [Launch policy](TERMINALS.md#ownership-and-explicit-launch)
 
 Opaque context IDs and bounded saved labels are requests, never root grants.
 Host retains opened contexts across Agent/Workspace presentation switches;
@@ -120,6 +125,44 @@ or audit the adapter.
 ## Phase 6 web integration
 
 The browser adapter exposes the bounded read-only portions of this service through registered context and inventory handles. Worktrees/Branches/Changes remain exclusive views; List/Tree is a browser projection of the same grouped rows. Web open/review/feedback does not checkout, mutate the index or initiate network Git operations. Native index commands remain available only in their original explicitly serialized path. See [browser workspace](BROWSER-WORKSPACE.md) and [surface SDK](SURFACES.md).
+
+`Repository::snapshot` checks a listed branch against its observed tip or
+resolves HEAD once. `Snapshot::at_commit` requires a complete commit ID
+reachable from that tip. `recent` lists up to 40 subjects; `latest` creates
+a separate snapshot. `branch_history(page)` and `file_history(path, page)`
+start from the pinned commit, not today's ref. Each zero-based page returns
+up to 40 Git log records plus a continuation flag from one lookahead.
+Branch history includes merges, their ancestry and empty commits.
+`search_commits(query, page)` filters before paging: literal message lines
+(Git case folding under the C locale), plus ID prefixes of 7+ hex digits.
+Check up to eight object candidates against the pin; request a longer prefix
+on overflow. ID-only hits precede message hits without duplicates.
+File history does not follow renames; exclude descendants of former
+directories after paging. Dates are committer dates.
+
+`file_diff(path, commit)` requires a commit reachable from the pin. The raw
+commit header supplies the first parent, checked for local reachability.
+A shallow boundary is not a root. Compare exact regular files, including
+their executable bit; no file at that path is distinct from empty text.
+`commit_overview(commit, page)` lists this same delta recursively in pages
+of 100 paths. Reuse the verified raw commit for its author, committer,
+recorded times and full UTF-8 message (512 KiB maximum). No mailmap or
+notes. Missing or unsupported fields do not block the changed paths.
+Each read scans bounded raw tree metadata (4 MiB Git output limit);
+no blob reads, rename detection or working-copy comparison.
+`target.changes_from(&base, page)` and `target.file_diff_from(&base, path)`
+compare two pins from one retained Repository. Compare trees directly in
+base → target order, even across divergent branches; no merge-base diff.
+Reads use literal tree paths and raw Git objects without replacement refs
+or worktree conversion. `directory` lists at most 1,024
+immediate children; `text` accepts regular UTF-8 blobs up to 1 MiB without
+NUL. Symlinks and gitlinks are listed, never followed.
+
+`search_files(query, page)` scans regular paths in Git tree order, 40
+matches per page. Lowercase both UTF-8 strings for literal substring
+matching. Read only raw tree metadata (`ls-tree -r -z`, 4 MiB wire limit);
+no pathspec, blob, index or working copy. No refs are created to keep
+objects alive; a pruned commit can become unavailable.
 
 
 ## Phase 42 managed subagent worktrees

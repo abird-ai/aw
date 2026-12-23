@@ -153,6 +153,18 @@ pub fn edit_text<B: SecuredFilesystem>(
     max_write: usize,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Primary, Error<B::Error>> {
+    edit_text_observed(backend, path, edits, max_read, max_write, cancel, |_, _| {})
+}
+
+pub(super) fn edit_text_observed<B: SecuredFilesystem>(
+    backend: &B,
+    path: &str,
+    edits: &[Replacement<'_>],
+    max_read: usize,
+    max_write: usize,
+    cancel: &dyn Fn() -> bool,
+    committed: impl FnOnce(&[u8], &[u8]),
+) -> Result<Primary, Error<B::Error>> {
     admitted(path)?;
     if cancel() {
         return Err(Error::Cancelled);
@@ -174,6 +186,7 @@ pub fn edit_text<B: SecuredFilesystem>(
     let source = crate::text::text_bytes(&original).ok_or(Error::InvalidText)?;
     let replacement = exact_edit::apply(source, edits, max_write).map_err(Error::Edit)?;
     if replacement.as_bytes() == original {
+        committed(&original, &original);
         return Ok(Primary::Unchanged);
     }
     if cancel() {
@@ -186,6 +199,7 @@ pub fn edit_text<B: SecuredFilesystem>(
         return Err(Error::Cancelled);
     }
     publish(backend, staged)?;
+    committed(&original, replacement.as_bytes());
     Ok(Primary::Ok)
 }
 

@@ -14,6 +14,45 @@ use serde_json::Value;
 
 pub(crate) mod ambient;
 
+/// Identity only: the observer never receives an execution capability.
+pub struct FileCall {
+    pub actor: aw_agent_core::PrincipalId,
+    pub scope: Option<aw_agent_core::InvocationScope>,
+    pub turn_id: u64,
+    pub call_id: String,
+    pub root_id: (u64, u64),
+}
+
+type Observer = std::sync::Arc<dyn Fn(FileCall, direct::FileFact) + Send + Sync>;
+
+#[cfg(target_os = "linux")]
+tokio::task_local! {
+    static OBSERVER: Observer;
+}
+
+/// Opt in for one host drive. No observations from declarations, routed
+/// requests, or tasks outside this drive. Not a durable execution receipt.
+#[cfg(target_os = "linux")]
+pub async fn observe_files<F: std::future::Future>(observer: Observer, drive: F) -> F::Output {
+    OBSERVER.scope(observer, drive).await
+}
+
+#[cfg(target_os = "linux")]
+fn observation(ctx: &ToolContext, root: &ambient::AmbientRoot) -> Option<(Observer, FileCall)> {
+    let sink = OBSERVER.try_with(Clone::clone).ok()?;
+    if ctx.source != aw_agent_core::ToolSource::trusted_host() || ctx.execution_site != "local" {
+        return None;
+    }
+    let call = FileCall {
+        actor: ctx.actor.clone(),
+        scope: ctx.scope.clone(),
+        turn_id: ctx.turn_id,
+        call_id: ctx.call_id.clone(),
+        root_id: root.as_ref().watch_root_identity().ok()?,
+    };
+    Some((sink, call))
+}
+
 /// Transport-neutral canonical DL-150 schemas come from aw-tools;
 /// AW maps their access requirement into the original Agent effect type.
 fn core_spec(tool: Tool, limits: LocalToolLimits) -> ToolSpec {
@@ -226,14 +265,32 @@ impl FilesystemTool {
                 "native tool requires its installed host route",
             ))?;
             let prepared = PreparedNativeRequest::new(self.tool, arguments, self.limits, &ctx)?;
-            root.worker(&ctx)?
+            #[cfg(target_os = "linux")]
+            let observer = observation(&ctx, root);
+            #[cfg(not(target_os = "linux"))]
+            let observer: Option<(Observer, FileCall)> = None;
+            let observe = observer.is_some();
+            let (output, fact) = root
+                .worker(&ctx)?
                 .run_blocking(ctx, move |root, cancelled| {
-                    prepared.execute_with_base(root.as_ref(), reviewed, cancelled)
+                    let mut fact = None;
+                    let output = prepared.execute_with_base(
+                        root.as_ref(),
+                        reviewed,
+                        cancelled,
+                        observe.then_some(&mut fact),
+                    )?;
+                    Ok((output, fact))
                 })
                 .await
                 .map_err(|_| {
                     Error::Protocol("canonical filesystem worker failed; inspect workspace")
-                })?
+                })??;
+            if let (Some((sink, call)), Some(fact)) = (observer, fact.filter(|_| !output.is_error))
+            {
+                sink(call, fact);
+            }
+            Ok(output)
         })
     }
 }
@@ -355,7 +412,7 @@ impl PreparedNativeRequest {
     where
         B: SecuredFilesystem<Error = ScopedError> + ExplicitPathBackend,
     {
-        self.execute_with_base(backend, None, cancelled)
+        self.execute_with_base(backend, None, cancelled, None)
     }
 
     fn execute_with_base<B>(
@@ -363,17 +420,19 @@ impl PreparedNativeRequest {
         backend: &B,
         reviewed: Option<(u64, [u8; 32])>,
         cancelled: &dyn Fn() -> bool,
+        observed: Option<&mut Option<direct::FileFact>>,
     ) -> Result<ToolOutput>
     where
         B: SecuredFilesystem<Error = ScopedError> + ExplicitPathBackend,
     {
         let mutating = self.request.tool().action() != Action::Read;
-        let result = direct::execute_with_write_base(
+        let result = direct::execute_observed(
             backend,
             self.request,
             self.limits,
             reviewed,
             cancelled,
+            observed,
         );
         let projected = match result {
             Ok(output) => direct_output(output, self.limits.result_bytes),

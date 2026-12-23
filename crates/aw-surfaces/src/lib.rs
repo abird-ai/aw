@@ -4,6 +4,8 @@
 mod contract;
 mod lease;
 mod screen;
+mod snapshots;
+pub use snapshots::{GitSnapshotQuery, GitSnapshotRead, SnapshotRevision};
 mod views;
 use aw_git::{Branch, Change, Repository, Review, Worktree};
 use aw_terminal::{Status, Terminal};
@@ -152,6 +154,7 @@ struct Inner {
     repos: BTreeMap<String, Repository>,
     inventories: BTreeMap<String, Inventory>,
     inventory_order: VecDeque<String>,
+    snapshots: VecDeque<snapshots::Held>,
     reviews: BTreeMap<(String, String), HeldReview>,
     review_order: VecDeque<(String, String)>,
     terminals: BTreeMap<String, Arc<Terminal>>,
@@ -169,6 +172,15 @@ pub struct SurfaceHost {
     root_identity: aw_platform::DirectoryIdentity,
     inner: Mutex<Inner>,
 }
+pub const MAX_OBSERVED_PATHS: usize = 128;
+
+#[derive(Default)]
+pub struct FileInspection {
+    pub paths: BTreeMap<String, Option<[u8; 32]>>,
+    pub git: Option<Vec<Change>>,
+    pub incomplete: bool,
+}
+
 fn fresh(prefix: &str) -> Result<String> {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).map_err(|_| Error::Unavailable("OS randomness"))?;
@@ -237,6 +249,7 @@ impl SurfaceHost {
                 repos: BTreeMap::new(),
                 inventories: BTreeMap::new(),
                 inventory_order: VecDeque::new(),
+                snapshots: VecDeque::new(),
                 reviews: BTreeMap::new(),
                 review_order: VecDeque::new(),
                 terminals: BTreeMap::new(),
@@ -267,9 +280,94 @@ impl SurfaceHost {
             terminal_lease_seconds: lease::TTL.as_secs(),
         }
     }
+    #[cfg(target_os = "linux")]
+    pub fn file_root_identity(&self) -> Option<(u64, u64)> {
+        self.files.root_identity().ok()
+    }
+
+    /// Independent of retained Git inventories. Only host-observed mutations
+    /// need content verification; directory and Git metadata never imply reads.
+    pub fn inspect_files_if<'a>(
+        &self,
+        actor: &str,
+        paths: impl Iterator<Item = (&'a str, bool)>,
+        changes: bool,
+        authorize: impl Fn() -> bool,
+    ) -> Result<FileInspection> {
+        let mut inner = self.inner.lock().map_err(|_| Error::SourceChanged)?;
+        if inner.closed || actor != self.options.actor || !authorize() {
+            return Err(Error::SourceChanged);
+        }
+        self.validate_root()?;
+        let mut result = FileInspection::default();
+        let mut budget = 32;
+        for (path, verify) in paths.take(MAX_OBSERVED_PATHS) {
+            if !self.files.public_path(path) {
+                result.incomplete = true;
+                continue;
+            }
+            let version = if changes && verify && budget > 0 && authorize() {
+                budget -= 1;
+                self.files
+                    .read(path)
+                    .ok()
+                    .map(|text| Sha256::digest(text.as_bytes()).into())
+            } else {
+                None
+            };
+            result.paths.insert(path.to_owned(), version);
+        }
+        if changes && authorize() {
+            if let Some(status) = self
+                .repo(&mut inner, &self.root_scope)
+                .ok()
+                .and_then(|repo| {
+                    let status = repo.status().ok()?;
+                    repo.validate_binding().ok()?;
+                    Some(status)
+                })
+            {
+                result.incomplete |= status.changes.len() > 512;
+                let mut path_bytes = 1024 * 1024;
+                result.git = Some(
+                    status
+                        .changes
+                        .into_iter()
+                        .take(512)
+                        .filter(|change| {
+                            let len = change.path.bytes().len();
+                            let keep = !change.submodule
+                                && len <= path_bytes
+                                && std::str::from_utf8(change.path.bytes())
+                                    .is_ok_and(|path| self.files.public_path(path));
+                            if keep {
+                                path_bytes -= len;
+                            }
+                            result.incomplete |= !keep;
+                            keep
+                        })
+                        .collect(),
+                );
+            }
+        }
+        self.validate_root()?;
+        if !authorize() {
+            return Err(Error::SourceChanged);
+        }
+        Ok(result)
+    }
+
     /// The launch root backing the local, read-only Files view.
     pub fn root(&self) -> &std::path::Path {
         &self.options.root
+    }
+    /// The opaque launch scope only while the original directory is still present.
+    pub fn current_root_scope(&self) -> Option<&str> {
+        if self.inner.lock().ok()?.closed {
+            return None;
+        }
+        self.validate_root().ok()?;
+        Some(&self.root_scope)
     }
     pub fn sites(&self) -> &[Site] {
         &self.options.sites
@@ -311,6 +409,32 @@ impl SurfaceHost {
         inner.repos.insert(context.into(), repo.clone());
         Ok(repo)
     }
+    fn admit(
+        &self,
+        actor: &str,
+        scoped: bool,
+        authorize: impl FnOnce() -> bool,
+    ) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        if actor != self.options.actor {
+            return Err(Error::Denied("actor is not this surface owner"));
+        }
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| Error::Unavailable("surface owner poisoned; restart"))?;
+        if inner.closed {
+            return Err(if scoped {
+                Error::SourceChanged
+            } else {
+                Error::Denied("surface owner closed")
+            });
+        }
+        if !authorize() {
+            return Err(Error::Denied("surface authority expired before operation"));
+        }
+        Ok(inner)
+    }
+
     pub fn execute(&self, actor: &str, command: Command) -> Result<Value> {
         self.execute_if(actor, command, || true)
     }
@@ -322,23 +446,7 @@ impl SurfaceHost {
         command: Command,
         authorize: impl FnOnce() -> bool,
     ) -> Result<Value> {
-        if actor != self.options.actor {
-            return Err(Error::Denied("actor is not this surface owner"));
-        }
-        let mut i = self
-            .inner
-            .lock()
-            .map_err(|_| Error::Unavailable("surface owner poisoned; restart"))?;
-        if i.closed {
-            return Err(if matches!(&command, Command::View { .. }) {
-                Error::SourceChanged
-            } else {
-                Error::Denied("surface owner closed")
-            });
-        }
-        if !authorize() {
-            return Err(Error::Denied("surface authority expired before operation"));
-        }
+        let mut i = self.admit(actor, matches!(&command, Command::View { .. }), authorize)?;
         match command {
             Command::Capabilities=>Ok(json!(self.capabilities())),
             Command::View { source_id, scope_id, request } => self.view(&mut i, &source_id, &scope_id, request),

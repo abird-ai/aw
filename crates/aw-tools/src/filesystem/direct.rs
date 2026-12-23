@@ -551,6 +551,7 @@ fn discovery_page<B: SecuredFilesystem + ExplicitPathBackend>(
     backend: &B,
     options: discovery::Options<'_>,
     cancelled: &dyn Fn() -> bool,
+    observed: Option<&mut Option<FileFact>>,
 ) -> Result<Output, Error<B::Error>> {
     let model = request::model_root(options.path);
     let resolved = if model.is_empty() {
@@ -572,6 +573,9 @@ fn discovery_page<B: SecuredFilesystem + ExplicitPathBackend>(
         cancelled,
     )
     .map_err(discovery_error)?;
+    if let Some(slot) = observed {
+        *slot = Some(FileFact::Listed(resolved.unwrap_or_default()));
+    }
     Ok(Output {
         body: Body::Text(page.content),
         is_error: false,
@@ -630,6 +634,38 @@ pub fn execute_with_write_base<B>(
 where
     B: SecuredFilesystem + ExplicitPathBackend,
 {
+    execute_observed(backend, request, limits, reviewed, cancelled, None)
+}
+
+/// Successful direct operations only. Resolved paths, not request aliases;
+/// no file contents, additional reads or changes to the model result.
+#[derive(Clone, Debug)]
+pub enum FileFact {
+    Listed(String),
+    Read(String),
+    Published {
+        path: String,
+        tool: super::schema::Tool,
+        before: Option<[u8; 32]>,
+        after: [u8; 32],
+    },
+}
+
+pub fn execute_observed<B>(
+    backend: &B,
+    request: Request,
+    limits: Limits,
+    reviewed: Option<(u64, [u8; 32])>,
+    cancelled: &dyn Fn() -> bool,
+    mut observed: Option<&mut Option<FileFact>>,
+) -> Result<Output, Error<B::Error>>
+where
+    B: SecuredFilesystem + ExplicitPathBackend,
+{
+    use sha2::{Digest, Sha256};
+    if let Some(slot) = observed.as_deref_mut() {
+        *slot = None;
+    }
     if reviewed.is_some() && request.tool() != super::schema::Tool::Write {
         return Err(Error::Invalid("review requires a text write".into()));
     }
@@ -664,6 +700,7 @@ where
                     output_bytes: limits.result_bytes,
                 },
                 cancelled,
+                observed,
             )
         }
         RequestKind::Find(args) => {
@@ -687,6 +724,7 @@ where
                     output_bytes: limits.result_bytes,
                 },
                 cancelled,
+                None,
             )
         }
         RequestKind::Grep(args) => {
@@ -724,6 +762,9 @@ where
                     cancelled,
                 )
                 .map_err(Error::Backend)?;
+            if let Some(slot) = observed.filter(|_| !page.io_fault) {
+                *slot = Some(FileFact::Read(path));
+            }
             let partial = page.next.is_some() || page.io_fault;
             let next = page.next.map(|c| (c.line, c.byte));
             let status = partial.then(|| status::read(next, page.io_fault)).flatten();
@@ -742,14 +783,24 @@ where
             let path = backend
                 .resolve_content_path(&args.path, true)
                 .map_err(Error::Backend)?;
-            operation_result(operations::write_text_with_base(
+            let result = operation_result(operations::write_text_with_base(
                 backend,
                 &path,
                 &args.content,
                 limits.request.schema.text_write_bytes,
                 reviewed,
                 cancelled,
-            ))
+            ));
+            if let Some(slot) = observed.filter(|_| result.as_ref().is_ok_and(|out| !out.is_error))
+            {
+                *slot = Some(FileFact::Published {
+                    path,
+                    tool: super::schema::Tool::Write,
+                    before: reviewed.map(|(_, hash)| hash),
+                    after: Sha256::digest(args.content.as_bytes()).into(),
+                });
+            }
+            result
         }
         RequestKind::Edit(args) => {
             let path = backend
@@ -764,13 +815,23 @@ where
                     all: edit.all,
                 })
                 .collect::<Vec<_>>();
-            operation_result(operations::edit_text(
+            operation_result(operations::edit_text_observed(
                 backend,
                 &path,
                 &replacements,
                 limits.text_read_bytes,
                 limits.text_write_bytes,
                 cancelled,
+                |before, after| {
+                    if let Some(slot) = observed {
+                        *slot = Some(FileFact::Published {
+                            path: path.clone(),
+                            tool: super::schema::Tool::Edit,
+                            before: Some(Sha256::digest(before).into()),
+                            after: Sha256::digest(after).into(),
+                        });
+                    }
+                },
             ))
         }
         RequestKind::Patch(args) => operation_result(operations::patch_text(

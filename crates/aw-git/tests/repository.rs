@@ -1651,6 +1651,345 @@ fn prepared_git_restore_materializes_exact_tree_without_exposing_synthetic_head(
 }
 
 #[test]
+fn commit_snapshots_read_literal_paths_and_stay_pinned_across_ref_moves() {
+    let f = Fixture::new();
+    let repo = f.repo();
+    let first = repo.snapshot(None).unwrap();
+    f.write("src/:(glob)*.rs", "one 雪\r\n".as_bytes());
+    let executable = "archive/雪[abc]*.js";
+    f.write(executable, b"run");
+    f.write("binary", b"a\0b");
+    f.write("large", &vec![b'x'; 1024 * 1024 + 1]);
+    std::os::unix::fs::symlink("a.txt", f.root.join("alias")).unwrap();
+    f.run(&["add", "."]);
+    f.run(&["update-index", "--chmod=+x", executable]);
+    f.run(&["commit", "--no-gpg-sign", "-m", "second"]);
+    let branch = repo
+        .branches()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.current)
+        .unwrap();
+    let pinned = repo.snapshot(Some(&branch)).unwrap();
+    f.write("a.txt", b"third");
+    f.run(&["commit", "-am", "third", "--no-gpg-sign"]);
+    f.write("a.txt", b"staged");
+    f.run(&["add", "a.txt"]);
+    f.write("a.txt", b"unstaged");
+    let index = std::fs::read(repo.git_dir().join("index")).unwrap();
+    let path = |name: &str| RepoPath::new(name.as_bytes().to_vec()).unwrap();
+    assert!(matches!(repo.snapshot(Some(&branch)), Err(Error::Stale)));
+    assert!(pinned.tip_moved().unwrap());
+    assert_eq!(
+        pinned.latest().unwrap().text(&path("a.txt")).unwrap(),
+        "third"
+    );
+    assert_eq!(pinned.text(&path("a.txt")).unwrap(), "one\ntwo\n");
+    assert_eq!(pinned.recent().unwrap()[1].0, first.commit());
+    let history = pinned.file_history(&path("a.txt"), 0).unwrap();
+    assert!(!history.more);
+    assert_eq!(history.entries.len(), 1);
+    assert_eq!(history.entries[0].commit, first.commit());
+    let literal = pinned.file_history(&path("src/:(glob)*.rs"), 0).unwrap();
+    assert_eq!(literal.entries[0].status, 'A');
+    assert_eq!(literal.entries[0].subject, "second");
+    let earlier = pinned.at_commit(first.commit()).unwrap();
+    assert!(earlier.text(&path("src/:(glob)*.rs")).is_err());
+    let literal = path("src/:(glob)*.rs");
+    f.write("src/only-working.rs", b"not committed");
+    assert_eq!(
+        pinned.search_files("ARCHIVE/雪[abc]*", 0).unwrap().paths,
+        [path(executable)]
+    );
+    for query in ["SRC/:(glob)*", ".rs"] {
+        assert_eq!(
+            pinned.search_files(query, 0).unwrap().paths.as_slice(),
+            std::slice::from_ref(&literal)
+        );
+    }
+    assert!(earlier.search_files(".rs", 0).unwrap().paths.is_empty());
+    assert!(pinned.search_files("alias", 0).unwrap().paths.is_empty());
+    assert!(pinned.search_files(" ", 0).is_err());
+    assert!(earlier.file_diff(&literal, pinned.commit()).is_err());
+    assert!(earlier.commit_overview(pinned.commit(), 0).is_err());
+    let changes = pinned.commit_overview(pinned.commit(), 0).unwrap();
+    assert_eq!(changes.total, 5);
+    assert!(changes
+        .entries
+        .iter()
+        .any(|row| row.path == literal && row.regular));
+    assert!(changes
+        .entries
+        .iter()
+        .any(|row| row.path == path("alias") && !row.regular));
+    let added = pinned.file_diff(&literal, pinned.commit()).unwrap();
+    assert_eq!(added.parent.as_deref(), Some(first.commit()));
+    assert!(added.before.is_none());
+    assert_eq!(added.after.unwrap().text, "one 雪\r\n");
+    for name in ["alias", "binary", "large", "a.txt"] {
+        assert!(pinned.file_diff(&path(name), pinned.commit()).is_err());
+    }
+    assert!(first.at_commit(pinned.commit()).is_err());
+    assert!(pinned.at_commit("HEAD~1").is_err());
+    assert_eq!(
+        pinned.directory(Some(&path("src"))).unwrap().entries[0].path,
+        path(":(glob)*.rs")
+    );
+    assert_eq!(pinned.text(&path("src/:(glob)*.rs")).unwrap(), "one 雪\r\n");
+    assert!(pinned.text(&path("alias")).is_err());
+    assert!(pinned.text(&path("binary")).is_err());
+    assert!(matches!(pinned.text(&path("large")), Err(Error::Limit(_))));
+    assert_eq!(std::fs::read(repo.git_dir().join("index")).unwrap(), index);
+    assert_eq!(std::fs::read(f.root.join("a.txt")).unwrap(), b"unstaged");
+}
+
+#[test]
+fn commit_snapshots_branch_pages_count_empty_commits_and_ignore_later_ref_moves() {
+    let f = Fixture::new();
+    let root = f.repo().snapshot(None).unwrap();
+    let prefix = root.commit()[..9].to_ascii_uppercase();
+    for n in 1..=40 {
+        f.run(&[
+            "commit",
+            "--allow-empty",
+            "-m",
+            &format!("revision {n}"),
+            "-m",
+            &format!("See {prefix} [issue.{n}]"),
+        ]);
+    }
+    let pin = root.latest().unwrap();
+    f.run(&["commit", "--allow-empty", "-m", "newer"]);
+    let first = pin.branch_history(0).unwrap();
+    assert!(first.more);
+    assert_eq!(first.entries.len(), 40);
+    assert_eq!(first.entries[0].commit, pin.commit());
+    assert_eq!(first.entries[39].subject, "revision 1");
+    let last = pin.branch_history(1).unwrap();
+    assert!(!last.more);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].commit, root.commit());
+    let older = pin.at_commit(root.commit()).unwrap();
+    assert_eq!(older.branch_history(0).unwrap().entries.len(), 1);
+    assert!(pin.branch_history(2).unwrap().entries.is_empty());
+    assert!(matches!(pin.branch_history(u32::MAX), Err(Error::Limit(_))));
+
+    // An ID hit and 40 message hits form one paged result, including bodies.
+    let found = pin.search_commits(&prefix, 0).unwrap();
+    assert!(found.more);
+    assert_eq!(found.entries.len(), 40);
+    assert_eq!(found.entries[0].commit, root.commit());
+    assert_eq!(found.entries[39].subject, "revision 2");
+    let tail = pin.search_commits(&prefix, 1).unwrap();
+    assert!(!tail.more);
+    assert_eq!(tail.entries.len(), 1);
+    assert_eq!(tail.entries[0].subject, "revision 1");
+    let literal = pin.search_commits("[ISSUE.1]", 0).unwrap();
+    assert_eq!(literal.entries.len(), 1);
+    assert_eq!(literal.entries[0].subject, "revision 1");
+    assert_eq!(
+        pin.search_commits("fixture", 0).unwrap().entries[0].commit,
+        root.commit()
+    );
+    assert!(pin.search_commits("newer", 0).unwrap().entries.is_empty());
+    assert!(older
+        .search_commits(pin.commit(), 0)
+        .unwrap()
+        .entries
+        .is_empty());
+    assert!(pin.search_commits("--all", 0).unwrap().entries.is_empty());
+    assert!(pin.search_commits("one\ntwo", 0).is_err());
+}
+
+#[test]
+fn commit_snapshots_history_excludes_former_directory_children_and_rename_sources() {
+    let f = Fixture::new();
+    f.write("place/child", b"nested");
+    f.write("old", b"original");
+    f.run(&["add", "."]);
+    f.run(&["commit", "-m", "unrelated", "--no-gpg-sign"]);
+    f.run(&["mv", "place", "moved"]);
+    f.run(&["mv", "old", "place"]);
+    f.run(&["commit", "-m", "rename", "--no-gpg-sign"]);
+    f.run(&["config", "log.follow", "true"]);
+    let path = RepoPath::new(b"place".to_vec()).unwrap();
+    let pin = f.repo().snapshot(None).unwrap();
+    let page = pin.file_history(&path, 0).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].subject, "rename");
+    assert_eq!(page.entries[0].status, 'A');
+    assert!(pin.file_history(&path, 1).unwrap().entries.is_empty());
+    let added = pin.file_diff(&path, pin.commit()).unwrap();
+    assert!(added.before.is_none());
+    assert_eq!(added.after.unwrap().text, "original");
+}
+
+#[test]
+fn commit_snapshots_overview_pages_exact_paths_and_includes_deletions() {
+    let f = Fixture::new();
+    let root = f.repo().snapshot(None).unwrap();
+    let first = root.commit_overview(root.commit(), 0).unwrap();
+    assert!(first.parent.is_none() && !first.merge);
+    assert_eq!(first.entries[0].status, 'A');
+    f.run(&["rm", "a.txt"]);
+    for n in 0..snapshot::OVERVIEW_PAGE {
+        f.write(&format!("dir/{n:03}"), b"example");
+    }
+    f.run(&["add", "dir"]);
+    let message = "many files\n\nFix <markup> 雪\n\n  preserve indentation";
+    f.run(&[
+        "commit",
+        "--author=Original Writer <writer@example.invalid>",
+        "--date=1700000000 +0545",
+        "-m",
+        message,
+    ]);
+    let pin = root.latest().unwrap();
+    f.write("message", &vec![b'x'; 512 * 1024]);
+    f.run(&["commit", "--allow-empty", "-F", "message"]);
+    let empty = pin.latest().unwrap();
+    let oversized = empty.commit_overview(empty.commit(), 0).unwrap();
+    assert_eq!(oversized.total, 0);
+    assert!(oversized.details.message.is_none());
+    f.write(".mailmap", b"Changed Name <writer@example.invalid>\n");
+    let page = pin.commit_overview(pin.commit(), 0).unwrap();
+    let author = page.details.author.as_ref().unwrap();
+    assert_eq!(author.name, "Original Writer");
+    assert_eq!(author.email, "writer@example.invalid");
+    assert_eq!(author.timestamp, 1_700_000_000);
+    assert_eq!(author.offset, "+0545");
+    assert_eq!(page.details.committer.as_ref().unwrap().name, "Fixture");
+    assert_eq!(
+        page.details.message.as_ref().unwrap(),
+        &format!("{message}\n")
+    );
+    assert_eq!(page.total, snapshot::OVERVIEW_PAGE + 1);
+    assert_eq!(page.entries.len(), snapshot::OVERVIEW_PAGE);
+    let deletion = &page.entries[0];
+    assert_eq!(deletion.status, 'D');
+    assert_eq!(deletion.path.bytes(), b"a.txt");
+    assert!(pin
+        .file_diff(&deletion.path, pin.commit())
+        .unwrap()
+        .after
+        .is_none());
+    let last = pin.commit_overview(pin.commit(), 1).unwrap();
+    assert_eq!(last.details, page.details);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].path.bytes(), b"dir/099");
+    let found = pin.search_files("dir/", 0).unwrap();
+    assert!(found.more && !found.incomplete);
+    assert_eq!(found.paths.len(), 40);
+    let tail = pin.search_files("dir/", 2).unwrap();
+    assert!(!tail.more);
+    assert_eq!(tail.paths.len(), 20);
+    assert_eq!(tail.paths[19].bytes(), b"dir/099");
+}
+
+#[test]
+fn commit_snapshots_diff_distinguishes_root_deletion_empty_mode_and_shallow_history() {
+    let f = Fixture::new();
+    let repo = f.repo();
+    let root = repo.snapshot(None).unwrap();
+    f.run(&["rm", "a.txt"]);
+    f.run(&["commit", "-m", "delete"]);
+    let deletion = root.latest().unwrap();
+    f.write("a.txt", b"");
+    f.run(&["add", "a.txt"]);
+    f.run(&["commit", "-m", "empty"]);
+    f.run(&["update-index", "--chmod=+x", "a.txt"]);
+    f.run(&["commit", "-m", "executable"]);
+    let pin = root.latest().unwrap();
+    let path = RepoPath::new(b"a.txt".to_vec()).unwrap();
+    let original = pin.file_diff(&path, root.commit()).unwrap();
+    assert!(original.parent.is_none() && !original.merge && original.before.is_none());
+    let removed = pin.file_diff(&path, deletion.commit()).unwrap();
+    assert_eq!(removed.before, original.after);
+    assert!(removed.after.is_none());
+    let mode = pin.file_diff(&path, pin.commit()).unwrap();
+    let empty = pin
+        .file_diff(&path, mode.parent.as_deref().unwrap())
+        .unwrap();
+    assert!(empty.before.is_none());
+    assert_eq!(empty.after, mode.before);
+    assert!(!mode.before.unwrap().executable);
+    let file = mode.after.unwrap();
+    assert!(file.executable && file.text.is_empty());
+    f.write(".git/shallow", format!("{}\n", pin.commit()).as_bytes());
+    assert!(pin.file_diff(&path, pin.commit()).is_err());
+}
+
+#[test]
+fn commit_snapshots_diff_uses_actual_first_parent_even_when_it_did_not_touch_the_path() {
+    let f = Fixture::new();
+    let hash = |args: &[&str]| {
+        String::from_utf8(f.run(args).stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    f.write("other", b"unrelated");
+    f.run(&["add", "other"]);
+    f.run(&["commit", "-m", "unrelated"]);
+    let first = hash(&["rev-parse", "HEAD"]);
+    f.write("a.txt", b"side");
+    f.run(&["add", "a.txt"]);
+    let side = hash(&[
+        "commit-tree",
+        &hash(&["write-tree"]),
+        "-p",
+        "HEAD^",
+        "-m",
+        "side",
+    ]);
+    f.write("a.txt", b"resolved");
+    f.run(&["add", "a.txt"]);
+    let merge = hash(&[
+        "commit-tree",
+        &hash(&["write-tree"]),
+        "-p",
+        "HEAD",
+        "-p",
+        &side,
+        "-m",
+        "merge",
+    ]);
+    f.run(&["update-ref", "HEAD", &merge]);
+    let pin = f.repo().snapshot(None).unwrap();
+    let path = RepoPath::new(b"a.txt".to_vec()).unwrap();
+    let history = pin.file_history(&path, 0).unwrap();
+    assert_eq!(history.entries[0].commit, merge);
+    let branch = pin.branch_history(0).unwrap();
+    assert_eq!(branch.entries[0].commit, merge);
+    assert!(branch.entries.iter().any(|row| row.commit == side));
+    let overview = pin.commit_overview(&merge, 0).unwrap();
+    assert!(overview.merge);
+    assert_eq!(overview.parent.as_ref(), Some(&first));
+    assert_eq!(overview.total, 1);
+    assert_eq!(overview.entries[0].path, path);
+    assert_eq!(overview.entries[0].status, 'M');
+    // Neither side is an ancestor of the other. Use the two trees, not
+    // their merge base or the pinned merge result.
+    let left = pin.at_commit(&first).unwrap();
+    let right = pin.at_commit(&side).unwrap();
+    let (count, paths) = right.changes_from(&left, 0).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(paths[0].path, path);
+    let (before, after) = right.file_diff_from(&left, &path).unwrap();
+    assert_eq!(before.unwrap().text, "one\ntwo\n");
+    assert_eq!(after.unwrap().text, "side");
+    assert!(pin.changes_from(&pin, 0).is_err());
+    let unrelated = Fixture::new();
+    let other = unrelated.repo().snapshot(None).unwrap();
+    assert!(pin.changes_from(&other, 0).is_err());
+    let diff = pin.file_diff(&path, &merge).unwrap();
+    assert!(diff.merge);
+    assert_eq!(diff.parent, Some(first));
+    assert_eq!(diff.before.unwrap().text, "one\ntwo\n");
+    assert_eq!(diff.after.unwrap().text, "resolved");
+}
+
+#[test]
 fn discover_clean_repo() {
     let f = Fixture::new();
     let repo = f.repo();
