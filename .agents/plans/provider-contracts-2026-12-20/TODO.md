@@ -54,7 +54,7 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Executor-local metering.** Opt-in HTTP reports, pinned scoped
   rates, disjoint usage, conditional tariffs and independent reported
   charges. Handle lost streams, retries and matching late charges in
-  process. Missing audio and video counts preclude a full text-only
+  process. Missing image, audio or video token counts prevent a complete
   estimate. Messages input and Gemini output totals retain independent
   cumulative counters across partial frames. Check Gemini modality
   breakdowns against their own totals before pricing a live attempt.
@@ -133,6 +133,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   formatting and strict provider Clippy passed. Ordered images, model and
   Cloud exclusions, changed projection and same-MIME replacement on a
   private tool follow-up. Settings reports unknown vision, not support.
+- [x] Reproduced a false total with a flat image price and no image-token
+  split. After the fix each image-bearing dispatch retains only the known
+  fee and output subtotal; the plain next Turn has a complete estimate.
+  Isolated provider 118/118, CLI HTTP 24/24 including an admitted model
+  refusal, tool follow-up and next-Turn reset with the cache removed.
+  Strict Clippy, feature cuts (same two minimal warnings), fmt and full
+  binary build passed.
 
 ### Native strict answers
 

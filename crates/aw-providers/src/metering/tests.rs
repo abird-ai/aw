@@ -177,6 +177,19 @@ fn per_image_and_web_fees_require_quantities_not_token_counts() {
     assert!(partial.gaps.contains(&Gap::MissingDetail(WebSearch)));
     assert_eq!(partial.subtotal_pico_usd, Some(20_000_000_000));
     usage.web_searches = Some(1);
+    // A flat fee is known even when the token split is not.
+    usage.image_tokens = None;
+    let unknown = tariff.estimate(&usage, None);
+    assert!(unknown.gaps.contains(&Gap::MissingDetail(ImageToken)));
+    assert_eq!(unknown.lines[&ImageInput].quantity, 2);
+    assert!(!unknown.lines.contains_key(&InputToken));
+    usage.cache_read = Some(1);
+    assert!(tariff
+        .estimate(&usage, None)
+        .gaps
+        .contains(&Gap::AmbiguousOverlap));
+    usage.cache_read = Some(0);
+    usage.image_tokens = Some(0);
     assert_eq!(
         tariff.estimate(&usage, None).estimated_micro_usd(),
         Some(40_000)

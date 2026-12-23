@@ -796,6 +796,128 @@ async fn text_runtime_contract_survives_a_different_listener() {
     assert_eq!(body["stream_options"]["include_usage"], true);
 }
 
+#[cfg(all(feature = "prompt-image", feature = "durable"))]
+#[tokio::test]
+async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> aw::Result<()> {
+    use aw::{
+        catalog::{Cache, ModelInfo, ModelOrigin, RateUnit::*, ReportedRate, ReportedTariff},
+        metering::{Gap, Meter},
+    };
+    use aw_agent_core::{
+        Agent, AgentOptions, PrincipalId, PromptMedia, PromptPart, ToolEffect, ToolPolicy,
+        TurnOptions,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+    let response = |message| {
+        let body = json!({"message":message,"done":true,"done_reason":"stop",
+            "prompt_eval_count":7,"eval_count":2});
+        (
+            200,
+            "application/x-ndjson",
+            format!("{body}\n").into_bytes(),
+        )
+    };
+    let (base, requests) = script(vec![
+        response(json!({"thinking":"private fixture","tool_calls":[{"function":{"name":"echo","arguments":{}}}]})),
+        response(json!({"content":"seen"})),
+        response(json!({"content":"plain"})),
+    ]).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Ollama, base);
+    profile.think = Some(true);
+    let dir = test_support::temp_dir("vision");
+    let cache = Cache::at(&dir);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    // Synthetic evidence: /api/tags by itself supplies neither rates nor vision support.
+    let mut model = ModelInfo::configured("fixture".into());
+    model.origin = ModelOrigin::ProviderDiscovery;
+    model.facets.input_modalities = Some(vec!["text".into()]);
+    cache.store(&profile, vec![model.clone()], now)?;
+    let options = TurnOptions {
+        parts: vec![PromptPart::Media(
+            PromptMedia::from_bytes(STANDARD.decode(PNG).unwrap()).unwrap(),
+        )],
+        ..Default::default()
+    };
+    let blocked = cache.admit_request(&profile, "fixture", Default::default())?;
+    assert!(profile
+        .validate_model_options("fixture", &options.clone().with_generation(blocked))
+        .is_err());
+
+    model.facets.input_modalities = None;
+    let mut card = ReportedTariff::default();
+    for (unit, price) in [
+        (InputToken, "0.000001"),
+        (OutputToken, "0.000002"),
+        (ImageInput, "0.005"),
+    ] {
+        card.per_unit.insert(unit, ReportedRate::Usd(price.into()));
+    }
+    model.facets.tariff = Some(card);
+    cache.store(&profile, vec![model], now)?;
+    let options =
+        options.with_generation(cache.admit_request(&profile, "fixture", Default::default())?);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let meter = Meter::new("work", move |report| tx.send(report).unwrap())?
+        .with_rates(&cache, &profile, "fixture")?;
+    std::fs::remove_dir_all(dir)?;
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?.with_meter(meter);
+    let mut policy = ToolPolicy::default();
+    policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture"))
+        .tool_policy(policy)
+        .tool(compaction::Echo)
+        .build()?;
+    let first = agent
+        .prompt_with_options("Look", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(first.answer, "seen", "{:?}", first.error);
+    assert!(!serde_json::to_string(&first).unwrap().contains(PNG));
+    assert_eq!(
+        agent.prompt("Next", pending(), |_| Ok(())).await?.answer,
+        "plain"
+    );
+
+    for (round, request) in requests.into_iter().enumerate() {
+        let (_, body) = request.await.unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let with_images: Vec<_> = messages
+            .iter()
+            .filter(|m| m.get("images").is_some())
+            .collect();
+        let report = rx.try_recv().unwrap();
+        let estimate = report.estimate();
+        if round < 2 {
+            assert_eq!(
+                with_images,
+                [&json!({"role":"user","content":"Look","images":[PNG]})]
+            );
+            assert_eq!(report.observation.usage.input_images, Some(1));
+            assert!(
+                estimate.gaps.contains(&Gap::MissingDetail(ImageToken)),
+                "{estimate:?}"
+            );
+            assert_eq!(estimate.total_pico_usd(), None);
+            assert!(!estimate.lines.contains_key(&InputToken));
+            assert_eq!(estimate.lines[&ImageInput].quantity, 1);
+            assert_eq!(estimate.subtotal_pico_usd, Some(5_004_000_000));
+            if round == 1 {
+                assert!(messages.iter().any(|m| m["thinking"] == "private fixture"));
+                assert!(messages.iter().any(|m| m["tool_name"] == "echo"));
+            }
+        } else {
+            assert!(with_images.is_empty());
+            assert!(messages.iter().all(|m| m.get("thinking").is_none()));
+            assert_eq!(report.observation.usage.input_images, Some(0));
+            assert_eq!(estimate.estimated_micro_usd(), Some(11));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn ollama_stream_and_usage() {
     let body="{\"message\":{\"content\":\"hello\"},\"done\":false}\n{\"message\":{\"content\":\" world\"},\"done\":true,\"done_reason\":\"stop\",\"eval_count\":2}";

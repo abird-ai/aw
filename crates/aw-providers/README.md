@@ -306,10 +306,11 @@ user's settings elsewhere.
   Without an ordinary input or candidate count the respective total stays
   unknown. Chat and Responses details already sit inside totals. Cache
   write lifetimes sit inside writes. Never add them again.
-- If a dispatched audio or video part lacks an input token count, a
-  text-only rate card cannot price the ordinary remainder. Check
-  `MissingDetail` and any ambiguous cache overlap. An explicit zero
-  differs from a missing count; other priced lines are not a total.
+- If a dispatched image, audio or video part lacks an input token count,
+  the ordinary remainder is unknown. A per-image rate can price the
+  dispatched image count, not prove the token split. Check `MissingDetail`
+  and any ambiguous cache overlap. Explicit zero differs from a missing
+  count; other priced lines are not a total.
 - For live billing diagnostics use `Attempt::estimate()`, not just the
   raw counters. Each Gemini breakdown can be partial, but cannot repeat
   a modality or exceed the known prompt, cached or candidate count.

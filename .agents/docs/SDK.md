@@ -1726,6 +1726,9 @@ for attempt in reports.try_iter() {
   reported charge to an estimate of the same work. Local dispatch markers
   `sent_audio` and `sent_video` keep missing token details from being
   treated as ordinary text. These markers are not serialized or billable.
+  `input_images` counts the images actually sent on each model round.
+  A per-image fee can be priced independently; omitted `image_tokens`
+  still prevents a complete estimate when images were sent.
 - A host with independent evidence can call
   `attempt.record_charge(original_id, charge)?` on the retained report.
   A conflicting amount or wrong attempt fails. IDs are process-local.

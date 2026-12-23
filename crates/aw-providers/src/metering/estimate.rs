@@ -355,6 +355,7 @@ impl Breakdown {
                 gaps.insert(Gap::MissingDetail(ImageInput));
             }
         }
+        let sent_image = self.input_images.is_some_and(|n| n > 0);
         let mut input = self.totals.input_tokens;
         let mut output = self.totals.output_tokens;
         if input.is_none() {
@@ -373,6 +374,7 @@ impl Breakdown {
                 }
                 units.insert(unit, n);
             } else if (*total != Some(0) && rates.contains_key(&unit))
+                || (unit == ImageToken && sent_image)
                 || (unit == AudioInputToken && self.sent_audio)
                 || (unit == VideoInputToken && self.sent_video)
             {
@@ -435,7 +437,7 @@ impl Breakdown {
         // Modality and cache counters may overlap. Do not price both sets
         // without knowing their intersection.
         let visual = self.video_input.map_or(self.sent_video, |n| n > 0)
-            || self.image_tokens.unwrap_or(0) > 0;
+            || self.image_tokens.map_or(sent_image, |n| n > 0);
         let audio = self.audio_input.map_or(self.sent_audio, |n| n > 0);
         if (self.cache_read.unwrap_or(0) > 0 && (visual || (audio && self.cached_audio.is_none())))
             || (self.cache_write.unwrap_or(0) > 0 && (audio || visual))
