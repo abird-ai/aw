@@ -2541,7 +2541,7 @@ fn run_agent_with_shell_containment(
     let mcp_stdio = args.mcp_profile.is_some();
     #[cfg(not(feature = "mcp-server"))]
     let mcp_stdio = false;
-    let option_error = |error: Error| {
+    let option_error = move |error: Error, selected_options: bool| {
         if args.print && args.output == aw::headless::Output::Jsonl {
             aw::headless::Emitter::new(io::stdout())
                 .diagnostics(args.diagnostics_protocol)
@@ -2549,7 +2549,7 @@ fn run_agent_with_shell_containment(
                     "error",
                     None,
                     serde_json::json!({
-                        "code": aw::headless::error_code(&error),
+                        "code": aw::headless::print_error_code(&error, selected_options),
                         "needs_inspection": false,
                     }),
                 )?;
@@ -2561,11 +2561,11 @@ fn run_agent_with_shell_containment(
     #[cfg(target_os = "linux")]
     let bash_sandbox = match bash_sandbox::select(&args) {
         Ok(profile) => profile,
-        Err(error) => return option_error(error),
+        Err(error) => return option_error(error, false),
     };
     let turn_options = match args.turn_options.load(args.no_state) {
         Ok(options) => options,
-        Err(error) => return option_error(error),
+        Err(error) => return option_error(error, true),
     };
     if !turn_options.is_empty()
         && (!args.print
@@ -2657,7 +2657,7 @@ fn run_agent_with_shell_containment(
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
     if turn_options.generation.is_some() && (args.agent_ref.is_some() || args.account.is_some()) {
-        return Err(Error::Denied("--model-request requires a directly selected local profile"));
+        return Err(Error::Denied("--model-request and --model-require-snapshot require a directly selected local profile"));
     }
     if args.model_policy.is_some() && (wants_host || args.agent_ref.is_some() || args.account.is_some()) {
         return Err(Error::Denied("--model-policy requires a directly selected local profile"));
@@ -3310,6 +3310,10 @@ fn run_agent_with_shell_containment(
         args.model.is_none() && saved.is_none() && !wants_host,
     )?;
     profile.validate()?;
+    let turn_options = match args.turn_options.bind_snapshot(turn_options, &profile) {
+        Ok(options) => options,
+        Err(error) => return option_error(error, true),
+    };
     let selected_project_skills = args
         .skills
         .iter()

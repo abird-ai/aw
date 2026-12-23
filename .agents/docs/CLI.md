@@ -780,6 +780,18 @@ its tool follow-ups. It takes [generation settings](SDK.md#override-one-request)
 only. It cannot change the model, account, grants or compaction. A writer
 list must allow `request`; allowing `session` alone is insufficient.
 
+Add `--model-require-snapshot` with or without `--model-request` to require
+a fresh [cached observation](SDK.md#require-a-model-snapshot) for this exact
+model and credential. Select the profile and model as usual. The flag never
+refreshes, changes a limit or selects a fallback. If the entry is missing
+or stale, inspect the connection before explicitly requesting a refresh.
+
+```sh
+aw model refresh --provider-profile work              # explicit catalog request
+aw --provider-profile work --model-id writer --state-memory-only --output-print \
+  --model-require-snapshot --model-request '{"max_tokens":768}' 'Explain this change'
+```
+
 In the local Agent:
 
 - `/models` lists in-scope candidates offline. `/models refresh` explicitly

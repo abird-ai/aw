@@ -13,6 +13,13 @@ pub(super) struct PromptOptionsArgs {
         help_heading = "Provider & model"
     )]
     model_request: Option<String>,
+    /// Require a fresh cached entry for this exact model and credential. Never refresh.
+    #[arg(
+        long = "model-require-snapshot",
+        requires = "print",
+        help_heading = "Provider & model"
+    )]
+    require_snapshot: bool,
     /// Validate the final answer against a strict object schema (memory-only Responses).
     #[cfg(feature = "structured-output")]
     #[arg(long = "output-schema", value_name = "FILE", requires = "print")]
@@ -46,6 +53,9 @@ impl PromptOptionsArgs {
             let request = serde_json::from_str::<aw::config::RequestOptions>(json)
                 .map_err(|e| Error::Config(format!("invalid --model-request: {e}")))?;
             options = options.with_generation(request);
+        } else if self.require_snapshot {
+            require_memory()?;
+            options = options.with_generation(aw::config::RequestOptions::default());
         }
         #[cfg(feature = "structured-output")]
         if let Some(path) = &self.output_schema {
@@ -73,6 +83,27 @@ impl PromptOptionsArgs {
             }
         }
         Ok(options)
+    }
+
+    /// Resolve only after local one-shot checks, API overrides and model policy.
+    pub(super) fn bind_snapshot(
+        &self,
+        options: TurnOptions,
+        profile: &aw::config::Profile,
+    ) -> Result<TurnOptions> {
+        if !self.require_snapshot {
+            return Ok(options);
+        }
+        let model = profile.model.as_deref().ok_or_else(|| {
+            Error::Config("--model-require-snapshot needs a selected model".into())
+        })?;
+        let request = options
+            .generation::<aw::config::RequestOptions>()?
+            .cloned()
+            .unwrap_or_default();
+        let admitted =
+            aw::catalog::Cache::default_user()?.admit_request(profile, model, request)?;
+        Ok(options.with_generation(admitted))
     }
 }
 

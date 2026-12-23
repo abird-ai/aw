@@ -95,7 +95,8 @@ Profile defaults and /compaction select live methods. Native menus can
 include Compactors and Responses methods; standalone needs an owner journal.
 Keep private windows with the live executor. Per-request overrides and
 model-specific thinking budgets apply to memory-only Turns. Cache::admit_request
-selects fresh evidence for one request; dispatch never opens the cache.
+and full CLI --model-require-snapshot select fresh evidence for one request;
+dispatch never opens the cache.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

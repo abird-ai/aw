@@ -1544,6 +1544,15 @@ pub fn serve_stdio<D: Driver, R: Read + Send + 'static, W: Write + Send>(
         .map_err(|_| Error::Storage("RPC input reader stopped unexpectedly"))?;
     Ok(())
 }
+/// One-shot prompt options distinguish unsupported requests from generic errors.
+pub fn print_error_code(error: &Error, selected_options: bool) -> &'static str {
+    if selected_options && matches!(error, Error::Unavailable(_)) {
+        "unavailable"
+    } else {
+        error_code(error)
+    }
+}
+
 pub fn emit_print<D: Driver, W: Write + Send>(
     driver: &mut D,
     prompt: String,
@@ -1589,11 +1598,7 @@ pub fn emit_print<D: Driver, W: Write + Send>(
             })
         }
         Err(e) => {
-            let code = if selected_options && matches!(e, Error::Unavailable(_)) {
-                "unavailable"
-            } else {
-                error_code(&e)
-            };
+            let code = print_error_code(&e, selected_options);
             out.emit("error", None, json!({"code":code,"needs_inspection":true}))?;
             Ok(2)
         }

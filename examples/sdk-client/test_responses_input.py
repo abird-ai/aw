@@ -47,6 +47,17 @@ def wav(size=320):
 class Responses(BaseHTTPRequestHandler):
     stream_events = False
 
+    def do_GET(self):
+        self.server.catalog_reads += 1
+        assert self.path == "/v1/models", self.path
+        body = json.dumps({"data": [{"id": "fixture", "max_output_tokens": 256,
+                                     "supported_parameters": ["tools"]}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def events(self, request):
         server = self.server
         if server.mode == "audio":
@@ -92,6 +103,7 @@ class Responses(BaseHTTPRequestHandler):
 
             check_image(image, "image/png", server.png)
             if server.mode == "read":
+                assert request["max_output_tokens"] == 256
                 between, second, end = tail
                 assert between == {"type": "input_text", "text": "Compare it with this image."}
                 check_image(second, "image/webp", WEBP)
@@ -208,8 +220,25 @@ def exercise(aw, root, server):
 
     ordered = ["--agent-input-media", image, "--agent-input-text", "Compare it with this image.",
                "--agent-input-media", second_image, "--agent-input-text=Then read the marker."]
-    result = settled(run(parts=ordered), 0)
-    assert server.calls == 2 and result["outcome"] == "completed", result
+    # An explicit refresh is the sole catalog request. The configured ID alone
+    # cannot satisfy admission; both actual tool rounds use the same limit.
+    server.catalog_reads = 0
+    config = root / "profile.toml"
+    config.write_text(f'[profiles.work]\nkind = "openai-responses"\nmodel = "fixture"\n'
+                      f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n')
+    snapshot = ["--config-file", config, "--model-require-snapshot"]
+    proc = run(profile="work", parts=[*snapshot, *ordered])
+    assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
+    refusal = {"code": "unavailable", "needs_inspection": False}
+    assert json.loads(proc.stdout)["data"] == refusal, proc
+    subprocess.run([aw, "model", "refresh", "--config-file", config, "--provider-profile", "work"],
+                   cwd=root, env=env, check=True, capture_output=True, timeout=20)
+    proc = run(profile="work", parts=[*snapshot, "--model-request", '{"max_tokens":257}', *ordered])
+    assert proc.returncode == 2 and server.calls == 0 and server.catalog_reads == 1, proc
+    assert json.loads(proc.stdout)["data"] == refusal, proc
+    result = settled(run(profile="work", parts=[
+        *snapshot, "--model-request", '{"max_tokens":256}', *ordered]), 0)
+    assert server.catalog_reads == 1 and server.calls == 2 and result["outcome"] == "completed", result
     assert "answer" not in result
     assert result["structured_answer"] == {"status": "validated", "value": {"marker": server.marker}}
     assert len(result["attempts"]) == 2
@@ -279,5 +308,5 @@ if __name__ == "__main__":
             exercise(args.aw.resolve(), Path(directory), server)
         finally:
             server.shutdown()
-    print("Verified ordered PNG, text and WebP across a workspace read, Chat WAV and Gemini WebM delivery, "
-          "legacy PNG input, strict answers and pre-dispatch refusals.")
+    print("Verified snapshot admission, ordered PNG, text and WebP across a workspace read, "
+          "Chat WAV and Gemini WebM delivery, legacy PNG input, strict answers and pre-dispatch refusals.")

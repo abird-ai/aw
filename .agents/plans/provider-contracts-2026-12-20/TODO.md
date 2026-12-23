@@ -64,7 +64,8 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   context, recent Turns, registered public projectors, JSONL summary and
   supported private methods. No remote RPC or persisted override.
 - [x] **[Admitted snapshot](../../docs/SDK.md#require-a-model-snapshot).**
-  One native HTTP request can require the fresh discovery row. Intersect
+  SDK (`eba81687`) and [full CLI](../../docs/CLI.md#model-policy-and-discovery-scopes)
+  can require the fresh discovery row for one memory-only Turn. Intersect
   constraints, revalidate the exact local contract, expiry and dispatch
   credential. No cache reads in the Agent loop or changes to grants.
 
@@ -77,9 +78,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   discounts, route-specific guarantees, additional media units and
   cross-restart settlement remain open. Get explicit approval before
   changing durable receipts, protocol or schema.
-- [ ] **Further request coverage.** Full CLI snapshot opt-in, more exact
-  model rules and native controls. No automatic negotiation, implicit
-  refresh or cross-Turn private reasoning custody.
+- [ ] **Further request coverage.** More exact model rules and native
+  controls. No automatic negotiation, implicit refresh or cross-Turn
+  private reasoning custody.
 - [ ] **Extended operations.** Add media input/output operations by codec,
   executor, custody and billing support. No universal compatibility claim.
 
@@ -118,6 +119,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   pre-existing CLI lints (`ecb11fee`; 15 isolated onboarding and Command
   Center tests passed). `cargo check --no-default-features` for providers
   and CLI with `--features minimal` (same two unused functions). Local only.
+- [x] Full `cargo build -p aw-cli --bin aw` and isolated
+  `python3 -B examples/sdk-client/test_responses_input.py --aw "$AW_BIN"`.
+  Fixed an argument borrow and a generic JSONL error on preflight. Missing
+  entry and 257 over 256: `unavailable`, no inference or implicit GET.
+  One explicit refresh, 256 on both image/read requests; structured answer,
+  audio and video cases passed. Checked CLI help, required print/memory
+  flags and manual policy refusal separately.
+- [x] CLI Clippy with warnings denied, isolated `cargo test -p aw-cli --lib
+  headless::` (10/10), `tests/native_tui_pty.py` (15/15) and the rebuilt
+  `target/debug/aw` Chrome coding/approval/reopen fixture above passed.
+  Daily build untouched; no live provider.
 
 ### Typed contracts and discovery
 
