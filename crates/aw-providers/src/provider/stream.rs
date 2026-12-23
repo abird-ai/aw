@@ -32,13 +32,21 @@ impl Decoder {
         structured: bool,
     ) -> Self {
         match adapter.protocol {
-            Protocol::Chat => Self::Chat(OpenAiDecoder::for_chat(tools, adapter.dialect)),
+            Protocol::Chat => {
+                let mut decoder = OpenAiDecoder::for_chat(tools, adapter.dialect);
+                decoder.structured_answer = structured;
+                Self::Chat(decoder)
+            }
             Protocol::Responses => {
                 let mut decoder = ResponsesDecoder::with_tools(tools);
                 decoder.structured_answer = structured;
                 Self::Responses(decoder)
             }
-            Protocol::Messages => Self::Messages(anthropic::Decoder::new(tools, model, profile)),
+            Protocol::Messages => {
+                let mut decoder = anthropic::Decoder::new(tools, model, profile);
+                decoder.structured_answer = structured;
+                Self::Messages(decoder)
+            }
             Protocol::Gemini => Self::Gemini(gemini::Decoder::new(tools, model, profile)),
             Protocol::Ollama => Self::Ollama(OllamaDecoder::with_tools(tools)),
         }

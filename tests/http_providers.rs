@@ -15,6 +15,10 @@ use tokio::{
 #[path = "http_providers/compaction.rs"]
 mod compaction;
 
+#[cfg(feature = "structured-output")]
+#[path = "http_providers/structured.rs"]
+mod structured;
+
 #[path = "../src/test_support.rs"]
 mod test_support;
 
@@ -546,6 +550,14 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     assert!(select(&["max_tokens", "temperature"], request.clone()).is_err());
 
     let mut params = vec!["max_tokens", "temperature", "verbosity", "response_format"];
+    assert!(select(
+        &params,
+        config::RequestOptions {
+            schema_protocol: Some(config::Protocol::Responses),
+            ..request.clone()
+        }
+    )
+    .is_err());
     let prior = select(&params, request.clone())?;
     params.push("structured_outputs");
     let current = select(&params, request)?;

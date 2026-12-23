@@ -26,6 +26,24 @@ A nonempty ordinary prompt precedes the explicit parts. Pass `""` for a media-fi
 
 With the optional `structured-output` feature and a compatible Responses target, set `TurnOptions.output_schema` using `OutputSchema::from_slice(schema_bytes)`. Keep the selected schema and call `schema.answer(&turn)` to read the validated JSON or distinguish a refusal, incomplete response or validation failure. The invocation records retain reported usage.
 
+For [one live HTTP Turn](#resolve-a-session-model-policy) on compatible Chat
+or Messages targets, use the same schema plus a generation override:
+
+```rust
+use aw_providers::config::{Protocol, RequestOptions};
+
+let mut options = TurnOptions::default().with_generation(RequestOptions {
+    schema_protocol: Some(Protocol::Chat), // or Protocol::Messages
+    ..Default::default()
+});
+options.output_schema = Some(schema.clone());
+selection.validate_turn_options(&options)?;
+```
+
+The [native codec](../../crates/aw-providers/README.md#select-a-strict-final-answer)
+must match. This request-only choice does not extend durable Input, OAuth
+or attachment support.
+
 For a private SQLite Actor Input, the owner pins the schema with the keyed admission. After settlement, an embedding with `aw-store/structured-output` can call `store.web_receipt_with_result(&actor, &request_id)?`. The optional result carries `Option<StructuredAnswer>` and a `UsageSummary` for the original Turn. A missing token count means a provider round omitted that metric. With a same-user socket, an attached Rust client can read the same receipt without retaining the prompt or opening SQLite.
 
 ```rust

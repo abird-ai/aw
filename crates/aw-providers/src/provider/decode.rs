@@ -61,6 +61,8 @@ pub struct OpenAiDecoder {
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
     ended: bool,
+    pub(super) structured_answer: bool,
+    refused: bool,
     extended_finish: bool,
     capture_reasoning: bool,
     saw_reasoning: bool,
@@ -94,6 +96,16 @@ impl OpenAiDecoder {
             return Err(Error::Protocol("data after provider completion"));
         }
         if data.trim() == "[DONE]" {
+            if self.structured_answer {
+                if self.refused || self.meta.finish_reason == "content_filter" {
+                    self.meta.finish_reason = "refusal".into();
+                } else if self.meta.finish_reason.is_empty() {
+                    self.meta.finish_reason = "other".into();
+                }
+                if !self.meta.complete() && self.meta.finish_reason != "tool_calls" {
+                    self.calls.clear();
+                }
+            }
             if !self.calls.is_empty() && self.meta.finish_reason != "tool_calls" {
                 return Err(Error::Protocol(
                     "tool stream ended without explicit tool_calls finish",
@@ -148,6 +160,14 @@ impl OpenAiDecoder {
         let d = choice
             .get("delta")
             .ok_or(Error::Protocol("missing delta"))?;
+        if self.structured_answer {
+            if let Some(part) = d.get("refusal").filter(|v| !v.is_null()) {
+                self.refused |= !part
+                    .as_str()
+                    .ok_or(Error::Protocol("invalid refusal delta"))?
+                    .is_empty();
+            }
+        }
         if let Some(part) = d.get("reasoning_content").filter(|v| !v.is_null()) {
             let part = part
                 .as_str()

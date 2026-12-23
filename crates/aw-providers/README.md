@@ -120,6 +120,19 @@ See [multi-instance configuration](../../examples/config.toml) and the
   Use budgets **or** effort, not both. Gemini 3 Pro and 3 Pro Preview
   support low/high levels, not medium.
 
+### Select a strict final answer
+
+- A schema alone uses Responses. For a single live HTTP Turn, set
+  `RequestOptions.schema_protocol` to the exact adapter and supply
+  `TurnOptions.output_schema` separately. No schema text in the prompt,
+  automatic negotiation or fallback. The request needs `options` permission.
+- Chat (standard or OpenRouter) uses strict `response_format.json_schema`;
+  standard Messages uses `output_config.format` alongside any effort.
+  Tool follow-ups keep the schema. Only the final answer is validated.
+  A refusal cannot turn a partial tool proposal into an executable call.
+- This selects a wire format, not a model capability or a grant. A selected
+  snapshot can narrow support. The endpoint can still reject the request.
+
 ## Layer model settings
 
 [One resolver](src/config/policy.rs) for direct HTTP and scoped catalogs.

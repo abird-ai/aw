@@ -75,6 +75,9 @@ pub struct ModelSettings {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestOptions {
+    /// Exact native codec for a separately supplied final answer schema.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_protocol: Option<super::Protocol>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -728,7 +731,23 @@ impl Profile {
         self.resolve_controls(model, observed, None, false)
     }
 
-    pub(super) fn resolve_controls(
+    pub(super) fn request_controls(
+        &self,
+        model: Option<&str>,
+        request: Option<&RequestOptions>,
+        trace: bool,
+    ) -> Result<Controls<'_>> {
+        let patch = request.map(RequestOptions::patch).transpose()?;
+        let mut controls =
+            self.resolve_controls(model, Capabilities::default(), patch.as_ref(), trace);
+        if let Some(protocol) = request.and_then(|r| r.schema_protocol) {
+            self.check_schema_protocol(protocol)?;
+            controls.accept(PolicySource::Request, ModelField::Options, true);
+        }
+        Ok(controls)
+    }
+
+    fn resolve_controls(
         &self,
         model: Option<&str>,
         observed: Capabilities,

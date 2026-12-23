@@ -100,6 +100,7 @@ overrides.max_tokens = ["session", "request"]
 overrides.reasoning = ["session"]
 [model_policy.organization.all.models.reader]
 overrides.max_tokens = ["session"]
+overrides.options = ["session"]
 "#,
         None,
     )?;
@@ -118,7 +119,14 @@ overrides.max_tokens = ["session"]
         Some(3000)
     );
     assert!(profile.resolve_request("reader", &request).is_err());
+    let schema = serde_json::from_str(r#"{"schema_protocol":"messages"}"#).unwrap();
+    assert_eq!(
+        profile.explain_request("writer", &schema)?.sources[&ModelField::Options],
+        PolicySource::Request
+    );
+    assert!(profile.resolve_request("reader", &schema).is_err());
     for patch in [
+        r#"{"schema_protocol":"chat"}"#,
         r#"{"max_tokens":4097}"#,
         r#"{"reset":["reasoning"]}"#,
         r#"{"reset":["capabilities"]}"#,

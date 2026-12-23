@@ -48,9 +48,13 @@ impl Cache {
                     "selected model missing from discovery snapshot",
                 ))?;
         let capabilities = info.admit(local)?;
+        let structured_outputs = info.facets.parameter("structured_outputs");
+        if request.schema_protocol.is_some() && structured_outputs == Some(false) {
+            return Err(Error::Unavailable("selected model rejects strict schemas"));
+        }
         Ok(AdmittedRequest {
             request,
-            structured_outputs: info.facets.parameter("structured_outputs"),
+            structured_outputs,
             model: info.id,
             destination: destination_fingerprint(profile)?,
             token_field: profile.token_field,

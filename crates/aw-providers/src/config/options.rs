@@ -236,6 +236,23 @@ impl Profile {
         Ok(())
     }
 
+    pub(crate) fn check_schema_protocol(&self, requested: Protocol) -> Result<()> {
+        let adapter = self.adapter();
+        if requested != adapter.protocol
+            || !matches!(
+                (adapter.protocol, adapter.dialect),
+                (Protocol::Responses, _)
+                    | (Protocol::Chat, Dialect::Standard | Dialect::Openrouter)
+                    | (Protocol::Messages, Dialect::Standard)
+            )
+        {
+            return Err(Error::Unavailable(
+                "strict schema protocol unavailable for this adapter",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn resolve_model(&self, model: &str) -> Result<ModelContract> {
         self.selected_contract(model, None)
     }
@@ -279,8 +296,7 @@ impl Profile {
         model: Option<&str>,
         request: Option<&super::RequestOptions>,
     ) -> Result<ModelContract> {
-        let patch = request.map(super::RequestOptions::patch).transpose()?;
-        let controls = self.resolve_controls(model, Capabilities::default(), patch.as_ref(), false);
+        let controls = self.request_controls(model, request, false)?;
         self.validate_controls(&controls)?;
         let adapter = self.adapter();
         let dialect = adapter.dialect;

@@ -169,12 +169,7 @@ impl Profile {
     ) -> Result<ModelExplanation> {
         self.resolve_request(model, request)?;
         Ok(self
-            .resolve_controls(
-                Some(model),
-                Default::default(),
-                Some(&request.patch()?),
-                true,
-            )
+            .request_controls(Some(model), Some(request), true)?
             .report)
     }
 

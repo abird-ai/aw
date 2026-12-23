@@ -4,7 +4,7 @@ use crate::{
     config::{destination_fingerprint, Profile},
     Error, Message, Result,
 };
-use aw_agent_core::{InvocationContext, ModelReply, ToolCall};
+use aw_agent_core::{InvocationContext, ModelReply, ToolCall, TurnOptions};
 use sha2::{Digest, Sha256};
 
 pub(super) const MAX_REASONING: usize = 128 * 1024;
@@ -20,20 +20,24 @@ impl Continuation {
         profile: &Profile,
         model: &str,
         contract: crate::config::ModelContract,
-        turn: Option<&InvocationContext>,
+        turn: Option<(&InvocationContext, &TurnOptions)>,
         messages: &[Message],
     ) -> Result<Self> {
         let binding = serde_json::to_vec(&(
             destination_fingerprint(profile)?,
             model,
             contract,
-            turn.map(|ctx| (&ctx.scope, ctx.turn_id, &ctx.purpose, &ctx.identity)),
+            turn.map(|(ctx, _)| (&ctx.scope, ctx.turn_id, &ctx.purpose, &ctx.identity)),
         ))
         .map_err(|_| Error::Protocol("invalid provider continuation binding"))?;
         // Bind every live tool call to the public prefix that produced it.
         // Message serialization always omits the private envelope itself.
         let mut digest = Sha256::new();
         digest.update(binding);
+        if let Some(schema) = turn.and_then(|(_, options)| options.output_schema()) {
+            serde_json::to_writer(&mut digest, schema)
+                .map_err(|_| Error::Protocol("invalid continuation schema"))?;
+        }
         let mut history = std::collections::BTreeMap::new();
         for (index, message) in messages.iter().enumerate() {
             if message.provider_context.is_some() {

@@ -80,6 +80,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Advertised controls.** With a selected OpenRouter parameter list,
   check effective token, sampling, verbosity and reasoning controls.
   Carry strict-output support to Turn preflight without a cache reread.
+- [x] **Native strict answers.** Exact per-request codec under managed
+  options policy. Standard Chat, OpenRouter Chat and standard Messages
+  preserve native controls and tools. Responses remains the default;
+  durable and delegated surfaces unchanged.
 
 ## Remaining work
 
@@ -116,6 +120,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 - [x] `python3 -B examples/sdk-client/test_web_approval.py --aw "$PWD/target/debug/aw" --chrome "$(command -v google-chrome)"`:
   loopback Chrome coding, approval, lost reply and reopen passed.
   Retained daily executable untouched.
+
+### Native strict answers
+
+- [x] Isolated provider media library 114/114 and CLI HTTP 22/22 (commands
+  below). Managed codec selection, snapshot refusal, Chat and Messages
+  through real Agent tool rounds, plain next Turn, and a refusal alongside
+  a tool proposal with usage retained. Formatting and the two strict
+  Clippy targets below passed. No live accounts.
 
 ### Live snapshot admission
 

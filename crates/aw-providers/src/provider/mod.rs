@@ -380,7 +380,7 @@ impl HttpProvider {
                 &self.profile,
                 model,
                 contract,
-                turn.map(|(ctx, _)| ctx),
+                turn,
                 messages,
             )?)
         } else {
@@ -409,8 +409,23 @@ impl HttpProvider {
             )
         };
         if let Some(schema) = output_schema {
-            body["text"]["format"] =
-                json!({"type":"json_schema","name":"answer","strict":true,"schema":schema});
+            match protocol {
+                Protocol::Responses => {
+                    body["text"]["format"] =
+                        json!({"type":"json_schema","name":"answer","strict":true,"schema":schema})
+                }
+                Protocol::Chat => {
+                    body["response_format"] = json!({
+                        "type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":schema}
+                    })
+                }
+                Protocol::Messages => {
+                    body["output_config"]["format"] = json!({"type":"json_schema","schema":schema})
+                }
+                Protocol::Gemini | Protocol::Ollama => {
+                    return Err(Error::Unavailable("unsupported strict schema protocol"))
+                }
+            }
         }
         let request = self
             .client
@@ -575,13 +590,6 @@ impl Profile {
                 "Turn options are unavailable for this OAuth adapter",
             ));
         }
-        if options.output_schema().is_some()
-            && !matches!(self.adapter().protocol, Protocol::Responses)
-        {
-            return Err(Error::Unavailable(
-                "strict final schemas require the Responses adapter",
-            ));
-        }
         if options.has_input_parts() {
             #[cfg(feature = "prompt-image")]
             media::validate(self.adapter(), options)?;
@@ -590,15 +598,24 @@ impl Profile {
                 "this provider build cannot encode prompt parts",
             ));
         }
-        match AdmittedRequest::from_turn(options) {
+        let request = match AdmittedRequest::from_turn(options) {
             Some(admitted) => {
                 if options.output_schema().is_some() && admitted.structured_outputs == Some(false) {
                     return Err(Error::Unavailable("selected model rejects strict schemas"));
                 }
-                Ok(Some(&admitted.request))
+                Some(&admitted.request)
             }
-            None => options.generation(),
+            None => options.generation()?,
+        };
+        let protocol = request.and_then(|r| r.schema_protocol);
+        if options.output_schema().is_some() {
+            self.check_schema_protocol(protocol.unwrap_or(Protocol::Responses))?;
+        } else if protocol.is_some() {
+            return Err(Error::Unavailable(
+                "schema_protocol requires a final answer schema",
+            ));
         }
+        Ok(request)
     }
 }
 impl Provider for HttpProvider {

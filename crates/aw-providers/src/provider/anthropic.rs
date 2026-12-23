@@ -317,6 +317,7 @@ impl Block {
 
 pub(super) struct Decoder {
     pub(super) meta: CompletionMeta,
+    pub(super) structured_answer: bool,
     input_tokens: [Option<u64>; 3],
     blocks: BTreeMap<usize, Block>,
     allow_tools: bool,
@@ -332,6 +333,7 @@ impl Decoder {
     pub(super) fn new(allow_tools: bool, model: &str, profile: &Profile) -> Self {
         Self {
             meta: CompletionMeta::default(),
+            structured_answer: false,
             input_tokens: [None; 3],
             blocks: BTreeMap::new(),
             allow_tools,
@@ -568,6 +570,8 @@ impl Decoder {
                     "end_turn" | "stop_sequence" => "stop",
                     "tool_use" => "tool_calls",
                     "max_tokens" => "length",
+                    "refusal" if self.structured_answer => "refusal",
+                    "model_context_window_exceeded" if self.structured_answer => "length",
                     _ => return Err(Error::Protocol("unsupported Anthropic stop reason")),
                 }
                 .into();
@@ -606,6 +610,15 @@ impl Decoder {
         }
         let mut calls = Vec::new();
         let mut blocks = Vec::new();
+        if self.structured_answer
+            && !self.meta.complete()
+            && self.meta.finish_reason != "tool_calls"
+        {
+            return Ok(ModelReply {
+                meta: self.meta,
+                ..Default::default()
+            });
+        }
         let mut requires_continuation = false;
         for (_, block) in self.blocks {
             if !block.is_closed() {
