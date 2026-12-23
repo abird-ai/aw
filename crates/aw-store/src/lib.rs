@@ -1558,6 +1558,16 @@ impl SessionStore {
         self.inner.state_dir.as_deref()
     }
 
+    /// Scope private host grants to this exclusive owner and fence them on restore.
+    pub fn owner_incarnation(&self) -> Result<(String, u64)> {
+        if self.inner.mode != StoreMode::OwnerLock {
+            return Err(Error::Denied("exclusive Store owner required"));
+        }
+        let connection = self.connection()?;
+        let scope = store_scope::StoreScope::load(&connection)?;
+        Ok((scope.id().as_str().to_owned(), scope.restore_generation()))
+    }
+
     /// The original state directory to exclude from native file observation.
     /// The caller receives a duplicate of the open descriptor, so renames leave
     /// the exclusion attached to the same directory. Memory stores have none.
@@ -2250,9 +2260,15 @@ impl SessionStore {
             .collect::<rusqlite::Result<Vec<_>>>())?;
         ids.iter().map(|id| branch_in(&c, session, id)).collect()
     }
+    /// Library grouping only. A schedule labels its own new conversation,
+    /// never an existing one it later targets or notifies.
     pub fn session_is_autonomous(&self, actor: &PrincipalId, session: &str) -> Result<bool> {
         let c = self.connection()?;
         context::authorize_tree(&c, session, actor)?;
+        #[cfg(feature = "pipelines")]
+        if schedules::started_session(&c, actor, session)? {
+            return Ok(true);
+        }
         db(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM llm_operations WHERE session_id=?1 AND kind='autonomous')",
             [session],

@@ -49,6 +49,23 @@ pub struct PipelineScheduleInfo {
     pub event_subject: Option<String>,
 }
 
+/// Actor-scoped inventory without pipeline inputs or claim credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleSummary {
+    scope: store_scope::StoreScope,
+    actor: PrincipalId,
+    pub id: String,
+    pub generation: u64,
+    pub overlap_policy: ScheduleOverlapPolicy,
+    pub name: String,
+    pub pipeline: String,
+    pub binding: String,
+    pub interval_seconds: u64,
+    pub next_due_at: i64,
+    pub paused: bool,
+    pub last_state: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineScheduleOccurrenceInfo {
@@ -82,6 +99,34 @@ fn validate_schedule_name(name: &str) -> Result<()> {
     {
         return Err(Error::Config(
             "schedule names must be portable 1..128 byte labels".into(),
+        ));
+    }
+    Ok(())
+}
+
+// Both CLI and reviewed changes use the same exact-ID transition. Claims can
+// advance the due time without changing the rule's configuration generation.
+fn write_schedule_state(
+    c: &Connection,
+    user: &str,
+    id: &str,
+    generation: u64,
+    due: i64,
+    paused: bool,
+) -> Result<()> {
+    let state = if paused { "paused" } else { "active" };
+    // Resume keeps a future deadline, but never backfills a missed interval.
+    let changed = db(c.execute(
+        "UPDATE pipeline_schedules
+         SET state=?1, generation=generation+1, updated_at=?2,
+             next_due_at=CASE WHEN ?1='active' AND next_due_at<=?2
+                              THEN ?2 + interval_seconds * 1000000 ELSE next_due_at END
+         WHERE id=?3 AND actor_user_id=?4 AND generation=?5 AND next_due_at=?6 AND state<>?1",
+        params![state, now(), id, user, generation, due],
+    ))?;
+    if changed != 1 {
+        return Err(Error::Conflict(
+            "schedule changed; refresh and review again",
         ));
     }
     Ok(())
@@ -253,6 +298,24 @@ fn occurrence_row(c: &Connection, id: &str) -> Result<PipelineScheduleOccurrence
 
 fn stable_actor_user(c: &Connection, actor: &PrincipalId) -> Result<String> {
     ensure_user_for_principal(c, actor)
+}
+
+// Follow the exact journaled first Turn back to its occurrence. An attempted
+// target, a matching prompt or an Event delivery is not evidence of execution.
+pub(super) fn started_session(c: &Connection, actor: &PrincipalId, session: &str) -> Result<bool> {
+    let owner: Option<String> = db(c
+        .query_row(
+            "SELECT s.actor_user_id FROM runs r
+             JOIN pipeline_step_attempts a ON a.native_run_id=r.id
+             JOIN pipeline_schedule_occurrences o ON o.pipeline_run_id=a.run_id
+             JOIN pipeline_schedules s ON s.id=o.schedule_id
+             WHERE r.session_id=?1 AND r.turn_id=1 AND a.kind='agent'
+               AND a.agent_session_id=r.session_id AND a.agent_branch_id=r.branch_id",
+            [session],
+            |row| row.get(0),
+        )
+        .optional())?;
+    Ok(owner.is_some() && owner == user_for_principal(c, actor)?)
 }
 
 fn claimant_process_live(c: &Connection, claimant: &str, at: i64) -> Result<Option<bool>> {
@@ -538,6 +601,44 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// Browsing must not provision a user, claim an occurrence or start a run.
+    pub fn schedule_summaries(&self, actor: &PrincipalId) -> Result<Vec<ScheduleSummary>> {
+        let c = self.connection()?;
+        let Some(user) = user_for_principal(&c, actor)? else {
+            return Ok(Vec::new());
+        };
+        let scope = store_scope::StoreScope::load(&c)?;
+        let mut query = db(c.prepare(
+            "SELECT s.name,s.binding_id,s.interval_seconds,s.next_due_at,s.state='paused',
+                    (SELECT o.state FROM pipeline_schedule_occurrences o
+                     WHERE o.schedule_id=s.id ORDER BY o.occurrence_no DESC LIMIT 1),
+                    s.pipeline_id,s.id,s.generation,s.overlap_policy='skip'
+             FROM pipeline_schedules s WHERE s.actor_user_id=?1
+             ORDER BY s.next_due_at,s.id LIMIT ?2",
+        ))?;
+        let rows = db(query.query_map(params![user, MAX_SCHEDULES_PER_USER], |r| {
+            Ok(ScheduleSummary {
+                scope: scope.clone(),
+                actor: actor.clone(),
+                name: r.get(0)?,
+                binding: r.get(1)?,
+                interval_seconds: r.get(2)?,
+                next_due_at: r.get(3)?,
+                paused: r.get(4)?,
+                last_state: r.get(5)?,
+                pipeline: r.get(6)?,
+                id: r.get(7)?,
+                generation: r.get(8)?,
+                overlap_policy: if r.get::<_, bool>(9)? {
+                    ScheduleOverlapPolicy::Skip
+                } else {
+                    ScheduleOverlapPolicy::Serial
+                },
+            })
+        }))?;
+        db(rows.collect())
+    }
+
     pub fn schedules(&self, actor: &PrincipalId) -> Result<Vec<PipelineScheduleInfo>> {
         let c = self.connection()?;
         let user = stable_actor_user(&c, actor)?;
@@ -556,6 +657,31 @@ impl SessionStore {
         let c = self.connection()?;
         let user = stable_actor_user(&c, actor)?;
         schedule_row(&c, &user, selector)
+    }
+
+    /// Apply a reviewed inventory action without resolving aliases, provisioning
+    /// a user, or loading the pipeline input. Recheck authority under the lock.
+    pub fn schedule_set_paused_reviewed(
+        &self,
+        actor: &PrincipalId,
+        expected: &ScheduleSummary,
+        paused: bool,
+    ) -> Result<()> {
+        let mut c = self.connection()?;
+        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        if actor != &expected.actor || store_scope::StoreScope::load(&tx)? != expected.scope {
+            return Err(Error::Denied("schedule authority changed"));
+        }
+        let user = user_for_principal(&tx, actor)?.ok_or(Error::Denied("schedule unavailable"))?;
+        write_schedule_state(
+            &tx,
+            &user,
+            &expected.id,
+            expected.generation,
+            expected.next_due_at,
+            paused,
+        )?;
+        db(tx.commit())
     }
 
     pub fn schedule_set_paused(
@@ -578,32 +704,14 @@ impl SessionStore {
             db(tx.commit())?;
             return Ok(current);
         }
-        let at = now();
-        let next_state = if paused { "paused" } else { "active" };
-        // Pause means missed intervals are intentionally not occurrences. When
-        // resuming after the old due time, restart cadence from now instead of
-        // silently backfilling potentially expensive autonomous work. A still-
-        // future due time is preserved.
-        let next_due_at = if !paused && current.next_due_at <= at {
-            at.saturating_add((current.interval_seconds as i64).saturating_mul(1_000_000))
-        } else {
-            current.next_due_at
-        };
-        let changed = db(tx.execute(
-            "UPDATE pipeline_schedules SET state=?1,generation=generation+1,next_due_at=?2,updated_at=?3 \
-             WHERE id=?4 AND actor_user_id=?5 AND generation=?6",
-            params![
-                next_state,
-                next_due_at,
-                at,
-                current.id,
-                user,
-                expected_generation as i64
-            ],
-        ))?;
-        if changed != 1 {
-            return Err(Error::Conflict("schedule generation changed"));
-        }
+        write_schedule_state(
+            &tx,
+            &user,
+            &current.id,
+            expected_generation,
+            current.next_due_at,
+            paused,
+        )?;
         let out = schedule_row(&tx, &stable_actor_user(&tx, actor)?, &current.id)?;
         db(tx.commit())?;
         Ok(out)
@@ -1177,6 +1285,11 @@ mod tests {
             .unwrap();
         assert_eq!(paused.state, "paused");
         assert_eq!(paused.generation, 2);
+        let summaries = store.schedule_summaries(&actor).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].paused);
+        assert_eq!(summaries[0].name, "hourly");
+        assert!(summaries[0].last_state.is_none());
         let same = store
             .schedule_set_paused(&actor, &schedule.id, 2, true)
             .unwrap();
@@ -1208,6 +1321,71 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_schedule_state_is_exact_and_does_not_start_work() {
+        let (store, actor, binding) = setup();
+        let define = |name| {
+            store
+                .schedule_define(
+                    &actor,
+                    name,
+                    &binding.id,
+                    "private input",
+                    600,
+                    ScheduleOverlapPolicy::Skip,
+                    1200,
+                )
+                .unwrap()
+        };
+        let original = define("review");
+        // A legal name can shadow another schedule's ID.
+        let shadow = define(&original.id);
+        let summary = |id: &str| {
+            store
+                .schedule_summaries(&actor)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap()
+        };
+        let shown = summary(&original.id);
+        assert_eq!(shown.overlap_policy, ScheduleOverlapPolicy::Skip);
+        let other = PrincipalId::new("internal:schedule:bob").unwrap();
+        assert!(store
+            .schedule_set_paused_reviewed(&other, &shown, true)
+            .is_err());
+        let mut stale = shown.clone();
+        let (other_store, _, _) = setup();
+        stale.scope = store_scope::StoreScope::load(&other_store.connection().unwrap()).unwrap();
+        assert!(store
+            .schedule_set_paused_reviewed(&actor, &stale, true)
+            .is_err());
+        store
+            .schedule_set_paused_reviewed(&actor, &shown, true)
+            .unwrap();
+        let paused = summary(&original.id);
+        assert!(paused.paused && !summary(&shadow.id).paused);
+        assert_eq!(paused.generation, 2);
+        store
+            .schedule_set_paused_reviewed(&actor, &paused, false)
+            .unwrap();
+        assert!(store
+            .schedule_set_paused_reviewed(&actor, &shown, true)
+            .is_err());
+        let resumed = summary(&original.id);
+        assert_eq!(resumed.generation, 3);
+        assert!(!resumed.paused);
+        assert_eq!(resumed.next_due_at, original.next_due_at);
+        assert!(store
+            .schedule_occurrences(&actor, "review")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.schedule(&actor, "review").unwrap().input,
+            "private input"
+        );
+    }
+
+    #[test]
     fn paused_schedule_cannot_admit_unadmitted_claim_through_store_api() {
         let (store, actor, binding) = setup();
         let schedule = store
@@ -1221,10 +1399,14 @@ mod tests {
                 0,
             )
             .unwrap();
+        let out_of_date = store.schedule_summaries(&actor).unwrap().remove(0);
         let claim = store
             .schedule_claim_due(&actor, "test-client", i64::MAX)
             .unwrap()
             .unwrap();
+        assert!(store
+            .schedule_set_paused_reviewed(&actor, &out_of_date, true)
+            .is_err());
         let paused = store
             .schedule_set_paused(&actor, &schedule.id, schedule.generation, true)
             .unwrap();

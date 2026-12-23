@@ -1714,7 +1714,97 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         assert_eq!(done.output.as_deref(), Some(" answer "));
+        assert!(!store.session_is_autonomous(&a, &session.id).unwrap());
     }
+
+    #[test]
+    fn schedule_labels_only_sessions_it_starts() {
+        for existing in [false, true] {
+            let (store, actor) = setup();
+            let mut task = def();
+            task.steps
+                .retain(|step| !matches!(step, PipelineStep::Approval { .. }));
+            let pipeline = store.pipeline_define(&actor, task).unwrap();
+            let task = store
+                .pipeline_bind(
+                    &actor,
+                    &pipeline.pipeline_id,
+                    None,
+                    PipelineBindingScope::User,
+                    "self",
+                    PipelineBindingMode::Task,
+                )
+                .unwrap();
+            let schedule = store
+                .schedule_define(
+                    &actor,
+                    "daily",
+                    &task.id,
+                    "check",
+                    60,
+                    ScheduleOverlapPolicy::Serial,
+                    0,
+                )
+                .unwrap();
+            let claim = store
+                .schedule_claim_due(&actor, "fixture", schedule.next_due_at)
+                .unwrap()
+                .unwrap();
+            let run = store
+                .schedule_admit_claim(
+                    &actor,
+                    &claim.occurrence.id,
+                    "fixture",
+                    claim.occurrence.claim_generation,
+                )
+                .unwrap();
+            let PipelineDirective::Agent { attempt, input, .. } =
+                store.pipeline_next(&actor, &run.id).unwrap()
+            else {
+                panic!("expected Agent")
+            };
+            let (session, branch) = store.create(&actor, "daily", binding()).unwrap();
+            if existing {
+                finish_original_turn(
+                    &store,
+                    &actor,
+                    &session.id,
+                    &branch.id,
+                    "check",
+                    "ok",
+                    None,
+                    None,
+                );
+            }
+            store
+                .pipeline_note_agent_target(
+                    &actor,
+                    &run.id,
+                    &attempt.id,
+                    &session.id,
+                    &branch.id,
+                    &input,
+                )
+                .unwrap();
+            assert!(!store.session_is_autonomous(&actor, &session.id).unwrap());
+            finish_original_turn(
+                &store,
+                &actor,
+                &session.id,
+                &branch.id,
+                &input,
+                "ok",
+                Some((&run.id, &attempt.id)),
+                None,
+            );
+            assert_eq!(
+                store.session_is_autonomous(&actor, &session.id).unwrap(),
+                !existing
+            );
+            assert_eq!(store.list(&actor).unwrap()[0].id, session.id);
+        }
+    }
+
     #[test]
     fn unresolved_external_intent_keeps_inspectable_target_even_after_deadline() {
         let (store, a) = setup();
