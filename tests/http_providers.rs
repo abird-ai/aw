@@ -209,10 +209,13 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         "candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
         "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}
     });
+    let trailer = serde_json::json!({"candidates":[], "usageMetadata":{
+        "thoughtsTokenCount":3, "totalTokenCount":12
+    }});
     let (base, request) = fixture(
         200,
         "text/event-stream",
-        format!("data: {event}\n\n").into_bytes(),
+        format!("data: {event}\n\ndata: {trailer}\n\n").into_bytes(),
     )
     .await;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -239,8 +242,12 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
         "video/webm"
     );
-    let usage = rx.try_recv().unwrap().observation.usage;
+    let observed = rx.try_recv().unwrap().observation;
+    assert!(!observed.invalid_usage);
+    let usage = observed.usage;
     assert_eq!(usage.totals.input_tokens, Some(7));
+    assert_eq!(usage.totals.output_tokens, Some(5));
+    assert_eq!(usage.reasoning, Some(3));
     assert_eq!(usage.video_input, None);
 
     let mut tariff = ReportedTariff::default();
@@ -252,6 +259,8 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     let estimate = tariff.estimate(&usage, None);
     assert_eq!(estimate.total_pico_usd(), None);
     assert!(estimate.gaps.contains(&Gap::MissingDetail(VideoInputToken)));
+    assert!(estimate.gaps.contains(&Gap::MissingRate(ReasoningToken)));
+    assert_eq!(estimate.lines[&OutputToken].quantity, 2);
     assert!(!estimate.lines.contains_key(&InputToken));
     assert_eq!(estimate.subtotal_pico_usd, Some(2_000_000));
     Ok(())

@@ -102,6 +102,12 @@ fn contradictory_totals_do_not_discard_the_independent_charge() {
     obs.openai(&serde_json::from_str(changed).unwrap(), changed, false);
     assert!(obs.invalid_charge);
     assert_eq!(obs.reported_charge, Some(charge));
+
+    // An omitted hit count does not excuse more misses than prompt tokens.
+    let raw = r#"{"usage":{"prompt_tokens":2,"prompt_cache_miss_tokens":3}}"#;
+    let mut partial = Observation::default();
+    partial.openai(&serde_json::from_str(raw).unwrap(), raw, false);
+    assert!(partial.invalid_usage);
 }
 
 #[test]

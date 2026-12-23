@@ -73,12 +73,20 @@ fn counter(field: &mut Option<u64>, value: &Value, invalid: &mut bool) {
     }
 }
 
+fn invalid_counts(usage: &Value, input: &str, output: &str) -> bool {
+    (!usage.is_null() && !usage.is_object())
+        || [&usage[input], &usage[output]]
+            .iter()
+            .any(|n| !n.is_null() && !n.is_u64())
+}
+
 fn invalid_sum(total: &Value, a: Option<u64>, b: Option<u64>) -> bool {
     !total.is_null()
         && match (total.as_u64(), a, b) {
             (None, _, _) => true,
             (Some(t), Some(a), Some(b)) => a.checked_add(b) != Some(t),
-            _ => false,
+            (Some(t), Some(n), None) | (Some(t), None, Some(n)) => n > t,
+            (_, None, None) => false,
         }
 }
 
@@ -181,6 +189,7 @@ impl Observation {
     pub(crate) fn messages(&mut self, message: &Value, totals: &Usage) {
         self.route(message);
         let u = &message["usage"];
+        self.invalid_usage |= invalid_counts(u, "input_tokens", "output_tokens");
         let b = &mut self.usage;
         b.totals.clone_from(totals);
         let invalid = &mut self.invalid_usage;
@@ -213,6 +222,7 @@ impl Observation {
             &mut self.conflicting_route,
         );
         let u = &value["usageMetadata"];
+        self.invalid_usage |= invalid_counts(u, "promptTokenCount", "candidatesTokenCount");
         let b = &mut self.usage;
         b.totals.clone_from(totals);
         counter(

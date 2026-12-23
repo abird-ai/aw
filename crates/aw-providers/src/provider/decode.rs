@@ -12,6 +12,29 @@ use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Disjoint cumulative counters can arrive in separate events. Replace only
+/// reported components. The first (ordinary) count is required for a total.
+pub(super) fn cumulative_tokens<const N: usize>(
+    parts: &mut [Option<u64>; N],
+    update: [Option<u64>; N],
+) -> Result<Option<u64>> {
+    for (part, next) in parts.iter_mut().zip(update) {
+        if next.is_some() {
+            *part = next;
+        }
+    }
+    let Some((Some(base), details)) = parts.split_first() else {
+        return Ok(None);
+    };
+    details
+        .iter()
+        .flatten()
+        .try_fold(*base, |sum, &n| sum.checked_add(n))
+        .map(Some)
+        .ok_or(Error::Limit("reported token usage overflow"))
+}
+
 fn reason(s: &str) -> &'static str {
     match s {
         "stop" => "stop",

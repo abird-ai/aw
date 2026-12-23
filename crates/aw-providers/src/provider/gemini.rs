@@ -325,6 +325,7 @@ pub(super) struct Decoder {
     parts: Vec<Value>,
     calls: Vec<ToolCall>,
     meta: CompletionMeta,
+    output_tokens: [Option<u64>; 2],
     seen_finish: bool,
     candidate_seen: bool,
     visible_bytes: usize,
@@ -338,6 +339,7 @@ impl Decoder {
             parts: Vec::new(),
             calls: Vec::new(),
             meta: CompletionMeta::default(),
+            output_tokens: [None; 2],
             seen_finish: false,
             candidate_seen: false,
             visible_bytes: 0,
@@ -373,17 +375,13 @@ impl Decoder {
             if let Some(count) = usage.get("promptTokenCount").and_then(Value::as_u64) {
                 self.meta.usage.input_tokens = Some(count);
             }
-            if let Some(count) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-                let thoughts = usage
-                    .get("thoughtsTokenCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                self.meta.usage.output_tokens = Some(
-                    count
-                        .checked_add(thoughts)
-                        .ok_or(Error::Limit("Gemini reported token usage overflow"))?,
-                );
-            }
+            self.meta.usage.output_tokens = super::decode::cumulative_tokens(
+                &mut self.output_tokens,
+                [
+                    usage["candidatesTokenCount"].as_u64(),
+                    usage["thoughtsTokenCount"].as_u64(),
+                ],
+            )?;
         }
         if let Some(obs) = observation {
             obs.gemini(&chunk, &self.meta.usage);
@@ -909,15 +907,16 @@ mod tests {
         let chunks = [
             json!({"candidates":[{"content":{"parts":[{"text":"Hello"}]},
                    "finishReason":"FINISH_REASON_UNSPECIFIED"}]}),
-            json!({"candidates":[{"finishReason":"STOP"}]}),
-            json!({"candidates":[],"usageMetadata":{"promptTokenCount":7,
-                "candidatesTokenCount":2,"thoughtsTokenCount":1}}),
+            json!({"candidates":[{"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":7,"thoughtsTokenCount":1,"candidatesTokenCount":1}}),
+            json!({"candidates":[],"usageMetadata":{"candidatesTokenCount":2}}),
+            json!({"candidates":[],"usageMetadata":{"thoughtsTokenCount":3,"totalTokenCount":12}}),
         ];
         assert_eq!(read_turn(&mut decoder, &chunks).unwrap(), "Hello");
         let reply = decoder.finish().unwrap();
         assert_eq!(reply.meta.finish_reason, "stop");
         assert_eq!(reply.meta.usage.input_tokens, Some(7));
-        assert_eq!(reply.meta.usage.output_tokens, Some(3));
+        assert_eq!(reply.meta.usage.output_tokens, Some(5));
     }
 
     #[test]

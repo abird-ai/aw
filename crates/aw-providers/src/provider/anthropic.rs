@@ -34,21 +34,24 @@ fn usize_field(obj: &Value, key: &str) -> Result<usize> {
 }
 // Anthropic reports uncached, cache-write and cache-read input tokens
 // separately. Preserve the total without asserting unreported usage is zero.
-fn input_usage(usage: &Value) -> Result<Option<u64>> {
-    let Some(mut total) = usage.get("input_tokens").and_then(Value::as_u64) else {
-        return Ok(None);
+fn input_usage(parts: &mut [Option<u64>; 3], usage: &Value) -> Result<Option<u64>> {
+    let cache = |key: &str| {
+        usage
+            .get(key)
+            .map(|v| {
+                v.as_u64()
+                    .ok_or(Error::Protocol("invalid Anthropic cache token usage"))
+            })
+            .transpose()
     };
-    for key in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
-        if let Some(value) = usage.get(key) {
-            let amount = value
-                .as_u64()
-                .ok_or(Error::Protocol("invalid Anthropic cache token usage"))?;
-            total = total
-                .checked_add(amount)
-                .ok_or(Error::Limit("Anthropic token usage overflow"))?;
-        }
-    }
-    Ok(Some(total))
+    super::decode::cumulative_tokens(
+        parts,
+        [
+            usage["input_tokens"].as_u64(),
+            cache("cache_creation_input_tokens")?,
+            cache("cache_read_input_tokens")?,
+        ],
+    )
 }
 
 fn append(out: &mut String, part: &str, cap: usize) -> Result<()> {
@@ -314,6 +317,7 @@ impl Block {
 
 pub(super) struct Decoder {
     pub(super) meta: CompletionMeta,
+    input_tokens: [Option<u64>; 3],
     blocks: BTreeMap<usize, Block>,
     allow_tools: bool,
     require_signature: bool,
@@ -328,6 +332,7 @@ impl Decoder {
     pub(super) fn new(allow_tools: bool, model: &str, profile: &Profile) -> Self {
         Self {
             meta: CompletionMeta::default(),
+            input_tokens: [None; 3],
             blocks: BTreeMap::new(),
             allow_tools,
             require_signature: requires_signature(profile),
@@ -371,7 +376,8 @@ impl Decoder {
                         "Anthropic response model differs from request",
                     ));
                 }
-                self.meta.usage.input_tokens = input_usage(&value["message"]["usage"])?;
+                self.meta.usage.input_tokens =
+                    input_usage(&mut self.input_tokens, &value["message"]["usage"])?;
                 if let Some(output) = value["message"]["usage"]["output_tokens"].as_u64() {
                     self.meta.usage.output_tokens = Some(output);
                 }
@@ -568,9 +574,8 @@ impl Decoder {
                 // message_delta is the authoritative final output-token count.
                 // Missing means unknown, never infer zero from message_start.
                 self.meta.usage.output_tokens = value["usage"]["output_tokens"].as_u64();
-                if let Some(total) = input_usage(&value["usage"])? {
-                    self.meta.usage.input_tokens = Some(total);
-                }
+                self.meta.usage.input_tokens =
+                    input_usage(&mut self.input_tokens, &value["usage"])?;
                 if let Some(obs) = observation {
                     obs.messages(&value, &self.meta.usage);
                 }
@@ -750,38 +755,46 @@ mod tests {
 
     #[test]
     fn cache_usage_sums_without_forging_unknown_or_overflowed_tokens() {
+        let initial = |usage: &Value| input_usage(&mut [None; 3], usage);
         assert_eq!(
-            input_usage(&json!({"input_tokens":3,"cache_creation_input_tokens":4,
+            initial(&json!({"input_tokens":3,"cache_creation_input_tokens":4,
             "cache_read_input_tokens":5}))
             .unwrap(),
             Some(12)
         );
         assert_eq!(
-            input_usage(&json!({"cache_read_input_tokens":100})).unwrap(),
+            initial(&json!({"cache_read_input_tokens":100})).unwrap(),
             None
         );
-        assert!(input_usage(&json!({"input_tokens":1,"cache_read_input_tokens":-1})).is_err());
-        assert!(input_usage(&json!({"input_tokens":u64::MAX,
+        assert!(initial(&json!({"input_tokens":1,"cache_read_input_tokens":-1})).is_err());
+        assert!(initial(&json!({"input_tokens":u64::MAX,
             "cache_read_input_tokens":1}))
         .is_err());
     }
 
     #[test]
-    fn separate_cache_totals_and_ttl_survive_output_only_delta() {
-        let mut decoder = Decoder::new(false, "claude-test", &profile());
-        let mut obs = crate::metering::Observation::default();
+    fn cache_and_ordinary_input_counters_update_independently() {
         let first = json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"claude-test",
             "usage":{"input_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":9,
             "cache_creation":{"ephemeral_1h_input_tokens":4,"ephemeral_5m_input_tokens":5}}}});
-        decoder
-            .event_observed(&first.to_string(), Some(&mut obs))
-            .unwrap();
-        for data in end("end_turn") {
-            decoder.event_observed(&data, Some(&mut obs)).unwrap();
+        for (usage, expected) in [
+            (json!({"output_tokens":7}), 17),
+            (json!({"output_tokens":7,"input_tokens":6}), 18),
+            (json!({"output_tokens":7,"cache_read_input_tokens":0}), 14),
+        ] {
+            let mut decoder = Decoder::new(false, "claude-test", &profile());
+            let mut obs = crate::metering::Observation::default();
+            let delta =
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":usage});
+            for data in [&first, &delta] {
+                decoder
+                    .event_observed(&data.to_string(), Some(&mut obs))
+                    .unwrap();
+            }
+            assert_eq!(obs.usage.totals.input_tokens, Some(expected));
+            assert_eq!(obs.usage.totals.output_tokens, Some(7));
+            assert_eq!((obs.usage.write_5m, obs.usage.write_1h), (Some(5), Some(4)));
         }
-        assert_eq!(obs.usage.totals.input_tokens, Some(17));
-        assert_eq!(obs.usage.totals.output_tokens, Some(7));
-        assert_eq!((obs.usage.write_5m, obs.usage.write_1h), (Some(5), Some(4)));
     }
 
     #[test]

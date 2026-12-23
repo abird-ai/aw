@@ -55,7 +55,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   rates, disjoint usage, conditional tariffs and independent reported
   charges. Handle lost streams, retries and matching late charges in
   process. Missing audio and video counts preclude a full text-only
-  estimate. CLI estimates use explicit quantities, not stored Turns.
+  estimate. Messages input and Gemini output totals retain independent
+  cumulative counters across partial frames. CLI estimates use explicit
+  quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
   Text and native tool rounds, accepted Turn confirmation and explicit
@@ -178,6 +180,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Split usage frames: reproduced Messages 6 instead of 18 input
+  tokens and Gemini 2 instead of 5 output on `99257ed9`. Rechecked
+  independent counters, explicit zero and an impossible cache miss
+  count. The Gemini loopback trailer now gives 2 candidate + 3 reasoning
+  tokens, 2 microUSD ordinary output and no full video estimate.
+  Isolated provider library 113/113, HTTP 21/21. Repeated fmt, strict
+  Clippy, both feature cuts (same two warnings), full CLI build,
+  `test_responses_input.py`, `test_web_approval.py` and native PTY
+  (15/15) above. All passed; daily executable unchanged.
 - [x] Missing media detail (`58f8b341`): reproduced a false 9 microUSD total for a
   loopback Gemini video with only 7 input and 2 output tokens reported.
   After the fix: no total, 2 microUSD output subtotal. Also checked omitted

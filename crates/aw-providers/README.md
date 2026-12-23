@@ -271,8 +271,11 @@ user's settings elsewhere.
   and a reported charge. Neither a terminal event nor a retry settles it.
 - [Breakdown](src/metering/observation.rs) uses **inclusive** totals.
   Anthropic's separate cache counters join ordinary input; Gemini thoughts
-  join candidate output. Chat and Responses details already sit inside
-  totals. Cache write lifetimes sit inside writes. Never add them again.
+  join candidate output. Each cumulative component replaces its previous
+  value, including zero. A partial frame does not clear omitted components.
+  Without an ordinary input or candidate count the respective total stays
+  unknown. Chat and Responses details already sit inside totals. Cache
+  write lifetimes sit inside writes. Never add them again.
 - If a dispatched audio or video part lacks an input token count, a
   text-only rate card cannot price the ordinary remainder. Check
   `MissingDetail` and any ambiguous cache overlap. An explicit zero
