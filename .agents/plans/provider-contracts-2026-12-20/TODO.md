@@ -71,6 +71,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   dispatch credential. Check OpenRouter reasoning budgets against known
   output and context ceilings even without an explicit request maximum.
   No cache reads in the Agent loop or changes to grants.
+- [x] **Discovery consistency.** Check all pages before publishing. Keep
+  the lower model/provider output limit and intersect tool flags. Reject
+  malformed limits and conflicting duplicate observations.
 
 ## Remaining work
 
@@ -140,6 +143,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Typed contracts and discovery
 
+- [x] Reproduced two bad refreshes on `2282b631`: conflicting rows and
+  a malformed output limit both published 1,024 tokens. Rebuilt full
+  CLI + isolated `test_responses_input.py`: identical rows accepted,
+  both bad refreshes refused; retained 256 over 1,024, rejected 257
+  before inference and used 256 across the tool call. Provider library
+  113/113, HTTP 20/20; fmt, strict Clippy and feature cuts above passed
+  (same two minimal warnings).
 - [x] `cargo test -p aw-providers --features prompt-media --lib` 96/96,
   `cargo test -p aw-cli --test http_providers` 11/11 and
   `cargo test -p aw-cli --lib local_settings` 4/4. Includes actual

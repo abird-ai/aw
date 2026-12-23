@@ -239,6 +239,10 @@ user's settings elsewhere.
   report modalities, parameters, reasoning defaults and efforts. Only
   `aw model endpoints AUTHOR/MODEL --provider-profile openrouter` requests
   serving variants. One public read, no key, probing or route selection.
+- On refresh, identical observations for an ID collapse across pages.
+  Conflicting rows, malformed token limits or invalid parameter lists
+  fail before replacing the cache. Within one row the tighter output
+  ceiling and any explicit tool denial win. Null limits remain unknown.
 - [Require a fresh observation](../../.agents/docs/SDK.md#require-a-model-snapshot)
   for one memory-only Turn with `Cache::admit_request`. This opt-in check
   intersects the local contract with the exact cached model. A local

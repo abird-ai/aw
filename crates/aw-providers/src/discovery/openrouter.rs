@@ -1,5 +1,5 @@
 //! OpenRouter catalog dialect. Never inferred from model IDs or a Chat dialect.
-use super::{discovery_endpoint, label};
+use super::{discovery_endpoint, label, token_limit};
 use crate::{
     catalog::{ModelFacets, ModelInfo, RateUnit, ReasoningInfo, ReportedRate, ReportedTariff},
     config::{validate_model, CatalogRoute, Profile},
@@ -75,14 +75,6 @@ pub(super) fn endpoints(model: &str, value: &Value) -> Result<Vec<EndpointInfo>>
         .map(|entry| {
             let required =
                 |key| label(entry, key).ok_or(Error::Protocol("missing endpoint identity"));
-            let limit = |key: &str| match &entry[key] {
-                Value::Null => Ok(None),
-                v => v
-                    .as_u64()
-                    .filter(|n| (1..=1_000_000_000).contains(n))
-                    .map(Some)
-                    .ok_or(Error::Protocol("invalid endpoint token limit")),
-            };
             Ok(EndpointInfo {
                 provider_name: required("provider_name")?,
                 name: required("name")?,
@@ -91,9 +83,9 @@ pub(super) fn endpoints(model: &str, value: &Value) -> Result<Vec<EndpointInfo>>
                 quantization: label(entry, "quantization"),
                 service_tier: label(entry, "service_tier"),
                 status: entry["status"].as_i64(),
-                context_tokens: limit("context_length")?,
-                max_prompt_tokens: limit("max_prompt_tokens")?,
-                max_completion_tokens: limit("max_completion_tokens")?,
+                context_tokens: token_limit(&entry["context_length"])?,
+                max_prompt_tokens: token_limit(&entry["max_prompt_tokens"])?,
+                max_completion_tokens: token_limit(&entry["max_completion_tokens"])?,
                 facets: facets(entry)?,
             })
         })

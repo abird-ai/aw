@@ -10,7 +10,11 @@ use futures_util::StreamExt;
 pub use openrouter::{EndpointInfo, EndpointListing};
 use reqwest::Url;
 use serde_json::Value;
-use std::{collections::BTreeSet, io::Read, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    time::Duration,
+};
 
 const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
@@ -146,8 +150,7 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
         ));
     }
     let openrouter = adapter.endpoint.catalog == CatalogRoute::OpenRouter;
-    let mut models = Vec::new();
-    let mut names = BTreeSet::new();
+    let mut models = BTreeMap::new();
     let mut cursors = BTreeSet::new();
     let mut cursor = None::<String>;
     let mut bytes_total = 0usize;
@@ -174,12 +177,16 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
             }
         }
         for info in entries {
-            if names.insert(info.id.clone()) {
-                if models.len() >= MAX_MODELS {
-                    return Err(Error::Limit("model list too large"));
+            if let Some(previous) = models.get(&info.id) {
+                if previous != &info {
+                    return Err(Error::Protocol("conflicting observations for one model ID"));
                 }
-                models.push(info);
+                continue;
             }
+            if models.len() >= MAX_MODELS {
+                return Err(Error::Limit("model list too large"));
+            }
+            models.insert(info.id.clone(), info);
         }
         let Some(next) = next else {
             if models.is_empty() {
@@ -187,8 +194,7 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
                     "provider returned no usable models; enter a model ID manually".into(),
                 ));
             }
-            models.sort_by(|a, b| a.id.cmp(&b.id));
-            return Ok(models);
+            return Ok(models.into_values().collect());
         };
         if next.is_empty()
             || next.len() > 512
@@ -223,6 +229,18 @@ pub(crate) fn discovery_endpoint(profile: &Profile) -> Result<Url> {
     Ok(url)
 }
 
+// A malformed ceiling cannot become an absent (unconstrained) observation.
+fn token_limit(value: &Value) -> Result<Option<u64>> {
+    match value {
+        Value::Null => Ok(None),
+        v => v
+            .as_u64()
+            .filter(|n| (1..=1_000_000_000).contains(n))
+            .map(Some)
+            .ok_or(Error::Protocol("invalid catalog token limit")),
+    }
+}
+
 pub(crate) fn parse_page(
     kind: ProviderKind,
     value: &Value,
@@ -246,7 +264,6 @@ pub(crate) fn parse_page(
         return Err(Error::Limit("model page too large"));
     }
     let mut models = Vec::new();
-    let positive = |value: &Value| value.as_u64().filter(|n| *n > 0 && *n <= 1_000_000_000);
     for entry in entries {
         let Some(raw) = entry.get(primary).and_then(Value::as_str).or_else(|| {
             if kind == ProviderKind::Ollama {
@@ -273,8 +290,8 @@ pub(crate) fn parse_page(
         match kind {
             ProviderKind::Anthropic => {
                 info.display_name = label(entry, "display_name");
-                info.input_tokens = entry.get("max_input_tokens").and_then(positive);
-                info.output_tokens = entry.get("max_tokens").and_then(positive);
+                info.input_tokens = token_limit(&entry["max_input_tokens"])?;
+                info.output_tokens = token_limit(&entry["max_tokens"])?;
                 info.supports_thinking = entry
                     .pointer("/capabilities/thinking/supported")
                     .and_then(Value::as_bool);
@@ -297,8 +314,8 @@ pub(crate) fn parse_page(
                     continue;
                 }
                 info.display_name = label(entry, "displayName");
-                info.input_tokens = entry.get("inputTokenLimit").and_then(positive);
-                info.output_tokens = entry.get("outputTokenLimit").and_then(positive);
+                info.input_tokens = token_limit(&entry["inputTokenLimit"])?;
+                info.output_tokens = token_limit(&entry["outputTokenLimit"])?;
                 info.supports_thinking = entry.get("thinking").and_then(Value::as_bool);
             }
             ProviderKind::Openai
@@ -306,24 +323,24 @@ pub(crate) fn parse_page(
             | ProviderKind::Azure
             | ProviderKind::OpenaiResponses => {
                 info.display_name = label(entry, "name");
-                info.context_tokens = entry.get("context_length").and_then(positive);
-                info.input_tokens = entry.get("max_input_tokens").and_then(positive);
-                info.output_tokens = entry
-                    .pointer("/top_provider/max_completion_tokens")
-                    .and_then(positive)
-                    .or_else(|| entry.get("max_output_tokens").and_then(positive));
+                info.context_tokens = token_limit(&entry["context_length"])?;
+                info.input_tokens = token_limit(&entry["max_input_tokens"])?;
+                info.output_tokens = token_limit(&entry["max_output_tokens"])?
+                    .into_iter()
+                    .chain(token_limit(
+                        &entry["top_provider"]["max_completion_tokens"],
+                    )?)
+                    .min();
                 info.supports_thinking = entry.get("reasoning").and_then(Value::as_bool);
-                if let Some(parameters) =
-                    entry.get("supported_parameters").and_then(Value::as_array)
-                {
-                    info.supports_tools =
-                        Some(parameters.iter().any(|p| p.as_str() == Some("tools")));
-                }
-                if info.supports_tools.is_none() {
-                    info.supports_tools = entry
-                        .pointer("/capabilities/supports/tool_calls")
-                        .and_then(Value::as_bool);
-                }
+                let listed = match &entry["supported_parameters"] {
+                    Value::Null => None,
+                    Value::Array(params) if params.iter().all(Value::is_string) => {
+                        Some(params.iter().any(|p| p == "tools"))
+                    }
+                    _ => return Err(Error::Protocol("invalid supported_parameters list")),
+                };
+                let calls = entry["capabilities"]["supports"]["tool_calls"].as_bool();
+                info.supports_tools = listed.into_iter().chain(calls).min();
                 if openrouter {
                     openrouter::enrich(&mut info, entry)?;
                 }
@@ -407,6 +424,20 @@ mod tests {
         assert_eq!(models[0].context_tokens, Some(512));
         assert_eq!(models[0].output_tokens, Some(128));
         assert_eq!(models[0].supports_thinking, Some(false));
+    }
+
+    #[test]
+    fn simultaneous_catalog_limits_intersect_and_a_tool_denial_wins() {
+        let data = serde_json::json!({"data":[
+            {"id":"a", "max_output_tokens":512, "top_provider":{"max_completion_tokens":128},
+             "supported_parameters":["tools"], "capabilities":{"supports":{"tool_calls":false}}},
+            {"id":"b", "max_output_tokens":null, "top_provider":{"max_completion_tokens":64},
+             "supported_parameters":[], "capabilities":{"supports":{"tool_calls":true}}}
+        ]});
+        let (models, _) = parse_page(ProviderKind::Openai, &data, true).unwrap();
+        assert_eq!(models[0].output_tokens, Some(128));
+        assert_eq!(models[1].output_tokens, Some(64));
+        assert!(models.iter().all(|m| m.supports_tools == Some(false)));
     }
 
     #[test]
