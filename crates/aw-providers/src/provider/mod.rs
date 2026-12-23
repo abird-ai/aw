@@ -591,7 +591,12 @@ impl Profile {
             ));
         }
         match AdmittedRequest::from_turn(options) {
-            Some(admitted) => Ok(Some(&admitted.request)),
+            Some(admitted) => {
+                if options.output_schema().is_some() && admitted.structured_outputs == Some(false) {
+                    return Err(Error::Unavailable("selected model rejects strict schemas"));
+                }
+                Ok(Some(&admitted.request))
+            }
             None => options.generation(),
         }
     }

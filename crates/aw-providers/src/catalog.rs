@@ -256,7 +256,11 @@ impl ModelInfo {
                 .map(|list| list.iter().any(|s| s == kind))
         };
         Capabilities {
-            tools: self.supports_tools,
+            tools: self
+                .supports_tools
+                .into_iter()
+                .chain(self.facets.parameter("tools"))
+                .min(),
             thinking: self.supports_thinking,
             context_tokens: self.context_tokens.and_then(|n| n.try_into().ok()),
             image_input: input("image"),

@@ -3,8 +3,8 @@ use super::{fresh_at, now, Cache, CredentialCheck, ModelInfo};
 use crate::{
     config::{
         destination_fingerprint, Capabilities, CatalogRoute, DiscoveryMode,
-        GenerationOptions::Openrouter, ModelContract, Profile, RequestOptions, RouterReasoning,
-        TokenField,
+        GenerationOptions::{Openrouter, Responses},
+        ModelContract, Profile, RequestOptions, RouterReasoning, TokenField,
     },
     Error, Result,
 };
@@ -14,6 +14,7 @@ use aw_agent_core::TurnOptions;
 /// Neither a model grant, a serving-route pin nor a price quote.
 pub struct AdmittedRequest {
     pub(crate) request: RequestOptions,
+    pub(crate) structured_outputs: Option<bool>,
     model: String,
     destination: String,
     token_field: TokenField,
@@ -49,6 +50,7 @@ impl Cache {
         let capabilities = info.admit(local)?;
         Ok(AdmittedRequest {
             request,
+            structured_outputs: info.facets.parameter("structured_outputs"),
             model: info.id,
             destination: destination_fingerprint(profile)?,
             token_field: profile.token_field,
@@ -103,9 +105,7 @@ impl ModelInfo {
             .capabilities
             .constrain(self.observed_capabilities());
         contract.check_generation()?;
-        if let Some(reasoning) = &self.facets.reasoning {
-            reasoning.check_request(contract)?;
-        }
+        self.facets.check_request(contract)?;
         let capacity = self
             .output_tokens
             .into_iter()
@@ -128,6 +128,52 @@ impl ModelInfo {
             }
         }
         Ok(contract.capabilities)
+    }
+}
+
+impl super::ModelFacets {
+    fn check_request(&self, contract: ModelContract) -> Result<()> {
+        if contract.max_tokens.is_some() && self.parameter("max_tokens") == Some(false) {
+            return Err(Error::Unavailable("selected model rejects max_tokens"));
+        }
+        if contract.temperature.is_some() && self.parameter("temperature") == Some(false) {
+            return Err(Error::Unavailable("selected model rejects temperature"));
+        }
+        if matches!(contract.options, Some(Responses { .. }))
+            && self.parameter("verbosity") == Some(false)
+        {
+            return Err(Error::Unavailable("selected model rejects verbosity"));
+        }
+        let details = self.reasoning.as_ref();
+        if let Some(reasoning) = details {
+            reasoning.check_request(contract)?;
+        }
+        if self.parameter("reasoning") != Some(false) {
+            return Ok(());
+        }
+        // A more specific claim covers only that control, not all reasoning.
+        let supported = match contract.options {
+            Some(Openrouter {
+                reasoning: RouterReasoning::MaxTokens(_),
+            }) => details.is_some_and(|r| r.supports_max_tokens == Some(true)),
+            Some(Openrouter {
+                reasoning: RouterReasoning::Enabled,
+            }) => false,
+            _ if contract.reasoning_effort.is_some()
+                || matches!(contract.options, Some(Openrouter { .. })) =>
+            {
+                self.parameter("reasoning_effort") == Some(true)
+                    || (contract.thinking == Some(true)
+                        && details.is_some_and(|r| r.supported_efforts.is_some()))
+            }
+            _ => true,
+        };
+        if !supported {
+            return Err(Error::Unavailable(
+                "selected model rejects reasoning control",
+            ));
+        }
+        Ok(())
     }
 }
 

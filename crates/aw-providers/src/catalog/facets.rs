@@ -26,6 +26,14 @@ pub struct ReasoningInfo {
 }
 
 impl ModelFacets {
+    // OpenRouter lists normalized controls, not per-codec JSON field names.
+    // The absence of a list is not an empty list.
+    pub(super) fn parameter(&self, name: &str) -> Option<bool> {
+        self.supported_parameters
+            .as_ref()
+            .map(|params| params.iter().any(|p| p == name))
+    }
+
     pub(super) fn empty(&self) -> bool {
         *self == Self::default()
     }

@@ -248,6 +248,13 @@ user's settings elsewhere.
   intersects the local contract with the exact cached model. A local
   correction in the display projection cannot erase a discovery refusal.
   Missing facts remain unknown. Refresh separately; no automatic fallback.
+- OpenRouter `supported_parameters` is a list of normalized controls. If
+  present, check `max_tokens` (also Responses `max_output_tokens`),
+  `temperature`, `verbosity`, tools and reasoning. An effort listing
+  alone does not imply support for a token budget. A specific reasoning
+  descriptor can cover the named effort or budget. Strict Responses
+  schemas require `structured_outputs`, not just `response_format`.
+  An absent list imposes no additional restriction; an empty list does.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
   pricing. The simple token projection omits conditional prices, discounts
   and nonzero request fees. Use `Cache::quote` for the whole selected card.

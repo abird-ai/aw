@@ -180,7 +180,7 @@ fn events(text: &str, items: Vec<Value>) -> Reply {
     ));
     (200, "text/event-stream", data.into_bytes())
 }
-fn answer(text: &str) -> Reply {
+pub(super) fn answer(text: &str) -> Reply {
     events(text, vec![message(text)])
 }
 

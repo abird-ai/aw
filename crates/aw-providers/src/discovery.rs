@@ -631,6 +631,13 @@ mod tests {
         let mut budgeted = info.clone();
         budgeted.facets.reasoning = None;
         let budget = |n| contract(RouterReasoning::MaxTokens(n));
+        assert!(budgeted.admit(budget(64)).is_err());
+        budgeted.facets.supported_parameters = Some(vec!["reasoning_effort".into()]);
+        assert!(budgeted
+            .admit(contract(RouterReasoning::Effort(High)))
+            .is_ok());
+        assert!(budgeted.admit(budget(64)).is_err());
+        budgeted.facets.supported_parameters = Some(vec!["reasoning".into()]);
         assert!(budgeted.admit(budget(4095)).is_ok());
         assert!(budgeted.admit(budget(4096)).is_err());
         budgeted.output_tokens = Some(512);

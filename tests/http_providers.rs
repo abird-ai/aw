@@ -499,6 +499,76 @@ async fn model_constraints_follow_the_selected_connection_without_granting_model
     assert_eq!(body["reasoning_effort"], "high");
 }
 
+#[cfg(feature = "structured-output")]
+#[tokio::test]
+async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+    use aw_agent_core::{Agent, AgentOptions, OutputSchema, TurnOptions};
+    use std::sync::Arc;
+
+    let (base, mut requests) = script(vec![compaction::answer(r#"{"value":1}"#)]).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::OpenaiResponses, base);
+    profile.dialect = Some(config::Dialect::Openrouter);
+    profile.max_tokens = Some(128);
+    let dir = test_support::temp_dir("schema-snapshot");
+    let cache = Cache::at(&dir);
+    let mut model = ModelInfo::configured("writer".into());
+    model.origin = ModelOrigin::ProviderDiscovery;
+    let select = |parameters: &[&str], request| {
+        let mut info = model.clone();
+        info.facets.supported_parameters = Some(parameters.iter().map(|s| s.to_string()).collect());
+        cache.store(
+            &profile,
+            vec![info],
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )?;
+        cache.admit_request(&profile, "writer", request)
+    };
+    // Check inherited controls as well as explicit overrides, including zero.
+    assert!(select(&[], config::RequestOptions::default()).is_err());
+    let request = config::RequestOptions {
+        temperature: Some(0.0),
+        options: Some(config::GenerationOptions::Responses {
+            verbosity: config::Verbosity::Low,
+        }),
+        ..Default::default()
+    };
+    assert!(select(&["max_tokens", "verbosity"], request.clone()).is_err());
+    assert!(select(&["max_tokens", "temperature"], request.clone()).is_err());
+
+    let mut params = vec!["max_tokens", "temperature", "verbosity", "response_format"];
+    let prior = select(&params, request.clone())?;
+    params.push("structured_outputs");
+    let current = select(&params, request)?;
+    std::fs::remove_dir_all(dir)?;
+    let mut options = TurnOptions::default().with_generation(prior);
+    profile.validate_model_options("writer", &options)?;
+    options.output_schema = Some(OutputSchema::from_slice(
+        br#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#,
+    )?);
+    assert!(matches!(
+        profile.validate_model_options("writer", &options),
+        Err(aw::Error::Unavailable(
+            "selected model rejects strict schemas"
+        ))
+    ));
+
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+    let turn = agent
+        .prompt_with_options("go", &options.with_generation(current), pending(), |_| {
+            Ok(())
+        })
+        .await?;
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    let (_, body) = requests.pop().unwrap().await.unwrap();
+    assert_eq!(body["max_output_tokens"], 128);
+    assert_eq!(body["temperature"], 0.0);
+    assert_eq!(body["text"]["verbosity"], "low");
+    assert_eq!(body["text"]["format"]["strict"], true);
+    Ok(())
+}
+
 #[tokio::test]
 async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Result<()> {
     use aw_agent_core::{Agent, AgentOptions, PrincipalId, ToolEffect, ToolPolicy, TurnOptions};

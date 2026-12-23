@@ -12,6 +12,8 @@ final UX acceptance.
   is available in the SDK and CLI. Conflicting rows or malformed limits
   fail refresh without replacing the previous observation. Refresh
   explicitly to pick up tighter limits; no cache migration or model grant.
+  OpenRouter parameter evidence covers inherited controls and a strict
+  schema attached after selection. Omitted lists remain unknown.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
   qualify further controls and media by exact codec, custody and cost.
   Production journals, settlement across restarts and live trials have

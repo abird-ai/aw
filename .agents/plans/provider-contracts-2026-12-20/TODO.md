@@ -74,6 +74,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Discovery consistency.** Check all pages before publishing. Keep
   the lower model/provider output limit and intersect tool flags. Reject
   malformed limits and conflicting duplicate observations.
+- [x] **Advertised controls.** With a selected OpenRouter parameter list,
+  check effective token, sampling, verbosity and reasoning controls.
+  Carry strict-output support to Turn preflight without a cache reread.
 
 ## Remaining work
 
@@ -113,6 +116,12 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] Parameter-list checks: 113/113 provider, 21/21 HTTP, fmt, strict
+  Clippy and feature cuts below (same two minimal warnings). A synthetic
+  OpenRouter Responses selection rejected an added schema with only
+  `response_format`. With `structured_outputs` the Agent sent the strict
+  schema, 128-token limit, temperature 0 and low verbosity to loopback
+  after cache removal. Effort-only Chat support did not admit a budget.
 - [x] Isolated `cargo test -p aw-providers --features prompt-media --lib`
   111/111 and `cargo test -p aw-cli --test http_providers` 19/19 (built
   with `--no-run`, ran the binaries in a private namespace). Covered stale,

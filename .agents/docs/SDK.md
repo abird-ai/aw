@@ -1649,6 +1649,10 @@ let options = TurnOptions::default().with_generation(admitted);
   limits. Excessive `max_tokens` fails rather than being clamped. Unknown
   fields do not prove support. No prompt token count, serving-endpoint pin,
   price guarantee or grant. No change to other Turns or Agent metadata.
+- When OpenRouter supplies a [parameter list](../../crates/aw-providers/README.md#resolve-model-capabilities-and-rates),
+  admission checks the resolved settings, including inherited values and
+  explicit zero. Turn preflight checks a strict schema against the same
+  selection, even if attached later. It never drops an unsupported setting.
 - Keep this process-local. The selection and key verifier are not request
   JSON, history or durable configuration. A cache edit cannot change the
   selected evidence. For a new selection call `admit_request` again.
