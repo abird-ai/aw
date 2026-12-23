@@ -185,8 +185,10 @@ an explicit checkout root. Starting at that root, it reviews a linked
 worktree without moving Files, cancels setup, then checks first send, a
 pinned preview, both Git comparisons and file history across external edits,
 restoration, rename, replacement and deletion. After that owner exits,
-native Activity opens the saved write with tools off. A paired Agent
-browser does not have the standalone owner’s file history.
+native Activity opens the saved write with tools off. Restarting the
+browser owner does not reconstruct observations: even identical bytes
+appear under **Other changes** when Git sees changes but no live owner
+can attribute them. A paired Agent browser has no standalone file history.
 The fixture does not use your repository or test a real model.
 
 The retained A1 handoff binary predates these presets.

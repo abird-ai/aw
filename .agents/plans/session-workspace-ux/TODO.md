@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `f39bedf3` — Native Activity links
+
+- Open an exact recorded tool in Conversation. Keep the originating row
+  on return; ambiguous or absent headings fall back to the turn.
+
 ### `c4f40d57` — Native Git labels
 
 - Show local and remote-tracking names first without changing selection
@@ -260,6 +265,15 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
   without another provider request or recreating the deleted file.
   The two-AwNode `--agents --agent-native` journey also passed, including
   denial, source replacement and the original local shell and draft.
+
+**Cold file history · after `f39bedf3`**
+
+- Full Chrome approval command passed. Restore the exact approved bytes
+  externally after owner exit. The next owner showed the saved answer,
+  empty Touched, staged + unstaged **Other changes**, no edit attribution.
+  Touch at 390 px opened Changes and returned focus to that same row.
+  Confirmed unchanged replacement, index and provider count. This covers
+  loss of owner-local observations, not durable history or process tracing.
 
 The full journeys below remain open. Reuse existing fixtures for combined
 changes, not a new test framework or a gate per helper. Record executed

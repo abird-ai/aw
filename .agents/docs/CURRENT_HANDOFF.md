@@ -20,11 +20,12 @@ to work alongside UX or leave this implementation to a separate agent.
   distinct. See the [executed checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   before extending [native](WORKSPACE.md#native-surfaces) or
   [browser](BROWSER-WORKSPACE.md#workspace-navigation) behavior.
-- **Next.** Check lost file history on cold owner recovery. Native Activity
-  can open a recorded tool at its rendered heading and return to the
-  selected row. A saved tool record is not a file grant or proof of current
-  content. Keep Git inventory independent. Use the rebuilt full
-  `target/debug/aw`; fixture results are not owner acceptance.
+- **Next.** Review native no-colour presentation and unresolved owner gates.
+  The browser restart fixture distinguishes a saved write from a file
+  observation, even with the same name and bytes. It checks Changed →
+  Changes → Back with real touch input at 390 px. Native Activity links
+  recorded tools to existing transcript headings. Fixture results are
+  not owner acceptance.
 - **Before switching back**, reconcile the [UX gates](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   against actual results, including native PTY, rendered browser, responsive
   layouts and owner review. Keep unqualified effects disabled. If a required

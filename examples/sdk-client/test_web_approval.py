@@ -233,7 +233,19 @@ def rendered_first_send(root, aw, provider, chrome):
         tui.action(">quit-all")
         tui.wait(lambda: tui.process.poll() is not None, "native exit")
     assert provider.calls == 15 and not path.exists()
-    print("PASS: local browse, first send without attachment, concurrent file inspection and native Activity return.")
+    # Same path and exact bytes as the approved write, but no surviving observation.
+    path.write_text(fixed)
+    replacement = file_version(path)
+    with BrowserOwner(root, aw, provider, env, single_user=True, extra_args=("--web-workspace",),
+                      workspace=repo, session_id=view["saved"]["session_id"]) as cold:
+        resumed = cold.api("session")
+        assert resumed["saved"]["session_id"] == view["saved"]["session_id"]
+        assert len(resumed["turns"]) == 1 and resumed["turns"][0]["answer"] == "Direct repair completed."
+        with rendered_browser(root, env, chrome, cold.origin, "local", provider.marker) as phase:
+            phase("coding_cold_files")
+    assert file_version(path) == replacement and (repo / ".git" / "index").read_bytes() == index
+    assert provider.calls == 15
+    print("PASS: local browse, first send, concurrent review, native Activity return and cold file history.")
 
 
 def file_version(path):

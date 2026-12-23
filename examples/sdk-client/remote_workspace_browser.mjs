@@ -68,6 +68,18 @@ async function click(selector, text = null) {
     return true;
   }, selector, text), "click " + selector + " " + text);
 }
+async function tap(selector, text = null) {
+  const point = await until(() => evaluate((s, t) => {
+    const button = [...document.querySelectorAll(s)].find(e =>
+      e.getClientRects().length && !e.disabled && (t === null || e.textContent.trim() === t));
+    if (!button) return;
+    const rect = button.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    if (button.contains(document.elementFromPoint(x, y))) return { x, y };
+  }, selector, text), "touch target " + selector + " " + text);
+  await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+  await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
 const tab = text => click(".doc-tab-target", text);
 const activeTab = () => evaluate(() => document.querySelector('.doc-tab-target[aria-selected="true"]')?.id);
 const selectTarget = value => evaluate(value => {
@@ -624,6 +636,34 @@ const phases = {
     await waitText("a - b");
     await click(".file-perspectives button", "Activity");
     await until(() => visible(".file-events", "No direct file activity recorded."), "history does not follow a rename");
+  },
+  async coding_cold_files() {
+    await tab("Files");
+    await click(".file-filters button", "Touched");
+    await until(() => visible(".navigator-empty", "No file activity observed"), "no surviving observations");
+    assert(!await visible('.file-row[data-item="calc.py"]'));
+    await click(".file-filters button", "Changed");
+    const row = '.file-row[data-item="calc.py"]';
+    await until(() => visible(row, "Unstaged"), "checkout dirt survives restart");
+    assert(await visible(row, "Staged"));
+    assert(await visible(".file-group", "Other changes"));
+    assert(!await visible(".file-group", "Agent changes"));
+    assert(!await visible(row, "Wrote"));
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 780, deviceScaleFactor: 1, mobile: true });
+    await call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    // Device emulation can round a fractional CSS pixel up at this scale.
+    await until(() => evaluate(() => Math.abs(visualViewport.width - 390) <= 1
+      && document.documentElement.scrollWidth <= document.documentElement.clientWidth), "compact file list");
+    await tap(row);
+    await waitText("a + b");
+    await tap(".file-perspectives button", "Changes");
+    await until(() => visible(".file-history", "No direct edits in the retained history."), "no reconstructed edit");
+    assert(await visible(".file-history", "restored history excluded"));
+    assert(!await visible(".file-endpoints"));
+    await tap(".preview-back");
+    await until(() => evaluate(s => document.activeElement.matches(s), row), "Back focuses the same Changed row");
+    assert(await visible(".file-group", "Other changes"));
+    assert(!(await requests()).some(r => r.body?.op === "terminal_start"));
   },
   async coding_decline_stop() {
     await compose("Ask before changing more.", "Send ↑");
