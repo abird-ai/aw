@@ -130,7 +130,12 @@ async fn meter_tracks_original_invocation_across_trailers_and_loss() {
     let messages = [Message::text(1, Role::User, "private prompt")];
     let mut attempts = Vec::new();
     for ordinal in 1..=2 {
-        let end = if ordinal == 1 { "" } else { "data: [DONE]\n\n" };
+        let end = if ordinal == 1 {
+            ""
+        } else {
+            // A later trailer contradicts the three cache hits out of ten prompt tokens.
+            "data: {\"choices\":[],\"usage\":{\"prompt_cache_miss_tokens\":8}}\n\ndata: [DONE]\n\n"
+        };
         let body = format!(
             r#"data: {{"choices":[{{"delta":{{"content":"answer"}},"finish_reason":"stop"}}]}}
 
@@ -178,6 +183,14 @@ data: {trailer}
         assert_eq!(report.observation.provider.as_deref(), Some("upstream"));
         assert_eq!(report.observation.usage.cache_read, Some(3));
         assert_eq!(report.observation.usage.reasoning, Some(2));
+        assert_eq!(report.observation.invalid_usage, ordinal == 2);
+        if ordinal == 2 {
+            let estimate = report.estimate();
+            assert!(estimate
+                .gaps
+                .contains(&aw::metering::Gap::InconsistentCounters));
+            assert!(estimate.lines.is_empty());
+        }
         let charge = report.observation.reported_charge.unwrap();
         assert_eq!(
             (charge.currency, charge.pico),

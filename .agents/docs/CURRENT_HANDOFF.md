@@ -29,10 +29,13 @@ final UX acceptance.
 - **[Gemini defaults](../../crates/aw-providers/README.md#choose-a-request-dialect).**
   A reset restores native thinking, not an explicit off switch. Local
   and admitted model denials apply even when no switch goes on the wire.
-- **Metering.** Lower prompt bands cannot invalidate a higher match.
-  Conflicting rates at the winning threshold still prevent a total.
-- **Next offline.** Check split Chat and Responses usage counters before
-  pricing. Preserve independent charges when the counters disagree.
+- **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
+  Only conflicting rates at the winning prompt threshold block a band.
+  Chat and Responses compare split usage counts before reporting an
+  attempt. Contradictions block estimates, not answers or reported charges.
+- **Next offline.** Check split Gemini total and modality counts when
+  candidate, thought and tool usage arrive in different frames. Keep
+  additional tool work distinct from ordinary generation.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
   production journals, settlement across restarts and live trials have
   separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)

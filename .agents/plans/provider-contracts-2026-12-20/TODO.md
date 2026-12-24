@@ -60,6 +60,7 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   estimate. Messages input and Gemini output totals retain independent
   cumulative counters across partial frames. Check Gemini modality
   breakdowns against their own totals before pricing a live attempt.
+  Check Chat and Responses totals and cache counts across partial frames.
   CLI estimates use explicit quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
@@ -268,6 +269,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Loopback Chat on `a0d4e3d2` accepted 10 prompt tokens, 3 hits and
+  8 misses split over two trailers. Rebuilt: `InconsistentCounters`,
+  no priced lines, answer and reported charge retained. Split Responses
+  updates can converge before the final check. Isolated provider media
+  123/123, HTTP 24/24, fmt, scoped strict Clippy, feature cuts (same two
+  minimal warnings), full CLI build, five-codec and recovery fixtures,
+  Chrome coding and review, cold reopen and native PTY 15/15 passed.
+  No live providers or invoice check.
 - [x] Reproduced an unresolved rate when two lower bands conflicted
   ahead of a higher match. After the fix: 11 tokens cost 33 microUSD
   in either order, 10 still hit the conflict. Identical winning rates

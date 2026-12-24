@@ -166,6 +166,33 @@ fn gemini_modality_counts_cannot_exceed_their_parent_total() {
 }
 
 #[test]
+fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
+    use serde_json::json;
+    let mut obs = Observation::default();
+    let mut frame = |usage| obs.openai(&json!({"usage":usage}), "", true);
+    frame(json!({"input_tokens":7, "output_tokens":1, "total_tokens":8}));
+    frame(json!({"total_tokens":9}));
+    frame(json!({"output_tokens":2}));
+    obs.check_totals();
+    assert!(!obs.invalid_usage);
+
+    let mut bad = obs.clone();
+    bad.openai(&json!({"usage":{"input_tokens":8}}), "", true);
+    bad.check_totals();
+    assert!(bad.invalid_usage);
+
+    let mut chat = Observation::default();
+    chat.openai(&json!({"usage":{"prompt_cache_miss_tokens":5}}), "", false);
+    chat.openai(
+        &json!({"usage":{"prompt_tokens":7,"prompt_cache_hit_tokens":3}}),
+        "",
+        false,
+    );
+    chat.check_totals();
+    assert!(chat.invalid_usage);
+}
+
+#[test]
 fn contradictory_totals_do_not_discard_the_independent_charge() {
     let raw = r#"{"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":5,
         "cost":9999.000000000001,"is_byok":true,

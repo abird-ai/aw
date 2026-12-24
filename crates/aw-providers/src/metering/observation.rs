@@ -44,6 +44,11 @@ pub struct Observation {
     pub additional_work: bool,
     #[serde(skip)]
     pub(crate) router: bool,
+    // Cross-checks only, never additional billable quantities.
+    #[serde(skip)]
+    pub(super) reported_total: Option<u64>,
+    #[serde(skip)]
+    pub(super) cache_misses: Option<u64>,
 }
 
 fn label(field: &mut Option<String>, value: &Value, conflict: &mut bool) {
@@ -63,14 +68,15 @@ fn label(field: &mut Option<String>, value: &Value, conflict: &mut bool) {
     }
 }
 
-fn counter(field: &mut Option<u64>, value: &Value, invalid: &mut bool) {
-    if !value.is_null() {
-        if let Some(n) = value.as_u64() {
-            *field = Some(n);
-        } else {
-            *invalid = true;
-        }
+// Retain the latest count, return only the value present in this frame.
+fn counter(field: &mut Option<u64>, value: &Value, invalid: &mut bool) -> Option<u64> {
+    let count = value.as_u64();
+    if count.is_some() {
+        *field = count;
+    } else if !value.is_null() {
+        *invalid = true;
     }
+    count
 }
 
 fn invalid_counts(usage: &Value, input: &str, output: &str) -> bool {
@@ -80,14 +86,12 @@ fn invalid_counts(usage: &Value, input: &str, output: &str) -> bool {
             .any(|n| !n.is_null() && !n.is_u64())
 }
 
-fn invalid_sum(total: &Value, a: Option<u64>, b: Option<u64>) -> bool {
-    !total.is_null()
-        && match (total.as_u64(), a, b) {
-            (None, _, _) => true,
-            (Some(t), Some(a), Some(b)) => a.checked_add(b) != Some(t),
-            (Some(t), Some(n), None) | (Some(t), None, Some(n)) => n > t,
-            (_, None, None) => false,
-        }
+fn invalid_sum(total: Option<u64>, a: Option<u64>, b: Option<u64>) -> bool {
+    match (total, a, b) {
+        (Some(t), Some(a), Some(b)) => a.checked_add(b) != Some(t),
+        (Some(t), Some(n), None) | (Some(t), None, Some(n)) => n > t,
+        _ => false,
+    }
 }
 
 impl Observation {
@@ -107,6 +111,17 @@ impl Observation {
             &value["service_tier"],
             &mut self.conflicting_route,
         );
+    }
+
+    // Compare cumulative components at publication, not midway through a split update.
+    pub(super) fn check_totals(&mut self) {
+        let b = &self.usage;
+        self.invalid_usage |=
+            invalid_sum(
+                self.reported_total,
+                b.totals.input_tokens,
+                b.totals.output_tokens,
+            ) || invalid_sum(b.totals.input_tokens, b.cache_read, self.cache_misses);
     }
 
     pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {
@@ -129,23 +144,20 @@ impl Observation {
         self.invalid_usage |=
             !u.is_object() || [i, o].iter().any(|v| !v.is_null() && !v.is_object());
         let invalid = &mut self.invalid_usage;
-        counter(&mut b.totals.input_tokens, &u[input], invalid);
-        counter(&mut b.totals.output_tokens, &u[output], invalid);
-        counter(&mut b.cache_read, &i["cached_tokens"], invalid);
-        if let Some(hit) = u.get("prompt_cache_hit_tokens") {
-            *invalid |= !i["cached_tokens"].is_null() && i["cached_tokens"] != *hit;
-            counter(&mut b.cache_read, hit, invalid);
-        }
-        *invalid |= invalid_sum(
-            &u["total_tokens"],
-            b.totals.input_tokens,
-            b.totals.output_tokens,
+        let prompt = counter(&mut b.totals.input_tokens, &u[input], invalid);
+        let completion = counter(&mut b.totals.output_tokens, &u[output], invalid);
+        let cached = counter(&mut b.cache_read, &i["cached_tokens"], invalid);
+        let hits = counter(&mut b.cache_read, &u["prompt_cache_hit_tokens"], invalid);
+        let total = counter(&mut self.reported_total, &u["total_tokens"], invalid);
+        let misses = counter(
+            &mut self.cache_misses,
+            &u["prompt_cache_miss_tokens"],
+            invalid,
         );
-        let miss = &u["prompt_cache_miss_tokens"];
-        if !miss.is_null() {
-            *invalid |=
-                miss.as_u64().is_none() || invalid_sum(&u[input], b.cache_read, miss.as_u64());
-        }
+        // A contradiction within one frame stays invalid even if later replaced.
+        *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b)
+            || invalid_sum(total, prompt, completion)
+            || invalid_sum(prompt, hits.or(cached), misses);
         counter(&mut b.cache_write, &i["cache_write_tokens"], invalid);
         let ttl = &i["cache_write_tokens_details"];
         *invalid |= !ttl.is_null() && !ttl.is_object();
@@ -237,12 +249,10 @@ impl Observation {
         );
         let tool_tokens = &u["toolUsePromptTokenCount"];
         self.additional_work |= !tool_tokens.is_null() && tool_tokens.as_u64() != Some(0);
-        if !self.additional_work {
-            self.invalid_usage |= invalid_sum(
-                &u["totalTokenCount"],
-                totals.input_tokens,
-                totals.output_tokens,
-            );
+        if !self.additional_work && !u["totalTokenCount"].is_null() {
+            let total = u["totalTokenCount"].as_u64();
+            self.invalid_usage |=
+                total.is_none() || invalid_sum(total, totals.input_tokens, totals.output_tokens);
         }
         // Candidate details exclude thoughts even though our output total includes them.
         let candidates = totals

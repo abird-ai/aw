@@ -111,7 +111,9 @@ defaults after a reset, including a snapshot denial and temperature zero.
 OpenRouter: Chat and Responses explicit off send the effort "none".
 Test both the list value and conflicts with inherited temperature.
 Prompt-band selection ignores conflicts below the highest match.
-Next offline: check split usage totals and cache evidence before pricing.
+Chat and Responses check split usage before publishing each report.
+Next offline: check Gemini split totals against candidate, thought and
+modality counts. Do not price extra tool work as ordinary generation.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

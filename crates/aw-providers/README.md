@@ -319,8 +319,11 @@ user's settings elsewhere.
   join candidate output. Each cumulative component replaces its previous
   value, including zero. A partial frame does not clear omitted components.
   Without an ordinary input or candidate count the respective total stays
-  unknown. Chat and Responses details already sit inside totals. Cache
-  write lifetimes sit inside writes. Never add them again.
+  unknown. Chat and Responses details already sit inside totals. Check
+  each frame for contradictions, then compare the latest input, output
+  and reported total when delivering the attempt, even after stream loss.
+  Cache hits and misses must fit the prompt. Neither a reported total nor
+  misses are extra units. Cache write lifetimes sit inside writes.
 - If a dispatched image, audio or video part lacks an input token count,
   the ordinary remainder is unknown. A per-image rate can price the
   dispatched image count, not prove the token split. Check `MissingDetail`
