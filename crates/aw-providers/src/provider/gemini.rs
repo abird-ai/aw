@@ -970,6 +970,48 @@ mod tests {
     }
 
     #[test]
+    fn default_thinking_is_checked_without_sending_a_switch() -> Result<()> {
+        use crate::config::RequestOptions;
+        let mut p = profile();
+        p.temperature = Some(0.4);
+        let prompt = [Message::text(1, Role::User, "hello")];
+        let flash = "gemini-2.5-flash";
+        assert_eq!(
+            body(&p, &prompt, flash, &[])?["generationConfig"],
+            json!({"temperature":0.4})
+        );
+        p.capabilities.thinking = Some(false);
+        let defaults = RequestOptions::default();
+        for model in [
+            flash,
+            "models/gemini-2.5-pro",
+            "gemini-3-pro-preview",
+            "gemini-3-flash-preview",
+        ] {
+            assert!(matches!(
+                p.resolve_request(model, &defaults),
+                Err(Error::Unavailable(_))
+            ));
+        }
+        let lite = p.resolve_request("gemini-2.5-flash-lite", &defaults)?;
+        assert_eq!(lite.thinking, Some(false));
+        assert_eq!(
+            p.resolve_request("gemini-2.5-flash-custom", &defaults)?
+                .thinking,
+            None
+        );
+        let off = RequestOptions {
+            reasoning_effort: Some(ReasoningEffort::Instant),
+            ..Default::default()
+        };
+        let contract = p.resolve_request(flash, &off)?;
+        assert_eq!(contract.thinking, Some(false));
+        assert_eq!(contract.temperature, Some(0.4));
+        assert!(p.resolve_request("gemini-2.5-pro", &off).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn explicit_effort_never_silently_maps_no_thinking_to_minimal() {
         let mut p = profile();
         let messages = [Message::text(1, Role::User, "hello")];

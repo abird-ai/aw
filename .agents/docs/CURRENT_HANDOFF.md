@@ -25,9 +25,11 @@ final UX acceptance.
   private attachment recovery and changed-input refusals passed offline.
   A flat image fee cannot establish the input token split. The Cloud preset
   stays text-only; a local listing is not proof of model support.
-- **Next offline.** Check exact-model thinking and sampling combinations
-  against inherited defaults and overrides before dispatch. Reuse the
-  provider HTTP tests and CLI fixture.
+- **[Gemini defaults](../../crates/aw-providers/README.md#choose-a-request-dialect).**
+  A reset restores native thinking, not an explicit off switch. Local
+  and admitted model denials apply even when no switch goes on the wire.
+- **Next offline.** Check OpenRouter effort lists against explicit off
+  and inherited sampling controls in both Chat and Responses.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
   production journals, settlement across restarts and live trials have
   separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)

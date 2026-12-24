@@ -50,7 +50,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   defaults. Preserve writer restrictions and exact model limits. One
   contract for tool follow-ups and safe pre-dispatch retries; no edits to
   the next Turn. Messages manual budgets and Gemini 2.5 thinking budgets
-  with model-specific preflight. No new durable or remote input format.
+  with model-specific preflight. Check known Gemini thinking defaults
+  against local and selected snapshot denials, including after a reset.
+  No new durable or remote input format.
 - [x] **Executor-local metering.** Opt-in HTTP reports, pinned scoped
   rates, disjoint usage, conditional tariffs and independent reported
   charges. Handle lost streams, retries and matching late charges in
@@ -181,6 +183,12 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] `test_responses_input.py` on `4d8f0002` dispatched after a reset
+  removed Flash's inherited `instant` despite a snapshot thinking denial.
+  Rebuilt CLI refused before POST, then sent one WebM request with
+  inherited budget zero and explicit temperature zero. Same isolated
+  provider media 120/120, HTTP 24/24, fmt, scoped strict Clippy, feature
+  cuts (same two minimal warnings) and full build passed.
 - [x] `test_responses_input.py` against `d25e6dcf`: both bad second pages
   returned success. Rebuilt CLI rejected a numeric Gemini page token and
   a scalar generation-method list. A 128-token video request still used

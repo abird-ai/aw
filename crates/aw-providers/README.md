@@ -119,6 +119,12 @@ See [multi-instance configuration](../../examples/config.toml) and the
   thinking. Zero disables thinking; never substitute a low reasoning level.
   Use budgets **or** effort, not both. Gemini 3 Pro and 3 Pro Preview
   support low/high levels, not medium.
+- [Gemini thinking defaults](https://ai.google.dev/gemini-api/docs/thinking):
+  `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-3-pro`, `gemini-3-pro-preview`
+  and `gemini-3-flash-preview` default on; `gemini-2.5-flash-lite` defaults
+  off. Omission sends no thinking control. A reset restores the default,
+  not an off switch. With a thinking denial, use `instant` or a zero
+  budget on a model that supports it. Temperature remains independent.
 
 ### Send images to native Ollama
 

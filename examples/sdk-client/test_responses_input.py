@@ -98,7 +98,10 @@ class Responses(BaseHTTPRequestHandler):
             yield "[DONE]"
             return
         if server.mode == "video":
-            assert self.path == "/v1beta/models/fixture:streamGenerateContent?alt=sse", self.path
+            model = "fixture" if terminal else "gemini-2.5-flash"
+            assert self.path == f"/v1beta/models/{model}:streamGenerateContent?alt=sse", self.path
+            if not terminal:
+                server.generation = request.get("generationConfig")
             (user,) = [m for m in request["contents"] if m["role"] == "user"]
             video, text = user["parts"]
             assert text == {"text": "What changed?"}
@@ -244,12 +247,12 @@ def exercise(aw, root, server):
     second_image.write_bytes(WEBP)
 
     def run(image_path=None, profile="openai-responses", with_schema=True, parts=(), prompt=PROMPT,
-            stdin=subprocess.DEVNULL, tools=True):
+            stdin=subprocess.DEVNULL, tools=True, model="fixture"):
         base = f"http://127.0.0.1:{server.server_port}" + {"gemini": "/v1beta", "ollama": ""}.get(profile, "/v1")
         tool_args = ["--tools-mode", "read-only", "--tools-allow", "read"] if tools else ["--tools-mode", "off"]
         args = [aw, "--state-memory-only", "--output-print", "--output-format", "jsonl",
                 "--provider-profile", profile, "--provider-base-url", base,
-                "--model-id", "fixture", *tool_args, "--tools-root", root, *parts]
+                "--model-id", model, *tool_args, "--tools-root", root, *parts]
         if image_path is not None:
             args.extend(["--agent-input-image", image_path])
         if profile in ("gemini", "anthropic"):
@@ -365,9 +368,12 @@ def exercise(aw, root, server):
     server.video = clip.read_bytes()
     video = ["--agent-input-media", clip, "--agent-input-text", "What changed?"]
     # A malformed second page must not replace the previously admitted 128-token model.
-    config.write_text(f'[profiles.gemini]\nkind = "gemini"\nmodel = "fixture"\napi_key_env = "AW_FIXTURE_KEY"\n'
-                      f'base_url = "http://127.0.0.1:{server.server_port}/v1beta"\n')
-    model = {"name": "models/fixture", "outputTokenLimit": 128, "supportedGenerationMethods": ["generateContent"]}
+    flash = "gemini-2.5-flash"
+    config.write_text(f'[profiles.gemini]\nkind = "gemini"\nmodel = "{flash}"\napi_key_env = "AW_FIXTURE_KEY"\n'
+                      f'base_url = "http://127.0.0.1:{server.server_port}/v1beta"\ntemperature = 0.4\n'
+                      f'[profiles.gemini.policy.models."{flash}"]\nreasoning_effort = "instant"\n')
+    model = {"name": f"models/{flash}", "outputTokenLimit": 128, "thinking": False,
+             "supportedGenerationMethods": ["generateContent"]}
     second = "/v1beta/models?pageToken=second"
     server.pages = {"/v1beta/models": {"models": [{"name": "models/other"}], "nextPageToken": "second"},
                     second: {"models": [model]}}
@@ -379,8 +385,17 @@ def exercise(aw, root, server):
     server.pages[second] = {"models": [{**narrower, "supportedGenerationMethods": "embedContent"}]}
     methods = refresh(profile="gemini")
     assert cursor.returncode != 0 and methods.returncode != 0, (cursor.returncode, methods.returncode)
-    result = settled(run(profile="gemini", with_schema=False, prompt=None, parts=[
-        *snapshot, "--model-request", '{"max_tokens":128}', *video]), 0)
+    # Removing the exact-model off switch restores dynamic thinking, not "off".
+    def flash_request(**controls):
+        request = json.dumps({"max_tokens": 128, **controls})
+        return run(profile="gemini", model=flash, with_schema=False, prompt=None, parts=[
+            *snapshot, "--model-request", request, *video])
+
+    proc = flash_request(reset=["reasoning"])
+    assert proc.returncode == 2 and server.calls == 6, (proc.returncode, server.calls)
+    assert json.loads(proc.stdout)["data"] == refusal, proc
+    result = settled(flash_request(temperature=0), 0)
+    assert server.generation == {"maxOutputTokens": 128, "temperature": 0, "thinkingConfig": {"thinkingBudget": 0}}
     assert server.catalog_reads == before + 6 and server.calls == 7 and result["answer"] == "Received."
 
     def native(profile, protocol, *inputs, tools=False, with_schema=True):

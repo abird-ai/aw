@@ -106,8 +106,9 @@ now accepts one optional caption then PNG/JPEG images (not Cloud). Check
 test_web_attachments.py for lost replies and cold downloads. A flat image
 fee does not identify how many input tokens were ordinary text.
 test_responses_input.py covers two-page Gemini refresh: bad method lists
-or page tokens cannot replace a usable snapshot. Next offline: check
-exact-model thinking and sampling rules with inherited and explicit values.
+or page tokens cannot replace a usable snapshot. Check Gemini thinking
+defaults after a reset, including a snapshot denial and temperature zero.
+Next offline: check explicit off against OpenRouter supported efforts.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

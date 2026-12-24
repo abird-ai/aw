@@ -75,7 +75,7 @@ pub enum OptionSource {
 }
 
 /// What AW can encode for this selection. Unknown capability is not a grant.
-/// The default DeepSeek mode is active even when the switch is omitted.
+/// Thinking includes known defaults, without synthesizing wire controls.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ModelContract {
     pub protocol: Protocol,
@@ -429,6 +429,20 @@ impl Profile {
                 return Err(Error::Config(
                     "native options incompatible with selected API, dialect or account".into(),
                 ))
+            }
+            None if protocol == Protocol::Gemini && effort.is_none() => {
+                // Omission (including a reset) restores the native model default.
+                thinking = match gemini_model {
+                    Some(
+                        "gemini-2.5-pro"
+                        | "gemini-2.5-flash"
+                        | "gemini-3-pro"
+                        | "gemini-3-pro-preview"
+                        | "gemini-3-flash-preview",
+                    ) => Some(true),
+                    Some("gemini-2.5-flash-lite") => Some(false),
+                    _ => None,
+                };
             }
             None if dialect == Dialect::Deepseek => thinking = Some(true),
             None if protocol == Protocol::Ollama || dialect == Dialect::DeterministicText => {
