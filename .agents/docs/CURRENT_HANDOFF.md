@@ -13,8 +13,9 @@ final UX acceptance.
   invalid Gemini method lists or mistyped pagination fields fail refresh
   without replacing the prior snapshot. Refresh explicitly to pick up
   tighter limits; no cache migration or model grant.
-  OpenRouter parameter evidence covers inherited controls and a strict
-  schema attached after selection. Omitted lists remain unknown.
+  OpenRouter checks inherited controls and schemas attached later.
+  An effort list must name `"none"` for explicit off. Null is not off;
+  omitted lists remain unknown.
 - **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**
   `--output-schema` alone still requires Responses. For a memory-only
   Turn, add `--model-request '{"schema_protocol":"chat"}'` or the matching
@@ -28,8 +29,8 @@ final UX acceptance.
 - **[Gemini defaults](../../crates/aw-providers/README.md#choose-a-request-dialect).**
   A reset restores native thinking, not an explicit off switch. Local
   and admitted model denials apply even when no switch goes on the wire.
-- **Next offline.** Check OpenRouter effort lists against explicit off
-  and inherited sampling controls in both Chat and Responses.
+- **Next offline.** Check conditional pricing when lower prompt bands
+  conflict but a higher one applies. Preserve gaps for unresolved rates.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
   production journals, settlement across restarts and live trials have
   separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)

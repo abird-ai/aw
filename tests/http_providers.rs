@@ -527,6 +527,11 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     let cache = Cache::at(&dir);
     let mut model = ModelInfo::configured("writer".into());
     model.origin = ModelOrigin::ProviderDiscovery;
+    model.facets.reasoning = Some(aw::catalog::ReasoningInfo {
+        default_enabled: Some(true),
+        supported_efforts: Some(vec![Some("none".into()), Some("high".into())]),
+        ..Default::default()
+    });
     let select = |parameters: &[&str], request| {
         let mut info = model.clone();
         info.facets.supported_parameters = Some(parameters.iter().map(|s| s.to_string()).collect());
@@ -541,6 +546,7 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     assert!(select(&[], config::RequestOptions::default()).is_err());
     let request = config::RequestOptions {
         temperature: Some(0.0),
+        reasoning_effort: Some(config::ReasoningEffort::Instant),
         options: Some(config::GenerationOptions::Responses {
             verbosity: config::Verbosity::Low,
         }),
@@ -585,6 +591,7 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     let (_, body) = requests.pop().unwrap().await.unwrap();
     assert_eq!(body["max_output_tokens"], 128);
     assert_eq!(body["temperature"], 0.0);
+    assert_eq!(body["reasoning"], serde_json::json!({"effort":"none"}));
     assert_eq!(body["text"]["verbosity"], "low");
     assert_eq!(body["text"]["format"]["strict"], true);
     Ok(())

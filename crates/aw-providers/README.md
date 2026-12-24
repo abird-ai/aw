@@ -291,8 +291,11 @@ user's settings elsewhere.
   present, check `max_tokens` (also Responses `max_output_tokens`),
   `temperature`, `verbosity`, tools and reasoning. An effort listing
   alone does not imply support for a token budget. A specific reasoning
-  descriptor can cover the named effort or budget. Strict answer
-  schemas require `structured_outputs`, not just `response_format`.
+  descriptor can cover the named effort or budget. Chat `disabled` and
+  Responses `instant` send the literal effort `"none"`. A supplied effort
+  list must contain that string, not just JSON null. Mandatory reasoning
+  still forbids switching off. Strict answer schemas require
+  `structured_outputs`, not just `response_format`.
   An absent list imposes no additional restriction; an empty list does.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
   pricing. The simple token projection omits conditional prices, discounts

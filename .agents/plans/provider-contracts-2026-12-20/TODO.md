@@ -83,7 +83,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   flags, and OpenAI-compatible tool-call flags before replacing the cache.
 - [x] **Advertised controls.** With a selected OpenRouter parameter list,
   check effective token, sampling, verbosity and reasoning controls.
-  Carry strict-output support to Turn preflight without a cache reread.
+  Check the transmitted effort including explicit `"none"` against a
+  supplied effort list. Carry strict-output support to Turn preflight
+  without a cache reread.
 - [x] **Native strict answers.** Exact per-request codec under managed
   options policy. Standard Chat, OpenRouter Chat and standard Messages
   preserve native controls and tools. Gemini and native Ollama support
@@ -183,6 +185,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] Reproduced Chat accepting `"none"` against `[null, "high"]`.
+  Now refused. A descriptor naming `"none"` accepted Responses without
+  a general reasoning parameter; loopback saw the exact effort, zero
+  temperature and strict schema. Repeated isolated media 121/121, HTTP
+  24/24, fmt, strict Clippy, feature cuts (same two warnings), full
+  CLI and five-codec fixture. Attachment and strict receipt recovery,
+  Chrome coding, Git Review, cold history and native PTY 15/15 passed.
 - [x] `test_responses_input.py` on `4d8f0002` dispatched after a reset
   removed Flash's inherited `instant` despite a snapshot thinking denial.
   Rebuilt CLI refused before POST, then sent one WebM request with

@@ -4,7 +4,7 @@ use crate::{
     config::{
         destination_fingerprint, Capabilities, CatalogRoute, DiscoveryMode,
         GenerationOptions::{Openrouter, Responses},
-        ModelContract, Profile, RequestOptions, RouterReasoning, TokenField,
+        ModelContract, Profile, ReasoningEffort, RequestOptions, RouterReasoning, TokenField,
     },
     Error, Result,
 };
@@ -167,8 +167,7 @@ impl super::ModelFacets {
                 || matches!(contract.options, Some(Openrouter { .. })) =>
             {
                 self.parameter("reasoning_effort") == Some(true)
-                    || (contract.thinking == Some(true)
-                        && details.is_some_and(|r| r.supported_efforts.is_some()))
+                    || details.is_some_and(|r| r.supported_efforts.is_some())
             }
             _ => true,
         };
@@ -206,9 +205,11 @@ impl super::ReasoningInfo {
             Some(Openrouter {
                 reasoning: RouterReasoning::Effort(level),
             }) => Some(level),
-            _ => contract
-                .reasoning_effort
-                .filter(|_| contract.thinking == Some(true)),
+            // Chat Disabled and Responses Instant both send effort: "none".
+            Some(Openrouter {
+                reasoning: RouterReasoning::Disabled,
+            }) => Some(ReasoningEffort::Instant),
+            _ => contract.reasoning_effort,
         };
         if let (Some(level), Some(supported)) = (effort, &self.supported_efforts) {
             if !supported.iter().flatten().any(|s| s == level.api_value()) {

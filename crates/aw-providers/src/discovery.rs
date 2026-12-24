@@ -542,6 +542,41 @@ mod tests {
     }
 
     #[test]
+    fn explicit_off_must_match_the_advertised_wire_effort() -> Result<()> {
+        use crate::config::{Dialect, ReasoningEffort, RequestOptions};
+        use serde_json::json;
+
+        let mut profile = Profile::for_endpoint(ProviderKind::Openai, "https://router.invalid");
+        profile.dialect = Some(Dialect::Openrouter);
+        profile.temperature = Some(0.2);
+        let (entries, _) = parse_page(
+            ProviderKind::Openai,
+            &json!({"data":[{
+                "id":"writer", "supported_parameters":["temperature","reasoning"],
+                "reasoning":{"default_enabled":true,"supported_efforts":[null,"high"]}
+            }]}),
+            true,
+        )?;
+        let mut model = entries.into_iter().next().unwrap();
+        let off = profile.resolve_request(
+            "writer",
+            &RequestOptions {
+                reasoning_effort: Some(ReasoningEffort::Instant),
+                ..Default::default()
+            },
+        )?;
+        // Omission conflicts with inherited sampling. JSON null is not the string "none".
+        assert!(model.admit(profile.resolve_model("writer")?).is_err());
+        assert!(model.admit(off).is_err());
+        let details = model.facets.reasoning.as_mut().unwrap();
+        details.supported_efforts = Some(vec![Some("none".into())]);
+        model.admit(off)?;
+        model.facets.reasoning.as_mut().unwrap().mandatory = Some(true);
+        assert!(model.admit(off).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn malformed_catalog_fields_are_not_absent_observations() {
         use serde_json::json;
         let anthropic = json!({"data":[{"id":"writer"}],"has_more":"true","last_id":"writer"});
