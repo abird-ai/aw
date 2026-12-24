@@ -300,6 +300,9 @@ user's settings elsewhere.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
   pricing. The simple token projection omits conditional prices, discounts
   and nonzero request fees. Use `Cache::quote` for the whole selected card.
+  Apply matching time windows in order, then only the highest exceeded
+  prompt threshold. Identical rates at that threshold agree; conflicting
+  rates leave the estimate incomplete. Lower bands do not stack.
 - `aw model price set` and `remove` default to the named connection.
   Use `--model-price-scope endpoint` for the previous shared layer.
   One complete named card overrides a shared card, which overrides

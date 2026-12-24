@@ -110,7 +110,8 @@ or page tokens cannot replace a usable snapshot. Check Gemini thinking
 defaults after a reset, including a snapshot denial and temperature zero.
 OpenRouter: Chat and Responses explicit off send the effort "none".
 Test both the list value and conflicts with inherited temperature.
-Next offline: check conflicting lower price bands under a higher match.
+Prompt-band selection ignores conflicts below the highest match.
+Next offline: check split usage totals and cache evidence before pricing.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

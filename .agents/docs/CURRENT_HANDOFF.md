@@ -29,8 +29,10 @@ final UX acceptance.
 - **[Gemini defaults](../../crates/aw-providers/README.md#choose-a-request-dialect).**
   A reset restores native thinking, not an explicit off switch. Local
   and admitted model denials apply even when no switch goes on the wire.
-- **Next offline.** Check conditional pricing when lower prompt bands
-  conflict but a higher one applies. Preserve gaps for unresolved rates.
+- **Metering.** Lower prompt bands cannot invalidate a higher match.
+  Conflicting rates at the winning threshold still prevent a total.
+- **Next offline.** Check split Chat and Responses usage counters before
+  pricing. Preserve independent charges when the counters disagree.
   [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
   production journals, settlement across restarts and live trials have
   separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)

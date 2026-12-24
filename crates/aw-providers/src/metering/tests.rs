@@ -2,6 +2,39 @@ use super::*;
 use crate::catalog::{PriceOrigin, RateUnit::*, ReportedRate, ReportedTariff};
 
 #[test]
+fn only_conflicting_winning_prompt_bands_block_a_quote() {
+    let band = |threshold, rate: &str| crate::catalog::RateRule {
+        min_prompt_tokens: Some(threshold),
+        per_unit: [(InputToken, ReportedRate::Usd(rate.into()))].into(),
+        ..Default::default()
+    };
+    let mut tariff = ReportedTariff {
+        conditional: true,
+        rules: vec![
+            band(4, "0.000001"),
+            band(4, "0.000002"),
+            band(10, "0.000003"),
+        ],
+        ..Default::default()
+    };
+    let price = |card: &ReportedTariff, n| {
+        card.estimate(
+            &Breakdown::from_disjoint_tokens(n, 0, 0, 0, 0, 0).unwrap(),
+            None,
+        )
+    };
+    // At the exclusive boundary the lower conflict matters. Above it, order cannot matter.
+    assert!(price(&tariff, 10).gaps.contains(&Gap::UnresolvedRule));
+    assert_eq!(price(&tariff, 11).estimated_micro_usd(), Some(33));
+    tariff.rules.reverse();
+    assert_eq!(price(&tariff, 11).estimated_micro_usd(), Some(33));
+    tariff.rules.push(band(10, "0.000003"));
+    assert_eq!(price(&tariff, 11).estimated_micro_usd(), Some(33));
+    tariff.rules.push(band(10, "0.000004"));
+    assert!(price(&tariff, 11).gaps.contains(&Gap::UnresolvedRule));
+}
+
+#[test]
 fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
     let mut quote = Quote {
         model: "m".into(),

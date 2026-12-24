@@ -268,6 +268,12 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Reproduced an unresolved rate when two lower bands conflicted
+  ahead of a higher match. After the fix: 11 tokens cost 33 microUSD
+  in either order, 10 still hit the conflict. Identical winning rates
+  agree; conflicting winners remain unresolved. Isolated provider media
+  122/122, HTTP 24/24, fmt, scoped strict Clippy, feature cuts (same two
+  warnings), full CLI build and `test_responses_input.py` passed.
 - [x] Gemini detail validation: reproduced a 12 microUSD complete estimate
   for 8 prompt tokens itemized against 7 on `9e4ae12f`. Same rates and
   consistent counts still give 12. Prompt, cached and candidate overruns
