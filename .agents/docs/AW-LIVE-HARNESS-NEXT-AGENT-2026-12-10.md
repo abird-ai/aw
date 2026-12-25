@@ -1,14 +1,19 @@
 # AW — next-agent prompt · provider contracts
 
 ```text
-Continue the main roadmap in /home/pvl/spaces/abird/src/aw on existing main.
-Read AGENTS.md, .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md,
-the opening of .agents/docs/CURRENT_HANDOFF.md and .agents/plans/TODO.md.
-Start with .agents/plans/provider-contracts-2026-12-20/{TODO,README}.md.
-Preserve both agents’ work and target/aw-daily/aw. Verify, update handoff
-notes, sign a local commit and report briefly after each meaningful phase.
-Continue in roadmap order. No push or deployment without explicit approval.
+Continue AW on local main in /home/pvl/spaces/abird/src/aw.
+Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
+Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with Gemini usage
+split across stream frames. Reproduce offline, verify, update notes and
+sign each phase locally. Report briefly and continue the roadmap.
+No live calls, spend, pushes, deployments or policy changes without approval.
 ```
+
+## First task — Gemini usage
+
+Start from local `main`, not the last push (`4d8f0002`). The [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
+has the next check and source paths. The [last combined run](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
+covers code through `6912d1ef`. Preserve `target/aw-daily/aw` and other edits.
 
 ## UX checkpoint
 
@@ -112,8 +117,6 @@ OpenRouter: Chat and Responses explicit off send the effort "none".
 Test both the list value and conflicts with inherited temperature.
 Prompt-band selection ignores conflicts below the highest match.
 Chat and Responses check split usage before publishing each report.
-Next offline: check Gemini split totals against candidate, thought and
-modality counts. Do not price extra tool work as ordinary generation.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

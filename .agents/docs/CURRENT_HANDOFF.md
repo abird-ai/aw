@@ -4,9 +4,19 @@
 
 **[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
-The owner directed the roadmap to continue from the supported native and
-browser workflows through `af5ced43`. This is a sequencing decision, not
-final UX acceptance.
+- **Start from local `main`.** Last pushed: `4d8f0002`. Four signed code
+  commits follow it through `6912d1ef`: Gemini defaults, OpenRouter off,
+  prompt-band pricing and split Chat/Responses usage. Do not reset to
+  `origin/main` or reuse the earlier push approval.
+- **Next offline:** [Gemini split usage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Reproduce a total arriving before the last candidate or thought count.
+  Keep valid partial updates distinct from final contradictions and
+  additional tool work. See [metering checks](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
+  for the existing tests.
+- **Verified through `6912d1ef`.** Provider media 123/123, CLI HTTP 24/24,
+  native PTY 15/15, Chrome coding and recovery, five-codec CLI, formatting,
+  scoped strict Clippy and build checks passed offline. Two existing minimal
+  build warnings. No live provider, invoice or owner UX acceptance.
 
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
   is available in the SDK and CLI. Conflicting rows, malformed limits,
@@ -33,12 +43,8 @@ final UX acceptance.
   Only conflicting rates at the winning prompt threshold block a band.
   Chat and Responses compare split usage counts before reporting an
   attempt. Contradictions block estimates, not answers or reported charges.
-- **Next offline.** Check split Gemini total and modality counts when
-  candidate, thought and tool usage arrive in different frames. Keep
-  additional tool work distinct from ordinary generation.
-  [Remaining work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work):
-  production journals, settlement across restarts and live trials have
-  separate gates. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
+- **Separate approvals.** Production journals, settlement across restarts
+  and live trials remain gated. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
   get the owner's task, provider and spend authorization first.
 
 - **Continue on `main`.** Work through meaningful batches. Update the owning
@@ -60,8 +66,8 @@ final UX acceptance.
 - **Open UX gates.** [Owner review](../plans/session-workspace-ux/TODO.md#owner-review),
   [remaining checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   and missing owner contracts remain open. Keep live Job/wait, Fleet fan-out
-  and cross-host effects disabled. Only the combined checkpoint through
-  `dda3aa10` was pushed.
+  and cross-host effects disabled. The owner directed work to continue
+  after `af5ced43`; this was not final UX acceptance.
 
 ## Main plans
 

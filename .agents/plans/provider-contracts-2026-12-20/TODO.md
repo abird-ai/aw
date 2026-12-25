@@ -99,6 +99,15 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
+- [ ] **Next offline: Gemini split usage.** Trace [decoder accumulation](../../../crates/aw-providers/src/provider/gemini.rs)
+  into [`Observation::gemini` and `check_totals`](../../../crates/aw-providers/src/metering/observation.rs).
+  Candidate and thought counts already accumulate. Check `totalTokenCount`
+  and modality details arriving before or after their component counts.
+  Reuse [metering tests](../../../crates/aw-providers/src/metering/tests.rs)
+  and [the Gemini video loopback](../../../tests/http_providers.rs).
+  Reproduce first. Valid updates can converge; contradictory final counts
+  must not produce a total or discard the answer or a reported charge.
+  Keep tool usage separate and missing counts distinct from zero.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -270,7 +279,7 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 ### Metering and rate coverage
 
 - [x] Loopback Chat on `a0d4e3d2` accepted 10 prompt tokens, 3 hits and
-  8 misses split over two trailers. Rebuilt: `InconsistentCounters`,
+  8 misses split over two trailers. At `6912d1ef`: `InconsistentCounters`,
   no priced lines, answer and reported charge retained. Split Responses
   updates can converge before the final check. Isolated provider media
   123/123, HTTP 24/24, fmt, scoped strict Clippy, feature cuts (same two
