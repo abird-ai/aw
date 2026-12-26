@@ -6,11 +6,20 @@
 use aw_process::{Process, SpawnOptions};
 use aw_tools::{
     filesystem::runner::ProcessExit,
-    sandbox::SandboxPolicy,
+    sandbox::{
+        MountAccess::{ReadOnly, ReadWrite},
+        MountLayout,
+        MountRequirement::Required,
+        SandboxMountSpec, SandboxPolicy,
+    },
     sandbox_linux::{BwrapPlan, RuntimeDirectory},
 };
 use std::{
-    env, fs, net::TcpListener, os::unix::fs::DirBuilderExt, path::PathBuf, process::Command,
+    env, fs,
+    net::TcpListener,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
@@ -74,6 +83,11 @@ async fn sandbox_repository() {
     fs::create_dir(&root).unwrap();
     let host_only = workspace.0.join("host-only");
     fs::write(&host_only, "private\n").unwrap();
+    let input = workspace.0.join("host-input");
+    let output = workspace.0.join("host-output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("value"), "mounted\n").unwrap();
     let build = root.join("build");
     fs::create_dir(&build).unwrap();
     fs::write(
@@ -89,6 +103,13 @@ actual=$(add 19 23)
 if (printf changed > expected) 2>/dev/null; then echo 'unexpected write outside build' >&2; exit 2; fi
 if [[ -e $2 ]] || (printf changed > "$2") 2>/dev/null; then echo 'unexpected host file access' >&2; exit 4; fi
 if (: >"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then echo 'unexpected connection to host loopback' >&2; exit 3; fi
+[[ $JOB_INPUT == /data/job/input && $JOB_OUTPUT == /data/job/output ]]
+for src in "${2%/*}/host-input" "${2%/*}/host-output"; do
+    [[ ! -e $src && $(export -p) != *"$src"* ]]
+done
+read -r value <"$JOB_INPUT/value"
+if (printf changed >"$JOB_INPUT/value") 2>/dev/null; then echo 'unexpected write to RO mount' >&2; exit 5; fi
+printf '%s\n' "$value" >"$JOB_OUTPUT/result"
 printf '%s\n' "$actual" >build/result
 echo 'addition test passed'
 "#).unwrap();
@@ -108,9 +129,27 @@ echo 'addition test passed'
         port.into(),
         host_only.as_os_str().to_owned(),
     ];
-    let command = BwrapPlan::prepare(&launcher, &policy, &runtime, &bash, &args)
-        .expect("prepare pinned launcher and runtime")
-        .command();
+    let mount = |source: &Path, target: &str, access, key: &str| SandboxMountSpec {
+        source: source.to_owned(),
+        target: target.into(),
+        access,
+        requirement: Required,
+        env: [(key.into(), target.into())].into(),
+    };
+    let prepared = MountLayout::new(Path::new("/data"))
+        .prepare(
+            vec![
+                mount(&output, "/data/job/output", ReadWrite, "JOB_OUTPUT"),
+                mount(&input, "/data/job/input", ReadOnly, "JOB_INPUT"),
+            ],
+            |m, _| Some(m.access),
+            |_, _| panic!("required mount rejected"),
+        )
+        .unwrap();
+    let command =
+        BwrapPlan::prepare_with_mounts(&launcher, &policy, &runtime, &bash, &args, &prepared)
+            .expect("prepare pinned launcher and runtime")
+            .command();
     let result = Process::spawn(command.into(), SpawnOptions::default())
         .await
         .expect("spawn sandbox via Process")
@@ -129,4 +168,6 @@ echo 'addition test passed'
     assert_eq!(fs::read(build.join("result")).unwrap(), b"42\n");
     assert_eq!(fs::read(root.join("expected")).unwrap(), b"42\n");
     assert_eq!(fs::read(host_only).unwrap(), b"private\n");
+    assert_eq!(fs::read(input.join("value")).unwrap(), b"mounted\n");
+    assert_eq!(fs::read(output.join("result")).unwrap(), b"mounted\n");
 }

@@ -2,7 +2,10 @@
 //! capabilities. No model ToolSpec, implicit shell grant, or fallback to
 //! unsandboxed execution. The host must journal Process intent first.
 
-use crate::sandbox::ValidatedSandboxPolicy;
+mod mounts;
+pub use mounts::{PreparedMount, PreparedMounts};
+
+use crate::sandbox::{overlaps, MountAccess, ValidatedSandboxPolicy};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
@@ -120,6 +123,7 @@ pub struct BwrapPlan {
     held: Arc<[File]>,
     args: Vec<OsString>,
     binding: [u8; 32],
+    command_start: usize,
 }
 impl BwrapPlan {
     /// Pin the native Bubblewrap executable and the approved mounts.
@@ -129,6 +133,26 @@ impl BwrapPlan {
         runtime: &[RuntimeDirectory<'_>],
         executable: &Path,
         arguments: &[OsString],
+    ) -> Result<Self, BwrapError> {
+        Self::prepare_with_mounts(
+            launcher,
+            workspace,
+            runtime,
+            executable,
+            arguments,
+            &PreparedMounts::default(),
+        )
+    }
+
+    /// Add explicit directory capabilities, never as a runtime or workspace
+    /// override. The stock layout reserves all of /tmp for private state.
+    pub fn prepare_with_mounts(
+        launcher: &Path,
+        workspace: &ValidatedSandboxPolicy,
+        runtime: &[RuntimeDirectory<'_>],
+        executable: &Path,
+        arguments: &[OsString],
+        mounts: &PreparedMounts,
     ) -> Result<Self, BwrapError> {
         if runtime.len() > 16
             || arguments.len() > 32
@@ -173,6 +197,35 @@ impl BwrapPlan {
             let file = pin(mapping.source, true).map_err(|_| BwrapError::InvalidRuntime)?;
             destinations.push(dest.to_owned());
             sources.push(file);
+        }
+        for mount in mounts.iter().map(PreparedMount::spec) {
+            if ["/workspace", "/proc", "/dev", "/tmp"]
+                .iter()
+                .any(|p| overlaps(Path::new(p), &mount.target))
+                || runtime
+                    .iter()
+                    .any(|dir| overlaps(dir.destination, &mount.target))
+                || (mount.access == MountAccess::ReadWrite
+                    && (overlaps(workspace.root(), &mount.source)
+                        || overlaps(launcher, &mount.source)
+                        || runtime
+                            .iter()
+                            .any(|dir| overlaps(dir.source, &mount.source))))
+                || [
+                    "HOME",
+                    "PATH",
+                    "TMPDIR",
+                    "USER",
+                    "LANG",
+                    "LC_ALL",
+                    "TERM",
+                    "COLORTERM",
+                ]
+                .iter()
+                .any(|key| mount.env.contains_key(*key))
+            {
+                return Err(BwrapError::ConflictingMounts);
+            }
         }
         let Some((runtime_index, runtime_dest)) = destinations
             .iter()
@@ -272,7 +325,13 @@ impl BwrapPlan {
             ]);
             held.push(source);
         }
+        let fixed_pins = held.len();
+        mounts.append_bwrap(&mut args, &mut held)?;
+        for (name, value) in mounts.environment() {
+            args.extend(["--setenv".into(), name.into(), value.into()]);
+        }
         args.extend(["--chdir".into(), "/workspace".into(), "--".into()]);
+        let command_start = args.len();
         args.push(executable.as_os_str().to_owned());
         args.extend(arguments.iter().cloned());
         // Bind the host selection and the opened objects. Per-process FD numbers
@@ -300,7 +359,11 @@ impl BwrapPlan {
         for arg in arguments {
             add_bytes(arg.as_bytes());
         }
-        for file in &held {
+        // Preserve the original binding for launchers without extra mounts.
+        if !mounts.is_empty() {
+            add_bytes(&mounts.runtime_binding()?);
+        }
+        for file in &held[..fixed_pins] {
             let metadata = file.metadata()?;
             hash.update(metadata.dev().to_le_bytes());
             hash.update(metadata.ino().to_le_bytes());
@@ -309,6 +372,7 @@ impl BwrapPlan {
             held: held.into(),
             args,
             binding: hash.finalize().into(),
+            command_start,
         })
     }
     /// Compare a current workspace directory with this plan's open workspace.
@@ -338,12 +402,12 @@ impl BwrapPlan {
     /// slave. A second setsid inside Bubblewrap would discard job control.
     pub fn private_pty_command(&self) -> Command {
         let mut command = self.launcher(true);
-        let mut args = self.args.iter();
-        command.args(
-            args.by_ref()
-                .take_while(|arg| *arg != "--")
-                .filter(|arg| *arg != "--new-session"),
-        );
+        // Skip the launcher's --new-session, not identically spelled env values.
+        let (options, args) = self.args.split_at(self.command_start);
+        debug_assert_eq!(options[1], "--new-session");
+        command
+            .arg(&options[0])
+            .args(&options[2..options.len() - 1]);
         // HOME must not turn a workspace .bashrc into an implicit command.
         command.args([
             "--dir",
@@ -419,7 +483,23 @@ pub(crate) fn pin(path: &Path, directory: bool) -> Result<File, BwrapError> {
     if !absolute_components(path) {
         return Err(BwrapError::InvalidPath);
     }
-    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| BwrapError::InvalidPath)?;
+    let file = open_no_symlinks(
+        path,
+        libc::O_PATH | if directory { libc::O_DIRECTORY } else { 0 },
+    )?;
+    let metadata = file.metadata()?;
+    if !(if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    }) {
+        return Err(BwrapError::InvalidPath);
+    }
+    Ok(file)
+}
+
+fn open_no_symlinks(path: &Path, flags: i32) -> std::io::Result<File> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
     #[repr(C)]
     struct OpenHow {
         flags: u64,
@@ -428,10 +508,8 @@ pub(crate) fn pin(path: &Path, directory: bool) -> Result<File, BwrapError> {
     }
     // openat2 forbids symlinks anywhere in the path, not only the leaf.
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    let flags =
-        (libc::O_CLOEXEC | libc::O_PATH | if directory { libc::O_DIRECTORY } else { 0 }) as u64;
     let how = OpenHow {
-        flags,
+        flags: (libc::O_CLOEXEC | flags) as u64,
         mode: 0,
         resolve: RESOLVE_NO_SYMLINKS,
     };
@@ -447,18 +525,9 @@ pub(crate) fn pin(path: &Path, directory: bool) -> Result<File, BwrapError> {
         ) as i32
     };
     if fd < 0 {
-        return Err(BwrapError::Io(std::io::Error::last_os_error()));
+        return Err(std::io::Error::last_os_error());
     }
-    let file = unsafe { File::from_raw_fd(fd) };
-    let metadata = file.metadata()?;
-    if !(if directory {
-        metadata.is_dir()
-    } else {
-        metadata.is_file()
-    }) {
-        return Err(BwrapError::InvalidPath);
-    }
-    Ok(file)
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 /// Descriptor-relative no-follow/openat2 below the approved runtime root.
 fn pin_runtime_executable(runtime: &File, relative: &Path) -> Result<File, BwrapError> {
@@ -585,6 +654,146 @@ mod tests {
         }
         assert!(reaped, "child must disappear after the reaper's wait");
     }
+    #[test]
+    fn extra_directories_bind_the_effective_grant_and_original_object() {
+        use crate::sandbox::{MountAccess::*, MountLayout, MountRequirement::*, SandboxMountSpec};
+        let temp = Temp::new();
+        let root = temp.dir("workspace");
+        let runtime = temp.dir("runtime");
+        let launcher = temp.launcher();
+        fs::copy("/bin/sh", runtime.join("program")).unwrap();
+        let policy = SandboxPolicy {
+            root: &root,
+            network: false,
+            writable_roots: &[],
+            allow_root_write: false,
+        }
+        .validate()
+        .unwrap();
+        let plan = |mounts: &PreparedMounts| {
+            BwrapPlan::prepare_with_mounts(
+                &launcher,
+                &policy,
+                &[RuntimeDirectory {
+                    source: &runtime,
+                    destination: Path::new("/bin"),
+                }],
+                Path::new("/bin/program"),
+                &[],
+                mounts,
+            )
+        };
+        let layout = MountLayout::new(Path::new("/"));
+        let mut spec = SandboxMountSpec {
+            source: temp.0.join("cache"),
+            target: "/data/a/b".into(),
+            access: ReadWrite,
+            requirement: Required,
+            env: [("VALUE".into(), "--".into())].into(),
+        };
+        let prepare = |s: &SandboxMountSpec| {
+            layout
+                .prepare(vec![s.clone()], |m, _| Some(m.access), |_, _| panic!())
+                .unwrap()
+        };
+        assert_eq!(
+            layout
+                .prepare(vec![spec.clone()], |_, _| Some(ReadWrite), |_, _| panic!())
+                .unwrap_err()
+                .kind,
+            crate::sandbox::MountErrorKind::Unavailable
+        );
+        let absent = SandboxMountSpec {
+            requirement: Optional,
+            target: "/data/a".into(),
+            ..spec.clone()
+        };
+        let mut skipped = 0;
+        let empty = layout
+            .prepare(
+                vec![absent.clone()],
+                |_, _| Some(ReadOnly),
+                |_, _| skipped += 1,
+            )
+            .unwrap();
+        assert!(empty.environment().next().is_none());
+        assert_eq!(skipped, 1);
+        let path = temp.dir("actual");
+        spec.source = path.clone();
+        let duplicate = layout
+            .prepare(
+                vec![absent.clone(), spec.clone(), spec.clone()],
+                |m, _| Some(m.access),
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert_eq!(
+            duplicate.kind,
+            crate::sandbox::MountErrorKind::DuplicateTarget
+        );
+        assert_eq!(duplicate.indices().collect::<Vec<_>>(), [2, 1]);
+        let ro = layout
+            .prepare(
+                vec![absent, spec.clone()],
+                |_, _| Some(ReadOnly),
+                |_, _| skipped += 1,
+            )
+            .unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(ro[0].spec().access, ReadOnly);
+        let before = plan(&ro).unwrap();
+        assert_ne!(
+            before.runtime_binding(),
+            plan(&prepare(&spec)).unwrap().runtime_binding()
+        );
+        spec.access = ReadOnly;
+        assert_eq!(
+            before.runtime_binding(),
+            plan(&prepare(&spec)).unwrap().runtime_binding()
+        );
+        spec.env.insert("VALUE".into(), "--new-session".into());
+        let changed = plan(&prepare(&spec)).unwrap();
+        assert_ne!(before.runtime_binding(), changed.runtime_binding());
+        for (prepared, value) in [(&before, "--"), (&changed, "--new-session")] {
+            let command = prepared.private_pty_command();
+            assert!(command
+                .get_args()
+                .collect::<Vec<_>>()
+                .windows(3)
+                .any(|args| args == ["--setenv", "VALUE", value]));
+        }
+        for path in [
+            "/workspace/x",
+            "/bin/child",
+            "/tmp/a",
+            "/proc/mount",
+            "/dev/x",
+        ] {
+            let bad = SandboxMountSpec {
+                target: path.into(),
+                ..spec.clone()
+            };
+            assert!(matches!(
+                plan(&prepare(&bad)),
+                Err(BwrapError::ConflictingMounts)
+            ));
+        }
+        fs::rename(&path, temp.0.join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!ro[0].source_matches().unwrap());
+        let after = plan(&ro).unwrap();
+        assert_eq!(before.runtime_binding(), after.runtime_binding());
+        assert_eq!(
+            after.held.last().unwrap().metadata().unwrap().ino(),
+            fs::metadata(temp.0.join("old")).unwrap().ino()
+        );
+        spec.env.insert("VALUE".into(), "--".into());
+        assert_ne!(
+            before.runtime_binding(),
+            plan(&prepare(&spec)).unwrap().runtime_binding()
+        );
+    }
+
     #[test]
     fn bwrap_plan_has_no_ambient_root_mount_or_network_grant() {
         let temp = Temp::new();

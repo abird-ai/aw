@@ -3,6 +3,9 @@
 //! Actual isolation belongs to a platform host that pins and revalidates
 //! directory handles at the moment it constructs its OS sandbox.
 
+mod mounts;
+pub use mounts::*;
+
 use std::{
     fs,
     path::{Component, Path, PathBuf},

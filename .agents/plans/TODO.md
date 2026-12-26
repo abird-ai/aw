@@ -2,12 +2,14 @@
 
 ## Active
 
+- [~] P1 017-sandbox-mount-convergence-2026-11-18 — @pvl — Shared mount policy, pinned Linux binding and dotlink v13 — [TODO](017-sandbox-mount-convergence-2026-11-18/TODO.md)
+
 - [~] P1 provider-contracts-2026-12-20 — @pvl — live HTTP controls, snapshots, five strict answer codecs and native Ollama images; further rules and operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
 - [!] P1 session-workspace-ux — @pvl — supported workflows checked; owner review, remaining journeys and owner contracts open — [TODO](session-workspace-ux/TODO.md)
 - [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1 local build ready; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)
 - [~] P1 release-readiness — @pvl — [details](release-readiness/TODO.md)
-- [~] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — Shared-first process/Job/Task/MCP convergence for dotlink v0.17.4; sandbox explicitly deferred — [details](017-shared-runtime-convergence-2026-11-18/README.md)
+- [~] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — Shared-first process/Job/Task/MCP convergence for dotlink v0.17.4; sandbox tracked separately above — [details](017-shared-runtime-convergence-2026-11-18/README.md)
 - [~] P1 dl200-unified-jobs-agent-events-2026-11-20 — @pvl — R6 approved local scope qualified (43/43); reuse existing owners. Strong launcher, production and release gates separate — [TODO](dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
 - [~] P2 workspace-views — @pvl — [details](workspace-views/TODO.md)
 
@@ -21,7 +23,6 @@
 
 ## Icebox
 
-- [ ] 017-sandbox-mount-convergence-2026-11-18 — @pvl — Designed/frozen shared sandbox mount + dotlink config-v13 convergence; do not implement until explicitly promoted — [details](017-sandbox-mount-convergence-2026-11-18/README.md)
 - [ ] embedded-platforms — [details](embedded-platforms/TODO.md)
 - [ ] restored-state-authority — [details](restored-state-authority/TODO.md)
 

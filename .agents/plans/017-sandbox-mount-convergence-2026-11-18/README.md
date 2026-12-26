@@ -1,15 +1,11 @@
-# 0.17 sandbox and mount convergence — deferred
+# 0.17 sandbox and mount convergence
 
 Author: Prasanna Loganathar
 Co-authors: ChatGPT GPT-5.6 Sol
 Owner: @pvl
 
-**Status: designed and frozen. Do not implement until the user explicitly
-promotes/pulls this plan.**
-
-This plan captures the shared-first design for dotlink v0.17.2/v0.17.3 generic
-shell mounts. It is deliberately excluded from the active 0.17 shared-runtime
-implementation.
+**Promoted by owner.** Shared implementation of the dotlink v0.17.2/v0.17.3
+shell mount contract. See [work and verification](TODO.md).
 
 Reference release implementation:
 
@@ -36,7 +32,7 @@ dotlink keeps configuration/discovery syntax.
 
 ## Shared mount model
 
-Candidate semantic values:
+Host-side types in the existing `aw-tools/sandbox` feature:
 
 ```rust
 pub enum MountAccess {
@@ -54,12 +50,12 @@ pub struct SandboxMountSpec {
     pub target: PathBuf,
     pub access: MountAccess,
     pub requirement: MountRequirement,
-    pub env: ...,
+    pub env: BTreeMap<String, String>,
 }
 ```
 
-Do not freeze exact field/container types until no_std/std and non-UTF-8 path
-requirements are reviewed.
+Host paths retain OS bytes; sandbox targets use POSIX spelling even on
+non-Linux configuration hosts. No kernel or no_std dependency change.
 
 ### Required vs optional
 
@@ -151,8 +147,16 @@ Dotlink translates these into shared AW mount specs and supplies its layout.
 - final binder revalidates the post-skip assembled set;
 - tests remain host/platform independent where possible.
 
-## Promotion rule
+## Implementation order
 
-No source, config schema, CLI, Nix or test changes from this plan may begin
-until the user explicitly asks to promote/pull the sandbox plan. Merely working
-the active 0.17 shared-runtime plan is not authorization.
+1. Validate syntax at input. Merge whole records in precedence order,
+   retaining first position. Validate saved declarations with their owners.
+2. At startup pin the winning directories, intersect with product denies,
+   skip only unavailable or denied optional caches, then check the final
+   targets and environment against one another and the host integrations.
+3. Bind and fingerprint that same immutable set. AW keeps its stock layout;
+   dotlink retains its own launcher, guard checks and host services.
+   A later identity check can refuse a command, never redirect a bind.
+4. Compare both hosts offline against the reference, including actual
+   descriptor-backed RO/RW execution. Pin all dotlink AW dependencies
+   together. Publication and release require separate approval.
