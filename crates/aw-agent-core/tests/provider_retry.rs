@@ -20,6 +20,7 @@ use std::{
 struct ProviderFixture {
     attempts: Arc<AtomicUsize>,
     metadata_reads: AtomicUsize,
+    revoke_on_support: Mutex<Option<aw_agent_core::ProviderAccounts>>,
     predispatch: usize,
     partial: bool,
     ambiguous: bool,
@@ -27,6 +28,9 @@ struct ProviderFixture {
 }
 impl Provider for ProviderFixture {
     fn supports_tools(&self) -> bool {
+        if let Some(pool) = self.revoke_on_support.lock().unwrap().take() {
+            pool.revoke("p").unwrap();
+        }
         true
     }
     fn recorded_inference(&self, _: &str) -> Result<Option<ModelFacts>> {
@@ -186,6 +190,26 @@ impl Tool for Status {
     fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
         unreachable!()
     }
+}
+
+#[test]
+fn revocation_in_protocol_check_stops_before_model_metadata() -> Result<()> {
+    let provider = Arc::new(ProviderFixture::default());
+    let live = Agent::builder(provider.clone(), AgentOptions::new("p", "m")).build()?;
+    let selected = live.default_selection()?;
+    assert!(matches!(
+        selected.supports_tools(),
+        Err(Error::Unavailable("missing model metadata"))
+    ));
+    assert_eq!(provider.metadata_reads.load(Ordering::SeqCst), 1);
+
+    *provider.revoke_on_support.lock().unwrap() = Some(live.provider_accounts());
+    assert!(matches!(
+        selected.supports_tools(),
+        Err(Error::Denied("provider grant revoked"))
+    ));
+    assert_eq!(provider.metadata_reads.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 #[tokio::test]

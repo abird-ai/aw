@@ -33,7 +33,8 @@
   In an already selected SDK Turn, use the effective generation contract
   for media and visible tools, including any tighter snapshot limits.
   With live generation options, reject incompatible projected tool
-  history or declarations before starting a Turn.
+  history or declarations before starting a Turn. Recheck the selected
+  grant between protocol support and model metadata callbacks.
   OpenRouter checks inherited controls and schemas attached later.
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,

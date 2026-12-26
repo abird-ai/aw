@@ -1556,7 +1556,8 @@ Use the profile constructors rather than struct literals. New optional fields
 positive local declarations never implement an absent encoder. Use
 `selection.supports_tools()?` for the authorized **selected** model, not
 `Provider::supports_tools()` (protocol only). A stale grant or failed
-metadata callback is an error. HTTP adapters report alias-only resolution;
+metadata callback is an error. Revocation during the protocol check stops
+the subsequent metadata lookup. HTTP adapters report alias-only resolution;
 no exact model pin or remote cancellation is inferred. Catalog reads overlay
 discovery for presentation. Dispatch never consults a mutable cache.
 

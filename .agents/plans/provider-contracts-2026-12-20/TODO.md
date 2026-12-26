@@ -552,6 +552,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### One live Turn
 
+- [x] At `7b9a32ee`, revoking the grant inside `supports_tools` still
+  allowed a subsequent metadata read before selection failed. Check the
+  same grant between callbacks, not just around the pair. No registry
+  guard held during adapter code. Raw device adapter checks are unchanged.
+  The live control read metadata once; revocation added zero reads.
+  Provider retry 6/6, accounts 18/18, hardening 14/14, tool loop 16/16,
+  core 150 passed (one ignored), host optional components 4/4, inference
+  56/56, fmt and scoped strict core Clippy passed.
+
 - [x] At `8fbe8bf2`, SDK Flash-Lite overrides of 0 with a visible tool
   and 512 with snapshot-backed PNG input both rechecked an inherited
   128-token budget and failed. Reuse the validated request's model facts

@@ -660,7 +660,10 @@ impl ProviderSelection {
         reader.revalidate()?;
         let result = match model_allows {
             Some(allowed) => Ok(allowed && self.provider.supports_tools()),
-            None => self.provider.model_supports_tools(&self.identity.model),
+            // The protocol callback can synchronously revoke the selection.
+            None => self
+                .provider
+                .model_supports_tools_checked(&self.identity.model, || reader.revalidate()),
         };
         reader.revalidate()?;
         result

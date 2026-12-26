@@ -386,9 +386,18 @@ impl dyn Provider + '_ {
     /// A protocol implementation is necessary, but an explicit model refusal
     /// still wins. Unknown keeps the protocol's existing behavior.
     pub fn model_supports_tools(&self, model: &str) -> Result<bool> {
+        self.model_supports_tools_checked(model, || Ok(()))
+    }
+
+    pub(crate) fn model_supports_tools_checked(
+        &self,
+        model: &str,
+        before_metadata: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         if !self.supports_tools() {
             return Ok(false);
         }
+        before_metadata()?;
         Ok(!self
             .recorded_inference(model)?
             .is_some_and(|facts| facts.supports_tools == Some(false)))
