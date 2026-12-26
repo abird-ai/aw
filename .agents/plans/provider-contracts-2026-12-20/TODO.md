@@ -800,6 +800,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] `e23551c8` plus temporary typed/discovery probes: six tests
+  passed in the provider media library. At 11 tokens, an empty
+  winning typed band kept 11 µUSD outside the time window and 22
+  inside. Explicit zero gave 0/0, explicit base 11/11. Both rule
+  orders agreed. Raw OpenRouter overrides absent, null or `[]`
+  left base rates intact; a supplied band without a price gave
+  `UnresolvedRule` even below its threshold. Keep the raw regression.
+  No calculator, discovery or storage change.
+  `cargo test -p aw-providers --features prompt-media --lib` 165/165,
+  workspace fmt and strict provider Clippy passed.
+
 - [x] On `a61b612a`, ambiguous cache overlap dropped a measured
   flat image fee. Two images at $0.01 plus one $0.02 search left
   only $0.02. Retain the independent $0.04 subtotal. A loopback

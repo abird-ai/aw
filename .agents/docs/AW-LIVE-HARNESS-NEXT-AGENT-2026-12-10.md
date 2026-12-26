@@ -241,6 +241,8 @@ name. Removing an override cannot reprice an existing pin.
 Prompt-band selection ignores conflicts and unknown UTC conditions
 below a definite higher match. A possible tie still needs resolution.
 At a tie compare the same units and exact picoUSD, not display strings.
+An empty winning SDK band leaves time-adjusted rates intact. Do not
+translate a raw OpenRouter override without prices into that band.
 A five-minute write rate needs a split the simple SDK price cannot express.
 Malformed search counter containers invalidate usage in Messages and
 OpenAI-compatible replies. Preserve earlier counts on omission.

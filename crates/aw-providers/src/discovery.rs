@@ -624,6 +624,39 @@ mod tests {
     }
 
     #[test]
+    fn router_override_needs_a_price_not_just_a_condition() {
+        use crate::metering::{Breakdown, Gap};
+        use serde_json::json;
+
+        let discover = |high: Value| {
+            let page = json!({"data":[{"id":"demo/m","pricing":{
+                "prompt":"1e-6","overrides":[{"min_prompt_tokens":4,"prompt":"3e-6"},high]
+            }}]});
+            let (mut models, _) = parse_page(ProviderKind::Openai, &page, true).unwrap();
+            models.pop().unwrap().facets.tariff.unwrap()
+        };
+        let usage = |n| Breakdown::from_disjoint_tokens(n, 0, 0, 0, 0, 0).unwrap();
+        let unknown = discover(json!({"min_prompt_tokens":10}));
+        // Do not treat a partially understood rule list as a usable tariff.
+        for n in [4, 10, 11] {
+            let estimate = unknown.estimate(&usage(n), None);
+            assert_eq!(estimate.gaps, [Gap::UnresolvedRule].into());
+            assert_eq!(estimate.subtotal_pico_usd, None);
+        }
+        for (rate, expected) in [("0", 0), ("1e-6", 11)] {
+            let card = discover(json!({"min_prompt_tokens":10, "prompt":rate}));
+            assert_eq!(
+                card.estimate(&usage(10), None).estimated_micro_usd(),
+                Some(30)
+            );
+            assert_eq!(
+                card.estimate(&usage(11), None).estimated_micro_usd(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn router_only_needs_time_for_a_band_that_can_win() {
         use crate::metering::{Breakdown, Gap};
         let entry = serde_json::json!({"data":[{"id":"demo/m","pricing":{

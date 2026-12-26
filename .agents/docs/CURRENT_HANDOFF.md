@@ -159,6 +159,8 @@
   Missing rates on a named card stay unknown even with shared prices.
   At the winning prompt threshold compare exact picoUSD rates for
   the same units, not decimal spellings or rounded display amounts.
+  An OpenRouter override without prices leaves the tariff unresolved.
+  It is not a typed sparse override or an explicit zero.
   A missing time cannot change a band excluded by prompt size or
   displaced by a higher match. Check quote freshness separately.
   A cached-audio price can require a split even without a generic read

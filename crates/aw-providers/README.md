@@ -371,6 +371,10 @@ user's settings elsewhere.
   prompt threshold. Tied rates must cover the same units. Exact picoUSD
   amounts agree across decimal spellings (`3e-6` and `0.000003`); a
   one-picoUSD difference blocks the total. Lower bands do not stack.
+  A typed `RateRule` overrides only its listed units. An empty winning
+  band leaves the time-adjusted rates intact. OpenRouter discovery
+  does not infer such a rule: an override without a recognized price
+  leaves the conditional tariff unresolved. An explicit zero is a price.
   A timed prompt band needs UTC only if it can win or tie. A known
   time outside the window excludes the band even without a prompt
   count. Quote freshness still requires the request time.
