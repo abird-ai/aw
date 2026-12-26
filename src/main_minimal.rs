@@ -366,12 +366,11 @@ impl Host {
             ));
         }
         let previous = self.settings.profile.clone();
-        let pending = self.initial_compaction.clone();
+        let current = self.sessions.as_ref().and_then(|s| s.current_id()).map(str::to_owned);
         let outcome = (|| {
-            if self.sessions.as_ref().and_then(|s| s.current_id()).is_some() {
+            if current.is_some() {
                 old_agent.check_profile_change()?;
                 self.settings.profile = previous.with_session_policy(None)?;
-                self.initial_compaction = None;
             }
             // Agent identity is immutable for one live instance. A Session
             // switch therefore rebuilds the configured host and binds the
@@ -383,13 +382,14 @@ impl Host {
             let agent = self.agent.as_mut().ok_or(Error::Storage(
                 "Agent missing after Session-switch rebuild",
             ))?;
-            sessions
-                .activate(agent, &self.settings, &self.context, &self.tools, selection)
-                .map(|_| ())
+            let next = sessions.activate(agent, &self.settings, &self.context, &self.tools, selection)?;
+            if current.is_some_and(|id| id != next) {
+                self.initial_compaction = None;
+            }
+            Ok(())
         })();
         if outcome.is_err() {
             self.settings.profile = previous;
-            self.initial_compaction = pending;
             self.agent = Some(old_agent);
         }
         outcome

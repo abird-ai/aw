@@ -104,7 +104,8 @@ change. RPC additionally requires the approved model list.
 Restore history before publishing a new Agent or Job runtime on a
 profile edit. A Job-bound memory Agent cannot transfer history.
 Profile defaults and /compaction select live methods. After /model-policy
-rebuilds the Agent, keep pending choices only on the same model.
+rebuilds the Agent, keep the pending name only on the same Session,
+branch, provider and model. Recheck the new menu and authority.
 Native menus can include Compactors and Responses methods; standalone
 needs an owner journal.
 Keep private windows with the live executor. Recheck live journal scope

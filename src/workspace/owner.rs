@@ -980,18 +980,17 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             view.change(|s| s.tree = text);
         }
         Command::New => {
+            if let Some(p) = &host.persistent {
+                host.replace(p.new_session("New agent")?)?;
+            } else if host.has_persistence() {
+                return Err(Error::Denied(
+                    "use the JSONL Session controller to create a new conversation",
+                ));
+            } else {
+                host.reset_memory_session()?;
+            }
             host.session_performance.clear();
             host.last_performance = None;
-            let next = host
-                .persistent
-                .as_ref()
-                .map(|p| p.new_session("New agent"))
-                .transpose()?;
-            if let Some(p) = next {
-                host.replace(p)?;
-            } else if let Some(a) = &mut host.agent {
-                a.reset()?;
-            }
             view.change(|s| {
                 s.pending_prompt.clear();
                 s.live.clear();
@@ -1223,6 +1222,27 @@ mod branch_reader_tests {
             cancel: Arc::new(Mutex::new(None)),
             branch_reader: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn new_clears_pending_memory_session_policy_and_compaction() {
+        let root = crate::test_support::temp_dir("workspace-memory-new");
+        let mut host = host(&root, SessionStoreBackendArg::Sqlite);
+        host.state_dir = None;
+        host.model_policy_command(Some(r#"{"max_tokens":128}"#), &mut Default::default())
+            .unwrap();
+        host.initial_compaction = Some("recent".into());
+        assert!(host.settings.profile.session_policy().is_some());
+        assert!(host.agent.is_none());
+        let view = projection(&host);
+
+        execute(&mut host, &view, Command::New).unwrap();
+
+        assert!(host.settings.profile.session_policy().is_none());
+        assert!(host.initial_compaction.is_none());
+        assert!(host.agent.is_none());
+        assert!(host.persistent.is_none());
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

@@ -7058,9 +7058,14 @@ impl Host {
     fn replace_jsonl(&mut self, p: JsonlPersistentSession) -> Result<()> {
         let switching = self.jsonl_persistent.as_ref().is_some_and(|old| old.session_id() != p.session_id());
         if switching && self.settings.profile.session_policy().is_some() {
-            return self.with_new_model_scope(self.file_config.model_scope.clone(), |host| host.replace_jsonl_bound(p, true));
+            self.with_new_model_scope(self.file_config.model_scope.clone(), |host| host.replace_jsonl_bound(p, true))?;
+        } else {
+            self.replace_jsonl_bound(p, false)?;
         }
-        self.replace_jsonl_bound(p, false)
+        if switching {
+            self.initial_compaction = None;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "jsonl")]
@@ -8066,13 +8071,27 @@ impl Host {
         }
         result
     }
+    // A Session policy can span branches; a pending method belongs to one Agent.
+    fn changes_compaction_target(&self, next: &PersistentSession) -> Result<bool> {
+        let Some(old) = &self.persistent else { return Ok(false) };
+        Ok(self.initial_compaction.is_some()
+            && (old.handle.session_id() != next.handle.session_id()
+                || old.handle.branch()?.id != next.handle.branch()?.id))
+    }
+
     fn replace(&mut self, p: PersistentSession) -> Result<()> {
         let scope = self.sqlite_model_scope(&p)?;
         let switching = self.persistent.as_ref().is_some_and(|old| old.handle.session_id() != p.handle.session_id());
+        let clear_method = self.changes_compaction_target(&p)?;
         if scope != self.file_config.model_scope || (switching && self.settings.profile.session_policy().is_some()) {
-            return self.with_new_model_scope(scope, |host| host.replace_bound(p, true));
+            self.with_new_model_scope(scope, |host| host.replace_bound(p, true))?;
+        } else {
+            self.replace_bound(p, false)?;
         }
-        self.replace_bound(p, false)
+        if clear_method {
+            self.initial_compaction = None;
+        }
+        Ok(())
     }
 
     fn replace_bound(&mut self, p: PersistentSession, rebind: bool) -> Result<()> {
@@ -8158,10 +8177,13 @@ impl Host {
         }
 
         let binding = p.binding.clone();
-        let mut profile = if self.settings.profile_name == binding.profile_hint
+        let same_connection = self.settings.profile_name == binding.profile_hint
             && sessions::destination_fingerprint(&self.settings.profile)?
-                == binding.destination_fingerprint
-        {
+                == binding.destination_fingerprint;
+        let clear_method = !same_connection
+            || self.settings.profile.model.as_ref().is_some_and(|model| model != &binding.model_hint)
+            || self.changes_compaction_target(&p)?;
+        let mut profile = if same_connection {
             self.settings.profile.clone()
         } else {
             self.file_config
@@ -8225,7 +8247,12 @@ impl Host {
         }
 
         match self.ensure(false, "Resumed Agent") {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if clear_method {
+                    self.initial_compaction = None;
+                }
+                Ok(())
+            }
             Err(error) => {
                 self.settings = old_settings;
                 self.loaded_resources = old_loaded_resources;
@@ -10244,6 +10271,83 @@ mod phase54_cli_tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn sqlite_pending_compaction_clears_only_on_successful_session_switch() -> Result<()> {
+        let temp = SelectionRoot(crate::test_support::temp_dir("sqlite-pending-compaction"));
+        let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, &[], false);
+        let first = PersistentSession::create(
+            host.sqlite_store()?,
+            sessions::actor(&host.context, false)?,
+            sessions::binding(&host.settings, &host.context, &host.tools)?,
+            "original",
+        )?;
+        let original = first.handle.session_id().to_owned();
+        host.initial_compaction = Some("recent".into());
+        host.replace(first)?;
+        assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
+
+        host.ensure(false, "original")?;
+        host.replace(host.stored()?.checkpoint("same binding")?)?;
+        assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
+
+        let next = host.stored()?.new_session("next")?;
+        assert_eq!(host.sqlite_model_scope(&next)?, host.file_config.model_scope);
+        assert!(host.settings.profile.session_policy().is_none());
+        // Force the replacement Agent to fail local configuration.
+        host.pre_dispatch_retries = 3;
+        assert!(matches!(host.replace(next.clone()), Err(Error::Config(_))));
+        assert_eq!(host.stored()?.handle.session_id(), original);
+        assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
+
+        host.pre_dispatch_retries = 0;
+        host.replace(next)?;
+        assert_ne!(host.stored()?.handle.session_id(), original);
+        assert!(host.initial_compaction.is_none());
+
+        host.initial_compaction = Some("recent".into());
+        host.replace(host.stored()?.fork("sibling", None)?)?;
+        assert!(host.initial_compaction.is_none());
+
+        #[cfg(feature = "workspace")]
+        {
+            let saved = host.stored()?.clone();
+            host.select_runtime_model("changed")?;
+            host.initial_compaction = Some("recent".into());
+            host.activate_saved_session(saved)?;
+            assert_eq!(host.settings.profile.model.as_deref(), Some("fixture"));
+            assert!(host.initial_compaction.is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "jsonl")]
+    #[test]
+    fn jsonl_switch_clears_pending_compaction_without_a_session_policy() {
+        let temp = SelectionRoot(crate::test_support::temp_dir("jsonl-pending-compaction"));
+        let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, &[], false);
+        host.store_backend = resources_cli::SessionStoreBackendArg::Jsonl;
+        let first = JsonlPersistentSession::create(
+            sessions::jsonl_store(host.state_dir.as_deref().unwrap()).unwrap(),
+            sessions::actor(&host.context, false).unwrap(),
+            sessions::binding(&host.settings, &host.context, &host.tools).unwrap(),
+            "first",
+        )
+        .unwrap();
+        host.initial_compaction = Some("recent".into());
+        host.replace_jsonl(first.clone()).unwrap();
+
+        host.resume_session(first.session_id(), "main").unwrap();
+        assert!(host.agent.is_none());
+        assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
+        assert!(host.settings.profile.session_policy().is_none());
+
+        let next = aw::headless::Driver::new_session(&mut host).unwrap();
+        assert_ne!(next, first.session_id());
+        assert_eq!(host.jsonl_stored().unwrap().session_id(), next);
+        assert!(host.agent.is_none());
+        assert!(host.initial_compaction.is_none());
     }
 
     #[test]

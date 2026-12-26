@@ -223,8 +223,10 @@ Never recalculate history with today's catalog or infer payment from cancellatio
   Whole-Turn tail and pinned public projectors alter only model input.
   A JSONL summary still needs independent journal and spending authority.
 - [Direct CLI](../../../src/compaction_cli.rs): profile default, startup
-  override, interactive inspect/set/reset. No override survives an Agent
-  rebuild. Standalone work requires a trusted SDK journal.
+  override, interactive inspect/set/reset. A policy rebuild can reapply
+  a pending method by name on the same Session, branch, provider and
+  model. Never transfer installed menus or private windows.
+  Standalone work requires a trusted SDK journal.
 
 - [Native binding](../../../crates/aw-providers/src/provider/compaction.rs)
   on the original selected provider. Hold the exact journal identity weakly.

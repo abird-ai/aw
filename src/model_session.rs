@@ -135,13 +135,11 @@ impl Host {
         }
         let previous = self.settings.profile.clone();
         let old_scope = std::mem::replace(&mut self.file_config.model_scope, scope);
-        let pending = self.initial_compaction.take();
         self.file_config
             .bind_model_policy(&self.settings.profile_name, &mut self.settings.profile);
         if let Err(error) = switch(self) {
             self.settings.profile = previous;
             self.file_config.model_scope = old_scope;
-            self.initial_compaction = pending;
             return Err(error);
         }
         Ok(())

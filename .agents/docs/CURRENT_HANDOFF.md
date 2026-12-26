@@ -67,8 +67,8 @@
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.
-  A Session compaction choice pending after a policy rebuild stays with
-  that model. Switching models discards the pending choice.
+  A pending compaction method stays with the same Session, branch and
+  model. A failed switch or a same-branch checkpoint keeps it.
 - **[Device consent](DEVICE-INFERENCE.md#3-finite-local-consent).** The
   resolved model must keep a cap within the grant. Worker startup checks
   the same grant before opening receipts. An explicit model tool refusal

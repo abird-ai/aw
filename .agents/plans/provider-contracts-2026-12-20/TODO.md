@@ -882,6 +882,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] Pending `recent` followed full SQLite and JSONL `/new`, a sibling
+  branch and a saved model change. It was lost on first SQLite binding
+  and minimal JSONL same-ID resume. Discard it only after a successful
+  target change, independently of Session policy. Keep it on failed
+  switches and same-branch checkpoints. Workspace memory `/new` now
+  resets both the policy and pending method even before Agent creation.
+  Both CLI cuts and RPC, six isolated Session PTY cases, owner 15/15,
+  headless 10/10, compaction HTTP 7/7, fmt, strict CLI Clippy, stateless
+  check, codecs, cold recovery, Chrome and full PTY 16/16 passed.
+
 - [x] In both full and minimal memory-only CLIs, `/model-policy`
   rebuilt the Agent and left a pending `recent` override that a
   model switch then applied to an unrelated model.
