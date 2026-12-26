@@ -531,17 +531,20 @@ impl Breakdown {
         if self.invalid_details(None) {
             gaps.insert(Gap::InconsistentCounters);
         }
-        // A card can price cached audio without a generic cache-read rate.
-        // No reported reads is not evidence that all audio was uncached.
+        // Either cache rate needs the uncached audio quantity. A missing
+        // generic read count already has its own gap above.
+        let audio_cache_rate = rates.contains_key(&CachedAudioInputToken);
         if unsplit_audio
             && self.cache_read.is_none()
             && self.totals.input_tokens != Some(0)
             && misses.is_none_or(|(n, input)| n != input)
-            && rates.contains_key(&CachedAudioInputToken)
+            && (audio_cache_rate || rates.contains_key(&CacheReadToken))
         {
             input = None;
             units.remove(&AudioInputToken);
-            gaps.insert(Gap::MissingDetail(CachedAudioInputToken));
+            if audio_cache_rate {
+                gaps.insert(Gap::MissingDetail(CachedAudioInputToken));
+            }
         }
         if let Some(n) = input {
             units.insert(InputToken, n);

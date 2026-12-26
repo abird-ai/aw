@@ -189,6 +189,39 @@ fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
 }
 
 #[test]
+fn missing_cache_reads_do_not_make_prompt_audio_uncached() {
+    let tariff = micro_quote(&[
+        InputToken,
+        OutputToken,
+        CacheReadToken,
+        AudioInputToken,
+        Request,
+        WebSearch,
+    ])
+    .tariff;
+    let mut usage = Breakdown::from_disjoint_tokens(7, 2, 0, 0, 0, 0).unwrap();
+    usage.audio_input = Some(5);
+    usage.web_searches = Some(1);
+    assert_eq!(
+        tariff.estimate(&usage, None).estimated_micro_usd(),
+        Some(11)
+    );
+
+    usage.cache_read = None;
+    let partial = tariff.estimate(&usage, None);
+    assert_eq!(partial.gaps, [Gap::MissingDetail(CacheReadToken)].into());
+    assert!(!partial.lines.contains_key(&AudioInputToken));
+    assert_eq!(partial.subtotal_pico_usd, Some(4_000_000)); // request, search, output
+
+    // All misses rule out cached audio without supplying a read count.
+    usage.cache_misses = Some(7);
+    let misses = tariff.estimate(&usage, None);
+    assert_eq!(misses.gaps, partial.gaps);
+    assert_eq!(misses.lines[&AudioInputToken].quantity, 5);
+    assert_eq!(misses.subtotal_pico_usd, Some(9_000_000));
+}
+
+#[test]
 fn omitted_audio_detail_differs_from_zero_on_a_text_card() {
     let mut tariff = ReportedTariff::default();
     for unit in [InputToken, OutputToken] {
@@ -222,6 +255,12 @@ fn omitted_audio_detail_differs_from_zero_on_a_text_card() {
     let partial = tariff.estimate(&usage, None);
     assert!(partial.gaps.contains(&Gap::MissingRate(AudioInputToken)));
     assert_eq!(partial.lines[&InputToken].quantity, 7);
+
+    // A free read rate is not a zero read count.
+    usage.cache_read = None;
+    let unknown = tariff.estimate(&usage, None);
+    assert_eq!(unknown.gaps, [Gap::MissingDetail(CacheReadToken)].into());
+    assert!(!unknown.lines.contains_key(&AudioInputToken));
 }
 
 #[test]

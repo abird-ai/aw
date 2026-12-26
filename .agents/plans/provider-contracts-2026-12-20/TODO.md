@@ -800,6 +800,25 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `194c0e2b`, a generic cache-read rate without a separate
+  cached-audio rate priced all five prompt audio tokens as uncached
+  when reads were missing. Seven input, two output, one request and
+  one search at 1 µUSD/unit: subtotal 9 instead of 4 µUSD. The Chat
+  usage trailer without fees yielded 7 instead of 2. Neither result
+  was a full estimate.
+  Five provider and two loopback HTTP comparisons passed after the
+  fix. Explicit zero reads restored totals of 11 and 9 µUSD. Seven
+  misses restored the audio line, not the missing read count. Two
+  reads without a split left only fees; one known cached audio token
+  left four uncached. Retained the smaller tariff regression.
+  A zero read price is not a zero read count, even when the audio
+  line itself lacks a rate. `cargo test -p aw-providers --features
+  prompt-media --lib` 166/166, `cargo test -p aw-cli --test
+  http_providers` 60/60, stateless 49/49, tool loop 16/16, retry
+  6/6. Fmt, strict scoped Clippy, feature checks, CLI build, five
+  codecs, attachment and structured recovery, both Chrome workflows
+  and PTY 16/16 passed. Two existing non-durable warnings.
+
 - [x] `Pricing`, `ReportedTariff` and isolated `aw model price
   estimate` at $100,000/MTok: 100,000,000 input plus 84,467,440
   output gave 18,446,744,000,000 µUSD. One more token overflowed
