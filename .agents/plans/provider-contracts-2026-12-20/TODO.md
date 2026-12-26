@@ -166,6 +166,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Stream completion
 
+- [x] On `98005ac1`, Chat and Ollama kept `ok` if the byte past
+  32 MiB arrived separately, but lost it when joined to the last
+  record. The Chat decoder also lost two output tokens. Process
+  only the in-budget prefix. Keep the limit error even with a
+  complete SSE marker in the crossing chunk. Never finish a cut
+  record or read bytes beyond the ceiling into a decoder.
+  Loopback `aw --state-memory-only --output-format jsonl` 9/9:
+  both exact-limit controls ran a read. Every one-byte overrun
+  failed without a follow-up. Unfinished events yielded no text.
+  `cargo test -p aw-providers --features prompt-media --lib`
+  164/164, `cargo test -p aw-cli --test http_providers` 58/58,
+  stateless 47/47, tool loop 16/16, retry 6/6. Fmt, strict scoped
+  Clippy, feature checks, full build, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] On `136bfd33`, a malformed UTF-8 line in the same HTTP chunk
   as a complete Chat usage event erased 10/4 tokens and 10,001
   pico-credits. Ollama lost its two output tokens after `done:true`.

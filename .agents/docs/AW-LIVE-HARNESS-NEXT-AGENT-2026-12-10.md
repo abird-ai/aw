@@ -245,8 +245,8 @@ Messages reads plus writes for overflow even before ordinary input arrives.
 A rejected Ollama terminal message or a recognized Messages stop can
 carry counts. This includes refusal, context-limit and unclosed-block
 errors. Keep the attempt unconfirmed.
-A corrupt line preserves earlier complete usage and text even when
-the lines arrived in one chunk. No tool release on framing failure.
+Keep complete in-budget usage and text even if that same chunk
+contains a corrupt line or crosses 32 MiB. Neither permits tool release.
 Gemini totals can precede thoughts or tool counts. On stream loss,
 check bounds without assuming omitted counts are zero. Reconcile known
 modalities at publication; unknown labels cannot be matched across frames.

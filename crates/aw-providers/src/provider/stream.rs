@@ -124,33 +124,22 @@ impl Decoder {
         let mut stream = response.bytes_stream();
         let mut lines = Lines::default();
         let mut sse = Sse::default();
-        let mut wire_bytes = 0usize;
+        let mut remaining = MAX_WIRE_BYTES;
         while let Some(chunk) = tokio::time::timeout(idle, stream.next())
             .await
             .map_err(|_| Error::Timeout)?
         {
             let chunk = chunk.map_err(crate::transport)?;
-            wire_bytes = wire_bytes.saturating_add(chunk.len());
-            if wire_bytes > MAX_WIRE_BYTES {
-                return Err(Error::Limit("provider stream exceeds 32 MiB"));
-            }
-            let mut done = false;
-            lines.push_each(&chunk, |line| {
-                // Validate the rest of this chunk even after an SSE marker.
-                if done {
-                    return Ok(());
-                }
+            if push_chunk(&mut lines, &mut remaining, &chunk, |line| {
                 let item = self.line(
                     &mut sse,
-                    &line,
+                    line,
                     observation.as_deref_mut(),
                     capture.as_deref_mut(),
                 )?;
                 // An Ollama done record must be the last record in the HTTP body.
-                done = emit(item, sink)? && !ndjson;
-                Ok(())
-            })?;
-            if done {
+                Ok(emit(item, sink)? && !ndjson)
+            })? {
                 return self.finish();
             }
         }
@@ -170,9 +159,75 @@ impl Decoder {
     }
 }
 
+fn push_chunk(
+    lines: &mut Lines,
+    remaining: &mut usize,
+    chunk: &[u8],
+    mut on_line: impl FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    let n = chunk.len().min(*remaining);
+    *remaining -= n;
+    let mut done = false;
+    lines.push_each(&chunk[..n], |line| {
+        // Validate the rest of this chunk even after an SSE marker.
+        if !done {
+            done = on_line(&line)?;
+        }
+        Ok(())
+    })?;
+    if n < chunk.len() {
+        return Err(Error::Limit("provider stream exceeds 32 MiB"));
+    }
+    Ok(done)
+}
+
 fn emit(item: Decoded, sink: &mut DeltaSink<'_>) -> Result<bool> {
     if let Some(text) = item.text.filter(|t| !t.is_empty()) {
         sink(&text)?;
     }
     Ok(item.done)
+}
+
+#[test]
+fn wire_limit_preserves_only_complete_events_in_budget() {
+    let event = b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":2}}\n\n";
+    let marker = b"data: [DONE]\n\n";
+    let bytes = [event.as_slice(), marker, b"\xff\n"].concat();
+    let end = event.len() + marker.len();
+
+    let check = |mut remaining: usize, chunks: &[&[u8]], expected| {
+        let mut lines = Lines::default();
+        let mut sse = Sse::default();
+        let mut decoder = Decoder::Chat(OpenAiDecoder::default());
+        let mut obs = crate::metering::Observation::default();
+        let mut result = Ok(false);
+        for chunk in chunks {
+            result = push_chunk(&mut lines, &mut remaining, chunk, |line| {
+                Ok(decoder.line(&mut sse, line, Some(&mut obs), None)?.done)
+            });
+            if !matches!(result, Ok(false)) {
+                break;
+            }
+        }
+        assert_eq!(obs.usage.totals.output_tokens, expected);
+        result
+    };
+    assert!(check(end, &[&bytes[..end]], Some(2)).unwrap());
+    assert!(matches!(
+        check(bytes.len(), &[&bytes], Some(2)),
+        Err(Error::Protocol("invalid UTF-8 in response"))
+    ));
+    for (budget, expected) in [
+        (event.len() - 1, None),
+        (event.len(), Some(2)),
+        (end, Some(2)),
+    ] {
+        // Keep any completed marker in the chunk that crosses the limit.
+        for split in 0..=event.len() {
+            assert!(matches!(
+                check(budget, &[&bytes[..split], &bytes[split..]], expected),
+                Err(Error::Limit("provider stream exceeds 32 MiB"))
+            ));
+        }
+    }
 }
