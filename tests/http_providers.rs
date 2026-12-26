@@ -115,10 +115,17 @@ fn messages_sse(block: Value, stop: &str) -> Vec<u8> {
         stop,
         serde_json::json!({"input_tokens":7}),
         serde_json::json!({"output_tokens":2}),
+        true,
     )
 }
 
-fn messages_sse_with_usage(block: Value, stop: &str, usage: Value, final_usage: Value) -> Vec<u8> {
+fn messages_sse_with_usage(
+    block: Value,
+    stop: &str,
+    usage: Value,
+    final_usage: Value,
+    close_block: bool,
+) -> Vec<u8> {
     use serde_json::json;
     [
         json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"writer","usage":usage}}),
@@ -126,7 +133,8 @@ fn messages_sse_with_usage(block: Value, stop: &str, usage: Value, final_usage: 
         json!({"type":"content_block_stop","index":0}),
         json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":final_usage}),
         json!({"type":"message_stop"}),
-    ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
+    ].iter().filter(|event| close_block || event["type"] != "content_block_stop")
+    .map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
 }
 
 fn gemini_sse(part: Value) -> Vec<u8> {
@@ -505,6 +513,7 @@ async fn metered_messages(start: Value, delta: Value) -> aw::Result<aw::metering
         "end_turn",
         start,
         delta,
+        true,
     );
     let (base, request) = fixture(200, "text/event-stream", body).await;
     let profile = config::Profile::for_endpoint(config::ProviderKind::Anthropic, base);
@@ -3204,12 +3213,21 @@ async fn rejected_tool_rounds_keep_independently_reported_usage() -> aw::Result<
             {"function":{"name":"echo"}}
         ]}
     });
-    let refusal = messages_sse_with_usage(
-        json!({"type":"tool_use","id":"a","name":"echo","input":{}}),
-        "refusal",
-        json!({"input_tokens":7,"output_tokens":1}),
-        json!({"output_tokens":2}),
-    );
+    let anthropic = |stop: &str, closed: bool| {
+        let body = messages_sse_with_usage(
+            json!({"type":"tool_use","id":"a","name":"echo","input":{}}),
+            stop,
+            json!({"input_tokens":7,"output_tokens":1}),
+            json!({"output_tokens":2}),
+            closed,
+        );
+        (
+            config::ProviderKind::Anthropic,
+            (200, "text/event-stream", body),
+            7,
+            2,
+        )
+    };
     for (kind, reply, input, output) in [
         (
             config::ProviderKind::Ollama,
@@ -3221,12 +3239,9 @@ async fn rejected_tool_rounds_keep_independently_reported_usage() -> aw::Result<
             0,
             3,
         ),
-        (
-            config::ProviderKind::Anthropic,
-            (200, "text/event-stream", refusal),
-            7,
-            2,
-        ),
+        anthropic("refusal", true),
+        anthropic("refusal", false),
+        anthropic("tool_use", false),
     ] {
         let (base, mut requests) = script(vec![reply, (400, "text/plain", Vec::new())]).await;
         let (mut agent, rx) = metered_echo_agent(kind, base)?;

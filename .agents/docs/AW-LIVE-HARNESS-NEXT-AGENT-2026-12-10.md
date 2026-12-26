@@ -242,8 +242,9 @@ without a meter. Totals bound omitted parents without filling them in.
 On Messages input or Gemini output overflow, keep independent counts
 for inspection but never estimate from a prior total. Check co-reported
 Messages reads plus writes for overflow even before ordinary input arrives.
-A rejected Ollama terminal message or ordinary Messages refusal or
-context-limit stop can carry counts. Keep the attempt unconfirmed.
+A rejected Ollama terminal message or a recognized Messages stop can
+carry counts. This includes refusal, context-limit and unclosed-block
+errors. Keep the attempt unconfirmed.
 A corrupt line preserves earlier complete usage and text even when
 the lines arrived in one chunk. No tool release on framing failure.
 Gemini totals can precede thoughts or tool counts. On stream loss,

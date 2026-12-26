@@ -577,28 +577,33 @@ impl Decoder {
                 if !self.started || self.delta_received {
                     return Err(Error::Protocol("duplicate Anthropic message_delta"));
                 }
-                if self.blocks.values().any(|block| !block.is_closed()) {
-                    return Err(Error::Protocol(
-                        "Anthropic message_delta with unclosed blocks",
-                    ));
-                }
-                let stop = str_field(&value["delta"], "stop_reason")?;
-                self.meta.finish_reason = match stop {
-                    "end_turn" | "stop_sequence" => "stop",
-                    "tool_use" => "tool_calls",
-                    "max_tokens" => "length",
-                    "refusal" if self.structured_answer => "refusal",
-                    "model_context_window_exceeded" if self.structured_answer => "length",
-                    _ => {
-                        // Known structured stops can still report usage on an
-                        // ordinary request. The original refusal takes precedence.
-                        if matches!(stop, "refusal" | "model_context_window_exceeded") {
-                            let _ = self.observe_usage(&value, observation, false);
-                        }
-                        return Err(Error::Protocol("unsupported Anthropic stop reason"));
+                let unclosed = self.blocks.values().any(|block| !block.is_closed());
+                let stop = str_field(&value["delta"], "stop_reason");
+                let finish = match stop {
+                    Ok("end_turn" | "stop_sequence") => Some("stop"),
+                    Ok("tool_use") => Some("tool_calls"),
+                    Ok("max_tokens") => Some("length"),
+                    Ok("refusal") if self.structured_answer => Some("refusal"),
+                    Ok("model_context_window_exceeded") if self.structured_answer => Some("length"),
+                    _ => None,
+                };
+                let Some(reason) = finish.filter(|_| !unclosed) else {
+                    // A recognized stop can report usage even when the reply
+                    // is rejected. The protocol error takes precedence.
+                    if finish.is_some()
+                        || matches!(stop, Ok("refusal" | "model_context_window_exceeded"))
+                    {
+                        let _ = self.observe_usage(&value, observation, false);
                     }
-                }
-                .into();
+                    if unclosed {
+                        return Err(Error::Protocol(
+                            "Anthropic message_delta with unclosed blocks",
+                        ));
+                    }
+                    stop?;
+                    return Err(Error::Protocol("unsupported Anthropic stop reason"));
+                };
+                self.meta.finish_reason = reason.into();
                 self.observe_usage(&value, observation, true)?;
                 self.delta_received = true;
                 Ok(Decoded::default())
@@ -878,6 +883,50 @@ mod tests {
             assert_eq!(obs.usage.totals.output_tokens, Some(output));
             assert_eq!(obs.invalid_usage, input.is_none());
         }
+    }
+
+    #[test]
+    fn unclosed_block_preserves_usage_and_takes_precedence_over_overflow() {
+        let start = begin_with_usage(json!({"input_tokens":12,"output_tokens":9}));
+        let open = event(json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"text","text":"Hi"}}));
+        let reject = |delta: &str| {
+            let mut decoder = Decoder::new(false, "claude-test", &profile());
+            let mut obs = crate::metering::Observation::default();
+            decoder.event_observed(&start, Some(&mut obs)).unwrap();
+            decoder.event(&open).unwrap();
+            assert!(matches!(
+                decoder.event_observed(delta, Some(&mut obs)),
+                Err(Error::Protocol(
+                    "Anthropic message_delta with unclosed blocks"
+                ))
+            ));
+            obs
+        };
+
+        // An unrecognized stop supplies no new evidence.
+        let [unknown, _] = end("unknown");
+        assert_eq!(reject(&unknown).usage.totals.output_tokens, Some(9));
+
+        let [corrected, _] = end("end_turn");
+        let obs = reject(&corrected);
+        assert_eq!(obs.usage.totals.output_tokens, Some(7));
+        assert!(!obs.invalid_usage);
+
+        let omitted = event(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}));
+        let obs = reject(&omitted);
+        assert_eq!(obs.usage.totals.output_tokens, Some(9));
+        assert!(!obs.invalid_usage);
+
+        let overflow = event(json!({
+            "type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"output_tokens":7,"cache_read_input_tokens":u64::MAX}
+        }));
+        let obs = reject(&overflow);
+        assert!(obs.invalid_usage);
+        assert_eq!(obs.usage.totals.input_tokens, None);
+        assert_eq!(obs.usage.totals.output_tokens, Some(7));
+        assert_eq!(obs.usage.cache_read, Some(u64::MAX));
     }
 
     #[test]

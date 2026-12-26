@@ -742,6 +742,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `02fef470`, omitting `content_block_stop` left the meter
+  at 7/1 despite a Messages refusal reporting two output tokens.
+  A text block also lost a downward correction from 9 to 7. Retain
+  usage from recognized stops, not unknown stops. Keep the original
+  unclosed-block error even on input overflow. No call or follow-up;
+  the 7/2 report yields a 9 µUSD subtotal and no total.
+  `cargo test -p aw-providers --features prompt-media --lib`
+  163/163, `cargo test -p aw-cli --test http_providers` 58/58,
+  stateless 47/47, tool loop 16/16, retry 6/6. Nine loopback
+  `aw --state-memory-only --output-format jsonl` controls unchanged:
+  only the clean case read the fixture; eight failures had one
+  attempt and no CLI usage. Fmt, strict scoped Clippy, feature
+  checks, full build, five codecs, attachment and structured recovery,
+  both Chrome workflows and PTY 16/16 passed. Two existing minimal
+  warnings.
+
 - [x] Chat on `6343ac70`: a nonempty reasoning delta one frame
   before an error left 7 µUSD of input priced. The same delta beside
   the error and 7/2 usage incorrectly priced 9 µUSD. Observe the

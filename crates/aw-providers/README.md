@@ -406,7 +406,9 @@ user's settings elsewhere.
   message is rejected. Malformed non-null counts mark usage invalid.
   Ordinary Messages requests retain reported usage on `refusal` and
   `model_context_window_exceeded` without accepting either stop.
-  Rejected replies stay unconfirmed; a subtotal is not a total.
+  A recognized stop can also report usage when a content block
+  remains open. The block error still rejects the reply and its
+  tool calls. A rejected reply can yield a subtotal, not a total.
 - If Messages input or Gemini output overflows, decoding still fails.
   The unconfirmed report keeps independent counts, clears the failed
   sum and marks `invalid_usage`. `Attempt::estimate()` returns no
