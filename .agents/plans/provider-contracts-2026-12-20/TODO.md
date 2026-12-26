@@ -113,9 +113,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Native strict answers.** Exact per-request codec under managed
   options policy. Standard Chat, OpenRouter Chat and standard Messages
   preserve native controls and tools. Gemini and native Ollama support
-  schema requests without tools or tool history. Implicit Responses
-  schemas need the same exact-model Options permission as explicit
-  codecs. No new durable or delegated option format.
+  schema requests without tools or tool history. With live generation
+  options, check the final projection before starting the Turn and
+  recheck tool history before follow-ups. Implicit Responses schemas
+  need the same exact-model Options permission as explicit codecs.
+  No new durable or delegated option format.
 - [x] **Native media follow-ups.** Bind provider-private Messages and
   Gemini tool context to the original attachments even when a Turn
   does not override generation settings.
@@ -191,6 +193,27 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   Loopback only; no live vision model, invoice or Cloud qualification.
 
 ### Native strict answers
+
+- [x] At `e57face6`, visible tools with strict Gemini or Ollama schemas
+  yielded a failed Turn and attempt despite zero POSTs. Retained Ollama
+  history alone also started a Turn after Echo was revoked, with a strict
+  schema or a tool-denied snapshot. Apply request limits to the actual
+  projected messages and declarations. Do not filter history, change
+  durable Input settlement or skip dispatch checks.
+- [x] A scripted provider with a no-tools input limit received a second
+  request containing its denied proposal and the refusal. Recheck the
+  limit before starting another round; retain the denial and original
+  invocation record. Tool loop 16/16 and HTTP 30/30. Revoked Echo:
+  both refusals preserved the next Turn ID. Resetting the conversation
+  let the same Ollama schema complete. CLI: exit 2, `rejected` then
+  `error`, zero POSTs for both adapters.
+- [x] Provider media 132/132, Agent core 150 passed (one ignored),
+  accounts 18/18, hardening 14/14, journal 14/14, retry 5/5 and host
+  optional components 4/4. No change to the bare-schema or frozen path.
+  Fmt, strict scoped Clippy, feature cuts (same two minimal warnings),
+  full CLI, five codecs and cold receipt recovery passed. After a run
+  interruption, Chrome coding, Git Review, cold reopen and native PTY
+  15/15 passed on the same binary.
 
 - [x] At `8b2dd3c2` an Options-locked model accepted a bare Responses
   schema and a schema attached after snapshot admission. Local CLI

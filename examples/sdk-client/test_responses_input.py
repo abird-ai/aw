@@ -269,6 +269,12 @@ def exercise(aw, root, server):
             raise server.failure
         return proc
 
+    def rejected(proc):
+        assert proc.returncode == 2, proc
+        frames = [json.loads(line) for line in proc.stdout.splitlines()]
+        assert [frame["type"] for frame in frames] == ["rejected", "error"], proc
+        assert frames[0]["data"]["code"] == "admission_denied", frames
+
     def settled(proc, expected_code):
         assert proc.returncode == expected_code, (proc.returncode, proc.stderr.decode(), proc.stdout.decode())
         frames = [json.loads(line) for line in proc.stdout.splitlines()]
@@ -340,10 +346,8 @@ def exercise(aw, root, server):
     # Visible tools contradict this row. Refuse before starting a Turn, not
     # as a failed HTTP attempt. The Agent reports admission rejection.
     proc = run(profile="work", model="no-tools", parts=snapshot, with_schema=False)
-    assert proc.returncode == 2 and server.calls == 0 and server.catalog_reads == 2, proc
-    frames = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert [frame["type"] for frame in frames] == ["rejected", "error"], proc
-    assert frames[0]["data"]["code"] == "admission_denied", frames
+    rejected(proc)
+    assert server.calls == 0 and server.catalog_reads == 2, proc
     # Conflicting duplicates, malformed bounds and non-object top_provider cannot replace good evidence.
     conflict = refresh(model, {**model, "max_output_tokens": 32})
     malformed = refresh({**model, "max_output_tokens": "unknown"})
@@ -471,8 +475,8 @@ def exercise(aw, root, server):
         assert proc.returncode == 2 and server.calls == 7, proc
         assert json.loads(proc.stdout)["data"] == refusal, proc
     for profile in ("ollama", "gemini"):
-        proc = native(profile, profile, tools=True)
-        assert proc.returncode != 0 and server.calls == 7, proc
+        rejected(native(profile, profile, tools=True))
+        assert server.calls == 7
 
     lite = server.video_model = "gemini-2.5-flash-lite"
     before = server.catalog_reads

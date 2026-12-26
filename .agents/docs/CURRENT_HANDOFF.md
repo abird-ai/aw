@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 56/56, provider media 132/132, CLI HTTP 29/29,
+  passed. Inference 56/56, provider media 132/132, CLI HTTP 30/30,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -32,6 +32,8 @@
   failures before the Turn, even with a valid request override.
   In an already selected SDK Turn, use the effective generation contract
   for media and visible tools, including any tighter snapshot limits.
+  With live generation options, reject incompatible projected tool
+  history or declarations before starting a Turn.
   OpenRouter checks inherited controls and schemas attached later.
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,

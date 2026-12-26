@@ -453,6 +453,24 @@ pub struct ProviderSelection {
     provider: Arc<dyn Provider>,
     identity: InvocationIdentity,
 }
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TurnToolChecks {
+    pub model_allows: Option<bool>,
+    input_limit: crate::provider::ToolInputLimit,
+}
+
+impl TurnToolChecks {
+    pub fn check_input(self, messages: &[crate::Message], specs: &[crate::ToolSpec]) -> Result<()> {
+        if !self.input_limit.accepts(messages, specs) {
+            return Err(Error::Unavailable(
+                "projected tool input conflicts with the selected request",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl ProviderSelection {
     pub fn identity(&self) -> &InvocationIdentity {
         &self.identity
@@ -588,12 +606,12 @@ impl ProviderSelection {
         self.preflight_turn_options(options).map(|_| ())
     }
 
-    /// Return the effective model's tool check, if supplied. Otherwise defer
+    /// Return effective tool checks, if supplied. Otherwise defer
     /// the metadata read until the Agent knows which tools are visible.
     pub(crate) fn preflight_turn_options(
         &self,
         options: &crate::TurnOptions,
-    ) -> Result<Option<bool>> {
+    ) -> Result<TurnToolChecks> {
         let mut reader = self.reader()?;
         reader.revalidate()?;
         options.validate_input_parts()?;
@@ -609,7 +627,17 @@ impl ProviderSelection {
         let effective = result?;
         // Unknown support in an effective contract is not a reason to
         // re-resolve the generation settings it superseded.
-        let allows_tools = effective.as_ref().map(|f| f.supports_tools != Some(false));
+        let checks = match &effective {
+            Some(facts) => {
+                let input_limit = self.provider.request_tool_limit(options, facts);
+                reader.revalidate()?;
+                TurnToolChecks {
+                    model_allows: Some(facts.supports_tools != Some(false)),
+                    input_limit,
+                }
+            }
+            None => TurnToolChecks::default(),
+        };
         #[cfg(feature = "prompt-image")]
         if options.image.is_some() || options.media().next().is_some() {
             let facts = match effective {
@@ -620,7 +648,7 @@ impl ProviderSelection {
                 options.check_model_input(&facts)?;
             }
         }
-        Ok(allows_tools)
+        Ok(checks)
     }
 
     pub fn supports_tools(&self) -> Result<bool> {

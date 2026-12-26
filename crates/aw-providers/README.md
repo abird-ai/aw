@@ -154,7 +154,9 @@ See [multi-instance configuration](../../examples/config.toml) and the
   A refusal cannot turn a partial tool proposal into an executable call.
 - Gemini sets `generationConfig.responseMimeType` and `responseJsonSchema`.
   Native Ollama sends the schema in `format`; the Ollama Cloud preset
-  declines. Both require tools off and no tool history. Chat and Ollama
+  declines. Both require tools off and no tool history. The Agent checks
+  visible declarations and projected calls and results before starting
+  the Turn. Revoking a tool does not erase its history. Chat and Ollama
   need an explicit stop for a validated answer, not just end of stream.
 - This selects a wire format, not a model capability or a grant. A selected
   snapshot can narrow support. The endpoint can still reject the request.

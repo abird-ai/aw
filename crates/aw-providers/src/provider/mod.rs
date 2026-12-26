@@ -25,7 +25,7 @@ use std::{borrow::Cow, io::Read, time::Duration};
 use zeroize::Zeroizing;
 
 pub use aw_agent_core::provider::{CompletionFuture, DeltaSink, ModelFuture, ModelReply, Provider};
-use aw_agent_core::{InvocationContext, Role, ToolSpec, TurnOptions};
+use aw_agent_core::{provider::ToolInputLimit, InvocationContext, Role, ToolSpec, TurnOptions};
 
 pub struct HttpProvider {
     client: reqwest::Client,
@@ -503,6 +503,31 @@ impl Profile {
         self.validate_invocation(model, messages, tools, None)
     }
 
+    fn schema_tool_limit(&self) -> ToolInputLimit {
+        let adapter = self.adapter();
+        if adapter.tools != ToolSupport::WithoutSchema {
+            ToolInputLimit::Unrestricted
+        } else if matches!(adapter.protocol, Protocol::Gemini | Protocol::Ollama) {
+            ToolInputLimit::NoTools
+        } else {
+            ToolInputLimit::HistoryOnly
+        }
+    }
+
+    pub fn request_tool_limit(
+        &self,
+        options: &TurnOptions,
+        facts: &aw_agent_core::provider::target::ModelFacts,
+    ) -> ToolInputLimit {
+        if facts.supports_tools == Some(false) {
+            ToolInputLimit::NoTools
+        } else if options.output_schema().is_some() {
+            self.schema_tool_limit()
+        } else {
+            ToolInputLimit::Unrestricted
+        }
+    }
+
     /// Validate the exact request before lazy client or credential resolution.
     pub fn validate_invocation(
         &self,
@@ -511,11 +536,6 @@ impl Profile {
         tools: &[ToolSpec],
         turn: Option<(&InvocationContext, &TurnOptions)>,
     ) -> Result<ModelContract> {
-        let tool_history = || {
-            messages
-                .iter()
-                .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
-        };
         if let Some((ctx, options)) = turn {
             if options.generation.is_some()
                 && (ctx.identity.model != model
@@ -526,21 +546,17 @@ impl Profile {
                     "generation overrides require the selected live Chat Turn",
                 ));
             }
-            if options.output_schema().is_some() {
-                let adapter = self.adapter();
-                let input_tools = !tools.is_empty()
-                    || (matches!(adapter.protocol, Protocol::Gemini | Protocol::Ollama)
-                        && tool_history());
-                if adapter.tools == ToolSupport::WithoutSchema && input_tools {
-                    return Err(Error::Unavailable(
-                        "this endpoint cannot combine tools and strict schemas",
-                    ));
-                }
+            if options.output_schema().is_some()
+                && !self.schema_tool_limit().accepts(messages, tools)
+            {
+                return Err(Error::Unavailable(
+                    "this endpoint cannot combine tools and strict schemas",
+                ));
             }
         }
         let contract = self.turn_contract(model, turn.map(|(_, options)| options))?;
         let caps = contract.capabilities;
-        if caps.tools == Some(false) && (!tools.is_empty() || tool_history()) {
+        if caps.tools == Some(false) && !ToolInputLimit::NoTools.accepts(messages, tools) {
             return Err(Error::Unavailable(
                 "this endpoint or model cannot accept tools or tool history",
             ));
@@ -681,6 +697,13 @@ impl Provider for HttpProvider {
         self.profile
             .validate_model_request(model, options)
             .map(Some)
+    }
+    fn request_tool_limit(
+        &self,
+        options: &TurnOptions,
+        facts: &aw_agent_core::provider::target::ModelFacts,
+    ) -> ToolInputLimit {
+        self.profile.request_tool_limit(options, facts)
     }
     fn invoke<'a>(
         &'a self,
@@ -848,6 +871,13 @@ impl Provider for LazyHttpProvider {
             .validate_model_request(model, options)
             .map(Some)
     }
+    fn request_tool_limit(
+        &self,
+        options: &TurnOptions,
+        facts: &aw_agent_core::provider::target::ModelFacts,
+    ) -> ToolInputLimit {
+        self.profile.request_tool_limit(options, facts)
+    }
     fn invoke<'a>(
         &'a self,
         context: &'a InvocationContext,
@@ -961,6 +991,7 @@ mod tool_body_tests {
             Message::text(1, Role::System, "system"),
             Message::text(2, Role::User, "hello"),
         ];
+        assert_eq!(xai.profile.schema_tool_limit(), ToolInputLimit::HistoryOnly);
         let body = xai.body(&messages, "model");
         assert!(body.get("instructions").is_none());
         assert_eq!(body["input"][0]["role"], "system");

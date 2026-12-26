@@ -2001,7 +2001,7 @@ impl Agent {
     async fn prepare_provider_projection(
         &self,
         selected: &ProviderSelection,
-        model_allows_tools: Option<bool>,
+        tool_checks: accounts::TurnToolChecks,
         input: &str,
         current_turn: Option<(&[Message], &[ContextBlock])>,
         turn_id: u64,
@@ -2175,11 +2175,12 @@ impl Agent {
             })
             .collect::<Vec<_>>();
         let tool_declarations = ToolDeclarationEvidence::from_specs(&specs)?;
-        if !specs.is_empty() && !selected.supports_turn_tools(model_allows_tools)? {
+        if !specs.is_empty() && !selected.supports_turn_tools(tool_checks.model_allows)? {
             return Err(Error::Protocol(
                 "selected provider does not support configured tool protocol",
             ));
         }
+        tool_checks.check_input(&messages, &specs)?;
         reader.revalidate()?;
         if let Some(journal) = &self.journal {
             journal
@@ -2256,8 +2257,8 @@ impl Agent {
         };
         #[cfg(feature = "prompt-image")]
         let options = normalized.as_ref();
-        let model_allows_tools = if options.is_empty() {
-            None
+        let tool_checks = if options.is_empty() {
+            accounts::TurnToolChecks::default()
         } else {
             active_selection.preflight_turn_options(options)?
         };
@@ -2280,7 +2281,7 @@ impl Agent {
         tokio::pin!(cancel);
         let prepare = self.prepare_provider_projection(
             &active_selection,
-            model_allows_tools,
+            tool_checks,
             &prompt,
             None,
             id,
@@ -2460,7 +2461,7 @@ impl Agent {
                                     let rebuilt = self
                                         .prepare_provider_projection(
                                             &active_selection,
-                                            None,
+                                            accounts::TurnToolChecks::default(),
                                             &projection_input,
                                             Some((&turn.context_messages, &initial_context)),
                                             id,
@@ -2494,6 +2495,10 @@ impl Agent {
                             journaled_authority_segment = Some(segment);
                         }
                     }
+                }
+                if round > 0 {
+                    // Even a denied proposal adds a call and result to history.
+                    tool_checks.check_input(&messages, &specs)?;
                 }
                 portable_trace.push(portable_step(machine.begin_model())?);
                 debug_assert_eq!(machine.rounds(), round + 1);

@@ -173,6 +173,13 @@ impl Provider for SecretStoreHttpProvider {
             .validate_model_request(model, options)
             .map(Some)
     }
+    fn request_tool_limit(
+        &self,
+        options: &TurnOptions,
+        facts: &aw_agent_core::provider::target::ModelFacts,
+    ) -> aw_agent_core::provider::ToolInputLimit {
+        self.profile.request_tool_limit(options, facts)
+    }
 
     fn invoke_with_options<'a>(
         &'a self,

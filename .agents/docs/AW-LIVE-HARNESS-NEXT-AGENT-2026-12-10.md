@@ -120,8 +120,9 @@ opening receipts. Do not treat a connection default as the effective cap.
 Strict answers: schema alone means Responses. Check request permission
 for Options even without schema_protocol and after snapshot admission.
 For a memory-only Turn, RequestOptions.schema_protocol can also select
-chat, messages, gemini or ollama. The latter two reject tools and tool
-history. Reuse the five-codec CLI, cold receipt and Chrome checks in
+chat, messages, gemini or ollama. The latter two reject projected tools
+and history before Started. No change to journaled Turns or bare schemas.
+Reuse the five-codec CLI, cold receipt and Chrome checks in
 the provider TODO. Native Ollama accepts one optional caption then
 PNG/JPEG images (not Cloud). Check test_web_attachments.py for lost
 replies and cold downloads. A flat image fee does not identify how many

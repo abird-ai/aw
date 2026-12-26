@@ -3,8 +3,8 @@ use super::{
     HttpProvider,
 };
 use aw_agent_core::{
-    Agent, AgentOptions, OutputSchema, PrincipalId, StructuredAnswer, ToolEffect, ToolPolicy,
-    TurnOptions,
+    Agent, AgentEvent, AgentOptions, OutputSchema, PrincipalId, StructuredAnswer, ToolEffect,
+    ToolPolicy, ToolSource, TurnOptions,
 };
 use config::{Protocol, ProviderKind, RequestOptions};
 use serde_json::json;
@@ -32,11 +32,93 @@ fn strict_schema_does_not_override_endpoint_or_dialect_limits() {
     }
 }
 
+fn value_schema() -> aw::Result<OutputSchema> {
+    OutputSchema::from_slice(
+        br#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#,
+    )
+}
+
+fn echo_agent(profile: config::Profile) -> aw::Result<Agent> {
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?;
+    let mut policy = ToolPolicy::default();
+    policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
+    Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
+        .tool_policy(policy)
+        .tool(Echo)
+        .build()
+}
+
+#[tokio::test]
+async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result<()> {
+    let reply = |message| {
+        let body = json!({"message":message,"done":true,"done_reason":"stop"});
+        (
+            200,
+            "application/x-ndjson",
+            format!("{body}\n").into_bytes(),
+        )
+    };
+    let (base, _) = script(vec![
+        reply(json!({"tool_calls":[{"function":{"name":"echo","arguments":{}}}]})),
+        reply(json!({"content":"done"})),
+        reply(json!({"content":r#"{"value":1}"#})),
+    ])
+    .await;
+    let profile = config::Profile::for_endpoint(ProviderKind::Ollama, base);
+    let mut agent = echo_agent(profile.clone())?;
+    let first = agent.prompt("echo", pending(), |_| Ok(())).await?;
+    assert_eq!(first.answer, "done");
+    assert_eq!(first.tool_records.len(), 1);
+    let actor = agent.actor().clone();
+    agent.revoke_registered_source_tool(&actor, "echo", &ToolSource::trusted_host())?;
+    assert!(agent.tool_specs().is_empty());
+
+    let dir = super::test_support::temp_dir("no-ollama-tools");
+    let cache = aw::catalog::Cache::at(&dir);
+    let mut info = aw::catalog::ModelInfo::configured("writer".into());
+    info.origin = aw::catalog::ModelOrigin::ProviderDiscovery;
+    info.supports_tools = Some(false);
+    cache.store(
+        &profile,
+        vec![info],
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+    )?;
+    let admitted = cache.admit_request(&profile, "writer", Default::default())?;
+    std::fs::remove_dir_all(dir)?;
+
+    let schema = value_schema()?;
+    let mut options = TurnOptions::default().with_generation(RequestOptions {
+        schema_protocol: Some(Protocol::Ollama),
+        ..Default::default()
+    });
+    options.output_schema = Some(schema.clone());
+    let next = agent.next_turn_id();
+    let no_tools = TurnOptions::default().with_generation(admitted);
+    for request in [&no_tools, &options] {
+        let result = agent
+            .prompt_with_options("answer", request, pending(), |event| {
+                assert!(!matches!(event, AgentEvent::Started { .. }));
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(agent.next_turn_id(), next);
+    }
+
+    agent.reset()?;
+    let turn = agent
+        .prompt_with_options("answer", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(
+        schema.answer(&turn),
+        Some(StructuredAnswer::Validated(json!({"value":1})))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
-    let schema = OutputSchema::from_slice(
-        br#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#,
-    )?;
+    let schema = value_schema()?;
     let valid = r#"{"value":1}"#;
     let call = json!({"type":"tool_use","id":"a","name":"echo","input":{}});
     let text = |s| messages(json!({"type":"text","text":s}), "end_turn");
@@ -83,13 +165,7 @@ async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
             )
             .is_err());
         profile.validate_model_options("writer", &options)?;
-        let http = HttpProvider::new(profile, Duration::from_secs(3))?;
-        let mut policy = ToolPolicy::default();
-        policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-        let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
-            .tool_policy(policy)
-            .tool(Echo)
-            .build()?;
+        let mut agent = echo_agent(profile)?;
         let turn = agent
             .prompt_with_options("go", &options, pending(), |_| Ok(()))
             .await?;

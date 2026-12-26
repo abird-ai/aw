@@ -203,6 +203,30 @@ impl<'a> AdmittedInvocation<'a> {
     }
 }
 
+/// Additional restrictions on projected tool input, never a tool grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolInputLimit {
+    #[default]
+    Unrestricted,
+    HistoryOnly,
+    NoTools,
+}
+
+impl ToolInputLimit {
+    pub fn accepts(self, messages: &[Message], tools: &[ToolSpec]) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::HistoryOnly => tools.is_empty(),
+            Self::NoTools => {
+                tools.is_empty()
+                    && !messages
+                        .iter()
+                        .any(|m| m.role == crate::Role::Tool || !m.tool_calls.is_empty())
+            }
+        }
+    }
+}
+
 /// A provider emits visible text only and returns explicit completion metadata.
 /// Implementations must observe callback errors, bound parsing/output buffering,
 /// and be cancellation-safe when their future is dropped. Dropping does not
@@ -262,6 +286,16 @@ pub trait Provider: Send + Sync {
     ) -> Result<Option<target::ModelFacts>> {
         self.validate_model_options(model, options)?;
         Ok(None)
+    }
+
+    /// Additional input limits for the validated request. Local only;
+    /// the adapter does not receive messages or the Actor's tools here.
+    fn request_tool_limit(
+        &self,
+        _options: &TurnOptions,
+        _facts: &target::ModelFacts,
+    ) -> ToolInputLimit {
+        ToolInputLimit::Unrestricted
     }
 
     /// Preflight without credentials, network or inference.

@@ -1,3 +1,4 @@
+use aw_agent_core::provider::{target::ModelFacts, ToolInputLimit};
 use aw_agent_core::*;
 use serde_json::{json, Value};
 use std::{
@@ -13,6 +14,24 @@ struct Script {
     requests: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Provider for Script {
+    fn validate_model_request(&self, _: &str, options: &TurnOptions) -> Result<Option<ModelFacts>> {
+        options.generation::<ToolInputLimit>()?;
+        Ok(Some(ModelFacts::default()))
+    }
+    fn request_tool_limit(&self, options: &TurnOptions, _: &ModelFacts) -> ToolInputLimit {
+        *options.generation::<ToolInputLimit>().unwrap().unwrap()
+    }
+    fn invoke_with_options<'a>(
+        &'a self,
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        model: &'a str,
+        tools: &'a [ToolSpec],
+        sink: &'a mut DeltaSink<'_>,
+        _: &'a TurnOptions,
+    ) -> ModelFuture<'a> {
+        self.invoke(context, messages, model, tools, sink)
+    }
     fn supports_tools(&self) -> bool {
         true
     }
@@ -163,6 +182,25 @@ async fn complete_loop_records_tools_and_each_model_invocation() {
     assert_eq!(r[1][2].role, Role::Tool);
     assert_eq!(r[1][2].tool_call_id.as_deref(), Some("c1"));
 }
+#[tokio::test]
+async fn denied_proposal_cannot_introduce_forbidden_tool_history() -> Result<()> {
+    let requests = SeenRequests::default();
+    let provider = Script {
+        calls: vec![call("c1", "not_allowed")],
+        requests: requests.clone(),
+    };
+    let mut agent = Agent::builder(Arc::new(provider), AgentOptions::new("p", "m")).build()?;
+    let options = TurnOptions::default().with_generation(ToolInputLimit::NoTools);
+    let turn = agent
+        .prompt_with_options("hello", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(turn.invocations.len(), 1);
+    assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
+    assert_eq!(turn.outcome, Outcome::Failed);
+    Ok(())
+}
+
 #[tokio::test]
 async fn unknown_tool_never_executes() {
     let (mut a, n, _) = setup(
