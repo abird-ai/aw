@@ -1664,21 +1664,22 @@ mod tests {
             .unwrap();
         assert!(status.content.contains("settled"), "{}", status.content);
         let node = format!("{job}/n:1");
-        let page = |offset| json!({"ref":node, "view":"result", "offset":offset});
+        let page = |offset: i64| json!({"ref":node, "view":"result", "offset":offset});
         let read = async |offset| {
             let result = call("jobs_read", page(offset)).await;
             assert!(!result.is_error, "{:?}", result.content);
             let ContentBlock::Text(text) = &result.content[0] else {
                 panic!("expected a Job page");
             };
-            serde_json::from_str::<Value>(&text.text).unwrap()["next_offset"]
-                .as_u64()
-                .unwrap()
+            serde_json::from_str::<Value>(&text.text).unwrap()
         };
-        let through = read(8).await;
-        assert!(through > 8);
+        let tail = read(-8).await;
+        assert_eq!(tail["data"], "ijklmnop");
+        let through = tail["next_offset"].as_i64().unwrap();
+        assert_eq!(tail["offset"], through - 8);
+        assert_eq!(read(8).await["next_offset"], through);
         assert!(call("jobs_ack", page(through)).await.is_error);
-        assert_eq!(read(0).await, through);
+        assert_eq!(read(0).await["next_offset"], through);
         assert!(!call("jobs_ack", page(through)).await.is_error);
     }
 
