@@ -54,6 +54,8 @@ pub struct Observation {
     #[serde(skip)]
     pub(super) reported_total: Option<u64>,
     #[serde(skip)]
+    pub(super) executed_tools: Option<u64>,
+    #[serde(skip)]
     pub(super) gemini: Option<GeminiChecks>,
 }
 
@@ -64,7 +66,11 @@ pub(super) struct GeminiChecks {
     prompt_text: Option<u64>,
     candidate_text: Option<u64>,
     tool_tokens: Option<u64>,
+    // Lower bounds only. No provider-supplied labels or tool payloads.
+    tool_details: [u64; TOOL_MODALITIES.len()],
 }
+
+const TOOL_MODALITIES: [&str; 5] = ["TEXT", "AUDIO", "VIDEO", "IMAGE", "DOCUMENT"];
 
 fn label(field: &mut Option<String>, value: &Value, conflict: &mut bool) {
     if value.is_null() {
@@ -152,24 +158,37 @@ impl Observation {
         let input = b.totals.input_tokens;
         let output = b.totals.output_tokens;
         self.invalid_usage |= b.invalid_cache();
-        if let Some(g) = &self.gemini {
-            // Without candidates, thoughts are only a lower bound on output.
-            self.invalid_usage |= invalid_parts(
-                self.reported_total,
-                &[input, output.or(b.reasoning), g.tool_tokens],
-                input.is_some() && output.is_some(),
-            ) || invalid_parts(
-                input,
-                &[g.prompt_text, b.audio_input, b.video_input, b.image_tokens],
-                false,
-            ) || invalid_parts(
-                output,
-                &[g.candidate_text, b.audio_output, b.reasoning],
-                false,
-            );
-        } else {
+        let Some(g) = &self.gemini else {
             self.invalid_usage |= invalid_sum(self.reported_total, input, output);
-        }
+            self.additional_work |= self
+                .executed_tools
+                .is_some_and(|n| n > b.web_searches.unwrap_or(0));
+            return;
+        };
+
+        // Tool details without a tool count, like thoughts without
+        // candidates, establish a lower bound rather than an exact sum.
+        let Some(minimum) = g.tool_details.into_iter().try_fold(0, u64::checked_add) else {
+            self.invalid_usage = true;
+            return;
+        };
+        self.additional_work |= minimum > 0 || g.tool_tokens.is_some_and(|n| n > 0);
+        let partial_tools = minimum > 0 && g.tool_tokens.is_none();
+        let tools = g.tool_tokens.or(partial_tools.then_some(minimum));
+        self.invalid_usage |= g.tool_tokens.is_some_and(|n| n < minimum);
+        self.invalid_usage |= invalid_parts(
+            self.reported_total,
+            &[input, output.or(b.reasoning), tools],
+            input.is_some() && output.is_some() && !partial_tools,
+        ) || invalid_parts(
+            input,
+            &[g.prompt_text, b.audio_input, b.video_input, b.image_tokens],
+            false,
+        ) || invalid_parts(
+            output,
+            &[g.candidate_text, b.audio_output, b.reasoning],
+            false,
+        );
     }
 
     pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {
@@ -224,12 +243,12 @@ impl Observation {
             } else if !u["is_byok"].is_null() {
                 self.conflicting_route = true;
             }
-            let executed = &tools["tool_calls_executed"];
-            self.additional_work |= (!executed.is_null()
-                && executed
-                    .as_u64()
-                    .is_none_or(|n| n > b.web_searches.unwrap_or(0)))
-                || !u["deferred_tools_details"].is_null()
+            counter(
+                &mut self.executed_tools,
+                &tools["tool_calls_executed"],
+                invalid,
+            );
+            self.additional_work |= !u["deferred_tools_details"].is_null()
                 || !u["cost_details"]["server_tool_cost"].is_null();
             if !u["cost"].is_null() {
                 match exact_cost(data, responses, &u["cost"]) {
@@ -292,16 +311,16 @@ impl Observation {
         let thoughts = counter(&mut b.reasoning, &u["thoughtsTokenCount"], invalid);
         let tools = counter(&mut g.tool_tokens, &u["toolUsePromptTokenCount"], invalid);
         let total = counter(&mut self.reported_total, &u["totalTokenCount"], invalid);
-        self.additional_work |= tools.is_some_and(|n| n != 0);
         // Compare only co-reported values here. A later frame may supply
         // thoughts or tool work, but cannot excuse a same-frame overrun.
         let parts = [prompt, candidates, thoughts, tools];
         *invalid |= invalid_parts(total, &parts, parts.iter().all(Option::is_some))
             || invalid_parts(prompt, &[cached], false);
-        for (key, limit, text) in [
-            ("promptTokensDetails", prompt, &mut g.prompt_text),
-            ("cacheTokensDetails", cached, &mut b.cached_text),
-            ("candidatesTokensDetails", candidates, &mut g.candidate_text),
+        for (key, limit) in [
+            ("promptTokensDetails", prompt),
+            ("cacheTokensDetails", cached),
+            ("candidatesTokensDetails", candidates),
+            ("toolUsePromptTokensDetails", tools),
         ] {
             let Some(list) = u[key].as_array() else {
                 self.invalid_usage |= !u[key].is_null();
@@ -320,12 +339,21 @@ impl Observation {
                 self.invalid_usage |= !seen.insert(kind) || n > remaining;
                 remaining = remaining.saturating_sub(n);
                 match (key, kind) {
+                    ("promptTokensDetails", "TEXT") => g.prompt_text = Some(n),
                     ("promptTokensDetails", "AUDIO") => b.audio_input = Some(n),
                     ("promptTokensDetails", "VIDEO") => b.video_input = Some(n),
                     ("promptTokensDetails", "IMAGE") => b.image_tokens = Some(n),
+                    ("cacheTokensDetails", "TEXT") => b.cached_text = Some(n),
                     ("cacheTokensDetails", "AUDIO") => b.cached_audio = Some(n),
+                    ("candidatesTokensDetails", "TEXT") => g.candidate_text = Some(n),
                     ("candidatesTokensDetails", "AUDIO") => b.audio_output = Some(n),
-                    (_, "TEXT") => *text = Some(n),
+                    ("toolUsePromptTokensDetails", _) => {
+                        if let Some(i) = TOOL_MODALITIES.iter().position(|&m| m == kind) {
+                            g.tool_details[i] = n;
+                        } else {
+                            self.additional_work |= n != 0;
+                        }
+                    }
                     _ => self.additional_work |= n != 0,
                 }
             }

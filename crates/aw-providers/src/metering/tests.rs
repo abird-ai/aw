@@ -275,6 +275,24 @@ fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
         &totals,
     );
     let mut tool = obs.clone();
+    for (kind, count) in [("TEXT", 1), ("AUDIO", 2)] {
+        tool.gemini(
+            &json!({"usageMetadata":{"toolUsePromptTokensDetails":[
+                {"modality":kind,"tokenCount":count}
+            ]}}),
+            &totals,
+        );
+    }
+    let mut partial = tool.clone();
+    partial.check_totals();
+    assert!(partial.additional_work && !partial.invalid_usage);
+    let mut overrun = tool.clone();
+    overrun.gemini(
+        &json!({"usageMetadata":{"toolUsePromptTokenCount":2,"totalTokenCount":11}}),
+        &totals,
+    );
+    overrun.check_totals();
+    assert!(overrun.invalid_usage);
     tool.gemini(
         &json!({"usageMetadata":{"toolUsePromptTokenCount":3}}),
         &totals,
@@ -337,6 +355,32 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
 }
 
 #[test]
+fn router_execution_counts_follow_the_last_search_update() {
+    use serde_json::json;
+    let extra = |early_searches, late_searches| {
+        let mut obs = Observation {
+            router: true,
+            ..Default::default()
+        };
+        for tools in [
+            json!({"tool_calls_executed":2,"tool_calls_requested":4,
+                "web_search_requests":early_searches}),
+            json!({"web_search_requests":late_searches}),
+        ] {
+            obs.openai(
+                &json!({"usage":{"server_tool_use_details":tools}}),
+                "",
+                false,
+            );
+        }
+        obs.check_totals();
+        assert!(!obs.invalid_usage);
+        obs.additional_work
+    };
+    assert_eq!((extra(None, 2), extra(Some(2), 1)), (false, true));
+}
+
+#[test]
 fn contradictory_totals_do_not_discard_the_independent_charge() {
     let raw = r#"{"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":5,
         "cost":9999.000000000001,"is_byok":true,
@@ -346,6 +390,7 @@ fn contradictory_totals_do_not_discard_the_independent_charge() {
         ..Default::default()
     };
     obs.openai(&serde_json::from_str(raw).unwrap(), raw, false);
+    obs.check_totals();
     assert!(obs.invalid_usage && obs.additional_work);
     assert_eq!(obs.usage.web_searches, Some(2));
     assert_eq!(obs.byok, Some(true));

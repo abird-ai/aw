@@ -6,11 +6,12 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [hosted tool usage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Reproduce split OpenRouter search and execution counts. Check Gemini
-  tool prompt details without a scalar count.
-- **Verified offline:** [local and observed limits](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
-  Provider media 125/125, CLI HTTP 24/24, five-codec CLI, Chrome,
+- **Next offline:** [conflicting Gemini methods](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Reproduce a generation listing followed by an embedding-only row for
+  the same ID. Check that a bad refresh preserves the prior snapshot.
+- **Verified offline:** [split usage and tool work](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
+  and [generation limits](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
+  Provider media 126/126, CLI HTTP 24/24, five-codec CLI, Chrome,
   recovery, native PTY 15/15, formatting, scoped strict Clippy and
   builds passed. Two existing minimal warnings. No live provider,
   invoice or owner UX acceptance.
@@ -41,9 +42,9 @@
   Only conflicting rates at the winning prompt threshold block a band.
   Chat, Responses and Gemini reconcile split counts at report delivery.
   Gemini checks partial modality sums separately from thoughts and tool
-  work. Cache details or fewer misses than prompt tokens can reveal a
-  missing read count. Contradictions block estimates, not answers or
-  reported charges.
+  work. OpenRouter compares the last execution and web search counts.
+  Cache details or fewer misses than prompt tokens can reveal a missing
+  read count. Contradictions block estimates, not answers or charges.
 - **Separate approvals.** Production journals, settlement across restarts
   and live trials remain gated. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
   get the owner's task, provider and spend authorization first.

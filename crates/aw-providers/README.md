@@ -331,6 +331,10 @@ user's settings elsewhere.
   or thought count. Tool prompt tokens can explain part of that total,
   but remain `AdditionalWork`, not ordinary input or output. Never add a
   reported total or cache misses to billable units.
+- Gemini tool prompt details can prove extra work without a scalar count.
+  OpenRouter compares executed calls with reported web searches at
+  delivery. Excess executions, deferred tools and separate server-tool
+  costs prevent a full estimate. Requested calls are not executions.
 - If misses are fewer than prompt tokens or Gemini reports cached text
   or audio tokens, a missing cache read count leaves the ordinary input
   unknown. Even a text-only card reports `MissingDetail(CacheReadToken)`.

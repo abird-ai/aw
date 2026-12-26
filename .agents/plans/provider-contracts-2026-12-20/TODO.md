@@ -60,8 +60,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   estimate. Messages input and Gemini output totals retain independent
   cumulative counters across partial frames. Check Chat and Responses
   totals and cache counts. Reconcile Gemini totals and modality details
-  at report delivery; keep tool prompt work separate. A missing cache
-  total with evidence of reads prevents a complete estimate.
+  at report delivery. Keep Gemini tool work separate and reconcile
+  OpenRouter executions against searches. A missing cache total with
+  evidence of reads prevents a complete estimate.
   CLI estimates use explicit quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
@@ -102,11 +103,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: hosted tool usage.** Check split OpenRouter
-  `server_tool_use_details` when the executed count precedes a later
-  search count. Check Gemini tool prompt details with no scalar count.
-  Reproduce with [metering tests](../../../crates/aw-providers/src/metering/tests.rs).
-  Do not price tool work as ordinary tokens or count requests as executions.
+- [ ] **Next offline: conflicting Gemini methods.** Does filtering
+  `supportedGenerationMethods` before duplicate checking hide a denial
+  on another page? Reproduce in [the CLI fixture](../../../examples/sdk-client/test_responses_input.py).
+  Preserve a usable prior snapshot and keep unrelated embedding models
+  out of generation listings. No implicit refresh or new grants.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -288,6 +289,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] At `b6aa2d3c`, two OpenRouter executions followed by two
+  searches left `AdditionalWork` set; revising two searches to one
+  missed the extra execution. Gemini treated tool prompt detail without
+  a scalar as contradictory. Now compare the final execution/search
+  counts, and check split tool modalities as a lower bound until the
+  scalar arrives. Neither a tool proposal nor a tool prompt token is
+  a search fee. Repeated isolated provider media 126/126, HTTP 24/24,
+  fmt, scoped strict Clippy, both feature cuts (same two warnings),
+  full build, five-codec and recovery fixtures, Chrome coding and Git
+  Review, cold history and native PTY 15/15. All passed.
 - [x] At `71408315` both Gemini (one cached text token) and Chat (six
   misses for seven input) priced all seven as ordinary input with no
   hit count. Now both retain only the 2 microUSD output subtotal, not
