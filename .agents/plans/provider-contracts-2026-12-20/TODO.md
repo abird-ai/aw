@@ -439,6 +439,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] On `8bc42762`, a temporary Ollama case in the isolated
+  `cargo test --no-run -p aw-cli --test http_providers` binary
+  sent `think: false` without options after reset. SDK parameters
+  `["temperature"]` excluded a token cap. An empty list blocked
+  both booleans. The provider library's empty-list test passed.
+  Removed the probe: a nonempty list does not establish support
+  or define a native switch name. No code change.
+
 - [x] Chat and Responses: three SDK Turns had the same public text,
   `[attachment image/png]\ndescribe`. Only the middle Turn supplied
   bytes. Both its initial POST and the Echo follow-up attached one

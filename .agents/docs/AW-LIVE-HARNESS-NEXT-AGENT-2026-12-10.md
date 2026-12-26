@@ -228,6 +228,7 @@ Gemini budgets against an empty list, not inferred Gemini defaults.
 Do not infer a normalized name from a native control. Nonempty native
 lists outside OpenRouter supply tool evidence only.
 SDK parameter facets are normalized: ["tools"] excludes a Chat output cap.
+On Ollama, ["temperature"] excludes a cap but says nothing about think.
 Test both the list value and conflicts with inherited temperature.
 Gemini temperature remains independent with an SDK-supplied default-on
 or mandatory reasoning observation. Native refresh need not report it.

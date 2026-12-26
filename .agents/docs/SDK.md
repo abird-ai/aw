@@ -1724,6 +1724,10 @@ let options = TurnOptions::default().with_generation(admitted);
   `Cache::store` lists normalized controls. On Chat, `["tools"]` there
   excludes `max_tokens`, including a cap inherited from exact-model policy.
   A local limit shown by `Cache::detail` does not imply admission.
+  Native Ollama always sends `think`, even after a reset (`false`).
+  An empty parameter list rules out both values. A list such as
+  `["temperature"]` rules out `max_tokens` but does not establish
+  whether the model accepts the native switch.
 - Keep this process-local. The selection and key verifier are not request
   JSON, history or durable configuration. A cache edit cannot change the
   selected evidence. For a new selection call `admit_request` again.
