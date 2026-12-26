@@ -60,7 +60,8 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   estimate. Messages input and Gemini output totals retain independent
   cumulative counters across partial frames. Check Chat and Responses
   totals and cache counts. Reconcile Gemini totals and modality details
-  at report delivery; keep tool prompt work separate.
+  at report delivery; keep tool prompt work separate. A missing cache
+  total with evidence of reads prevents a complete estimate.
   CLI estimates use explicit quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
@@ -99,11 +100,13 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: incomplete cache counts.** With a plain token card,
-  check Gemini `cacheTokensDetails` without `cachedContentTokenCount`
-  and split Chat cache misses without a hit count. Reproduce before
-  fixing. Missing evidence must not price known cache work as ordinary
-  input. Keep independent quantities and reported charges.
+- [ ] **Next offline: local request capacity.** Compare
+  [generation preflight](../../../crates/aw-providers/src/config/options.rs)
+  with [snapshot admission](../../../crates/aw-providers/src/catalog/admission.rs).
+  Try a request maximum above the exact local context and an OpenRouter
+  reasoning budget that consumes it without an explicit maximum. Check
+  both sides of the limit and pre-dispatch refusal without a cache.
+  Do not count prompt tokens, clamp the request or grant a model.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -274,6 +277,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] At `71408315` both Gemini (one cached text token) and Chat (six
+  misses for seven input) priced all seven as ordinary input with no
+  hit count. Now both retain only the 2 microUSD output subtotal, not
+  a 9 microUSD total. Late counts and explicit zero checked. Missing
+  audio with known cached audio is incomplete, not contradictory.
+  Repeated isolated provider media 125/125, HTTP 24/24, fmt, scoped
+  strict Clippy, both feature cuts (same two warnings), full build and
+  `test_responses_input.py` above.
 - [x] Gemini on `45385607`: the [video loopback](../../../tests/http_providers.rs)
   rejected 12 and accepted 9 before the final 3 thoughts (7 prompt, 2
   candidate). The [meter](../../../crates/aw-providers/src/metering/tests.rs)

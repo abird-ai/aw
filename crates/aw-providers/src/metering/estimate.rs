@@ -364,6 +364,16 @@ impl Breakdown {
             }
         }
         let sent_image = self.input_images.is_some_and(|n| n > 0);
+        let cached_audio = self.cached_audio.is_some_and(|n| n > 0);
+        // A partial cache breakdown or fewer misses than prompt tokens
+        // establishes a split, not the missing hit count or its price.
+        let cached = self.cache_read.is_some_and(|n| n > 0)
+            || cached_audio
+            || self.cached_text.is_some_and(|n| n > 0)
+            || self
+                .cache_misses
+                .zip(self.totals.input_tokens)
+                .is_some_and(|(misses, input)| misses < input);
         let mut input = self.totals.input_tokens;
         let mut output = self.totals.output_tokens;
         if input.is_none() {
@@ -383,11 +393,11 @@ impl Breakdown {
                 units.insert(unit, n);
             } else if (*total != Some(0) && rates.contains_key(&unit))
                 || (unit == ImageToken && sent_image)
-                || (unit == AudioInputToken && self.sent_audio)
+                || (unit == AudioInputToken && (self.sent_audio || cached_audio))
                 || (unit == VideoInputToken && self.sent_video)
+                || (unit == CacheReadToken && cached)
             {
-                // A sent modality needs a count even on a text-only card.
-                // Without the subset we cannot price the ordinary remainder.
+                // Without the subset even a plain card can't price the remainder.
                 *total = None;
                 gaps.insert(Gap::MissingDetail(unit));
             }
@@ -439,15 +449,17 @@ impl Breakdown {
             input = None;
             gaps.insert(Gap::MissingDetail(CacheWriteToken));
         }
-        if self.cached_audio.is_some_and(|n| n > 0) && (reads.is_none() || audio.is_none()) {
+        if self.invalid_cache() {
             gaps.insert(Gap::InconsistentCounters);
         }
         // Modality and cache counters may overlap. Do not price both sets
         // without knowing their intersection.
         let visual = self.video_input.map_or(self.sent_video, |n| n > 0)
             || self.image_tokens.map_or(sent_image, |n| n > 0);
-        let audio = self.audio_input.map_or(self.sent_audio, |n| n > 0);
-        if (self.cache_read.unwrap_or(0) > 0 && (visual || (audio && self.cached_audio.is_none())))
+        let audio = self
+            .audio_input
+            .map_or(self.sent_audio || cached_audio, |n| n > 0);
+        if (cached && (visual || (audio && self.cached_audio.is_none())))
             || (self.cache_write.unwrap_or(0) > 0 && (audio || visual))
         {
             gaps.insert(Gap::AmbiguousOverlap);

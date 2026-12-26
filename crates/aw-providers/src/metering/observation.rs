@@ -9,6 +9,12 @@ use serde_json::{value::RawValue, Value};
 pub struct Breakdown {
     pub totals: Usage,
     pub cache_read: Option<u64>,
+    /// Evidence for a cache split, never additional billable units.
+    #[serde(skip)]
+    pub cache_misses: Option<u64>,
+    /// Partial text detail, not a substitute for the inclusive cache count.
+    #[serde(skip)]
+    pub cached_text: Option<u64>,
     pub cache_write: Option<u64>,
     pub write_5m: Option<u64>,
     pub write_30m: Option<u64>,
@@ -48,8 +54,6 @@ pub struct Observation {
     #[serde(skip)]
     pub(super) reported_total: Option<u64>,
     #[serde(skip)]
-    pub(super) cache_misses: Option<u64>,
-    #[serde(skip)]
     pub(super) gemini: Option<GeminiChecks>,
 }
 
@@ -58,7 +62,6 @@ pub struct Observation {
 #[derive(Clone, Debug, Default)]
 pub(super) struct GeminiChecks {
     prompt_text: Option<u64>,
-    cached_text: Option<u64>,
     candidate_text: Option<u64>,
     tool_tokens: Option<u64>,
 }
@@ -111,6 +114,19 @@ fn invalid_sum(total: Option<u64>, a: Option<u64>, b: Option<u64>) -> bool {
     invalid_parts(total, &[a, b], a.is_some() && b.is_some())
 }
 
+impl Breakdown {
+    pub(super) fn invalid_cache(&self) -> bool {
+        let input = self.totals.input_tokens;
+        invalid_sum(input, self.cache_read, self.cache_misses)
+            || invalid_parts(
+                self.cache_read.or(input),
+                &[self.cached_text, self.cached_audio],
+                false,
+            )
+            || invalid_parts(self.audio_input, &[self.cached_audio], false)
+    }
+}
+
 impl Observation {
     fn route(&mut self, value: &Value) {
         label(
@@ -135,27 +151,24 @@ impl Observation {
         let b = &self.usage;
         let input = b.totals.input_tokens;
         let output = b.totals.output_tokens;
+        self.invalid_usage |= b.invalid_cache();
         if let Some(g) = &self.gemini {
             // Without candidates, thoughts are only a lower bound on output.
             self.invalid_usage |= invalid_parts(
                 self.reported_total,
                 &[input, output.or(b.reasoning), g.tool_tokens],
                 input.is_some() && output.is_some(),
-            ) || invalid_parts(input, &[b.cache_read], false)
-                || invalid_parts(
-                    input,
-                    &[g.prompt_text, b.audio_input, b.video_input, b.image_tokens],
-                    false,
-                )
-                || invalid_parts(b.cache_read, &[g.cached_text, b.cached_audio], false)
-                || invalid_parts(
-                    output,
-                    &[g.candidate_text, b.audio_output, b.reasoning],
-                    false,
-                );
+            ) || invalid_parts(
+                input,
+                &[g.prompt_text, b.audio_input, b.video_input, b.image_tokens],
+                false,
+            ) || invalid_parts(
+                output,
+                &[g.candidate_text, b.audio_output, b.reasoning],
+                false,
+            );
         } else {
-            self.invalid_usage |= invalid_sum(self.reported_total, input, output)
-                || invalid_sum(input, b.cache_read, self.cache_misses);
+            self.invalid_usage |= invalid_sum(self.reported_total, input, output);
         }
     }
 
@@ -184,11 +197,7 @@ impl Observation {
         let cached = counter(&mut b.cache_read, &i["cached_tokens"], invalid);
         let hits = counter(&mut b.cache_read, &u["prompt_cache_hit_tokens"], invalid);
         let total = counter(&mut self.reported_total, &u["total_tokens"], invalid);
-        let misses = counter(
-            &mut self.cache_misses,
-            &u["prompt_cache_miss_tokens"],
-            invalid,
-        );
+        let misses = counter(&mut b.cache_misses, &u["prompt_cache_miss_tokens"], invalid);
         // A contradiction within one frame stays invalid even if later replaced.
         *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b)
             || invalid_sum(total, prompt, completion)
@@ -291,7 +300,7 @@ impl Observation {
             || invalid_parts(prompt, &[cached], false);
         for (key, limit, text) in [
             ("promptTokensDetails", prompt, &mut g.prompt_text),
-            ("cacheTokensDetails", cached, &mut g.cached_text),
+            ("cacheTokensDetails", cached, &mut b.cached_text),
             ("candidatesTokensDetails", candidates, &mut g.candidate_text),
         ] {
             let Some(list) = u[key].as_array() else {

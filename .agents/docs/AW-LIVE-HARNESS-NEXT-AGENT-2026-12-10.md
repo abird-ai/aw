@@ -4,15 +4,15 @@
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
 Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with
-incomplete cache counts. Reproduce offline, verify, update notes and
+local request capacity. Reproduce offline, verify, update notes and
 sign each phase locally. Report briefly and continue the roadmap.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — incomplete cache counts
+## First task — local request capacity
 
 Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
-and [metering checks](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage).
+and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
 Preserve `target/aw-daily/aw` and other edits.
 
 ## UX checkpoint
@@ -119,6 +119,8 @@ Prompt-band selection ignores conflicts below the highest match.
 Chat, Responses and Gemini reconcile split usage before publishing each
 report. Gemini totals can precede thoughts. Keep tool prompt work out
 of ordinary tokens and compare candidate details without thoughts.
+A partial cache breakdown is not a hit count. Preserve unknowns even
+on a card with no cache rate.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

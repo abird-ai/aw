@@ -328,6 +328,10 @@ user's settings elsewhere.
   or thought count. Tool prompt tokens can explain part of that total,
   but remain `AdditionalWork`, not ordinary input or output. Never add a
   reported total or cache misses to billable units.
+- If misses are fewer than prompt tokens or Gemini reports cached text
+  or audio tokens, a missing cache read count leaves the ordinary input
+  unknown. Even a text-only card reports `MissingDetail(CacheReadToken)`.
+  A later count can resolve the split, not supply the missing rate.
 - If a dispatched image, audio or video part lacks an input token count,
   the ordinary remainder is unknown. A per-image rate can price the
   dispatched image count, not prove the token split. Check `MissingDetail`

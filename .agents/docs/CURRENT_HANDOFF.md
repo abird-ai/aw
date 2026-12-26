@@ -4,16 +4,15 @@
 
 **[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
-- **Start from local `main`.** Last pushed: `4d8f0002`. Preserve the local
-  commits, including Gemini defaults, OpenRouter off, prompt-band pricing
-  and split usage checks. Do not reset or reuse the earlier push approval.
-- **Next offline:** [incomplete cache counts](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Check whether a text-only card can price known cache work as ordinary
-  input when only the details or miss count arrive. Reproduce first.
-- **Verified offline:** [Gemini split usage](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage).
-  Provider media 124/124, CLI HTTP 24/24, native PTY 15/15, Chrome coding
-  and recovery, five-codec CLI, formatting, scoped strict Clippy and
-  builds passed. Two existing minimal build warnings. No live provider,
+- **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
+  commits. Do not reset or reuse the earlier push approval.
+- **Next offline:** [local request capacity](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Check local maximums and OpenRouter budgets against known context
+  limits without selecting a snapshot. Reproduce before fixing.
+- **Verified offline:** [incomplete cache counts and split usage](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage).
+  Provider media 125/125, CLI HTTP 24/24, five-codec CLI, formatting,
+  scoped strict Clippy and builds passed. Two existing minimal warnings.
+  Chrome, recovery and PTY 15/15 passed at `71408315`. No live provider,
   invoice or owner UX acceptance.
 
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
@@ -41,7 +40,9 @@
   Only conflicting rates at the winning prompt threshold block a band.
   Chat, Responses and Gemini reconcile split counts at report delivery.
   Gemini checks partial modality sums separately from thoughts and tool
-  work. Contradictions block estimates, not answers or reported charges.
+  work. Cache details or fewer misses than prompt tokens can reveal a
+  missing read count. Contradictions block estimates, not answers or
+  reported charges.
 - **Separate approvals.** Production journals, settlement across restarts
   and live trials remain gated. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
   get the owner's task, provider and spend authorization first.

@@ -66,6 +66,16 @@ fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
     assert_eq!(partial.lines[&CacheReadToken].quantity, 2);
     assert_eq!(partial.lines[&AudioInputToken].quantity, 3);
     assert_eq!(partial.lines[&CachedAudioInputToken].quantity, 2);
+    let mut missing = usage.clone();
+    missing.audio_input = None;
+    let incomplete = price(&missing);
+    assert!(incomplete
+        .gaps
+        .contains(&Gap::MissingDetail(AudioInputToken)));
+    assert!(!incomplete.gaps.contains(&Gap::InconsistentCounters));
+    assert_eq!(incomplete.lines[&CachedAudioInputToken].quantity, 2);
+    missing.audio_input = Some(0);
+    assert!(price(&missing).gaps.contains(&Gap::InconsistentCounters));
     assert!(partial.gaps.contains(&Gap::MissingRate(ReasoningToken)));
     assert_eq!(partial.subtotal_pico_usd, Some(21_000_000));
     assert_eq!(partial.estimated_micro_usd(), None);
@@ -114,6 +124,68 @@ fn omitted_audio_detail_differs_from_zero_on_a_text_card() {
     let partial = tariff.estimate(&usage, None);
     assert!(partial.gaps.contains(&Gap::MissingRate(AudioInputToken)));
     assert_eq!(partial.lines[&InputToken].quantity, 7);
+}
+
+#[test]
+fn partial_cache_evidence_prevents_a_plain_input_quote() {
+    use aw_agent_core::completion::Usage;
+    use serde_json::json;
+    let mut tariff = ReportedTariff::default();
+    for unit in [InputToken, OutputToken] {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    let totals = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(2),
+    };
+    let mut gemini = Observation::default();
+    gemini.gemini(
+        &json!({"usageMetadata":{
+            "cacheTokensDetails":[{"modality":"TEXT","tokenCount":1}]
+        }}),
+        &Usage::default(),
+    );
+    gemini.gemini(
+        &json!({"usageMetadata":{
+            "promptTokenCount":7, "candidatesTokenCount":2
+        }}),
+        &totals,
+    );
+    let mut chat = Observation::default();
+    chat.openai(&json!({"usage":{"prompt_cache_miss_tokens":6}}), "", false);
+    chat.openai(
+        &json!({"usage":{"prompt_tokens":7, "completion_tokens":2}}),
+        "",
+        false,
+    );
+
+    let price = |obs: &mut Observation| {
+        obs.check_totals();
+        assert!(!obs.invalid_usage);
+        tariff.estimate(&obs.usage, None)
+    };
+    for estimate in [price(&mut gemini), price(&mut chat)] {
+        assert_eq!(estimate.estimated_micro_usd(), None);
+        assert!(estimate.gaps.contains(&Gap::MissingDetail(CacheReadToken)));
+        assert!(!estimate.lines.contains_key(&InputToken));
+        assert_eq!(estimate.subtotal_pico_usd, Some(2_000_000));
+    }
+    // The missing parent can still arrive, or the provider can replace a count.
+    gemini.gemini(
+        &json!({"usageMetadata":{"cachedContentTokenCount":1}}),
+        &totals,
+    );
+    let known = price(&mut gemini);
+    assert_eq!(known.lines[&InputToken].quantity, 6);
+    assert!(known.gaps.contains(&Gap::MissingRate(CacheReadToken)));
+    chat.openai(
+        &json!({"usage":{"prompt_cache_miss_tokens":7,"prompt_cache_hit_tokens":0}}),
+        "",
+        false,
+    );
+    assert_eq!(price(&mut chat).estimated_micro_usd(), Some(9));
 }
 
 #[test]
