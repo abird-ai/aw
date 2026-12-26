@@ -23,13 +23,22 @@ impl Provider for Delegated {
 }
 #[derive(Default)]
 struct Local {
-    revoke_on_binding: Mutex<Option<Weak<ProviderAccounts>>>,
+    change_on_binding: Mutex<Option<(Weak<ProviderAccounts>, bool)>>,
+    replacement: Mutex<Option<ProviderSelection>>,
 }
 impl Provider for Local {
     fn delegated_binding(&self) -> Option<DelegatedBinding> {
-        let revoke = self.revoke_on_binding.lock().unwrap().take();
-        if let Some(pool) = revoke {
-            pool.upgrade().unwrap().revoke("personal").unwrap();
+        let change = self.change_on_binding.lock().unwrap().take();
+        if let Some((pool, replace)) = change {
+            let pool = pool.upgrade().unwrap();
+            if replace {
+                pool.register(descriptor(), Arc::new(Local::default()))
+                    .unwrap();
+                *self.replacement.lock().unwrap() =
+                    Some(pool.select(&person(), "personal", "m1").unwrap());
+            } else {
+                pool.revoke("personal").unwrap();
+            }
         }
         None
     }
@@ -123,20 +132,31 @@ fn delegated_set_model_keeps_existing_lease_valid() {
     assert!(lease.revalidate().is_ok());
 }
 #[test]
-fn adding_a_model_cannot_republish_a_grant_revoked_during_binding() -> Result<()> {
-    let provider = Arc::new(Local::default());
-    let mut agent = Agent::builder(provider.clone(), AgentOptions::new("personal", "m1"))
-        .account(descriptor(), person(), "laptop")
-        .build()?;
-    let original = agent.default_selection()?;
-    let pool = Arc::new(agent.provider_accounts());
-    *provider.revoke_on_binding.lock().unwrap() = Some(Arc::downgrade(&pool));
+fn adding_a_model_cannot_republish_a_grant_revoked_or_replaced_during_binding() -> Result<()> {
+    for replace in [false, true] {
+        let provider = Arc::new(Local::default());
+        let mut agent = Agent::builder(provider.clone(), AgentOptions::new("personal", "m1"))
+            .account(descriptor(), person(), "laptop")
+            .build()?;
+        let original = agent.default_selection()?;
+        let pool = Arc::new(agent.provider_accounts());
+        *provider.change_on_binding.lock().unwrap() = Some((Arc::downgrade(&pool), replace));
 
-    assert!(matches!(agent.set_model("new"), Err(Error::Denied(_))));
-    assert!(provider.revoke_on_binding.lock().unwrap().is_none());
-    assert_eq!(agent.options().model, "m1");
-    assert!(original.revalidate().is_err());
-    assert!(pool.visible_accounts(&person())?.is_empty());
+        assert!(matches!(agent.set_model("new"), Err(Error::Denied(_))));
+        assert!(provider.change_on_binding.lock().unwrap().is_none());
+        assert_eq!(agent.options().model, "m1");
+        assert!(original.revalidate().is_err());
+        if replace {
+            let replacement = provider.replacement.lock().unwrap().take().unwrap();
+            assert!(replacement.same_selection(&agent.default_selection()?));
+            assert!(matches!(
+                pool.select(&person(), "personal", "new"),
+                Err(Error::Denied(_))
+            ));
+        } else {
+            assert!(pool.visible_accounts(&person())?.is_empty());
+        }
+    }
     Ok(())
 }
 #[test]

@@ -6,9 +6,9 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [owner and usage regressions](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Check same-ID grant replacement, selected JSONL Workspace New and
-  partial Responses usage through HTTP delivery. Reproduce before fixing.
+- **Next offline:** [partial Responses usage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Compare split counters in the HTTP reply and metered attempt.
+  Reproduce any mismatch before changing the decoder.
 - **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
@@ -74,9 +74,10 @@
   Fresh main routing pins the working account, model and destination to
   that live Agent. Check all possible working targets before a classifier
   request; retain the original grant and Session controls.
-  Native SQLite `/retry` checks the bound selection before the fork and
-  again before authorization. Reuse the original route, not the saved
-  provider's defaults. Preserve every prior unknown attempt.
+  For a native SQLite retry hint, check the bound selection before the
+  fork and again before authorization. A failed switch can leave a fork
+  without consuming an attempt. Routed retries reuse the consumed
+  decision with the live Agent's settings. Prior unknowns stay unknown.
   OAuth Responses omits advisory token and temperature preferences after
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or
@@ -86,6 +87,8 @@
   application of retained calls or results, not settlement or custody.
   A pending compaction method stays with the same Session, branch and
   model. A failed switch or a same-branch checkpoint keeps it.
+  Workspace New refuses a selected JSONL Session without resetting
+  its policy or creating a SQLite Session.
 - **[Device consent](DEVICE-INFERENCE.md#3-finite-local-consent).** The
   resolved model must keep a cap within the grant. Worker startup checks
   the same grant before opening receipts. An explicit model tool refusal

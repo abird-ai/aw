@@ -133,10 +133,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Offline follow-up.** Check same-ID grant replacement during model
-  selection and Workspace New with a selected JSONL Session. Verify
-  partial Responses usage at terminal delivery against the documented
-  cumulative-counter rule before any production change.
+- [ ] **Offline follow-up.** Verify partial Responses usage at terminal
+  delivery against the documented cumulative-counter rule. Reproduce
+  before changing the decoder.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -796,6 +795,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   only `web/dist/app.js` changed. Other UI work is separate.
 
 ### Layered model policy
+
+- [x] Same-ID account replacement inside the binding callback invalidates
+  the old lease. Model selection cannot overwrite the replacement or add
+  a model to it. Workspace New refuses a selected dormant JSONL Session,
+  keeping its ID, policy and pending method without opening SQLite.
+  Core delegated 10/10, accounts 19/19, SDK 16/16, CLI owner/selection
+  17/17, JSONL store 7/7 and compaction 5/5 passed, including
+  reopen after 520 Turns. Fmt, scoped strict Clippy, full CLI and
+  four lifecycle PTY cases passed.
 
 - [x] A fresh main route to another account or model left an unconsumed
   selection and an `Unknown` Actor Input. A matching route replaced the

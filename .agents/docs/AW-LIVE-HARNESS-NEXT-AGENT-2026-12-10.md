@@ -4,18 +4,18 @@
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
 Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Check
-owner and usage regressions offline, verify, update notes and
+partial Responses usage offline, verify, update notes and
 sign each phase locally. Report briefly and continue the roadmap.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — owner and usage regressions
+## First task — partial Responses usage
 
 Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
-The exact-model request comparisons passed. Check same-ID grant replacement,
-Workspace New with a selected JSONL Session and split Responses usage at
-delivery. Reproduce any mismatch before making production changes.
+The exact-model and owner checks passed. Compare partial Responses usage
+in the returned reply and metered attempt. Test omissions, explicit
+corrections and contradictory totals before making production changes.
 Preserve `target/aw-daily/aw` and other edits.
 
 ## UX checkpoint
@@ -110,9 +110,9 @@ Workspace prompts must not fall back from an explicit account. Reject
 same-user Actor identity mismatches before submitting Input.
 Fresh main routes must preserve the working lease and Session controls.
 Check the known target or all classifier candidates before admission.
-On native SQLite `/retry`, check the live identity and original route
-before forking, then reselect after switching branches. Use the current
-Session controls. Do not reclassify or replay an unknown attempt.
+For a bound native SQLite retry hint, check the live identity and any
+consumed route before forking, then reselect after switching branches.
+Use current Session controls. Do not reclassify or replay an unknown attempt.
 Restore history before publishing a new Agent or Job runtime on a
 profile edit. A Job-bound memory Agent cannot transfer history.
 Profile defaults and /compaction select live methods. After /model-policy

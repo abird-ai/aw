@@ -1591,6 +1591,43 @@ mod branch_reader_tests {
         std::fs::remove_dir(root).unwrap();
     }
 
+    #[cfg(feature = "jsonl")]
+    #[test]
+    fn new_rejects_a_dormant_jsonl_session_without_resetting_it() -> Result<()> {
+        use aw::sessions;
+
+        // The inline Agent can hand off a saved Session before its first prompt.
+        let root = crate::test_support::temp_dir("workspace-jsonl-new");
+        let mut host = host(&root, SessionStoreBackendArg::Jsonl);
+        let saved = sessions::JsonlPersistentSession::create(
+            sessions::jsonl_store(host.state_dir.as_deref().unwrap())?,
+            sessions::actor(&host.context, false)?,
+            sessions::binding(&host.settings, &host.context, &host.tools)?,
+            "original",
+        )?;
+        let id = saved.session_id().to_owned();
+        host.replace_jsonl(saved)?;
+        host.model_policy_command(Some(r#"{"max_tokens":128}"#), &mut Default::default())?;
+        let policy = host.settings.profile.session_policy().cloned().unwrap();
+        host.initial_compaction = Some("recent".into());
+        let view = projection(&host);
+        assert!(host.agent.is_none() && host.runtime.is_none());
+
+        assert!(matches!(
+            execute(&mut host, &view, Command::New),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(host.jsonl_stored()?.session_id(), id);
+        assert_eq!(host.jsonl_stored()?.list()?.len(), 1);
+        assert_eq!(host.settings.profile.session_policy(), Some(&policy));
+        assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
+        assert!(host.agent.is_none() && host.runtime.is_none());
+        assert!(host.persistent.is_none() && host.sqlite_store.is_none());
+        drop(host);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     #[test]
     fn model_setters_check_the_candidate_before_changing_the_selection() {
         let root = crate::test_support::temp_dir("memory-model-setters");
