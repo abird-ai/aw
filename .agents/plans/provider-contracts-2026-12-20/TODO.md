@@ -166,6 +166,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Stream completion
 
+- [x] Strict Responses: a refusal in another slot discards a valid,
+  completed call even if the refusal appears only in the final output
+  list. The Agent recorded an incomplete Turn and the meter reported
+  a terminal response with 7/2 tokens. No Echo record or second request.
+  Six loopback `aw --output-schema` controls passed: aggregate, item,
+  content part and refusal event each gave `refused`; an incomplete terminal gave
+  `incomplete`. Only the clean case read the fixture and validated on
+  a second POST. No decoder change. `cargo test -p aw-cli --test
+  http_providers` 54/54, stateless 44/44; provider media library
+  162/162, fmt, strict HTTP Clippy and CLI build passed.
+
 - [x] On `d7d5703d`, isolated `aw --state-memory-only --output-print
   --output-format jsonl --provider-profile gemini --tools-mode
   read-only --tools-allow read` sent the fixture marker on a second

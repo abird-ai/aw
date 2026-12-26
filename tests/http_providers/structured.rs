@@ -117,6 +117,53 @@ async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result
 }
 
 #[tokio::test]
+async fn responses_aggregate_refusal_suppresses_a_confirmed_call() -> aw::Result<()> {
+    let call = json!({
+        "type":"function_call","id":"fc","call_id":"call","name":"echo","arguments":"{}","status":"completed"
+    });
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":call});
+    let refusal = json!({
+        "type":"message","role":"assistant","content":[{"type":"refusal","refusal":"declined"}]
+    });
+    let completed = json!({"type":"response.completed","response":{
+        "status":"completed","output":[call, refusal],"usage":{"input_tokens":7,"output_tokens":2}
+    }});
+    let stream = format!("data: {done}\n\ndata: {completed}\n\n");
+    let (base, mut requests) = script(vec![
+        (200, "text/event-stream", stream.into_bytes()),
+        super::compaction::answer(r#"{"value":1}"#),
+    ])
+    .await;
+    let (mut agent, rx) = super::metered_echo_agent(ProviderKind::OpenaiResponses, base)?;
+    let schema = value_schema()?;
+    let options = TurnOptions {
+        output_schema: Some(schema.clone()),
+        ..Default::default()
+    };
+    let turn = agent
+        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+        .await?;
+    let (_, body) = requests[0].try_recv().unwrap();
+    assert_eq!(body["tools"][0]["name"], "echo");
+    assert_eq!(body["text"]["format"]["strict"], true);
+    assert_eq!(turn.outcome, super::Outcome::Incomplete);
+    assert_eq!(schema.answer(&turn), Some(StructuredAnswer::Refused));
+    assert_eq!(turn.invocations.len(), 1);
+    assert!(turn.tool_records.is_empty());
+    assert!(requests[1].try_recv().is_err());
+
+    let usage = turn.meta.unwrap().usage;
+    assert_eq!(usage.input_tokens, Some(7));
+    assert_eq!(usage.output_tokens, Some(2));
+    let report = rx.try_recv().unwrap();
+    assert_eq!(report.outcome, aw::metering::Outcome::Terminal);
+    assert_eq!(report.observation.usage.totals, usage);
+    assert!(!report.observation.invalid_usage);
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn messages_schema_requires_tool_input_before_dispatch() -> aw::Result<()> {
     let call = json!({"type":"tool_use","id":"a","name":"echo"});
     let after = messages(json!({"type":"text","text":r#"{"value":1}"#}), "end_turn");

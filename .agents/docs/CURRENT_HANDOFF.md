@@ -109,7 +109,8 @@
   A malformed explicit index or final argument field blocks release
   even if the aggregate repeats the call. Later bytes cannot repair
   a completed argument string. Confirm each call independently.
-  Structured refusals and incomplete replies still discard proposals.
+  A structured refusal in another slot, even only in the final list,
+  discards a confirmed call. Incomplete replies also discard proposals.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.

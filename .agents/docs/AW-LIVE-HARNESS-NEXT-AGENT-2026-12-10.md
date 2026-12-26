@@ -147,6 +147,8 @@ streams can omit the final output list and text indices. Malformed
 non-null indices or final argument fields block tool release, not
 structured refusal or incomplete handling. After argument or item
 confirmation, further bytes on that slot invalidate the proposal.
+For strict answers, a refusal in any slot discards all calls. The meter
+can have a terminal report even though the Turn is incomplete.
 Keep private windows with the live executor. Recheck live journal scope
 before replay and HTTP dispatch. A paid window incompatible with the
 model's tool settings stays pending, never pruned or resent.
