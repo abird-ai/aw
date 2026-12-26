@@ -283,7 +283,9 @@ user's settings elsewhere.
 - On refresh, identical observations for an ID collapse across pages.
   Conflicting rows, malformed token limits or invalid parameter lists
   fail before replacing the cache. When present and non-null,
-  `top_provider` and OpenRouter `architecture` must be objects.
+  `top_provider` and OpenRouter `architecture` must be objects. The same
+  rule applies to `capabilities` and its nested `supports` (compatible
+  Chat and Responses) or `thinking` (Messages).
   A mistyped Gemini `nextPageToken` or Anthropic `has_more` fails
   refresh rather than ending it early.
   Within one row the tighter output ceiling and any explicit tool denial

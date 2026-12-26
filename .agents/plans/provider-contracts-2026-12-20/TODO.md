@@ -102,7 +102,8 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   flags, and OpenAI-compatible tool-call flags before replacing the cache.
   Check Gemini generation exclusions against all pages before filtering.
   List only model IDs that fit the native inference path. Reject
-  malformed `top_provider` and OpenRouter `architecture` objects.
+  malformed `top_provider`, OpenRouter `architecture` and the parent
+  objects of tool and thinking flags.
 - [x] **Advertised controls.** With a selected OpenRouter parameter list,
   check effective token, sampling, verbosity and reasoning controls.
   Check the transmitted effort against a supplied list, including
@@ -244,6 +245,18 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   reopen and PTY 15/15. No external bridge or live account.
 
 ### Live snapshot admission
+
+- [x] At `2ff09e72`, a malformed `capabilities.supports` alongside a
+  positive tools list replaced a saved tool refusal with `true`.
+  Messages also accepted malformed thinking containers. Check both
+  parent objects before reading either flag. Missing and null still
+  mean unknown. Loopback: four malformed shapes preserved the previous
+  refusal. Messages accepted an empty object and a nested false flag
+  but rejected arrays and a misplaced boolean. Zero inference POSTs.
+- [x] Provider media 130/130, HTTP 29/29, fmt, scoped strict Clippy,
+  feature cuts (same two minimal warnings), full CLI, five codecs,
+  receipt recovery, Chrome coding, Git Review, cold reopen and native
+  PTY 15/15 passed.
 
 - [x] At `c2ed3013`, local memory-only JSONL print wrote profile and
   policy refusals only to stderr. The CLI fixture now checks one v1

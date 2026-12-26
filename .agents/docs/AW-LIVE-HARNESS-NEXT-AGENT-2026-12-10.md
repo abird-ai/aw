@@ -130,7 +130,8 @@ test_responses_input.py covers two-page Gemini refresh. A bad cursor,
 malformed list or conflicting generation eligibility in either order
 cannot replace a usable snapshot. Check Gemini thinking defaults after
 a reset, including a snapshot denial and temperature zero.
-Malformed top_provider and OpenRouter architecture cannot erase limits.
+Malformed top_provider, OpenRouter architecture or nested tool and
+thinking flags cannot erase previous observations.
 A selected effort list constrains resolved DeepSeek levels. Messages
 and Gemini bind private tool follow-ups to attachments even without
 generation overrides. Check tests/http_providers.rs.

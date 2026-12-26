@@ -242,6 +242,12 @@ fn catalog_flag(value: &Value) -> Result<Option<bool>> {
     }
 }
 
+fn capability_flag(entry: &Value, group: &str, flag: &str) -> Result<Option<bool>> {
+    let capabilities = optional_object(&entry["capabilities"])?;
+    let details = optional_object(&capabilities[group])?;
+    catalog_flag(&details[flag])
+}
+
 fn listed(value: &Value, name: &str) -> Result<Option<bool>> {
     match value {
         Value::Null => Ok(None),
@@ -338,8 +344,7 @@ fn collect_page(
                 info.display_name = label(entry, "display_name");
                 info.input_tokens = token_limit(&entry["max_input_tokens"])?;
                 info.output_tokens = token_limit(&entry["max_tokens"])?;
-                info.supports_thinking =
-                    catalog_flag(&entry["capabilities"]["thinking"]["supported"])?;
+                info.supports_thinking = capability_flag(entry, "thinking", "supported")?;
                 info.lifecycle = entry
                     .get("lifecycle")
                     .and_then(Value::as_str)
@@ -366,7 +371,7 @@ fn collect_page(
                     .min();
                 info.supports_thinking = entry.get("reasoning").and_then(Value::as_bool);
                 let listed = listed(&entry["supported_parameters"], "tools")?;
-                let calls = catalog_flag(&entry["capabilities"]["supports"]["tool_calls"])?;
+                let calls = capability_flag(entry, "supports", "tool_calls")?;
                 info.supports_tools = listed.into_iter().chain(calls).min();
                 if openrouter {
                     openrouter::enrich(&mut info, entry)?;
@@ -664,6 +669,23 @@ mod tests {
         assert!(gemini(json!({"name":"models/writer",
             "supportedGenerationMethods":["generateContent", false]}))
         .is_err());
+        let capabilities = |kind, value| {
+            parse_page(
+                kind,
+                &json!({"data":[{"id":"writer","capabilities":value}]}),
+                false,
+            )
+        };
+        for (kind, field) in [
+            (ProviderKind::Openai, "supports"),
+            (ProviderKind::Anthropic, "thinking"),
+        ] {
+            assert!(capabilities(kind, json!([])).is_err());
+            assert!(capabilities(kind, json!({(field):false})).is_err());
+            let (models, _) = capabilities(kind, json!({(field):null})).unwrap();
+            assert_eq!(models[0].supports_tools, None);
+            assert_eq!(models[0].supports_thinking, None);
+        }
         let tools = json!({"data":[{"id":"writer","capabilities":{"supports":{"tool_calls":0}}}]});
         assert!(parse_page(ProviderKind::Openai, &tools, false).is_err());
         let router = |architecture| {

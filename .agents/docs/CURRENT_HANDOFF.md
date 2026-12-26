@@ -22,7 +22,8 @@
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
   is available in the SDK and CLI. Conflicting rows (including Gemini
   generation exclusions), malformed limits, method lists or pagination
-  fields fail refresh without replacing the prior snapshot. Refresh
+  fields fail refresh without replacing the prior snapshot. This includes
+  malformed containers for tool and thinking flags. Refresh
   explicitly to pick up tighter limits; no migration or grant. Local
   context limits apply to generation even without a snapshot.
   Gemini model paths and Azure deployment names are checked during
