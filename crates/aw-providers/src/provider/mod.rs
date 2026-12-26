@@ -25,7 +25,10 @@ use std::{borrow::Cow, io::Read, time::Duration};
 use zeroize::Zeroizing;
 
 pub use aw_agent_core::provider::{CompletionFuture, DeltaSink, ModelFuture, ModelReply, Provider};
-use aw_agent_core::{provider::ToolInputLimit, InvocationContext, Role, ToolSpec, TurnOptions};
+use aw_agent_core::{
+    provider::{missing_tool_continuation, ToolInputLimit},
+    InvocationContext, Role, ToolSpec, TurnOptions,
+};
 
 pub struct HttpProvider {
     client: reqwest::Client,
@@ -561,12 +564,7 @@ impl Profile {
                 "this endpoint or model cannot accept tools or tool history",
             ));
         }
-        if contract.requires_replay()
-            && (!tools.is_empty() || messages.iter().any(|m| !m.tool_calls.is_empty()))
-            && messages
-                .iter()
-                .any(|m| m.role == Role::Assistant && m.provider_context.is_none())
-        {
+        if contract.requires_replay() && missing_tool_continuation(messages, tools) {
             return Err(Error::Unavailable(
                 "DeepSeek thinking with tools requires the original live assistant continuations",
             ));
@@ -585,10 +583,7 @@ impl Profile {
         model: &str,
         options: &TurnOptions,
     ) -> Result<aw_agent_core::provider::target::ModelFacts> {
-        Ok(self
-            .turn_contract(model, Some(options))?
-            .capabilities
-            .model_facts())
+        Ok(self.turn_contract(model, Some(options))?.model_facts())
     }
 
     fn turn_contract(&self, model: &str, options: Option<&TurnOptions>) -> Result<ModelContract> {
@@ -603,7 +598,7 @@ impl Profile {
         };
         #[cfg(feature = "prompt-image")]
         if let Some(options) = options.filter(|o| o.has_input_parts()) {
-            options.check_model_input(&contract.capabilities.model_facts())?;
+            options.check_model_input(&contract.model_facts())?;
         }
         Ok(contract)
     }
@@ -675,12 +670,7 @@ impl Provider for HttpProvider {
         &self,
         model: &str,
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
-        Ok(Some(
-            self.profile
-                .resolve_model(model)?
-                .capabilities
-                .model_facts(),
-        ))
+        Ok(Some(self.profile.resolve_model(model)?.model_facts()))
     }
 
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
@@ -848,12 +838,7 @@ impl Provider for LazyHttpProvider {
         &self,
         model: &str,
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
-        Ok(Some(
-            self.profile
-                .resolve_model(model)?
-                .capabilities
-                .model_facts(),
-        ))
+        Ok(Some(self.profile.resolve_model(model)?.model_facts()))
     }
 
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {

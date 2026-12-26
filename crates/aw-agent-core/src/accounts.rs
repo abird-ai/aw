@@ -458,11 +458,15 @@ pub struct ProviderSelection {
 pub(crate) struct TurnToolChecks {
     pub model_allows: Option<bool>,
     input_limit: crate::provider::ToolInputLimit,
+    requires_tool_continuation: bool,
 }
 
 impl TurnToolChecks {
     pub fn check_input(self, messages: &[crate::Message], specs: &[crate::ToolSpec]) -> Result<()> {
-        if !self.input_limit.accepts(messages, specs) {
+        if !self.input_limit.accepts(messages, specs)
+            || (self.requires_tool_continuation
+                && crate::provider::missing_tool_continuation(messages, specs))
+        {
             return Err(Error::Unavailable(
                 "projected tool input conflicts with the selected request",
             ));
@@ -634,6 +638,7 @@ impl ProviderSelection {
                 TurnToolChecks {
                     model_allows: Some(facts.supports_tools != Some(false)),
                     input_limit,
+                    requires_tool_continuation: facts.requires_tool_continuation == Some(true),
                 }
             }
             None => TurnToolChecks::default(),

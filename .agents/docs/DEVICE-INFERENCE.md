@@ -85,6 +85,11 @@ reservation. An explicit tool exclusion rejects both new schemas and past
 calls or results. History alone needs no new schema permission or protocol
 for proposing tools.
 
+If the selected model requires live assistant continuations with tools,
+the worker checks for them after reconstructing local handles. Missing
+context with a declared schema or past call returns `denied` without
+reserving a call. The provider still verifies the actual binding.
+
 A completed tool proposal returns to the owner's existing grant/hooks/tool executor. The device only validates the declared schemas and completed call envelope. It neither runs a local tool nor certifies that the owner's remote effects are safe. Core `ToolContext` keeps the owner's execution-site label. Raw tool result content subsequently sent for inference is part of the approved context disclosure.
 
 Some providers need private model continuation between tool rounds. The device keeps it in a bounded memory cache and sends a random opaque handle, not the raw continuation. The handle is valid only for the same session/turn and exact public assistant block/tool calls. Modified/reordered incompatible data, worker restart or missing handle causes failure rather than invented reconstruction. The core strips private handles from durable historical context as before. This is not a hidden reasoning export feature.

@@ -36,8 +36,9 @@
   In an already selected SDK Turn, use the effective generation contract
   for media and visible tools, including any tighter snapshot limits.
   With live generation options, reject incompatible projected tool
-  history or declarations before starting a Turn. Recheck the selected
-  grant between protocol support and model metadata callbacks.
+  history or declarations before starting a Turn. DeepSeek thinking with
+  tools requires live continuations, including on older assistant messages.
+  Recheck the selected grant between protocol and metadata callbacks.
   OpenRouter checks inherited controls and schemas attached later.
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,
@@ -64,7 +65,8 @@
 - **[Device consent](DEVICE-INFERENCE.md#3-finite-local-consent).** The
   resolved model must keep a cap within the grant. Worker startup checks
   the same grant before opening receipts. An explicit model tool refusal
-  also blocks history-only input before reservation. No ledger or wire changes.
+  also blocks history-only input. Check required private context after
+  reconstruction, before reservation. No ledger or wire changes.
 - **Media follow-ups.** Messages and Gemini bind private tool context to
   attachment content and order, even without generation overrides.
 - **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**

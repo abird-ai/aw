@@ -26,6 +26,8 @@ pub struct ModelFacts {
     pub supports_audio_input: Option<bool>,
     pub supports_video_input: Option<bool>,
     pub supports_continuation: Option<bool>,
+    /// With declarations or past calls, every assistant message needs private context.
+    pub requires_tool_continuation: Option<bool>,
     pub supports_remote_cancel: Option<bool>,
     pub reports_token_usage: Option<bool>,
     pub context_tokens: Option<u32>,

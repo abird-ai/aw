@@ -227,6 +227,14 @@ impl ToolInputLimit {
     }
 }
 
+/// Presence check only. The adapter still verifies each continuation's binding.
+pub fn missing_tool_continuation(messages: &[Message], tools: &[ToolSpec]) -> bool {
+    (!tools.is_empty() || messages.iter().any(|m| !m.tool_calls.is_empty()))
+        && messages
+            .iter()
+            .any(|m| m.role == crate::Role::Assistant && m.provider_context.is_none())
+}
+
 /// A provider emits visible text only and returns explicit completion metadata.
 /// Implementations must observe callback errors, bound parsing/output buffering,
 /// and be cancellation-safe when their future is dropped. Dropping does not

@@ -36,6 +36,13 @@ impl Provider for Fake {
         if self.kind == "metadata-conflict" {
             return Err(crate::Error::Conflict("model configuration changed"));
         }
+        if self.kind == "tools" {
+            return Ok(Some(ModelFacts {
+                supports_tools: Some(true),
+                requires_tool_continuation: Some(true),
+                ..Default::default()
+            }));
+        }
         Ok((self.kind == "model-denied").then_some(ModelFacts {
             supports_tools: Some(false),
             ..Default::default()
@@ -187,6 +194,23 @@ impl Harness {
                 return out;
             }
         }
+    }
+    async fn assert_denied_before_reservation(&mut self) {
+        self.tx.send(&self.request).await.unwrap();
+        let events = self.events().await;
+        let ledger = ReceiptBook::inspect(&self.dir.join("receipts.json")).unwrap();
+        assert_eq!(
+            (self.calls.load(Ordering::SeqCst), ledger.receipts.len()),
+            (0, 0),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Event::Failed {
+                code: Failure::Denied,
+                ..
+            })
+        ));
     }
     async fn close(self) {
         let Self {
@@ -362,6 +386,16 @@ async fn deleting_grant_stops_future_processing() {
     drop(rx);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn read_schema() -> WireTool {
+    WireTool {
+        name: "read".into(),
+        description: "fixture schema, no local execution".into(),
+        parameters: serde_json::json!({"type":"object"}),
+        effect: aw_agent_core::ToolEffect::Read,
+    }
+}
+
 fn read_call() -> ToolCall {
     ToolCall {
         id: "tool-one".into(),
@@ -393,23 +427,18 @@ fn append_read_result(r: &mut Request, calls: Vec<ToolCall>, continuation: Optio
 
 #[tokio::test]
 async fn model_tool_refusal_blocks_history_before_reservation() {
+    // The grant and provider allow the schema, but the model does not.
+    let mut g = grant();
+    g.allowed_tools.insert("read".into());
+    let mut r = request(&g);
+    r.tools.push(read_schema());
+    let mut h = Harness::start_custom("model-denied", Some((g, r))).await;
+    h.assert_denied_before_reservation().await;
+    h.close().await;
+
     let mut h = Harness::start("model-denied").await;
     append_read_result(&mut h.request, vec![read_call()], None);
-    h.tx.send(&h.request).await.unwrap();
-    let events = h.events().await;
-    let ledger = ReceiptBook::inspect(&h.dir.join("receipts.json")).unwrap();
-    assert_eq!(
-        (h.calls.load(Ordering::SeqCst), ledger.receipts.len()),
-        (0, 0),
-        "{events:?}"
-    );
-    assert!(matches!(
-        events.last(),
-        Some(Event::Failed {
-            code: Failure::Denied,
-            ..
-        })
-    ));
+    h.assert_denied_before_reservation().await;
 
     // No reservation: the same invocation ID still works for plain input.
     let history = h.request.messages.split_off(1);
@@ -472,12 +501,25 @@ async fn model_tool_metadata_conflict_is_not_an_attempt() {
 #[tokio::test]
 async fn private_continuation_stays_local_across_tool_rounds() {
     let mut h = Harness::start("tools").await;
-    h.request.tools.push(WireTool {
-        name: "read".into(),
-        description: "fixture schema, no local execution".into(),
-        parameters: serde_json::json!({"type":"object"}),
-        effect: aw_agent_core::ToolEffect::Read,
-    });
+    // Historical calls require continuation even without active schemas.
+    append_read_result(&mut h.request, vec![read_call()], None);
+    h.assert_denied_before_reservation().await;
+
+    // With an authorized schema, even a text-only assistant needs context.
+    h.request.messages.truncate(2);
+    h.request.messages[1].tool_calls.clear();
+    h.request
+        .messages
+        .push(WireMessage::from_message(&Message::text(
+            3,
+            Role::User,
+            "next",
+        )));
+    h.request.tools.push(read_schema());
+    h.assert_denied_before_reservation().await;
+
+    // Same ID and schema, now with just the initial user message.
+    h.request.messages.truncate(1);
     h.tx.send(&h.request).await.unwrap();
     let first = h.events().await;
     let (calls, continuation) = match first.last().unwrap() {

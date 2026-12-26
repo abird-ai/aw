@@ -111,6 +111,9 @@ See [multi-instance configuration](../../examples/config.toml) and the
   tools, require the original live assistant continuations. An older
   assistant message without that private context stops the request; use
   fresh history or choose thinking off explicitly. Never synthesize reasoning.
+  With generation overrides or a selected snapshot, check projected input
+  before starting the Turn. Device workers check after local reconstruction,
+  before reserving a call. Dispatch still verifies the continuation binding.
 - OpenRouter Chat: `reasoning.mode` = `enabled`, `disabled`, `effort`
   (value `low|medium|high|xhigh`) or `max_tokens` (positive budget below
   any configured output limit). With [snapshot admission](../../.agents/docs/SDK.md#require-a-model-snapshot),

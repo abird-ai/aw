@@ -1680,11 +1680,13 @@ let turn = agent.prompt_with_options("Review the diff", &options,
   request. Include all applicable limits: these facts replace the record
   for media and tool checks. They are not an authorization grant.
 - With those facts, `Provider::request_tool_limit` can further restrict
-  the projected input to history only (no declarations) or no tools
-  (no declarations, calls or results). The default adds no restriction.
-  The Agent checks after Prompt hooks and tool filtering, before
-  `Started`, and rechecks input before each follow-up. Keep dispatch
-  checks for all invocations.
+  projected input to history only (no declarations) or no tools (no
+  declarations, calls or results). Independently, setting
+  `ModelFacts::requires_tool_continuation` to `Some(true)` requires private
+  context on every assistant message if the input includes any tool
+  declarations or prior calls. The Agent checks after Prompt hooks and
+  tool filtering, before `Started`, and rechecks before each follow-up.
+  Keep dispatch checks for all invocations.
 
 ### Require a model snapshot
 

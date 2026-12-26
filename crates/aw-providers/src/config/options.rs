@@ -1,6 +1,7 @@
 //! Local request contracts. No catalog, grant, secret or transport access.
 use super::{Capabilities, Dialect, Profile, Protocol, ProviderKind, ReasoningEffort};
 use crate::{Error, Result};
+use aw_agent_core::provider::target::ModelFacts;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +94,14 @@ pub struct ModelContract {
 }
 
 impl ModelContract {
+    /// Include selected replay requirements, not just declared capabilities.
+    pub fn model_facts(self) -> ModelFacts {
+        ModelFacts {
+            requires_tool_continuation: Some(self.requires_replay()),
+            ..self.capabilities.model_facts()
+        }
+    }
+
     /// Only an encoded level is subject to a catalog effort list. Some
     /// adapters retain the preference but send a switch or nothing at all.
     pub(crate) fn wire_effort(self) -> Option<ReasoningEffort> {

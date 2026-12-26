@@ -790,10 +790,21 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
     assert!(!serde_json::to_string(&first)
         .unwrap()
         .contains("private fixture"));
-    assert_eq!(
-        agent.prompt("next", pending(), |_| Ok(())).await?.answer,
-        "second"
-    );
+    // Live continuations were valid in the first Turn, not retained history.
+    let next = agent.next_turn_id();
+    let mut started = false;
+    let replay = agent
+        .prompt_with_options("again", &options, pending(), |event| {
+            started |= matches!(event, aw_agent_core::AgentEvent::Started { .. });
+            Ok(())
+        })
+        .await;
+    assert!(!started);
+    assert!(matches!(replay, Err(aw::Error::Unavailable(_))));
+    assert_eq!(agent.next_turn_id(), next);
+    let second = agent.prompt("next", pending(), |_| Ok(())).await?;
+    assert_eq!(second.id, next);
+    assert_eq!(second.answer, "second");
     for (i, request) in requests.into_iter().enumerate() {
         let (_, body) = request.await.unwrap();
         if i < 2 {

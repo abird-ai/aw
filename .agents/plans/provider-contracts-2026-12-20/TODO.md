@@ -256,6 +256,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Device admission
 
+- [x] DeepSeek thinking with tools: in an isolated duplex worker, a
+  missing assistant continuation returned `Unknown` and consumed a
+  reservation before any HTTP dispatch. In live SDK snapshot replay,
+  the same incompatibility started and consumed a new Turn. Project the
+  exact model's replay requirement into local facts. Check reconstructed
+  device input before reservation and generation-bearing SDK input
+  before `Started`. Keep dispatch-time binding checks. The same ID can
+  still be used for compatible input; no new private custody.
+- [x] A custom adapter's history-only limit admitted a follow-up after
+  a denied proposal even when the model required a continuation. Check
+  both restrictions. Without that requirement the follow-up still runs.
+  Tool loop 16/16, inference 58/58, isolated HTTP-backed device probe,
+  HTTP 38/38 and provider media 141/141 passed.
 - [x] At `0174a98f`, a duplex Chat request with a valid historical
   call/result and no schemas reached a model reporting `tools=false`.
   One provider poll and one reserved receipt ended in `Unknown`.

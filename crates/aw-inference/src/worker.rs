@@ -7,7 +7,10 @@ use crate::{
     receipts::{ReceiptBook, State},
     Error, Result,
 };
-use aw_agent_core::{provider::ToolInputLimit, CancellationToken, Message, ModelReply, Provider};
+use aw_agent_core::{
+    provider::{missing_tool_continuation, ToolInputLimit},
+    CancellationToken, Message, ModelReply, Provider,
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -303,10 +306,17 @@ impl DeviceWorker {
             && self.receipts.lookup(&request.id).is_none()
         {
             let model = &self.grant.binding.model;
-            let allowed = if tools.is_empty() {
-                self.provider.model_allows_tool_history(model)
+            // Only new schemas require protocol support; model limits also apply to history.
+            let allowed = if tools.is_empty() || self.provider.supports_tools() {
+                self.provider.recorded_inference(model).map(|facts| {
+                    facts.is_none_or(|f| {
+                        f.supports_tools != Some(false)
+                            && !(f.requires_tool_continuation == Some(true)
+                                && missing_tool_continuation(&messages, &tools))
+                    })
+                })
             } else {
-                self.provider.model_supports_tools(model)
+                Ok(false)
             };
             match allowed {
                 Ok(true) => {}

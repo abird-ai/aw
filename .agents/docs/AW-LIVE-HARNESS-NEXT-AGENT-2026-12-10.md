@@ -132,7 +132,9 @@ Keep metadata resolution separate from generation checks. Device run
 checks the final token cap after model policy and pins the grant before
 opening receipts. Do not treat a connection default as the effective cap.
 Check tool history against explicit model exclusions before reservation,
-even if the active schema list is empty.
+even if the active schema list is empty. For DeepSeek thinking with tools,
+check every assistant continuation after device reconstruction or before
+a live SDK Turn with generation options. Keep dispatch-time binding checks.
 Strict answers: schema alone means Responses. Check request permission
 for Options even without schema_protocol and after snapshot admission.
 For a memory-only Turn, RequestOptions.schema_protocol can also select

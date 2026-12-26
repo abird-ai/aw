@@ -9,17 +9,22 @@ use std::{
     },
     time::Duration,
 };
+type ScriptOptions = (ToolInputLimit, bool);
 struct Script {
     calls: Vec<ToolCall>,
     requests: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Provider for Script {
     fn validate_model_request(&self, _: &str, options: &TurnOptions) -> Result<Option<ModelFacts>> {
-        options.generation::<ToolInputLimit>()?;
-        Ok(Some(ModelFacts::default()))
+        Ok(options
+            .generation::<ScriptOptions>()?
+            .map(|&(_, required)| ModelFacts {
+                requires_tool_continuation: required.then_some(true),
+                ..Default::default()
+            }))
     }
     fn request_tool_limit(&self, options: &TurnOptions, _: &ModelFacts) -> ToolInputLimit {
-        *options.generation::<ToolInputLimit>().unwrap().unwrap()
+        options.generation::<ScriptOptions>().unwrap().unwrap().0
     }
     fn invoke_with_options<'a>(
         &'a self,
@@ -184,20 +189,29 @@ async fn complete_loop_records_tools_and_each_model_invocation() {
 }
 #[tokio::test]
 async fn denied_proposal_cannot_introduce_forbidden_tool_history() -> Result<()> {
-    let requests = SeenRequests::default();
-    let provider = Script {
-        calls: vec![call("c1", "not_allowed")],
-        requests: requests.clone(),
-    };
-    let mut agent = Agent::builder(Arc::new(provider), AgentOptions::new("p", "m")).build()?;
-    let options = TurnOptions::default().with_generation(ToolInputLimit::NoTools);
-    let turn = agent
-        .prompt_with_options("hello", &options, pending(), |_| Ok(()))
-        .await?;
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    assert_eq!(turn.invocations.len(), 1);
-    assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
-    assert_eq!(turn.outcome, Outcome::Failed);
+    use ToolInputLimit::{HistoryOnly, NoTools};
+
+    // No declarations. The denied call gets a result, but Script supplies no private context.
+    for (limit, required, outcome, rounds) in [
+        (NoTools, false, Outcome::Failed, 1),
+        (HistoryOnly, false, Outcome::Completed, 2),
+        (HistoryOnly, true, Outcome::Failed, 1),
+    ] {
+        let requests = SeenRequests::default();
+        let provider = Script {
+            calls: vec![call("c1", "not_allowed")],
+            requests: requests.clone(),
+        };
+        let mut agent = Agent::builder(Arc::new(provider), AgentOptions::new("p", "m")).build()?;
+        let options = TurnOptions::default().with_generation((limit, required));
+        let turn = agent
+            .prompt_with_options("hello", &options, pending(), |_| Ok(()))
+            .await?;
+        assert_eq!(requests.lock().unwrap().len(), rounds);
+        assert_eq!(turn.invocations.len(), rounds);
+        assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
+        assert_eq!(turn.outcome, outcome);
+    }
     Ok(())
 }
 

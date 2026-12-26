@@ -127,12 +127,7 @@ impl Provider for SecretStoreHttpProvider {
         &self,
         model: &str,
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
-        Ok(Some(
-            self.profile
-                .resolve_model(model)?
-                .capabilities
-                .model_facts(),
-        ))
+        Ok(Some(self.profile.resolve_model(model)?.model_facts()))
     }
     fn supports_tools(&self) -> bool {
         self.profile.supports_tools()
@@ -297,12 +292,7 @@ impl Provider for OAuthStoreHttpProvider {
         &self,
         model: &str,
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
-        Ok(Some(
-            self.profile
-                .resolve_model(model)?
-                .capabilities
-                .model_facts(),
-        ))
+        Ok(Some(self.profile.resolve_model(model)?.model_facts()))
     }
     fn supports_tools(&self) -> bool {
         self.profile.supports_tools()
