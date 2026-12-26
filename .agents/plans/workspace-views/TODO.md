@@ -360,6 +360,16 @@ Historical pending scope before this transaction, retained as milestone-local ev
 
 ## Tests and verification
 
+**Local File reopens and same-owner docking (2026-12-27).** Reproduced
+a denied pin that never retried and a receiver that kept its snapshot
+while awaiting decline. Exact local reselection rechecks the original
+reader once; a known failure clears the receiver before network cleanup.
+An interrupted Accept still has an unknown outcome. Held an actual Axum
+heartbeat body across Confirm: Release stayed 409 until a fresh request.
+All 24 `aw-cli` library docking tests, six required Node suites and the
+production Vite build passed; `web/dist` matched the rebuild. No new
+Chrome, cross-Actor or remote PTY claim.
+
 **§10.2.2 — handoff expiry and broker loss (2026-12-13).** A late newline previously delivered `X` to the original Linux child. The split frame now expires without delivery. A delegated heartbeat started before confirmation and completed afterwards stayed `confirming`; release required a fresh heartbeat. Same-owner Chrome `--terminal-partition` and `--terminal-crash` both passed against the rebuilt CLI, preserving the PTY without replay. Linux `native_live_migration.py partition`, `native_migration_protocol.py` (26 scenarios), and `native_persistent_pty.py reconnect` / `broker-loss` passed. Broker loss is diagnosed, not restored.
 
 Locked/offline: `aw-terminal` 55 passed; `aw-cli` Workspace 206 passed, one opt-in benchmark ignored; same-owner docking and delegated router 32 passed. The first Workspace run raced the worker startup; the fixture now waits for worker admission instead of sleeping. Strict all-target Clippy, scoped format/diff and Workspace-only / Team-only builds passed (existing reduced-build warnings). No cross-user terminal or non-Linux claim.

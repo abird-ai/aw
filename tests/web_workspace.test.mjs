@@ -1043,12 +1043,15 @@ test('remote read freshness scrubs navigation and refuses late replies without i
 test('direct opens use one pinned read, preserve previews and reuse only exact tabs', async () => {
   const f = wsFixture(), files = f.state.openContainer('files'), other = f.state.openContainer('files');
   const git = f.state.openContainer('git'), reads = [];
+  let fileText = 'file text 雪';
   const pin = {
     authorityKey: 'local:surface-owner',
     reader: async body => {
-      reads.push(body.request);
+      reads.push(body);
       const call = { body };
-      return wsReply(call, body.request.op === 'file' ? wsFile(call) : wsReview('review-' + body.request.item_id));
+      if (body.request.op !== 'file') return wsReply(call, wsReview('review-' + body.request.item_id));
+      if (fileText === null) throw Object.assign(new Error('File not readable'), { status: 403, code: 'read_denied' });
+      return wsReply(call, wsFile(call, fileText));
     },
   };
   const file = f.state.openFile(files, 'src/lib.rs', pin);
@@ -1071,6 +1074,19 @@ test('direct opens use one pinned read, preserve previews and reuse only exact t
   f.state.closeContainer(files);
   assert.equal(f.state.openFile(other, 'src/lib.rs', pin), file);
   assert.equal(reads.length, 3);
+
+  fileText = null;
+  assert.equal(await f.state.refreshDocument(file), false);
+  assert.equal(f.state.getDocument(file).data, null);
+  fileText = 'replacement';
+  assert.equal(f.state.openFile(other, 'src/lib.rs', pin), file);
+  assert.equal(f.state.openFile(other, 'src/lib.rs', pin), file);
+  assert.equal(reads.length, 5, 'reopening the denied pin starts one read, even when selected again while pending');
+  assert.deepEqual(reads.at(-1), reads[0]);
+  await new Promise(resolve => f.observe(resolve));
+  assert.equal(f.state.getDocument(file).data.text, 'replacement');
+  assert.equal(f.state.getDocument(preview).data.text, 'independent preview');
+
   f.state.setSource(wsSource('other-source'));
   assert.notEqual(f.state.openFile(f.state.openContainer('files'), 'src/lib.rs', pin), file);
 });
@@ -1525,16 +1541,26 @@ test('denied receiver and uncertain acceptance cannot be converted into a succes
   assert.equal(unknown.calls.some(call => call.path.endsWith('decline')), false,
     'unknown acceptance cannot be falsely downgraded to a confirmed rejection');
   const revoked = dockFixture();
+  let onDecline;
+  const declining = new Promise(resolve => { onDecline = resolve; });
   const knownDenied = revoked.make({
-    api: async (path, body) => path.endsWith('accept')
-      ? Promise.reject(Object.assign(Error('grant revoked'), { status: 403 }))
-      : revoked.api(path, body),
+    api: async (path, body) => {
+      if (path.endsWith('accept')) throw Object.assign(Error('grant revoked'), { status: 403 });
+      if (path.endsWith('decline')) await new Promise(resolve => onDecline(resolve));
+      return revoked.api(path, body);
+    },
     isRendered: () => Boolean(revoked.document?.data),
     sleep: async () => revoked.setDocument({ ...revoked.document, pending: false, data: { text: 'old' } }),
   });
-  await assert.rejects(knownDenied.receive(dockTicket), /grant revoked/);
-  assert.equal(revoked.document, null, 'confirmed denial must scrub the old authorized snapshot');
-  assert.equal(revoked.notifications.includes('closed-container'), true);
+  const rejection = assert.rejects(knownDenied.receive(dockTicket), /grant revoked/);
+  const finishDecline = await Promise.race([declining, rejection]);
+  try {
+    assert.equal(revoked.document, null, 'confirmed denial must scrub the snapshot while decline is pending');
+    assert.ok(revoked.notifications.includes('closed-container'), 'container cleanup cannot wait for decline');
+  } finally {
+    finishDecline?.();
+    await rejection;
+  }
   assert.equal(revoked.calls.some(call => call.path.endsWith('decline')), true);
   const wrongOwner = dockFixture();
   await assert.rejects(wrongOwner.make({ currentOwner: () => ({ ...wrongOwner.owner, owner_epoch: 'replaced' }) }).receive(dockTicket), /unavailable/);

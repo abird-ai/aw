@@ -69,8 +69,9 @@ Files List opens one directory at a time. Use **↑** to return to its parent.
 Each File/Diff document retains its own Find, viewport and selection when
 switching tabs. The exact read is an explicit snapshot; **Refresh document**
 revalidates that same binding. An unchanged refresh retains the editor state.
-If a local file disappears, the denied read clears its preview. Select its
-row again to read a replacement through the same reader. A name alone never
+If a local file disappears, the denied read clears its contents. Reselect the
+file to retry its preview or exact pin through the original reader. Repeated
+selections share a pending read. A name alone never
 restores the old contents or attributes the new bytes to an Agent.
 A delayed open fills only its original pending tab and cannot steal later focus.
 Diffs stay with their original immutable Review after another worktree is
@@ -348,8 +349,10 @@ credential or root capability. The receiver independently loads the exact
 authorized document, checks the fingerprint and restores Find/selection/
 scroll/focus before accepting; the original File content is also checked
 by the Rust owner before release. Changed/denied content keeps the source
-view open. Read-only CodeMirror content can receive keyboard focus but
-remains non-editable. Scroll is clamped when the receiving layout differs,
+view open. A confirmed rejection clears the receiving view before the
+best-effort decline request. An interrupted Accept is not a confirmed
+rejection or a successful transfer. Read-only CodeMirror content can receive
+keyboard focus but remains non-editable. Scroll is clamped when the receiving layout differs,
 and the two Git Diff panes may synchronize their offsets. Find queries
 may contain private user-entered text, so they remain inside the existing
 authenticated handoff, not in the URL fragment, browser storage or logs.

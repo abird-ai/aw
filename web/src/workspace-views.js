@@ -559,17 +559,14 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
     ready();
     if (owner.value.blocked || expired(owner.remote)) throw new Error("Select an authorized Workspace view first.");
     const resource = { remote: owner.remote, origin, value: { kind, target } };
-    if (pin) {
-      if (typeof pin.reader !== "function" || !text(pin.authorityKey, 512)) throw new Error("Invalid Workspace pin.");
-      const pinned = pinnedMatch(resource, pin.authorityKey);
-      if (pinned) return pinned.value.id;
-    }
-    // Previews are per navigator. Only standalone tabs can be shared across views.
-    const existing = [...documents.values()].find(entry => entry.value.containerId === owner.value.id && sameResource(resource, entry));
+    if (pin && (typeof pin.reader !== "function" || !text(pin.authorityKey, 512))) throw new Error("Invalid Workspace pin.");
+    // Previews are per navigator. Only exact standalone pins can be shared across views.
+    const pinned = pin && pinnedMatch(resource, pin.authorityKey);
+    const existing = pinned || [...documents.values()].find(entry => entry.value.containerId === owner.value.id && sameResource(resource, entry));
     if (existing) {
       const doc = existing.value;
-      if (pin) return pinDocument(doc.id, pin.reader, pin.authorityKey);
-      // Reselecting a missing local preview rechecks its original reader, including a breakout.
+      if (pin && !pinned) return pinDocument(doc.id, pin.reader, pin.authorityKey);
+      // Explicit reselection retries a missing local file through its original reader.
       if (kind === "file" && !owner.remote && !owner.value.unavailable && doc.error && !doc.data && !doc.pending) {
         void refreshDocument(doc.id);
       }

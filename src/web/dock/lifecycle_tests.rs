@@ -227,12 +227,43 @@ async fn two_separately_paired_cookie_jars_can_hand_off_exact_file_under_one_own
     assert_eq!(scoped.status(), StatusCode::OK);
     assert_eq!(request_dock(&router, Some(&secondary), "accept",
         receiving.clone()).await.1["state"], "accepted");
+
+    // Wait for the owner's first body poll, then hold the receiver's bytes across Confirm.
+    let (started, reading) = tokio::sync::oneshot::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let mut early = request(
+        "POST",
+        "/api/dock/heartbeat",
+        serde_json::Value::Null,
+        Some(&secondary),
+    );
+    *early.body_mut() = Body::from_stream(stream::once(async move {
+        started.send(()).unwrap();
+        rx.await
+    }));
+    let mut early = std::pin::pin!(router.clone().oneshot(early));
+    tokio::select! {
+        result = reading => result.unwrap(),
+        _ = &mut early => panic!("heartbeat finished before its body was sent"),
+    }
     assert_eq!(request_dock(&router, Some(&primary), "confirm",
+        original.clone()).await.1["state"], "confirming");
+    tx.send(serde_json::to_vec(&receiving).unwrap()).unwrap();
+    let response = early.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply["state"], "confirming");
+    assert_eq!(request_dock(&router, Some(&primary), "status",
         original.clone()).await.1["state"], "confirming");
     assert_eq!(request_dock(&router, Some(&primary), "release",
         original.clone()).await.0, StatusCode::CONFLICT);
+
+    // Only a new request from the same receiver can answer this challenge.
     assert_eq!(request_dock(&router, Some(&secondary), "heartbeat",
         receiving.clone()).await.1["state"], "accepted");
+    assert_eq!(request_dock(&router, Some(&primary), "status",
+        original.clone()).await.1["state"], "accepted");
     assert_eq!(request_dock(&router, Some(&primary), "release",
         original.clone()).await.1["state"], "released");
     assert_eq!(request_dock(&router, Some(&secondary), "heartbeat",

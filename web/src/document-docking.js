@@ -256,9 +256,9 @@ export function createDocumentDocking({
       const knownFailure = Number.isInteger(error?.status)
         && error.status >= 400 && error.status < 500;
       if (!acceptanceAttempted || knownFailure) {
-        try { await api("/api/dock/decline", body); } catch {}
         if (documentId) views.closeDocument(documentId);
         if (containerId) views.closeContainer(containerId);
+        try { await api("/api/dock/decline", body); } catch {}
       }
       // An unknown acceptance response may already have committed on the
       // owner. Keep its read-only, independently authorized view, never claim
