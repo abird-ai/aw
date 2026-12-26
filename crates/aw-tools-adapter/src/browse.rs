@@ -58,9 +58,8 @@ impl WorkspaceFiles {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub fn root_identity(&self) -> Result<(u64, u64)> {
-        crate::platform_fs(self.root.watch_root_identity())
+        crate::platform_fs(self.root.root_identity())
     }
 
     pub fn public_path(&self, path: &str) -> bool {

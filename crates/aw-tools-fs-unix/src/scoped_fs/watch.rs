@@ -4,8 +4,7 @@ use super::*;
 
 impl Root {
     pub fn watch_root_identity(&self) -> Result<(u64, u64)> {
-        let meta = self.directory.metadata()?;
-        Ok((meta.dev(), meta.ino()))
+        self.root_identity()
     }
 
     /// Arm on pinned directory descriptors from the root down to the closest

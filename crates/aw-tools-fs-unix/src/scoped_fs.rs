@@ -337,6 +337,12 @@ fn root_relative_utf8(root: &Path, target: &Path) -> Result<String> {
 }
 
 impl Root {
+    /// Identity of the pinned directory, independent of its current pathname.
+    pub fn root_identity(&self) -> Result<(u64, u64)> {
+        let meta = self.directory.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_with_private_artifacts(
             root,

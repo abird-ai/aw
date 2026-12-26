@@ -162,6 +162,16 @@ fn root_relative_utf8(root: &Path, target: &Path) -> Result<String> {
 }
 
 impl Root {
+    /// Volume and file index of the retained root, never a path lookup.
+    pub fn root_identity(&self) -> Result<(u64, u64)> {
+        let root = self
+            ._directories
+            .last()
+            .ok_or(ScopedError::Denied("missing pinned root directory"))?;
+        let (volume, object) = super::file_identity(root)?;
+        Ok((volume.into(), object))
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_with_private_artifacts(
             root,
