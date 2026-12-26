@@ -543,6 +543,9 @@ releases it; no carryover to another method or Session.
   missing, the JSON deltas must supply a complete object. Nonempty
   initial input must agree with any streamed replacement.
 - Gemini requires a settled finish reason and a complete SSE stream.
+  Non-null `finishReason` and `promptFeedback.blockReason` must be
+  strings, including on intermediate events and bookkeeping trailers.
+  Omitted, null and unspecified reasons do not settle a candidate.
   A trailing `data:` line without its blank separator leaves the
   attempt unconfirmed, even after `STOP`. Do not treat HTTP EOF as
   a separator. Complete usage events and comments are allowed.

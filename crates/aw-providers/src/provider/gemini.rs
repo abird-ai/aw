@@ -389,10 +389,9 @@ impl Decoder {
             obs.gemini(&chunk, &self.meta.usage);
         }
         output?;
-        if chunk["promptFeedback"]
-            .get("blockReason")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s != "BLOCK_REASON_UNSPECIFIED")
+        let feedback = &chunk["promptFeedback"];
+        if !feedback["blockReason"].is_null()
+            && read_str(feedback, "blockReason")? != "BLOCK_REASON_UNSPECIFIED"
         {
             // A prompt block replaces the candidate, not its usage trailers.
             if !self.structured_answer
@@ -494,7 +493,8 @@ impl Decoder {
                 self.parts.push(part.clone());
             }
         }
-        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+        if !candidate["finishReason"].is_null() {
+            let reason = read_str(candidate, "finishReason")?;
             if reason == "FINISH_REASON_UNSPECIFIED" {
                 return Ok(Decoded {
                     text: if text.is_empty() { None } else { Some(text) },
@@ -971,6 +971,18 @@ mod tests {
             &[blocked, json!({"candidates":[{"finishReason":"STOP"}]})]
         )
         .is_err());
+    }
+
+    #[test]
+    fn malformed_prompt_block_is_not_a_structured_refusal_or_answer() {
+        let mut decoder = Decoder::new(false, "gemini-2.5-flash", &profile());
+        decoder.structured_answer = true;
+        let mut obs = crate::metering::Observation::default();
+        let event = json!({"promptFeedback":{"blockReason":false},
+            "usageMetadata":{"promptTokenCount":7}});
+        let result = decoder.event_observed(&payload(event), Some(&mut obs));
+        assert_eq!(obs.usage.totals.input_tokens, Some(7));
+        assert!(matches!(result, Err(Error::Protocol(_))));
     }
 
     #[test]

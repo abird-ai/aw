@@ -100,7 +100,8 @@
 - **Stream completion.** Native Ollama waits for the complete HTTP body
   after `done:true`. Extra records or body loss block tool execution.
   Gemini also waits for HTTP EOF and rejects unfinished SSE data,
-  even after an earlier `STOP`.
+  even after an earlier `STOP`. A malformed non-null Gemini finish
+  or prompt-block reason is a protocol error, not an omission.
   Chat and Ollama distinguish omitted or null reasons from malformed
   values. Only the former can allow an implicit stop.
 - **Responses tool calls.** Reject an index shared with a non-function

@@ -166,6 +166,25 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Stream completion
 
+- [x] On `d7d5703d`, isolated `aw --state-memory-only --output-print
+  --output-format jsonl --provider-profile gemini --tools-mode
+  read-only --tools-allow read` sent the fixture marker on a second
+  POST after a boolean/object `finishReason` or boolean/array
+  `promptFeedback.blockReason` followed by STOP. Echo also ran on
+  a malformed intermediate finish. Require strings for supplied
+  non-null reasons. Preserve null and unspecified values. Invalid
+  feedback is a protocol error even in a structured request; keep
+  reported usage without inferring a refusal.
+  14/14 CLI controls and ten SSE tail comparisons passed. All four
+  malformed CLI cases stop after one POST. Echo keeps the earlier
+  counts and text, with no call or follow-up on invalid reasons.
+  `cargo test -p aw-providers --features prompt-media --lib` 161/161;
+  `cargo test -p aw-cli --test http_providers` 52/52, stateless
+  43/43. Tool loop 16/16, provider retry 6/6, fmt, scoped strict
+  Clippy, feature checks, full CLI, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] `5934f5e0`, isolated `aw --state-memory-only --output-print
   --output-format jsonl --provider-profile gemini --tools-mode
   read-only --tools-allow read`: after a complete STOP event, a late

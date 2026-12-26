@@ -2708,23 +2708,16 @@ async fn check_echo_release(
 }
 
 #[tokio::test]
-async fn gemini_requires_complete_sse_events_before_releasing_calls() -> aw::Result<()> {
+async fn gemini_calls_require_valid_reasons_and_complete_sse() -> aw::Result<()> {
     use serde_json::json;
 
-    let call = json!({
+    let mut call = json!({
         "candidates":[{"content":{"parts":[
             {"text":"ok"}, {"functionCall":{"id":"a","name":"echo","args":{}}}
-        ]},"finishReason":"STOP"}],
+        ]}}],
         "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}
     });
-    let usage = json!({"usageMetadata":{"totalTokenCount":9}});
-    for (tail, accept) in [
-        (format!("data: {usage}\r\n\r\n: ping\n"), true),
-        (format!("data: {usage}\n"), false),
-        ("data:\n".into(), false),
-        ("data: {\r\n".into(), false),
-    ] {
-        let stream = format!("data: {call}\n\n{tail}");
+    let check = |stream: String, accept| {
         check_echo_release(
             config::ProviderKind::Gemini,
             vec![
@@ -2737,7 +2730,35 @@ async fn gemini_requires_complete_sse_events_before_releasing_calls() -> aw::Res
             ],
             accept,
         )
-        .await?;
+    };
+
+    let stop = json!({"candidates":[{"finishReason":"STOP"}]});
+    for (candidate, accept) in [
+        (json!({"finishReason":null}), true),
+        (json!({"finishReason":"FINISH_REASON_UNSPECIFIED"}), true),
+        (json!({"finishReason":"UNKNOWN"}), false),
+        (json!({"finishReason":false}), false),
+    ] {
+        let interim = json!({"candidates":[candidate]});
+        let stream = format!("data: {call}\n\ndata: {interim}\n\ndata: {stop}\n\n");
+        check(stream, accept).await?;
+    }
+
+    call["candidates"][0]["finishReason"] = json!("STOP");
+    let usage = json!({"usageMetadata":{"totalTokenCount":9}});
+    let feedback = |reason: Value| {
+        let event = json!({"promptFeedback":{"blockReason":reason}});
+        format!("data: {event}\n\n")
+    };
+    for (tail, accept) in [
+        (feedback(json!("BLOCK_REASON_UNSPECIFIED")), true),
+        (feedback(json!(["SAFETY"])), false),
+        (format!("data: {usage}\r\n\r\n: ping\n"), true),
+        (format!("data: {usage}\n"), false),
+        ("data:\n".into(), false),
+        ("data: {\r\n".into(), false),
+    ] {
+        check(format!("data: {call}\n\n{tail}"), accept).await?;
     }
     Ok(())
 }
