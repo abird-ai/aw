@@ -45,18 +45,108 @@ fn problem(tool: &ToolRecord) -> bool {
     ) || tool.output.as_ref().is_some_and(|output| output.is_error)
 }
 
+type FileEvents<'a> = Vec<(&'a str, &'a aw::file_activity::Touch)>;
+
+#[derive(Default)]
+struct FileRows<'a> {
+    actor: &'a str,
+    calls: BTreeMap<(u64, &'a str), FileEvents<'a>>,
+    incomplete: bool,
+    shown: usize,
+}
+
+impl<'a> FileRows<'a> {
+    #[cfg(target_os = "linux")]
+    fn from_activity(activity: &'a aw::file_activity::Activity, actor: &'a str) -> Self {
+        let mut result = Self {
+            actor,
+            incomplete: activity.incomplete,
+            ..Self::default()
+        };
+        for (path, timeline) in activity.paths() {
+            result.incomplete |= timeline.omitted;
+            for event in &timeline.events {
+                let touch = &event.touch;
+                result
+                    .calls
+                    .entry((touch.turn, &touch.call))
+                    .or_default()
+                    .push((path, touch));
+            }
+        }
+        result
+    }
+
+    fn append(&mut self, lines: &mut Vec<String>, turn: &Turn, record: &ToolRecord) {
+        let Some(events) = self.calls.get(&(turn.id, record.call.id.as_str())) else {
+            return;
+        };
+        if turn
+            .actor
+            .as_ref()
+            .is_none_or(|actor| actor.as_str() != self.actor)
+            || record.execution_site != "local"
+            || record.authored.is_some()
+            || turn
+                .tool_records
+                .iter()
+                .filter(|r| r.call.id == record.call.id)
+                .count()
+                != 1
+        {
+            self.incomplete = true;
+            return;
+        }
+        for &(path, touch) in events {
+            let parent = if touch.node.is_some() {
+                "batch"
+            } else {
+                touch.operation
+            };
+            // Mixed Batches retain the parent's failure and only the
+            // independently observed successful nodes underneath it.
+            let settled = match (&record.status, record.output.as_ref()) {
+                (ToolStatus::Succeeded, Some(out)) => !out.is_error,
+                (ToolStatus::Failed, Some(out)) => touch.node.is_some() && out.is_error,
+                _ => false,
+            };
+            if self.shown >= 128 || !settled || record.call.name != parent {
+                self.incomplete = true;
+                continue;
+            }
+            let path = if path.is_empty() { "." } else { path };
+            let node = touch.node.as_ref().map_or_else(String::new, |n| {
+                format!(" · node {} · Job {}", n.coordinate, n.job)
+            });
+            lines.push(format!(
+                "    ↳ {} · {}{}",
+                touch.operation,
+                aw_editor::display(path),
+                node
+            ));
+            self.shown += 1;
+        }
+    }
+}
+
 impl Rows {
-    fn tools(&mut self, tools: &[ToolRecord], problems: bool, origin: Option<(usize, usize)>) {
+    fn tools(
+        &mut self,
+        tools: &[ToolRecord],
+        problems: bool,
+        origin: Option<(usize, &Turn)>,
+        files: &mut FileRows<'_>,
+    ) {
         for (index, record) in tools.iter().enumerate() {
             if problems && !problem(record) {
                 continue;
             }
-            if let Some((turn, skipped)) = origin {
+            if let Some((turn, source)) = origin {
                 self.links.push((
                     self.lines.len(),
                     Anchor {
                         turn,
-                        tool: Some(skipped + index),
+                        tool: Some(source.tool_records.len() - tools.len() + index),
                     },
                 ));
             }
@@ -66,6 +156,9 @@ impl Rows {
                 chrome::caption(&aw::presentation::tool_label(record), 64),
                 chrome::caption(&record.execution_site, 64),
             ));
+            if let Some((_, turn)) = origin {
+                files.append(&mut self.lines, turn, record);
+            }
         }
     }
 }
@@ -122,6 +215,15 @@ impl Ui {
             return result;
         }
         let problems = self.activity.filter == Filter::Problems;
+        #[cfg(target_os = "linux")]
+        let mut files = s
+            .file_activity
+            .as_ref()
+            .and_then(|history| history.visible(s, &self.file_scopes.access(&ScopeId::launch())?))
+            .map(|activity| FileRows::from_activity(activity, &s.actor))
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let mut files = FileRows::default();
         let mut remaining = 128;
         let mut history = Vec::new();
         for (index, turn) in s.turns.iter().enumerate().rev().take(64) {
@@ -169,11 +271,7 @@ impl Ui {
             } else {
                 label
             });
-            result.tools(
-                tools,
-                problems,
-                Some((index, turn.tool_records.len() - tools.len())),
-            );
+            result.tools(tools, problems, Some((index, turn)), &mut files);
         }
         if problems && result.links.is_empty() {
             result
@@ -181,6 +279,17 @@ impl Ui {
                 .push("No problems in recent turns · f Show all".into());
         }
         if !problems {
+            files.incomplete |= files.shown != files.calls.values().map(Vec::len).sum::<usize>();
+            if files.shown > 0 || files.incomplete {
+                result.lines.push(
+                    if files.incomplete {
+                        "Local file observations · some paths or calls omitted"
+                    } else {
+                        "Local files · during prompts only, no shell or restored history"
+                    }
+                    .into(),
+                );
+            }
             if !s.activity.is_empty() {
                 result.lines.push("Recent events".into());
                 result
@@ -218,6 +327,7 @@ impl Ui {
                 &s.live_tools[s.live_tools.len().saturating_sub(16)..],
                 false,
                 None,
+                &mut files,
             );
         }
         if result.lines.is_empty() {
@@ -270,7 +380,7 @@ impl Ui {
         );
         if area.height >= 6 && !self.showing_progress() {
             frame.render_widget(
-                Paragraph::new("Turn activity · background jobs and waits not shown")
+                Paragraph::new("Turn activity · background Job status and waits not shown")
                     .style(Style::default().fg(palette.muted)),
                 chrome::take_rows(area, 1),
             );
@@ -487,4 +597,65 @@ impl Ui {
         self.apply(Action::Select { group, tab });
         true
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() {
+    use super::render_tests::{tool_record, turn_with_trace};
+    use aw_tools::filesystem::direct::FileFact;
+    use aw_tools_adapter::native_filesystem::FileNode;
+
+    let mut turn = turn_with_trace("review", "done", Outcome::Completed, None, None);
+    turn.actor = Some(aw_agent_core::PrincipalId::new("owner").unwrap());
+    let mut batch = tool_record(ToolStatus::Failed, true);
+    batch.call.name = "batch".into();
+    let mut read = tool_record(ToolStatus::Succeeded, false);
+    read.call.id = "other".into();
+    read.call.name = "read".into();
+    turn.tool_records = vec![batch.clone(), read];
+
+    let mut activity = aw::file_activity::Activity::default();
+    for coordinate in [1, 3] {
+        activity.record(
+            turn.id,
+            batch.call.id.clone(),
+            Some(FileNode {
+                job: "graph".into(),
+                coordinate,
+            }),
+            FileFact::Read("resolved".into()),
+        );
+    }
+    activity.record(
+        turn.id,
+        "other".into(),
+        None,
+        FileFact::Read("second".into()),
+    );
+    let rows = |turn: &Turn| {
+        let mut files = FileRows::from_activity(&activity, "owner");
+        let mut rows = Rows::default();
+        rows.tools(&turn.tool_records, false, Some((7, turn)), &mut files);
+        rows
+    };
+    let result = rows(&turn);
+    assert!(result.lines[0].contains("failed"));
+    assert!(result.lines[1].contains("resolved · node 1 · Job graph"));
+    assert!(result.lines[2].contains("resolved · node 3 · Job graph"));
+    assert!(result.lines[4].contains("read · second"));
+    assert_eq!(
+        result.links[1],
+        (
+            3,
+            Anchor {
+                turn: 7,
+                tool: Some(1)
+            }
+        )
+    );
+    turn.tool_records.push(batch);
+    assert!(!rows(&turn).lines.join(" ").contains("resolved"));
+    turn.actor = None;
+    assert!(!rows(&turn).lines.join(" ").contains("↳"));
 }

@@ -11,6 +11,7 @@ use aw_tools::filesystem::{
     schema::Tool,
 };
 use serde_json::Value;
+use std::sync::{Arc, Mutex, Weak};
 
 pub(crate) mod ambient;
 
@@ -20,37 +21,97 @@ pub struct FileCall {
     pub scope: Option<aw_agent_core::InvocationScope>,
     pub turn_id: u64,
     pub call_id: String,
+    pub node: Option<FileNode>,
     pub root_id: (u64, u64),
 }
 
-type Observer = std::sync::Arc<dyn Fn(FileCall, direct::FileFact) + Send + Sync>;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct FileNode {
+    pub job: String,
+    /// One-based coordinate in the sealed Graph.
+    pub coordinate: usize,
+}
+
+type Observer = Arc<dyn Fn(FileCall, direct::FileFact) + Send + Sync>;
+
+#[cfg(target_os = "linux")]
+struct Drive(Arc<Mutex<Option<Observer>>>);
+
+#[cfg(target_os = "linux")]
+impl Drop for Drive {
+    fn drop(&mut self) {
+        // Serialize closure with a runner already entering the callback.
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
 
 #[cfg(target_os = "linux")]
 tokio::task_local! {
-    static OBSERVER: Observer;
+    static OBSERVER: Drive;
 }
 
-/// Opt in for one host drive. No observations from declarations, routed
-/// requests, or tasks outside this drive. Not a durable execution receipt.
+/// Opt in for one host drive, including local Graph nodes settled during it.
+/// Callbacks must be short and synchronous. Closing the drive waits for an
+/// in-flight observation, not for the Job. Not a durable execution receipt.
 #[cfg(target_os = "linux")]
 pub async fn observe_files<F: std::future::Future>(observer: Observer, drive: F) -> F::Output {
-    OBSERVER.scope(observer, drive).await
+    OBSERVER
+        .scope(Drive(Arc::new(Mutex::new(Some(observer)))), drive)
+        .await
 }
 
-#[cfg(target_os = "linux")]
-fn observation(ctx: &ToolContext, root: &ambient::AmbientRoot) -> Option<(Observer, FileCall)> {
-    let sink = OBSERVER.try_with(Clone::clone).ok()?;
-    if ctx.source != aw_agent_core::ToolSource::trusted_host() || ctx.execution_site != "local" {
-        return None;
+#[derive(Clone, Default)]
+pub(crate) struct FileObserver(Weak<Mutex<Option<Observer>>>);
+
+impl FileObserver {
+    pub(crate) fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        if let Ok(observer) = OBSERVER.try_with(|drive| Arc::downgrade(&drive.0)) {
+            return Self(observer);
+        }
+        Self::default()
     }
-    let call = FileCall {
-        actor: ctx.actor.clone(),
-        scope: ctx.scope.clone(),
-        turn_id: ctx.turn_id,
-        call_id: ctx.call_id.clone(),
-        root_id: root.as_ref().watch_root_identity().ok()?,
-    };
-    Some((sink, call))
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn call(
+        &self,
+        ctx: &ToolContext,
+        root: &aw_platform::scoped_fs::Root,
+    ) -> Option<FileCall> {
+        if self.0.strong_count() == 0
+            || ctx.source != aw_agent_core::ToolSource::trusted_host()
+            || ctx.execution_site != "local"
+        {
+            return None;
+        }
+        Some(FileCall {
+            actor: ctx.actor.clone(),
+            scope: ctx.scope.clone(),
+            turn_id: ctx.turn_id,
+            call_id: ctx.call_id.clone(),
+            node: None,
+            root_id: root.watch_root_identity().ok()?,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn call(
+        &self,
+        _: &ToolContext,
+        _: &aw_platform::scoped_fs::Root,
+    ) -> Option<FileCall> {
+        None
+    }
+
+    pub(crate) fn emit(&self, call: FileCall, fact: direct::FileFact) {
+        let Some(drive) = self.0.upgrade() else {
+            return;
+        };
+        let Ok(slot) = drive.lock() else { return };
+        if let Some(sink) = slot.as_ref() {
+            sink(call, fact);
+        }
+    }
 }
 
 /// Transport-neutral canonical DL-150 schemas come from aw-tools;
@@ -265,11 +326,9 @@ impl FilesystemTool {
                 "native tool requires its installed host route",
             ))?;
             let prepared = PreparedNativeRequest::new(self.tool, arguments, self.limits, &ctx)?;
-            #[cfg(target_os = "linux")]
-            let observer = observation(&ctx, root);
-            #[cfg(not(target_os = "linux"))]
-            let observer: Option<(Observer, FileCall)> = None;
-            let observe = observer.is_some();
+            let observer = FileObserver::current();
+            let call = observer.call(&ctx, root.as_ref());
+            let observe = call.is_some();
             let (output, fact) = root
                 .worker(&ctx)?
                 .run_blocking(ctx, move |root, cancelled| {
@@ -286,9 +345,8 @@ impl FilesystemTool {
                 .map_err(|_| {
                     Error::Protocol("canonical filesystem worker failed; inspect workspace")
                 })??;
-            if let (Some((sink, call)), Some(fact)) = (observer, fact.filter(|_| !output.is_error))
-            {
-                sink(call, fact);
+            if let (Some(call), Some(fact)) = (call, fact.filter(|_| !output.is_error)) {
+                observer.emit(call, fact);
             }
             Ok(output)
         })

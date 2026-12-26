@@ -172,7 +172,7 @@ pub struct SurfaceHost {
     root_identity: aw_platform::DirectoryIdentity,
     inner: Mutex<Inner>,
 }
-pub const MAX_OBSERVED_PATHS: usize = 128;
+pub use aw_tools_adapter::browse::MAX_OBSERVED_PATHS;
 
 #[derive(Default)]
 pub struct FileInspection {

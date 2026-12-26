@@ -1703,6 +1703,8 @@ impl JobRuntime {
         let host_for_task = host.clone();
         let runtime: Weak<Self> = Arc::downgrade(self);
         let runner_id = id.clone();
+        // Tokio tasks don't inherit the drive's task-local observer.
+        let files = crate::native_filesystem::FileObserver::current();
         Ok(tokio::spawn(async move {
             let _ownership_lease = ownership_lease;
             let run = AssertUnwindSafe(async {
@@ -1710,7 +1712,7 @@ impl JobRuntime {
                     .before_graph_run(&runner_ctx, &runner_id)
                     .await?;
                 host_for_task
-                    .run_graph(&runner_ctx, &runner_id, token)
+                    .run_graph_observed(&runner_ctx, &runner_id, token, &files)
                     .await
             })
             .catch_unwind()
@@ -4300,10 +4302,29 @@ mod graph_policy_tests {
         let graph = serde_json::json!({"ops":[["write",{
             "path":"blocked.txt","content":"must not exist before approval"
         }]]});
-        let started = runtime.start_graph(&ctx, &graph, false).unwrap();
+        let start = async { runtime.start_graph(&ctx, &graph, false) };
+        #[cfg(target_os = "linux")]
+        let observed = Arc::new(AtomicUsize::new(0));
+        #[cfg(target_os = "linux")]
+        let start = {
+            let seen = observed.clone();
+            crate::native_filesystem::observe_files(
+                Arc::new(move |_, _| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }),
+                start,
+            )
+        };
+        let started = start.await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
             .await
             .unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            Arc::strong_count(&observed),
+            1,
+            "a waiting Job must not retain the drive"
+        );
         assert!(matches!(
             started.host.manager().node_state(&started.id, 1).unwrap(),
             NodeState::Pending
@@ -4317,6 +4338,8 @@ mod graph_policy_tests {
             .unwrap()
             .unwrap();
         assert_eq!(snapshot.finished, 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
         assert_eq!(
             fs::read_to_string(root.join("blocked.txt")).unwrap(),
             "must not exist before approval"

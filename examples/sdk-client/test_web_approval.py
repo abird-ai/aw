@@ -87,9 +87,13 @@ class CodingProvider(Provider):
             self.completion(tool=("ask_user", {"question": "Continue working?", "wait_for": "More edits"}))
         elif number == 13:
             assert users == ["Repair the arithmetic."] and "a - b" not in str(messages)
-            self.completion(tool=("read", {"path": "calc.py"}))
+            self.completion(tools=[("read", {"path": "calc.py"}),
+                                   ("batch", {"ops": [["read", {"path": "calc.py"}],
+                                                      ["read", {"path": "binary.dat"}],
+                                                      ["read", {"path": "calc.py"}, "2.fail"]]})])
         elif number == 14:
-            assert "a - b" in messages[-1]["content"]
+            assert "a - b" in messages[-2]["content"]
+            assert "mixed ok=2 fail=1" in messages[-1]["content"], messages[-1]
             self.completion(tool=("write", self.server.proposals[0]))
         else:
             assert number == 15
@@ -163,6 +167,8 @@ def rendered_first_send(root, aw, provider, chrome):
     nested.mkdir()
     leaf = nested / "one.txt"
     leaf.write_text("NestedBase\n")
+    # A missing path would reject the whole Graph during footprint preparation.
+    (repo / "binary.dat").write_bytes(b"\x00")
     path.write_text("def add(a, b):\n    return 0  # BaseOnly\n")
     linked = root / "linked"
 
@@ -170,7 +176,7 @@ def rendered_first_send(root, aw, provider, chrome):
         subprocess.run([env["AW_GIT"], *args], cwd=repo, env=env, check=True)
 
     git("init", "-qb", "main")
-    git("add", "--", path.name, "nested/one.txt")
+    git("add", "--", path.name, "nested/one.txt", "binary.dat")
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
     git("worktree", "add", "-q", "--detach", linked)
     (linked / "calc.py").write_text("# OtherCheckout\n")
@@ -188,7 +194,7 @@ def rendered_first_send(root, aw, provider, chrome):
             assert view["saved"] is None and not view["turns"] and provider.calls == 12
     options["workspace"] = repo
     assert file_version(path) == original and (repo / ".git" / "index").read_bytes() == index
-    options["extra_args"] += ("--web-allow-tools", "--tools-mode", "full", "--tools-allow", "read,write",
+    options["extra_args"] += ("--web-allow-tools", "--tools-mode", "full", "--tools-allow", "read,write,batch",
                               "--web-approve-write")
     with BrowserOwner(root, aw, provider, env, **options) as web:
         web.api("settings/profile", {"name": "llama", "kind": "openai",

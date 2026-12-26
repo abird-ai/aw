@@ -1,133 +1,15 @@
 //! Live, bounded owner projection. Never reconstruct effects from a prompt,
 //! transcript, Git path, or the display name of a tool.
 use super::*;
-use aw_tools::filesystem::direct::FileFact;
+pub(in crate::web) use crate::file_activity::Activity;
+use crate::file_activity::{allowed, Version};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
-
-const HISTORY_LIMIT: usize = 32;
-
-type Version = [u8; 32];
-
-#[derive(Clone, Serialize)]
-struct Touch {
-    operation: &'static str,
-    turn: u64,
-    call: String,
-    at: u64,
-}
-
-#[derive(Clone)]
-struct Edit {
-    touch: Touch,
-    before: Option<Version>,
-    after: Version,
-    mixed: bool,
-    changed: bool,
-}
-
-impl Edit {
-    fn status(&self, current: Option<Version>) -> Option<&'static str> {
-        match current {
-            Some(version) if Some(version) == self.before => None,
-            Some(version) if self.mixed || version != self.after => Some("other"),
-            Some(_) if self.before.is_some() => Some("changed"),
-            _ => Some("unverified"),
-        }
-    }
-}
-
-// Per-call endpoints are distinct from the aggregate working-set baseline.
-// Replacement text stays in the original ToolRecord, never in this cache.
-#[derive(Clone)]
-struct Observation {
-    touch: Touch,
-    versions: Option<(Option<Version>, Version)>,
-}
-
-#[derive(Clone, Default)]
-struct Timeline {
-    events: VecDeque<Observation>,
-    omitted: bool,
-}
 
 fn version_label(version: Version) -> String {
     format!("{:x}", sha2::digest::Output::<Sha256>::from(version))
 }
 
-#[derive(Clone, Default)]
-pub(in crate::web) struct Activity {
-    touched: BTreeMap<String, Arc<Timeline>>,
-    edits: BTreeMap<String, Edit>,
-    incomplete: bool,
-}
-
-fn allowed(path: &str) -> bool {
-    surface_read::guarded_file_path(path)
-        && !path
-            .split('/')
-            .any(|part| part.eq_ignore_ascii_case(".git"))
-        && !path.contains([
-            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
-            '\u{2068}', '\u{2069}',
-        ])
-}
-
 impl Activity {
-    fn record(&mut self, turn: u64, call: String, fact: FileFact) {
-        let (path, operation, versions) = match fact {
-            FileFact::Listed(path) => (path, "ls", None),
-            FileFact::Read(path) => (path, "read", None),
-            FileFact::Published {
-                path,
-                tool,
-                before,
-                after,
-            } => (path, tool.name(), Some((before, after))),
-        };
-        if !(path.is_empty() && operation == "ls" || allowed(&path))
-            || self.touched.len() >= aw_surfaces::MAX_OBSERVED_PATHS
-                && !self.touched.contains_key(&path)
-            || call.len() > 512
-        {
-            self.incomplete = true;
-            return;
-        }
-        let touch = Touch {
-            operation,
-            turn,
-            call,
-            at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        };
-        if let Some((before, after)) = versions {
-            // A gap invalidates the chain. A blind write never proves creation.
-            let previous = self.edits.get(&path);
-            let mixed =
-                previous.is_some_and(|edit| edit.mixed || before.is_some_and(|v| v != edit.after));
-            let base = previous.map_or(before, |edit| edit.before);
-            self.edits.insert(
-                path.clone(),
-                Edit {
-                    touch: touch.clone(),
-                    before: before.and(base),
-                    after,
-                    mixed,
-                    changed: before.is_some_and(|v| v != after)
-                        || previous.is_some_and(|e| e.changed),
-                },
-            );
-        }
-        let timeline = Arc::make_mut(self.touched.entry(path).or_default());
-        if timeline.events.len() == HISTORY_LIMIT {
-            timeline.events.pop_front();
-            timeline.omitted = true;
-        }
-        timeline.events.push_back(Observation { touch, versions });
-    }
-
     fn history(&self, path: &str, current: Version) -> Value {
         let timeline = self.touched.get(path);
         let mut events = Vec::new();
@@ -243,7 +125,7 @@ pub(in crate::web) async fn observe<F: std::future::Future>(
                         .map(|s| (s.session_id.as_str(), s.branch_id.as_str()))
                 && !state.snapshot.saved.as_ref().is_some_and(|s| s.imported)
             {
-                state.files.record(ctx.turn_id, ctx.call_id, fact);
+                state.files.record(ctx.turn_id, ctx.call_id, ctx.node, fact);
             }
         }),
         run,
@@ -394,6 +276,9 @@ pub(in crate::web) async fn activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_activity::HISTORY_LIMIT;
+    use aw_tools::filesystem::direct::FileFact;
+    use aw_tools_adapter::native_filesystem::FileNode;
 
     #[test]
     fn file_activity_uses_the_first_preimage_and_keeps_reads_separate() {
@@ -415,14 +300,27 @@ mod tests {
             };
             files.clone().project(current, changes)["rows"].clone()
         };
-        files.record(1, "a".into(), edit(Some(1), 2));
-        files.record(2, "b".into(), edit(Some(2), 3));
-        files.record(2, "c".into(), FileFact::Read("item".into()));
+        files.record(1, "a".into(), None, edit(Some(1), 2));
+        files.record(
+            2,
+            "b".into(),
+            Some(FileNode {
+                job: "graph".into(),
+                coordinate: 2,
+            }),
+            edit(Some(2), 3),
+        );
+        files.record(2, "c".into(), None, FileFact::Read("item".into()));
         let history = files.history("item", [3; 32]);
         assert_eq!(history["events"][0]["before"], "01".repeat(32));
         assert_eq!(
             history["events"][1]["before"],
             history["events"][0]["after"]
+        );
+        assert!(history["events"][0].get("node").is_none());
+        assert_eq!(
+            history["events"][1]["node"],
+            json!({"job":"graph","coordinate":2})
         );
         assert_eq!(history["events"][1]["after"], history["current"]);
         assert_eq!(history["events"][2]["operation"], "read");
@@ -432,10 +330,10 @@ mod tests {
         assert_eq!(view(&files, 1, true), json!([]));
         assert_eq!(view(&files, 1, false)[0]["touch"]["call"], "c");
         assert_eq!(view(&files, 4, true)[0]["status"], "other");
-        files.record(3, "d".into(), edit(Some(4), 5));
+        files.record(3, "d".into(), None, edit(Some(4), 5));
         assert_eq!(view(&files, 5, true)[0]["status"], "other");
         for i in 0..HISTORY_LIMIT {
-            files.record(4, i.to_string(), FileFact::Read("item".into()));
+            files.record(4, i.to_string(), None, FileFact::Read("item".into()));
         }
         let history = files.history("item", [5; 32]);
         assert_eq!(history["omitted"], true);
@@ -443,7 +341,12 @@ mod tests {
         assert_eq!(history["events"][0]["call"], "0");
         assert_eq!(history["status"], "other");
         let mut blind = Activity::default();
-        blind.record(1, "a".into(), edit(None, 2));
+        blind.record(1, "a".into(), None, edit(None, 2));
         assert_eq!(view(&blind, 2, true)[0]["status"], "unverified");
+        blind.record(1, "b".into(), None, FileFact::Read(".git/config".into()));
+        assert!(blind.incomplete);
+        assert_eq!(blind.paths().count(), 1);
+        blind.retain_public(|_| false);
+        assert!(blind.paths().next().is_none() && blind.edits.is_empty());
     }
 }

@@ -184,9 +184,10 @@ and verifies history after an owner restart. On Linux it also opens a fresh
 standalone owner in a dirty subdirectory. Files stays there; Git requires
 an explicit checkout root. Starting at that root, it reviews a linked
 worktree without moving Files, cancels setup, then checks first send, a
-pinned preview, both Git comparisons and file history across external edits,
-restoration, rename, replacement and deletion. After that owner exits,
-native Activity opens the saved write with tools off. Restarting the
+pinned preview, individual reads in a mixed Batch, both Git comparisons and
+file history across external edits, restoration, rename, replacement and
+deletion. After that owner exits, native Activity opens the saved write
+with tools off. Restarting the
 browser owner does not reconstruct observations: even identical bytes
 appear under **Other changes** when Git sees changes but no live owner
 can attribute them. A paired Agent browser has no standalone file history.
@@ -568,11 +569,11 @@ without discarding a draft or requesting a reset.
   **Start terminal** runs on the local owner, not a remote Files/Git target.
 - In a standalone local Linux owner view, **Files** starts on **All files**.
   Pairing to an Agent doesn't grant this owner's file history. Once
-  work starts, **Touched** shows the last successful direct `ls`, `read`,
-  `edit` or `write` per path. A listing counts only the directory. Human
-  browsing, shell commands, batches and restored history are not tracked.
-  Observations stay in memory until the selection is replaced or reset,
-  or the owner exits.
+  work starts, **Touched** shows the last observed `ls`, `read`, `edit` or
+  `write` per path. A listing counts only the directory. Successful local
+  Batch nodes count individually, even in a mixed result. No human browsing,
+  shell tracing, late background work or reconstructed history. Observations
+  stay in memory until the selection changes, resets or the owner exits.
 - **Changed** checks current text against observed edits, not Git HEAD.
   Restoring the starting version removes the edit from Changed, not Touched.
   **Edited · difference unavailable** means a version could not be verified.
@@ -583,12 +584,13 @@ without discarding a draft or requesting a reset.
 - File previews and standalone files in that view share three perspectives:
   - **Source** keeps the opened snapshot, Find and scroll position. Refresh
     explicitly to reread it. The other views flag a newer or different file.
-  - **Changes** shows one successful edit at a time: exact old/new fragments
-    from its call, not a whole-file diff. Pick an earlier edit, toggle
-    whitespace, or use **Check Git** for the independent staged and unstaged
-    comparisons. A write without a replacement pair has no invented diff.
-  - **Activity** shows up to 32 successful direct calls per path, newest
-    first. **View edit** selects that call. A linked turn jumps to its exact
+  - **Changes** shows one observed edit at a time. Only direct edits can
+    supply exact old/new fragments; these are not whole-file diffs. Batch
+    edits show version endpoints, not guessed replacements. Use **Check Git**
+    for independent staged and unstaged comparisons.
+  - **Activity** shows up to 32 observations per path (128 paths), newest
+    first. **View edit** selects that observation. Batch rows include the Job
+    and one-based node. A linked turn jumps to the exact direct or parent
     tool row in Conversation. Unmatched calls have no link.
 - **Machines** shows admitted capabilities, expiry and shortcuts to
   open documents and read-only Agent tabs on each machine.

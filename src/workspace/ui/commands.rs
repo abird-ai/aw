@@ -38,7 +38,8 @@ impl Ui {
         } else {
             text
         };
-        match worker.send(Command::Prompt(text)) {
+        let reader = self.file_scopes.access(&ScopeId::launch());
+        match worker.send(Command::Prompt(text, reader)) {
             Ok(()) => {
                 self.draft.clear();
                 self.composer.reset_after_external_edit();

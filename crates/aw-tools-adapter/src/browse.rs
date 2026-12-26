@@ -3,6 +3,8 @@
 use aw_agent_core::{Error, Result};
 use std::{collections::VecDeque, path::Path};
 
+pub const MAX_OBSERVED_PATHS: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     Directory,

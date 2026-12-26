@@ -38,6 +38,12 @@
   is missing or ambiguous, it opens the turn instead. Hidden output stays
   hidden. **Esc** returns to the selected row; **i** returns to the composer.
   Inspection never changes the writer or draft or acknowledges an effect.
+- On Linux, Activity shows resolved paths below matching local `ls`, `read`,
+  `edit` and `write` calls after a Workspace prompt. Successful Batch nodes
+  include the Job and node number, even when another node failed. This
+  in-memory view needs the same Agent, branch and launch Files reader.
+  It shows up to 128 observations, not file contents, a current diff,
+  shell effects, late background work or reconstructed history.
 - In a focused Git diff, **[** and **]** go to the previous and next hunk.
   The counter wraps and tracks the selected hunk even if several fit on
   screen. The buttons and F1 commands use the same selection. **+ / −**

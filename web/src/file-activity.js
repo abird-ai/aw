@@ -8,15 +8,22 @@ export function observedCall(snapshot, event) {
   const calls = turn.tool_records?.filter(record => record.call?.id === event.call);
   if (calls?.length !== 1) return null;
   const record = calls[0];
-  if (record.call.name !== event.operation || record.execution_site !== "local"
-    || record.status !== "succeeded" || record.output?.is_error !== false || record.authored_call_v1) return null;
+  const parent = event.node ? "batch" : event.operation;
+  // A successful node can belong to a mixed Batch. Link to the parent
+  // without presenting its other nodes or its aggregate result as successes.
+  const settled = (record.status === "succeeded" && record.output?.is_error === false)
+    || (event.node && record.status === "failed" && record.output?.is_error === true);
+  if (!settled || record.call.name !== parent || record.execution_site !== "local" || record.authored_call_v1) return null;
   return { turn, call: record.call };
 }
+
+// A single Batch can publish multiple versions of a path under one call.
+export const eventKey = event => JSON.stringify([event.turn, event.call, event.node?.job, event.node?.coordinate]);
 
 // Canonical exact edits select all matches in one immutable original. Keep
 // independent pairs separate, not concatenated into a fictitious file diff.
 export function editFragments(snapshot, event) {
-  if (event?.operation !== "edit" || !event.before || !event.after || event.before === event.after) return null;
+  if (event?.node || event?.operation !== "edit" || !event.before || !event.after || event.before === event.after) return null;
   const edits = observedCall(snapshot, event)?.call.arguments?.edits;
   if (!Array.isArray(edits) || !edits.length || edits.length > 512) return null;
   const pairs = [];
@@ -60,7 +67,8 @@ function detail(row, actor) {
     group === "Untracked" ? group : group + " " + code).join(" · ");
   if (!touch) return git;
   const time = timeOfDay.format(touch.at * 1000);
-  const operation = { ls: "Listed", read: "Read", edit: "Edited", write: "Wrote" }[touch.operation];
+  const verb = { ls: "Listed", read: "Read", edit: "Edited", write: "Wrote" }[touch.operation];
+  const operation = touch.node ? verb + " · Batch node " + touch.node.coordinate : verb;
   if (row.status === "other") return ["Mixed or later changes", "Last tool: " + operation, actor, time, git].filter(Boolean).join(" · ");
   return [operation, actor, time, git].filter(Boolean).join(" · ");
 }

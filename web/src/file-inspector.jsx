@@ -1,11 +1,13 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
-import { editFragments, gitFileItems, observedCall } from "./file-activity.js";
+import { editFragments, eventKey, gitFileItems, observedCall } from "./file-activity.js";
 import { navigateTabs } from "./workspace-explorer.jsx";
 import { Icon } from "./icons.jsx";
 
 const short = version => version?.slice(0, 10) || "Unknown";
-const label = event => ({ read: "Read", edit: "Edit", write: "Write", ls: "Listing" })[event.operation];
-const eventKey = event => event.turn + ":" + event.call;
+const label = event => {
+  const verb = { read: "Read", edit: "Edit", write: "Write", ls: "Listing" }[event.operation];
+  return event.node ? verb + " · Batch node " + event.node.coordinate : verb;
+};
 const timestamp = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 const status = {
   changed: "Current file matches the latest edit.",
@@ -49,7 +51,7 @@ function EditReview(props) {
   const display = text => whitespace() ? text.replaceAll(" ", "·").replaceAll("\t", "⇥").replaceAll("\r", "␍").replaceAll("\n", "↵\n") : text;
   return <>
     <Show when={selected()} fallback={<p>
-      {props.selected ? "This edit is no longer in the retained history." : "No direct edits in the retained history."}
+      {props.selected ? "This edit is no longer in the retained history." : "No edits in the retained history."}
       <Show when={edits().length}>
         <button type="button" class="quiet" onClick={() => props.select(eventKey(edits()[0]))}>Show latest edit</button>
       </Show>
@@ -141,13 +143,14 @@ export function FileInspector(props) {
           <Show when={info().status}><p>{status[info().status]}</p></Show>
           <Show when={panel() === "Changes"} fallback={
             <ol class="file-events">
-              <For each={[...info().events].reverse()} fallback={<li>No direct file activity recorded.</li>}>{event => <li>
+              <For each={[...info().events].reverse()} fallback={<li>No file activity recorded.</li>}>{event => <li>
                 <strong>{label(event)}</strong>
                 <span>{timestamp.format(event.at * 1000)}</span>
                 <Show when={observedCall(props.inspector.snapshot(), event)} fallback={<span>Turn {event.turn}</span>}>
                   <button type="button" class="quiet" onClick={() => props.inspector.jump(event)}>Turn {event.turn} ↗</button>
                 </Show>
                 <code>{event.call}</code>
+                <Show when={event.node}>{node => <code>Job {node().job}</code>}</Show>
                 <Show when={event.after}><button type="button" class="quiet" onClick={() => {
                   select("Changes", eventKey(event));
                   onSettled(() => changesTab?.focus());
@@ -158,8 +161,8 @@ export function FileInspector(props) {
             <EditReview history={info()} document={doc()} inspector={props.inspector} selected={current()?.edit}
               select={key => select("Changes", key)} />
           </Show>
-          <p class="file-coverage">Direct tools in this owner view only. Shell, batches and restored history excluded.
-            <Show when={info().omitted}> Showing the latest {info().events.length} calls.</Show>
+          <p class="file-coverage">Local calls and Batch nodes observed during this run or earlier runs in this view. No shell, late background work or restored history.
+            <Show when={info().omitted}> Showing the latest {info().events.length} observations.</Show>
             <Show when={info().incomplete}> Some activity could not be recorded.</Show>
           </p>
         </>}</Show>

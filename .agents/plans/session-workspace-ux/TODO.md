@@ -7,6 +7,16 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `2c4863f6` — Native first send
+
+- [x] Linux first send (2026-12-27): bare `aw w` used invalid zero
+  scheduler limits outside Clap. Share the serial defaults with MCP.
+  At 80×24, pin a file before setup, retain the draft through Connections,
+  submit once to loopback, then open a second preview and return to the
+  pin. No file contents sent or Session database created during browsing.
+  All 17 PTYs and eight CLI/MCP checks passed, plus strict CLI Clippy.
+  This covers the local first-send path, not the full startup audit.
+
 ### `af5ced43` — Native Session tree guidance
 
 - Keep guidance visible in narrow and monochrome terminals.
@@ -64,7 +74,7 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 The checklist describes whole journeys. An open item can have working parts;
 check the live tree before implementing. Keep the product usable at each step.
 
-**Still open:** broader file attribution (native, batch and lost history),
+**Still open:** file attribution outside the launch reader and active drive,
 authorized Job/wait and family evidence, cross-host membership and the
 end-to-end checks below. The browser
 foreground snapshot is not a Job reader. Local file Activity needs the
@@ -86,14 +96,6 @@ surfaces before closing this plan.
   authority and verification. Do not infer those from working read paths.
 
 ### A · Open a directory without starting a conversation
-
-- [x] Linux first send (2026-12-27): bare `aw w` used invalid zero
-  scheduler limits outside Clap. Share the serial defaults with MCP.
-  At 80×24, pin a file before setup, retain the draft through Connections,
-  submit once to loopback, then open a second preview and return to the
-  pin. No file contents sent or Session database created during browsing.
-  All 17 PTYs and eight CLI/MCP checks passed, plus strict CLI Clippy.
-  This covers the local first-send path, not the full startup audit.
 
 - [ ] Preserve quiet `aw`; expose Files and Git in the empty state. Open
   `aw w` directly on All files when appropriate. Respect explicit run/resume
@@ -129,9 +131,9 @@ surfaces before closing this plan.
 
 ### C · Make the working set reviewable
 
-- [ ] Project typed file accesses/effects from existing Agent, tool and source
-  owners. Join exact place, version, Agent, turn and call; bound history,
-  handle batch operations and make observation gaps explicit.
+- [ ] Extend typed file observations beyond the local launch reader to
+  authorized additional places, descendants and remote sources. Preserve
+  exact place, version, Agent, turn and call; mark unavailable evidence.
 - [ ] Add **Working in…** for existing and proposed named Agent sources.
   Distinguish additional execution bindings from human places and context
   attachments. Follow the active owner contract; no common-ancestor grants.
@@ -198,6 +200,23 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Local file Activity · 2026-12-27**
+
+- Linux launch reader: keep bounded resolved paths and version evidence for
+  this exact Actor, Session, branch, physical root and reader. Show successful
+  direct calls and individually successful Batch nodes in native Activity
+  and standalone browser Files. A mixed parent remains failed. No shell,
+  post-drive callbacks, stored file bodies or reconstructed history.
+- Locked/offline: adapter 357, Surfaces 35, Web 188 (two ignored), native
+  Workspace 239 (one ignored), native PTYs 17, six Node suites 198 passed.
+  Formatting, strict affected Clippy, Workspace/Web feature cuts and Vite
+  production build passed. Reduced builds have existing warnings.
+- Rendered Chrome approval journey: the missing-path trial stopped at
+  Graph preparation. A binary read instead exercised a mixed Batch.
+  Only successful nodes 1 and 3 linked back to the parent. Verified direct
+  writes, Git Review, native Activity return and empty cold file history.
+  No owner acceptance or remote attribution implied.
 
 - [x] Plan-only `python3 -B` Markdown check: relative links and anchors,
   headings, fences and trailing whitespace passed on the uncommitted design.

@@ -577,10 +577,16 @@ const phases = {
     await tab("Files");
     await click(".file-filters button", "Touched");
     await until(() => visible('.file-row[data-item="calc.py"]', "Wrote"), "direct write in Touched");
+    assert(!await visible('.file-row[data-item="binary.dat"]'), "failed Batch read is not a touch");
     await click('.file-row[data-item="calc.py"]');
     await click(".file-perspectives button", "Activity");
     await until(() => visible(".file-events", "call_write_14"), "approved call history");
     assert(await visible(".file-events", "call_read_13"));
+    // Two reads under one mixed parent; never project the failed sibling.
+    const nodes = await evaluate(() => [...document.querySelectorAll(".file-events li")]
+      .filter(row => row.textContent.includes("call_batch_13_1"))
+      .map(row => [row.querySelector("strong").textContent, !!row.querySelector("button")]));
+    assert.deepEqual(nodes.sort(), [["Read · Batch node 1", true], ["Read · Batch node 3", true]]);
     await click(".file-events button", "View edit");
     await until(() => visible(".file-endpoints", "Matches current file"), "current approved version");
     assert(!await visible(".file-replacement"));
@@ -635,7 +641,7 @@ const phases = {
     await click('.file-row[data-item="moved.py"]');
     await waitText("a - b");
     await click(".file-perspectives button", "Activity");
-    await until(() => visible(".file-events", "No direct file activity recorded."), "history does not follow a rename");
+    await until(() => visible(".file-events", "No file activity recorded."), "history does not follow a rename");
   },
   async coding_cold_files() {
     await tab("Files");
@@ -657,8 +663,8 @@ const phases = {
     await tap(row);
     await waitText("a + b");
     await tap(".file-perspectives button", "Changes");
-    await until(() => visible(".file-history", "No direct edits in the retained history."), "no reconstructed edit");
-    assert(await visible(".file-history", "restored history excluded"));
+    await until(() => visible(".file-history", "No edits in the retained history."), "no reconstructed edit");
+    assert(await visible(".file-history", "or restored history"));
     assert(!await visible(".file-endpoints"));
     await tap(".preview-back");
     await until(() => evaluate(s => document.activeElement.matches(s), row), "Back focuses the same Changed row");

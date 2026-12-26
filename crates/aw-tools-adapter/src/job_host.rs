@@ -9,7 +9,8 @@ use crate::{
         FiniteOrigin, TurnTreeCursors,
     },
     native_filesystem::{
-        ambient::AmbientRoot, direct_error, direct_limits, graph_output, parse_request,
+        ambient::AmbientRoot, direct_error, direct_limits, graph_output, parse_request, FileNode,
+        FileObserver,
     },
     process, shell, Error, Result,
 };
@@ -665,6 +666,7 @@ struct PreparedGraphNodeExecutor {
     id: String,
     coordinate: usize,
     cancellation: CancellationToken,
+    files: FileObserver,
 }
 
 impl crate::operation_router::GraphNodeOriginalExecutor for PreparedGraphNodeExecutor {
@@ -676,6 +678,7 @@ impl crate::operation_router::GraphNodeOriginalExecutor for PreparedGraphNodeExe
                     &self.id,
                     self.coordinate,
                     self.cancellation.clone(),
+                    &self.files,
                 )
                 .await
         })
@@ -3546,10 +3549,11 @@ impl JobHost {
         id: &str,
         coordinate: usize,
         cancellation: CancellationToken,
+        files: &FileObserver,
     ) -> Result<Status> {
         let Some(router) = self.graph_policy.current()? else {
             return self
-                .execute_node_local(ctx, id, coordinate, cancellation)
+                .execute_node_local(ctx, id, coordinate, cancellation, files)
                 .await;
         };
         let request = self.graph_node_policy_request(id, coordinate)?;
@@ -3560,6 +3564,7 @@ impl JobHost {
                 id: id.to_owned(),
                 coordinate,
                 cancellation,
+                files: files.clone(),
             });
         router.execute_node(ctx, request, original).await
     }
@@ -3570,6 +3575,7 @@ impl JobHost {
         id: &str,
         coordinate: usize,
         cancellation: CancellationToken,
+        files: &FileObserver,
     ) -> Result<Status> {
         let plans = self.execution_plans(id)?;
         let plan = Self::node_plan(&plans, coordinate)?;
@@ -3581,7 +3587,7 @@ impl JobHost {
             self.execute_host_tool_node(ctx, id, plan, cancellation)
                 .await
         } else {
-            self.execute_native_plan(ctx, id, &plans, coordinate, cancellation)
+            self.execute_native_plan(ctx, id, &plans, coordinate, cancellation, files)
                 .await
         }
     }
@@ -3780,8 +3786,15 @@ impl JobHost {
             return Err(Error::Cancelled);
         }
         let plans = self.execution_plans(id)?;
-        self.execute_native_plan(ctx, id, &plans, coordinate, cancellation)
-            .await
+        self.execute_native_plan(
+            ctx,
+            id,
+            &plans,
+            coordinate,
+            cancellation,
+            &FileObserver::default(),
+        )
+        .await
     }
 
     async fn execute_native_plan(
@@ -3791,6 +3804,7 @@ impl JobHost {
         plans: &Arc<[NodePlan]>,
         coordinate: usize,
         cancellation: CancellationToken,
+        files: &FileObserver,
     ) -> Result<Status> {
         let plan = Self::node_plan(plans, coordinate)?;
         let native = plan
@@ -3925,6 +3939,12 @@ impl JobHost {
                     return Err(error);
                 }
             };
+        let call = files.call(ctx, root.as_ref()).filter(|_| {
+            binding.source == ctx.source
+                && binding.execution_site == ctx.execution_site
+                && binding.claim_route.is_none()
+        });
+        let observe = call.is_some();
         // Start can precede a wait for the blocking pool. Check the original
         // grant and the sealed paths on the worker, before entering the engine.
         let plans = Arc::clone(plans);
@@ -3948,14 +3968,19 @@ impl JobHost {
                     "filesystem topology changed after Job preflight; restart the Graph",
                 ));
             }
-            ControlFlow::Continue(aw_tools::filesystem::direct::execute(
+            let mut fact = None;
+            let result = aw_tools::filesystem::direct::execute_observed(
                 root.as_ref(),
                 request,
                 direct_limits,
+                None,
                 &|| cancellation.is_cancelled(),
-            ))
+                observe.then_some(&mut fact),
+            );
+            ControlFlow::Continue(result.map(|output| (output, fact)))
         })
         .await;
+        let mut observation = None;
         let (output, status) = match executed {
             Ok(ControlFlow::Break(error)) => {
                 self.settle_proven_unlaunched(
@@ -3967,8 +3992,13 @@ impl JobHost {
                 )?;
                 return Err(error);
             }
-            Ok(ControlFlow::Continue(Ok(output))) => match graph_output(native, output) {
-                Ok(result) => (result.output, result.status),
+            Ok(ControlFlow::Continue(Ok((output, fact)))) => match graph_output(native, output) {
+                Ok(result) => {
+                    if !result.output.is_error {
+                        observation = call.zip(fact);
+                    }
+                    (result.output, result.status)
+                }
                 Err(error) => error_result(native, error),
             },
             Ok(ControlFlow::Continue(Err(error))) => direct_error_result(error),
@@ -3979,7 +4009,19 @@ impl JobHost {
                 ),
             ),
         };
-        self.settle_native_result(id, plan, running_sequence, output, status, |_, _| Ok(()))
+        let status =
+            self.settle_native_result(id, plan, running_sequence, output, status, |_, _| Ok(()))?;
+        // Only the original manager's successful terminal transition is evidence.
+        if let Some((mut call, fact)) =
+            observation.filter(|_| matches!(status.primary, Primary::Ok | Primary::Unchanged))
+        {
+            call.node = Some(FileNode {
+                job: id.to_owned(),
+                coordinate,
+            });
+            files.emit(call, fact);
+        }
+        Ok(status)
     }
 
     fn settle_native_result(
@@ -4141,6 +4183,17 @@ impl JobHost {
         id: &str,
         cancellation: CancellationToken,
     ) -> Result<aw_tools::filesystem::job_manager::Snapshot> {
+        self.run_graph_observed(ctx, id, cancellation, &FileObserver::default())
+            .await
+    }
+
+    pub(crate) async fn run_graph_observed(
+        self: &Arc<Self>,
+        ctx: &ToolContext,
+        id: &str,
+        cancellation: CancellationToken,
+        files: &FileObserver,
+    ) -> Result<Snapshot> {
         loop {
             let snapshot = self
                 .manager
@@ -4190,7 +4243,7 @@ impl JobHost {
                 wave.push(async move {
                     (
                         coordinate,
-                        self.execute_node(ctx, id, coordinate, token).await,
+                        self.execute_node(ctx, id, coordinate, token, files).await,
                     )
                 });
             }
@@ -5401,7 +5454,13 @@ mod tests {
         let id = host.admit(host.prepare(&ctx, &graph).unwrap()).unwrap();
         *host.agent_ref.lock().unwrap() = None;
         assert!(host
-            .execute_node_local(&ctx, &id, 1, CancellationToken::new())
+            .execute_node_local(
+                &ctx,
+                &id,
+                1,
+                CancellationToken::new(),
+                &FileObserver::default()
+            )
             .await
             .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -5514,7 +5573,13 @@ mod tests {
         graph_tools.remove(aw_tools::OperationId::Agent).unwrap();
 
         assert!(host
-            .execute_node_local(&ctx, &id, 1, CancellationToken::new())
+            .execute_node_local(
+                &ctx,
+                &id,
+                1,
+                CancellationToken::new(),
+                &FileObserver::default()
+            )
             .await
             .is_err());
         assert_eq!(

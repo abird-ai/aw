@@ -22,6 +22,8 @@ fn snapshot(live_bytes: usize, sessions: usize) -> Snapshot {
         actor: "fixture".into(),
         root: "/invented".into(),
         agent_root: Some("/invented".into()),
+        #[cfg(target_os = "linux")]
+        agent_root_id: None,
         execution_site: "local".into(),
         working_directory: "/invented".into(),
         tools: "none".into(),
@@ -36,6 +38,8 @@ fn snapshot(live_bytes: usize, sessions: usize) -> Snapshot {
         rejected_error: None,
         rejected_revision: 0,
         activity: (0..32).map(|n| format!("Invented activity {n}")).collect(),
+        #[cfg(target_os = "linux")]
+        file_activity: None,
         event_rail: None,
         #[cfg(feature = "pipelines")]
         schedules: None,

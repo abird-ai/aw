@@ -88,6 +88,18 @@ struct Binding {
     valid: AtomicBool,
 }
 
+/// Observation identity only. Does not keep a Files grant alive.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(super) struct Identity(std::sync::Weak<Binding>);
+
+#[cfg(target_os = "linux")]
+impl Identity {
+    pub(super) fn matches(&self, access: &Access) -> bool {
+        access.is_valid() && self.0.ptr_eq(&Arc::downgrade(&access.binding))
+    }
+}
+
 /// Exact owned request binding; closing/reconnecting invalidates every clone.
 #[derive(Clone)]
 pub struct Access {
@@ -98,6 +110,21 @@ pub struct Access {
 impl Access {
     pub fn scope_id(&self) -> &ScopeId {
         &self.scope_id
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn local_files(&self) -> Option<(&Path, &WorkspaceFiles)> {
+        if !self.is_valid() {
+            return None;
+        }
+        match &self.binding.grant.reader {
+            Reader::Local { root, files } => Some((root, files)),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Reader::Remote(_) => None,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn identity(&self) -> Identity {
+        Identity(Arc::downgrade(&self.binding))
     }
     #[cfg(test)]
     fn epoch(&self) -> u64 {

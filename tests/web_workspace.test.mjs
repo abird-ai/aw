@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {initialLayout,reduceLayout,validateLayout,groupRects,changeRows,sessionTarget,sessionMetrics,KINDS} from '../web/workspace-model.js';
 import { reviewFileSource } from '../web/src/file-excerpt.js';
-import { activityRows, editFragments, gitFileItems, observedCall } from '../web/src/file-activity.js';
+import { activityRows, editFragments, eventKey, gitFileItems, observedCall } from '../web/src/file-activity.js';
 import { createWorkspaceViews, documentLabels, inspectionLabels, normalizeWorkspaceTargets, checkedWorkspaceSequence, WORKSPACE_VIEW_LIMITS } from '../web/src/workspace-views.js';
 import { createDocumentDocking, takeDocumentDockTicket } from '../web/src/document-docking.js';
 import { branchIndex, branchKey, branchRows, currentBranch, forkTree, machineBranches, matchingSessions, matchingViewIds, resultPage, sessionFamily, sessionTree } from '../web/src/session-catalog.js';
@@ -674,6 +674,22 @@ test('file changes require one successful direct call in the observed turn, not 
   }
   snapshot.turns[1].tool_records = [record, record];
   assert.equal(editFragments(snapshot, event), null);
+
+  const node = { ...event, node: { job: 'job1', coordinate: 1 } };
+  snapshot.turns[1].tool_records = [record];
+  assert.equal(observedCall(snapshot, node), null);
+  snapshot.turns[1].tool_records = [{ ...record, call: { ...record.call, name: 'batch' } }];
+  assert.equal(observedCall(snapshot, node).call.name, 'batch');
+  assert.equal(editFragments(snapshot, node), null, 'never borrow replacement text from the parent');
+  const mixed = { ...snapshot.turns[1].tool_records[0], status: 'failed', output: { is_error: true } };
+  snapshot.turns[1].tool_records = [mixed];
+  assert.equal(observedCall(snapshot, node).call.id, 'item', 'a successful node can have a failed parent');
+  for (const change of [{ status: 'interrupted' }, { authored_call_v1: {} }, { execution_site: 'other' }]) {
+    snapshot.turns[1].tool_records = [{ ...mixed, ...change }];
+    assert.equal(observedCall(snapshot, node), null);
+  }
+  assert.notEqual(eventKey(node), eventKey(event));
+  assert.notEqual(eventKey(node), eventKey({ ...node, node: { job: 'job1', coordinate: 2 } }));
 });
 
 test('file Git links keep both exact bases and never match a different scope or an escaped path', () => {
@@ -692,13 +708,14 @@ test('work filters build only observed ancestry and keep Git-only rows separate'
   const nav = () => f.state.getContainer(owner).navigator;
   assert.equal(nav().filter, 'all');
   const data = { actor: 'local', rows: [
-    { path: 'src/a.js', status: 'changed', touch: { operation: 'edit', at: 123 } },
+    { path: 'src/a.js', status: 'changed', touch: { operation: 'edit', at: 123, node: { job: 'graph', coordinate: 2 } } },
     { path: 'src/b.js', status: 'other', git: { Staged: 'M', Unstaged: 'M' } },
   ] };
   f.state.patchNavigator(owner, { filter: 'changed', collapsed: ['other:src'] });
   const rows = activityRows(data, nav());
   assert.deepEqual(rows.map(row => row.entry.path), ['src', 'src/a.js', 'src']);
   assert.equal(rows[0].header, 'Agent changes · 1');
+  assert.match(rows[1].detail, /Edited · Batch node 2/);
   assert.equal(rows[2].header, 'Other changes · 1');
   assert.equal(rows[0].touch, undefined);
   f.state.patchNavigator(owner, { query: 'B.js' });

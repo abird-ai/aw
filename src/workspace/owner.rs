@@ -11,6 +11,9 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[cfg(target_os = "linux")]
+mod observations;
+
 #[derive(Clone, Debug)]
 pub struct SavedBranch {
     pub id: String,
@@ -72,6 +75,8 @@ pub struct Snapshot {
     /// Lossless current Agent binding for same-root disclosure admission.
     /// `root` above is display text; Files retain their own launch capability.
     pub agent_root: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pub(super) agent_root_id: Option<(u64, u64)>,
     /// Configured tool site, not the provider or a human browsing target.
     pub execution_site: String,
     pub working_directory: PathBuf,
@@ -87,6 +92,8 @@ pub struct Snapshot {
     pub rejected_error: Option<String>,
     pub rejected_revision: u64,
     pub activity: VecDeque<String>,
+    #[cfg(target_os = "linux")]
+    pub(super) file_activity: Option<Arc<observations::History>>,
     /// P6-8C opt-in factual, ephemeral v2 UI-only EventRail, never Agent
     /// messages, paid receipts, or a second durable Session event log.
     pub event_rail: Option<aw_ui_extension::status_events::EventRail>,
@@ -151,6 +158,8 @@ impl Snapshot {
             ),
             root: host.tools.root.display().to_string(),
             agent_root: host.tools.root.canonicalize().ok(),
+            #[cfg(target_os = "linux")]
+            agent_root_id: None,
             execution_site: host.tools.execution_site.clone(),
             working_directory: host.context.working_directory.clone(),
             tools: host.tools.mode.to_string(),
@@ -165,6 +174,8 @@ impl Snapshot {
             rejected_error: None,
             rejected_revision: 0,
             activity: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            file_activity: None,
             event_rail: None,
             #[cfg(feature = "pipelines")]
             schedules: None,
@@ -184,6 +195,10 @@ impl Snapshot {
     // Volatile observations belong to the selected branch, not the window.
     fn clear_branch_views(&mut self) {
         self.activity.clear();
+        #[cfg(target_os = "linux")]
+        {
+            self.file_activity = None;
+        }
         self.rejected_error = None;
         self.event_rail = None;
         self.auxiliary_output = None;
@@ -235,7 +250,7 @@ impl Projection {
 }
 #[derive(Debug)]
 pub enum Command {
-    Prompt(String),
+    Prompt(String, Option<super::files::Access>),
     Context(aw::context_flow::Command),
     Refresh,
     Tree,
@@ -398,7 +413,7 @@ impl Worker {
                 "workspace owner busy; your draft is preserved",
             ));
         }
-        if matches!(&command, Command::Prompt(_) | Command::Context(_)) {
+        if matches!(&command, Command::Prompt(..) | Command::Context(_)) {
             self.projection.set_cancel(Some(CancellationToken::new()));
         }
         self.projection.change(|s| {
@@ -586,6 +601,8 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         _ => None,
     };
     let agent_root = host.tools.root.canonicalize().ok();
+    #[cfg(target_os = "linux")]
+    let agent_root_id = agent_root.as_deref().and_then(observations::root_id);
     let reload_models = with_sessions || {
         let previous = view.data.lock().unwrap_or_else(|e| e.into_inner());
         previous.profile != host.settings.profile_name
@@ -617,6 +634,10 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
             .map_or_else(String::new, |effort| effort.label().into());
         s.root = host.tools.root.display().to_string();
         s.agent_root = agent_root;
+        #[cfg(target_os = "linux")]
+        {
+            s.agent_root_id = agent_root_id;
+        }
         s.execution_site.clone_from(&host.tools.execution_site);
         s.working_directory = host.context.working_directory.clone();
         s.tools = host.tools.mode.to_string();
@@ -670,7 +691,7 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
 
 fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
     match command {
-        Command::Prompt(prompt) => {
+        Command::Prompt(prompt, _launch) => {
             let started = std::time::Instant::now();
             view.change(|s| {
                 s.busy = true;
@@ -730,148 +751,144 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             let recovery = prompt.clone();
             let first_delta = Arc::new(Mutex::new(None::<std::time::Duration>));
             let first_delta_events = first_delta.clone();
+            #[cfg(target_os = "linux")]
+            let capture = _launch.and_then(|access| observations::Capture::new(host, view, access));
+            let drive = host
+                .agent
+                .as_mut()
+                .ok_or(Error::Storage("agent missing"))?
+                .prompt_as(
+                    &selected,
+                    prompt,
+                    async move {
+                        tokio::select! {_=cancel.cancelled()=>{},_=crate::interrupt()=>{}}
+                    },
+                    move |event| {
+                        events.change(|s| {
+                            if event_enabled {
+                                let session = event_session.clone();
+                                if s.event_rail
+                                    .as_ref()
+                                    .is_some_and(|r| r.session() != session)
+                                {
+                                    s.event_rail = None;
+                                }
+                                if s.event_rail.is_none() {
+                                    s.event_rail =
+                                        aw_ui_extension::status_events::EventRail::new(&session)
+                                            .ok();
+                                }
+                                let ctx = aw_ui_extension::Context {
+                                    model: s.model_label().into(),
+                                    profile: s.profile.clone(),
+                                    provider: s.provider.clone(),
+                                    effort: s.effort.clone(),
+                                    directory: s.root.clone(),
+                                    agent: s.session_title.clone().unwrap_or_default(),
+                                    branch: s.branch.clone(),
+                                    tools: s.tools.clone(),
+                                    session,
+                                    state: s.status.clone(),
+                                    session_tps: s.session_tps,
+                                    performance: None,
+                                };
+                                if let Some(rail) = &mut s.event_rail {
+                                    if let Some(seq) = rail.last_sequence().checked_add(1) {
+                                        let facts = aw::extension_status::factual_event_contexts(
+                                            event, &ctx, seq,
+                                        );
+                                        for fact in facts {
+                                            // Presentation errors MUST NOT change the original
+                                            // paid/effect/Turn outcome or replay the event.
+                                            let _ = rail.publish(&event_registry, &fact);
+                                        }
+                                    }
+                                }
+                            }
+                            match event {
+                                AgentEvent::Started { turn_id, model, .. } => {
+                                    s.thinking = true;
+                                    s.status = format!("Running turn {turn_id}");
+                                    s.activity(format!("turn {turn_id} started / {model}"));
+                                }
+                                AgentEvent::Delta { text, .. } => {
+                                    s.thinking = false;
+                                    let mut first = first_delta_events
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if first.is_none() {
+                                        *first = Some(started.elapsed());
+                                    }
+                                    if s.live.len().saturating_add(text.len())
+                                        <= aw::config::MAX_OUTPUT_BYTES
+                                    {
+                                        s.live.push_str(text);
+                                    }
+                                }
+                                AgentEvent::ToolStarted { record, .. } => {
+                                    s.thinking = false;
+                                    s.status = format!(
+                                        "Tool {} running",
+                                        aw::presentation::tool_label(record)
+                                    );
+                                    if let Some(existing) = s
+                                        .live_tools
+                                        .iter_mut()
+                                        .find(|item| item.call.id == record.call.id)
+                                    {
+                                        *existing = record.clone();
+                                    } else if s.live_tools.len() < 32 {
+                                        s.live_tools.push(record.clone());
+                                    }
+                                    s.activity(format!(
+                                        "tool {} started on {}",
+                                        aw::presentation::tool_label(record),
+                                        record.execution_site
+                                    ));
+                                }
+                                AgentEvent::ToolFinished { record, .. } => {
+                                    s.thinking = false;
+                                    if let Some(existing) = s
+                                        .live_tools
+                                        .iter_mut()
+                                        .find(|item| item.call.id == record.call.id)
+                                    {
+                                        *existing = record.clone();
+                                    } else if s.live_tools.len() < 32 {
+                                        s.live_tools.push(record.clone());
+                                    }
+                                    s.status = "Continuing turn".into();
+                                    s.activity(format!(
+                                        "tool {}: {}",
+                                        aw::presentation::tool_label(record),
+                                        crate::tui::agent_chrome::factual_tool_status(record)
+                                    ));
+                                }
+                                AgentEvent::InvocationFinished { record, .. } => {
+                                    s.thinking = false;
+                                    s.activity(format!(
+                                        "model invocation completed / {} / {}",
+                                        record.identity.actor.as_str(),
+                                        record.identity.account_id
+                                    ))
+                                }
+                                AgentEvent::Finished { turn } => {
+                                    s.thinking = false;
+                                    s.status = format!("Turn {}: {:?}", turn.id, turn.outcome)
+                                }
+                                AgentEvent::Rejected { message } => s.status = message.clone(),
+                            }
+                        });
+                        Ok(())
+                    },
+                );
+            #[cfg(target_os = "linux")]
+            let drive = observations::Capture::drive(capture.as_ref(), drive);
             let result = host
                 .runtime
                 .as_ref()
                 .ok_or(Error::Storage("runtime missing"))?
-                .block_on(
-                    host.agent
-                        .as_mut()
-                        .ok_or(Error::Storage("agent missing"))?
-                        .prompt_as(
-                            &selected,
-                            prompt,
-                            async move {
-                                tokio::select! {_=cancel.cancelled()=>{},_=crate::interrupt()=>{}}
-                            },
-                            move |event| {
-                                events.change(|s| {
-                                    if event_enabled {
-                                        let session = event_session.clone();
-                                        if s.event_rail
-                                            .as_ref()
-                                            .is_some_and(|r| r.session() != session)
-                                        {
-                                            s.event_rail = None;
-                                        }
-                                        if s.event_rail.is_none() {
-                                            s.event_rail =
-                                                aw_ui_extension::status_events::EventRail::new(
-                                                    &session,
-                                                )
-                                                .ok();
-                                        }
-                                        let ctx = aw_ui_extension::Context {
-                                            model: s.model_label().into(),
-                                            profile: s.profile.clone(),
-                                            provider: s.provider.clone(),
-                                            effort: s.effort.clone(),
-                                            directory: s.root.clone(),
-                                            agent: s.session_title.clone().unwrap_or_default(),
-                                            branch: s.branch.clone(),
-                                            tools: s.tools.clone(),
-                                            session,
-                                            state: s.status.clone(),
-                                            session_tps: s.session_tps,
-                                            performance: None,
-                                        };
-                                        if let Some(rail) = &mut s.event_rail {
-                                            if let Some(seq) = rail.last_sequence().checked_add(1) {
-                                                let facts =
-                                                    aw::extension_status::factual_event_contexts(
-                                                        event, &ctx, seq,
-                                                    );
-                                                for fact in facts {
-                                                    // Presentation errors MUST NOT change the original
-                                                    // paid/effect/Turn outcome or replay the event.
-                                                    let _ = rail.publish(&event_registry, &fact);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    match event {
-                                        AgentEvent::Started { turn_id, model, .. } => {
-                                            s.thinking = true;
-                                            s.status = format!("Running turn {turn_id}");
-                                            s.activity(format!("turn {turn_id} started / {model}"));
-                                        }
-                                        AgentEvent::Delta { text, .. } => {
-                                            s.thinking = false;
-                                            let mut first = first_delta_events
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            if first.is_none() {
-                                                *first = Some(started.elapsed());
-                                            }
-                                            if s.live.len().saturating_add(text.len())
-                                                <= aw::config::MAX_OUTPUT_BYTES
-                                            {
-                                                s.live.push_str(text);
-                                            }
-                                        }
-                                        AgentEvent::ToolStarted { record, .. } => {
-                                            s.thinking = false;
-                                            s.status = format!(
-                                                "Tool {} running",
-                                                aw::presentation::tool_label(record)
-                                            );
-                                            if let Some(existing) = s
-                                                .live_tools
-                                                .iter_mut()
-                                                .find(|item| item.call.id == record.call.id)
-                                            {
-                                                *existing = record.clone();
-                                            } else if s.live_tools.len() < 32 {
-                                                s.live_tools.push(record.clone());
-                                            }
-                                            s.activity(format!(
-                                                "tool {} started on {}",
-                                                aw::presentation::tool_label(record),
-                                                record.execution_site
-                                            ));
-                                        }
-                                        AgentEvent::ToolFinished { record, .. } => {
-                                            s.thinking = false;
-                                            if let Some(existing) = s
-                                                .live_tools
-                                                .iter_mut()
-                                                .find(|item| item.call.id == record.call.id)
-                                            {
-                                                *existing = record.clone();
-                                            } else if s.live_tools.len() < 32 {
-                                                s.live_tools.push(record.clone());
-                                            }
-                                            s.status = "Continuing turn".into();
-                                            s.activity(format!(
-                                                "tool {}: {}",
-                                                aw::presentation::tool_label(record),
-                                                crate::tui::agent_chrome::factual_tool_status(
-                                                    record
-                                                )
-                                            ));
-                                        }
-                                        AgentEvent::InvocationFinished { record, .. } => {
-                                            s.thinking = false;
-                                            s.activity(format!(
-                                                "model invocation completed / {} / {}",
-                                                record.identity.actor.as_str(),
-                                                record.identity.account_id
-                                            ))
-                                        }
-                                        AgentEvent::Finished { turn } => {
-                                            s.thinking = false;
-                                            s.status =
-                                                format!("Turn {}: {:?}", turn.id, turn.outcome)
-                                        }
-                                        AgentEvent::Rejected { message } => {
-                                            s.status = message.clone()
-                                        }
-                                    }
-                                });
-                                Ok(())
-                            },
-                        ),
-                );
+                .block_on(drive);
             host.remember_turn(&result, aw::config::TuiMode::Fullscreen);
             if let Ok(turn) = &result {
                 let first = *first_delta.lock().unwrap_or_else(|e| e.into_inner());
@@ -902,10 +919,16 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     s.rejected_revision = s.rejected_revision.wrapping_add(1);
                 });
             }
+            #[cfg(target_os = "linux")]
+            let file_activity = capture.and_then(observations::Capture::finish);
             refresh(host, view, true);
             // The completed/rejected attempt is now represented by the real
             // SDK/store history. Do not duplicate it as an additional live item.
             view.change(|s| {
+                #[cfg(target_os = "linux")]
+                {
+                    s.file_activity = file_activity;
+                }
                 s.pending_prompt.clear();
                 s.live.clear();
                 s.thinking = false;
@@ -1283,13 +1306,129 @@ mod branch_reader_tests {
         Ok((host, view))
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prompt_observes_resolved_batch_nodes_only_for_the_bound_reader() -> Result<()> {
+        use crate::workspace::files::Scopes;
+        use aw_agent_core::{
+            CompletionFuture, CompletionMeta, DeltaSink, Message, ModelFuture, ModelReply,
+            Provider, Role, ToolCall, ToolSpec,
+        };
+        use aw_workspace::ScopeId;
+
+        struct Read;
+        impl Provider for Read {
+            fn supports_tools(&self) -> bool {
+                true
+            }
+            fn stream<'a>(
+                &'a self,
+                _: &'a [Message],
+                _: &'a str,
+                _: &'a mut DeltaSink<'_>,
+            ) -> CompletionFuture<'a> {
+                Box::pin(async { Err(Error::Protocol("expected tool request")) })
+            }
+            fn stream_tools<'a>(
+                &'a self,
+                messages: &'a [Message],
+                _: &'a str,
+                _: &'a [ToolSpec],
+                sink: &'a mut DeltaSink<'_>,
+            ) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    let done = messages.last().is_some_and(|m| m.role == Role::Tool);
+                    let mut reply = ModelReply {
+                        meta: CompletionMeta {
+                            finish_reason: if done { "stop" } else { "tool_calls" }.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    if done {
+                        sink("done")?;
+                    } else {
+                        reply.tool_calls.push(ToolCall {
+                            id: "parent".into(),
+                            name: "batch".into(),
+                            arguments: serde_json::json!({"ops":[["read",{"path":"alias"}]]}),
+                        });
+                    }
+                    Ok(reply)
+                })
+            }
+        }
+
+        let base = crate::test_support::temp_dir("workspace-observed-batch");
+        let root = base.join("files");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("actual"), "not retained in Activity")?;
+        std::os::unix::fs::symlink("actual", root.join("alias"))?;
+        let mut host = host(&base, SessionStoreBackendArg::Sqlite);
+        host.tools = aw::LocalToolOptions::new(&root, aw::ToolMode::ReadOnly);
+        host.tools.selected_tools = vec!["read".into(), "batch".into()];
+        host.settings.profile.base_url = "http://127.0.0.1:1/v1".into();
+        host.ensure(false, "observed files")?;
+        let agent = host.agent.as_ref().unwrap();
+        agent.register_provider_account(
+            aw::AccountDescriptor::personal(
+                &host.settings.profile_name,
+                agent.actor().clone(),
+                "local",
+                ["fixture".into()],
+            ),
+            Arc::new(Read),
+        )?;
+        let scopes = Scopes::new(root.clone())?;
+        let view = projection(&host);
+        let reader = &scopes.access(&ScopeId::launch()).unwrap();
+        view.set_cancel(Some(CancellationToken::new()));
+        execute(
+            &mut host,
+            &view,
+            Command::Prompt("inspect".into(), Some(reader.clone())),
+        )?;
+        let mut s = view.snapshot();
+        let history = s.file_activity.clone().expect("local drive");
+        let activity = history.visible(&s, reader).expect("same selection");
+        let (path, timeline) = activity.paths().next().expect("resolved read");
+        let touch = &timeline.events[0].touch;
+        assert_eq!(
+            (path, touch.turn, touch.call.as_str()),
+            ("actual", s.turns[0].id, "parent")
+        );
+        assert_eq!(touch.node.as_ref().unwrap().coordinate, 1);
+        assert!(!format!("{history:?}").contains("not retained"));
+        let other = Scopes::new(root.clone())?
+            .access(&ScopeId::launch())
+            .unwrap();
+        assert!(history.visible(&s, &other).is_none());
+        let mut wrong = s.clone();
+        wrong.actor = "other".into();
+        assert!(history.visible(&wrong, reader).is_none());
+        wrong = s.clone();
+        wrong.agent_root = None;
+        assert!(history.visible(&wrong, reader).is_none());
+        s.branch_id = Some("other".into());
+        assert!(history.visible(&s, reader).is_none());
+        s.clear_branch_views();
+        assert!(s.file_activity.is_none());
+
+        std::fs::rename(&root, base.join("original"))?;
+        std::fs::create_dir(&root)?;
+        refresh(&mut host, &view, false);
+        assert!(history.visible(&view.snapshot(), reader).is_none());
+        assert!(observations::Capture::new(&host, &view, reader.clone()).is_none());
+        Ok(())
+    }
+
     #[test]
     fn prompt_checks_pending_compaction_before_dispatch() -> Result<()> {
         let root = crate::test_support::temp_dir("workspace-prompt-method");
         let (mut host, view) = prompt_host(&root, false)?;
         let next = host.agent.as_ref().unwrap().next_turn_id();
         host.initial_compaction = Some("summary".into());
-        let result = execute(&mut host, &view, Command::Prompt("draft".into()));
+        let result = execute(&mut host, &view, Command::Prompt("draft".into(), None));
         assert!(
             matches!(
                 result,
@@ -1302,7 +1441,7 @@ mod branch_reader_tests {
         assert_eq!(host.agent.as_ref().unwrap().next_turn_id(), next);
 
         host.initial_compaction = Some("recent".into());
-        execute(&mut host, &view, Command::Prompt("draft".into()))?;
+        execute(&mut host, &view, Command::Prompt("draft".into(), None))?;
         assert!(host.initial_compaction.is_none());
         let agent = host.agent.as_ref().unwrap();
         let choice = agent
@@ -1320,11 +1459,11 @@ mod branch_reader_tests {
         let (mut host, view) = prompt_host(&root, false)?;
         let draft = "keep this\ninput";
         host.account_selector = Some("missing".into());
-        let missing = execute(&mut host, &view, Command::Prompt(draft.into()));
+        let missing = execute(&mut host, &view, Command::Prompt(draft.into(), None));
         let rejected = view.snapshot();
 
         host.account_selector = Some("alternate".into());
-        execute(&mut host, &view, Command::Prompt(draft.into()))?;
+        execute(&mut host, &view, Command::Prompt(draft.into(), None))?;
         let sent = view.snapshot();
         let turn = sent.turns.last().unwrap();
         assert_eq!(turn.answer, "selected", "missing selector: {missing:?}");
@@ -1355,7 +1494,7 @@ mod branch_reader_tests {
             "draft",
         );
         host.account_selector = Some("alternate".into());
-        let result = execute(&mut host, &view, Command::Prompt("draft".into()));
+        let result = execute(&mut host, &view, Command::Prompt("draft".into(), None));
         assert!(matches!(result, Err(Error::Denied(_))));
         assert_eq!(view.snapshot().rejected_prompt, "draft");
 

@@ -43,6 +43,8 @@ pub mod extension_prompts;
 pub mod extension_secrets;
 pub mod extension_settings;
 pub mod extension_status;
+#[cfg(any(feature = "workspace", all(feature = "web", feature = "surfaces")))]
+pub mod file_activity;
 pub mod headless;
 #[cfg(feature = "jsonl")]
 pub mod jsonl_compaction;

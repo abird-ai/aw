@@ -6,6 +6,7 @@
 //! only; immutable Reviews may retain an already-authorized Git scope.
 
 use super::*;
+use crate::file_activity::guarded_file_path;
 use aw_surfaces::{Command, ViewRequest};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,17 +55,6 @@ pub(super) fn bounded_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-}
-
-pub(super) fn guarded_file_path(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 4096
-        && !value.starts_with('/')
-        && !value.contains('\\')
-        && !value.chars().any(char::is_control)
-        && value
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 pub(super) fn valid_resource(resource: &Resource) -> bool {

@@ -2930,6 +2930,8 @@ mod tests {
                 actor: "unix:fixture".into(),
                 root: "/tmp".into(),
                 agent_root: Some(PathBuf::from("/tmp")),
+                #[cfg(target_os = "linux")]
+                agent_root_id: None,
                 execution_site: "local".into(),
                 working_directory: "/tmp".into(),
                 tools: "off".into(),
@@ -2944,6 +2946,8 @@ mod tests {
                 rejected_error: None,
                 rejected_revision: 0,
                 activity: std::collections::VecDeque::new(),
+                #[cfg(target_os = "linux")]
+                file_activity: None,
                 event_rail: None,
                 #[cfg(feature = "pipelines")]
                 schedules: None,
@@ -3085,6 +3089,8 @@ mod render_tests {
             actor: "unix:fixture".into(),
             root: "/tmp".into(),
             agent_root: Some(PathBuf::from("/tmp")),
+            #[cfg(target_os = "linux")]
+            agent_root_id: None,
             execution_site: "local".into(),
             working_directory: "/tmp".into(),
             tools: "off".into(),
@@ -3099,6 +3105,8 @@ mod render_tests {
             rejected_error: None,
             rejected_revision: 0,
             activity: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            file_activity: None,
             event_rail: None,
             #[cfg(feature = "pipelines")]
             schedules: None,
@@ -3244,7 +3252,7 @@ mod render_tests {
         assert_eq!(ui.draft.text(), "scratch");
     }
 
-    fn tool_record(
+    pub(super) fn tool_record(
         status: aw_agent_core::ToolStatus,
         output_error: bool,
     ) -> aw_agent_core::ToolRecord {

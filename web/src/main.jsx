@@ -954,7 +954,7 @@ function FilesNavigator(props) {
         <Show when={filtered()}>
           <div class="file-coverage" role="status">
             <Show when={activity()?.rows} fallback={activity()?.error || "Checking files…"}>
-              Direct read, ls, edit and write calls only. No shell, batches or earlier history.
+              Local read, ls, edit and write calls, including Batch nodes observed during a turn. No shell or restored history.
               <Show when={filter() === "changed"}> Edits compare to their starting version, not HEAD.</Show>
               <Show when={activity()?.incomplete}> Some paths omitted.</Show>
               <Show when={filter() === "changed" && !activity()?.git}> Git status unavailable.</Show>

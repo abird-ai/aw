@@ -731,6 +731,10 @@ mod tests {
     }
 
     fn fixture() -> (PathBuf, Agent, Arc<JobRuntime>, ToolContext) {
+        fixture_with_mode(ToolMode::ReadOnly)
+    }
+
+    fn fixture_with_mode(mode: ToolMode) -> (PathBuf, Agent, Arc<JobRuntime>, ToolContext) {
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).unwrap();
         let suffix = random
@@ -746,7 +750,7 @@ mod tests {
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
-        let tools = LocalToolOptions::new(&root, ToolMode::ReadOnly);
+        let tools = LocalToolOptions::new(&root, mode);
         let agent = configure(builder, actor.clone(), &tools)
             .unwrap()
             .build()
@@ -1350,6 +1354,81 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn batch_observes_only_settled_successes_before_inline_retirement() {
+        use crate::native_filesystem::{observe_files, FileNode};
+        use aw_tools::filesystem::{direct::FileFact, schema::Tool as FsTool};
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let (root, _agent, runtime, mut ctx) = fixture_with_mode(ToolMode::Workspace);
+        bind_list_journal(&runtime, &mut ctx, "/d:0/i:0/p:0/a:0", "batch-files");
+        ctx.effect = ToolEffect::Control;
+        ctx.turn_id = 17;
+        symlink("a.txt", root.join("alias.txt")).unwrap();
+        fs::write(root.join("b.txt"), "old").unwrap();
+        let args = json!({"ops":[
+            ["read",{"path":"alias.txt","numbered":false}],
+            ["edit",{"path":"a.txt","edits":[["absent","new"]]}],
+            ["write",{"path":"skipped.txt","content":"skip"},"2.ok"],
+            ["edit",{"path":"b.txt","edits":[["old","new"]]},"2.fail"],
+            ["write",{"path":"c.txt","content":"saved"}]
+        ]});
+        let host = runtime.host_for(&ctx).unwrap();
+        let manager = host.manager().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output = observe_files(
+            Arc::new(move |call, fact| {
+                let node = call.node.as_ref().unwrap();
+                let state = manager.node_state(&node.job, node.coordinate).unwrap();
+                assert_eq!(state.result().unwrap().primary, Primary::Ok);
+                tx.send((call, fact)).unwrap();
+            }),
+            Batch::new(runtime).execute(ctx.clone(), &args),
+        )
+        .await
+        .unwrap();
+        assert!(output.is_error && !output.truncated);
+        assert_eq!(
+            output.content,
+            "1\na\n\n\n2 fail edit 1 old not found\n\n3 skip condition\n\nmixed ok=3 fail=1 skip=1"
+        );
+        assert!(!root.join("skipped.txt").exists());
+
+        let mut calls: Vec<_> = rx.try_iter().collect();
+        // Independent nodes can settle in either order.
+        calls.sort_by_key(|(call, _)| call.node.as_ref().unwrap().coordinate);
+        assert_eq!(calls.len(), 3);
+        let job = &calls[0].0.node.as_ref().unwrap().job;
+        let meta = fs::metadata(&root).unwrap();
+        for ((call, _), coordinate) in calls.iter().zip([1, 4, 5]) {
+            assert_eq!(call.actor, ctx.actor);
+            assert_eq!(call.scope, ctx.scope);
+            assert_eq!(call.turn_id, ctx.turn_id);
+            assert_eq!(call.call_id, ctx.call_id);
+            assert_eq!(call.root_id, (meta.dev(), meta.ino()));
+            assert_eq!(
+                call.node,
+                Some(FileNode {
+                    job: job.clone(),
+                    coordinate
+                })
+            );
+        }
+        assert!(matches!(&calls[0].1, FileFact::Read(path) if path == "a.txt"));
+        assert!(
+            matches!(&calls[1].1, FileFact::Published { path, tool: FsTool::Edit, before: Some(_), .. } if path == "b.txt")
+        );
+        assert!(
+            matches!(&calls[2].1, FileFact::Published { path, tool: FsTool::Write, before: None, .. } if path == "c.txt")
+        );
+        assert!(matches!(
+            host.manager().runtime_snapshot(job),
+            Err(aw_tools::filesystem::job_manager::Error::NotFound)
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn configured_batch_result_ceiling_hands_off_instead_of_using_global_limit() {
         let (root, agent, _runtime, mut ctx) = fixture();
@@ -1539,11 +1618,30 @@ mod tests {
         ctx.call_id = "same-start".into();
         let start = Batch::new(runtime.clone());
         let args = json!({"ops":[["read",{"path":"a.txt","numbered":false}]],"background":true});
-        let first = start.execute(ctx.clone(), &args).await.unwrap();
-        let second = start.execute(ctx.clone(), &args).await.unwrap();
-        let id = handoff_job_id(&first.content);
-        assert_eq!(id, handoff_job_id(&second.content));
-        wait_terminal(&runtime, &ctx, &format!("j:{id}")).await;
+        let run = async {
+            let first = start.execute(ctx.clone(), &args).await.unwrap();
+            let second = start.execute(ctx.clone(), &args).await.unwrap();
+            let id = handoff_job_id(&first.content);
+            assert_eq!(id, handoff_job_id(&second.content));
+            wait_terminal(&runtime, &ctx, &format!("j:{id}")).await;
+            id.to_owned()
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use crate::native_filesystem::{observe_files, FileNode};
+            let (tx, rx) = std::sync::mpsc::channel();
+            let job = observe_files(
+                Arc::new(move |call, _| tx.send(call.node.unwrap()).unwrap()),
+                run,
+            )
+            .await;
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [FileNode { job, coordinate: 1 }]
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        run.await;
         let _ = fs::remove_dir_all(root);
     }
 
