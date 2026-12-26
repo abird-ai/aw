@@ -337,7 +337,10 @@ user's settings elsewhere.
   list must contain that string, not just JSON null. Mandatory reasoning
   still forbids switching off. Strict answer schemas require
   `structured_outputs`, not just `response_format`.
-  An absent list imposes no additional restriction; an empty list does.
+  An absent list imposes no additional restriction. An empty list also
+  excludes standalone DeepSeek on/off switches, including `instant`;
+  omitting the switch leaves the model default alone. An advertised
+  effort can still authorize its accompanying switch.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
   pricing. The simple token projection omits conditional prices, discounts
   and nonzero request fees. Use `Cache::quote` for the whole selected card.

@@ -285,6 +285,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] At `94877336`, the SDK admitted explicit DeepSeek on, off and
+  Instant with `supported_parameters: []`. They transmit a switch even
+  without an effort. Reject all three against the empty list, not
+  omission. HTTP 31/31: after cache removal, omission sent no switch;
+  a missing list allowed enabled, advertised reasoning allowed disabled.
+  No new parameter alias or nonempty list mapping. Provider media 139/139.
+  Fmt, scoped strict Clippy, feature cuts (two existing warnings),
+  full CLI, five codecs, cold recovery, Chrome and PTY 15/15 passed.
+
 - [x] At `806b672a`, a temperature-only snapshot rejected deterministic
   Chat `instant` even though the loopback sent only temperature zero.
   A supplied low-only effort list also rejected Messages disabled and

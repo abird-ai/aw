@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 58/58, provider media 139/139, CLI HTTP 30/30,
+  passed. Inference 58/58, provider media 139/139, CLI HTTP 31/31,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -40,7 +40,8 @@
   OpenRouter checks inherited controls and schemas attached later.
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,
-  native Ollama or the Messages and DeepSeek off switches. Deterministic
+  native Ollama or the Messages and DeepSeek off switches. An empty
+  parameter list still excludes standalone DeepSeek switches. Deterministic
   Chat cannot override default-on reasoning. Its temperature reset
   resolves to zero, subject to the same bounds and write permission.
   Missing metadata remains unknown.

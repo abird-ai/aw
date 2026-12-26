@@ -869,6 +869,77 @@ async fn portable_chat_dialects_select_native_options_without_carrying_trust() {
 }
 
 #[tokio::test]
+async fn deepseek_switches_respect_explicitly_empty_snapshot_controls() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+    use aw::config::{GenerationOptions, ReasoningEffort, RequestOptions};
+    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use std::sync::Arc;
+
+    let (base, wires) = script(vec![(200, "text/event-stream", sse("ok")); 3]).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Openai, base);
+    profile.dialect = Some(config::Dialect::Deepseek);
+    let dir = test_support::temp_dir("deepseek-switch");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured("writer".into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let switch = |thinking| RequestOptions {
+        options: Some(GenerationOptions::Deepseek {
+            thinking,
+            effort: None,
+        }),
+        ..Default::default()
+    };
+    let instant = RequestOptions {
+        reasoning_effort: Some(ReasoningEffort::Instant),
+        ..Default::default()
+    };
+    let admit = |request| cache.admit_request(&profile, "writer", request);
+    info.facets.supported_parameters = Some(vec![]);
+    cache.store(&profile, vec![info.clone()], now)?;
+    let omitted = admit(RequestOptions::default())?;
+    let denied = [switch(true), switch(false), instant.clone()].map(|r| admit(r).map(|_| ()));
+    assert!(
+        denied.iter().all(|r| matches!(
+            r,
+            Err(aw::Error::Unavailable(
+                "selected model rejects reasoning control"
+            ))
+        )),
+        "{denied:?}"
+    );
+
+    info.facets.supported_parameters = None;
+    cache.store(&profile, vec![info.clone()], now)?;
+    let enabled = admit(switch(true))?;
+    info.facets.supported_parameters = Some(vec!["reasoning".into()]);
+    cache.store(&profile, vec![info], now)?;
+    let disabled = admit(instant)?;
+    std::fs::remove_dir_all(dir)?;
+
+    let http = Arc::new(HttpProvider::new(profile, Duration::from_secs(2))?);
+    for ((admitted, expected), wire) in [
+        (omitted, None),
+        (enabled, Some("enabled")),
+        (disabled, Some("disabled")),
+    ]
+    .into_iter()
+    .zip(wires)
+    {
+        let mut agent =
+            Agent::builder(http.clone(), AgentOptions::new("work", "writer")).build()?;
+        let options = TurnOptions::default().with_generation(admitted);
+        agent
+            .prompt_with_options("question", &options, pending(), |_| Ok(()))
+            .await?;
+        let (_, body) = wire.await.unwrap();
+        assert_eq!(body["thinking"]["type"].as_str(), expected);
+        assert!(body.get("reasoning_effort").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn text_runtime_contract_survives_a_different_listener() -> aw::Result<()> {
     use aw::catalog::{Cache, ModelInfo, ModelOrigin};
     use aw_agent_core::{Agent, AgentOptions, TurnOptions};

@@ -3,7 +3,7 @@ use super::{fresh_at, now, Cache, CredentialCheck, ModelInfo};
 use crate::{
     config::{
         destination_fingerprint, Capabilities, CatalogRoute, Dialect, DiscoveryMode,
-        GenerationOptions::{Openrouter, Responses},
+        GenerationOptions::{Deepseek, Openrouter, Responses},
         ModelContract, Profile, ReasoningEffort, RequestOptions, RouterReasoning, TokenField,
     },
     Error, Result,
@@ -143,6 +143,13 @@ impl super::ModelFacets {
             Some(Openrouter {
                 reasoning: RouterReasoning::Enabled,
             }) => false,
+            // A DeepSeek switch is not an effort, but an explicitly empty
+            // list excludes all controls regardless of their normalized name.
+            Some(Deepseek { effort: None, .. })
+                if matches!(self.supported_parameters.as_deref(), Some([])) =>
+            {
+                false
+            }
             _ if effort.is_some() => {
                 self.parameter("reasoning_effort") == Some(true)
                     || details.is_some_and(|r| r.supported_efforts.is_some())

@@ -150,6 +150,8 @@ or deterministic text. Use ModelContract::wire_effort for admission and
 encoding. Messages and Gemini bind private tool follow-ups to attachments
 even without generation overrides. Check tests/http_providers.rs.
 OpenRouter: Chat and Responses explicit off send the effort "none".
+With the DeepSeek dialect, an empty parameter list excludes a standalone
+switch. Do not infer an effort or invent a normalized switch name.
 Test both the list value and conflicts with inherited temperature.
 Prompt-band selection ignores conflicts below the highest match.
 Chat, Responses and Gemini reconcile split usage before publishing each
