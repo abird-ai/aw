@@ -1626,6 +1626,39 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
+    fn startup_profile(
+        &self,
+        profiles: &BTreeMap<String, Profile>,
+        name: &str,
+        saved: Option<&SessionInfo>,
+        wants_host: bool,
+    ) -> Result<Profile> {
+        let mut profile = profiles.get(name).cloned().ok_or_else(|| {
+            Error::Config("unknown current profile; use --provider-list-profiles".into())
+        })?;
+        profile.apply_api_overrides(
+            self.provider,
+            self.base_url.as_deref(),
+            self.api_key_env.as_deref(),
+        )?;
+        if let Some(model) = &self.model {
+            profile.model = Some(model.clone());
+        } else if profile.model.is_none() {
+            if let Some(session) = saved.filter(|s| s.binding.profile_hint == name) {
+                profile.model = Some(session.binding.model_hint.clone());
+            }
+        }
+        profile.allow_insecure_http |= self.allow_insecure_http;
+        model_cli::apply_startup(
+            &mut profile,
+            self.model_policy.as_deref(),
+            self.max_tokens,
+            self.model.is_none() && saved.is_none() && !wants_host,
+        )?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
     fn apply_web_defaults(&mut self, saved: &config::WebConfig) -> Result<()> {
         use clap::ValueEnum;
         let mode = WebModeArg::from_str(saved.mode.as_deref().unwrap_or("auto"), false)
@@ -2656,11 +2689,22 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
+    let selection_error = |error| {
+        if local_one_shot {
+            option_error(error, true)
+        } else {
+            Err(error)
+        }
+    };
     if turn_options.generation.is_some() && (args.agent_ref.is_some() || args.account.is_some()) {
-        return Err(Error::Denied("--model-request and --model-require-snapshot require a directly selected local profile"));
+        return selection_error(Error::Denied(
+            "--model-request and --model-require-snapshot require a directly selected local profile",
+        ));
     }
     if args.model_policy.is_some() && (wants_host || args.agent_ref.is_some() || args.account.is_some()) {
-        return Err(Error::Denied("--model-policy requires a directly selected local profile"));
+        return selection_error(Error::Denied(
+            "--model-policy requires a directly selected local profile",
+        ));
     }
     if (args.web_approve_write || args.web_approve_bash)
         && (!cfg!(all(feature = "web", target_os = "linux"))
@@ -3285,31 +3329,10 @@ fn run_agent_with_shell_containment(
         .or_else(|| saved.as_ref().map(|s| s.binding.profile_hint.clone()))
         .or_else(|| file_config.default_profile.clone())
         .unwrap_or_else(|| "ollama".into());
-    let mut profile = profiles
-        .get(&profile_name)
-        .cloned()
-        .ok_or_else(|| Error::Config("unknown current profile; use --provider-list-profiles".into()))?;
-    profile.apply_api_overrides(
-        args.provider,
-        args.base_url.as_deref(),
-        args.api_key_env.as_deref(),
-    )?;
-    if let Some(v) = &args.model {
-        profile.model = Some(v.clone());
-    }
-    if profile.model.is_none() {
-        if let Some(s) = &saved {
-            if s.binding.profile_hint == profile_name {
-                profile.model = Some(s.binding.model_hint.clone());
-            }
-        }
-    }
-    profile.allow_insecure_http |= args.allow_insecure_http;
-    model_cli::apply_startup(
-        &mut profile, args.model_policy.as_deref(), args.max_tokens,
-        args.model.is_none() && saved.is_none() && !wants_host,
-    )?;
-    profile.validate()?;
+    let mut profile = match args.startup_profile(&profiles, &profile_name, saved.as_ref(), wants_host) {
+        Ok(profile) => profile,
+        Err(error) => return selection_error(error),
+    };
     let turn_options = if local_one_shot {
         match args.turn_options.preflight(turn_options, &profile) {
             Ok(options) => options,

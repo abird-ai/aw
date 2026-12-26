@@ -93,6 +93,8 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Native path preflight.** Use the endpoint's model segment rules
   for Gemini and Azure generation, keeping the exact ID for policy.
   Check local memory-only print requests even without overrides.
+  Keep profile selection and Session policy refusals in the same
+  pre-Turn JSONL error format as per-request failures.
 - [x] **Discovery consistency.** Check all pages before publishing. Keep
   the lower model/provider output limit and intersect tool flags. Reject
   malformed limits and conflicting duplicate observations. Validate
@@ -225,6 +227,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   reopen and PTY 15/15. No external bridge or live account.
 
 ### Live snapshot admission
+
+- [x] At `c2ed3013`, local memory-only JSONL print wrote profile and
+  policy refusals only to stderr. The CLI fixture now checks one v1
+  error, exit 2, no inspection, Turn, catalog read or POST. Covered
+  malformed and excluded settings, invalid profile and key-env selection,
+  incompatible account or Agent selection, and a Flash-Lite Session
+  budget of 128 with a valid request for 512. Plain stderr and redacted
+  protocol diagnostics verified separately. Provider media 130/130,
+  HTTP 27/27, fmt, scoped strict Clippy, feature cuts (same two minimal
+  warnings), full build, five-codec CLI, recovery fixtures, Chrome coding,
+  Git Review, cold reopen and native PTY 15/15 passed.
 
 - [x] On `b4aff402`, SDK generation accepted invalid Gemini and Azure
   paths. Full CLI JSONL started and settled a failed Turn for a bad

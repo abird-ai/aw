@@ -293,6 +293,25 @@ def exercise(aw, root, server):
     work_profile = ('[profiles.work]\nkind = "openai-responses"\nmodel = "fixture"\n'
                     f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n')
     config.write_text(work_profile + '[profiles.work.model_capabilities.fixture]\ncontext_tokens = 512\n')
+    # Refuse invalid Session settings regardless of a per-Turn override.
+    policy = "--model-policy"
+    request = ["--model-request", '{"max_tokens":128}']
+    for code, profile, flags in [
+        ("invalid_configuration", "work", [policy, "not-a-policy"]),
+        ("invalid_configuration", "work", [policy, '{"max_tokens":0}', *request]),
+        ("denied", "work", [policy, '{"exclude":["fixture"]}', *request]),
+        ("denied", "work", ["--account-id", "unbound", *request]),
+        ("denied", "work", ["--agent-ref", "/d:local/i:test/p:repo/a:root", policy, "{}"]),
+        ("invalid_configuration", "missing", request),
+        ("invalid_configuration", "work", ["--auth-api-key-env", "bad env name"]),
+    ]:
+        proc = run(profile=profile, parts=["--config-file", config, *flags], tools=False, with_schema=False)
+        assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
+        assert not proc.stderr and proc.stdout, proc
+        frame = json.loads(proc.stdout)
+        assert frame["v"] == 1 and frame["type"] == "error", frame
+        assert frame["data"] == {"code": code, "needs_inspection": False}, frame
+
     snapshot = ["--config-file", config, "--model-require-snapshot"]
     proc = run(profile="work", parts=[*snapshot, *ordered])
     assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
@@ -442,7 +461,11 @@ def exercise(aw, root, server):
         return run(profile="gemini", model=model, with_schema=False, prompt=None,
                    parts=["--model-request", json.dumps(controls), *video])
 
-    for proc in (manual_request(lite, options={"type": "gemini", "thinking_budget": 511}),
+    # A legal request budget cannot make an invalid Session budget valid.
+    invalid_session = run(profile="gemini", model=lite, with_schema=False, tools=False, parts=[
+        "--model-policy", '{"options":{"type":"gemini","thinking_budget":128}}',
+        "--model-request", '{"options":{"type":"gemini","thinking_budget":512}}'])
+    for proc in (invalid_session, manual_request(lite, options={"type": "gemini", "thinking_budget": 511}),
                  manual_request("models/models/writer", max_tokens=128),
                  run(profile="gemini", model="bad/path", with_schema=False, tools=False)):
         assert proc.returncode == 2 and server.calls == 7 and server.catalog_reads == before, proc

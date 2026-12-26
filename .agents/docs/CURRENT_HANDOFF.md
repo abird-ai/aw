@@ -27,6 +27,8 @@
   context limits apply to generation even without a snapshot.
   Gemini model paths and Azure deployment names are checked during
   generation preflight, not just when constructing the URL.
+  Local memory-only JSONL print reports profile and Session policy
+  failures before the Turn, even with a valid request override.
   OpenRouter checks inherited controls and schemas attached later.
   An OpenRouter effort list must name `"none"` for explicit off. DeepSeek
   off sends a switch, not an effort. A selected list constrains explicit

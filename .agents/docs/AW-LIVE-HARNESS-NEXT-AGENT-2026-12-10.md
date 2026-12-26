@@ -110,6 +110,8 @@ Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.
 Gemini and Azure check model paths in generation preflight. The full
 memory-only print path also checks inherited settings with no override.
+Profile selection and Session policy refusals use one JSONL error.
+A valid request does not repair an invalid Session during startup.
 Keep metadata resolution separate from generation checks. Device run
 checks the final token cap after model policy and pins the grant before
 opening receipts. Do not treat a connection default as the effective cap.
