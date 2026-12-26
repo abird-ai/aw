@@ -143,6 +143,20 @@ See [multi-instance configuration](../../examples/config.toml) and the
   observation, even Flash-Lite needs `instant` or a zero budget. Neither
   is valid if thinking is mandatory. Temperature remains independent.
 
+### Send inline media to OpenRouter
+
+- Enable `prompt-media`. Both OpenRouter presets send MP4 and WebM
+  [video](https://openrouter.ai/docs/guides/overview/multimodal/videos)
+  as inline data URLs: Chat uses `video_url.url`, Responses uses
+  `input_video` with a string `video_url`. No uploads or external URLs.
+- [Audio](https://openrouter.ai/docs/guides/overview/multimodal/audio)
+  uses `input_audio` with base64 data and an explicit format. WAV and
+  MP3 on both APIs; Ogg, FLAC and audio-only MP4 (`m4a`) on Chat only.
+- Choose a model that accepts the inputs. The dialect selects encoding,
+  not a model, upstream route or price. Missing audio or video token
+  detail leaves the local estimate incomplete. No media output or
+  cross-Turn private context.
+
 ### Send images to native Ollama
 
 - With `prompt-media`, send an optional single caption followed by static

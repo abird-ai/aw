@@ -1,6 +1,6 @@
 //! Local, side-effect-free resolution for a selected HTTP model.
 //! A declaration is not a model grant. No file, credential or live catalog reads.
-use super::{Profile, PromptFormat, Protocol, ToolSupport};
+use super::{Dialect, Profile, PromptFormat, Protocol, ToolSupport};
 use crate::{Error, Result};
 use aw_agent_core::provider::target::{ModelFacts, ModelPin};
 use serde::{Deserialize, Serialize};
@@ -87,13 +87,15 @@ impl Profile {
             && self.oauth_connector.is_none()
             && adapter.prompt != PromptFormat::TextOnly;
         let av = media && cfg!(feature = "prompt-media");
-        let chat_or_gemini = matches!(adapter.protocol, Protocol::Chat | Protocol::Gemini);
+        let router = adapter.dialect == Dialect::Openrouter;
+        let audio = router || matches!(adapter.protocol, Protocol::Chat | Protocol::Gemini);
+        let video = router || adapter.protocol == Protocol::Gemini;
         Capabilities {
             tools: (adapter.tools == ToolSupport::Disabled).then_some(false),
             image_input: (!media).then_some(false),
-            audio_input: (!(av && chat_or_gemini)).then_some(false),
-            video_input: (!(av && adapter.protocol == Protocol::Gemini)).then_some(false),
-            thinking: (adapter.dialect == super::Dialect::DeterministicText).then_some(false),
+            audio_input: (!(av && audio)).then_some(false),
+            video_input: (!(av && video)).then_some(false),
+            thinking: (adapter.dialect == Dialect::DeterministicText).then_some(false),
             context_tokens: None,
         }
         .constrain(self.capabilities)

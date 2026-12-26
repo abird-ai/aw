@@ -1,6 +1,6 @@
 //! Native user-message parts. Media stays on its original projected message.
 use super::UserParts;
-use crate::config::{Adapter, PromptFormat, Protocol};
+use crate::config::{Adapter, Dialect, PromptFormat, Protocol};
 use aw_agent_core::{Error, Message, PromptPart, Result, TurnOptions};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -10,7 +10,9 @@ enum Encoding {
     ChatImage,
     AnthropicImage,
     OllamaImage,
-    ChatAudio(&'static str),
+    ChatVideo,
+    ResponsesVideo,
+    InputAudio(&'static str),
     AudioString,
     GeminiInline,
 }
@@ -21,6 +23,8 @@ impl Encoding {
             mime,
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
         );
+        let router = adapter.dialect == Dialect::Openrouter;
+        let input_audio = router || adapter.protocol == Protocol::Chat;
         match (adapter.protocol, mime) {
             (Protocol::Responses, _) if image => Ok(Self::ResponsesImage),
             (Protocol::Chat, _) if image => Ok(Self::ChatImage),
@@ -39,14 +43,22 @@ impl Encoding {
             {
                 Ok(Self::AudioString)
             }
-            (Protocol::Chat, "audio/wav") => Ok(Self::ChatAudio("wav")),
-            (Protocol::Chat, "audio/mpeg") => Ok(Self::ChatAudio("mp3")),
+            (_, "audio/wav") if input_audio => Ok(Self::InputAudio("wav")),
+            (_, "audio/mpeg") if input_audio => Ok(Self::InputAudio("mp3")),
+            (Protocol::Chat, "audio/ogg") if router => Ok(Self::InputAudio("ogg")),
+            (Protocol::Chat, "audio/flac") if router => Ok(Self::InputAudio("flac")),
+            (Protocol::Chat, "audio/mp4") if router => Ok(Self::InputAudio("m4a")),
+            (Protocol::Chat, "video/mp4" | "video/webm") if router => Ok(Self::ChatVideo),
+            (Protocol::Responses, "video/mp4" | "video/webm") if router => Ok(Self::ResponsesVideo),
             (
                 Protocol::Gemini,
                 "image/png" | "image/jpeg" | "image/webp" | "audio/wav" | "audio/mpeg"
                 | "audio/ogg" | "audio/flac" | "audio/webm" | "audio/mp4" | "video/mp4"
                 | "video/webm",
             ) => Ok(Self::GeminiInline),
+            _ if router => Err(Error::Unavailable(
+                "this media type is unavailable on the selected OpenRouter API",
+            )),
             (Protocol::Responses | Protocol::Messages, _) => Err(Error::Unavailable(
                 "this adapter accepts only static PNG, JPEG, GIF or WebP prompt images",
             )),
@@ -63,20 +75,32 @@ impl Encoding {
     }
 
     fn encode(&self, mime: &str, bytes: &[u8]) -> Value {
+        let data_url = || {
+            let mut url = format!("data:{mime};base64,");
+            url.reserve_exact(bytes.len().div_ceil(3) * 4);
+            STANDARD.encode_string(bytes, &mut url);
+            Value::String(url)
+        };
         match self {
-            Self::ResponsesImage | Self::ChatImage => {
-                let mut url = format!("data:{mime};base64,");
-                url.reserve_exact(bytes.len().div_ceil(3) * 4);
-                STANDARD.encode_string(bytes, &mut url);
-                if matches!(self, Self::ResponsesImage) {
-                    let mut part = json!({"type":"input_image","detail":"auto"});
-                    part["image_url"] = url.into();
-                    part
-                } else {
-                    let mut part = json!({"type":"image_url","image_url":{"detail":"auto"}});
-                    part["image_url"]["url"] = url.into();
-                    part
-                }
+            Self::ResponsesImage => {
+                let mut part = json!({"type":"input_image","detail":"auto"});
+                part["image_url"] = data_url();
+                part
+            }
+            Self::ChatImage => {
+                let mut part = json!({"type":"image_url","image_url":{"detail":"auto"}});
+                part["image_url"]["url"] = data_url();
+                part
+            }
+            Self::ChatVideo => {
+                let mut part = json!({"type":"video_url"});
+                part["video_url"]["url"] = data_url();
+                part
+            }
+            Self::ResponsesVideo => {
+                let mut part = json!({"type":"input_video"});
+                part["video_url"] = data_url();
+                part
             }
             Self::OllamaImage => STANDARD.encode(bytes).into(),
             Self::AnthropicImage => {
@@ -85,7 +109,7 @@ impl Encoding {
                 part
             }
             Self::AudioString => json!({"type":"input_audio","input_audio":STANDARD.encode(bytes)}),
-            Self::ChatAudio(format) => {
+            Self::InputAudio(format) => {
                 let mut part = json!({"type":"input_audio","input_audio":{"format":format}});
                 part["input_audio"]["data"] = STANDARD.encode(bytes).into();
                 part
@@ -183,6 +207,24 @@ mod tests {
 
     fn image(png: &str) -> PromptPart {
         PromptPart::Media(PromptMedia::from_bytes(STANDARD.decode(png).unwrap()).unwrap())
+    }
+
+    #[cfg(feature = "prompt-media")]
+    #[test]
+    fn router_chat_audio_formats_do_not_extend_responses_or_generic_chat() {
+        let profiles = builtins();
+        for (mime, format) in [
+            ("audio/ogg", "ogg"),
+            ("audio/flac", "flac"),
+            ("audio/mp4", "m4a"),
+        ] {
+            let select = |name: &str| Encoding::select(profiles[name].adapter(), mime, &[]);
+            let part = select("openrouter").unwrap().encode(mime, b"sample");
+            assert_eq!(part["input_audio"]["format"], format);
+            for name in ["openrouter-responses", "openai"] {
+                assert!(select(name).is_err());
+            }
+        }
     }
 
     #[test]

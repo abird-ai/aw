@@ -125,6 +125,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   images. Check projection, MIME, model refusals and existing part limits.
   Bind private follow-ups to the original media; no new durable format,
   automatic discovery, Cloud support or vision claim for a listed ID.
+- [x] **OpenRouter prompt media.** Inline Chat and Responses video
+  (WebM/MP4) and audio (WAV/MP3), plus Chat Ogg, FLAC and M4A. Reuse
+  exact-model, grant and selected-snapshot checks. No generic API
+  expansion, media outputs, private history export or new billing units.
 - [x] **Exact-model request coverage.** Compare local resolution,
   snapshot refusal and actual requests in the existing
   [CLI](../../../examples/sdk-client/test_responses_input.py) and
@@ -163,6 +167,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 - [x] `python3 -B examples/sdk-client/test_web_approval.py --aw "$PWD/target/debug/aw" --chrome "$(command -v google-chrome)"`:
   loopback Chrome coding, approval, lost reply and reopen passed.
   Retained daily executable untouched.
+
+### Named profiles and OpenRouter inputs
+
+- [x] Named catalog lock, both assignments: four SDK comparisons and
+  a loopback CLI run. Only the locked profile used the observed 128-token
+  cap; its sibling stayed manual. One discovery GET, six expected calls.
+- [x] `e7c87144`: `cargo test -p aw-cli --test http_providers compaction`
+  11/11. Shared client, same Actor and model, different accounts: no
+  private window transfer; a stale public cut requires explicit reset.
+- [x] OpenRouter: `cargo test -p aw-providers --features prompt-media --lib`
+  171/171 and `cargo test -p aw-cli --test http_providers` full 63/63,
+  minimal 50/50 (two existing unused functions). Provider no-default
+  and prompt-image checks, strict provider and CLI Clippy, full CLI
+  build and `examples/sdk-client/test_responses_input.py` passed.
+  Both APIs withheld ordinary input pricing for missing media detail.
+  Responses replayed ordered WebM/text/WAV across a read, with private
+  reasoning only on the follow-up. No remote inference or invoice check.
 
 ### Stream completion
 

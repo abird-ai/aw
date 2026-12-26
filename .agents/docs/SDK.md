@@ -22,6 +22,11 @@ let turn = agent.prompt_with_options(
 
 A nonempty ordinary prompt precedes the explicit parts. Pass `""` for a media-first message. The provider receives those parts on the original user message on each model round of the Turn. A custom provider can locate it with `options.projected_user_message(context.turn_id, messages)` after context hooks have run. Text history contains the explicit text and a MIME label for each media part. The original bytes are scoped to this Turn. Supply them again to give a later Turn access. SDK callers using exhaustive struct literals should add the new fields or use `..Default::default()` for `TurnOptions` and `ModelFacts`. For durable input, the private browser owner pins the bytes to an Actor Input and the journal resolves them for the original Turn. The direct SDK options above apply to in-memory submissions. [Durable browser input](BROWSER-WORKSPACE.md#attach-media-to-a-private-prompt)
 
+For [OpenRouter inline audio and video](../../crates/aw-providers/README.md#send-inline-media-to-openrouter),
+use `openrouter` or `openrouter-responses`. A generic OpenAI-compatible
+profile does not opt into the OpenRouter dialect. A selected snapshot can
+rule out an input even when the adapter can encode it.
+
 Native Ollama has a single caption and an ordered image list. Use one
 leading string (ordinary prompt **or** first text part) followed by PNG or
 JPEG parts, or send the images alone. The interleaved example above needs

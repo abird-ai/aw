@@ -155,6 +155,16 @@ class Responses(BaseHTTPRequestHandler):
         assert len(users) == 1
         if server.mode == "schema_only":
             assert users[0]["content"] == "Return a marker."
+        elif server.mode == "router_read":
+            clip, text, audio = users[0]["content"]
+            assert clip == {"type": "input_video", "video_url":
+                            "data:video/webm;base64," + base64.b64encode(server.video).decode()}
+            assert text == {"type": "input_text", "text": "What changed?"}
+            assert audio == {"type": "input_audio", "input_audio":
+                             {"format": "wav", "data": base64.b64encode(server.wav).decode()}}
+            private = {"type": "reasoning", "id": "rs1", "summary": [], "encrypted_content": "opaque-router"}
+            assert [i for i in request["input"] if i.get("type") == "reasoning"] == (
+                [] if server.calls == server.first_round else [private])
         else:
             text, image, *tail = users[0]["content"]
             assert text == {"type": "input_text", "text": PROMPT}, text
@@ -184,14 +194,18 @@ class Responses(BaseHTTPRequestHandler):
             answer = json.dumps({"marker": "x" * (360 * 1024)})
             for start in range(0, len(answer), 8192):
                 yield {"type": "response.output_text.delta", "delta": answer[start:start + 8192]}
-        elif server.mode in ("read", "web_read") and not results:
-            assert server.calls == 1
+        elif server.mode in ("read", "web_read", "router_read") and not results:
+            if server.mode == "router_read":
+                assert server.calls == server.first_round
+                yield {"type": "response.output_item.done", "output_index": 0, "item": private}
+            else:
+                assert server.calls == 1
             yield {"type": "response.output_text.delta", "delta": "Reading the file."}
-            yield {"type": "response.output_item.added", "output_index": 0,
+            yield {"type": "response.output_item.added", "output_index": int(server.mode == "router_read"),
                    "item": {"type": "function_call", "call_id": "read-marker", "name": "read",
                             "arguments": json.dumps({"path": "marker.txt"})}}
         else:
-            if server.mode in ("read", "web_read"):
+            if server.mode in ("read", "web_read", "router_read"):
                 assert len(results) == 1 and results[0]["call_id"] == "read-marker"
                 assert server.marker in results[0]["output"]
                 answer = {"marker": server.marker}
@@ -612,6 +626,14 @@ def exercise(aw, root, server):
         frame = json.loads(proc.stdout.splitlines()[-1])
         assert frame["type"] == "error" and frame["data"]["code"] == "unavailable", frame
 
+    server.mode, server.first_round = "router_read", server.calls + 1
+    proc = run(profile="openrouter-responses", parts=[*video, *audio], prompt=None)
+    result = settled(proc, 0)
+    assert server.calls == server.first_round + 1 and len(result["attempts"]) == 2
+    assert result["structured_answer"] == {"status": "validated", "value": {"marker": server.marker}}
+    for secret in (b"opaque-router", base64.b64encode(server.wav), base64.b64encode(server.video)):
+        assert secret not in proc.stdout + proc.stderr
+
     if sys.platform != "linux":  # device run is Linux-only.
         return
 
@@ -671,4 +693,5 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
     print("Verified refresh conflict recovery, snapshot admission, ordered PNG, text and WebP across a workspace read, "
-          "Chat WAV, Gemini WebM, native Ollama PNG/JPEG, legacy PNG, five schema codecs, usage and pre-dispatch refusals.")
+          "Chat WAV, Gemini WebM, OpenRouter Responses WebM/WAV with private tool replay, native Ollama PNG/JPEG, "
+          "legacy PNG, five schema codecs, usage and pre-dispatch refusals.")

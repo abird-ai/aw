@@ -262,6 +262,120 @@ data: {trailer}
 
 #[cfg(feature = "prompt-media")]
 #[tokio::test]
+async fn openrouter_inline_media_uses_the_selected_codec_and_keeps_usage_gaps() -> aw::Result<()> {
+    use aw::{
+        catalog::{Cache, ModelInfo, ModelOrigin, RateUnit::*},
+        metering::{Gap, Meter},
+    };
+    use aw_agent_core::{Agent, AgentOptions, PromptMedia, PromptPart, TurnOptions};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let video = include_bytes!("../examples/sdk-client/fixtures/pixel.webm");
+    let url = format!("data:video/webm;base64,{}", STANDARD.encode(video));
+    // One silent PCM sample.
+    let wav = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==";
+    let options = TurnOptions {
+        parts: vec![
+            PromptPart::Media(PromptMedia::from_bytes(video.to_vec()).unwrap()),
+            PromptPart::Media(PromptMedia::from_bytes(STANDARD.decode(wav).unwrap()).unwrap()),
+        ],
+        ..Default::default()
+    };
+    let chat = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":7,"completion_tokens":2}});
+    for (kind, reply, key, clip) in [
+        (
+            config::ProviderKind::Openai,
+            (
+                200,
+                "text/event-stream",
+                format!("data: {chat}\n\ndata: [DONE]\n\n").into_bytes(),
+            ),
+            "messages",
+            json!({"type":"video_url","video_url":{"url":url}}),
+        ),
+        (
+            config::ProviderKind::OpenaiResponses,
+            compaction::answer("ok"),
+            "input",
+            json!({"type":"input_video","video_url":url}),
+        ),
+    ] {
+        let (base, request) = fixture(reply.0, reply.1, reply.2).await;
+        let mut profile = config::Profile::for_endpoint(kind, base);
+        assert!(profile.validate_model_options("writer", &options).is_err());
+        profile.dialect = Some(config::Dialect::Openrouter);
+        profile
+            .model_capabilities
+            .entry("no-video".into())
+            .or_default()
+            .video_input = Some(false);
+        assert!(profile
+            .validate_model_options("no-video", &options)
+            .is_err());
+
+        let dir = test_support::temp_dir("router-media");
+        let cache = Cache::at(&dir);
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let mut info = ModelInfo::configured("writer".into());
+        info.origin = ModelOrigin::ProviderDiscovery;
+        let select = |info| -> aw::Result<_> {
+            cache.store(&profile, vec![info], now)?;
+            Ok(options.clone().with_generation(cache.admit_request(
+                &profile,
+                "writer",
+                Default::default(),
+            )?))
+        };
+        info.facets.input_modalities = Some(vec!["text".into(), "video".into()]);
+        let blocked = select(info.clone())?;
+        assert!(matches!(
+            profile.validate_model_options("writer", &blocked),
+            Err(aw::Error::Unavailable(_))
+        ));
+        info.facets
+            .input_modalities
+            .as_mut()
+            .unwrap()
+            .push("audio".into());
+        let admitted = select(info)?;
+        std::fs::remove_dir_all(dir)?;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let http = HttpProvider::new(profile, Duration::from_secs(3))?
+            .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+        let mut agent =
+            Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+        let turn = agent
+            .prompt_with_options("", &admitted, pending(), |_| Ok(()))
+            .await?;
+        assert_eq!(turn.answer, "ok", "{:?}", turn.error);
+        let (_, body) = request.await.unwrap();
+        assert_eq!(
+            body[key].as_array().unwrap().last().unwrap()["content"],
+            json!([
+                clip, {"type":"input_audio","input_audio":{"format":"wav","data":wav}}
+            ])
+        );
+        let report = rx.try_recv().unwrap();
+        let public = serde_json::to_string(&(&turn, &report)).unwrap();
+        assert!(!public.contains(wav) && !public.contains(&url));
+        let usage = &report.observation.usage;
+        assert!(usage.sent_audio && usage.sent_video);
+        let quote = micro_quote("writer", &[InputToken, OutputToken]);
+        let price = quote.tariff.estimate(usage, None);
+        for unit in [VideoInputToken, AudioInputToken] {
+            assert!(price.gaps.contains(&Gap::MissingDetail(unit)));
+        }
+        assert!(!price.lines.contains_key(&InputToken));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "prompt-media")]
+#[tokio::test]
 async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     use aw::{
         catalog::RateUnit::*,
