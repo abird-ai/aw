@@ -669,6 +669,60 @@ async fn responses_preserve_split_usage_at_completion() -> aw::Result<()> {
 }
 
 #[tokio::test]
+async fn chat_audio_correction_cannot_erase_a_cache_split_overrun() -> aw::Result<()> {
+    use aw::{
+        catalog::RateUnit::*,
+        metering::{Gap, Outcome as Dispatch},
+    };
+    use serde_json::json;
+
+    let trailer = json!({"choices":[],"usage":{
+        "prompt_tokens":3,"completion_tokens":2,"total_tokens":5,
+        "prompt_tokens_details":{"audio_tokens":0}
+    }});
+    for (audio, expected) in [(3, Some(5)), (4, None)] {
+        let first = json!({
+            "choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_cache_hit_tokens":3,"prompt_cache_miss_tokens":0,
+                "prompt_tokens_details":{"audio_tokens":audio}}
+        });
+        let body = format!("data: {first}\n\ndata: {trailer}\n\ndata: [DONE]\n\n");
+        let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
+        let (mut agent, rx) = metered_echo_agent(config::ProviderKind::Openai, base)?;
+        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(turn.answer, "ok");
+        request.await.unwrap();
+
+        let mut report = rx.try_recv().unwrap();
+        assert_eq!(report.outcome, Dispatch::Terminal);
+        let usage = &report.observation.usage;
+        assert_eq!(usage.totals, turn.meta.unwrap().usage);
+        assert_eq!(usage.totals.input_tokens, Some(3));
+        assert_eq!(usage.totals.output_tokens, Some(2));
+        assert_eq!((usage.cache_read, usage.cache_misses), (Some(3), Some(0)));
+        assert_eq!(usage.audio_input, Some(0));
+
+        report.quote = Some(micro_quote(
+            "writer",
+            &[InputToken, OutputToken, CacheReadToken],
+        ));
+        let estimate = report.estimate();
+        assert_eq!(
+            estimate.estimated_micro_usd(),
+            expected,
+            "initial audio: {audio}"
+        );
+        assert_eq!(report.observation.invalid_usage, expected.is_none());
+        if expected.is_none() {
+            assert_eq!(estimate.gaps, [Gap::InconsistentCounters].into());
+            assert_eq!(estimate.subtotal_pico_usd, None);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> {
     use aw::{
         catalog::RateUnit::*,

@@ -253,13 +253,14 @@ Effort or a signature alone is not usage. Never infer a thought count.
 A count for one cache lifetime is not the total writes. Keep independent
 prices. Messages adds reads and writes to ordinary input. If a lifetime
 shows writes but the aggregate is missing, leave inclusive input unknown.
-A partial cache breakdown is not a hit count. Check cached-audio prices
-even without a generic cache rate. Do not sum overlapping subsets; only
-known uncached tokens are disjoint from reads. Gemini tool prompt
-details alone can show extra work. Compare OpenRouter executions, not
-requests, with searches after the last usage update. Co-reported detail
-overruns survive later corrections. Ollama route observations include
-nonterminal frames.
+A partial cache breakdown is not a hit count. Hits plus misses bound
+media input tokens but never supply a missing prompt count. Check
+cached-audio prices even without a generic cache rate. Do not sum
+overlapping subsets; only known uncached tokens are disjoint from reads.
+Gemini tool prompt details alone can show extra work. Compare
+OpenRouter executions, not requests, with searches after the last
+usage update. Co-reported detail overruns survive later corrections.
+Ollama route observations include nonterminal frames.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

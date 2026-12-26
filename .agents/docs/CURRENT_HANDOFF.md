@@ -172,11 +172,12 @@
   OpenRouter compares final executions and searches.
   Unpriced hosted work blocks a total, not reported credits. A
   conflicting credit report blocks comparison, not the estimate.
-  Cache details or fewer misses than prompt tokens can reveal a missing
-  read count. Later updates cannot erase a conflicting Ollama route
-  or impossible breakdown, including Messages cache reads plus writes
-  overflowing before ordinary input arrives. Keep answers and independent
-  charges.
+  Cache details or fewer misses than prompt tokens can reveal a
+  missing read count. Hits plus misses bound media tokens without
+  supplying a prompt count. Later updates cannot erase a conflicting
+  Ollama route or impossible breakdown, including Messages cache reads
+  plus writes overflowing before ordinary input arrives. Keep answers
+  and independent charges.
 - **Separate approvals.** Production journals, settlement across restarts
   and live trials remain gated. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
   get the owner's task, provider and spend authorization first.

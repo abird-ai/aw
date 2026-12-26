@@ -697,6 +697,20 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `38caeb8c`, Chat co-reported 3 cache hits, 0 misses and
+  4 audio tokens without a prompt count. A correction to 0 audio and
+  3/2 totals restored a false 5 µUSD estimate. Keep the answer and
+  corrected counts, but report `InconsistentCounters` and no subtotal.
+  Three audio tokens can overlap the same reads; that control prices at
+  5 µUSD after correction. At unconfirmed delivery, 8 combined audio,
+  image and video tokens fit 5 hits plus 3 misses, not 5 plus 2.
+  Never price a missing prompt from the split.
+  Provider media library 162/162; `cargo test -p aw-cli --test
+  http_providers` 56/56, stateless 46/46; tool loop 16/16, provider
+  retry 6/6. Fmt, scoped strict Clippy, feature checks, full CLI,
+  five schema codecs, attachment and structured recovery, both Chrome
+  workflows and PTY 16/16 passed. Two existing minimal warnings.
+
 - [x] Gemini on `0e570a2d`: with nonempty thought text, 7 prompt
   tokens and 2 candidate tokens but no thought count, a plain card
   gave a false 9 µUSD total. A reasoning rate left only 7 µUSD priced;

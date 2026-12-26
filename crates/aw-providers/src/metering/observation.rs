@@ -266,9 +266,15 @@ impl Breakdown {
         let write_limit = self
             .cache_misses
             .unwrap_or_else(|| bound.saturating_sub(reads.unwrap_or(0)));
+        // An exhaustive cache split also bounds media, even without a
+        // prompt count. It never supplies a quantity for pricing.
+        let media_bound = match (self.cache_read, self.cache_misses) {
+            (Some(hits), Some(misses)) => hits.checked_add(misses),
+            _ => Some(bound),
+        };
         let exact = input.is_some() || (total.is_some() && output.is_some());
         invalid_parts(output, &details, false)
-            || prompt.invalid_prompt(bound, self.cache_read, &cache)
+            || media_bound.is_none_or(|n| prompt.invalid_prompt(n, self.cache_read, &cache))
             || self.cache_write.is_some_and(|n| n > write_limit)
             || invalid_parts(
                 Some(self.cache_write.unwrap_or(write_limit)),

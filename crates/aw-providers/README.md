@@ -423,7 +423,10 @@ user's settings elsewhere.
   reconcile the latest counts when delivering the attempt, even after
   stream loss. A total bounds the missing prompt or output count after
   subtracting disjoint work, but never supplies it. A complete hit/miss
-  split must also agree with an exact remainder.
+  split must agree with an exact remainder. Even when both prompt
+  and overall counts are missing, hits plus misses bound the combined
+  audio, image and video input tokens. They do not supply a billable
+  prompt count.
   A Gemini `totalTokenCount` can precede the final candidate, thought
   or tool count. After stream loss, check bounds and complete splits;
   omitted thoughts or tool work need not be zero. Even unpriced

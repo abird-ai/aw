@@ -792,6 +792,35 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
         );
         assert_eq!(split.invalid_usage, invalid);
         assert_eq!(split.usage.totals.input_tokens, None);
+        if !invalid {
+            let card = micro_quote(&[InputToken, OutputToken, CacheReadToken]);
+            let partial = card.tariff.estimate(&split.usage, None);
+            assert_eq!(partial.gaps, [Gap::MissingInput].into());
+            assert!(!partial.lines.contains_key(&InputToken));
+        }
+    }
+
+    // Only the complete partition bounds modalities. Include overlaps
+    // with reads; never price a prompt from hits and misses alone.
+    let mut partial = Observation::default();
+    partial.openai(
+        &json!({"usage":{"prompt_cache_hit_tokens":5,
+            "prompt_tokens_details":{"audio_tokens":5,"image_tokens":1,"video_tokens":2}}}),
+        "",
+        false,
+    );
+    assert!(!partial.invalid_usage);
+    for (misses, invalid) in [(2, true), (3, false)] {
+        let mut split = partial.clone();
+        split.openai(
+            &json!({"usage":{"prompt_cache_miss_tokens":misses}}),
+            "",
+            false,
+        );
+        assert!(!split.invalid_usage);
+        split.check_totals(Outcome::Unconfirmed);
+        assert_eq!(split.invalid_usage, invalid);
+        assert_eq!(split.usage.totals.input_tokens, None);
     }
 }
 
