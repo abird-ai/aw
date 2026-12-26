@@ -228,6 +228,8 @@ Gemini temperature remains independent with an SDK-supplied default-on
 or mandatory reasoning observation. Native refresh need not report it.
 With thinking denied and default-on selected, Flash-Lite needs explicit
 zero or instant. Test both omission and reset, not just the resolved flag.
+Pin the whole card for the meter's connection, not the cache handle's
+name. Removing an override cannot reprice an existing pin.
 Prompt-band selection ignores conflicts and unknown UTC conditions
 below a definite higher match. A possible tie still needs resolution.
 At a tie compare the same units and exact picoUSD, not display strings.

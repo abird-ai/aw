@@ -758,6 +758,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Gave two meters each other's connection-scoped cache on
+  one endpoint. Pinned both before removing the named override.
+  At 1,000 each of ordinary input, output and reads, the shared
+  card priced 21,650 µUSD. The named card lacked a read rate:
+  18,000 µUSD subtotal, no total. No production change.
+  `aw model price estimate --output-json` 8/8 offline including
+  zero reads, explicit endpoint scope, removal and another endpoint.
+  `cargo test -p aw-providers --features prompt-media --lib` 164/164,
+  `cargo test -p aw-cli --test http_providers` 58/58, fmt, strict
+  provider Clippy, CLI build and five schema codecs passed.
+
 - [x] On `02fef470`, omitting `content_block_stop` left the meter
   at 7/1 despite a Messages refusal reporting two output tokens.
   A text block also lost a downward correction from 9 to 7. Retain

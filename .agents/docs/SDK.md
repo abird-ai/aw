@@ -1755,7 +1755,11 @@ for attempt in reports.try_iter() {
 ```
 
 - Omit `with_rates` to observe without a quote. Each call pins one model's
-  card before admission. It verifies local metadata and fails if unavailable.
+  card before admission. The name passed to `Meter::new` selects the
+  connection override, even if the supplied cache names a different
+  connection. A named card replaces the whole shared card. Missing
+  rates stay unknown. Pinning verifies local metadata and fails if
+  the card is unavailable.
   Dispatch checks the destination and actual credential against the pin;
   a mismatch leaves the attempt unquoted. No network or file lookup for
   pricing during dispatch. Refresh explicitly for **future** attempts.

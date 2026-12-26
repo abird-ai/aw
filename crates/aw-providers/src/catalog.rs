@@ -1383,6 +1383,7 @@ mod tests {
 
     #[test]
     fn local_prices_are_precise_private_locked_and_destination_scoped() {
+        use crate::metering::{Breakdown, Gap, Meter};
         let root = temp_dir("prices");
         let cache = Cache::at(&root);
         let p = crate::config::builtins().remove("ollama").unwrap();
@@ -1415,7 +1416,41 @@ mod tests {
         assert_eq!(lab.price(&p, "alpha").unwrap(), Some(discount));
         assert_eq!(home.price(&p, "alpha").unwrap(), Some(price.clone()));
         assert_eq!(cache.price(&p, "alpha").unwrap(), Some(price.clone()));
+
+        // Pin by meter name, not by the supplied cache's name.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let meters = [("lab", &home), ("home", &lab)].map(|(name, cache)| {
+            let tx = tx.clone();
+            Meter::new(name, move |attempt| tx.send(attempt).unwrap())
+                .unwrap()
+                .with_rates(cache, &p, "alpha")
+                .unwrap()
+        });
         lab.remove_price(&p, "alpha").unwrap();
+        let usage = Breakdown::from_disjoint_tokens(1000, 1000, 1000, 0, 0, 0).unwrap();
+        let [lab_report, home_report] = meters.map(|meter| {
+            let mut pending = meter.begin(&p, "alpha", None, None);
+            pending.observation().usage.cache_read = usage.cache_read;
+            pending.terminal(&usage.totals);
+            drop(pending);
+            rx.try_recv().unwrap()
+        });
+        assert_eq!(lab_report.connection, "lab");
+        let partial = lab_report.estimate();
+        assert_eq!(partial.subtotal_pico_usd, Some(18_000_000_000));
+        assert_eq!(
+            partial.gaps,
+            [Gap::MissingRate(RateUnit::CacheReadToken)].into()
+        );
+        assert_eq!(partial.total_pico_usd(), None);
+        assert_eq!(
+            lab_report.quote.unwrap().origin,
+            PriceOrigin::ConnectionOverride
+        );
+        assert_eq!(home_report.connection, "home");
+        assert_eq!(home_report.estimate().estimated_micro_usd(), Some(21_650));
+        assert_eq!(home_report.quote.unwrap().origin, PriceOrigin::UserOverride);
+
         assert_eq!(lab.price(&p, "alpha").unwrap(), Some(price.clone()));
         assert_eq!(price.estimate_micro_usd(1000, 1000), Some(21_250));
         assert_eq!(

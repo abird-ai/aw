@@ -147,6 +147,8 @@
   and admitted model denials apply even when no switch goes on the wire.
   Flash-Lite's inferred off cannot override a selected default-on observation.
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
+  The meter's name selects the rate card, not a name on the cache.
+  Missing rates on a named card stay unknown even with shared prices.
   At the winning prompt threshold compare exact picoUSD rates for
   the same units, not decimal spellings or rounded display amounts.
   A missing time cannot change a band excluded by prompt size or
