@@ -1,6 +1,6 @@
 # TODO — Read-only Agent views and composable Files/Git
 
-Status: active — Workspace views first, then DL-200. Wider harness paused.
+Status: local reads and handoffs qualified within the limits below. See the [plan queue](../TODO.md) for current work.
 Provenance: 5a8e90ae5000fdf5edeaea3fb90be21fec086de6
 Accepted checkpoint: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 
@@ -10,7 +10,7 @@ Current full handoff: [10 December takeover and continuation order](../../docs/A
 ## Current Workspace scope — handoff §10.2
 
 235/240 original entries checked. Selected Workspace reads and handoff
-failure checks qualified; continue with DL-200 per handoff §10.2.2.
+failure checks qualified. DL-200 tracks its own execution and recovery scope.
 [Distinct member](REMOTE-DEVICE-TRUST.md#21-distinct-member-withdrawal)
 passed with the two-AwNode CLI, Store fixture and Chrome. Strict Store
 integration Clippy, scoped format, Node syntax and diff checks passed.
@@ -18,6 +18,23 @@ integration Clippy, scoped format, Node syntax and diff checks passed.
 - §10.2.1 [Remote reads §20](REMOTE-DEVICE-TRUST.md#20-offline-stale-snapshot-and-known-expiry--scoped-continuation): offline, stale, expiry and exact refresh passed on the real browser and native clients. No automatic Local fallback.
 - §10.2.2: same-owner Chrome partition/crash and Linux post-Ready partition results below. See [native custody](NATIVE-PTY-CUSTODY.md) and [delegated read authority](DELEGATED-BROWSER-AUTHORITY.md). Neither a view grant nor an ACK authorizes terminal execution.
 - Remaining: other handoff failure timings, separate remote/Actor PTY authority and durable execution recovery. Windows filesystem execution, macOS/Windows PTY and separately owned visual acceptance need their respective hosts/owner. No grant broadening or process replay.
+
+### Handoff checks · 2026-12-27
+
+- Linux `tests/native_live_migration.py`: parser, vim (Neovim), less,
+  source-crash and partition passed with explicit Bash. Wait for Files,
+  the actual shell prompt and pager body; assert the exact adopted marker
+  and rotation of the final attachment ticket on F12.
+- `tests/native_migration_protocol.py`: 26 cases passed. The additional
+  `--no-release-timeout` case waited the full 60 seconds. Inspection retained
+  PREPARED and unproved release, rival adoption failed, no receiver became
+  active and the original shell still accepted input.
+- `examples/sdk-client/test_remote_workspace.py --terminal-crash` with
+  Chrome/Xvfb: two separate renderer deaths passed. Previously, switching
+  to Conversation could stop heartbeats before the crash. Crash the active
+  File after another successful heartbeat: the delayed release returned
+  409, original File and draft survived. Crash the next renderer holding
+  input: same PTY and PID after explicit claim, no queued input replay.
 
 ## Owner-priority checkpoint — 2026-12-10
 

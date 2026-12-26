@@ -721,11 +721,13 @@ def terminal_partition(root, aw, chrome, *, crash=False):
                 with rendered_browser(root, env, chrome, "about:blank", "local", marker) as receiver:
                     receiver("crash_receive", link)
                     source("crash_release_pending")
-                    receiver("crash_renderer")
+                    receiver("crash_renderer", "file")
+                    source("crash_refused")
+                    # Exercise input loss separately, without hiding the receiving File before its crash.
+                    receiver("crash_renderer", "terminal")
                     terminal, = owner.api("workspace/action", {"op": "terminals"})
                     owner.api("workspace/action", {"op": "terminal_claim", "terminal_id": terminal["id"],
                                                     "client_id": "fixture_other_window"}, status=409)
-                    source("crash_refused")
                     shell_pid = receiver("crash_reload")
                     after, = owner.api("workspace/action", {"op": "terminals"})
                     assert after["id"] == terminal["id"]

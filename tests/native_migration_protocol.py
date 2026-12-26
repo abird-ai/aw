@@ -3,6 +3,7 @@
 Happy-path Workspace/ChildGuard proof is native_live_migration.py. This harness
 controls the sender to test malformed frames, identities, signed receipts and
 both process-loss boundaries without adding production fault switches.
+Use --no-release-timeout to run only the real 60-second release deadline.
 """
 import array
 import hashlib
@@ -20,7 +21,12 @@ import subprocess
 import tempfile
 import time
 
+timeout_only = sys.argv[1:] == ['--no-release-timeout']
+if len(sys.argv) > 1 and not timeout_only and sys.argv[1] != '--source-fixture':
+    raise SystemExit('usage: native_migration_protocol.py [--no-release-timeout]')
 binary = os.environ.get('AW_TEST_BINARY', str(pathlib.Path(__file__).resolve().parents[1] / 'target/debug/aw'))
+bash = os.environ.get('AW_BASH') or shutil.which('bash')
+assert bash and os.path.isabs(bash) and os.access(bash, os.X_OK), 'set AW_BASH to an absolute Bash executable'
 root = pathlib.Path(tempfile.mkdtemp(prefix='amp-'))
 root.chmod(0o700)
 env = {**os.environ, 'TMPDIR': str(root)}
@@ -49,9 +55,9 @@ class Fixture:
         self.mode = mode
         self.path = root / ('aw-pty-' + secrets.token_hex(8)); self.path.mkdir(mode=0o700)
         self.master, slave = pty.openpty()
-        self.shell = subprocess.Popen([shutil.which('bash'), '--noprofile', '--norc', '-c',
+        self.shell = subprocess.Popen([bash, '--noprofile', '--norc', '-c',
             "printf READY; IFS= read -r word; printf 'ACCEPTED:%s\\n' \"$word\"; IFS= read -r finish"],
-            stdin=slave, stdout=slave, stderr=slave, cwd=self.path, start_new_session=True)
+            stdin=slave, stdout=slave, stderr=slave, cwd=self.path, env={}, start_new_session=True)
         os.close(slave)
         self.pidfd = os.pidfd_open(self.shell.pid)
         self.listener = socket.socket(socket.AF_UNIX); self.listener.bind(str(self.path / 'control'))
@@ -118,6 +124,26 @@ class Fixture:
         write_private(self.path / 'released-next', data)
         os.replace(self.path / 'released-next', self.path / 'released')
         return data
+
+    def check_release_timeout(self, started):
+        _, error = self.broker.communicate(timeout=75)
+        elapsed = time.monotonic() - started
+        assert self.broker.returncode > 0 and elapsed >= 60, (elapsed, error)
+        assert b'release unproved; inert escrow closed' in error, error
+
+        # Even after the broker exits, the same endpoint cannot be adopted again.
+        rival = subprocess.run(self.broker.args, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+        assert rival.returncode > 0 and b'migration transaction already occupied' in rival.stderr, rival.stderr
+        assert (self.path / 'transaction').read_bytes() == encode(self.tx)
+        for name in ('prepared', 'failed'):
+            assert json.loads((self.path / name).read_bytes()) == self.ready, name
+        check = subprocess.run([binary, 'workspace', 'persistent', 'inspect', str(self.path)], env=env,
+                               capture_output=True, text=True, check=True, timeout=8)
+        assert check.stdout.strip() == (
+            f"{self.tx['terminal']} epoch={self.tx['epoch']} shell_pid={self.shell.pid} "
+            'PREPARED; source release unproved; activation forbidden'), check.stdout
+        for name in ('released', 'socket', 'invite'):
+            assert not (self.path / name).exists(), name
 
     def original_usable(self):
         assert not (self.path / 'active').exists(), 'unreleased recipient activated'
@@ -191,9 +217,10 @@ modes = ['wrong-protocol', 'wrong-root', 'wrong-owner', 'wrong-site', 'wrong-ter
          'no-release', 'bad-signature', 'stale-release', 'lost-ready', 'receiver-crash-pre', 'lost-ack', 'duplicate-release', 'receiver-crash-post']
 try:
     print('PROTOCOL_FIXTURE', root, flush=True)
-    for mode in modes:
+    for mode in (['no-release'] if timeout_only else modes):
         fixture = Fixture(mode)
         try:
+            started = time.monotonic()  # Before Ready: the broker starts its deadline on send.
             fixture.prepare()
             if mode in ('bad-signature', 'stale-release'): fixture.release()
             if mode in ('lost-ack', 'duplicate-release', 'receiver-crash-post'):
@@ -226,15 +253,17 @@ try:
                     stopped = subprocess.run([binary, 'workspace', 'persistent', 'stop', str(fixture.path / 'invite')], env=env,
                                              capture_output=True, timeout=8, check=True)
             else:
-                if mode == 'receiver-crash-pre': fixture.broker.kill(); fixture.broker.wait(timeout=4)
+                if timeout_only: fixture.check_release_timeout(started)
+                elif mode == 'receiver-crash-pre': fixture.broker.kill(); fixture.broker.wait(timeout=4)
                 elif mode.startswith('wrong-') or mode in ('stale-epoch', 'large-frame', 'truncated-frame'):
                     fixture.broker.wait(timeout=7)
                     assert fixture.broker.returncode != 0
                 else: time.sleep(.25)
                 fixture.original_usable()
-            print('PROTOCOL_PASS', mode, flush=True)
+            print('PROTOCOL_PASS', 'no-release-timeout' if timeout_only else mode, flush=True)
         finally: fixture.close()
-    for phase in ('intent', 'escrow', 'prepared', 'released'): source_loss(phase)
+    if not timeout_only:
+        for phase in ('intent', 'escrow', 'prepared', 'released'): source_loss(phase)
     passed = True
 finally:
     if passed: shutil.rmtree(root)

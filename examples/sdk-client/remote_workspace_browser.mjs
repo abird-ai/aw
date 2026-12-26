@@ -298,6 +298,14 @@ async function finishPartitionTerminal(label) {
   return pid;
 }
 let disconnectedAt, rendererCrashed = false;
+async function replaceRenderer() {
+  loaded = false;
+  await call("Page.reload");
+  await until(() => loaded, "replacement renderer load");
+  await codeReview();
+  assert.equal(await evaluate(() => location.hash), "");
+  assert(!(await requests()).some(r => r.path.startsWith("/api/dock/")), "replacement must not replay the invitation");
+}
 const composer = 'form[aria-label="Conversation"]';
 async function compose(value, action) {
   await until(() => evaluate((form, text) => {
@@ -759,8 +767,19 @@ const phases = {
   async crash_release_pending() {
     await until(() => evaluate(() => !!window.fixtureResumeRelease), "source saw post-confirmation ACK");
   },
-  async crash_renderer() {
-    await startPartitionTerminal(); await holdQueuedInput();
+  async crash_renderer(target) {
+    if (target === "file") {
+      // Switching to Conversation would itself stop the receipt loop.
+      const beats = () => evaluate(() => window.fixtureHeartbeats);
+      const before = await beats();
+      await until(async () => await beats() > before, "another successful heartbeat with File active");
+      assert(await visible(".surface.code-surface:not([hidden]) .cm-editor", marker));
+    } else {
+      assert.equal(target, "terminal");
+      await replaceRenderer();
+      await startPartitionTerminal(); await holdQueuedInput();
+    }
+    rendererCrashed = false;
     await call("Inspector.enable");
     // Page.crash need not return. Require Chrome's positive crash event.
     socket.send(JSON.stringify({ id: ++id, method: "Page.crash" }));
@@ -776,13 +795,9 @@ const phases = {
     await waitText(marker); await checkDraft();
   },
   async crash_reload() {
-    loaded = false;
-    await call("Page.reload");
-    await until(() => loaded, "replacement renderer load");
-    await codeReview();
+    await replaceRenderer();
     await until(() => visible(terminalPane + ".terminal-screen.viewer", "PARTITIONBEFORE:" + pid), "replacement views original shell");
     assert.equal(await evaluate(() => document.querySelector(".review-terminal-pane select").value), terminalId);
-    assert.equal(await evaluate(() => location.hash), "");
     await until(() => Date.now() >= disconnectedAt + 16500, "past dead renderer lease TTL", 20000);
     const trace = await requests();
     assert(!trace.some(r => ["terminal_start", "terminal_claim", "terminal_input"].includes(r.body?.op)));
@@ -1110,10 +1125,16 @@ try {
   await call("Page.addScriptToEvaluateOnNewDocument", { source: "(" + (() => {
     const fetchReal = window.fetch;
     window.fixtureRequests = [];
+    window.fixtureHeartbeats = 0;
     window.fetch = async (path, options) => {
       const url = new URL(path, location.href);
       if (url.pathname.startsWith("/api/dock/")) {
         window.fixtureRequests.push({ path: url.pathname }); // never record proofs
+        if (url.pathname === "/api/dock/heartbeat") {
+          const reply = await fetchReal(path, options);
+          if (reply.ok) window.fixtureHeartbeats++;
+          return reply;
+        }
         if (url.pathname === "/api/dock/release" && window.fixtureHoldRelease) {
           window.fixtureHoldRelease = false;
           window.fixtureDockStatus = async () => (await fetchReal("/api/dock/status", options)).json();

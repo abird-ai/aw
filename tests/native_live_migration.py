@@ -28,7 +28,8 @@ root = pathlib.Path(tempfile.mkdtemp(prefix='awm-'))
 work = root / 'work'; work.mkdir()
 tmp = root / 'tmp'; tmp.mkdir(mode=0o700)
 binary = os.environ.get('AW_TEST_BINARY', str(pathlib.Path(__file__).resolve().parents[1] / 'target/debug/aw'))
-bash = shutil.which('bash')
+bash = os.environ.get('AW_BASH') or shutil.which('bash')
+assert bash and os.path.isabs(bash) and os.access(bash, os.X_OK), 'set AW_BASH to an absolute Bash executable'
 env = {**os.environ, 'HOME': str(root), 'XDG_CONFIG_HOME': str(root),
        'XDG_DATA_HOME': str(root), 'XDG_STATE_HOME': str(root),
        'XDG_CACHE_HOME': str(root), 'TMPDIR': str(tmp), 'AW_BASH': bash,
@@ -37,7 +38,10 @@ env = {**os.environ, 'HOME': str(root), 'XDG_CONFIG_HOME': str(root),
 for key in ('TMUX', 'TMUX_PANE', 'KITTY_WINDOW_ID', 'WEZTERM_PANE', 'GHOSTTY_RESOURCES_DIR', 'FOOT_CLIENT_PID'):
     env.pop(key, None)
 config = root / 'config.toml'
-config.write_text('default_profile="fixture"\n[profiles.fixture]\nkind="openai"\nbase_url="http://127.0.0.1:9/v1"\nmodel="fixture"\napi_key_env="AW_TEST_FAKE_KEY"\nallow_insecure_http=true\n')
+config.write_text('default_profile="fixture"\n'
+                  f'[ui]\nterminal_shell={json.dumps(bash)}\n'
+                  '[profiles.fixture]\nkind="openai"\nbase_url="http://127.0.0.1:9/v1"\nmodel="fixture"\napi_key_env="AW_TEST_FAKE_KEY"\nallow_insecure_http=true\n')
+(root / '.bashrc').write_text("PS1='AW_PTY_READY> '\n")
 (work / 'app.py').write_text(r'''
 import os, pathlib, select, sys, termios, time, tty
 original = termios.tcgetattr(0)
@@ -111,7 +115,7 @@ def type_command(view, command):
 
 def palette(view, command):
     os.write(view[1], b'\x1bOP'); drain(view, .22)
-    os.write(view[1], command.encode() + b'\r'); drain(view, .25)
+    os.write(view[1], b'>' + command.encode() + b'\r'); drain(view, .25)
 
 def detach(view):
     os.write(view[1], b'\x1b[24~')
@@ -140,13 +144,16 @@ try:
     source = start(['--ui-mode', 'workspace', '--provider-profile', 'fixture',
                     '--config-file', str(config), '--state-dir', str(root/'state'),
                     '--workspace-directory', str(work), '--tools-mode', 'off'])
-    until(lambda: b'Sessions' in source[3], source)
+    # Wait for the initial Files read, not just the first frame.
+    until(lambda: b'fixture.txt' in source[3], source)
     palette(source, 'terminal-start')
-    until(lambda: b'shell ready.' in source[3], source)
+    until(lambda: b'AW_PTY_READY' in source[3], source)
     application = 'python3 app.py' if parser_mode else ('vim -Nu NONE -i NONE -n fixture.txt' if mode == 'vim' else 'less -R fixture.txt')
     type_command(source, 'echo $$ > shell.pid; ' + application)
     if parser_mode: until(lambda: (work / 'app.ready').exists(), source)
-    else: until(lambda: b'APPLICATION_MARKER' in source[3], source)
+    # A differential repaint can reuse individual prompt cells in row one.
+    # Wait for a body line; verify the exact marker in the adopted snapshot.
+    else: until(lambda: b'Unicode' in source[3], source)
     shell_pid = int((work / 'shell.pid').read_text())
     time.sleep(.1); drain(source)
     palette(source, 'terminal-promote')
@@ -232,11 +239,12 @@ try:
         while json.loads(reader.readline())['op'] != 'detached': pass
     finally: reader.close(); stream.close()
     until(lambda: invitation()['ticket'] != code['ticket'])
+    attached_ticket = invitation()['ticket']
     attached = start(['workspace', 'attach', str(endpoint / 'invite')])
     until(lambda: b'F12' in attached[3] and b'detach' in attached[3], attached)
     if parser_mode: (work / 'finish').touch()
     else: os.write(attached[1], b':q!\r' if mode == 'vim' else b'q')
-    drain(attached, .5)
+    until(lambda: b'AW_PTY_READY' in attached[3], attached)
     type_command(attached, 'echo $$ > after.pid; echo MARK >> once')
     until(lambda: (work / 'after.pid').exists(), attached)
     assert int((work / 'after.pid').read_text()) == shell_pid
@@ -246,7 +254,7 @@ try:
     until(lambda: (work / 'control').exists(), attached)
     assert not (work / 'interrupted').exists()
     detach(attached)
-    until(lambda: invitation()['ticket'] != code['ticket'])
+    until(lambda: invitation()['ticket'] != attached_ticket)
     assert (work / 'once').read_text() == 'MARK\n', 'input replayed'
     inspected = subprocess.run([binary, 'workspace', 'persistent', 'inspect', str(endpoint)], env=env,
                                 capture_output=True, text=True, check=True)
