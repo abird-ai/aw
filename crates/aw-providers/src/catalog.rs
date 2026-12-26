@@ -992,14 +992,18 @@ impl Cache {
         }))
     }
 
-    fn project(&self, profile: &Profile, only: Option<&str>) -> Result<View> {
-        let snapshot = self.load(profile)?;
+    fn project(
+        &self,
+        profile: &Profile,
+        snapshot: Option<CatalogSnapshot>,
+        only: Option<&str>,
+    ) -> Result<View> {
         let prices = self.effective_prices(profile)?;
         View::merge(profile, snapshot, &prices, now()?, only)
     }
 
     pub fn view(&self, profile: &Profile) -> Result<View> {
-        self.project(profile, None)
+        self.project(profile, self.load(profile)?, None)
     }
     /// Offline only. Freshness pertains to this observation, not a bundled
     /// reference, a local override or some other model in the same listing.
@@ -1008,7 +1012,7 @@ impl Cache {
         if !profile.model_allowed(id) {
             return Ok(None);
         }
-        let view = self.project(profile, Some(id))?;
+        let view = self.project(profile, self.load(profile)?, Some(id))?;
         Ok(view.models.into_iter().next().map(|model| {
             let fetched_at = view
                 .fetched_at
@@ -1027,15 +1031,17 @@ impl Cache {
         let models = crate::discovery::fetch_catalog_raw(profile, &secret).await?;
         self.store_with_selected_key(profile, models, now()?, &secret)
     }
+    /// Save validated observations before applying local settings and prices.
+    /// A listing error does not roll back the new snapshot.
     pub async fn refresh(&self, profile: &Profile) -> Result<View> {
         let saved = self.refresh_snapshot(profile).await?;
-        View::merge(
-            profile,
-            Some(saved),
-            &self.effective_prices(profile)?,
-            now()?,
-            None,
-        )
+        self.project(profile, Some(saved), None)
+            .map_err(|error| match error {
+                Error::Config(reason) => Error::Config(format!(
+                    "model catalog saved; cannot build local listing: {reason}"
+                )),
+                other => other,
+            })
     }
     /// Explicit connection check: no stale, configured or bundled substitutes.
     pub async fn refresh_models(&self, profile: &Profile) -> Result<Vec<String>> {

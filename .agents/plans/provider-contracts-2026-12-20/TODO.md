@@ -702,6 +702,24 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Typed contracts and discovery
 
+- [x] On `20929af3`, `aw model refresh` saved a lower Gemini
+  Pro output limit (1,024 → 512), then returned the same budget
+  error as offline `model list` because Flash-Lite rejected 128.
+  Keep the observation. Label configuration errors building the
+  list after publication with `model catalog saved`. Malformed
+  discovery still preserves the previous snapshot. No change to
+  publication order, eligibility, credentials or error kinds.
+  Minimal and full CLI 7/7 each: bad metadata, refresh, refreshing
+  and offline list, scope/key isolation and exact lookup. Five GETs
+  per build, no inference. `cargo test -p aw-providers --features
+  prompt-media --lib` 164/164, `cargo test -p aw-cli --test
+  http_providers` 58/58, stateless 47/47, tool loop 16/16,
+  retry 6/6, fmt, strict scoped Clippy, feature checks, attachment
+  and structured recovery, both Chrome workflows and PTY 16/16
+  passed. Two existing minimal warnings. Repeated
+  `test_responses_input.py` (five codecs) after moving refresh past
+  manual Flash-Lite selection; 12/12 keyless price checks passed.
+
 - [x] On `f4374b83`, a Gemini Pro budget of 128 blocked text and
   JSON `aw model price show` for unlisted Flash-Lite. The same
   endpoint override already gave 3,500 µUSD for 1,000 input and

@@ -902,6 +902,11 @@ aw model price remove gemini-3.8-flash --provider-profile gemini
   capabilities under ceilings), `policy_sources`, `pricing`, `fetched_at` and
   `fresh` (null without a discovery observation). Model cache v2 uses
   a separate file. Refresh explicitly; old prices keep their scope.
+- Refresh saves validated provider observations **before** applying
+  local settings to the list. If a configuration error says
+  `model catalog saved`, the list failed but the new limits are
+  available. Use `aw model show MODEL` to inspect one compatible
+  model offline. Invalid discovery data does not replace the cache.
 - `model endpoints` is an independent public lookup, not part of refresh.
   It accepts one OpenRouter author/model, sends no inference key, and
   neither caches nor selects the advertised serving variants.

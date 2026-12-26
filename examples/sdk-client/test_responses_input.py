@@ -346,10 +346,13 @@ def exercise(aw, root, server):
     refusal = {"code": "unavailable", "needs_inspection": False}
     assert json.loads(proc.stdout)["data"] == refusal, proc
 
+    def model_command(*args):
+        return subprocess.run([aw, "model", *args], cwd=root, env={**env, "AW_FIXTURE_KEY": "loopback-only"},
+                              capture_output=True, timeout=20)
+
     def refresh(*models, profile="work"):
         server.models = models
-        return subprocess.run([aw, "model", "refresh", "--config-file", config, "--provider-profile", profile],
-                              cwd=root, env={**env, "AW_FIXTURE_KEY": "loopback-only"}, capture_output=True, timeout=20)
+        return model_command("refresh", "--config-file", config, "--provider-profile", profile)
 
     refresh(model, model, {**model, "id": "no-tools", "supported_parameters": []}).check_returncode()
     # A malformed parent must not turn the saved tool refusal into an allowance.
@@ -467,6 +470,7 @@ def exercise(aw, root, server):
     server.pages[second] = {"models": [{**narrower, "supportedGenerationMethods": "embedContent"}]}
     methods = refresh(profile="gemini")
     assert cursor.returncode != 0 and methods.returncode != 0, (cursor.returncode, methods.returncode)
+    assert b"catalog saved" not in cursor.stderr
     # Filtering out embedding models must not hide a conflicting row on either page.
     denied = {**narrower, "supportedGenerationMethods": ["embedContent"]}
     for a, b in [(narrower, denied), (denied, narrower)]:
@@ -503,13 +507,12 @@ def exercise(aw, root, server):
     before = server.catalog_reads
 
     # A price for unlisted Flash-Lite doesn't require Pro's budget to work on it.
-    config.write_text('[profiles.pro]\nkind = "gemini"\nmodel = "gemini-2.5-pro"\n'
+    pro = "gemini-2.5-pro"
+    config.write_text(f'[profiles.pro]\nkind = "gemini"\nmodel = "{pro}"\n'
                       f'base_url = "http://127.0.0.1:{server.server_port}/v1beta"\n'
                       'options = { type = "gemini", thinking_budget = 128 }\n')
-    price_args = [lite, "--provider-profile", "pro", "--config-file", config, "--output-json"]
-
-    def model_command(*args):
-        return subprocess.run([aw, "model", *args], cwd=root, env=env, capture_output=True, timeout=20)
+    pro_args = ["--provider-profile", "pro", "--config-file", config, "--output-json"]
+    price_args = [lite, *pro_args]
 
     saved = model_command("price", "set", *price_args, "--model-input-usd-per-mtok", "0.5",
                           "--model-output-usd-per-mtok", "3")
@@ -541,6 +544,21 @@ def exercise(aw, root, server):
     result = settled(manual_request(lite, options={"type": "gemini", "thinking_budget": 512}), 0)
     assert server.catalog_reads == before and server.calls == 8 and result["answer"] == "Received."
     assert server.generation["thinkingConfig"] == {"thinkingBudget": 512}, server.generation
+
+    # Discovery succeeds before the local budget prevents listing Flash-Lite.
+    with config.open("a") as connection:
+        connection.write('api_key_env = "AW_FIXTURE_KEY"\n')
+    server.pages = {first: {"models": [
+        {"name": f"models/{pro}", "outputTokenLimit": 512}, {"name": f"models/{lite}"}
+    ]}}
+    updated = refresh(profile="pro")
+    assert updated.returncode == 2 and b"unsupported thinking budget" in updated.stderr, updated
+    assert b"catalog saved" in updated.stderr, updated
+    offline = model_command("list", *pro_args)
+    assert offline.returncode == 2 and b"catalog saved" not in offline.stderr, offline
+    selected = json.loads(model_command("show", pro, *pro_args).stdout)["selection"]
+    assert selected["fresh"] and selected["info"]["output_tokens"] == 512
+    assert server.calls == 8 and server.catalog_reads == before + 1
 
     def check(profile, protocol, terminal, expected, *inputs):
         server.terminal = terminal

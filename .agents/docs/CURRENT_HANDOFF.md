@@ -25,8 +25,9 @@
   generation exclusions), malformed limits, method lists or pagination
   fields fail refresh without replacing the prior snapshot. This includes
   malformed tool and thinking containers, native reasoning flags and
-  Messages lifecycle values. Refresh explicitly to pick up tighter
-  limits; no migration or grant. Local context limits apply to generation
+  Messages lifecycle values. A valid refresh saves new observations
+  before resolving the local list, even if a model's settings then fail.
+  No migration or grant. Local context limits apply to generation
   even without a snapshot.
   `aw model show` resolves the requested ID, not unrelated catalog rows.
   `aw model price show` can show a saved rate for an allowed unlisted

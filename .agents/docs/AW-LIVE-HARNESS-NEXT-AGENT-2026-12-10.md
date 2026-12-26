@@ -157,7 +157,8 @@ or permission to settle or retry.
 Per-request overrides (including thinking budgets) require memory-only
 Turns. Cache::admit_request and full CLI --model-require-snapshot select
 fresh evidence for one request; dispatch never opens the cache.
-Conflicting refreshes preserve prior data. Cache::detail and
+Conflicting discovery rows preserve prior data. A valid catalog
+can be saved even when local settings block listing. Cache::detail and
 `aw model show` resolve just the requested ID. Check a valid Gemini
 2.5 budget alongside incompatible bundled 3.x references.
 An unlisted price is not a contract. With a Pro budget of 128,
