@@ -35,6 +35,13 @@ pub(super) fn cumulative_tokens<const N: usize>(
         .ok_or(Error::Limit("reported token usage overflow"))
 }
 
+pub(crate) fn message_write_ttls(details: &Value) -> [&Value; 2] {
+    [
+        &details["ephemeral_5m_input_tokens"],
+        &details["ephemeral_1h_input_tokens"],
+    ]
+}
+
 // Chat and Responses report inclusive totals, sometimes in separate events.
 fn update_totals(totals: &mut Usage, input: &Value, output: &Value) {
     totals.input_tokens = input.as_u64().or(totals.input_tokens);

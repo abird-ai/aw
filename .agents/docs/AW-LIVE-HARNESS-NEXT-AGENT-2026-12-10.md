@@ -209,6 +209,9 @@ Keep tool prompt work out of ordinary tokens and compare candidate details
 without thoughts.
 A nonempty Chat reasoning delta can require a numeric split for
 Attempt::estimate(). Requested effort alone cannot establish usage.
+A count for one cache lifetime is not the total writes. Keep independent
+prices. Messages adds reads and writes to ordinary input. If a lifetime
+shows writes but the aggregate is missing, leave inclusive input unknown.
 A partial cache breakdown is not a hit count. Check cached-audio prices
 even without a generic cache rate. Do not sum overlapping subsets; only
 known uncached tokens are disjoint from reads. Gemini tool prompt

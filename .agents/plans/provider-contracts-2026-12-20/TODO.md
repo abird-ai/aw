@@ -585,6 +585,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] A cache-write lifetime without an aggregate write count produced
+  `InconsistentCounters`. With 7 input and 2 output tokens, including
+  two input tokens written for five minutes, Responses now retains a
+  4 µUSD subtotal. A matching write total restores 9 µUSD; a smaller
+  one still fails. Writes must fit within misses. They cannot overlap
+  cached audio but may overlap uncached media.
+  The meter wrongly flagged four one-hour write tokens as inconsistent
+  with one ordinary input token and three reads in Messages. Loopback
+  preserved the answer and 9 µUSD subtotal (reads, writes, two output).
+  The reply and meter leave inclusive input unknown. Verified late
+  aggregates, per-lifetime zero corrections, cached audio and overflow.
+  Provider media 149/149, HTTP full 44/44 and stateless 36/36,
+  fmt, scoped strict Clippy, minimal checks, full CLI, five codecs,
+  attachment and structured recovery, Chrome and PTY 16/16 passed.
+
 - [x] Responses lost earlier counts when the terminal event omitted them.
   The HTTP reply and meter both lost seven input tokens and missed a
   contradictory total of eight with two output tokens. Keep each latest

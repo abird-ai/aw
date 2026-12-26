@@ -405,9 +405,21 @@ impl Breakdown {
             .audio_input
             .map_or(self.sent_audio || cached_audio, |n| n > 0);
         let unsplit_audio = has_audio && self.cached_audio.is_none();
-        if (cached && (visual || unsplit_audio))
-            || (self.cache_write.unwrap_or(0) > 0 && (has_audio || visual))
-        {
+        let lifetimes = [
+            (CacheWriteToken5m, self.write_5m),
+            (CacheWriteToken30m, self.write_30m),
+            (CacheWriteToken1h, self.write_1h),
+            (CacheWriteToken12h, self.write_12h),
+        ];
+        let has_writes = self.cache_write.is_some_and(|n| n > 0)
+            || lifetimes.iter().any(|(_, n)| n.is_some_and(|n| n > 0));
+        // A write cannot overlap audio already included in cache reads.
+        let may_write_audio = has_audio
+            && self
+                .audio_input
+                .zip(self.cached_audio)
+                .is_none_or(|(n, hits)| n > hits);
+        if (cached && (visual || unsplit_audio)) || (has_writes && (may_write_audio || visual)) {
             gaps.insert(Gap::AmbiguousOverlap);
             input = None;
         }
@@ -436,12 +448,7 @@ impl Breakdown {
         take(&mut output, AudioOutputToken, self.audio_output);
         let mut writes = self.cache_write;
         let mut unknown_lifetime = false;
-        for (unit, n) in [
-            (CacheWriteToken5m, self.write_5m),
-            (CacheWriteToken30m, self.write_30m),
-            (CacheWriteToken1h, self.write_1h),
-            (CacheWriteToken12h, self.write_12h),
-        ] {
+        for (unit, n) in lifetimes {
             if n.is_some() {
                 take(&mut writes, unit, n);
             } else if rates.contains_key(&unit) {
@@ -470,12 +477,11 @@ impl Breakdown {
             } else {
                 units.insert(CacheWriteToken, n);
             }
-        } else if [self.write_5m, self.write_30m, self.write_1h, self.write_12h]
-            .iter()
-            .any(Option::is_some)
+        } else if self.cache_write.is_none()
+            && self.totals.input_tokens != Some(0)
+            && (unknown_lifetime || lifetimes.iter().any(|(_, n)| n.is_some()))
         {
-            gaps.insert(Gap::InconsistentCounters);
-        } else if unknown_lifetime && self.totals.input_tokens != Some(0) {
+            // A lifetime count is not the total, even on a card without a write rate.
             input = None;
             gaps.insert(Gap::MissingDetail(CacheWriteToken));
         }

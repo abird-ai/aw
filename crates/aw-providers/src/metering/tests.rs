@@ -559,6 +559,81 @@ fn gemini_unpriced_modalities_still_bound_partial_usage() {
 }
 
 #[test]
+fn openai_write_ttl_does_not_supply_the_write_total() {
+    use serde_json::json;
+    let quote = micro_quote(&[InputToken, OutputToken, CacheWriteToken5m]);
+    let mut obs = Observation::default();
+    obs.openai(
+        &json!({"usage":{"input_tokens":7,"output_tokens":2,
+            "input_tokens_details":{"cache_write_tokens_details":{"ttl_5m_tokens":2}}}}),
+        "",
+        true,
+    );
+    obs.check_totals(Outcome::Terminal);
+    assert!(!obs.invalid_usage);
+    let partial = quote.tariff.estimate(&obs.usage, None);
+    assert_eq!(partial.gaps, [Gap::MissingDetail(CacheWriteToken)].into());
+    assert!(!partial.lines.contains_key(&InputToken));
+    assert_eq!(partial.lines[&CacheWriteToken5m].quantity, 2);
+    assert_eq!(partial.lines[&OutputToken].quantity, 2);
+    assert_eq!(partial.subtotal_pico_usd, Some(4_000_000));
+    assert_eq!(partial.estimated_micro_usd(), None);
+
+    // Zero resolves this lifetime only, not the missing parent.
+    let mut zero = obs.usage.clone();
+    zero.write_5m = Some(0);
+    let reduced = quote.tariff.estimate(&zero, None);
+    assert_eq!(reduced.gaps, partial.gaps);
+    assert_eq!(reduced.subtotal_pico_usd, Some(2_000_000));
+    zero.cache_write = Some(0);
+    assert_eq!(
+        quote.tariff.estimate(&zero, None).estimated_micro_usd(),
+        Some(9)
+    );
+
+    let mut audio = obs.usage.clone();
+    audio.audio_input = Some(3);
+    let overlap = quote.tariff.estimate(&audio, None);
+    assert!(overlap.gaps.contains(&Gap::AmbiguousOverlap));
+    assert!(!overlap.gaps.contains(&Gap::InconsistentCounters));
+
+    // Reads and writes are disjoint, even with only lower bounds.
+    audio.cached_audio = Some(3);
+    audio.totals.input_tokens = Some(4);
+    assert!(audio.invalid_details(None));
+
+    // Fully cached audio can't be a write.
+    audio.totals.input_tokens = Some(7);
+    audio.cache_read = Some(3);
+    let card = micro_quote(&[
+        InputToken,
+        OutputToken,
+        CacheWriteToken5m,
+        CachedAudioInputToken,
+    ]);
+    let separate = card.tariff.estimate(&audio, None);
+    assert_eq!(separate.gaps, partial.gaps);
+    assert_eq!(separate.subtotal_pico_usd, Some(7_000_000));
+
+    let with_parent = |n| {
+        let mut updated = obs.clone();
+        updated.openai(
+            &json!({"usage":{"input_tokens_details":{"cache_write_tokens":n}}}),
+            "",
+            true,
+        );
+        updated.check_totals(Outcome::Terminal);
+        updated
+    };
+    let known = with_parent(2);
+    assert!(!known.invalid_usage);
+    let full = quote.tariff.estimate(&known.usage, None);
+    assert_eq!(full.lines[&InputToken].quantity, 5);
+    assert_eq!(full.estimated_micro_usd(), Some(9));
+    assert!(with_parent(1).invalid_usage);
+}
+
+#[test]
 fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
     use serde_json::json;
     let mut obs = Observation::default();
@@ -653,6 +728,12 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
             "cache_write_tokens_details":{"ttl_5m_tokens":2}}}),
     );
     assert!(split_writes);
+    // Even without a hit count, two writes cannot fit in one miss.
+    assert!(revised(
+        json!({"input_tokens":7, "prompt_cache_miss_tokens":1,
+            "input_tokens_details":{"cache_write_tokens_details":{"ttl_5m_tokens":2}}}),
+        json!({"prompt_cache_miss_tokens":2}),
+    ));
 
     // Only one token remains for the omitted side, but its details require two.
     let missing_output = revised(
@@ -690,6 +771,33 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
     }
     messages.check_totals(Outcome::Terminal);
     assert_eq!([input, output, writes, messages.invalid_usage], [true; 4]);
+
+    // Messages lifetimes are additional to ordinary tokens, even without a write total.
+    let ttl = json!({"ephemeral_5m_input_tokens":1});
+    for (first, last, overflow) in [
+        (
+            json!({"input_tokens":u64::MAX,"cache_creation":ttl}),
+            json!({"input_tokens":1}),
+            true,
+        ),
+        (
+            json!({"input_tokens":u64::MAX}),
+            json!({"cache_creation":ttl}),
+            true,
+        ),
+        (
+            json!({"input_tokens":u64::MAX}),
+            json!({"input_tokens":1,"cache_creation":ttl}),
+            false,
+        ),
+    ] {
+        let mut obs = Observation::default();
+        for usage in [first, last] {
+            obs.messages(&json!({"usage":usage}), &Default::default());
+        }
+        obs.check_totals(Outcome::Terminal);
+        assert_eq!(obs.invalid_usage, overflow);
+    }
 }
 
 #[test]

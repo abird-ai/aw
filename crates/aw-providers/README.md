@@ -384,10 +384,18 @@ user's settings elsewhere.
   With or without a meter, their replies retain the latest reported
   input and output counts even if the terminal event omits them.
   These counts are not independently verified.
-  Cache hits and misses must fit the prompt. Cache write lifetimes sit
-  inside writes. A later correction cannot erase a same-frame overrun
-  of the parent count, including Messages cache writes. Cache and media
-  can overlap; do not sum them as disjoint subsets.
+  Cache hits and misses must fit the prompt. A later correction cannot
+  erase a same-frame overrun, including Messages cache writes. Cache and
+  media can overlap; do not sum them as disjoint subsets.
+- A cache-write lifetime does not establish the total writes. Without
+  that count, keep independently priced lifetimes and output, not a
+  guessed ordinary input line. Check `MissingDetail(CacheWriteToken)`.
+  In Messages, cache writes are **additional** to ordinary input.
+  Positive lifetime counts without a write total leave inclusive input
+  unknown, even without a meter. A later aggregate resolves the split.
+  Zero corrects only the lifetime it names. Writes must fit within
+  reported cache misses. Audio already counted as a cache read cannot
+  also be a write.
 - Chat, Responses and Gemini check each frame for contradictions, then
   reconcile the latest counts when delivering the attempt, even after
   stream loss. A total bounds the missing prompt or output count after

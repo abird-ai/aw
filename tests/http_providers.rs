@@ -110,9 +110,13 @@ async fn serve(
     let _ = socket.write_all(b"0\r\n\r\n").await;
 }
 fn messages_sse(block: Value, stop: &str) -> Vec<u8> {
+    messages_sse_with_usage(block, stop, serde_json::json!({"input_tokens":7}))
+}
+
+fn messages_sse_with_usage(block: Value, stop: &str, usage: Value) -> Vec<u8> {
     use serde_json::json;
     [
-        json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"writer","usage":{"input_tokens":7}}}),
+        json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"writer","usage":usage}}),
         json!({"type":"content_block_start","index":0,"content_block":block}),
         json!({"type":"content_block_stop","index":0}),
         json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":2}}),
@@ -315,6 +319,69 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     assert!(estimate.gaps.contains(&Gap::InconsistentCounters));
     assert!(estimate.lines.is_empty());
     assert_eq!(report.observation.reported_charge, Some(charge));
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_ttl_without_write_total_keeps_independent_lines() -> aw::Result<()> {
+    use aw::{
+        catalog::{PriceOrigin, RateUnit::*, ReportedRate, ReportedTariff},
+        metering::{Gap, Meter, Outcome as Dispatch, Quote},
+        provider::Provider,
+    };
+    use aw_agent_core::{Message, Role};
+    use serde_json::json;
+
+    let usage = json!({"input_tokens":1,"cache_read_input_tokens":3,
+        "cache_creation":{"ephemeral_1h_input_tokens":4}});
+    let body = messages_sse_with_usage(json!({"type":"text","text":"ok"}), "end_turn", usage);
+    let (base, request) = fixture(200, "text/event-stream", body).await;
+    let profile = config::Profile::for_endpoint(config::ProviderKind::Anthropic, base);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?
+        .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let messages = [Message::text(1, Role::User, "hello")];
+    let mut answer = String::new();
+    let meta = http
+        .stream(&messages, "writer", &mut |part| {
+            answer.push_str(part);
+            Ok(())
+        })
+        .await?;
+    assert!(meta.complete());
+    assert_eq!(answer, "ok");
+    assert!(request.await.unwrap().0.starts_with("POST /messages "));
+    let mut report = rx.try_recv().unwrap();
+    assert_eq!(report.outcome, Dispatch::Terminal);
+    assert!(!report.observation.invalid_usage);
+    assert_eq!(report.observation.usage.totals, meta.usage);
+    assert_eq!(meta.usage.input_tokens, None);
+    assert_eq!(report.observation.usage.cache_write, None);
+
+    let mut tariff = ReportedTariff::default();
+    for unit in [InputToken, OutputToken, CacheReadToken, CacheWriteToken1h] {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    report.quote = Some(Quote {
+        model: "writer".into(),
+        origin: PriceOrigin::UserOverride,
+        observed_at: None,
+        tariff,
+    });
+    let estimate = report.estimate();
+    assert_eq!(
+        estimate.gaps,
+        [Gap::MissingInput, Gap::MissingDetail(CacheWriteToken)].into()
+    );
+    assert!(!estimate.lines.contains_key(&InputToken));
+    assert!(!estimate.lines.contains_key(&CacheWriteToken));
+    assert_eq!(estimate.lines[&CacheWriteToken1h].quantity, 4);
+    assert_eq!(estimate.lines[&CacheReadToken].quantity, 3);
+    assert_eq!(estimate.lines[&OutputToken].quantity, 2);
+    assert_eq!(estimate.subtotal_pico_usd, Some(9_000_000));
+    assert_eq!(estimate.total_pico_usd(), None);
     Ok(())
 }
 

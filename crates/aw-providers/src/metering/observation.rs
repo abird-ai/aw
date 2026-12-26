@@ -57,6 +57,8 @@ pub struct Observation {
     #[serde(skip)]
     pub(super) reported_total: Option<u64>,
     #[serde(skip)]
+    pub(super) message_input: Option<u64>,
+    #[serde(skip)]
     pub(super) executed_tools: Option<u64>,
     #[serde(skip)]
     pub(super) gemini: Option<Box<GeminiChecks>>,
@@ -113,13 +115,6 @@ fn counter(field: &mut Option<u64>, value: &Value, invalid: &mut bool) -> Option
         *invalid = true;
     }
     count
-}
-
-fn invalid_counts(usage: &Value, input: &str, output: &str) -> bool {
-    (!usage.is_null() && !usage.is_object())
-        || [&usage[input], &usage[output]]
-            .iter()
-            .any(|n| !n.is_null() && !n.is_u64())
 }
 
 fn remainder(total: Option<u64>, parts: &[Option<u64>]) -> Option<u64> {
@@ -257,22 +252,23 @@ impl Breakdown {
             audio: self.cached_audio,
             ..Default::default()
         };
-        // Reads and writes are disjoint even before the write total arrives.
-        let write_bound = self
-            .cache_write
-            .unwrap_or_else(|| bound.saturating_sub(self.cache_read.unwrap_or(0)));
+        // Writes fit in misses. Even a partial read count reduces the room for them.
+        let reads = self.cache_read.or_else(|| cache.minimum());
+        let write_limit = self
+            .cache_misses
+            .unwrap_or_else(|| bound.saturating_sub(reads.unwrap_or(0)));
         let exact = input.is_some() || (total.is_some() && output.is_some());
         invalid_parts(output, &details, false)
             || prompt.invalid_prompt(bound, self.cache_read, &cache)
-            || invalid_parts(Some(bound), &[self.cache_read, self.cache_write], false)
+            || self.cache_write.is_some_and(|n| n > write_limit)
             || invalid_parts(
-                Some(write_bound),
+                Some(self.cache_write.unwrap_or(write_limit)),
                 &[self.write_5m, self.write_30m, self.write_1h, self.write_12h],
                 false,
             )
             || invalid_parts(
                 Some(bound),
-                &[self.cache_read, self.cache_misses],
+                &[reads, self.cache_misses],
                 exact && self.cache_read.is_some() && self.cache_misses.is_some(),
             )
     }
@@ -336,6 +332,15 @@ impl Observation {
         let b = &self.usage;
         let Some(g) = &self.gemini else {
             self.invalid_usage |= b.invalid_details(self.reported_total);
+            // Even when the inclusive Messages total is unknown, its disjoint
+            // ordinary input, reads and write lifetimes must fit in u64.
+            if self.message_input.is_some() {
+                self.invalid_usage |= invalid_parts(
+                    None,
+                    &[self.message_input, b.cache_read, b.write_5m, b.write_1h],
+                    false,
+                );
+            }
             self.additional_work |= self
                 .executed_tools
                 .is_some_and(|n| n > b.web_searches.unwrap_or(0));
@@ -439,11 +444,13 @@ impl Observation {
     pub(crate) fn messages(&mut self, message: &Value, totals: &Usage) {
         self.route(message);
         let u = &message["usage"];
-        self.invalid_usage |= invalid_counts(u, "input_tokens", "output_tokens");
+        self.invalid_usage |= (!u.is_null() && !u.is_object())
+            || (!u["output_tokens"].is_null() && !u["output_tokens"].is_u64());
         let b = &mut self.usage;
         b.totals.clone_from(totals);
         let invalid = &mut self.invalid_usage;
-        counter(&mut b.cache_read, &u["cache_read_input_tokens"], invalid);
+        let ordinary = counter(&mut self.message_input, &u["input_tokens"], invalid);
+        let reads = counter(&mut b.cache_read, &u["cache_read_input_tokens"], invalid);
         let writes = counter(
             &mut b.cache_write,
             &u["cache_creation_input_tokens"],
@@ -451,10 +458,12 @@ impl Observation {
         );
         let ttl = &u["cache_creation"];
         *invalid |= !ttl.is_null() && !ttl.is_object();
-        let five = counter(&mut b.write_5m, &ttl["ephemeral_5m_input_tokens"], invalid);
-        let hour = counter(&mut b.write_1h, &ttl["ephemeral_1h_input_tokens"], invalid);
+        let [five, hour] = crate::provider::decode::message_write_ttls(ttl);
+        let five = counter(&mut b.write_5m, five, invalid);
+        let hour = counter(&mut b.write_1h, hour, invalid);
         // Messages input_tokens excludes cache work, so only writes bound these.
-        *invalid |= invalid_parts(writes, &[five, hour], false);
+        *invalid |= invalid_parts(writes, &[five, hour], false)
+            || invalid_parts(None, &[ordinary, reads, five, hour], false);
         counter(
             &mut b.web_searches,
             &u["server_tool_use"]["web_search_requests"],
