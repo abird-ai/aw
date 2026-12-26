@@ -51,6 +51,11 @@ must match. The model must permit the `request` writer for `options`,
 including for a Responses schema without a generation override. A
 snapshot advertising strict output support does not grant permission.
 Gemini and Ollama require tools off and no tool history.
+Chat and Messages can stream progress beside a tool call. Even valid
+JSON from that round is not the answer. If the final reply stops
+normally without JSON, `schema.answer(&turn)` returns
+`Some(StructuredAnswer::Invalid)`. Refusal and truncation remain
+distinct from validation failure.
 This request-only choice does not extend durable Input, OAuth or attachment
 support.
 

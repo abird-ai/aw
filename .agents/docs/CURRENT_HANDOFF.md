@@ -158,6 +158,8 @@
   `messages`, `gemini` or `ollama` codec. The latter two require tools off
   and no tool history. All five passed loopback. Even a bare Responses
   schema requires request permission for `options` on the selected model.
+  Only the final tool-free reply supplies the structured answer.
+  An empty normal stop cannot reuse JSON from tool progress.
 - **[Native Ollama images](../../crates/aw-providers/README.md#send-images-to-native-ollama).**
   Optional single caption, then ordered PNG/JPEG. CLI, tool follow-ups,
   private attachment recovery and changed-input refusals passed offline.

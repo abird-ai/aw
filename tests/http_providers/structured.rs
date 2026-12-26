@@ -193,6 +193,36 @@ async fn messages_schema_requires_tool_input_before_dispatch() -> aw::Result<()>
 }
 
 #[tokio::test]
+async fn empty_structured_answer_cannot_reuse_json_from_a_tool_round() -> aw::Result<()> {
+    let progress = r#"{"value":1}"#;
+    let delta = json!({"choices":[{"delta":{"content":progress}}]});
+    let first = [format!("data: {delta}\n\n").into_bytes(), chat_call(None)].concat();
+    let (base, _) = script(vec![
+        (200, "text/event-stream", first),
+        (200, "text/event-stream", sse("")),
+    ])
+    .await;
+    let mut agent = echo_agent(config::Profile::for_endpoint(ProviderKind::Openai, base))?;
+    let schema = value_schema()?;
+    let mut options = TurnOptions::default().with_generation(RequestOptions {
+        schema_protocol: Some(Protocol::Chat),
+        ..Default::default()
+    });
+    options.output_schema = Some(schema.clone());
+    let turn = agent
+        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(turn.invocations.len(), 2);
+    assert_eq!(turn.context_messages[1].content, progress);
+    assert_eq!(turn.context_messages[2].content, "from-tool");
+    assert_eq!(turn.meta.as_ref().unwrap().finish_reason, "stop");
+    assert_eq!(turn.outcome, super::Outcome::Failed);
+    assert!(turn.answer.is_empty());
+    assert_eq!(schema.answer(&turn), Some(StructuredAnswer::Invalid));
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
     let schema = value_schema()?;
     let valid = r#"{"value":1}"#;

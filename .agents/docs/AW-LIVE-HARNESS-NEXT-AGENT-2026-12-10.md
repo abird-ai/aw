@@ -206,6 +206,8 @@ for Options even without schema_protocol and after snapshot admission.
 For a memory-only Turn, RequestOptions.schema_protocol can also select
 chat, messages, gemini or ollama. The latter two reject projected tools
 and history before Started. No change to journaled Turns or bare schemas.
+Chat and Messages keep the schema across tool rounds. Validate only
+the final reply, never streamed tool progress.
 Reuse the five-codec CLI, cold receipt and Chrome checks in
 the provider TODO. Native Ollama accepts one optional caption then
 PNG/JPEG images (not Cloud). Check test_web_attachments.py for lost

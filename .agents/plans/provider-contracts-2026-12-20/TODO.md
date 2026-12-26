@@ -328,6 +328,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Native strict answers
 
+- [x] After a successful Echo, Chat and Messages kept the native
+  schema and sent `from-tool` on the second POST. Schema-valid tool
+  progress (`{"value":1}`) never supplied the answer. An explicit
+  normal stop with `{"value":2}` validated only 2; an empty stop
+  gave `Invalid`. Refusal and length gave `Refused` and `Incomplete`
+  even with valid-looking final JSON. All eight temporary comparisons
+  retained one successful tool record and two invocations. Four
+  focused HTTP tests passed. Kept the empty Chat stop regression.
+  `cargo test -p aw-cli --test http_providers` full 61/61 and with
+  `--no-default-features --features structured-output` 56/56.
+  Fmt, strict HTTP Clippy, full build and five CLI codecs passed.
+  Two existing non-durable warnings. No production change.
+
 - [x] At `e57face6`, visible tools with strict Gemini or Ollama schemas
   yielded a failed Turn and attempt despite zero POSTs. Retained Ollama
   history alone also started a Turn after Echo was revoked, with a strict
