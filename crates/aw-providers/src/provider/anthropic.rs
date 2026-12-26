@@ -7,10 +7,11 @@ use crate::{
 };
 use aw_agent_core::{
     completion::CompletionMeta,
+    limits::json_size_within,
     tool::{MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_ROUND},
     ModelReply, Role, ToolCall, ToolSpec,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 use super::decode::Decoded;
@@ -283,6 +284,19 @@ pub(super) fn body_with_parts(
     Ok(body)
 }
 
+fn initial_tool_input(block: &Value) -> Result<Option<Map<String, Value>>> {
+    let Some(input) = block.get("input") else {
+        return Ok(None);
+    };
+    let input = input
+        .as_object()
+        .ok_or(Error::Protocol("Anthropic tool input is not a JSON object"))?;
+    json_size_within(input, MAX_TOOL_ARGUMENT_BYTES)
+        .map_err(|_| Error::Protocol("invalid Anthropic initial tool arguments"))?
+        .ok_or(Error::Limit("Anthropic initial tool input exceeds limit"))?;
+    Ok(Some(input.clone()))
+}
+
 enum Block {
     Text {
         content: String,
@@ -292,7 +306,7 @@ enum Block {
         id: String,
         name: String,
         arguments: String,
-        input: Value,
+        input: Option<Map<String, Value>>,
         closed: bool,
     },
     Thinking {
@@ -457,25 +471,10 @@ impl Decoder {
                         }
                         let id = str_field(block, "id")?.to_owned();
                         let name = str_field(block, "name")?.to_owned();
-                        let input = block.get("input").cloned().unwrap_or(json!({}));
-                        if !input.is_object() {
-                            return Err(Error::Protocol(
-                                "Anthropic tool input is not a JSON object",
-                            ));
-                        }
-                        if serde_json::to_vec(&input)
-                            .map_err(|_| {
-                                Error::Protocol("invalid Anthropic initial tool arguments")
-                            })?
-                            .len()
-                            > MAX_TOOL_ARGUMENT_BYTES
-                        {
-                            return Err(Error::Limit("Anthropic initial tool input exceeds limit"));
-                        }
                         Block::Tool {
                             id,
                             name,
-                            input,
+                            input: initial_tool_input(block)?,
                             arguments: String::new(),
                             closed: false,
                         }
@@ -643,14 +642,17 @@ impl Decoder {
                     ..
                 } => {
                     let arguments = if arguments.is_empty() {
-                        input
+                        Value::Object(input.ok_or(Error::Protocol("Anthropic tool input missing"))?)
                     } else {
                         let data: Value = serde_json::from_str(&arguments)
                             .map_err(|_| Error::Protocol("incomplete Anthropic tool input JSON"))?;
-                        if !data.is_object() {
-                            return Err(Error::Protocol("Anthropic tool input must be an object"));
-                        }
-                        if input.as_object().is_some_and(|o| !o.is_empty()) && input != data {
+                        let object = data
+                            .as_object()
+                            .ok_or(Error::Protocol("Anthropic tool input must be an object"))?;
+                        if input
+                            .as_ref()
+                            .is_some_and(|initial| !initial.is_empty() && initial != object)
+                        {
                             return Err(Error::Protocol("conflicting Anthropic tool inputs"));
                         }
                         data
@@ -1179,15 +1181,18 @@ mod tests {
     }
 
     #[test]
-    fn truncated_schema_tool_retains_terminal_usage_but_never_dispatches() {
+    fn schema_tool_release_requires_an_argument_object() {
         let p = profile();
-        let decode = |initial: Value, partial: &str, stop| {
+        let decode = |initial: Option<Value>, partial: &str, stop| {
             let mut decoder = Decoder::new(true, "claude-test", &p);
             decoder.structured_answer = true;
+            let mut block = json!({"type":"tool_use","id":"toolu_1","name":"read"});
+            if let Some(input) = initial {
+                block["input"] = input;
+            }
             let mut events = vec![
                 begin(),
-                event(json!({"type":"content_block_start","index":0,
-                    "content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":initial}})),
+                event(json!({"type":"content_block_start","index":0,"content_block":block})),
                 event(json!({"type":"content_block_delta","index":0,
                     "delta":{"type":"input_json_delta","partial_json":partial}})),
                 event(json!({"type":"content_block_stop","index":0})),
@@ -1198,13 +1203,35 @@ mod tests {
         };
         let partial = r#"{"path":"a"#;
         for (stop, reason) in [("max_tokens", "length"), ("refusal", "refusal")] {
-            let reply = decode(json!({}), partial, stop).unwrap();
-            assert_eq!(reply.meta.finish_reason, reason);
-            assert_eq!(reply.meta.usage.output_tokens, Some(7));
-            assert!(reply.tool_calls.is_empty() && reply.provider_context.is_none());
+            for (initial, delta) in [(Some(json!({})), partial), (None, "")] {
+                let reply = decode(initial, delta, stop).unwrap();
+                assert_eq!(reply.meta.finish_reason, reason);
+                assert_eq!(reply.meta.usage.input_tokens, Some(12));
+                assert_eq!(reply.meta.usage.output_tokens, Some(7));
+                assert!(reply.tool_calls.is_empty() && reply.provider_context.is_none());
+            }
         }
-        assert!(decode(json!({}), partial, "tool_use").is_err());
-        assert!(decode(json!({"path":"a"}), r#"{"path":"b"}"#, "tool_use").is_err());
+        assert!(matches!(
+            decode(None, "", "tool_use"),
+            Err(Error::Protocol(_))
+        ));
+        let large = json!({"path":"x".repeat(MAX_TOOL_ARGUMENT_BYTES)});
+        assert!(matches!(
+            decode(Some(large), "", "refusal"),
+            Err(Error::Limit(_))
+        ));
+        assert!(decode(Some(json!({})), partial, "tool_use").is_err());
+        let complete = r#"{"path":"a"}"#;
+        assert!(decode(Some(json!({"path":"b"})), complete, "tool_use").is_err());
+        for (initial, delta, expected) in [
+            (Some(json!({})), "", json!({})),
+            (None, complete, json!({"path":"a"})),
+            (Some(json!({"path":"a"})), complete, json!({"path":"a"})),
+        ] {
+            let reply = decode(initial, delta, "tool_use").unwrap();
+            assert_eq!(reply.tool_calls.len(), 1);
+            assert_eq!(reply.tool_calls[0].arguments, expected);
+        }
     }
 
     #[test]

@@ -526,6 +526,10 @@ releases it; no carryover to another method or Session.
   indices and call types are allowed. A Chat tool fragment still needs
   its own numeric call index. Gemini's supplied content role must be
   `model`. An invalid call ID cannot trigger legacy ID generation.
+- Messages needs an actual argument object before releasing a
+  `tool_use` block. An explicit `input: {}` is valid. If `input` is
+  missing, the JSON deltas must supply a complete object. Nonempty
+  initial input must agree with any streamed replacement.
 - Native Ollama requires one `done:true` record and a complete HTTP
   body before releasing tool calls. Blank lines and a missing final
   newline are fine. Later records, transport loss or an idle timeout

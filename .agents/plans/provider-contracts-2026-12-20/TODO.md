@@ -166,6 +166,24 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Stream completion
 
+- [x] On `eeee649a`, isolated `aw --state-memory-only --output-print
+  --output-format jsonl --provider-profile anthropic --tools-mode
+  read-only --tools-allow ls` returned a fixture listing on a second
+  POST when the tool block omitted `input` and supplied either no
+  deltas or an empty fragment. The strict Agent also ran Echo.
+  Require an actual object before releasing the call. Both omissions,
+  null, partial and conflicting inputs now fail after one POST.
+  Explicit `{}`, nonempty input, delta-only JSON, a matching repeat
+  and a placeholder plus deltas still execute and replay (10/10).
+  Structured length and refusal keep 12 input and 7 output tokens
+  without releasing the call.
+  `cargo test -p aw-providers --features prompt-media --lib` 156/156;
+  `cargo test -p aw-cli --test http_providers` 49/49, stateless
+  40/40. Tool loop 16/16, provider retry 6/6, fmt, scoped strict
+  Clippy, feature checks, full CLI, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] Isolated `aw --state-memory-only --output-print --output-format
   jsonl --tools-mode read-only --tools-allow read` on `bd20f4bf`:
   six malformed proposals returned a synthetic file marker in a

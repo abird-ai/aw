@@ -117,6 +117,35 @@ async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result
 }
 
 #[tokio::test]
+async fn messages_schema_requires_tool_input_before_dispatch() -> aw::Result<()> {
+    let call = json!({"type":"tool_use","id":"a","name":"echo"});
+    let after = messages(json!({"type":"text","text":r#"{"value":1}"#}), "end_turn");
+    let (base, mut requests) = script(vec![
+        (200, "text/event-stream", messages(call, "tool_use")),
+        (200, "text/event-stream", after),
+    ])
+    .await;
+    let profile = config::Profile::for_endpoint(ProviderKind::Anthropic, base);
+    let mut agent = echo_agent(profile)?;
+    let mut options = TurnOptions::default().with_generation(RequestOptions {
+        schema_protocol: Some(Protocol::Messages),
+        ..Default::default()
+    });
+    options.output_schema = Some(value_schema()?);
+    let turn = agent
+        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+        .await?;
+    let (_, body) = requests[0].try_recv().unwrap();
+    assert_eq!(body["tools"][0]["name"], "echo");
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(turn.outcome, super::Outcome::Failed);
+    assert!(turn.tool_records.is_empty());
+    assert_eq!(turn.invocations.len(), 1);
+    assert!(requests[1].try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
     let schema = value_schema()?;
     let valid = r#"{"value":1}"#;

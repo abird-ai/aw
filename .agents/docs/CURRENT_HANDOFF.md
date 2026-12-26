@@ -95,6 +95,8 @@
 - **Tool identity.** Check the sole Chat or Gemini candidate's index
   on every frame. Only function calls are supported on Chat and native
   Ollama. A malformed Gemini role or call ID is not an omission.
+  Messages needs a tool input object from the initial block or JSON
+  deltas. Do not substitute `{}` when both are absent.
 - **Stream completion.** Native Ollama waits for the complete HTTP body
   after `done:true`. Extra records or body loss block tool execution.
   Chat and Ollama distinguish omitted or null reasons from malformed
