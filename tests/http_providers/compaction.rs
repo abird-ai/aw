@@ -352,6 +352,63 @@ async fn in_band_replays_from_latest_compaction_through_a_tool_and_accepted_turn
 }
 
 #[tokio::test]
+async fn private_windows_do_not_follow_a_shared_http_client_across_accounts() -> Result<()> {
+    let (base, mut requests) = script(vec![
+        events("first", vec![compact_item(), message("first")]),
+        answer("second"),
+        answer("fresh"),
+    ])
+    .await;
+    let owner = Arc::new(Owner::default());
+    let (mut agent, http, _reports) = native(base, &owner, false);
+    let mode = Mode::InBand {
+        compact_threshold: 4096,
+    };
+    install(&mut agent, mode.clone());
+    ask(&mut agent, "initial", "first").await;
+
+    // Same model, Actor, Session and executor, but an independently granted account.
+    let actor = agent.actor().clone();
+    let accounts = agent.provider_accounts();
+    accounts.register(
+        aw::AccountDescriptor::personal("other", actor.clone(), "local", ["demo".into()]),
+        http,
+    )?;
+    let other = accounts.select(&actor, "other", "demo")?;
+    let menu = Menu::new("native", |_| Ok(())).with("native", mode.method())?;
+    agent.install_compaction(&other, menu)?;
+    let turn = agent
+        .prompt_as(&other, "switch", pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(turn.answer, "second");
+    let (_, body) = requests[1].try_recv().unwrap();
+    assert!(body.get("context_management").is_some());
+    assert_eq!(
+        body["input"][1],
+        json!({"role":"assistant","content":"first"})
+    );
+    assert!(!body.to_string().contains("opaque"));
+
+    // The original window is now stale. Refuse before HTTP; only an explicit
+    // method change may open a fresh window on the new public prefix.
+    let stale = agent.prompt("stale", pending(), |_| Ok(())).await?;
+    assert_eq!(stale.outcome, Outcome::Failed);
+    assert!(requests[2].try_recv().is_err());
+    switch_off(&mut agent)?;
+    let original = agent.default_selection()?;
+    let revision = agent.compaction_choice(&original)?.unwrap().revision;
+    agent.select_compaction(&original, &actor, revision, None)?;
+    ask(&mut agent, "resumed", "fresh").await;
+    let (_, fresh) = requests[2].try_recv().unwrap();
+    assert_eq!(
+        fresh["input"][3],
+        json!({"role":"assistant","content":"second"})
+    );
+    assert!(!fresh.to_string().contains("opaque"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn standalone_preserves_paid_result_across_receipt_loss_and_stale_application() {
     let canonical = json!([
         {"type":"message","role":"user","content":[{"type":"input_text","text":"opaque-retained"}]},
