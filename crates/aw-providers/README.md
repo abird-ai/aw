@@ -236,6 +236,8 @@ user's settings elsewhere.
 - `reset` clears preferences **before** applying values. Choose
   `capabilities`, `temperature`, `max_tokens`, `reasoning`, `options`,
   `compaction` or `all`. Reset requires the same permission as writing.
+  Under a temperature bound, deterministic Chat resets to zero if
+  permitted and in range. Ordinary Chat needs an explicit replacement.
   Native option sets replace as a unit. Unsupported combinations fail.
 
 ### Discovery and hard limits

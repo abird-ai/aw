@@ -579,6 +579,7 @@ pub(super) struct Controls<'a> {
     report: ModelExplanation,
     trace: bool,
     refused: Option<(ModelField, PolicySource)>,
+    default_temperature: Option<f64>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -653,13 +654,15 @@ impl Controls<'_> {
             self.max_tokens = patch.max_tokens;
         }
         let clear = reset(Reset::Temperature);
+        // A reset must satisfy the range with what the adapter will send.
+        let temperature = patch.temperature.or(self.default_temperature);
         if (clear || patch.temperature.is_some())
             && self.accept(
                 source,
                 Temperature,
                 !preference
-                    || (bounds.accepts_temperature(patch.temperature)
-                        && (bounds.temperature.is_none() || patch.temperature.is_some())),
+                    || (bounds.accepts_temperature(temperature)
+                        && (bounds.temperature.is_none() || temperature.is_some())),
             )
         {
             self.temperature = patch.temperature;
@@ -754,9 +757,13 @@ impl Profile {
         request: Option<&ModelSettings>,
         trace: bool,
     ) -> Controls<'_> {
+        let report = ModelExplanation::collect(self, model);
         let mut result = Controls {
             capabilities: observed,
-            report: ModelExplanation::collect(self, model),
+            default_temperature: (report.constraints.temperature.is_some()
+                && self.adapter().dialect == super::Dialect::DeterministicText)
+                .then_some(0.0),
+            report,
             trace,
             ..Default::default()
         };
@@ -815,12 +822,7 @@ impl Profile {
                 });
             }
         }
-        if result.temperature.is_none()
-            && result.report.constraints.temperature.is_some()
-            && self.adapter().dialect == super::Dialect::DeterministicText
-        {
-            result.temperature = Some(0.0);
-        }
+        result.temperature = result.temperature.or(result.default_temperature);
         let mut limits = self.adapter_limits().constrain(result.limits);
         if let Some(local) = model.and_then(|id| self.model_capabilities.get(id)) {
             limits = limits.constrain(*local);

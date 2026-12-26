@@ -616,6 +616,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] At `48a3e97d`, deterministic Chat accepted omission or explicit
+  zero under an exact-model [0, 1] temperature range. Resetting the
+  field or all generation settings failed before dispatch, and a
+  personal reset lost its source. Check the reset against the same
+  fixed zero as the final request. Preserve locks, explicit replacements
+  and the distinction from ordinary Chat with no temperature default.
+- [x] Provider media 133/133: User, Session and request attribution,
+  zero-excluding bounds, locked writes, ordinary Chat and replacement
+  controls. HTTP 30/30. Full CLI loopback: all 15 comparisons passed.
+  Both deterministic resets sent zero once. A locked reset or ordinary
+  Chat reset without replacement produced one `invalid_configuration`
+  frame, exit 2, no Turn, inspection, POST or discovery.
+
 - [x] `cargo test -p aw-providers --features prompt-media -p aw-agent-core -p aw-inference --lib`:
   providers 105, core 150 (one ignored), inference 55 passed.
   `cargo test -p aw-cli --test http_providers` 17/17 and

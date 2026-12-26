@@ -87,6 +87,83 @@ max_tokens = 7000
 }
 
 #[test]
+fn bounded_temperature_reset_uses_the_adapter_default_when_available() -> Result<()> {
+    let file = parse(
+        r#"
+[profiles.text]
+kind = "openai"
+dialect = "deterministic-text"
+base_url = "http://localhost:1234/v1"
+[profiles.chat]
+kind = "openai"
+temperature = 0.2
+base_url = "http://localhost:1234/v1"
+[model_policy.organization.all.models.writer]
+constraints.temperature = [0.0, 1.0]
+[model_policy.organization.all.models.locked]
+constraints.temperature = [0.0, 1.0]
+overrides.temperature = []
+[model_policy.user.all.models.writer]
+reset = ["temperature"]
+"#,
+        None,
+    )?;
+    let text = file.connection("text").unwrap();
+    let chat = file.connection("chat").unwrap();
+    let field = ModelField::Temperature;
+    assert_eq!(
+        text.explain_model("writer")?.sources.get(&field),
+        Some(&PolicySource::User)
+    );
+    assert!(chat
+        .explain_model("writer")?
+        .inactive
+        .contains(&(field, PolicySource::User)));
+    assert_eq!(chat.resolve_model("writer")?.temperature, Some(0.2));
+
+    let session =
+        serde_json::from_str::<ModelPolicy>(r#"{"models":{"writer":{"reset":["temperature"]}}}"#)
+            .unwrap();
+    let live = text.with_session_policy(Some(session.clone()))?;
+    assert_eq!(
+        live.explain_model("writer")?.sources[&field],
+        PolicySource::Session
+    );
+    assert!(chat.with_session_policy(Some(session)).is_err());
+
+    for reset in [Reset::Temperature, Reset::All] {
+        let request = RequestOptions {
+            reset: [reset].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            live.resolve_request("writer", &request)?.temperature,
+            Some(0.0)
+        );
+        assert_eq!(
+            live.explain_request("writer", &request)?.sources[&field],
+            PolicySource::Request
+        );
+        assert!(live.resolve_request("locked", &request).is_err());
+        assert!(chat.resolve_request("writer", &request).is_err());
+    }
+    let replacement = RequestOptions {
+        reset: [Reset::Temperature].into(),
+        temperature: Some(0.3),
+        ..Default::default()
+    };
+    assert_eq!(
+        chat.resolve_request("writer", &replacement)?.temperature,
+        Some(0.3)
+    );
+    assert!(live.resolve_request("writer", &replacement).is_err());
+    let mut incompatible = text.clone();
+    incompatible.policy.defaults.constraints.temperature = Some([0.1, 0.9]);
+    assert!(incompatible.resolve_model("writer").is_err());
+    Ok(())
+}
+
+#[test]
 fn request_can_change_generation_only_under_exact_model_delegation() -> Result<()> {
     let file = parse(
         r#"

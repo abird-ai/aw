@@ -114,6 +114,8 @@ Profile selection and Session policy refusals use one JSONL error.
 A valid request does not repair an invalid Session during startup.
 In an already selected SDK Turn, check media and visible tools against
 the effective request, not the generation settings it replaced.
+Deterministic Chat resets temperature to zero. Check the bound and
+writer even if the resulting value is unchanged.
 Revalidate the selection between protocol and metadata callbacks.
 Keep metadata resolution separate from generation checks. Device run
 checks the final token cap after model policy and pins the grant before
