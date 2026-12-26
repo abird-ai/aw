@@ -166,7 +166,8 @@
   input. If a lifetime shows work but the write total is missing,
   inclusive input stays unknown.
   Chat reasoning deltas, unlike requested effort, can leave the
-  ordinary output split unknown. Gemini keeps candidate pricing
+  ordinary output split unknown even alongside a provider error.
+  That frame contributes no answer or calls. Gemini keeps candidate pricing
   separate: thought text without a count blocks only the total.
   Corrections replace known modalities. Stream loss does not establish
   zero thoughts or tool work. Invalid hosted-search containers block

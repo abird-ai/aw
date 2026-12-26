@@ -435,7 +435,10 @@ user's settings elsewhere.
   Neither totals nor cache misses are extra billable units.
 - Nonempty Chat `reasoning_content` or Gemini `thought: true` text
   shows reasoning, not its token count. On Chat, a missing split
-  leaves positive output unpriced. Gemini thoughts are additional:
+  leaves positive output unpriced. This includes a single valid
+  reasoning delta alongside a provider error: the meter retains the
+  reported counts but the decoder rejects the frame. No reasoning
+  is inferred from the error body. Gemini thoughts are additional:
   `Attempt::estimate()` keeps the independent candidate line. With
   thought text but no `thoughtsTokenCount`, it withholds the total even
   for zero candidate tokens. Both gaps are `MissingDetail(ReasoningToken)`.

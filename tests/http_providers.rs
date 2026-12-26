@@ -815,6 +815,73 @@ async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> 
 }
 
 #[tokio::test]
+async fn chat_error_keeps_reasoning_evidence_without_releasing_the_delta() -> aw::Result<()> {
+    use aw::{
+        catalog::RateUnit::*,
+        metering::{Gap, Outcome as Dispatch},
+    };
+    use serde_json::json;
+
+    let private = "hidden-reasoning";
+    for (earlier, index, current, count, subtotal) in [
+        ("", 0, "", None, 9),
+        ("", 0, private, Some(0), 9),
+        ("", 1, private, None, 9),
+        (private, 0, "", None, 7),
+        ("", 0, private, None, 7),
+    ] {
+        let first = json!({"choices":[{"delta":{"reasoning_content":earlier}}]});
+        let error = json!({
+            "error":{"message":"hidden-error"},
+            "usage":{"prompt_tokens":7,"completion_tokens":2,
+                "completion_tokens_details":{"reasoning_tokens":count}},
+            "choices":[{"index":index,"delta":{"content":"hidden-answer","reasoning_content":current,
+                "tool_calls":[{"index":0,"id":"a","function":{"name":"echo","arguments":"{}"}}]},
+                "finish_reason":"tool_calls"}]
+        });
+        let body = format!("data: {first}\n\ndata: {error}\n\ndata: [DONE]\n\n");
+        let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
+        let (mut agent, rx) = metered_echo_agent(config::ProviderKind::Openai, base)?;
+        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        request.await.unwrap();
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert!(turn.answer.is_empty() && turn.tool_records.is_empty());
+        assert_eq!(turn.invocations.len(), 1);
+
+        let mut report = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(report.outcome, Dispatch::Unconfirmed);
+        let encoded = serde_json::to_string(&(&turn, &report)).unwrap();
+        assert!(!encoded.contains("hidden-") && !encoded.contains("saw_reasoning"));
+        let usage = &report.observation.usage;
+        assert_eq!(usage.totals.input_tokens, Some(7));
+        assert_eq!(usage.totals.output_tokens, Some(2));
+        assert_eq!(usage.reasoning, count);
+
+        report.quote = Some(micro_quote("writer", &[InputToken, OutputToken]));
+        let estimate = report.estimate();
+        assert_eq!(estimate.total_pico_usd(), None);
+        assert_eq!(
+            estimate.subtotal_pico_usd,
+            Some(subtotal * 1_000_000),
+            "{estimate:?}"
+        );
+        assert_eq!(estimate.lines[&InputToken].quantity, 7);
+        if subtotal == 7 {
+            assert_eq!(estimate.lines.len(), 1);
+            assert_eq!(
+                estimate.gaps,
+                [Gap::MissingDetail(ReasoningToken), Gap::UnconfirmedStream].into()
+            );
+        } else {
+            assert_eq!(estimate.lines[&OutputToken].quantity, 2);
+            assert_eq!(estimate.gaps, [Gap::UnconfirmedStream].into());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn openai_stream_and_request_shape() {
     let (base, request) = fixture(200, "text/event-stream", sse("héllo 🐦")).await;
     let mut p = config::builtins().remove("llama").unwrap();

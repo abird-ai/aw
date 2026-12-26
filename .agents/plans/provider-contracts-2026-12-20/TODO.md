@@ -712,6 +712,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Chat on `6343ac70`: a nonempty reasoning delta one frame
+  before an error left 7 µUSD of input priced. The same delta beside
+  the error and 7/2 usage incorrectly priced 9 µUSD. Observe the
+  single choice before rejection, not the error body. Both unconfirmed
+  reports now keep just 7 µUSD and `MissingDetail(ReasoningToken)`.
+  Empty text, an invalid choice index and explicit zero kept the
+  9 µUSD subtotal. No total or private content.
+  Seven `aw --output-format jsonl` cases: each of five errors kept
+  one failed attempt with null usage. Filtered stayed incomplete
+  with 7/2. Only the clean case read the fixture and sent a second
+  POST. `cargo test -p aw-providers --features prompt-media --lib`
+  162/162, `cargo test -p aw-cli --test http_providers` 57/57,
+  stateless 47/47, tool loop 16/16 and retry 6/6. Fmt, scoped strict
+  Clippy, feature checks, full build, five CLI codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] On `38caeb8c`, Chat co-reported 3 cache hits, 0 misses and
   4 audio tokens without a prompt count. A correction to 0 audio and
   3/2 totals restored a false 5 µUSD estimate. Keep the answer and

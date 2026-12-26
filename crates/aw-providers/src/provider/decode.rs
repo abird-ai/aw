@@ -132,7 +132,7 @@ impl OpenAiDecoder {
     pub(super) fn event_observed(
         &mut self,
         data: &str,
-        mut observation: Option<&mut crate::metering::Observation>,
+        observation: Option<&mut crate::metering::Observation>,
     ) -> Result<Decoded> {
         if self.ended {
             return Err(Error::Protocol("data after provider completion"));
@@ -167,8 +167,20 @@ impl OpenAiDecoder {
         }
         let o: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
-        if let Some(obs) = observation.as_deref_mut() {
+        let choices = o.get("choices").and_then(Value::as_array);
+        let choice = choices.and_then(|items| single_choice(items));
+        let delta = choice.and_then(|c| c.get("delta"));
+        let reasoning = delta
+            .and_then(|d| d.get("reasoning_content"))
+            .filter(|v| !v.is_null());
+        if let Some(obs) = observation {
             obs.openai(&o, data, false);
+            // A rejected frame can still report inclusive output. Observe
+            // the split evidence without accepting or retaining the delta.
+            obs.saw_reasoning |= self.meta.finish_reason.is_empty()
+                && reasoning
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
         }
         if o.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("provider error event (body withheld)"));
@@ -180,21 +192,15 @@ impl OpenAiDecoder {
                 &u["completion_tokens"],
             );
         }
-        let choices = o
-            .get("choices")
-            .and_then(Value::as_array)
-            .ok_or(Error::Protocol("missing choices"))?;
+        let choices = choices.ok_or(Error::Protocol("missing choices"))?;
         if choices.is_empty() {
             return Ok(Decoded::default());
         }
         if !self.meta.finish_reason.is_empty() {
             return Err(Error::Protocol("choice after Chat finish reason"));
         }
-        let choice =
-            single_choice(choices).ok_or(Error::Protocol("multiple choices unsupported"))?;
-        let d = choice
-            .get("delta")
-            .ok_or(Error::Protocol("missing delta"))?;
+        let choice = choice.ok_or(Error::Protocol("multiple choices unsupported"))?;
+        let d = delta.ok_or(Error::Protocol("missing delta"))?;
         if self.structured_answer {
             if let Some(part) = d.get("refusal").filter(|v| !v.is_null()) {
                 self.refused |= !part
@@ -203,14 +209,11 @@ impl OpenAiDecoder {
                     .is_empty();
             }
         }
-        if let Some(part) = d.get("reasoning_content").filter(|v| !v.is_null()) {
+        if let Some(part) = reasoning {
             let part = part
                 .as_str()
                 .ok_or(Error::Protocol("invalid chat continuation delta"))?;
             self.saw_reasoning |= !part.is_empty();
-            if let Some(obs) = observation {
-                obs.saw_reasoning |= self.saw_reasoning;
-            }
             if self.capture_reasoning {
                 if self.reasoning.len().saturating_add(part.len()) > MAX_REASONING {
                     return Err(Error::Limit("chat continuation exceeds 128 KiB"));
