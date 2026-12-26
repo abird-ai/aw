@@ -162,6 +162,8 @@
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
   The meter's name selects the rate card, not a name on the cache.
   Missing rates on a named card stay unknown even with shared prices.
+  Manual catalogs hide discovery prices, not saved overrides. Check
+  quote freshness separately from the model's observation time.
   A picoUSD sum can overflow even when each line fits. Keep those
   lines, not a subtotal or comparison.
   At the winning prompt threshold compare exact picoUSD rates for
@@ -169,7 +171,7 @@
   An OpenRouter override without prices leaves the tariff unresolved.
   It is not a typed sparse override or an explicit zero.
   A missing time cannot change a band excluded by prompt size or
-  displaced by a higher match. Check quote freshness separately.
+  displaced by a higher match.
   A cached-audio price can require a split even without a generic read
   rate. Unknown cache overlap is not a counter overrun. It blocks
   token pricing, not an independent fee per dispatched image.

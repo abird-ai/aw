@@ -1255,8 +1255,9 @@ mod tests {
     #[tokio::test]
     async fn policy_reprojects_one_snapshot_and_manual_catalog_replaces_all_sources() {
         use crate::config::ModelPolicy;
+        use crate::metering::{estimate, Breakdown, Gap};
         let root = temp_dir("scope");
-        let cache = Cache::at(&root);
+        let cache = Cache::at(&root).for_connection("lab").unwrap();
         let mut profile =
             Profile::for_endpoint(ProviderKind::Anthropic, "https://api.anthropic.com/v1");
         profile.policy = ModelPolicy {
@@ -1269,7 +1270,16 @@ mod tests {
             context_tokens: Some(4096),
             ..ModelInfo::configured(id.into())
         };
-        let models = vec![observed("first"), observed("second")];
+        let mut second = observed("second");
+        second.facets.tariff = Some(ReportedTariff {
+            per_unit: [
+                (RateUnit::InputToken, ReportedRate::Usd("0.000001".into())),
+                (RateUnit::OutputToken, ReportedRate::Usd("0.000002".into())),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let models = vec![observed("first"), second.clone()];
         let saved = cache.store(&profile, models, now().unwrap()).unwrap();
         assert_eq!(saved.models, [observed("first")]);
 
@@ -1279,9 +1289,15 @@ mod tests {
         assert!(cache.detail(&profile, "first").unwrap().is_none());
         let view = cache.view(&profile).unwrap();
         assert_eq!(view.models.len(), 1);
-        assert_eq!(view.models[0].info, observed("second"));
+        assert_eq!(view.models[0].info, second);
         assert_eq!(view.models[0].projected.context_tokens, Some(8192));
         assert_eq!(view.models[0].policy_sources, [PolicySource::Provider]);
+
+        let reported = view.models[0].pricing.clone().unwrap();
+        assert_eq!(reported.origin, PriceOrigin::ProviderReported);
+        cache
+            .set_price(&profile, "second", reported.clone())
+            .unwrap();
 
         profile.model = Some("configured".into());
         profile.policy = ModelPolicy {
@@ -1297,6 +1313,33 @@ mod tests {
             manual.models[0].info,
             ModelInfo::configured("second".into())
         );
+        // Manual listing hides the observation, not an identical named price.
+        let usage = Breakdown::from_disjoint_tokens(1, 2, 0, 0, 0, 0).unwrap();
+        let expiry = saved.fetched_at + CACHE_TTL_SECS;
+        let named = cache.quote(&profile, "second").unwrap().unwrap();
+        assert_eq!(named.origin, PriceOrigin::ConnectionOverride);
+        assert_eq!(named.observed_at, None);
+        assert_eq!(
+            manual.models[0].pricing.as_ref().unwrap().origin,
+            named.origin
+        );
+        let price = |quote: &crate::metering::Quote, at| estimate(Some(quote), &usage, Some(at));
+        assert_eq!(price(&named, expiry + 1).estimated_micro_usd(), Some(5));
+        cache.remove_price(&profile, "second").unwrap();
+        assert!(cache.quote(&profile, "second").unwrap().is_none());
+
+        profile.policy.catalog = None;
+        profile.policy.discovery = Some(DiscoveryMode::Cached);
+        let restored = cache.detail(&profile, "second").unwrap().unwrap();
+        assert_eq!(reported.estimate_micro_usd(1, 2), Some(5));
+        assert_eq!(restored.model.pricing, Some(reported));
+        let quote = cache.quote(&profile, "second").unwrap().unwrap();
+        assert_eq!(quote.origin, PriceOrigin::ProviderReported);
+        assert_eq!(quote.observed_at, Some(saved.fetched_at));
+        assert_eq!(price(&quote, expiry).estimated_micro_usd(), Some(5));
+        let stale = price(&quote, expiry + 1);
+        assert_eq!(stale.gaps, [Gap::StaleQuote].into());
+        assert_eq!(stale.estimated_micro_usd(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -800,6 +800,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Manual `catalog` replacement hid the discovery row, not its
+  independently saved user price. `include` kept the observation.
+  SDK named and reported rates both estimated 5 µUSD for one input
+  and two output tokens ($1/$2 per MTok). After named removal,
+  manual mode had no quote. Restoring cached discovery gave 5 µUSD
+  at 86,400 seconds and `StaleQuote` without a total one second later.
+  The simple fixed rate is not itself a freshness check.
+  Isolated minimal and full CLI: 15/15 `model show`, `model price
+  show` and `estimate` comparisons per build. Named 3,500 and
+  shared 3,000 µUSD for 1,000/1,000 tokens with or without discovery.
+  One keyless GET per build, no POST; manual refresh denied. No
+  provider quote inferred from compatible metadata. Provider media
+  library 166/166, fmt and strict provider Clippy passed; two existing
+  minimal warnings. No production change.
+
 - [x] On `194c0e2b`, a generic cache-read rate without a separate
   cached-audio rate priced all five prompt audio tokens as uncached
   when reads were missing. Seven input, two output, one request and

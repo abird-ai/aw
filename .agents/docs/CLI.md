@@ -919,6 +919,11 @@ Use `--model-price-scope endpoint` to inspect or change that layer across
 names. Removing a named override reveals lower layers, not necessarily
 an unknown price. Renaming a connection does not move its rates.
 
+A manual `catalog` hides discovery metadata and reported prices, not
+saved overrides. With `model show`, `selection.fresh` describes the
+model observation. With `model price estimate`, `fresh` describes the
+selected quote and is null for user prices.
+
 For an allowed, unlisted ID with a saved rate, `model price show`
 can display that rate even when the connection's generation defaults
 are incompatible. Check `selection.pricing` and `selection.info.origin`
