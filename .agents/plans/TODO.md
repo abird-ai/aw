@@ -7,17 +7,10 @@
 - [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1 local build ready; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)
 - [~] P1 release-readiness — @pvl — [details](release-readiness/TODO.md)
-- [~] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — Shared-first process/Job/Task/MCP convergence for dotlink v0.17.4; mounts tracked separately — [details](017-shared-runtime-convergence-2026-11-18/README.md)
+- [!] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — host scope landed; owner-deferred Windows and macOS checks — [TODO](017-shared-runtime-convergence-2026-11-18/TODO.md)
 - [~] P1 dl200-unified-jobs-agent-events-2026-11-20 — @pvl — R6 approved local scope qualified (43/43); reuse existing owners. Strong launcher, production and release gates separate — [TODO](dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
 - [~] P2 workspace-views — @pvl — [details](workspace-views/TODO.md)
-
-- [~] P2 dotlink-tool-port — @pvl — Dotlink-native filesystem tools under AW authorization and model-directed execution — [details](dotlink-tool-port/README.md)
-
-- [~] P2 ai-native-tool-output-grep-2026-11-15 — @pvl — Shared compact Job get/read/ACK and grep context parity, AW first — [details](ai-native-tool-output-grep-2026-11-15/README.md)
-
-- [~] P2 ai-native-toolset-builder-2026-11-15 — @pvl — Canonical configurable toolset factory before product-specific choices — [details](ai-native-toolset-builder-2026-11-15/README.md)
-
-- [~] P2 pre-017-shared-convergence-2026-11-18 — @pvl — Shared-first pre-v0.17 receipt metadata, Job page defaults and dotlink parity — [details](pre-017-shared-convergence-2026-11-18/README.md)
+- [!] P2 dotlink-tool-port — @pvl — Linux port landed; consumer checks for later grep changes await an authorized AW repin — [TODO](dotlink-tool-port/TODO.md)
 
 ## Icebox
 
@@ -25,6 +18,10 @@
 - [ ] restored-state-authority — [details](restored-state-authority/TODO.md)
 
 ## Closed
+
+- [x] pre-017-shared-convergence-2026-11-18 — `792f0b38`, dotlink `4f60bc3` — 2026-12-27 — scoped receipts and page defaults reconciled — [record](pre-017-shared-convergence-2026-11-18/TODO.md)
+- [x] ai-native-toolset-builder-2026-11-15 — `7e6fe20`, dotlink `5381729` — 2026-12-27 — builder and B6 adoption reconciled — [record](ai-native-toolset-builder-2026-11-15/TODO.md)
+- [x] ai-native-tool-output-grep-2026-11-15 — `beef1bc`, dotlink `4f343c3` — 2026-12-27 — delivery, grep and D1–D4 reconciled — [record](ai-native-tool-output-grep-2026-11-15/TODO.md)
 
 - [x] 017-sandbox-mount-convergence-2026-11-18 — AW `f711e95c`, dotlink `a1c4fe8` — 2026-12-27 — Linux mounts and profile v13, published — [record](017-sandbox-mount-convergence-2026-11-18/TODO.md)
 - [x] 017-stop-provenance-2026-11-18 — `796225e` — 2026-11-18 — physical signal identity/lifecycle separation; remaining work absorbed by shared runtime master plan — [record](../archive/2026-q4/plans/017-stop-provenance-2026-11-18/TODO.md)

@@ -19,15 +19,13 @@ Review base before the signed follow-up: `7d09d5f`.
 
 ## Reconciled scope
 
-- [x] B6. Cross-product public defaults/metadata adoption is complete on the
-  current dotlink worktree against published AW `7e6fe20`: canonical
+- [x] B6. Dotlink `5381729` consumed published AW `7e6fe20`: canonical
   filesystem, shell, batch and finite Job MCP metadata share one Toolset
   projection; runtime authority remains product-owned.
-- [x] Product-specific receipt/timestamp/turn-horizon behavior is now an
-  explicit host decision: dotlink keeps shared receipt timestamps/checkpoint
-  guidance **disabled** until it has a typed shared receipt projection. Do not
-  parse/decorate its existing free-form MCP result text. The shared renderer
-  remains clock-free and authority-free.
+- [x] Timestamps and turn horizons are explicit host choices. Dotlink
+  adopted [scoped receipts](../pre-017-shared-convergence-2026-11-18/TODO.md)
+  in `4f60bc3`. The shared renderer remains clock-free and authority-free;
+  no parsing or rewriting free-form results.
 - [x] Job observation semantics remain owned by the Job output/grep plan and are
   now implemented there: settle-only event-driven `jobs_get` plus byte/EOF-aware
   finite `jobs_read`, with journal-unknown observation fences.

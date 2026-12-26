@@ -44,8 +44,8 @@ Review base before the signed follow-up: `7d09d5f`.
 - [x] E. Shared grep symmetric/asymmetric context up to 128 in schema/request/search, exact file/dir, output budgets and direct/Graph conformance.
 - [x] F. Catalog/description limits and unified tests for shared direct/Graph surface; no new generic registry or hidden model-facing `jobs_*` leaves.
 - [x] G. The reviewed shared checkpoints `be6d48d`, `26a8c78`, and
-  writer-quiescence follow-up `beef1bc` are published; the current uncommitted
-  dotlink tree consumes `beef1bc`. D1 shared output and D2 grep convergence are complete there. The
+  writer-quiescence follow-up `beef1bc` are published. Dotlink `4f343c3`
+  consumed `beef1bc` for D1–D4; `5381729` advanced to `7e6fe20` for B6. The
   first D3 owner-policy checkpoint also removed dotlink's private native-Task
   output-owner hash: standalone shell planning now declares
   `task_result_eligible=true` and uses shared `task_result_owner(id,1)`, while
@@ -63,7 +63,7 @@ Review base before the signed follow-up: `7d09d5f`.
   repo-wide Markdown and all Nix check derivations are green; the hermetic Nix
   test fixture supplies pinned Bash explicitly. Native full Bubblewrap plus all
   seven targeted GPU/KVM/device-security cases are green. Dotlink D1–D4 are
-  complete; only separately authorized publication/signing/release actions remain.
+  complete. These are historical results; release actions remain separate.
 
 ## Working checkpoint — 2026-11-15 (uncommitted)
 

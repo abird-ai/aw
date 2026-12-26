@@ -6,7 +6,7 @@ Design/decisions: [README.md](README.md).
 
 ## Current scope — 2026-12-27
 
-- [x] Shared filesystem follow-up: omitted grep context sides inherit
+- [x] `0aa9f7c0` — omitted grep context sides inherit
   `context`, explicit zero overrides it and null is invalid. Relative
   filters and displayed paths preserve the caller's root. An exact file
   cannot override exclusion of a parent with a nested whitelist; a named
@@ -16,6 +16,11 @@ Design/decisions: [README.md](README.md).
   `aw-tools` (364) and `aw-tools-adapter` (356), no-default and read-only
   feature checks, strict affected Clippy and formatting passed. Drive and
   UNC spellings used synthetic backends, not Windows execution.
+- [x] `97dfbdcb` — explicitly ran both ignored `aw-mcp` live dotlink stdio
+  tests against the locally built Linux working tree with `c840dc4`.
+  Typed `bread` media and signed `jobs_read` passed: an eight-byte tail
+  returns absolute offsets, cannot ACK a gap and permits ACK after delivery
+  of the prefix. Strict MCP Clippy passed. MCP media is not Agent disclosure.
 - [x] A8 landed in dotlink `b31683c`; the current published mount consumer
   uses AW `f711e95c`, **not** this later filesystem follow-up. The historical
   vocabulary is superseded by the shared Toolset, direct-only `bread`,
@@ -24,9 +29,18 @@ Design/decisions: [README.md](README.md).
 - [x] Repeated the ignored `jobs_list` binary-copy recovery with the built
   `aw-owner-client-example` / `copy_finite` and isolated Python bridge.
   The existing original-owner ACK recovery passed.
-- [ ] Native Windows/macOS checks, provider-visible tool-result media,
-  strong containment and any further recovery contract remain separate.
-  Older dated boxes are historical, not a request for a new rename matrix.
+- [x] Shared backends and A8 supersede the older port and rename lists.
+  [Job output / grep](../ai-native-tool-output-grep-2026-11-15/TODO.md)
+  covers context coalescing, paging, waits and ACK. Follow
+  [shared Process custody](../017-shared-runtime-convergence-2026-11-18/TODO.md)
+  and [DL-200](../dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
+  for scheduling, retention, recovery and later qualification. The older
+  dated boxes below are historical, not new implementation obligations.
+- [!] At the next authorized published AW repin, check omitted, zero and
+  null grep sides and excluded-parent versus named-directory behavior
+  through dotlink stdio. Do not pin unpublished source.
+- Native Windows/macOS, provider-visible tool-result media, strong
+  containment and additional recovery contracts remain separate.
 
 ## AW post-merge status — 2026-11-18
 

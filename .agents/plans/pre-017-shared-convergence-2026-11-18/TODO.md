@@ -5,6 +5,14 @@ Reference range: dotlink `84cd9b7..3317429` (55 commits; before v0.17.0 release 
 Canonical design: [README.md](README.md)
 Commit accounting: [AUDIT.md](AUDIT.md)
 
+Base: `30dc55a`
+
+## Committed
+
+- `723ec24d`, `792f0b38` — scoped receipts and page profiles, then bounded
+  Host tool results. Dotlink `4f60bc3` consumed the published AW checkpoint.
+  Sections A–G are complete for that scope. Later changes are noted below.
+
 ## A. Freeze scope and invariants
 
 - [x] Define cutoff immediately before the v0.17.0 release commit; account for
@@ -41,9 +49,8 @@ Commit accounting: [AUDIT.md](AUDIT.md)
 - [x] Focused shared tests: all/category/include/exclude precedence, exclude
       wins, effective-empty scope, timestamp enabled/disabled, missing host
       timestamp, compact budget edge and exhaustive operation mapping.
-- [ ] Product/MCP tests for raw/structured/media payload identity and exact
-      replay-vs-fresh-observation timestamp behavior remain in section F after
-      dotlink consumes the reviewed shared pin.
+- [x] Dotlink consumer checks cover unchanged payloads and first-finalization
+      versus fresh-observation timestamps. See F and G.
 
 ## C. Shared Job read-page profile
 
@@ -111,54 +118,42 @@ Commit accounting: [AUDIT.md](AUDIT.md)
 - [x] Review exact AW owned diff and existing unrelated dirty docs/staging;
       only this plan/queue + `aw-tools`/adapter owned source enters the checkpoint.
 - [x] Create signed AW implementation checkpoint.
-- [ ] Publish AW only with separate explicit authorization.
-- [ ] Repin dotlink `aw-tools`, `aw-tools-fs-unix`, `aw-tools-fs-win` and all lock
-      records together to the exact published AW commit.
-- [x] No temporary sibling/path dependencies.
+- [x] Dotlink `4f60bc3` pinned `aw-tools`, `aw-tools-fs-unix`,
+      `aw-tools-fs-win` and all three AW lock entries to published
+      `792f0b38`. Checked manifest, lock and ancestry on both remote-tracking
+      main branches. No sibling or path override.
 
 ## F. Dotlink product integration
 
-- [ ] Build one shared Toolset with timestamp scope `Process | Batch | Jobs`.
-- [ ] Set `checkpoint_minutes = Some(30)`.
-- [ ] Append shared model instructions exactly once to MCP server instructions.
-- [ ] Attach selected timestamp to `CallToolResult._meta` under a namespaced
-      shared receipt key: `io.abird/receipt`.
-- [ ] Ensure model visibility with a separate receipt content block when the
-      timestamp is not already part of a compact typed receipt; never mutate
-      raw/structured/media payloads.
-- [ ] `jobs_read` pages receive the same selected response timestamp.
-- [ ] Dotlink JobProfile read default =
-      `min(256 KiB, configured max_output_bytes)` and max =
-      `max_output_bytes`.
-- [ ] Restore omitted synchronous shell `max_output_bytes` default to
-      `min(256 KiB, configured max_output_bytes)`; explicit requests still clamp
-      to the configured ceiling.
-- [ ] Schema/descriptions derive the same default/max values as runtime.
-- [ ] Preserve current hosted response-window, Task/replay, D1-D4 output-owner,
-      guard-generation and B6 Toolset authority invariants.
+- [x] Process, Batch and Jobs select scoped `io.abird/receipt` timestamps.
+      Keep raw text, structured data and media intact; use a separate
+      marker if the timestamp is not already visible. Preserve first
+      finalization on replay; timestamp new page observations separately.
+- [x] Default Job page and synchronous shell output to the lesser of 256 KiB
+      and the configured maximum. Derive schema and validation from the same
+      limits. The serialized transport ceiling can still narrow a response.
+- Superseded: no global 30-minute instruction. The shared profile selects
+  `checkpoint_minutes: None`. Only capped product surfaces give guidance
+  (35-minute horizon, checkpoint at 25 minutes). See dotlink
+  `src/mcp/tools/shared_native.rs` and `src/mcp.rs`.
 
-## G. Pre-v0.17 equivalence qualification
+## G. Tests and verification
 
-- [ ] Configuration v11/v12 migration and strict decode.
-- [ ] CLI/environment precedence including `DOTLINK_VERBOSITY`,
-      `--no-serialize`, `--no-tunnel`, profile/config override handling.
-- [ ] NixOS single-settings/staged config/ambiguity failures.
-- [ ] Explicit-file grep + context 0..128 and current shared Graph parity.
-- [ ] Authenticated response-window wait narrowing and generic MCP progress.
-- [ ] Native Task replay/result identity.
-- [ ] Current shared Jobs get/read/ACK behavior proves the old tail/page intent
-      without restoring legacy line-tail/job_output APIs.
-- [ ] Dotlink all-target/all-feature check, strict Clippy, full binary +
-      integrations, fmt/diff, Nix and native Bubblewrap/security gates as
-      available.
-- [ ] Record any release behavior that is intentionally superseded rather than
-      silently claiming byte-identical parity.
+- [x] Dotlink `4f60bc3`: see its `pre-017-main-convergence-2026-11-18`
+      checklist for configuration migration/strict decoding, CLI/environment
+      precedence, staged NixOS settings, exact-file and Graph grep, scoped
+      timestamps, page defaults and the Linux gates.
+- [x] [Shared runtime](../017-shared-runtime-convergence-2026-11-18/TODO.md)
+      and the dotlink consumer `648519a` cover response windows, MCP progress,
+      native Task identity, delivery/ACK and retirement. Signed byte tails
+      and hosted replay were subsequently qualified locally in dotlink
+      `c840dc4` and `db6eea9`. No legacy line-tail or `job_output` API.
+- These are checkpoint results, not a fresh run of historical revisions.
+  Platform and deployment gates remain with the release and runtime plans.
 
-## H. Deferred
+## H. Outside this checkpoint
 
-- [ ] v0.17.0 release commit and later v0.17.x work.
-- [ ] v0.17.2 generic shell mounts/config v13.
-- [ ] post-v0.17.3 Process signal identity / stop provenance / lifecycle log.
-- [ ] Any v0.17.x version/tag/release work.
-
-Do not begin H until A-G are complete.
+- [Process stop provenance](../017-shared-runtime-convergence-2026-11-18/TODO.md)
+  and [mounts / v13](../017-sandbox-mount-convergence-2026-11-18/TODO.md)
+  have their own owners and checks.
+- No v0.17.x version, tag or release action implied.
