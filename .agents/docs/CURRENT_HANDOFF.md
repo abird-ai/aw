@@ -6,12 +6,13 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [native model preflight](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Compare SDK and CLI rejection of unusable path IDs before a Turn.
-  Check the Flash-Lite budget boundary without live calls.
+- **Next offline:** [further request coverage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Start with documented exact-model controls. Compare local selection,
+  an admitted snapshot and the wire request in an isolated fixture.
+  Do not infer new model rules from an alias or from a listing.
 - **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
-  and [discovery, admission and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
-  Provider media 127/127, CLI HTTP 25/25, five-codec CLI, Chrome,
+  and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
+  Provider media 128/128, CLI HTTP 25/25, five-codec CLI, Chrome,
   recovery, native PTY 15/15, formatting, scoped strict Clippy and
   builds passed. Two existing minimal warnings. No live provider,
   invoice or owner UX acceptance.
@@ -22,6 +23,8 @@
   fields fail refresh without replacing the prior snapshot. Refresh
   explicitly to pick up tighter limits; no migration or grant. Local
   context limits apply to generation even without a snapshot.
+  Gemini model paths and Azure deployment names are checked during
+  generation preflight, not just when constructing the URL.
   OpenRouter checks inherited controls and schemas attached later.
   An OpenRouter effort list must name `"none"` for explicit off. DeepSeek
   off sends a switch, not an effort. A selected list constrains explicit

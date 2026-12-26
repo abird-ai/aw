@@ -1116,7 +1116,7 @@ impl Profile {
         }
         if self.kind == ProviderKind::Azure {
             for model in self.model.iter().chain(&self.models) {
-                self.inference_endpoint(model)?;
+                self.inference_model(model)?;
             }
         }
         if let Some(env) = &self.api_key_env {
@@ -1229,38 +1229,42 @@ impl Profile {
 }
 
 impl Profile {
+    // Only URL construction uses the stripped name. Policy, grants and
+    // request bindings keep the exact model selected by the caller.
+    fn inference_model<'m>(&self, model: &'m str) -> Result<&'m str> {
+        match self.kind {
+            ProviderKind::Azure if !valid_model_segment(model, 64) => Err(Error::Config(
+                "Azure model must be a single deployment name".into(),
+            )),
+            ProviderKind::Gemini => {
+                let name = model.strip_prefix("models/").unwrap_or(model);
+                if !valid_gemini_id(name) {
+                    return Err(Error::Config(
+                        "Gemini model must be a bounded model ID, not a URL/path".into(),
+                    ));
+                }
+                Ok(name)
+            }
+            _ => Ok(model),
+        }
+    }
+
     /// Selected-model endpoint for native APIs whose model is part of the URL.
     /// Keep model IDs as one URL segment, never accept arbitrary relative paths
     /// or a user-controlled query component.
     pub fn inference_endpoint(&self, model: &str) -> Result<Url> {
         let mut url = self.endpoint()?;
+        let name = self.inference_model(model)?;
         if self.kind == ProviderKind::Azure {
-            if model.is_empty()
-                || model.len() > 64
-                || matches!(model, "." | "..")
-                || !model
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                return Err(Error::Config(
-                    "Azure model must be a single deployment name".into(),
-                ));
-            }
             url.path_segments_mut()
                 .expect("validated HTTP URL")
-                .extend([model, "chat", "completions"]);
+                .extend([name, "chat", "completions"]);
             url.query_pairs_mut()
                 .append_pair("api-version", "2024-10-21");
             return Ok(url);
         }
         if self.kind != ProviderKind::Gemini {
             return Ok(url);
-        }
-        let name = model.strip_prefix("models/").unwrap_or(model);
-        if !valid_gemini_id(name) {
-            return Err(Error::Config(
-                "Gemini model must be a bounded model ID, not a URL/path".into(),
-            ));
         }
         let prefix = url.path().trim_end_matches("/models");
         url.set_path(&format!("{prefix}/models/{name}:streamGenerateContent"));
@@ -1271,8 +1275,12 @@ impl Profile {
 
 // The single path segment after the optional `models/` prefix.
 pub(crate) fn valid_gemini_id(name: &str) -> bool {
+    valid_model_segment(name, 128)
+}
+
+fn valid_model_segment(name: &str, max: usize) -> bool {
     !matches!(name, "" | "." | "..")
-        && name.len() <= 128
+        && name.len() <= max
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))

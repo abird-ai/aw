@@ -2567,15 +2567,15 @@ fn run_agent_with_shell_containment(
         Ok(options) => options,
         Err(error) => return option_error(error, true),
     };
-    if !turn_options.is_empty()
-        && (!args.print
-            || args.rpc_stdio
-            || mcp_stdio
-            || args.web
-            || args.agent_mode
-            || args.open_workspace_ui
-            || args.app_mode != AppModeArg::Agent)
-    {
+    let local_one_shot = args.no_state
+        && args.print
+        && !args.rpc_stdio
+        && !mcp_stdio
+        && !args.web
+        && !args.agent_mode
+        && !args.open_workspace_ui
+        && args.app_mode == AppModeArg::Agent;
+    if !turn_options.is_empty() && !local_one_shot {
         return Err(Error::Denied(
             "per-Turn options require a local one-shot Agent",
         ));
@@ -3310,9 +3310,13 @@ fn run_agent_with_shell_containment(
         args.model.is_none() && saved.is_none() && !wants_host,
     )?;
     profile.validate()?;
-    let turn_options = match args.turn_options.bind_snapshot(turn_options, &profile) {
-        Ok(options) => options,
-        Err(error) => return option_error(error, true),
+    let turn_options = if local_one_shot {
+        match args.turn_options.preflight(turn_options, &profile) {
+            Ok(options) => options,
+            Err(error) => return option_error(error, true),
+        }
+    } else {
+        turn_options
     };
     let selected_project_skills = args
         .skills

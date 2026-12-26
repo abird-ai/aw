@@ -98,7 +98,7 @@ class Responses(BaseHTTPRequestHandler):
             yield "[DONE]"
             return
         if server.mode == "video":
-            model = "fixture" if terminal else "gemini-2.5-flash"
+            model = "fixture" if terminal else server.video_model
             assert self.path == f"/v1beta/models/{model}:streamGenerateContent?alt=sse", self.path
             if not terminal:
                 server.generation = request.get("generationConfig")
@@ -381,7 +381,7 @@ def exercise(aw, root, server):
     server.video = clip.read_bytes()
     video = ["--agent-input-media", clip, "--agent-input-text", "What changed?"]
     # A malformed second page must not replace the previously admitted 128-token model.
-    flash = "gemini-2.5-flash"
+    flash = server.video_model = "gemini-2.5-flash"
     config.write_text(f'[profiles.gemini]\nkind = "gemini"\nmodel = "{flash}"\napi_key_env = "AW_FIXTURE_KEY"\n'
                       f'base_url = "http://127.0.0.1:{server.server_port}/v1beta"\ntemperature = 0.4\n'
                       f'[profiles.gemini.policy.models."{flash}"]\nreasoning_effort = "instant"\n')
@@ -433,6 +433,23 @@ def exercise(aw, root, server):
     for profile in ("ollama", "gemini"):
         proc = native(profile, profile, tools=True)
         assert proc.returncode != 0 and server.calls == 7, proc
+
+    lite = server.video_model = "gemini-2.5-flash-lite"
+    before = server.catalog_reads
+
+    def manual_request(model, **controls):
+        return run(profile="gemini", model=model, with_schema=False, prompt=None,
+                   parts=["--model-request", json.dumps(controls), *video])
+
+    for proc in (manual_request(lite, options={"type": "gemini", "thinking_budget": 511}),
+                 manual_request("models/models/writer", max_tokens=128),
+                 run(profile="gemini", model="bad/path", with_schema=False, tools=False)):
+        assert proc.returncode == 2 and server.calls == 7 and server.catalog_reads == before, proc
+        frame = json.loads(proc.stdout)
+        assert frame["type"] == "error" and frame["data"] == {"code": "invalid_configuration", "needs_inspection": False}, frame
+    result = settled(manual_request(lite, options={"type": "gemini", "thinking_budget": 512}), 0)
+    assert server.catalog_reads == before and server.calls == 8 and result["answer"] == "Received."
+    assert server.generation["thinkingConfig"] == {"thinkingBudget": 512}, server.generation
 
     def check(profile, protocol, terminal, expected, *inputs):
         server.terminal = terminal

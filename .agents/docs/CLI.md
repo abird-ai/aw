@@ -806,6 +806,10 @@ list must allow `request`; allowing `session` alone is insufficient.
 A known local context limit applies even without discovery. For example,
 with `context_tokens = 512`, a request for 513 fails before dispatch.
 A cached limit of 256 applies only if you select that snapshot.
+Local `--state-memory-only --output-print` also checks the selected
+model without `--model-request`. An invalid Gemini path such as
+`models/models/writer` fails before a Turn starts. In JSONL the error
+is `invalid_configuration` with `needs_inspection: false`.
 
 Add `--model-require-snapshot` with or without `--model-request` to require
 a fresh [cached observation](SDK.md#require-a-model-snapshot) for this exact

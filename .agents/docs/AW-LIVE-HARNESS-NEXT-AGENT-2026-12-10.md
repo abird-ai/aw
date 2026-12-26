@@ -4,12 +4,12 @@
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
 Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with
-native model preflight. Reproduce offline, verify, update notes and
+further request coverage. Reproduce offline, verify, update notes and
 sign each phase locally. Report briefly and continue the roadmap.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — native model preflight
+## First task — further request coverage
 
 Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
@@ -105,6 +105,9 @@ dispatch never opens the cache. Conflicting refreshes preserve prior data.
 OpenRouter parameter checks include inherited settings and strict schemas.
 Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.
+Gemini and Azure check model paths in generation preflight. The full
+memory-only print path also checks inherited settings with no override.
+Keep metadata resolution separate from generation checks.
 Strict answers: schema alone means Responses. For a memory-only Turn,
 RequestOptions.schema_protocol can also select chat, messages, gemini or
 ollama. The latter two reject tools and tool history. Reuse the five-codec

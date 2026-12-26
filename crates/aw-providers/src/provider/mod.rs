@@ -1012,6 +1012,31 @@ mod tool_body_tests {
     }
 
     #[test]
+    fn preflight_checks_manual_model_paths_before_dispatch() {
+        use crate::config::{ProviderKind, RequestOptions};
+        let presets = crate::config::builtins();
+        let azure = Profile::for_endpoint(ProviderKind::Azure, "https://resource.example");
+        let deployment = "a".repeat(65);
+        for (profile, model, valid) in [
+            (&presets["openrouter"], "team/writer", true),
+            (&presets["gemini"], "models/writer", true),
+            (&azure, &deployment[..64], true),
+            (&azure, "team/writer", false),
+            (&azure, deployment.as_str(), false),
+            (&presets["gemini"], "team/writer", false),
+        ] {
+            let request = profile.resolve_request(model, &RequestOptions::default());
+            let generation = profile.validate_generation(model, &[], &[]);
+            assert_eq!(
+                (request.is_ok(), generation.is_ok()),
+                (valid, valid),
+                "{:?} {model}",
+                profile.kind
+            );
+        }
+    }
+
+    #[test]
     fn native_options_follow_the_recipe_and_the_exact_model() {
         use crate::config::{Preset, RouterReasoning, Verbosity};
         let mut router = Preset::named("openrouter").unwrap().profile();

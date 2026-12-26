@@ -86,24 +86,21 @@ impl PromptOptionsArgs {
     }
 
     /// Resolve only after local one-shot checks, API overrides and model policy.
-    pub(super) fn bind_snapshot(
+    pub(super) fn preflight(
         &self,
         options: TurnOptions,
         profile: &aw::config::Profile,
     ) -> Result<TurnOptions> {
         // Refuse known local conflicts before starting the Agent. Snapshot
         // selection also checks the model before looking up credentials.
-        if options.generation.is_some() {
-            match profile.model.as_deref() {
-                Some(model) if !self.require_snapshot => {
-                    profile.validate_model_options(model, &options)?;
-                }
-                _ => profile.validate_turn_options(&options)?,
-            }
-        }
         if !self.require_snapshot {
+            match profile.model.as_deref() {
+                Some(model) => profile.validate_model_options(model, &options)?,
+                None => profile.validate_turn_options(&options)?,
+            }
             return Ok(options);
         }
+        profile.validate_turn_options(&options)?;
         let model = profile.model.as_deref().ok_or_else(|| {
             Error::Config("--model-require-snapshot needs a selected model".into())
         })?;

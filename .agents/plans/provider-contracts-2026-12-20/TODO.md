@@ -82,6 +82,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   Check the local context ceiling, including inherited generation maxima,
   even without a snapshot. No cache reads in the Agent loop or changes
   to grants.
+- [x] **Native path preflight.** Use the endpoint's model segment rules
+  for Gemini and Azure generation, keeping the exact ID for policy.
+  Check local memory-only print requests even without overrides.
 - [x] **Discovery consistency.** Check all pages before publishing. Keep
   the lower model/provider output limit and intersect tool flags. Reject
   malformed limits and conflicting duplicate observations. Validate
@@ -110,11 +113,13 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: native model preflight.** Check whether SDK
-  resolution and the CLI reject an unusable Gemini model or Azure
-  deployment ID before starting a Turn. Preserve exact model policy
-  and grant identities. Exercise Flash-Lite's 511/512 budget boundary
-  against the loopback codec.
+- [ ] **Next offline: further request coverage.** Extend exact model
+  and native control coverage from a documented rule. Reuse the
+  [CLI](../../../examples/sdk-client/test_responses_input.py) and
+  [HTTP](../../../tests/http_providers.rs) fixtures to compare the
+  resolved contract, pre-dispatch refusal and actual wire fields.
+  No automatic negotiation, implicit refresh or cross-Turn private
+  reasoning custody.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -122,9 +127,6 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   discounts, route-specific guarantees, additional media units and
   cross-restart settlement remain open. Get explicit approval before
   changing durable receipts, protocol or schema.
-- [ ] **Further request coverage.** More exact model rules and native
-  controls. No automatic negotiation, implicit refresh or cross-Turn
-  private reasoning custody.
 - [ ] **Extended operations.** Add media input/output operations by codec,
   executor, custody and billing support. No universal compatibility claim.
 
@@ -201,6 +203,18 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   `tests/native_tui_pty.py` 15/15. Daily build unchanged.
 
 ### Live snapshot admission
+
+- [x] On `b4aff402`, SDK generation accepted invalid Gemini and Azure
+  paths. Full CLI JSONL started and settled a failed Turn for a bad
+  Gemini ID with or without overrides. URL construction already stopped
+  the POST. Now both CLI probes return one `invalid_configuration`
+  frame, no inspection, Turn or catalog read. SDK checks include Azure
+  64/65 bytes and a valid slash-bearing OpenRouter ID. Flash-Lite
+  refused 511; 512 reached the video loopback as `thinkingBudget`.
+  Isolated provider media 128/128, HTTP 25/25, fmt, scoped strict Clippy,
+  feature cuts (same two warnings), full build, five codecs, attachment
+  and strict recovery, Chrome coding, Git Review, cold reopen and native
+  PTY 15/15 passed.
 
 - [x] On `fe7c2146`, the CLI published 128 tokens despite malformed
   `top_provider` data. OpenRouter also lost malformed modality evidence.

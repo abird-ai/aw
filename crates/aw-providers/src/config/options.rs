@@ -302,8 +302,9 @@ impl Profile {
                 "generation overrides are unavailable for OAuth",
             ));
         }
-        self.selected_contract(model, request)?
-            .check_generation(None)
+        let contract = self.selected_contract(model, request)?;
+        self.inference_model(model)?;
+        contract.check_generation(None)
     }
 
     fn selected_contract(
