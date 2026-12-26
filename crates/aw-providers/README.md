@@ -388,6 +388,11 @@ user's settings elsewhere.
   Cache hits and misses must fit the prompt. A later correction cannot
   erase a same-frame overrun, including Messages cache writes. Cache and
   media can overlap; do not sum them as disjoint subsets.
+- A valid Ollama `done:true` envelope supplies counts even when its
+  message is rejected. Malformed non-null counts mark usage invalid.
+  Ordinary Messages requests retain reported usage on `refusal` and
+  `model_context_window_exceeded` without accepting either stop.
+  Rejected replies stay unconfirmed; a subtotal is not a total.
 - If Messages input or Gemini output overflows, decoding still fails.
   The unconfirmed report keeps independent counts, clears the failed
   sum and marks `invalid_usage`. `Attempt::estimate()` returns no

@@ -379,6 +379,7 @@ impl Decoder {
         &mut self,
         message: &Value,
         observation: Option<&mut crate::metering::Observation>,
+        final_output: bool,
     ) -> Result<()> {
         let usage = &message["usage"];
         let input = self.input.observe(usage);
@@ -386,7 +387,7 @@ impl Decoder {
         self.meta.usage.input_tokens = input.as_ref().copied().unwrap_or(None);
         // Only an accepted delta can replace partial output with an unknown final count.
         let output = usage["output_tokens"].as_u64();
-        if input.is_ok() || output.is_some() {
+        if output.is_some() || (final_output && input.is_ok()) {
             self.meta.usage.output_tokens = output;
         }
         if let Some(obs) = observation {
@@ -428,7 +429,7 @@ impl Decoder {
                         "Anthropic response model differs from request",
                     ));
                 }
-                self.observe_usage(&value["message"], observation)?;
+                self.observe_usage(&value["message"], observation, false)?;
                 self.started = true;
                 Ok(Decoded::default())
             }
@@ -588,10 +589,17 @@ impl Decoder {
                     "max_tokens" => "length",
                     "refusal" if self.structured_answer => "refusal",
                     "model_context_window_exceeded" if self.structured_answer => "length",
-                    _ => return Err(Error::Protocol("unsupported Anthropic stop reason")),
+                    _ => {
+                        // Known structured stops can still report usage on an
+                        // ordinary request. The original refusal takes precedence.
+                        if matches!(stop, "refusal" | "model_context_window_exceeded") {
+                            let _ = self.observe_usage(&value, observation, false);
+                        }
+                        return Err(Error::Protocol("unsupported Anthropic stop reason"));
+                    }
                 }
                 .into();
-                self.observe_usage(&value, observation)?;
+                self.observe_usage(&value, observation, true)?;
                 self.delta_received = true;
                 Ok(Decoded::default())
             }
@@ -841,6 +849,34 @@ mod tests {
             assert_eq!(obs.usage.totals.input_tokens, None);
             assert_eq!(obs.usage.totals.output_tokens, output);
             assert_eq!(obs.usage.cache_read, Some(reads));
+        }
+    }
+
+    #[test]
+    fn unsupported_stop_preserves_usage_and_takes_precedence_over_overflow() {
+        let [refusal, _] = end("refusal");
+        let [context_limit, _] = end("model_context_window_exceeded");
+        let overflow = event(json!({
+            "type":"message_delta","delta":{"stop_reason":"refusal"},
+            "usage":{"output_tokens":7,"cache_read_input_tokens":u64::MAX}
+        }));
+        let omitted = event(json!({"type":"message_delta","delta":{"stop_reason":"refusal"}}));
+        for (delta, input, output) in [
+            (omitted, Some(12), 0),
+            (refusal, Some(12), 7),
+            (context_limit, Some(12), 7),
+            (overflow, None, 7),
+        ] {
+            let mut decoder = Decoder::new(false, "claude-test", &profile());
+            let mut obs = crate::metering::Observation::default();
+            decoder.event_observed(&begin(), Some(&mut obs)).unwrap();
+            assert!(matches!(
+                decoder.event_observed(&delta, Some(&mut obs)),
+                Err(Error::Protocol("unsupported Anthropic stop reason"))
+            ));
+            assert_eq!(obs.usage.totals.input_tokens, input);
+            assert_eq!(obs.usage.totals.output_tokens, Some(output));
+            assert_eq!(obs.invalid_usage, input.is_none());
         }
     }
 

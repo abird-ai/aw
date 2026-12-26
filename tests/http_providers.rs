@@ -2573,21 +2573,20 @@ async fn ollama_snapshot_checks_the_wire_switch_not_the_effort_preference() -> a
     Ok(())
 }
 
-async fn check_echo_release(
+fn metered_echo_agent(
     kind: config::ProviderKind,
-    replies: Vec<(u16, &str, Vec<u8>)>,
-    accept: bool,
-) -> aw::Result<()> {
-    use aw::metering::{Meter, Outcome as Dispatch};
+    base: String,
+) -> aw::Result<(
+    aw_agent_core::Agent,
+    std::sync::mpsc::Receiver<aw::metering::Attempt>,
+)> {
     use aw_agent_core::{Agent, AgentOptions, PrincipalId, ToolEffect, ToolPolicy};
     use std::sync::Arc;
 
-    let (base, mut requests) = script(replies).await;
-    let gemini = kind == config::ProviderKind::Gemini;
     let profile = config::Profile::for_endpoint(kind, base);
     let (tx, rx) = std::sync::mpsc::channel();
     let timeout = Duration::from_secs(3);
-    let http = if gemini {
+    let http = if kind == config::ProviderKind::Gemini {
         HttpProvider::new_with_credential(
             profile,
             zeroize::Zeroizing::new("fixture".into()),
@@ -2596,13 +2595,28 @@ async fn check_echo_release(
     } else {
         HttpProvider::new(profile, timeout)?
     };
-    let http = http.with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let http = http.with_meter(aw::metering::Meter::new("work", move |report| {
+        tx.send(report).unwrap()
+    })?);
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture"))
+    let agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
         .tool_policy(policy)
         .tool(compaction::Echo)
         .build()?;
+    Ok((agent, rx))
+}
+
+async fn check_echo_release(
+    kind: config::ProviderKind,
+    replies: Vec<(u16, &str, Vec<u8>)>,
+    accept: bool,
+) -> aw::Result<()> {
+    use aw::metering::Outcome as Dispatch;
+
+    let (base, mut requests) = script(replies).await;
+    let gemini = kind == config::ProviderKind::Gemini;
+    let (mut agent, rx) = metered_echo_agent(kind, base)?;
     let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
     let (_, body) = requests[0].try_recv().unwrap();
     let tool = &body["tools"][0];
@@ -2735,6 +2749,72 @@ async fn ollama_requires_consistent_completion_before_releasing_calls() -> aw::R
             accept,
         )
         .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_tool_rounds_keep_independently_reported_usage() -> aw::Result<()> {
+    use aw::{
+        catalog::RateUnit::*,
+        metering::{Gap, Outcome as Dispatch},
+    };
+    use serde_json::json;
+
+    let ollama = json!({
+        "done":true,"done_reason":"stop","prompt_eval_count":0,"eval_count":3,
+        "message":{"role":"assistant","content":"","tool_calls":[
+            {"function":{"name":"echo","arguments":{}}},
+            {"function":{"name":"echo"}}
+        ]}
+    });
+    let refusal = messages_sse_with_usage(
+        json!({"type":"tool_use","id":"a","name":"echo","input":{}}),
+        "refusal",
+        json!({"input_tokens":7,"output_tokens":1}),
+    );
+    for (kind, reply, input, output) in [
+        (
+            config::ProviderKind::Ollama,
+            (
+                200,
+                "application/x-ndjson",
+                format!("{ollama}\n").into_bytes(),
+            ),
+            0,
+            3,
+        ),
+        (
+            config::ProviderKind::Anthropic,
+            (200, "text/event-stream", refusal),
+            7,
+            2,
+        ),
+    ] {
+        let (base, mut requests) = script(vec![reply, (400, "text/plain", Vec::new())]).await;
+        let (mut agent, rx) = metered_echo_agent(kind, base)?;
+        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        assert_eq!(turn.outcome, Outcome::Failed, "{kind:?}");
+        assert!(turn.tool_records.is_empty());
+        assert_eq!(turn.invocations.len(), 1);
+        let (_, body) = requests[0].try_recv().unwrap();
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert!(requests[1].try_recv().is_err());
+
+        let mut report = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(report.outcome, Dispatch::Unconfirmed);
+        let usage = &report.observation.usage.totals;
+        assert_eq!(usage.input_tokens, Some(input));
+        assert_eq!(usage.output_tokens, Some(output));
+        report.quote = Some(micro_quote("writer", &[InputToken, OutputToken]));
+        let estimate = report.estimate();
+        assert_eq!(estimate.gaps, [Gap::UnconfirmedStream].into());
+        assert_eq!(
+            estimate.subtotal_pico_usd,
+            Some((input + output) * 1_000_000)
+        );
+        assert_eq!(estimate.total_pico_usd(), None);
     }
     Ok(())
 }

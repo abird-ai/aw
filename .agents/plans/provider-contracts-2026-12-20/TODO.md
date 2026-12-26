@@ -658,6 +658,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `499e0983`, two rejected tool rounds had incorrect reports.
+  Ollama dropped 0 input and 3 output tokens on malformed calls.
+  An ordinary Messages refusal left the initial 7/1 instead of 7/2.
+  Both now fail with one unconfirmed report, no tool record and no
+  follow-up. At 1 µUSD/token the partial subtotals are 3 and 9 µUSD;
+  neither is a total. A malformed non-null Ollama count now marks the
+  observation invalid. Preserve the Messages stop error even on usage
+  overflow. Omitted output on rejection keeps the earlier observation.
+  `cargo test -p aw-providers --features prompt-media --lib` 158/158;
+  `cargo test -p aw-cli --test http_providers` 51/51, stateless
+  42/42. Tool loop 16/16, provider retry 6/6, 17 isolated CLI cases,
+  fmt, scoped strict Clippy, feature checks, full CLI, five codecs,
+  attachment and structured recovery, both Chrome workflows and PTY
+  16/16 passed. Two existing minimal warnings. Repeated provider
+  tests, fmt and strict provider Clippy after isolating error fixtures.
+
 - [x] An overflowing Gemini usage trailer left a stale 9 µUSD subtotal
   (7 input, 2 output). The decoder still reports the original limit.
   One unconfirmed attempt keeps the updated prompt, cache and thought

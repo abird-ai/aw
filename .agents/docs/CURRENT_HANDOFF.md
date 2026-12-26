@@ -149,6 +149,9 @@
   missing parents without supplying billable quantities. Overflow in
   Messages input or Gemini output clears that sum, not independent
   observations. The unconfirmed attempt has no priced subtotal.
+  Retain explicit counts from rejected Ollama terminal payloads and
+  ordinary Messages refusal or context-limit stops. Valid counts can
+  still yield a partial subtotal, not a confirmed total.
   Cache writes with a known lifetime can be priced without a write
   total. Messages adds writes to ordinary input. If the write count is
   missing but a lifetime shows work, inclusive input stays unknown.

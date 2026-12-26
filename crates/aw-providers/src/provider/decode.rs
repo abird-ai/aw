@@ -743,7 +743,7 @@ impl OllamaDecoder {
     pub(super) fn line_observed(
         &mut self,
         line: &str,
-        observation: Option<&mut crate::metering::Observation>,
+        mut observation: Option<&mut crate::metering::Observation>,
     ) -> Result<Decoded> {
         if line.trim().is_empty() {
             return Ok(Decoded::default());
@@ -760,6 +760,22 @@ impl OllamaDecoder {
             .get("done")
             .and_then(Value::as_bool)
             .ok_or(Error::Protocol("missing Ollama done flag"))?;
+        // Terminal counts survive a rejected payload. Do not mark the
+        // decoder complete until the message itself has passed validation.
+        let usage = done.then(|| {
+            let input = &o["prompt_eval_count"];
+            let output = &o["eval_count"];
+            let totals = Usage {
+                input_tokens: input.as_u64(),
+                output_tokens: output.as_u64(),
+            };
+            if let Some(obs) = observation.as_deref_mut() {
+                obs.invalid_usage |= (!input.is_null() && totals.input_tokens.is_none())
+                    || (!output.is_null() && totals.output_tokens.is_none());
+                obs.ollama(&o, &totals);
+            }
+            totals
+        });
         let m = o.get("message");
         if let Some(array) = m.and_then(|v| v.get("tool_calls")).filter(|v| !v.is_null()) {
             let array = array
@@ -813,7 +829,7 @@ impl OllamaDecoder {
         if visible.as_deref().is_some_and(|value| !value.is_empty()) {
             self.saw_visible_text = true;
         }
-        if done {
+        if let Some(usage) = usage {
             self.ended = true;
             self.meta.finish_reason = match reported_reason(&o["done_reason"]) {
                 Some("content_filter" | "refusal") if self.structured_answer => "refusal",
@@ -822,10 +838,8 @@ impl OllamaDecoder {
                 None => "stop",
             }
             .into();
-            self.meta.usage.input_tokens = o.get("prompt_eval_count").and_then(Value::as_u64);
-            self.meta.usage.output_tokens = o.get("eval_count").and_then(Value::as_u64);
-        }
-        if let Some(obs) = observation {
+            self.meta.usage = usage;
+        } else if let Some(obs) = observation {
             obs.ollama(&o, &self.meta.usage);
         }
         Ok(Decoded {
@@ -1139,6 +1153,33 @@ mod tests {
         decoder.event("[DONE]").unwrap();
         assert!(decoder.finish().is_err());
     }
+    #[test]
+    fn ollama_observes_only_typed_completion_counts() {
+        for invalid in [
+            r#"{"done":true,"error":"no","eval_count":9}"#,
+            r#"{"done":"true","eval_count":9}"#,
+        ] {
+            let mut obs = crate::metering::Observation::default();
+            assert!(OllamaDecoder::default()
+                .line_observed(invalid, Some(&mut obs))
+                .is_err());
+            assert_eq!(obs.usage.totals.output_tokens, None);
+        }
+        let mut obs = crate::metering::Observation::default();
+        let mut decoder = OllamaDecoder::default();
+        decoder
+            .line_observed(r#"{"done":false,"eval_count":9}"#, Some(&mut obs))
+            .unwrap();
+        assert_eq!(obs.usage.totals.output_tokens, None);
+        assert!(!obs.invalid_usage);
+        let done =
+            r#"{"done":true,"prompt_eval_count":false,"eval_count":0,"message":{"content":"ok"}}"#;
+        decoder.line_observed(done, Some(&mut obs)).unwrap();
+        assert_eq!(decoder.finish().unwrap().meta.usage, obs.usage.totals);
+        assert_eq!(obs.usage.totals.output_tokens, Some(0));
+        assert!(obs.invalid_usage);
+    }
+
     #[test]
     fn ollama_final_usage() {
         let mut d = OllamaDecoder::default();
