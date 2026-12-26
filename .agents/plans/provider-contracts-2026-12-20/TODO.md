@@ -740,6 +740,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] A rejected memory-only `/model-policy` edit replaced the bound
+  shell Agent after publishing its replacement Job runtime. Restore
+  history on the candidate first. The binding guard still rejects the
+  transfer; the original Agent, policy, Job runtime, router slot and
+  tool authority remain. No Job or model needed for the regression.
+  Full owner checks 12/12, compaction HTTP 7/7, fmt, strict CLI Clippy,
+  RPC, codecs, cold recovery, Chrome and PTY 16/16 passed.
+
 - [x] Full memory RPC and Workspace accepted Flash-Lite with a
   128-token thinking budget. Workspace also accepted an excluded Pro.
   Resolve the candidate before changing the Agent, model or pending

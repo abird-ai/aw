@@ -860,7 +860,10 @@ In the local Agent:
   listed by the selected profile. Listing alone does not authorize use.
 - Changes do not spend, rewrite the profile or edit a frozen harness.
   A local runtime rebuild keeps public history, not private continuation
-  items. Overrides end with this Session. No remote RPC policy editor.
+  items. If the memory-only Agent is bound to its Job runtime, a
+  rebuild that would transfer that history is refused. The original
+  Agent and Job owner stay active. Overrides end with this Session.
+  No remote RPC policy editor.
 
 ### R4 shared provider/model catalog (2026-10-09)
 

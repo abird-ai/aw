@@ -56,7 +56,8 @@
   not endpoint trust, model-specific settings or credentials. Bound
   exact-model rules still follow the selected API kind. Workspace
   and memory-only RPC validate the candidate before switching models.
-  RPC also checks the selected profile's allowlist.
+  RPC also checks the selected profile's allowlist. A rejected memory
+  history restore leaves the original Agent and Job owner installed.
   Validate executable SDK profiles before replacing OAuth or persisted
   server accounts. Server authorization remains first; secrets stay lazy.
   OAuth Responses omits advisory token and temperature preferences after

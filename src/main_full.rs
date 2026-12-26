@@ -6616,27 +6616,7 @@ impl Host {
         if self.agent.is_none() {
             return Ok(());
         }
-        let history = if self.has_persistence() {
-            None
-        } else {
-            self.agent.as_ref().map(Agent::history_state)
-        };
-        let old_agent = self.agent.take();
-        match self.ensure(false, "Reconfigured Agent") {
-            Ok(()) => {
-                if let Some(history) = history {
-                    self.agent
-                        .as_mut()
-                        .ok_or(Error::Storage("agent missing after reconfiguration"))?
-                        .load_history(history, None)?;
-                }
-                Ok(())
-            }
-            Err(error) => {
-                self.agent = old_agent;
-                Err(error)
-            }
-        }
+        self.install_agent(false, "Reconfigured Agent", AgentHostMode::Foreground, None)
     }
 
     #[cfg(feature = "mcp-server")]
@@ -7259,6 +7239,16 @@ impl Host {
         if self.agent.is_some() {
             return Ok(());
         }
+        self.install_agent(web, title, mode, startup)
+    }
+
+    fn install_agent(
+        &mut self,
+        web: bool,
+        title: &str,
+        mode: AgentHostMode,
+        startup: Option<&aw_store::LocalAgentStartup>,
+    ) -> Result<()> {
         // Prepare a private jobs slot: failed setup cannot replace the old
         // Agent's router, and capturing the root must see its final slot epoch.
         let mut build_tools = self.tools.clone();
@@ -7579,10 +7569,16 @@ impl Host {
             )?;
             stable_agent_service = Some(service.clone());
         }
-        Self::storage_step(
-            self.apply_persistence(&mut agent),
-            "loading durable Session history",
-        )?;
+        if self.has_persistence() {
+            Self::storage_step(
+                self.apply_persistence(&mut agent),
+                "loading durable Session history",
+            )?;
+        } else if let Some(previous) = &self.agent {
+            // Restore memory history before publishing the replacement
+            // Agent or invalidating the original owner's Job router.
+            agent.load_history(previous.history_state(), None)?;
+        }
         let remote_execution = self.mcp.execution_site_binding()?;
         let local_event_controls = remote_execution.is_none();
         if remote_execution.is_some() && self.persistent.is_none() {
@@ -10361,8 +10357,21 @@ mod phase54_cli_tests {
         host.ensure(false, "memory shell").unwrap();
         let agent = host.agent.as_ref().unwrap();
         assert!(!agent.is_journaled());
-        assert!(agent.execution_binding().is_some());
-        assert!(host.agent_job_runtime.as_ref().unwrap().belongs_to_tools(&agent.tool_binding_authority()));
+        let binding = agent.execution_binding().unwrap().clone();
+        let runtime = Arc::clone(host.agent_job_runtime.as_ref().unwrap());
+        let slot = Arc::clone(&host.tools.agent_jobs);
+        assert!(runtime.belongs_to_tools(&agent.tool_binding_authority()));
+
+        // Unjournaled history cannot be loaded into a different bound Agent.
+        let result =
+            host.model_policy_command(Some(r#"{"max_tokens":128}"#), &mut Default::default());
+        assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        assert!(host.settings.profile.session_policy().is_none());
+        let agent = host.agent.as_ref().unwrap();
+        assert_eq!(agent.execution_binding(), Some(&binding));
+        assert!(Arc::ptr_eq(&runtime, host.agent_job_runtime.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&slot, &host.tools.agent_jobs));
+        assert!(runtime.belongs_to_tools(&agent.tool_binding_authority()));
         assert!(!temp.0.join("state").exists());
     }
 
