@@ -49,9 +49,10 @@
   Missing metadata remains unknown.
   A same-API URL change retains unmanaged generation defaults and resets,
   not endpoint trust, model-specific settings or credentials.
-  OAuth Responses validates the original SDK profile before registration
-  or replacement. It omits advisory token and temperature preferences
-  after policy resolution and refuses required tuning before refresh.
+  Validate executable SDK profiles before replacing OAuth or persisted
+  server accounts. Server authorization remains first; secrets stay lazy.
+  OAuth Responses omits advisory token and temperature preferences after
+  policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or
   OpenRouter budget inactive. A lower output default is not a ceiling.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**

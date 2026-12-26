@@ -462,6 +462,7 @@ fn persisted_server_provider_account(
             "selected provider account kind does not match the selected profile",
         ));
     }
+    settings.profile.validate()?;
     let provider: Arc<dyn Provider> = Arc::new(SecretStoreHttpProvider {
         profile: settings.profile.clone(),
         idle_timeout: settings.idle_timeout,
@@ -913,6 +914,100 @@ mod execution_policy_tests {
         selected.revalidate()?;
         plan.oauth_connector = Some("absent".into());
         assert!(!register(&plan)?);
+        assert!(matches!(selected.revalidate(), Err(Error::Denied(_))));
+        Ok(())
+    }
+
+    #[cfg(feature = "durable")]
+    #[test]
+    fn server_registration_validates_before_replacing_a_live_account() -> Result<()> {
+        use aw_store::MemorySecretStore;
+        use config::{GenerationOptions, Profile, ProviderKind, Settings, Verbosity};
+        use std::time::Duration;
+
+        let agent = Agent::builder(
+            Arc::new(UnconfiguredProvider),
+            AgentOptions::new("base", "writer"),
+        )
+        .build()?;
+        let actor = agent.actor();
+        let store = SessionStore::in_memory()?;
+        let mut profile = Profile::for_endpoint(ProviderKind::Openai, "https://fixture.invalid/v1");
+        profile.model = Some("writer".into());
+        profile.models.push("reader".into());
+        profile.api_key_env = Some("AW_UNUSED_FIXTURE".into());
+        store.create_server_provider_account(
+            actor,
+            &MemorySecretStore::default(),
+            "shared",
+            profile.kind.account_kind(),
+            &profile.base_url,
+            "team",
+            "local",
+            profile.effective_models(),
+            b"fixture-only",
+        )?;
+        let mut settings = Settings {
+            profile_name: "fixture".into(),
+            profile,
+            system_prompt: String::new(),
+            request_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(2),
+            max_output_bytes: config::MAX_OUTPUT_BYTES,
+        };
+        let register = |settings: &Settings, id: &str| {
+            register_persisted_server_account(&agent, settings, store.clone(), id)
+        };
+        assert!(register(&settings, "shared")?);
+        let selected = agent
+            .provider_accounts()
+            .select(actor, "shared", "writer")?;
+
+        settings.profile.model_options.insert(
+            "reader".into(),
+            GenerationOptions::Responses {
+                verbosity: Verbosity::Low,
+            },
+        );
+        settings.profile.resolve_model("writer")?;
+        assert!(matches!(
+            configured_provider_selection_for_actor(
+                &settings,
+                actor.clone(),
+                store.clone(),
+                Some("shared"),
+            ),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            register(&settings, "shared"),
+            Err(Error::Config(_))
+        ));
+        selected.revalidate()?;
+
+        settings.profile.base_url = "https://other.invalid/v1".into();
+        assert!(matches!(
+            register(&settings, "shared"),
+            Err(Error::Denied(_))
+        ));
+        assert!(!register(&settings, "absent")?);
+        selected.revalidate()?;
+
+        // Explicit server selection does not consult a local OAuth connector.
+        let mut plan =
+            Profile::for_endpoint(ProviderKind::OpenaiResponses, "https://fixture.invalid/v1");
+        plan.model = Some("writer".into());
+        plan.oauth_connector = Some("absent".into());
+        plan.oauth_host_id = Some("urn:uuid:00000000-0000-4000-8000-000000000001".into());
+        settings.profile = plan;
+        settings.profile.api_key_env = Some("AW_UNUSED_FIXTURE".into());
+        assert!(matches!(
+            register(&settings, "shared"),
+            Err(Error::Config(_))
+        ));
+        selected.revalidate()?;
+        settings.profile.api_key_env = None;
+        assert!(register(&settings, "shared")?);
         assert!(matches!(selected.revalidate(), Err(Error::Denied(_))));
         Ok(())
     }

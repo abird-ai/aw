@@ -1650,11 +1650,13 @@ let turn = agent.prompt_with_options("Review the diff", &options,
   generation also check the effective maximum against local context
   limits. An OpenRouter reasoning budget must leave room for an answer,
   even when no maximum was set. No prompt sizing or implicit cache read.
-- The AW application facade validates executable OAuth profiles before
-  registration, including exact-model options and the connector/host-ID
-  pair. Do not combine these with an API key reference. An invalid
-  replacement does not supersede a live selection. An OAuth profile
-  with no effective models withdraws the account without refreshing.
+- The AW facade validates executable OAuth and persisted server profiles
+  before registration, including options on other exact models. An invalid
+  replacement leaves a live selection usable. Explicit server selection
+  checks persisted authority first and reads the server secret only at use.
+  An OAuth connector and host ID must appear together, without an API key
+  reference. With no effective models, `register_oauth_profile` withdraws
+  the account without refreshing.
 - For ChatGPT-plan OAuth, `resolve_model` retains saved metadata.
   `validate_generation` and the wire omit advisory `max_tokens` and
   `temperature` after all layers resolve. The adapter refuses numeric

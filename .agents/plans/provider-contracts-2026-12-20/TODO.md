@@ -675,6 +675,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] At `8be964cd`, both SDK server-account selection and replacement
+  accepted a Chat profile with incompatible Responses options on a sibling
+  model. Validate the original profile after persisted account checks,
+  before publication. A denied endpoint still wins and a missing account
+  still returns false on registration. No secret lookup or fallback.
+  Passed execution policy 4, OIDC 3, credential store 5, accounts 18,
+  providers 139, HTTP 35 (including API moves), fmt, scoped strict Clippy,
+  minimal and durable checks, full CLI, six OAuth refusals,
+  codecs, cold recovery, Chrome and PTY 15/15.
+
 - [x] At `86bebe64`, SDK OAuth registration replaced a live account
   with each of three profiles that failed `Profile::validate`: a second
   credential source, a missing host ID or unsupported Responses options

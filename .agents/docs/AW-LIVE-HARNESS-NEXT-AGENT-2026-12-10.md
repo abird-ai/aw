@@ -122,10 +122,10 @@ Deterministic Chat resets temperature to zero. Check the bound and
 writer even if the resulting value is unchanged.
 Personal Messages and OpenRouter budgets must leave room under a
 shared output ceiling. Keep inherited options for an inactive preference.
-Validate executable OAuth profiles before registration. Keep the old
-selection on invalid replacement. OAuth Responses omits advisory
-max_tokens and temperature only after policy resolution. Refuse required
-values before refresh.
+Validate executable OAuth and persisted server profiles before replacing
+a live account. Keep explicit server checks first and secret reads lazy.
+OAuth Responses omits advisory max_tokens and temperature only after
+policy resolution. Refuse required values before refresh.
 Revalidate the selection between protocol and metadata callbacks.
 Keep metadata resolution separate from generation checks. Device run
 checks the final token cap after model policy and pins the grant before
