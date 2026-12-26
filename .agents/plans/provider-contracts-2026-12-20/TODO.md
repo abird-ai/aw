@@ -166,6 +166,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Stream completion
 
+- [x] On `136bfd33`, a malformed UTF-8 line in the same HTTP chunk
+  as a complete Chat usage event erased 10/4 tokens and 10,001
+  pico-credits. Ollama lost its two output tokens after `done:true`.
+  Joining the same bytes also lost the partial answer `ok` on both
+  CLI paths. Deliver complete lines in order; keep the attempt
+  unconfirmed. Validate the rest of the received chunk before
+  accepting an SSE marker, without waiting for a new chunk.
+  `aw --state-memory-only --output-format jsonl` 13/13: only the
+  clean cases ran a fixture read. Complete prefixes kept `ok`;
+  unfinished events stayed empty. A bad line in the same chunk as
+  Chat `[DONE]` still failed. `cargo test -p aw-providers --features
+  prompt-media --lib` 162/162, `cargo test -p aw-cli --test
+  http_providers` 58/58, stateless 47/47, tool loop 16/16, retry
+  6/6. Fmt, scoped strict Clippy, feature checks, full build,
+  five CLI codecs, attachment and structured recovery, both Chrome
+  workflows and PTY 16/16 passed. Two existing minimal warnings.
+
 - [x] Strict Responses: a refusal in another slot discards a valid,
   completed call even if the refusal appears only in the final output
   list. The Agent recorded an incomplete Turn and the meter reported

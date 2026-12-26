@@ -12,6 +12,19 @@ pub struct Lines {
 impl Lines {
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
         let mut output = Vec::new();
+        self.push_each(bytes, |line| {
+            output.push(line);
+            Ok(())
+        })?;
+        Ok(output)
+    }
+
+    // Deliver complete lines before a later framing error in the same chunk.
+    pub(super) fn push_each(
+        &mut self,
+        bytes: &[u8],
+        mut on_line: impl FnMut(String) -> Result<()>,
+    ) -> Result<()> {
         for &b in bytes {
             if self.after_cr {
                 self.after_cr = false;
@@ -20,8 +33,8 @@ impl Lines {
                 }
             }
             if b == b'\r' || b == b'\n' {
-                output.push(self.take_line()?);
                 self.after_cr = b == b'\r';
+                on_line(self.take_line()?)?;
             } else {
                 if self.buffer.len() >= MAX_FRAME_BYTES {
                     return Err(Error::Limit("provider line exceeds 1 MiB"));
@@ -29,7 +42,7 @@ impl Lines {
                 self.buffer.push(b);
             }
         }
-        Ok(output)
+        Ok(())
     }
     fn take_line(&mut self) -> Result<String> {
         let data = std::mem::take(&mut self.buffer);
@@ -119,7 +132,25 @@ mod tests {
     }
     #[test]
     fn invalid_utf8_rejected() {
-        assert!(Lines::default().push(&[0xff, b'\n']).is_err());
+        let bytes = b"ok\r\n\xff\nignored\n";
+        assert!(Lines::default().push(bytes).is_err());
+        for split in 0..=bytes.len() {
+            let mut lines = Lines::default();
+            let mut seen = Vec::new();
+            let result = [&bytes[..split], &bytes[split..]]
+                .into_iter()
+                .try_for_each(|chunk| {
+                    lines.push_each(chunk, |line| {
+                        seen.push(line);
+                        Ok(())
+                    })
+                });
+            assert!(matches!(
+                result,
+                Err(Error::Protocol("invalid UTF-8 in response"))
+            ));
+            assert_eq!(seen, ["ok"]);
+        }
     }
     #[test]
     fn bounded_line() {

@@ -385,6 +385,9 @@ user's settings elsewhere.
   opt into `with_meter` on either HTTP provider. The existing decoder
   collects cumulative observations. A lost stream can still have usage
   and a reported charge. Neither a terminal event nor a retry settles it.
+  A corrupt UTF-8 line does not erase earlier complete events in the
+  same chunk. Keep their partial text, counts and reported charge.
+  A framing error prevents confirmation and tool release.
 - [Breakdown](src/metering/observation.rs) uses **inclusive** totals.
   Anthropic's separate cache counters join ordinary input; Gemini thoughts
   join candidate output. Each cumulative component replaces its previous

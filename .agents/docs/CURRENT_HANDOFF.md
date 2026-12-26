@@ -162,6 +162,8 @@
   Retain explicit counts from rejected Ollama terminal payloads and
   ordinary Messages refusal or context-limit stops. Valid counts can
   still yield a partial subtotal, not a confirmed total.
+  A later UTF-8 framing error in the same chunk preserves earlier
+  complete events, not a successful reply or permission to run tools.
   The SDK's simple price projection omits generic writes on a card
   with a separate five-minute rate. The full tariff can price a known
   lifetime without a write total. Messages adds writes to ordinary

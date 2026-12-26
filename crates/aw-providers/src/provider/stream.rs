@@ -134,7 +134,12 @@ impl Decoder {
             if wire_bytes > MAX_WIRE_BYTES {
                 return Err(Error::Limit("provider stream exceeds 32 MiB"));
             }
-            for line in lines.push(&chunk)? {
+            let mut done = false;
+            lines.push_each(&chunk, |line| {
+                // Validate the rest of this chunk even after an SSE marker.
+                if done {
+                    return Ok(());
+                }
                 let item = self.line(
                     &mut sse,
                     &line,
@@ -142,9 +147,11 @@ impl Decoder {
                     capture.as_deref_mut(),
                 )?;
                 // An Ollama done record must be the last record in the HTTP body.
-                if emit(item, sink)? && !ndjson {
-                    return self.finish();
-                }
+                done = emit(item, sink)? && !ndjson;
+                Ok(())
+            })?;
+            if done {
+                return self.finish();
             }
         }
         let trailing = lines.finish()?;

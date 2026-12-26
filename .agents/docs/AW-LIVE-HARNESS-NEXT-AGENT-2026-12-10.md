@@ -244,6 +244,8 @@ for inspection but never estimate from a prior total. Check co-reported
 Messages reads plus writes for overflow even before ordinary input arrives.
 A rejected Ollama terminal message or ordinary Messages refusal or
 context-limit stop can carry counts. Keep the attempt unconfirmed.
+A corrupt line preserves earlier complete usage and text even when
+the lines arrived in one chunk. No tool release on framing failure.
 Gemini totals can precede thoughts or tool counts. On stream loss,
 check bounds without assuming omitted counts are zero. Reconcile known
 modalities at publication; unknown labels cannot be matched across frames.

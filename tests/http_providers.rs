@@ -156,21 +156,23 @@ async fn meter_tracks_original_invocation_across_trailers_and_loss() {
     let pool = ProviderAccounts::new("local").unwrap();
     let messages = [Message::text(1, Role::User, "private prompt")];
     let mut attempts = Vec::new();
-    for ordinal in 1..=2 {
-        let end = if ordinal == 1 {
-            ""
-        } else {
-            // A later trailer contradicts the three cache hits out of ten prompt tokens.
-            "data: {\"choices\":[],\"usage\":{\"prompt_cache_miss_tokens\":8}}\n\ndata: [DONE]\n\n"
-        };
-        let body = format!(
+    for ordinal in 1..=3 {
+        let mut body = format!(
             r#"data: {{"choices":[{{"delta":{{"content":"answer"}},"finish_reason":"stop"}}]}}
 
 data: {trailer}
 
-{end}"#
-        );
-        let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
+"#
+        )
+        .into_bytes();
+        if ordinal == 2 {
+            // A later trailer contradicts the three cache hits out of ten prompt tokens.
+            body.extend_from_slice(b"data: {\"choices\":[],\"usage\":{\"prompt_cache_miss_tokens\":8}}\n\ndata: [DONE]\n\n");
+        } else if ordinal == 3 {
+            // The last HTTP chunk carries both the usage separator and this line.
+            body.extend_from_slice(b"\xff\n");
+        }
+        let (base, request) = fixture(200, "text/event-stream", body).await;
         let mut p = config::Profile::for_endpoint(config::ProviderKind::Openai, base);
         p.dialect = Some(config::Dialect::Openrouter);
         let provider = Arc::new(
@@ -197,6 +199,12 @@ data: {trailer}
             .invoke(&context, &messages, "alias", &[], &mut |_| Ok(()))
             .await;
         assert_eq!(result.is_ok(), ordinal == 2);
+        if ordinal == 3 {
+            assert!(matches!(
+                result,
+                Err(aw::Error::Protocol("invalid UTF-8 in response"))
+            ));
+        }
         request.await.unwrap();
         let report = rx.try_recv().unwrap();
         assert!(rx.try_recv().is_err());
@@ -206,6 +214,9 @@ data: {trailer}
             selection.identity()
         );
         assert_eq!(report.requested_model, "alias");
+        let totals = &report.observation.usage.totals;
+        assert_eq!(totals.input_tokens, Some(10));
+        assert_eq!(totals.output_tokens, Some(4));
         assert_eq!(report.observation.reported_model.as_deref(), Some("routed"));
         assert_eq!(report.observation.provider.as_deref(), Some("upstream"));
         assert_eq!(report.observation.usage.cache_read, Some(3));
@@ -228,6 +239,8 @@ data: {trailer}
             .contains("private prompt"));
         attempts.push(report);
     }
+    let corrupt = attempts.pop().unwrap();
+    assert_eq!(corrupt.outcome, Dispatch::Unconfirmed);
     let mut second = attempts.pop().unwrap();
     let first = attempts.pop().unwrap();
     assert!(first.destination.is_some());
@@ -3156,20 +3169,19 @@ async fn ollama_requires_consistent_completion_before_releasing_calls() -> aw::R
     let conflict =
         json!({"message":{"content":"extra"},"done":true,"done_reason":"length","eval_count":9});
     let followup = json!({"message":{"content":"after"},"done":true,"done_reason":"stop"});
-    let reply = |body: String| (200, "application/x-ndjson", body.into_bytes());
-
+    let reply = |body| (200, "application/x-ndjson", body);
     for (reason, tail, accept) in [
-        (json!("stop"), " \r\n\t".into(), true),
-        (json!(false), String::new(), false),
-        (json!("stop"), conflict.to_string(), false),
-        (json!("stop"), format!("{conflict}\n"), false),
+        (json!("stop"), b" \r\n\t".to_vec(), true),
+        (json!(false), Vec::new(), false),
+        (json!("stop"), conflict.to_string().into_bytes(), false),
+        (json!("stop"), format!("{conflict}\n").into_bytes(), false),
+        (json!("stop"), b"\xff\n".to_vec(), false),
     ] {
+        let mut body = format!("{}\r\n", call(reason)).into_bytes();
+        body.extend_from_slice(&tail);
         check_echo_release(
             config::ProviderKind::Ollama,
-            vec![
-                reply(format!("{}\r\n{tail}", call(reason))),
-                reply(followup.to_string()),
-            ],
+            vec![reply(body), reply(followup.to_string().into_bytes())],
             accept,
         )
         .await?;
