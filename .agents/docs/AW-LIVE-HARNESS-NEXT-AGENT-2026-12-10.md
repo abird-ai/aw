@@ -3,19 +3,19 @@
 ```text
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
-Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Check
-partial Responses usage offline, verify, update notes and
-sign each phase locally. Report briefly and continue the roadmap.
+Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO.
+Reproduce contract mismatches offline. Verify, update notes and sign
+each phase locally. Report briefly and continue within approved scope.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — partial Responses usage
+## Provider scope
 
 Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
-The exact-model and owner checks passed. Compare partial Responses usage
-in the returned reply and metered attempt. Test omissions, explicit
-corrections and contradictory totals before making production changes.
+The exact-model, owner and split usage checks passed. For a new media
+operation, confirm the codec, executor, custody and billing requirements.
+Keep production journals, cross-restart settlement and live trials gated.
 Preserve `target/aw-daily/aw` and other edits.
 
 ## UX checkpoint
@@ -197,8 +197,9 @@ With thinking denied and default-on selected, Flash-Lite needs explicit
 zero or instant. Test both omission and reset, not just the resolved flag.
 Prompt-band selection ignores conflicts below the highest match.
 Chat, Responses and Gemini reconcile split usage before publishing each
-report. A reported total bounds omitted parents without filling them
-in. Gemini totals can precede thoughts or tool counts. On stream loss,
+report. Responses returns the latest input and output counts even
+without a meter. Totals bound omitted parents without filling them in.
+Gemini totals can precede thoughts or tool counts. On stream loss,
 check bounds without assuming omitted counts are zero. Reconcile known
 modalities at publication; unknown labels cannot be matched across frames.
 Keep tool prompt work out of ordinary tokens and compare candidate details

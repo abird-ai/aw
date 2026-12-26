@@ -35,6 +35,12 @@ pub(super) fn cumulative_tokens<const N: usize>(
         .ok_or(Error::Limit("reported token usage overflow"))
 }
 
+// Chat and Responses report inclusive totals, sometimes in separate events.
+fn update_totals(totals: &mut Usage, input: &Value, output: &Value) {
+    totals.input_tokens = input.as_u64().or(totals.input_tokens);
+    totals.output_tokens = output.as_u64().or(totals.output_tokens);
+}
+
 fn reason(s: &str) -> &'static str {
     match s {
         "stop" => "stop",
@@ -131,13 +137,12 @@ impl OpenAiDecoder {
         if o.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("provider error event (body withheld)"));
         }
-        if let Some(u) = o.get("usage").filter(|v| !v.is_null()) {
-            if let Some(n) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                self.meta.usage.input_tokens = Some(n);
-            }
-            if let Some(n) = u.get("completion_tokens").and_then(Value::as_u64) {
-                self.meta.usage.output_tokens = Some(n);
-            }
+        if let Some(u) = o.get("usage") {
+            update_totals(
+                &mut self.meta.usage,
+                &u["prompt_tokens"],
+                &u["completion_tokens"],
+            );
         }
         let choices = o
             .get("choices")
@@ -396,8 +401,17 @@ impl ResponsesDecoder {
         }
         let event: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("invalid Responses API event JSON"))?;
-        if let (Some(obs), Some(response)) = (observation, event.get("response")) {
-            obs.openai(response, data, true);
+        if let Some(response) = event.get("response") {
+            if let Some(obs) = observation {
+                obs.openai(response, data, true);
+            }
+            if let Some(u) = response.get("usage") {
+                update_totals(
+                    &mut self.meta.usage,
+                    &u["input_tokens"],
+                    &u["output_tokens"],
+                );
+            }
         }
         if event.get("error").is_some_and(|e| !e.is_null()) {
             return Err(Error::Protocol("Responses API error event (body withheld)"));
@@ -511,12 +525,6 @@ impl ResponsesDecoder {
                 let response = event
                     .get("response")
                     .ok_or(Error::Protocol("Responses completion missing response"))?;
-                if let Some(usage) = response.get("usage") {
-                    self.meta.usage.input_tokens =
-                        usage.get("input_tokens").and_then(Value::as_u64);
-                    self.meta.usage.output_tokens =
-                        usage.get("output_tokens").and_then(Value::as_u64);
-                }
                 if !response.is_object()
                     || response.get("status").is_some_and(|status| {
                         status != "completed" && !(self.structured_answer && status == "incomplete")
@@ -825,25 +833,28 @@ mod tests {
 
     #[test]
     fn responses_structured_refusal_and_incomplete_preserve_usage_without_tool_execution() {
-        for (terminal, reason) in [
+        for (terminal, reason, output) in [
             (
-                r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"declined"}]}],"usage":{"input_tokens":13,"output_tokens":2}}}"#,
+                r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"declined"}]}]}}"#,
                 "refusal",
+                2,
             ),
             (
-                r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":13,"output_tokens":2}}}"#,
+                r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{"output_tokens":0}}}"#,
                 "incomplete",
+                0,
             ),
         ] {
             let mut decoder = ResponsesDecoder::with_tools(true);
             decoder.structured_answer = true;
+            decoder.event(r#"{"type":"response.in_progress","response":{"usage":{"input_tokens":13,"output_tokens":2}}}"#).unwrap();
             decoder.event(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c0","name":"read","arguments":""}}"#).unwrap();
             assert!(decoder.event(terminal).unwrap().done);
             let reply = decoder.finish().unwrap();
             assert!(reply.tool_calls.is_empty());
             assert_eq!(reply.meta.finish_reason, reason);
             assert_eq!(reply.meta.usage.input_tokens, Some(13));
-            assert_eq!(reply.meta.usage.output_tokens, Some(2));
+            assert_eq!(reply.meta.usage.output_tokens, Some(output));
         }
     }
 

@@ -381,6 +381,9 @@ user's settings elsewhere.
   value, including zero. A partial frame does not clear omitted components.
   Without an ordinary input or candidate count the respective total stays
   unknown. Chat and Responses details already sit inside totals.
+  With or without a meter, their replies retain the latest reported
+  input and output counts even if the terminal event omits them.
+  These counts are not independently verified.
   Cache hits and misses must fit the prompt. Cache write lifetimes sit
   inside writes. A later correction cannot erase a same-frame overrun
   of the parent count, including Messages cache writes. Cache and media

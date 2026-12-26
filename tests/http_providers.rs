@@ -319,6 +319,61 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
 }
 
 #[tokio::test]
+async fn responses_preserve_split_usage_at_completion() -> aw::Result<()> {
+    use aw::{
+        metering::{Gap, Meter, Outcome as Dispatch},
+        provider::Provider,
+    };
+    use aw_agent_core::{Message, Role};
+    use serde_json::json;
+
+    let delta = json!({"type":"response.output_text.delta","delta":"ok"});
+    let done = json!({"type":"response.completed","response":{
+        "status":"completed","usage":{"output_tokens":2},
+        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
+    }});
+    let totals = [8, 9];
+    let responses = totals.map(|total| {
+        let progress = json!({"type":"response.in_progress","response":{
+            "status":"in_progress","usage":{"input_tokens":7,"total_tokens":total}
+        }});
+        let body = format!("data: {progress}\n\ndata: {delta}\n\ndata: {done}\n\n");
+        (200, "text/event-stream", body.into_bytes())
+    });
+    let (base, requests) = script(responses.into()).await;
+    let profile = config::Profile::for_endpoint(config::ProviderKind::OpenaiResponses, base);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?
+        .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let messages = [Message::text(1, Role::User, "hello")];
+    for (total, request) in totals.into_iter().zip(requests) {
+        let mut answer = String::new();
+        let meta = http
+            .stream(&messages, "m", &mut |part| {
+                answer.push_str(part);
+                Ok(())
+            })
+            .await?;
+        let (headers, _) = request.await.unwrap();
+        assert!(headers.starts_with("POST /responses "));
+        assert!(meta.complete());
+        assert_eq!(answer, "ok");
+        assert_eq!(meta.usage.input_tokens, Some(7));
+        assert_eq!(meta.usage.output_tokens, Some(2));
+        let report = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(report.outcome, Dispatch::Terminal);
+        assert_eq!(report.observation.usage.totals, meta.usage);
+        assert_eq!(report.observation.invalid_usage, total == 8);
+        assert_eq!(
+            report.estimate().gaps.contains(&Gap::InconsistentCounters),
+            total == 8
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> {
     use aw::{
         catalog::{PriceOrigin, RateUnit::*, ReportedRate, ReportedTariff},

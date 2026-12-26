@@ -6,15 +6,16 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [partial Responses usage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Compare split counters in the HTTP reply and metered attempt.
-  Reproduce any mismatch before changing the decoder.
+- **[Remaining provider work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).**
+  The requested offline comparisons passed. For another media operation,
+  establish the codec, executor, custody and billing scope first.
+  Reproduce any new contract mismatch offline before changing behavior.
 - **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 59/59, provider media 147/147, HTTP 42/42 full and
-  34/34 stateless, five-codec CLI, Chrome, recovery, PTY 16/16, fmt, scoped
+  passed. Inference 59/59, provider media 147/147, HTTP 43/43 full and
+  35/35 stateless, five-codec CLI, Chrome, recovery, PTY 16/16, fmt, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
   Chrome's open command output check was intermittent after steer/queue;
@@ -117,8 +118,10 @@
   A cached-audio price can require a split even without a generic read
   rate. Unknown overlap is not a counter overrun.
   Chat, Responses and Gemini check each frame and reconcile split
-  counts at delivery. Totals bound missing parents without supplying
-  billable quantities. Chat reasoning deltas, unlike requested effort,
+  counts at delivery. Responses keeps earlier numeric counts in the
+  reply and meter when the terminal event omits them. Totals bound
+  missing parents without supplying billable quantities.
+  Chat reasoning deltas, unlike requested effort,
   can leave the ordinary output split unknown. Gemini keeps candidate
   detail separate from thoughts and tool work. Corrections replace
   known modalities. Stream loss does not establish zero thoughts or

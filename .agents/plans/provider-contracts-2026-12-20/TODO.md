@@ -133,9 +133,6 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Offline follow-up.** Verify partial Responses usage at terminal
-  delivery against the documented cumulative-counter rule. Reproduce
-  before changing the decoder.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -587,6 +584,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   scratch workspace; no Settings request or renderer failures.
 
 ### Metering and rate coverage
+
+- [x] Responses lost earlier counts when the terminal event omitted them.
+  The HTTP reply and meter both lost seven input tokens and missed a
+  contradictory total of eight with two output tokens. Keep each latest
+  numeric count, including zero, as for Chat. Loopback kept the answer
+  and both counts. Only the 8-token total, not 9, flagged
+  `InconsistentCounters`. Without a meter, structured refusal retained
+  13/2 and incomplete output corrected to 13/0 without tool execution.
+  Provider media 147/147, HTTP full 43/43 and stateless 35/35, fmt,
+  strict scoped Clippy, feature cuts, full CLI, five codecs, attachment
+  and structured recovery, Chrome and PTY 16/16 passed.
 
 - [x] Gemini kept `AdditionalWork` after a corrected candidate IMAGE
   count of zero. Use final known counts; keep omitted siblings and
