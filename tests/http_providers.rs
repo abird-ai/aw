@@ -2531,6 +2531,7 @@ async fn gemini_snapshot_budget_applies_to_png_input() -> aw::Result<()> {
 #[cfg(feature = "prompt-image")]
 #[tokio::test]
 async fn openai_media_stays_on_the_current_user_despite_identical_history() -> aw::Result<()> {
+    use aw::{catalog::RateUnit::*, metering::Gap};
     use aw_agent_core::{PromptMedia, PromptPart, TurnOptions};
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
@@ -2549,7 +2550,8 @@ async fn openai_media_stays_on_the_current_user_despite_identical_history() -> a
 
     let chat = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
         "index":0,"id":"call","type":"function","function":{"name":"echo","arguments":"{}"}
-    }]},"finish_reason":"tool_calls"}]});
+    }]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":2,
+        "prompt_tokens_details":{"cached_tokens":3}}});
     let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"echo",
         "arguments":"{}","status":"completed"});
     let stream = |body| (200, "text/event-stream", body);
@@ -2602,11 +2604,7 @@ async fn openai_media_stays_on_the_current_user_despite_identical_history() -> a
             "next"
         );
 
-        let images: Vec<_> = rx
-            .try_iter()
-            .map(|r| r.observation.usage.input_images)
-            .collect();
-        assert_eq!(images, [Some(0), Some(1), Some(1), Some(0)], "{kind:?}");
+        let mut reports = rx.try_iter();
         for (round, request) in requests.into_iter().enumerate() {
             let (_, body) = request.await.unwrap();
             let messages = body[key].as_array().unwrap();
@@ -2616,14 +2614,32 @@ async fn openai_media_stays_on_the_current_user_despite_identical_history() -> a
                 1 | 2 => assert_eq!(users, [&plain, &current], "{kind:?} round {round}"),
                 _ => assert_eq!(users, [&plain, &plain, &plain]),
             }
-            assert_eq!(
-                body.to_string().matches(PNG).count(),
-                usize::from(matches!(round, 1 | 2))
-            );
+            let images = usize::from(matches!(round, 1 | 2));
+            assert_eq!(body.to_string().matches(PNG).count(), images);
+            let mut report = reports.next().unwrap();
+            let usage = &report.observation.usage;
+            assert_eq!(usage.input_images, Some(images as u64), "{kind:?}");
+            if round == 1 && kind == config::ProviderKind::Openai {
+                assert_eq!((usage.cache_read, usage.image_tokens), (Some(3), None));
+                report.quote = Some(micro_quote(
+                    "writer",
+                    &[InputToken, OutputToken, CacheReadToken, ImageInput],
+                ));
+                let price = report.estimate();
+                assert_eq!(
+                    price.gaps,
+                    [Gap::AmbiguousOverlap, Gap::MissingDetail(ImageToken)].into()
+                );
+                assert_eq!(price.subtotal_pico_usd, Some(1_000_000), "{price:?}");
+                assert_eq!(price.lines.len(), 1);
+                assert_eq!(price.lines[&ImageInput].quantity, 1);
+                assert_eq!(price.total_pico_usd(), None);
+            }
             if round == 2 {
                 assert_eq!(messages.last(), Some(&result));
             }
         }
+        assert!(reports.next().is_none());
     }
     Ok(())
 }

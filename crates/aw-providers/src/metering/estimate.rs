@@ -409,9 +409,10 @@ impl Breakdown {
         // a separately priced token bucket is implied by sending an image.
         if rates.contains_key(&ImageInput) || !rates.contains_key(&ImageToken) {
             if let Some(n) = self.input_images {
-                units.insert(ImageInput, n);
                 if n > 0 && priced(ImageInput) && priced(ImageToken) {
                     gaps.insert(Gap::AmbiguousOverlap);
+                } else {
+                    units.insert(ImageInput, n);
                 }
             } else if priced(ImageInput) {
                 gaps.insert(Gap::MissingDetail(ImageInput));
@@ -548,8 +549,14 @@ impl Breakdown {
         if let Some(n) = output {
             units.insert(OutputToken, n);
         }
-        if gaps.contains(&Gap::InconsistentCounters) || gaps.contains(&Gap::AmbiguousOverlap) {
-            units.retain(|unit, _| matches!(unit, Request | WebSearch));
+        let inconsistent = gaps.contains(&Gap::InconsistentCounters);
+        if inconsistent || gaps.contains(&Gap::AmbiguousOverlap) {
+            // Cache overlap obscures tokens, not the number of images sent.
+            // Competing image rates already excluded the flat fee above.
+            let flat = !inconsistent && sent_image && rates.contains_key(&ImageInput);
+            units.retain(|unit, _| {
+                matches!(unit, Request | WebSearch) || (*unit == ImageInput && flat)
+            });
         }
         units
     }

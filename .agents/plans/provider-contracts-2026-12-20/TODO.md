@@ -800,6 +800,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `a61b612a`, ambiguous cache overlap dropped a measured
+  flat image fee. Two images at $0.01 plus one $0.02 search left
+  only $0.02. Retain the independent $0.04 subtotal. A loopback
+  Chat tool request with one PNG, seven prompt tokens, three
+  cached and two output now keeps the 1 µUSD image line alone.
+  Keep `MissingDetail(ImageToken)` and `AmbiguousOverlap`; no
+  total. Competing image rates or inconsistent token counts
+  still suppress the image line.
+  Corrected an incomplete shell loop before the combined run.
+  `cargo test -p aw-cli --test http_providers` 58/58, stateless
+  47/47, image-only 50/50 and media-only 51/51. Provider media
+  library 164/164, tool loop 16/16, retry 6/6, fmt, strict scoped
+  Clippy, feature checks, CLI build, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing non-durable warnings.
+
 - [x] On `122e76b7`, a direct SDK `Breakdown` with seven input
   tokens, five audio, two cached audio and no read count priced a
   14 µUSD subtotal despite only two misses. Three known uncached

@@ -271,7 +271,9 @@ A partial cache breakdown is not a hit count. Hits plus misses bound
 media input tokens but never supply a missing prompt count. Check
 cached-audio prices even without a generic cache rate. Do not sum
 overlapping subsets. Known uncached tokens are disjoint from reads
-and cannot exceed reported misses.
+and cannot exceed reported misses. Keep a known flat image fee
+when only the token overlap is ambiguous, not when the tariff
+could charge for both images and image tokens.
 Gemini tool prompt details alone can show extra work. Compare
 OpenRouter executions, not requests, with searches after the last
 usage update. Co-reported detail overruns survive later corrections.

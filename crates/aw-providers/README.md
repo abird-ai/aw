@@ -482,9 +482,11 @@ user's settings elsewhere.
   the read count is missing. Do not add overlapping cache writes.
 - If a dispatched image, audio or video part lacks an input token count,
   the ordinary remainder is unknown. A per-image rate can price the
-  dispatched image count, not prove the token split. Check `MissingDetail`
-  and any ambiguous cache overlap. Explicit zero differs from a missing
-  count; other priced lines are not a total.
+  dispatched image count even when the cache overlap is unknown.
+  Competing per-image and per-image-token charges or inconsistent
+  counters rule out that line. Check `MissingDetail` and
+  `AmbiguousOverlap`. Explicit zero differs from a missing count;
+  other priced lines are not a total.
 - For live billing diagnostics use `Attempt::estimate()`, not just the
   raw counters. Gemini can report a partial breakdown before or after
   its parent count. Each modality updates independently; duplicates in

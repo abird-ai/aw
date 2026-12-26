@@ -1107,10 +1107,18 @@ fn per_image_and_web_fees_require_quantities_not_token_counts() {
     assert_eq!(unknown.lines[&ImageInput].quantity, 2);
     assert!(!unknown.lines.contains_key(&InputToken));
     usage.cache_read = Some(1);
-    assert!(tariff
-        .estimate(&usage, None)
-        .gaps
-        .contains(&Gap::AmbiguousOverlap));
+    let cached = tariff.estimate(&usage, None);
+    assert!(cached.gaps.contains(&Gap::AmbiguousOverlap));
+    assert_eq!(cached.subtotal_pico_usd, Some(40_000_000_000), "{cached:?}");
+    assert_eq!(cached.lines[&ImageInput].quantity, 2);
+    assert_eq!(cached.lines[&WebSearch].quantity, 1);
+    assert_eq!(cached.lines.len(), 2);
+    assert_eq!(cached.total_pico_usd(), None);
+    usage.cache_read = Some(13);
+    let invalid = tariff.estimate(&usage, None);
+    assert!(invalid.gaps.contains(&Gap::InconsistentCounters));
+    assert!(!invalid.lines.contains_key(&ImageInput));
+
     usage.cache_read = Some(0);
     usage.image_tokens = Some(0);
     assert_eq!(
@@ -1120,10 +1128,10 @@ fn per_image_and_web_fees_require_quantities_not_token_counts() {
     tariff
         .per_unit
         .insert(ImageToken, ReportedRate::Usd("0.001".into()));
-    assert!(tariff
-        .estimate(&usage, None)
-        .gaps
-        .contains(&Gap::AmbiguousOverlap));
+    let dual = tariff.estimate(&usage, None);
+    assert!(dual.gaps.contains(&Gap::AmbiguousOverlap));
+    assert!(!dual.lines.contains_key(&ImageInput));
+    assert_eq!(dual.subtotal_pico_usd, Some(20_000_000_000));
 }
 
 #[test]

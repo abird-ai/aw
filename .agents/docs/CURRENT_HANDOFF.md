@@ -160,7 +160,8 @@
   A missing time cannot change a band excluded by prompt size or
   displaced by a higher match. Check quote freshness separately.
   A cached-audio price can require a split even without a generic read
-  rate. Unknown overlap is not a counter overrun.
+  rate. Unknown cache overlap is not a counter overrun. It blocks
+  token pricing, not an independent fee per dispatched image.
   Chat, Responses and Gemini check each frame and reconcile split
   counts at delivery. Responses keeps earlier numeric counts in the
   reply and meter when the terminal event omits them. Totals bound
