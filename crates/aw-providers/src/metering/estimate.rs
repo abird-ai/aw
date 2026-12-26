@@ -457,7 +457,17 @@ impl Breakdown {
                 .audio_input
                 .zip(self.cached_audio)
                 .is_none_or(|(n, hits)| n > hits);
-        if (cached && (visual || unsplit_audio)) || (has_writes && (may_write_audio || visual)) {
+        // Text and separately counted audio can exhaust all reads. Only
+        // unassigned reads could also include visual or unsplit audio tokens.
+        let unassigned_reads = self.cache_read.map_or(cached, |reads| {
+            self.cached_text
+                .unwrap_or(0)
+                .checked_add(self.cached_audio.unwrap_or(0))
+                != Some(reads)
+        });
+        if (unassigned_reads && (visual || unsplit_audio))
+            || (has_writes && (may_write_audio || visual))
+        {
             gaps.insert(Gap::AmbiguousOverlap);
             input = None;
         }

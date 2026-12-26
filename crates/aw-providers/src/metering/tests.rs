@@ -189,6 +189,45 @@ fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
 }
 
 #[test]
+fn exhaustive_cache_details_separate_media_from_reads() {
+    let card = micro_quote(&[
+        InputToken,
+        OutputToken,
+        CacheReadToken,
+        AudioInputToken,
+        CachedAudioInputToken,
+        ImageToken,
+    ])
+    .tariff;
+    let mut usage = Breakdown::from_disjoint_tokens(4, 2, 3, 0, 0, 0).unwrap();
+    usage.input_images = Some(1);
+    usage.image_tokens = Some(1);
+    usage.audio_input = Some(2);
+    usage.cached_text = Some(2);
+    let price = |usage: &Breakdown| card.estimate(usage, None);
+    assert_eq!(price(&usage).gaps, [Gap::AmbiguousOverlap].into());
+
+    // All three reads are text. Don't invent a cached-audio count.
+    usage.cached_text = Some(3);
+    let full = price(&usage);
+    assert_eq!(full.estimated_micro_usd(), Some(9));
+    assert_eq!(full.lines[&InputToken].quantity, 1);
+    assert_eq!(full.lines[&AudioInputToken].quantity, 2);
+    assert!(!full.lines.contains_key(&CachedAudioInputToken));
+
+    usage.cached_text = Some(2);
+    usage.cached_audio = Some(1);
+    let mixed = price(&usage);
+    assert_eq!(mixed.estimated_micro_usd(), Some(9));
+    assert_eq!(mixed.lines[&CacheReadToken].quantity, 2);
+    assert_eq!(mixed.lines[&CachedAudioInputToken].quantity, 1);
+    assert_eq!(mixed.lines[&AudioInputToken].quantity, 1);
+
+    usage.cache_write = Some(1);
+    assert!(price(&usage).gaps.contains(&Gap::AmbiguousOverlap));
+}
+
+#[test]
 fn missing_cache_reads_do_not_make_prompt_audio_uncached() {
     let tariff = micro_quote(&[
         InputToken,

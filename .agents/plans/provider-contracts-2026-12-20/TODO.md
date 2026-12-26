@@ -839,6 +839,24 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `43a9a92d`, three reads entirely attributed to text still
+  hid the token lines on a Gemini PNG request. With 7 input, 2 image
+  tokens and 2 output, the pinned tariff priced only a 1 µUSD image
+  fee. Now that request totals 8 µUSD with either omitted or zero
+  cached image tokens. Two text reads out of three still leave only
+  the fee. A positive cached image count also gives `AdditionalWork`.
+  SDK controls with missing/zero/two/five image tokens gave a 6 µUSD
+  subtotal, totals of 10 and 8, and inconsistent counts respectively.
+  Six focused provider and three HTTP tests passed. Kept the mixed
+  audio/image regression: checked text plus audio can exhaust reads
+  without assuming missing counters are reported zeros.
+  `cargo test -p aw-providers --features prompt-media --lib` 169/169;
+  `cargo test -p aw-cli --test http_providers` 61/61, stateless 49/49;
+  tool loop 16/16, retry 6/6. Fmt, strict scoped Clippy, feature checks,
+  full build, five codecs, attachment and structured recovery, both
+  Chrome workflows and PTY 16/16 passed. Two existing non-durable
+  warnings.
+
 - [x] OpenRouter Chat loopback: pin `alias` and `routed` at 1 and
   2 µUSD/token, remove both prices, report `routed` only at stop.
   Each 4/2 trailer retained 12,000,001 pico-credits. The alias kept

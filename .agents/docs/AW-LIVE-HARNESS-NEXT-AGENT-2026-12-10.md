@@ -296,6 +296,8 @@ A partial cache breakdown is not a hit count. Hits plus misses bound
 media input tokens but never supply a missing prompt count. Check
 cached-audio prices even without a generic cache rate. Conversely,
 a generic read rate alone does not make unsplit audio uncached.
+If every read was text, no audio or visual token was a read.
+Keep an omitted cached-audio count absent.
 Do not sum overlapping subsets. Known uncached tokens are disjoint
 from reads and cannot exceed reported misses. Keep a known flat image fee
 when only the token overlap is ambiguous, not when the tariff

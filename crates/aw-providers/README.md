@@ -491,8 +491,12 @@ user's settings elsewhere.
   count and missing cached-audio split leave the uncached audio
   quantity unknown. Zero reads or misses covering the whole prompt
   rule out overlap. Misses do not supply a missing read count.
-  With known reads and audio, an unknown intersection is ambiguous, not
-  itself a contradiction. Check reads plus known uncached tokens against
+  When cached text accounts for every read, none can overlap audio,
+  image or video tokens. Cached text and separately counted cached
+  audio can also exhaust the reads, leaving no visual overlap.
+  This does not supply missing token counts or rule out cache writes.
+  An unknown intersection is ambiguous, not itself a contradiction.
+  Check reads plus known uncached tokens against
   the prompt, including Gemini's text and audio details. Known
   uncached tokens also have to fit in reported misses even when
   the read count is missing. Do not add overlapping cache writes.

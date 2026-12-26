@@ -189,6 +189,8 @@
   A cached-audio price can require a split even without a generic read
   rate. Unknown cache overlap is not a counter overrun. It blocks
   token pricing, not an independent fee per dispatched image.
+  If cached text and audio account for every read, image and video
+  tokens cannot overlap those reads. Check writes separately.
   Chat, Responses and Gemini check each frame and reconcile split
   counts at delivery. Responses keeps earlier numeric counts in the
   reply and meter when the terminal event omits them. Totals bound
