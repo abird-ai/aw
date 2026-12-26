@@ -1,5 +1,7 @@
 # AW — next-agent prompt · provider contracts
 
+Provider work is paused. Use this prompt only if the owner resumes it.
+
 ```text
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
@@ -11,7 +13,7 @@ No live calls, spend, pushes, deployments or policy changes without approval.
 
 ## Provider scope
 
-Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
+Start from local `main`, not the last push (`6e4e1678`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
 The exact-model, owner and split usage checks passed. For a new media
 operation, confirm the codec, executor, custody and billing requirements.
@@ -55,7 +57,7 @@ TODO. Use plain Cargo in the root dev shell, normal target, one writer.
 
 Keep authority, CAS/writer fences, intent before effects, v54 delivery, paid
 results, unknown/no-replay, disclosure and isolation intact. No new grants,
-schema/protocol changes, §10.4 continuation, 017 mount/config-v13, credentials,
+schema/protocol changes, §10.4 continuation, credentials,
 live providers, spend, generated code, activation, downstream edits, subagents,
 branches/worktrees, pushes, publication, deployment or external policy changes
 without explicit authorization. Keep blocked profiles open; continue unblocked work. Do not

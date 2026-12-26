@@ -2,21 +2,19 @@
 
 Base: `796225e9b50e824606586859d7bcc88722b4919e`
 
-Status: promoted by owner on AW `6e4e1678`, dotlink `c054bcc`. See [design](README.md).
+Status: local Linux mount scope complete. See [design](README.md).
 
 ## Committed
 
-None.
+### `aa145910` — shared mount policy and Linux binding
 
-## Uncommitted
-
-### S1 — shared mount semantic types
+#### S1 — shared mount semantic types
 
 - [x] Finalize `MountAccess`, `MountRequirement`, `SandboxMountSpec`.
 - [x] Define host-selected sandbox layout and reserved target/env policy.
 - [x] Preserve non-UTF-8/platform path correctness.
 
-### S2 — layer merge and structural validation
+#### S2 — layer merge and structural validation
 
 - [x] Target-keyed deterministic whole-record replacement.
 - [x] Required/optional source classification.
@@ -24,49 +22,66 @@ None.
 - [x] Reserved/conflicting environment validation.
 - [x] Host-integration target/environment collision checks.
 
-### S3 — pinned capability preparation
+#### S3 — pinned capability preparation
 
 - [x] Pin exact source identities once.
 - [x] Carry exact authority into runtime binding/fingerprint.
 - [x] Never reopen a path to bind after preparation; live guards can refuse it.
 - [x] Required source failure vs optional source skip semantics.
 
-### S4 — Linux Bubblewrap generic mounts
+#### S4 — Linux Bubblewrap generic mounts
 
 - [x] Extend BwrapPlan with RO/RW descriptor-backed generic mounts.
 - [x] Deterministic target-parent creation.
 - [x] Preserve executable/workspace/proc/dev/tmp protections.
 - [x] Inject only validated environment.
 
-### S5 — dotlink consumer/config v13
+### `f711e95c` — validation order
 
-- [ ] Add profile `mounts`.
-- [ ] Add v12 -> v13 migration.
-- [ ] Add `DOTLINK_MOUNTS`.
-- [ ] Add repeatable `--mount`.
-- [ ] Map developer caches to optional shared mount specs.
-- [ ] Preserve precedence builtin < profile < env < CLI.
-- [ ] Keep NixOS use of `DOTLINK_MOUNTS`.
+- [x] Report nested targets before conflicts in derived environment.
+- [x] Distinguish non-directory sources from temporary I/O failures.
 
-### S6 — release equivalence and docs
+### dotlink `a1c4fe8` — S5: profile v13 and shell mounts
 
-- [ ] Mirror final `ae4d623 + d855672 + 0983d39` semantics.
-- [ ] Update configuration/security/Nix docs.
-- [ ] Full Bubblewrap smoke and host-independent tests.
+- [x] Add profile `mounts`.
+- [x] Add v12 → v13 migration.
+- [x] Add `DOTLINK_MOUNTS`.
+- [x] Add repeatable `--mount`.
+- [x] Map developer caches to optional shared mount specs.
+- [x] Preserve precedence caches → profile → env → CLI.
+- [x] Keep NixOS use of `DOTLINK_MOUNTS`.
+
+#### S6 — reference semantics and docs
+
+- [x] Match mount rules from `ae4d623`, `d855672` and `0983d39`.
+- [x] Update configuration/security/Nix docs.
+- [x] Full Bubblewrap smoke and host-independent tests.
+
+## Uncommitted
+
+None in the local mount scope. Publication and deployment remain separate.
 
 ## Tests and verification
 
-- [x] shared mount merge/validation unit tests.
-- [x] required vs optional source tests.
-- [x] pinned capability/path-retarget tests.
-- [x] Linux Bubblewrap RO/RW/env tests.
-- [ ] dotlink config migration/parser/precedence tests.
-- [ ] `DOTLINK_TEST_BWRAP=1` full affected smoke.
-- [ ] strict Clippy/fmt/diff and Nix checks.
+- [x] AW `f711e95c`: locked all-feature `aw-tools` library **361 passed**;
+      merge, validation, original indices after skips, pinning and authority.
+      `cargo test --no-run -p aw-process --test sandbox_repository`, then
+      the binary with `--ignored`: **1 passed** in isolated Linux Bubblewrap.
+      Exercised RO/RW, guest environment, private files,
+      workspace write limits and loopback refusal.
+- [x] AW: `cargo fmt --all -- --check`, strict Clippy (Tools and Process
+      smoke), `cargo check -p aw-tools --no-default-features` with and without
+      `--features sandbox`, scoped `git diff --check`.
+- [x] dotlink `a1c4fe8` pins AW `f711e95c`. With unrelated edits excluded,
+      **62** focused tests (including AW differential), **2** child-environment
+      and **16** exit-status tests passed. Real stdio MCP exercised Bubblewrap
+      precedence, RO/RW and surviving environment. Isolated CLI verified
+      migration, cancellation, profile edits, exit 2/78 and late-source retry.
+- [x] Both locked all-feature suites (ordinary and `DOTLINK_TEST_BWRAP=1`)
+      passed on the working tree; strict Clippy, formatting, whitespace,
+      Markdown and local NixOS module evaluation passed. No Nix build claimed.
 
-AW Linux: `cargo fmt --all -- --check`, locked `aw-tools` all-feature
-library (361 passed), strict Clippy for Tools and the Process check,
-sandbox-only and no-default builds, `git diff --check` passed.
-`aw-process --test sandbox_repository -- --ignored` passed inside an
-isolated Bubblewrap fixture (RO input, RW output, environment, private
-host file, workspace write boundaries and loopback refusal).
+Clean-source limit: two unrelated Job assertions fail both on dotlink
+`c054bcc` with AW `20a63a4d` and on `a1c4fe8`. Existing local fixes are not
+part of this work. See dotlink's `017-sandbox-consumer-deferred-2026-11-18/TODO.md`.
+AW's Git pin is local; remote consumers need it published first.

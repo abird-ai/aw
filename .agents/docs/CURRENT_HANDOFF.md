@@ -1,10 +1,18 @@
 # Current handoff — AW programmable harness
 
-## Resume here — provider contracts
+## Shared sandbox mounts — local Linux checkpoint
+
+[Mounts and dotlink v13](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md)
+landed locally: AW `aa145910` + `f711e95c`, dotlink `a1c4fe8`. The latter
+pins unpublished AW. Both hosts passed real Bubblewrap checks. Two Job
+tests also fail on the original dotlink base without unrelated local edits.
+This supersedes the older mount freeze, not the separate publication gate.
+
+## Provider contracts — paused
 
 **[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
-- **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
+- **Start from local `main`.** Last pushed: `6e4e1678`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
 - **[Remaining provider work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).**
   The requested offline comparisons passed. For another media operation,
@@ -320,7 +328,7 @@ and verify before handoff. Never weaken authority, disclosure or recovery.
 Record results in the owning TODO. Local checks are not user adoption,
 a quality comparison or permission to activate a candidate.
 
-§10.4, automatic promotion, 017 mount/config-v13, external effects and
+§10.4, automatic promotion, external effects and
 publication remain separately gated. The checkpoints below are historical.
 
 ## Prior checkpoint — DL-200 R6, 19 December 2026 (L5)

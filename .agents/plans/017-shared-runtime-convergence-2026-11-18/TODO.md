@@ -210,10 +210,10 @@ reproduced regression. No temporary sibling/path dependency is allowed.
       helpers were removed.
 - [x] v0.17.x semantic-equivalence matrix through published v0.17.5 is complete.
 
-### Deferred Phase S — sandbox/mount convergence
+### Phase S — sandbox/mount convergence
 
-- [ ] **DO NOT IMPLEMENT in this active plan.**
-- [ ] Pull/promote sibling sandbox plan only after explicit user instruction.
+The owner promoted the [sibling mount plan](../017-sandbox-mount-convergence-2026-11-18/TODO.md).
+Its checks and results live there, not in the P1–P9 totals.
 
 ## Tests and verification
 
@@ -319,21 +319,18 @@ dotlink convergence.
 - [ ] **Deferred by owner 2026-12-10:** native Windows process/Job Object and macOS runtime/deployment qualification
       remain external gates; carry to [release readiness](../release-readiness/TODO.md).
 - [x] Trusted-selector Bubblewrap runtime smoke passed with the stock dotlink binary in an unprivileged L5 Linux guest (2026-12-10; exact source/test record below).
-- [ ] Sandbox/config-v13 remains frozen pending explicit user promotion.
-
 
 ## Scoped shared/Linux closeout — 2026-12-10
 
 The owner explicitly defers native Windows/macOS. P1–P9 shared/runtime
 implementation and the remaining Linux trusted-selector smoke are qualified
 for the recorded scope. 128 of 135 original checkbox entries are checked;
-the remaining seven are four overlapping native Windows/macOS qualification
-entries and three frozen Sandbox/config-v13 scope entries. All nondeferred
-entries are checked (128/128). Do not label the seven passed. No automatic
-promotion of [the generic mount plan](../017-sandbox-mount-convergence-2026-11-18/README.md).
-The root coordinator queue is left intact pending authorized reconciliation.
+four native Windows/macOS checks and three sandbox scope items were
+deferred at that checkpoint. The owner later promoted the
+[generic mount plan](../017-sandbox-mount-convergence-2026-11-18/TODO.md) separately.
+Its results do not change the original 128/128 nondeferred count.
 
-**Exact current consumer:** AW `abf9d718a22fec7b7cbc8429593da6c46ec64990`,
+**Consumer at that checkpoint:** AW `abf9d718a22fec7b7cbc8429593da6c46ec64990`,
 dotlink `85ceccc1088e201c98c994a46a68834440eeab32`, its existing dependency
 pin `20a63a4d4547cc20b2a154787823125b82f5e385`. Do not confuse the current
 main consumer with the historical v0.17.5 release pin. No new repin or

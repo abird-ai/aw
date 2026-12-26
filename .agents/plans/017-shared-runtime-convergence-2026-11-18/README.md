@@ -7,10 +7,10 @@ Author: Prasanna Loganathar
 Co-authors: ChatGPT GPT-5.6 Sol
 Owner: @pvl
 
-**Current status (10 December 2026): shared/Linux scope complete (128/128
+**Shared runtime checkpoint (10 December 2026): shared/Linux scope complete (128/128
 nondeferred entries; 128/135 total).** Stock dotlink trusted-selector
 Bubblewrap execution passed. Native Windows/macOS qualification is deferred
-by the owner; generic Sandbox/config-v13 remains frozen. See
+by the owner; generic mounts have their own plan. See
 [closeout](TODO.md#scoped-sharedlinux-closeout--2026-12-10).
 Do not reopen the accepted implementation without a reproduced regression.
 
@@ -114,26 +114,11 @@ The active non-sandbox scope is:
 14. shared signal-name projection utility;
 15. dotlink thin-consumer conversion and v0.17.4 equivalence.
 
-## Explicitly deferred sandbox scope
+## Separate sandbox scope
 
-Generic mount/sandbox convergence is designed, but **must not be implemented
-until the user explicitly promotes/pulls that plan**.
-
-The frozen sibling plan is:
-
-- [017-sandbox-mount-convergence-2026-11-18](../017-sandbox-mount-convergence-2026-11-18/README.md)
-
-No active phase in this master plan may change:
-
-- `aw-tools::sandbox` mount APIs;
-- `aw-tools::sandbox_linux` bind planning for generic mounts;
-- dotlink config v13;
-- `DOTLINK_MOUNTS`;
-- dotlink `--mount`;
-- developer-cache-to-generic-mount convergence.
-
-Existing sandbox code may be read as context while implementing process
-provenance, but its behavior is frozen for this effort.
+**[Generic shell mounts and dotlink v13](../017-sandbox-mount-convergence-2026-11-18/TODO.md)** were
+promoted separately by the owner. Shared policy and descriptor-based
+binding live in AW; configuration and service integration live in dotlink.
 
 ## Core decisions
 
@@ -288,4 +273,4 @@ AW in this effort.
 - dotlink `30099aa`: Nix environment ownership
 - dotlink `5b27784`: final runtime-health/backport documentation
 - AW `796225e`: physical signal identity/lifecycle separation
-- sibling deferred sandbox plan linked above
+- sibling sandbox plan linked above

@@ -4,7 +4,7 @@ Author: Prasanna Loganathar
 Co-authors: ChatGPT GPT-5.6 Sol
 Owner: @pvl
 
-**Promoted by owner.** Shared implementation of the dotlink v0.17.2/v0.17.3
+Shared implementation of the dotlink v0.17.2/v0.17.3
 shell mount contract. See [work and verification](TODO.md).
 
 Reference release implementation:
@@ -13,7 +13,7 @@ Reference release implementation:
 - platform-independent follow-ups `d855672`, `0983d39`;
 - no mount-core drift from v0.17.3 through v0.17.4 `fd1cdb6`.
 
-## Why AW should own the mount semantics
+## Why AW owns the mount semantics
 
 AW already owns:
 
@@ -85,7 +85,7 @@ selected layout.
 
 ## Shared validation
 
-AW should own:
+AW owns:
 
 - absolute source/target validation;
 - NUL/control-invalid path rejection as platform appropriate;
@@ -102,7 +102,7 @@ AW should own:
 
 ## Linux Bubblewrap binding
 
-Extend `sandbox_linux::BwrapPlan` to consume validated pinned generic mounts:
+`sandbox_linux::BwrapPlan::prepare_with_mounts` consumes validated directory pins:
 
 - RO -> `--ro-bind-fd`;
 - RW -> `--bind-fd`;
@@ -113,7 +113,7 @@ Extend `sandbox_linux::BwrapPlan` to consume validated pinned generic mounts:
 - preserve workspace/proc/dev/tmp/reserved-target protections;
 - environment injection comes from validated mount facts.
 
-No path re-resolution after authority preparation.
+No reopening paths for execution. Identity guards may refuse stale pins.
 
 ## Dotlink consumer responsibilities
 
