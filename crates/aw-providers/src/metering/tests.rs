@@ -394,6 +394,39 @@ fn gemini_modality_counts_cannot_exceed_their_parent_total() {
 }
 
 #[test]
+fn gemini_unknown_modalities_keep_numeric_bounds_for_late_totals() {
+    use aw_agent_core::completion::Usage;
+    use serde_json::json;
+    let part = |name: &str, n: u64| json!({"modality":name,"tokenCount":n});
+    // TEXT and A establish two uncached tokens. B and C are disjoint
+    // even though one appears only on the cache side.
+    let details = json!({"usageMetadata":{
+        "promptTokensDetails":[part("TEXT",3),part("A",2),part("B",2)],
+        "cacheTokensDetails":[part("TEXT",2),part("A",1),part("C",2)]
+    }});
+    let invalid = |input, reads, revision| {
+        let mut obs = Observation::default();
+        obs.gemini(&details, &Usage::default());
+        obs.gemini(
+            &json!({"usageMetadata":{"promptTokenCount":input,
+                "cachedContentTokenCount":reads,"cacheTokensDetails":revision}}),
+            &Usage {
+                input_tokens: Some(input),
+                ..Default::default()
+            },
+        );
+        obs.check_totals(Outcome::Terminal);
+        assert!(obs.additional_work);
+        obs.invalid_usage
+    };
+    assert!(!invalid(9, 7, json!(null)));
+    assert!(invalid(8, 5, json!(null)));
+    assert!(invalid(9, 8, json!(null)));
+    // A replacement from another frame cannot be matched by label.
+    assert!(!invalid(8, 5, json!([part("A", 2), part("B", 1)])));
+}
+
+#[test]
 fn gemini_cache_details_must_fit_the_matching_prompt_modality() {
     use serde_json::json;
 
@@ -422,7 +455,7 @@ fn gemini_cache_details_must_fit_the_matching_prompt_modality() {
         obs.check_totals(Outcome::Terminal);
         obs.invalid_usage
     };
-    for kind in ["TEXT", "AUDIO"] {
+    for kind in ["TEXT", "AUDIO", "OTHER"] {
         assert!(!invalid(kind, 5, 3, false));
         assert!(invalid(kind, 5, 2, true), "{kind}: eight tokens in seven");
         assert!(invalid(kind, 3, 4, true), "{kind}: cached more than sent");

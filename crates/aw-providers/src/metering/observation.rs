@@ -4,6 +4,7 @@ use super::{Charge, Currency, Outcome};
 use aw_agent_core::completion::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Breakdown {
@@ -83,6 +84,7 @@ struct Modalities {
 pub(super) struct GeminiChecks {
     prompt: Modalities,
     cache: Modalities,
+    other: PromptBounds,
     candidates: Modalities,
     tools: Modalities,
     candidate_tokens: Option<u64>,
@@ -145,15 +147,37 @@ fn prompt_bound(
     }
 }
 
+// Cache-only details also occupy prompt space. Only a matching pair
+// establishes uncached work; a missing cached count is not a zero.
+#[derive(Clone, Copy, Debug, Default)]
+struct PromptBounds {
+    minimum: u64,
+    uncached: u64,
+}
+
+impl PromptBounds {
+    fn include(&mut self, sent: Option<u64>, cached: Option<u64>) -> Option<()> {
+        self.minimum = self.minimum.checked_add(sent.or(cached).unwrap_or(0))?;
+        if let Some((sent, cached)) = sent.zip(cached) {
+            self.uncached += sent.checked_sub(cached)?;
+        }
+        Some(())
+    }
+}
+
 impl Modalities {
-    // Return this frame while updating the latest counts for publication.
-    fn observe(&mut self, details: &Value, invalid: &mut bool) -> Self {
+    // Borrow unknown labels for this frame only. Keep numeric bounds for delivery.
+    fn observe<'a>(
+        &mut self,
+        details: &'a Value,
+        invalid: &mut bool,
+    ) -> (Self, BTreeMap<&'a str, u64>) {
         let mut frame = Self::default();
+        let mut unknown = BTreeMap::new();
         let Some(list) = details.as_array() else {
             *invalid |= !details.is_null();
-            return frame;
+            return (frame, unknown);
         };
-        let mut unknown = std::collections::BTreeSet::new();
         for detail in list {
             let (Some(kind), Some(n)) =
                 (detail["modality"].as_str(), detail["tokenCount"].as_u64())
@@ -168,7 +192,7 @@ impl Modalities {
                 "IMAGE" => (&mut frame.image, &mut self.image),
                 "DOCUMENT" => (&mut frame.document, &mut self.document),
                 _ => {
-                    *invalid |= !unknown.insert(kind);
+                    *invalid |= unknown.insert(kind, n).is_some();
                     frame.other = frame.other.unwrap_or(0).checked_add(n);
                     *invalid |= frame.other.is_none();
                     self.other = frame.other;
@@ -179,7 +203,7 @@ impl Modalities {
             *invalid |= now.replace(n).is_some();
             *latest = Some(n);
         }
-        frame
+        (frame, unknown)
     }
 
     fn known(&self) -> [Option<u64>; 5] {
@@ -207,31 +231,20 @@ impl Modalities {
         reads: Option<u64>,
         misses: Option<u64>,
         cache: &Self,
+        mut bounds: PromptBounds,
     ) -> bool {
-        // Cached details share prompt tokens. Count only established
-        // uncached portions alongside the inclusive read count.
         let Some(hits) = cache.minimum() else {
             return true;
         };
-        let mut prompt = input;
-        let mut uncached = 0u64;
         for (sent, cached) in self.known().into_iter().zip(cache.known()) {
-            let Some(room) = prompt.checked_sub(sent.or(cached).unwrap_or(0)) else {
+            if bounds.include(sent, cached).is_none() {
                 return true;
-            };
-            prompt = room;
-            if let Some((sent, cached)) = sent.zip(cached) {
-                let Some(n) = sent.checked_sub(cached) else {
-                    return true;
-                };
-                uncached += n;
             }
         }
-        // Unknown labels cannot be paired across lists.
-        self.other.max(cache.other).unwrap_or(0) > prompt
+        bounds.minimum > input
             || hits > reads.unwrap_or(input)
-            || reads.unwrap_or(hits) > input - uncached
-            || misses.is_some_and(|n| uncached > n)
+            || reads.unwrap_or(hits) > input - bounds.uncached
+            || misses.is_some_and(|n| bounds.uncached > n)
     }
 }
 
@@ -282,7 +295,13 @@ impl Breakdown {
         let exact = input.is_some() || (total.is_some() && output.is_some());
         invalid_parts(output, &details, false)
             || media_bound.is_none_or(|n| {
-                prompt.invalid_prompt(n, self.cache_read, self.cache_misses, &cache)
+                prompt.invalid_prompt(
+                    n,
+                    self.cache_read,
+                    self.cache_misses,
+                    &cache,
+                    PromptBounds::default(),
+                )
             })
             || self.cache_write.is_some_and(|n| n > write_limit)
             || invalid_parts(
@@ -326,8 +345,10 @@ impl GeminiChecks {
             thoughts,
             Some(self.tool_tokens.unwrap_or(tools)),
         ];
-        prompt_bound(total, input, &parts, complete)
-            .is_none_or(|bound| self.prompt.invalid_prompt(bound, reads, None, &self.cache))
+        prompt_bound(total, input, &parts, complete).is_none_or(|bound| {
+            self.prompt
+                .invalid_prompt(bound, reads, None, &self.cache, self.other)
+        })
     }
 }
 
@@ -515,13 +536,36 @@ impl Observation {
         let cached = counter(&mut b.cache_read, &u["cachedContentTokenCount"], invalid);
         let thoughts = counter(&mut b.reasoning, &u["thoughtsTokenCount"], invalid);
         let total = counter(&mut self.reported_total, &u["totalTokenCount"], invalid);
+        let (sent, inputs) = g.prompt.observe(&u["promptTokensDetails"], invalid);
+        let (cache, mut hits) = g.cache.observe(&u["cacheTokensDetails"], invalid);
+        let mut other = PromptBounds::default();
+        for (kind, n) in inputs {
+            *invalid |= other.include(Some(n), hits.remove(kind)).is_none();
+        }
+        for n in hits.into_values() {
+            *invalid |= other.include(None, Some(n)).is_none();
+        }
+        // Keep the numeric bounds for late parent counts. Revising only
+        // one list loses the pairing; its labels cannot cross frames.
+        g.other = match (sent.other, cache.other) {
+            (None, None) => g.other,
+            (Some(_), Some(_)) => other,
+            _ => PromptBounds {
+                minimum: g.prompt.other.max(g.cache.other).unwrap_or(0),
+                uncached: 0,
+            },
+        };
         let frame = GeminiChecks {
+            other,
             candidate_tokens: counter(&mut g.candidate_tokens, &u["candidatesTokenCount"], invalid),
             tool_tokens: counter(&mut g.tool_tokens, &u["toolUsePromptTokenCount"], invalid),
-            prompt: g.prompt.observe(&u["promptTokensDetails"], invalid),
-            cache: g.cache.observe(&u["cacheTokensDetails"], invalid),
-            candidates: g.candidates.observe(&u["candidatesTokensDetails"], invalid),
-            tools: g.tools.observe(&u["toolUsePromptTokensDetails"], invalid),
+            prompt: sent,
+            cache,
+            candidates: g
+                .candidates
+                .observe(&u["candidatesTokensDetails"], invalid)
+                .0,
+            tools: g.tools.observe(&u["toolUsePromptTokensDetails"], invalid).0,
         };
         *invalid |= frame.invalid(total, prompt, cached, thoughts, false);
         b.audio_input = g.prompt.audio;

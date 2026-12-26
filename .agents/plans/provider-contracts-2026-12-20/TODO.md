@@ -812,6 +812,25 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `0da8b127`, Gemini reported one prompt token each for
+  `OTHER` and `UNKNOWN`, but two cached `OTHER` tokens. A corrected
+  trailer left a 4 µUSD subtotal on the live attempt. Now the reply
+  and reported 2/2 counts survive, with `InconsistentCounters` and no
+  priced lines. Matching 1+1 still gives the 4 µUSD subtotal and
+  `AdditionalWork`, never a total.
+  The first fix missed late parent counts. Keep the numeric bounds
+  of a co-reported pair until its unknown details change. Mixed known
+  and unknown details required nine prompt tokens, two uncached;
+  eight prompt tokens or eight reads out of nine failed. Corrections
+  to split updates still converged. Five focused provider and three
+  HTTP tests passed, including overflow, explicit zero and omission.
+  `cargo test -p aw-providers --features prompt-media --lib` 167/167;
+  `cargo test -p aw-cli --test http_providers` 60/60, stateless 49/49;
+  tool loop 16/16, retry 6/6. Fmt, scoped strict Clippy, feature
+  checks, full CLI build, five codecs, attachment and structured
+  recovery, both Chrome workflows and PTY 16/16 passed. Two existing
+  non-durable warnings.
+
 - [x] Manual `catalog` replacement hid the discovery row, not its
   independently saved user price. `include` kept the observation.
   SDK named and reported rates both estimated 5 µUSD for one input

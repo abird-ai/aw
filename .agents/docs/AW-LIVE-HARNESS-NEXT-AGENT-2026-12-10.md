@@ -273,7 +273,9 @@ Keep complete in-budget usage and text even if that same chunk
 contains a corrupt line or crosses 32 MiB. Neither permits tool release.
 Gemini totals can precede thoughts or tool counts. On stream loss,
 check bounds without assuming omitted counts are zero. Reconcile known
-modalities at publication; unknown labels cannot be matched across frames.
+modalities at publication. Match unknown prompt and cache labels only
+within one frame. Retain their numeric bounds for late totals; revising
+one side alone leaves only aggregate evidence for those labels.
 Keep tool prompt work out of ordinary tokens and compare candidate details
 without thoughts.
 Chat reasoning can leave the output split unknown even on a rejected

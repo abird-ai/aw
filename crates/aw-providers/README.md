@@ -498,8 +498,11 @@ user's settings elsewhere.
   other priced lines are not a total.
 - For live billing diagnostics use `Attempt::estimate()`, not just the
   raw counters. Gemini can report a partial breakdown before or after
-  its parent count. Each modality updates independently; duplicates in
-  one list or sums above the prompt, cache or candidate count are invalid.
+  its parent count. Each known modality updates independently. Duplicates
+  within a list and counts above their parents are invalid. Even for
+  unknown labels, a cached count must fit its matching prompt count
+  in the same frame. Keep only numeric bounds for late totals. Never
+  match unknown labels across frames.
   Thoughts cannot cover excess candidate tokens. Inconsistent usage
   blocks arithmetic without discarding the reply or an independent charge.
 - [Estimator](src/metering/estimate.rs): disjoint lines, checked trillionths
