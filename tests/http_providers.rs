@@ -869,12 +869,14 @@ async fn portable_chat_dialects_select_native_options_without_carrying_trust() {
 }
 
 #[tokio::test]
-async fn text_runtime_contract_survives_a_different_listener() {
-    use aw::provider::Provider;
+async fn text_runtime_contract_survives_a_different_listener() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use std::sync::Arc;
+
     let (base, request) = fixture(200, "text/event-stream", sse("local answer")).await;
     let mut p = config::Preset::named("zerogravity").unwrap().profile();
-    p.apply_api_overrides(None, Some(&format!("{base}/v1")), None)
-        .unwrap();
+    p.apply_api_overrides(None, Some(&format!("{base}/v1")), None)?;
     assert!(!p.supports_tools());
     assert!(
         config::Profile::for_endpoint(config::ProviderKind::Openai, &p.base_url).supports_tools()
@@ -882,30 +884,39 @@ async fn text_runtime_contract_survives_a_different_listener() {
     p.reasoning_effort = Some(config::ReasoningEffort::High);
     assert!(p.validate().is_err());
     p.reasoning_effort = Some(config::ReasoningEffort::Instant);
-    let provider = HttpProvider::new(p, Duration::from_secs(2)).unwrap();
-    let mut text = String::new();
-    provider
-        .stream(
-            &[aw::conversation::Message::text(
-                1,
-                aw_agent_core::Role::User,
-                "question",
-            )],
-            "local",
-            &mut |t| {
-                text.push_str(t);
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(text, "local answer");
+
+    let dir = test_support::temp_dir("text-runtime");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured("local".into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    info.facets.supported_parameters = Some(vec![]);
+    cache.store(&p, vec![info.clone()], now)?;
+    assert!(matches!(
+        cache.admit_request(&p, "local", Default::default()),
+        Err(aw::Error::Unavailable("selected model rejects temperature"))
+    ));
+    info.facets.supported_parameters = Some(vec!["temperature".into()]);
+    cache.store(&p, vec![info], now)?;
+    let admitted = cache.admit_request(&p, "local", Default::default())?;
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(admitted.contract().reasoning_effort, p.reasoning_effort);
+    assert_eq!(admitted.contract().thinking, Some(false));
+
+    let http = HttpProvider::new(p, Duration::from_secs(2))?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "local")).build()?;
+    let options = TurnOptions::default().with_generation(admitted);
+    let turn = agent
+        .prompt_with_options("question", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(turn.answer, "local answer");
     let (headers, body) = request.await.unwrap();
     assert!(headers.starts_with("POST /v1/chat/completions "));
     assert!(!headers.contains("authorization:"));
     assert!(body.get("tools").is_none() && body.get("reasoning_effort").is_none());
     assert_eq!(body["temperature"], 0);
     assert_eq!(body["stream_options"]["include_usage"], true);
+    Ok(())
 }
 
 const FLASH_LITE: &str = "gemini-2.5-flash-lite";

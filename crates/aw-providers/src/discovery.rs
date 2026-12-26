@@ -654,8 +654,54 @@ mod tests {
         let details = model.facets.reasoning.as_mut().unwrap();
         details.supported_efforts = Some(vec![Some("none".into())]);
         model.admit(off)?;
+        // Deterministic text never sends an off switch, even for explicit instant.
+        profile.dialect = Some(Dialect::DeterministicText);
+        profile.temperature = None;
+        let omitted = profile.resolve_model("writer")?;
+        profile.reasoning_effort = Some(ReasoningEffort::Instant);
+        let instant = profile.resolve_model("writer")?;
+        let checks = [model.admit(omitted), model.admit(instant)];
+        assert!(checks.iter().all(Result::is_err), "{checks:?}");
+        model.facets.reasoning.as_mut().unwrap().default_enabled = Some(false);
+        model.admit(instant)?;
         model.facets.reasoning.as_mut().unwrap().mandatory = Some(true);
         assert!(model.admit(off).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn messages_disabled_is_not_a_wire_effort() -> Result<()> {
+        use crate::config::ReasoningEffort;
+
+        let mut profile =
+            Profile::for_endpoint(ProviderKind::Anthropic, "https://messages.invalid");
+        let mut model = ModelInfo::configured("writer".into());
+        let details = model.facets.reasoning.get_or_insert_default();
+        details.supported_efforts = Some(vec![Some("low".into())]);
+
+        profile.reasoning_effort = Some(ReasoningEffort::High);
+        assert!(model.admit(profile.resolve_model("writer")?).is_err());
+        profile.reasoning_effort = Some(ReasoningEffort::Instant);
+        let off = profile.resolve_model("writer")?;
+        model.admit(off)?;
+        model.facets.reasoning.as_mut().unwrap().mandatory = Some(true);
+        assert!(model.admit(off).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_ollama_high_is_a_thinking_switch_not_a_wire_effort() -> Result<()> {
+        use crate::config::ReasoningEffort;
+
+        let mut profile = Profile::for_endpoint(ProviderKind::Ollama, "http://localhost:11434");
+        profile.reasoning_effort = Some(ReasoningEffort::High);
+        let high = profile.resolve_model("writer")?;
+        let mut model = ModelInfo::configured("writer".into());
+        let details = model.facets.reasoning.get_or_insert_default();
+        details.supported_efforts = Some(vec![Some("low".into())]);
+        model.admit(high)?;
+        model.supports_thinking = Some(false);
+        assert!(model.admit(high).is_err());
         Ok(())
     }
 

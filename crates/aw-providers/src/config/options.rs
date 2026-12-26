@@ -91,6 +91,31 @@ pub struct ModelContract {
 }
 
 impl ModelContract {
+    /// Only an encoded level is subject to a catalog effort list. Some
+    /// adapters retain the preference but send a switch or nothing at all.
+    pub(crate) fn wire_effort(self) -> Option<ReasoningEffort> {
+        match self.options {
+            Some(GenerationOptions::Deepseek { effort, .. }) => effort.map(|level| match level {
+                DeepseekEffort::Low => ReasoningEffort::Low,
+                DeepseekEffort::High => ReasoningEffort::High,
+                DeepseekEffort::Max => ReasoningEffort::Max,
+            }),
+            Some(GenerationOptions::Openrouter { reasoning }) => match reasoning {
+                RouterReasoning::Disabled => Some(ReasoningEffort::Instant),
+                RouterReasoning::Effort(level) => Some(level),
+                RouterReasoning::Enabled | RouterReasoning::MaxTokens(_) => None,
+            },
+            _ if self.dialect == Dialect::DeterministicText => None,
+            _ => match self.protocol {
+                Protocol::Ollama => None,
+                Protocol::Messages => self
+                    .reasoning_effort
+                    .filter(|e| *e != ReasoningEffort::Instant),
+                Protocol::Chat | Protocol::Gemini | Protocol::Responses => self.reasoning_effort,
+            },
+        }
+    }
+
     pub(crate) fn check_generation(self, output_limit: Option<u64>) -> Result<Self> {
         if self.capabilities.thinking == Some(false) && self.thinking == Some(true) {
             return Err(Error::Unavailable(

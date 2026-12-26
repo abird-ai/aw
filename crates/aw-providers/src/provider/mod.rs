@@ -228,7 +228,7 @@ impl HttpProvider {
         if let Some(GenerationOptions::Responses { verbosity }) = contract.options {
             body["text"] = json!({"verbosity": verbosity});
         }
-        if let Some(effort) = contract.reasoning_effort {
+        if let Some(effort) = contract.wire_effort() {
             body["reasoning"] = json!({"effort": effort.api_value()});
         }
         if let Some(t) = contract.temperature {
@@ -1105,6 +1105,19 @@ mod tool_body_tests {
         );
         router.max_tokens = Some(1024);
         assert!(router.validate().is_err());
+        for (reasoning, expected) in [
+            (RouterReasoning::Disabled, json!({"effort":"none"})),
+            (RouterReasoning::Enabled, json!({"enabled":true})),
+            (
+                RouterReasoning::Effort(crate::config::ReasoningEffort::High),
+                json!({"effort":"high"}),
+            ),
+        ] {
+            router.options = Some(GenerationOptions::Openrouter { reasoning });
+            let body = preview(router.clone());
+            assert_eq!(body["reasoning"], expected);
+            assert!(body.get("reasoning_effort").is_none());
+        }
         let mut responses = Preset::named("openai-responses").unwrap().profile();
         responses.options = Some(GenerationOptions::Responses {
             verbosity: Verbosity::Low,

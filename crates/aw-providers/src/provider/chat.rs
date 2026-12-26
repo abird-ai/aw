@@ -83,27 +83,27 @@ pub(super) fn body(
             }] = json!(n);
         }
         match contract.options {
-            Some(GenerationOptions::Deepseek { thinking, effort }) => {
+            Some(GenerationOptions::Deepseek { thinking, .. }) => {
                 body["thinking"] = json!({"type": if thinking {"enabled"} else {"disabled"}});
-                if let Some(effort) = effort {
-                    body["reasoning_effort"] = json!(effort);
-                }
             }
-            Some(GenerationOptions::Openrouter { reasoning }) => {
-                body["reasoning"] = match reasoning {
-                    RouterReasoning::Enabled => json!({"enabled": true}),
-                    RouterReasoning::Disabled => json!({"effort": "none"}),
-                    RouterReasoning::Effort(level) => json!({"effort": level.api_value()}),
-                    RouterReasoning::MaxTokens(n) => json!({"max_tokens": n}),
-                };
+            Some(GenerationOptions::Openrouter {
+                reasoning: RouterReasoning::Enabled,
+            }) => {
+                body["reasoning"] = json!({"enabled": true});
+            }
+            Some(GenerationOptions::Openrouter {
+                reasoning: RouterReasoning::MaxTokens(n),
+            }) => {
+                body["reasoning"] = json!({"max_tokens": n});
             }
             _ => {}
         }
-        if let Some(effort) = contract
-            .reasoning_effort
-            .filter(|_| contract.dialect != Dialect::DeterministicText)
-        {
-            body["reasoning_effort"] = json!(effort.api_value());
+        if let Some(effort) = contract.wire_effort() {
+            if contract.dialect == Dialect::Openrouter {
+                body["reasoning"] = json!({"effort": effort.api_value()});
+            } else {
+                body["reasoning_effort"] = json!(effort.api_value());
+            }
         }
         if contract.dialect == Dialect::DeterministicText {
             body["temperature"] = json!(0);

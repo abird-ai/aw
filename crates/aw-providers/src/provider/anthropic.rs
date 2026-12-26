@@ -236,15 +236,12 @@ pub(super) fn body_with_parts(
     }
     if let Some(crate::config::GenerationOptions::Anthropic { budget_tokens }) = contract.options {
         body["thinking"] = json!({"type":"enabled","budget_tokens":budget_tokens});
-    } else if let Some(effort) = contract.reasoning_effort {
-        if effort == crate::config::ReasoningEffort::Instant {
-            // Some modern models require thinking and will reject this. Do not
-            // silently reinterpret an explicit no-thinking request.
-            body["thinking"] = json!({"type":"disabled"});
-        } else {
-            body["thinking"] = json!({"type":"adaptive"});
-            body["output_config"] = json!({"effort":effort.api_value()});
-        }
+    } else if let Some(effort) = contract.wire_effort() {
+        body["thinking"] = json!({"type":"adaptive"});
+        body["output_config"] = json!({"effort":effort.api_value()});
+    } else if contract.reasoning_effort == Some(crate::config::ReasoningEffort::Instant) {
+        // Do not silently reinterpret an explicit no-thinking request.
+        body["thinking"] = json!({"type":"disabled"});
     }
     if let Some(temp) = contract.temperature {
         body["temperature"] = json!(temp);

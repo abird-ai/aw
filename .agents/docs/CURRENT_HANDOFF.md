@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 56/56, provider media 130/130, CLI HTTP 29/29,
+  passed. Inference 56/56, provider media 132/132, CLI HTTP 29/29,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -33,9 +33,11 @@
   In an already selected SDK Turn, use the effective generation contract
   for media and visible tools, including any tighter snapshot limits.
   OpenRouter checks inherited controls and schemas attached later.
-  An OpenRouter effort list must name `"none"` for explicit off. DeepSeek
-  off sends a switch, not an effort. A selected list constrains explicit
-  DeepSeek levels too. Missing metadata remains unknown.
+  Check only transmitted efforts against a supplied list. This includes
+  OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,
+  native Ollama or the Messages and DeepSeek off switches. Deterministic
+  Chat cannot override default-on reasoning. Missing metadata remains
+  unknown.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.

@@ -107,7 +107,8 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Advertised controls.** With a selected OpenRouter parameter list,
   check effective token, sampling, verbosity and reasoning controls.
   Check the transmitted effort against a supplied list, including
-  OpenRouter `"none"` and resolved DeepSeek levels. Carry strict-output
+  OpenRouter `"none"` and resolved DeepSeek levels. Do not require
+  efforts for native switches or deterministic text. Carry strict-output
   support to Turn preflight without a cache reread.
 - [x] **Native strict answers.** Exact per-request codec under managed
   options policy. Standard Chat, OpenRouter Chat and standard Messages
@@ -245,6 +246,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   reopen and PTY 15/15. No external bridge or live account.
 
 ### Live snapshot admission
+
+- [x] At `806b672a`, a temperature-only snapshot rejected deterministic
+  Chat `instant` even though the loopback sent only temperature zero.
+  A supplied low-only effort list also rejected Messages disabled and
+  native Ollama `think: true`. Admission and encoders now use
+  `ModelContract::wire_effort`. The resolved preferences stay intact.
+  A missing temperature parameter, excluded adaptive effort, mandatory
+  thinking and denied thinking still reject conflicting requests.
+  Both omission and `instant` also admitted a default-on observation
+  despite deterministic Chat sending no off switch. Reject both; a
+  default-off observation is still compatible.
+- [x] The admitted Chat Turn sent temperature zero without effort after
+  cache removal. OpenRouter Chat emitted the native enabled, budget,
+  high and `"none"` objects; Responses retained `"none"` with a schema.
+  Provider media 132/132, HTTP 29/29, fmt, scoped strict Clippy, feature
+  cuts (same two minimal warnings), full CLI, five codecs, recovery,
+  Chrome coding, Git Review, cold reopen and native PTY 15/15 passed.
 
 - [x] At `2ff09e72`, a malformed `capabilities.supports` alongside a
   positive tools list replaced a saved tool refusal with `true`.

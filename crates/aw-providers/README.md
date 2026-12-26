@@ -308,8 +308,11 @@ user's settings elsewhere.
   Media and visible tool checks use the effective request, including
   snapshot refusals. An override does not change the profile's defaults
   or the next Turn.
-  A supplied effort list also constrains native DeepSeek effort, including
-  a level selected by shorthand. DeepSeek off sends no effort.
+  A supplied effort list constrains only transmitted levels, including
+  DeepSeek shorthand. Messages and DeepSeek off send a switch. Native
+  Ollama sends a boolean. Deterministic Chat sends temperature zero
+  without an effort. A deterministic request cannot switch off default
+  reasoning, so a selected model with reasoning on by default is refused.
 - OpenRouter `supported_parameters` is a list of normalized controls. If
   present, check `max_tokens` (also Responses `max_output_tokens`),
   `temperature`, `verbosity`, tools and reasoning. An effort listing

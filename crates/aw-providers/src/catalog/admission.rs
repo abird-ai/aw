@@ -2,8 +2,8 @@
 use super::{fresh_at, now, Cache, CredentialCheck, ModelInfo};
 use crate::{
     config::{
-        destination_fingerprint, Capabilities, CatalogRoute, DeepseekEffort, DiscoveryMode,
-        GenerationOptions::{Deepseek, Openrouter, Responses},
+        destination_fingerprint, Capabilities, CatalogRoute, Dialect, DiscoveryMode,
+        GenerationOptions::{Openrouter, Responses},
         ModelContract, Profile, ReasoningEffort, RequestOptions, RouterReasoning, TokenField,
     },
     Error, Result,
@@ -114,25 +114,6 @@ impl ModelInfo {
     }
 }
 
-// Native Chat controls can consume the generic preference during resolution.
-// DeepSeek off sends a switch, whereas OpenRouter off sends effort "none".
-fn request_effort(contract: ModelContract) -> Option<ReasoningEffort> {
-    match contract.options {
-        Some(Deepseek { effort, .. }) => effort.map(|level| match level {
-            DeepseekEffort::Low => ReasoningEffort::Low,
-            DeepseekEffort::High => ReasoningEffort::High,
-            DeepseekEffort::Max => ReasoningEffort::Max,
-        }),
-        Some(Openrouter {
-            reasoning: RouterReasoning::Effort(level),
-        }) => Some(level),
-        Some(Openrouter {
-            reasoning: RouterReasoning::Disabled,
-        }) => Some(ReasoningEffort::Instant),
-        _ => contract.reasoning_effort,
-    }
-}
-
 impl super::ModelFacets {
     fn check_request(&self, contract: ModelContract) -> Result<()> {
         if contract.max_tokens.is_some() && self.parameter("max_tokens") == Some(false) {
@@ -147,7 +128,7 @@ impl super::ModelFacets {
             return Err(Error::Unavailable("selected model rejects verbosity"));
         }
         let details = self.reasoning.as_ref();
-        let effort = request_effort(contract);
+        let effort = contract.wire_effort();
         if let Some(reasoning) = details {
             reasoning.check_request(contract, effort)?;
         }
@@ -187,7 +168,8 @@ impl super::ReasoningInfo {
         if mandatory && contract.thinking == Some(false) {
             return Err(Error::Unavailable("selected model requires reasoning"));
         }
-        if contract.thinking.is_none()
+        // Deterministic text requires thinking off but sends no switch.
+        if (contract.thinking.is_none() || contract.dialect == Dialect::DeterministicText)
             && (mandatory || self.default_enabled == Some(true))
             && (contract.capabilities.thinking == Some(false) || contract.temperature.is_some())
         {

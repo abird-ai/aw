@@ -132,9 +132,10 @@ cannot replace a usable snapshot. Check Gemini thinking defaults after
 a reset, including a snapshot denial and temperature zero.
 Malformed top_provider, OpenRouter architecture or nested tool and
 thinking flags cannot erase previous observations.
-A selected effort list constrains resolved DeepSeek levels. Messages
-and Gemini bind private tool follow-ups to attachments even without
-generation overrides. Check tests/http_providers.rs.
+A selected effort list constrains resolved DeepSeek levels, not switches
+or deterministic text. Use ModelContract::wire_effort for admission and
+encoding. Messages and Gemini bind private tool follow-ups to attachments
+even without generation overrides. Check tests/http_providers.rs.
 OpenRouter: Chat and Responses explicit off send the effort "none".
 Test both the list value and conflicts with inherited temperature.
 Prompt-band selection ignores conflicts below the highest match.

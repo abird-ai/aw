@@ -304,7 +304,7 @@ pub(super) fn body_with_parts(
             "thinkingConfig".into(),
             json!({"thinkingBudget":thinking_budget}),
         );
-    } else if let Some(effort) = contract.reasoning_effort {
+    } else if let Some(effort) = contract.wire_effort() {
         generation.insert(
             "thinkingConfig".into(),
             json!({"thinkingLevel":effort.api_value()}),
