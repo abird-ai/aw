@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub struct ModelFacets {
     pub input_modalities: Option<Vec<String>>,
     pub output_modalities: Option<Vec<String>>,
+    /// Normalized controls for snapshot admission, not raw native field names.
     pub supported_parameters: Option<Vec<String>>,
     pub reasoning: Option<ReasoningInfo>,
     pub tariff: Option<ReportedTariff>,
@@ -26,7 +27,6 @@ pub struct ReasoningInfo {
 }
 
 impl ModelFacets {
-    // OpenRouter lists normalized controls, not per-codec JSON field names.
     // The absence of a list is not an empty list.
     pub(super) fn parameter(&self, name: &str) -> Option<bool> {
         self.supported_parameters

@@ -406,6 +406,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] With an exact-model 1,024-token cap on Chat, `aw model refresh`
+  then `aw --model-require-snapshot` sent 1,024 for native `["tools"]`
+  or an absent list. An empty list stopped before POST. In contrast,
+  SDK `Cache::store` with the normalized facet `["tools"]` rejected a
+  new admission without changing the local cap or an earlier selection.
+  No policy change. Provider media library 162/162, full HTTP 54/54,
+  fmt, provider strict Clippy, CLI build and `test_responses_input.py`
+  (five codecs) passed.
+
 - [x] OpenRouter: the exact 1024-token output ceiling leaves the
   personal 1024-token reasoning budget inactive. The sibling sends
   that budget without an output limit. DeepSeek omission assumes

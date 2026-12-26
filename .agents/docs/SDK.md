@@ -1718,8 +1718,12 @@ let options = TurnOptions::default().with_generation(admitted);
   admission checks the resolved settings, including inherited values and
   explicit zero. Turn preflight checks a strict schema against the same
   selection, even if attached later. It never drops an unsupported setting.
-  OpenAI-compatible Chat/Responses catalogs retain explicit empty lists.
-  Nonempty native names are not assumed to be OpenRouter parameters.
+- Outside OpenRouter, native OpenAI-compatible Chat and Responses discovery
+  keeps empty parameter lists but uses nonempty names only as tool evidence.
+  In contrast, `ModelInfo.facets.supported_parameters` supplied to
+  `Cache::store` lists normalized controls. On Chat, `["tools"]` there
+  excludes `max_tokens`, including a cap inherited from exact-model policy.
+  A local limit shown by `Cache::detail` does not imply admission.
 - Keep this process-local. The selection and key verifier are not request
   JSON, history or durable configuration. A cache edit cannot change the
   selected evidence. For a new selection call `admit_request` again.

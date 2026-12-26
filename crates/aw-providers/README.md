@@ -348,10 +348,13 @@ user's settings elsewhere.
   list must contain that string, not just JSON null. Mandatory reasoning
   still forbids switching off. Strict answer schemas require
   `structured_outputs`, not just `response_format`.
-- For OpenAI-compatible Chat and Responses, native `/models` discovery
-  retains an explicitly empty parameter list. Outside OpenRouter, use
-  nonempty lists and shared public catalogs for tool evidence only.
-  Refresh explicitly to update earlier observations.
+- Outside OpenRouter, native OpenAI-compatible Chat and Responses
+  `/models` discovery retains an explicitly empty parameter list. Nonempty
+  native lists and lists from shared public catalogs supply tool evidence
+  only. Refresh explicitly to update earlier observations.
+- `ModelFacets::supported_parameters` supplied through SDK `Cache::store`
+  lists normalized controls on any route. For example, `["tools"]` on
+  Chat rules out a token cap, unlike the same names in a native response.
 - An absent list imposes no additional restriction. An empty list excludes
   standalone DeepSeek switches, including `instant`, not omission.
   An advertised effort can still authorize its accompanying switch.

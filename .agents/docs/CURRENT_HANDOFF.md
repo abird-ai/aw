@@ -52,9 +52,10 @@
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,
   native Ollama or the Messages and DeepSeek off switches.
-  OpenAI-compatible Chat and Responses discovery preserves an empty parameter
-  list. It excludes standalone DeepSeek switches. An SDK-supplied empty
-  list also excludes Ollama booleans and Gemini budgets. Gemini
+  Outside OpenRouter, native Chat and Responses discovery retains
+  empty parameter lists but uses nonempty lists only as tool evidence.
+  SDK parameter facets are normalized. An empty list excludes standalone
+  DeepSeek switches, Ollama booleans and Gemini budgets. Gemini
   temperature stays independent of observed reasoning defaults. Deterministic
   Chat cannot override default-on reasoning. Its temperature reset
   resolves to zero, subject to the same bounds and write permission.

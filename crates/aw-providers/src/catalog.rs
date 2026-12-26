@@ -1080,6 +1080,8 @@ mod tests {
         let mut profile = Profile::for_endpoint(ProviderKind::Openai, "https://one.invalid/v1");
         profile.model = Some("configured".into());
         profile.policy.discovery = Some(DiscoveryMode::Cached);
+        let exact = profile.policy.models.entry("exact".into()).or_default();
+        exact.constraints.max_tokens = Some(1024);
         let mut info = ModelInfo::configured("exact".into());
         info.origin = ModelOrigin::ProviderDiscovery;
         info.supports_thinking = Some(false);
@@ -1090,7 +1092,7 @@ mod tests {
             cache.store(&profile, vec![info.clone()], timestamp)?;
             assert!(admit().is_err());
         }
-        cache.store(&profile, vec![info], at)?;
+        cache.store(&profile, vec![info.clone()], at)?;
         assert!(cache
             .admit_request(&profile, "configured", RequestOptions::default())
             .is_err());
@@ -1108,6 +1110,18 @@ mod tests {
         assert_eq!(selected.fetched_at(), at);
         assert_eq!(selected.contract().capabilities.tools, Some(false));
         assert_eq!(profile.resolve_capabilities("exact").tools, None);
+        assert_eq!(selected.contract().max_tokens, Some(1024));
+
+        // A typed list narrows new admissions, not a prior selection or the local cap.
+        info.supports_tools = Some(true);
+        info.facets.supported_parameters = Some(vec!["tools".into()]);
+        cache.store(&profile, vec![info], at)?;
+        let detail = cache.detail(&profile, "exact")?.unwrap();
+        assert_eq!(detail.model.local.max_tokens, Some(1024));
+        assert!(matches!(
+            admit(),
+            Err(Error::Unavailable("selected model rejects max_tokens"))
+        ));
         let options = TurnOptions::default().with_generation(selected);
         profile.validate_model_options("exact", &options)?;
         assert!(profile.validate_model_options("other", &options).is_err());
