@@ -1067,6 +1067,10 @@ mod tool_body_tests {
             http.body(&[], "m")["thinking"],
             json!({"type":"enabled","budget_tokens":2048})
         );
+        // The inherited Messages maximum is 4096. An explicit smaller
+        // request can fit the local model without changing that default.
+        messages.capabilities.context_tokens = Some(2049);
+        assert!(messages.validate_generation("m", &[], &[]).is_err());
         let mut request = RequestOptions {
             max_tokens: Some(2048),
             ..Default::default()
@@ -1079,6 +1083,7 @@ mod tool_body_tests {
         );
         request.reasoning_effort = Some(ReasoningEffort::High);
         assert!(messages.resolve_request("m", &request).is_err());
+        messages.capabilities.context_tokens = None;
         messages.capabilities.thinking = Some(false);
         assert!(messages
             .resolve_request("m", &RequestOptions::default())

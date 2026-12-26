@@ -91,11 +91,33 @@ pub struct ModelContract {
 }
 
 impl ModelContract {
-    pub(crate) fn check_generation(self) -> Result<Self> {
+    pub(crate) fn check_generation(self, output_limit: Option<u64>) -> Result<Self> {
         if self.capabilities.thinking == Some(false) && self.thinking == Some(true) {
             return Err(Error::Unavailable(
                 "active thinking unavailable on selected model",
             ));
+        }
+        // Local context applies even without discovery. A snapshot can
+        // only narrow it or supply a separate output ceiling.
+        let capacity = output_limit
+            .into_iter()
+            .chain(self.capabilities.context_tokens.map(u64::from))
+            .min();
+        if self
+            .max_tokens
+            .zip(capacity)
+            .is_some_and(|(n, limit)| u64::from(n) > limit)
+        {
+            return Err(Error::Unavailable(
+                "max_tokens exceeds selected model capacity",
+            ));
+        }
+        if let Some(GenerationOptions::Openrouter { reasoning }) = self.options {
+            if !reasoning.budget_fits(capacity) {
+                return Err(Error::Unavailable(
+                    "reasoning budget leaves no room for an answer",
+                ));
+            }
         }
         Ok(self)
     }
@@ -280,7 +302,8 @@ impl Profile {
                 "generation overrides are unavailable for OAuth",
             ));
         }
-        self.selected_contract(model, request)?.check_generation()
+        self.selected_contract(model, request)?
+            .check_generation(None)
     }
 
     fn selected_contract(

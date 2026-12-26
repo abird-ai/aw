@@ -1642,6 +1642,10 @@ let turn = agent.prompt_with_options("Review the diff", &options,
   Reset these with `max_tokens`, `temperature`, `reasoning`, `options`
   or `all` (generation only). Shared bounds and explicit writer lists still
   apply. `OverrideScope::Request` is independent of `Session`.
+- `resolve_model` describes the local settings. `resolve_request` and
+  generation also check the effective maximum against local context
+  limits. An OpenRouter reasoning budget must leave room for an answer,
+  even when no maximum was set. No prompt sizing or implicit cache read.
 - The original Turn retains these options across tool calls and explicitly
   allowed pre-dispatch retries. Later Turns and auxiliary calls do not.
   No durable Input, frozen harness, delegated transport or OAuth support.

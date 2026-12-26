@@ -108,29 +108,8 @@ impl ModelInfo {
         contract.capabilities = contract
             .capabilities
             .constrain(self.observed_capabilities());
-        contract.check_generation()?;
+        contract.check_generation(self.output_tokens)?;
         self.facets.check_request(contract)?;
-        let capacity = self
-            .output_tokens
-            .into_iter()
-            .chain(contract.capabilities.context_tokens.map(u64::from))
-            .min();
-        if contract
-            .max_tokens
-            .zip(capacity)
-            .is_some_and(|(n, limit)| u64::from(n) > limit)
-        {
-            return Err(Error::Unavailable(
-                "max_tokens exceeds selected model capacity",
-            ));
-        }
-        if let Some(Openrouter { reasoning }) = contract.options {
-            if !reasoning.budget_fits(capacity) {
-                return Err(Error::Unavailable(
-                    "reasoning budget leaves no room for an answer",
-                ));
-            }
-        }
         Ok(contract.capabilities)
     }
 }

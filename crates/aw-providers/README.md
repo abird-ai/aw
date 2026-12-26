@@ -106,7 +106,8 @@ See [multi-instance configuration](../../examples/config.toml) and the
   (value `low|medium|high|xhigh`) or `max_tokens` (positive budget below
   any configured output limit). With [snapshot admission](../../.agents/docs/SDK.md#require-a-model-snapshot),
   the budget must also be below known output and context limits, even
-  without `max_tokens`. No limit is synthesized. Non-OAuth Responses: `verbosity` =
+  without `max_tokens`. A declared local context ceiling applies without
+  a snapshot. No limit is synthesized. Non-OAuth Responses: `verbosity` =
   `low|medium|high`, independent of the final schema. Wire support is
   not evidence that a particular model accepts a setting.
 - Messages: `options = { type = "anthropic", budget_tokens = 2048 }`
@@ -259,8 +260,10 @@ user's settings elsewhere.
   the connection and `model_capabilities."<exact model>"` for a model.
   Declare `tools`, `thinking`, `image_input`, `audio_input`, `video_input`
   and `context_tokens` independently. Omitted means unknown. False wins;
-  the smallest known context limit is reported. Declarations never
-  add entries to `model` or `models`.
+  the smallest known context limit bounds the effective `max_tokens`,
+  including inherited and adapter defaults. An excessive maximum fails
+  generation rather than being clamped. This does not measure the prompt
+  or guarantee it fits. Declarations never add entries to `model` or `models`.
 - `Profile::resolve_capabilities(model)` applies local declarations under
   the compiled encoder/API ceilings. `ProviderSelection::supports_tools()?`
   checks the current grant and selected model. Unknown retains existing

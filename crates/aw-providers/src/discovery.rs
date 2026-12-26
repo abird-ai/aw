@@ -663,13 +663,14 @@ mod tests {
         assert!(p.effective_models().is_empty());
 
         use crate::config::{GenerationOptions, RouterReasoning};
-        let contract = |reasoning| {
+        let resolve = |reasoning| {
             let request = crate::config::RequestOptions {
                 options: Some(GenerationOptions::Openrouter { reasoning }),
                 ..Default::default()
             };
-            p.resolve_request(&info.id, &request).unwrap()
+            p.resolve_request(&info.id, &request)
         };
+        let contract = |reasoning| resolve(reasoning).unwrap();
         let admit = |reasoning| info.admit(contract(reasoning));
         use crate::config::ReasoningEffort::{High, Low};
         assert!(admit(RouterReasoning::Disabled).is_err());
@@ -691,8 +692,11 @@ mod tests {
             .is_ok());
         assert!(budgeted.admit(budget(64)).is_err());
         budgeted.facets.supported_parameters = Some(vec!["reasoning".into()]);
-        assert!(budgeted.admit(budget(4095)).is_ok());
-        assert!(budgeted.admit(budget(4096)).is_err());
+        assert_eq!(budget(4095).max_tokens, None);
+        assert!(resolve(RouterReasoning::MaxTokens(4096)).is_err());
+        budgeted.context_tokens = Some(1024);
+        assert!(budgeted.admit(budget(1023)).is_ok());
+        assert!(budgeted.admit(budget(1024)).is_err());
         budgeted.output_tokens = Some(512);
         assert!(budgeted.admit(budget(511)).is_ok());
         assert!(budgeted.admit(budget(512)).is_err());

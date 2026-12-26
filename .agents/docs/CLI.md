@@ -803,6 +803,9 @@ Full CLI: `--model-request` applies to one local memory-only prompt and
 its tool follow-ups. It takes [generation settings](SDK.md#override-one-request)
 only. It cannot change the model, account, grants or compaction. A writer
 list must allow `request`; allowing `session` alone is insufficient.
+A known local context limit applies even without discovery. For example,
+with `context_tokens = 512`, a request for 513 fails before dispatch.
+A cached limit of 256 applies only if you select that snapshot.
 
 Add `--model-require-snapshot` with or without `--model-request` to require
 a fresh [cached observation](SDK.md#require-a-model-snapshot) for this exact

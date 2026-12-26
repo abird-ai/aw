@@ -145,6 +145,7 @@ class Responses(BaseHTTPRequestHandler):
         assert self.path == "/v1/responses", self.path
         assert request["model"] == "fixture" and request["store"] is False
         if server.mode == "image_only":
+            assert request["max_output_tokens"] == 512
             assert "format" not in request.get("text", {})
         else:
             fmt = request["text"]["format"]
@@ -289,7 +290,8 @@ def exercise(aw, root, server):
              "top_provider": {"max_completion_tokens": 1024}, "supported_parameters": ["tools"]}
     config = root / "profile.toml"
     config.write_text(f'[profiles.work]\nkind = "openai-responses"\nmodel = "fixture"\n'
-                      f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n')
+                      f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
+                      '[profiles.work.model_capabilities.fixture]\ncontext_tokens = 512\n')
     snapshot = ["--config-file", config, "--model-require-snapshot"]
     proc = run(profile="work", parts=[*snapshot, *ordered])
     assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
@@ -336,9 +338,17 @@ def exercise(aw, root, server):
     frame = json.loads(proc.stdout.splitlines()[-1])
     assert frame["type"] == "error" and frame["data"]["code"] == "unavailable", frame
 
+    # Without snapshot selection, enforce the exact local limit, not the cached 256.
     server.mode = "image_only"
-    result = settled(run(image, with_schema=False), 0)
-    assert server.calls == 4 and result["answer"] == "Image received."
+    def local_request(limit):
+        return run(image, profile="work", with_schema=False, parts=[
+            "--config-file", config, "--model-request", json.dumps({"max_tokens": limit})])
+
+    proc = local_request(513)
+    assert proc.returncode == 2 and server.calls == 3, (proc.returncode, server.calls)
+    assert json.loads(proc.stdout)["data"] == refusal, proc
+    result = settled(local_request(512), 0)
+    assert server.catalog_reads == 3 and server.calls == 4 and result["answer"] == "Image received."
     assert "structured_answer" not in result
 
     server.mode = "large"

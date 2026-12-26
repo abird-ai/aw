@@ -91,9 +91,15 @@ impl PromptOptionsArgs {
         options: TurnOptions,
         profile: &aw::config::Profile,
     ) -> Result<TurnOptions> {
-        // Reject mismatched schema options before snapshot credential lookup or Agent startup.
+        // Refuse known local conflicts before starting the Agent. Snapshot
+        // selection also checks the model before looking up credentials.
         if options.generation.is_some() {
-            profile.validate_turn_options(&options)?;
+            match profile.model.as_deref() {
+                Some(model) if !self.require_snapshot => {
+                    profile.validate_model_options(model, &options)?;
+                }
+                _ => profile.validate_turn_options(&options)?,
+            }
         }
         if !self.require_snapshot {
             return Ok(options);

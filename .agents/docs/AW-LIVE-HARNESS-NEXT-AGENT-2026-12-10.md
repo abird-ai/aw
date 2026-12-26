@@ -4,15 +4,15 @@
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
 Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with
-local request capacity. Reproduce offline, verify, update notes and
+hosted tool usage. Reproduce offline, verify, update notes and
 sign each phase locally. Report briefly and continue the roadmap.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — local request capacity
+## First task — hosted tool usage
 
 Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
-and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
+and [metering checks](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage).
 Preserve `target/aw-daily/aw` and other edits.
 
 ## UX checkpoint
@@ -103,6 +103,8 @@ model-specific thinking budgets apply to memory-only Turns. Cache::admit_request
 and full CLI --model-require-snapshot select fresh evidence for one request;
 dispatch never opens the cache. Conflicting refreshes preserve prior data.
 OpenRouter parameter checks include inherited settings and strict schemas.
+Generation checks local context with or without discovery. A cached limit
+does not constrain a request unless the host selects the snapshot.
 Strict answers: schema alone means Responses. For a memory-only Turn,
 RequestOptions.schema_protocol can also select chat, messages, gemini or
 ollama. The latter two reject tools and tool history. Reuse the five-codec

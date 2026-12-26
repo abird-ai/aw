@@ -6,20 +6,21 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [local request capacity](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Check local maximums and OpenRouter budgets against known context
-  limits without selecting a snapshot. Reproduce before fixing.
-- **Verified offline:** [incomplete cache counts and split usage](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage).
-  Provider media 125/125, CLI HTTP 24/24, five-codec CLI, formatting,
-  scoped strict Clippy and builds passed. Two existing minimal warnings.
-  Chrome, recovery and PTY 15/15 passed at `71408315`. No live provider,
+- **Next offline:** [hosted tool usage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Reproduce split OpenRouter search and execution counts. Check Gemini
+  tool prompt details without a scalar count.
+- **Verified offline:** [local and observed limits](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
+  Provider media 125/125, CLI HTTP 24/24, five-codec CLI, Chrome,
+  recovery, native PTY 15/15, formatting, scoped strict Clippy and
+  builds passed. Two existing minimal warnings. No live provider,
   invoice or owner UX acceptance.
 
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
   is available in the SDK and CLI. Conflicting rows, malformed limits,
   invalid Gemini method lists or mistyped pagination fields fail refresh
   without replacing the prior snapshot. Refresh explicitly to pick up
-  tighter limits; no cache migration or model grant.
+  tighter observed limits; no cache migration or model grant. Local
+  context limits apply to generation even without a snapshot.
   OpenRouter checks inherited controls and schemas attached later.
   An effort list must name `"none"` for explicit off. Null is not off;
   omitted lists remain unknown.

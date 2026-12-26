@@ -77,7 +77,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   Intersect constraints, revalidate the exact local contract, expiry and
   dispatch credential. Check OpenRouter reasoning budgets against known
   output and context ceilings even without an explicit request maximum.
-  No cache reads in the Agent loop or changes to grants.
+  Check the local context ceiling, including inherited generation maxima,
+  even without a snapshot. No cache reads in the Agent loop or changes
+  to grants.
 - [x] **Discovery consistency.** Check all pages before publishing. Keep
   the lower model/provider output limit and intersect tool flags. Reject
   malformed limits and conflicting duplicate observations. Validate
@@ -100,13 +102,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: local request capacity.** Compare
-  [generation preflight](../../../crates/aw-providers/src/config/options.rs)
-  with [snapshot admission](../../../crates/aw-providers/src/catalog/admission.rs).
-  Try a request maximum above the exact local context and an OpenRouter
-  reasoning budget that consumes it without an explicit maximum. Check
-  both sides of the limit and pre-dispatch refusal without a cache.
-  Do not count prompt tokens, clamp the request or grant a model.
+- [ ] **Next offline: hosted tool usage.** Check split OpenRouter
+  `server_tool_use_details` when the executed count precedes a later
+  search count. Check Gemini tool prompt details with no scalar count.
+  Reproduce with [metering tests](../../../crates/aw-providers/src/metering/tests.rs).
+  Do not price tool work as ordinary tokens or count requests as executions.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -193,6 +193,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   `tests/native_tui_pty.py` 15/15. Daily build unchanged.
 
 ### Live snapshot admission
+
+- [x] On `a4104d7a`, the CLI posted 513 against a 512-token local context
+  and AW accepted an OpenRouter budget consuming all 4,096. Shared
+  preflight stopped the POST but initially reported `needs_inspection: true`.
+  Rebuilt CLI + `test_responses_input.py`: 513 refused before Agent
+  startup (`unavailable`, no inspection); 512 sent without selecting the
+  256-token snapshot or refreshing. Checked inherited Messages maximum
+  and OpenRouter local, observed context and output boundaries.
+  Isolated provider media 125/125, HTTP 24/24, fmt, scoped strict Clippy,
+  feature cuts (same two warnings), full build, attachment and strict
+  recovery, Chrome coding and review, cold reopen and PTY 15/15 passed.
 
 - [x] Reproduced Chat accepting `"none"` against `[null, "high"]`.
   Now refused. A descriptor naming `"none"` accepted Responses without
