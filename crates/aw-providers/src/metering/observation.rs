@@ -469,8 +469,10 @@ impl Observation {
         let [five, hour] = crate::provider::decode::message_write_ttls(ttl);
         let five = counter(&mut b.write_5m, five, invalid);
         let hour = counter(&mut b.write_1h, hour, invalid);
-        // Messages input_tokens excludes cache work, so only writes bound these.
+        // Reads and writes are disjoint even without ordinary input.
+        // Lifetimes are part of writes, not another input charge.
         *invalid |= invalid_parts(writes, &[five, hour], false)
+            || invalid_parts(None, &[ordinary, reads, writes], false)
             || invalid_parts(None, &[ordinary, reads, five, hour], false);
         b.observe_searches(&u["server_tool_use"], invalid);
         label(

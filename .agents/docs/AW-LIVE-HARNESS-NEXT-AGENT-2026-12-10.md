@@ -234,7 +234,8 @@ Chat, Responses and Gemini reconcile split usage before publishing each
 report. Responses returns the latest input and output counts even
 without a meter. Totals bound omitted parents without filling them in.
 On Messages input or Gemini output overflow, keep independent counts
-for inspection but never estimate from a prior total.
+for inspection but never estimate from a prior total. Check co-reported
+Messages reads plus writes for overflow even before ordinary input arrives.
 A rejected Ollama terminal message or ordinary Messages refusal or
 context-limit stop can carry counts. Keep the attempt unconfirmed.
 Gemini totals can precede thoughts or tool counts. On stream loss,

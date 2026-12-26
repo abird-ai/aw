@@ -873,6 +873,19 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
     // Messages lifetimes are additional to ordinary tokens, even without a write total.
     let ttl = json!({"ephemeral_5m_input_tokens":1});
     for (first, last, overflow) in [
+        // Reads and writes must fit even without ordinary input. TTLs are part of writes.
+        (
+            json!({"cache_read_input_tokens":1,"cache_creation_input_tokens":u64::MAX}),
+            json!({"input_tokens":2,"cache_creation_input_tokens":0}),
+            true,
+        ),
+        (
+            json!({"cache_read_input_tokens":1,"cache_creation_input_tokens":u64::MAX - 1,
+                "cache_creation":ttl}),
+            json!({"input_tokens":2,"cache_creation_input_tokens":0,
+                "cache_creation":{"ephemeral_5m_input_tokens":0}}),
+            false,
+        ),
         (
             json!({"input_tokens":u64::MAX,"cache_creation":ttl}),
             json!({"input_tokens":1}),

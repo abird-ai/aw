@@ -677,6 +677,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `eab24657`, Messages reported one cache read and `u64::MAX`
+  writes without ordinary input. Correcting the writes to zero with
+  2 ordinary input and 1 output gave a false 4 µUSD estimate. Check
+  co-reported reads and aggregate writes even without ordinary input.
+  The terminal answer and corrected 3/1 counts survive, but the meter
+  reports `InconsistentCounters` and no arithmetic. One fewer initial
+  write fits exactly and permits 4 µUSD after correction. A lifetime
+  included in the write total does not count twice.
+  `cargo test -p aw-providers --features prompt-media --lib` 162/162;
+  `cargo test -p aw-cli --test http_providers` 53/53, stateless 44/44.
+  Tool loop 16/16, provider retry 6/6, fmt, scoped strict Clippy,
+  feature checks, full CLI, five codecs, attachment and structured
+  recovery, both Chrome workflows and PTY 16/16 passed. Two existing
+  minimal warnings.
+
 - [x] SDK `ReportedTariff::token_pricing` on `063601ac` returned a
   14 µUSD estimate for 3 input, 2 output, 1 read and 4 writes even
   with a separate dynamic, free or paid five-minute rate. The full

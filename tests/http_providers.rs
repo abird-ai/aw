@@ -440,6 +440,38 @@ async fn metered_messages(start: Value, delta: Value) -> aw::Result<aw::metering
 }
 
 #[tokio::test]
+async fn messages_write_correction_preserves_initial_cache_overflow() -> aw::Result<()> {
+    use aw::{catalog::RateUnit::*, metering::Gap};
+    use serde_json::json;
+
+    for (writes, total) in [(u64::MAX - 1, Some(4_000_000)), (u64::MAX, None)] {
+        let mut report = metered_messages(
+            json!({"cache_read_input_tokens":1,"cache_creation_input_tokens":writes}),
+            json!({"cache_creation_input_tokens":0,"input_tokens":2,"output_tokens":1}),
+        )
+        .await?;
+        let usage = &report.observation.usage;
+        assert_eq!(usage.totals.input_tokens, Some(3));
+        assert_eq!(usage.totals.output_tokens, Some(1));
+        assert_eq!((usage.cache_read, usage.cache_write), (Some(1), Some(0)));
+
+        report.quote = Some(micro_quote(
+            "writer",
+            &[InputToken, OutputToken, CacheReadToken, CacheWriteToken],
+        ));
+        let estimate = report.estimate();
+        assert_eq!(estimate.total_pico_usd(), total, "initial writes: {writes}");
+        assert_eq!(report.observation.invalid_usage, total.is_none());
+        if total.is_none() {
+            assert_eq!(estimate.gaps, [Gap::InconsistentCounters].into());
+            assert_eq!(estimate.subtotal_pico_usd, None);
+            assert!(estimate.lines.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn messages_validate_search_counts_and_their_container() -> aw::Result<()> {
     use aw::{catalog::RateUnit::*, metering::Gap};
     use serde_json::json;

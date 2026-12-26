@@ -392,8 +392,10 @@ user's settings elsewhere.
   input and output counts even if the terminal event omits them.
   These counts are not independently verified.
   Cache hits and misses must fit the prompt. A later correction cannot
-  erase a same-frame overrun, including Messages cache writes. Cache and
-  media can overlap; do not sum them as disjoint subsets.
+  erase a same-frame overrun. Messages cache reads and writes must
+  fit together even if ordinary input is absent. Write lifetimes are
+  subsets of writes. Cache and media can overlap; do not sum them as
+  disjoint subsets.
 - A valid Ollama `done:true` envelope supplies counts even when its
   message is rejected. Malformed non-null counts mark usage invalid.
   Ordinary Messages requests retain reported usage on `refusal` and
