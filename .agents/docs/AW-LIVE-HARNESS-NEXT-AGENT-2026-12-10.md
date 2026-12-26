@@ -4,12 +4,12 @@
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
 Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with
-conflicting Gemini methods. Reproduce offline, verify, update notes and
+selected catalog constraints. Reproduce offline, verify, update notes and
 sign each phase locally. Report briefly and continue the roadmap.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — conflicting Gemini methods
+## First task — selected catalog constraints
 
 Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
@@ -112,9 +112,10 @@ CLI, cold receipt and Chrome checks in the provider TODO. Native Ollama
 now accepts one optional caption then PNG/JPEG images (not Cloud). Check
 test_web_attachments.py for lost replies and cold downloads. A flat image
 fee does not identify how many input tokens were ordinary text.
-test_responses_input.py covers two-page Gemini refresh: bad method lists
-or page tokens cannot replace a usable snapshot. Check Gemini thinking
-defaults after a reset, including a snapshot denial and temperature zero.
+test_responses_input.py covers two-page Gemini refresh. A bad cursor,
+malformed list or conflicting generation eligibility in either order
+cannot replace a usable snapshot. Check Gemini thinking defaults after
+a reset, including a snapshot denial and temperature zero.
 OpenRouter: Chat and Responses explicit off send the effort "none".
 Test both the list value and conflicts with inherited temperature.
 Prompt-band selection ignores conflicts below the highest match.

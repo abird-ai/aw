@@ -3,7 +3,7 @@
 mod openrouter;
 use crate::{
     catalog::{ModelInfo, ModelOrigin},
-    config::{validate_model, CatalogRoute, DiscoveryMode, Profile, ProviderKind},
+    config::{valid_gemini_id, validate_model, CatalogRoute, DiscoveryMode, Profile, ProviderKind},
     transport, Error, Result,
 };
 use futures_util::StreamExt;
@@ -150,7 +150,10 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
         ));
     }
     let openrouter = adapter.endpoint.catalog == CatalogRoute::OpenRouter;
-    let mut models = BTreeMap::new();
+    let mut rows = CatalogRows::default();
+    if profile.api_key_id.is_some() && !secret.is_empty() {
+        rows.key = Some(std::str::from_utf8(secret).map_err(|_| Error::Denied("invalid API key"))?);
+    }
     let mut cursors = BTreeSet::new();
     let mut cursor = None::<String>;
     let mut bytes_total = 0usize;
@@ -169,32 +172,15 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
         }
         let request = adapter.catalog_request(client.get(endpoint), secret)?;
         let value = get_json(request, &mut bytes_total).await?;
-        let (entries, next) = parse_page(format, &value, openrouter)?;
-        if profile.api_key_id.is_some() && !secret.is_empty() {
-            let key = std::str::from_utf8(secret).map_err(|_| Error::Denied("invalid API key"))?;
-            if entries.iter().any(|m| m.id.contains(key)) {
-                return Err(Error::Protocol("invalid model catalog"));
-            }
-        }
-        for info in entries {
-            if let Some(previous) = models.get(&info.id) {
-                if previous != &info {
-                    return Err(Error::Protocol("conflicting observations for one model ID"));
-                }
-                continue;
-            }
-            if models.len() >= MAX_MODELS {
-                return Err(Error::Limit("model list too large"));
-            }
-            models.insert(info.id.clone(), info);
-        }
+        let next = collect_page(format, &value, openrouter, &mut rows)?;
         let Some(next) = next else {
+            let models = rows.into_models();
             if models.is_empty() {
                 return Err(Error::Config(
                     "provider returned no usable models; enter a model ID manually".into(),
                 ));
             }
-            return Ok(models.into_values().collect());
+            return Ok(models);
         };
         if next.trim().is_empty()
             || next.len() > 512
@@ -259,11 +245,43 @@ fn listed(value: &Value, name: &str) -> Result<Option<bool>> {
     }
 }
 
-pub(crate) fn parse_page(
+// Keep explicit Gemini generation exclusions until every page agrees.
+// Exclusions count toward the same bound but never enter the snapshot.
+#[derive(Default)]
+struct CatalogRows<'a> {
+    models: BTreeMap<String, Option<ModelInfo>>,
+    key: Option<&'a str>,
+}
+
+impl CatalogRows<'_> {
+    fn record(&mut self, id: &str, info: Option<ModelInfo>) -> Result<()> {
+        if self.key.is_some_and(|key| id.contains(key)) {
+            return Err(Error::Protocol("invalid model catalog"));
+        }
+        if let Some(previous) = self.models.get(id) {
+            if previous != &info {
+                return Err(Error::Protocol("conflicting observations for one model ID"));
+            }
+            return Ok(());
+        }
+        if self.models.len() >= MAX_MODELS {
+            return Err(Error::Limit("model list too large"));
+        }
+        self.models.insert(id.to_owned(), info);
+        Ok(())
+    }
+
+    fn into_models(self) -> Vec<ModelInfo> {
+        self.models.into_values().flatten().collect()
+    }
+}
+
+fn collect_page(
     kind: ProviderKind,
     value: &Value,
     openrouter: bool,
-) -> Result<(Vec<ModelInfo>, Option<String>)> {
+    rows: &mut CatalogRows<'_>,
+) -> Result<Option<String>> {
     let (field, primary) = match kind {
         ProviderKind::Openai
         | ProviderKind::OpenaiText
@@ -281,7 +299,6 @@ pub(crate) fn parse_page(
     if entries.len() > MAX_MODELS {
         return Err(Error::Limit("model page too large"));
     }
-    let mut models = Vec::new();
     for entry in entries {
         let Some(raw) = entry.get(primary).and_then(Value::as_str).or_else(|| {
             if kind == ProviderKind::Ollama {
@@ -293,16 +310,20 @@ pub(crate) fn parse_page(
             continue;
         };
         let id = if kind == ProviderKind::Gemini {
-            let Some(id) = raw.strip_prefix("models/") else {
+            let Some(id) = raw.strip_prefix("models/").filter(|id| valid_gemini_id(id)) else {
                 continue;
             };
+            if listed(&entry["supportedGenerationMethods"], "generateContent")? == Some(false) {
+                rows.record(id, None)?;
+                continue;
+            }
             id
         } else {
+            if validate_model(raw).is_err() {
+                continue;
+            }
             raw
         };
-        if validate_model(id).is_err() {
-            continue;
-        }
         let mut info = ModelInfo::configured(id.to_owned());
         info.origin = ModelOrigin::ProviderDiscovery;
         match kind {
@@ -319,9 +340,6 @@ pub(crate) fn parse_page(
                     .map(str::to_owned);
             }
             ProviderKind::Gemini => {
-                if listed(&entry["supportedGenerationMethods"], "generateContent")? == Some(false) {
-                    continue;
-                }
                 info.display_name = label(entry, "displayName");
                 info.input_tokens = token_limit(&entry["inputTokenLimit"])?;
                 info.output_tokens = token_limit(&entry["outputTokenLimit"])?;
@@ -354,7 +372,7 @@ pub(crate) fn parse_page(
             }
         }
         info.validate()?;
-        models.push(info);
+        rows.record(id, Some(info))?;
     }
     let cursor = match kind {
         ProviderKind::Anthropic if catalog_flag(&value["has_more"])? == Some(true) => Some(
@@ -371,7 +389,7 @@ pub(crate) fn parse_page(
         },
         _ => None,
     };
-    Ok((models, cursor))
+    Ok(cursor)
 }
 fn label(entry: &Value, key: &str) -> Option<String> {
     entry
@@ -384,6 +402,17 @@ fn label(entry: &Value, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_page(
+        kind: ProviderKind,
+        value: &Value,
+        openrouter: bool,
+    ) -> Result<(Vec<ModelInfo>, Option<String>)> {
+        let mut rows = CatalogRows::default();
+        let next = collect_page(kind, value, openrouter, &mut rows)?;
+        Ok((rows.into_models(), next))
+    }
+
     fn profile(kind: ProviderKind, base_url: &str) -> Profile {
         Profile::for_endpoint(kind, base_url)
     }
@@ -616,7 +645,10 @@ mod tests {
             &serde_json::json!({"models":[
               {"name":"models/gemini-test","inputTokenLimit":1048576,
                "outputTokenLimit":64000,"supportedGenerationMethods":["generateContent"],"thinking":true},
-              {"name":"models/embed","supportedGenerationMethods":["embedContent"]}]}),false).unwrap();
+              {"name":"models/embed","supportedGenerationMethods":["embedContent"]},
+              {"name":"models/models/gemini-test"},
+              {"name":"models/.."},
+              {"name":"models/bad?id"}]}),false).unwrap();
         assert_eq!(gemini.len(), 1);
         assert_eq!(gemini[0].output_tokens, Some(64000));
         let (ollama, _) = parse_page(

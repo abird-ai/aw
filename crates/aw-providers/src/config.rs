@@ -1257,14 +1257,7 @@ impl Profile {
             return Ok(url);
         }
         let name = model.strip_prefix("models/").unwrap_or(model);
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
+        if !valid_gemini_id(name) {
             return Err(Error::Config(
                 "Gemini model must be a bounded model ID, not a URL/path".into(),
             ));
@@ -1274,6 +1267,15 @@ impl Profile {
         url.query_pairs_mut().append_pair("alt", "sse");
         Ok(url)
     }
+}
+
+// The single path segment after the optional `models/` prefix.
+pub(crate) fn valid_gemini_id(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 pub fn validate_oauth_host_id(host_id: &str) -> Result<()> {

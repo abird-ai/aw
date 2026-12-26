@@ -280,11 +280,15 @@ user's settings elsewhere.
   serving variants. One public read, no key, probing or route selection.
 - On refresh, identical observations for an ID collapse across pages.
   Conflicting rows, malformed token limits or invalid parameter lists
-  fail before replacing the cache. Gemini generation methods must be a
-  string list when supplied. A mistyped Gemini `nextPageToken` or
-  Anthropic `has_more` fails refresh rather than ending it early.
+  fail before replacing the cache. A mistyped Gemini `nextPageToken`
+  or Anthropic `has_more` fails refresh rather than ending it early.
   Within one row the tighter output ceiling and any explicit tool denial
   win. Null limits remain unknown.
+- Gemini discovery accepts a single model ID after `models/`, as for
+  dispatch. If supplied, `supportedGenerationMethods` must be a string
+  list. A list without `generateContent` excludes that ID. If another
+  row would include the same ID, refresh fails in either page order.
+  An omitted list alone remains unknown.
 - [Require a fresh observation](../../.agents/docs/SDK.md#require-a-model-snapshot)
   for one memory-only Turn with `Cache::admit_request`. This opt-in check
   intersects the local contract with the exact cached model. A local

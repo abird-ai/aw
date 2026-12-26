@@ -384,17 +384,28 @@ def exercise(aw, root, server):
                       f'[profiles.gemini.policy.models."{flash}"]\nreasoning_effort = "instant"\n')
     model = {"name": f"models/{flash}", "outputTokenLimit": 128, "thinking": False,
              "supportedGenerationMethods": ["generateContent"]}
-    second = "/v1beta/models?pageToken=second"
-    server.pages = {"/v1beta/models": {"models": [{"name": "models/other"}], "nextPageToken": "second"},
+    first, second = "/v1beta/models", "/v1beta/models?pageToken=second"
+    embedding = {"name": "models/embed-only", "supportedGenerationMethods": ["embedContent"]}
+    other = {"name": "models/other"}
+    server.pages = {first: {"models": [other, embedding], "nextPageToken": "second"},
                     second: {"models": [model]}}
     before = server.catalog_reads
-    refresh(profile="gemini").check_returncode()
+    good = refresh(profile="gemini")
+    good.check_returncode()
+    assert b"other" in good.stdout and b"embed-only" not in good.stdout, good
     narrower = {**model, "outputTokenLimit": 8}
     server.pages[second] = {"models": [narrower], "nextPageToken": 42}
     cursor = refresh(profile="gemini")
     server.pages[second] = {"models": [{**narrower, "supportedGenerationMethods": "embedContent"}]}
     methods = refresh(profile="gemini")
     assert cursor.returncode != 0 and methods.returncode != 0, (cursor.returncode, methods.returncode)
+    # Filtering out embedding models must not hide a conflicting row on either page.
+    denied = {**narrower, "supportedGenerationMethods": ["embedContent"]}
+    for a, b in [(narrower, denied), (denied, narrower)]:
+        server.pages[first]["models"] = [other, a]
+        server.pages[second] = {"models": [b]}
+        conflict = refresh(profile="gemini")
+        assert conflict.returncode != 0, conflict
     # Removing the exact-model off switch restores dynamic thinking, not "off".
     def flash_request(**controls):
         request = json.dumps({"max_tokens": 128, **controls})
@@ -406,7 +417,7 @@ def exercise(aw, root, server):
     assert json.loads(proc.stdout)["data"] == refusal, proc
     result = settled(flash_request(temperature=0), 0)
     assert server.generation == {"maxOutputTokens": 128, "temperature": 0, "thinkingConfig": {"thinkingBudget": 0}}
-    assert server.catalog_reads == before + 6 and server.calls == 7 and result["answer"] == "Received."
+    assert server.catalog_reads == before + 10 and server.calls == 7 and result["answer"] == "Received."
 
     def native(profile, protocol, *inputs, tools=False, with_schema=True):
         request = json.dumps({"schema_protocol": protocol, "max_tokens": 128})

@@ -6,21 +6,21 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [conflicting Gemini methods](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Reproduce a generation listing followed by an embedding-only row for
-  the same ID. Check that a bad refresh preserves the prior snapshot.
+- **Next offline:** [selected catalog constraints](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Reproduce malformed provider bounds and a DeepSeek effort that
+  conflicts with the selected observation. Check media tool replay.
 - **Verified offline:** [split usage and tool work](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
-  and [generation limits](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
+  and [Gemini discovery, snapshot recovery and generation limits](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   Provider media 126/126, CLI HTTP 24/24, five-codec CLI, Chrome,
   recovery, native PTY 15/15, formatting, scoped strict Clippy and
   builds passed. Two existing minimal warnings. No live provider,
   invoice or owner UX acceptance.
 
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
-  is available in the SDK and CLI. Conflicting rows, malformed limits,
-  invalid Gemini method lists or mistyped pagination fields fail refresh
-  without replacing the prior snapshot. Refresh explicitly to pick up
-  tighter observed limits; no cache migration or model grant. Local
+  is available in the SDK and CLI. Conflicting rows (including Gemini
+  generation exclusions), malformed limits, method lists or pagination
+  fields fail refresh without replacing the prior snapshot. Refresh
+  explicitly to pick up tighter limits; no migration or grant. Local
   context limits apply to generation even without a snapshot.
   OpenRouter checks inherited controls and schemas attached later.
   An effort list must name `"none"` for explicit off. Null is not off;

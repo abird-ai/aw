@@ -86,6 +86,8 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   malformed limits and conflicting duplicate observations. Validate
   Gemini method lists, Gemini/Anthropic continuation fields and thinking
   flags, and OpenAI-compatible tool-call flags before replacing the cache.
+  Check Gemini generation exclusions against all pages before filtering.
+  List only model IDs that fit the native inference path.
 - [x] **Advertised controls.** With a selected OpenRouter parameter list,
   check effective token, sampling, verbosity and reasoning controls.
   Check the transmitted effort including explicit `"none"` against a
@@ -103,11 +105,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: conflicting Gemini methods.** Does filtering
-  `supportedGenerationMethods` before duplicate checking hide a denial
-  on another page? Reproduce in [the CLI fixture](../../../examples/sdk-client/test_responses_input.py).
-  Preserve a usable prior snapshot and keep unrelated embedding models
-  out of generation listings. No implicit refresh or new grants.
+- [ ] **Next offline: selected catalog constraints.** Reproduce an invalid
+  `top_provider` container hiding a narrower output limit. Check whether
+  a selected effort list constrains a resolved DeepSeek effort. Keep
+  missing observations unknown. Also check private tool follow-ups on
+  Messages and Gemini media Turns without generation overrides.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -194,6 +196,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   `tests/native_tui_pty.py` 15/15. Daily build unchanged.
 
 ### Live snapshot admission
+
+- [x] On `a7de9423`, Gemini filtered an embedding-only duplicate and
+  published the conflicting 8-token row. Discovery also returned three
+  invalid path segments. After the fix `test_responses_input.py`
+  rejected both page orders, omitted an unrelated embedding ID and
+  used the prior 128-token snapshot without another GET. Isolated
+  provider media 126/126, HTTP 24/24, fmt, scoped strict Clippy, feature
+  cuts (same two warnings), full build, attachment and strict recovery,
+  Chrome coding and review, cold reopen and native PTY 15/15 passed.
 
 - [x] On `a4104d7a`, the CLI posted 513 against a 512-token local context
   and AW accepted an OpenRouter budget consuming all 4,096. Shared
