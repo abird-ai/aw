@@ -1,5 +1,5 @@
 //! OpenRouter catalog dialect. Never inferred from model IDs or a Chat dialect.
-use super::{discovery_endpoint, label, token_limit};
+use super::{discovery_endpoint, label, optional_object, token_limit};
 use crate::{
     catalog::{ModelFacets, ModelInfo, RateUnit, ReasoningInfo, ReportedRate, ReportedTariff},
     config::{validate_model, CatalogRoute, Profile},
@@ -121,9 +121,10 @@ fn facets(entry: &Value) -> Result<ModelFacets> {
         Value::Bool(_) | Value::Null => None,
         _ => return Err(Error::Protocol("invalid model reasoning descriptor")),
     };
+    let architecture = optional_object(&entry["architecture"])?;
     let result = ModelFacets {
-        input_modalities: list(&entry["architecture"]["input_modalities"])?,
-        output_modalities: list(&entry["architecture"]["output_modalities"])?,
+        input_modalities: list(&architecture["input_modalities"])?,
+        output_modalities: list(&architecture["output_modalities"])?,
         supported_parameters: list(&entry["supported_parameters"])?,
         reasoning,
         tariff: tariff(&entry["pricing"])?,

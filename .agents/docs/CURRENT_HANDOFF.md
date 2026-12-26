@@ -6,12 +6,12 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [selected catalog constraints](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Reproduce malformed provider bounds and a DeepSeek effort that
-  conflicts with the selected observation. Check media tool replay.
+- **Next offline:** [stream evidence](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Test co-reported Chat/Responses detail overruns followed by smaller
+  counts, plus conflicting Ollama model labels before the final frame.
 - **Verified offline:** [split usage and tool work](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
-  and [Gemini discovery, snapshot recovery and generation limits](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
-  Provider media 126/126, CLI HTTP 24/24, five-codec CLI, Chrome,
+  and [discovery, admission and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
+  Provider media 126/126, CLI HTTP 25/25, five-codec CLI, Chrome,
   recovery, native PTY 15/15, formatting, scoped strict Clippy and
   builds passed. Two existing minimal warnings. No live provider,
   invoice or owner UX acceptance.
@@ -23,8 +23,11 @@
   explicitly to pick up tighter limits; no migration or grant. Local
   context limits apply to generation even without a snapshot.
   OpenRouter checks inherited controls and schemas attached later.
-  An effort list must name `"none"` for explicit off. Null is not off;
-  omitted lists remain unknown.
+  An OpenRouter effort list must name `"none"` for explicit off. DeepSeek
+  off sends a switch, not an effort. A selected list constrains explicit
+  DeepSeek levels too. Missing metadata remains unknown.
+- **Media follow-ups.** Messages and Gemini bind private tool context to
+  attachment content and order, even without generation overrides.
 - **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**
   `--output-schema` alone still requires Responses. For a memory-only
   Turn, add `--model-request '{"schema_protocol":"chat"}'` or the matching

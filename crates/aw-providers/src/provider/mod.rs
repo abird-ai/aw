@@ -373,7 +373,8 @@ impl HttpProvider {
             && (matches!(protocol, Protocol::Ollama | Protocol::Responses)
                 || self.adapter.dialect.reasoning_content()
                 || (matches!(protocol, Protocol::Messages | Protocol::Gemini)
-                    && turn.is_some_and(|(_, options)| options.generation.is_some())))
+                    && (parts.is_some()
+                        || turn.is_some_and(|(_, options)| options.generation.is_some()))))
             && (!tools.is_empty() || messages.iter().any(|m| m.provider_context.is_some()))
         {
             Some(Continuation::new(

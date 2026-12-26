@@ -2,8 +2,8 @@
 use super::{fresh_at, now, Cache, CredentialCheck, ModelInfo};
 use crate::{
     config::{
-        destination_fingerprint, Capabilities, CatalogRoute, DiscoveryMode,
-        GenerationOptions::{Openrouter, Responses},
+        destination_fingerprint, Capabilities, CatalogRoute, DeepseekEffort, DiscoveryMode,
+        GenerationOptions::{Deepseek, Openrouter, Responses},
         ModelContract, Profile, ReasoningEffort, RequestOptions, RouterReasoning, TokenField,
     },
     Error, Result,
@@ -114,6 +114,25 @@ impl ModelInfo {
     }
 }
 
+// Native Chat controls can consume the generic preference during resolution.
+// DeepSeek off sends a switch, whereas OpenRouter off sends effort "none".
+fn request_effort(contract: ModelContract) -> Option<ReasoningEffort> {
+    match contract.options {
+        Some(Deepseek { effort, .. }) => effort.map(|level| match level {
+            DeepseekEffort::Low => ReasoningEffort::Low,
+            DeepseekEffort::High => ReasoningEffort::High,
+            DeepseekEffort::Max => ReasoningEffort::Max,
+        }),
+        Some(Openrouter {
+            reasoning: RouterReasoning::Effort(level),
+        }) => Some(level),
+        Some(Openrouter {
+            reasoning: RouterReasoning::Disabled,
+        }) => Some(ReasoningEffort::Instant),
+        _ => contract.reasoning_effort,
+    }
+}
+
 impl super::ModelFacets {
     fn check_request(&self, contract: ModelContract) -> Result<()> {
         if contract.max_tokens.is_some() && self.parameter("max_tokens") == Some(false) {
@@ -128,8 +147,9 @@ impl super::ModelFacets {
             return Err(Error::Unavailable("selected model rejects verbosity"));
         }
         let details = self.reasoning.as_ref();
+        let effort = request_effort(contract);
         if let Some(reasoning) = details {
-            reasoning.check_request(contract)?;
+            reasoning.check_request(contract, effort)?;
         }
         if self.parameter("reasoning") != Some(false) {
             return Ok(());
@@ -142,9 +162,7 @@ impl super::ModelFacets {
             Some(Openrouter {
                 reasoning: RouterReasoning::Enabled,
             }) => false,
-            _ if contract.reasoning_effort.is_some()
-                || matches!(contract.options, Some(Openrouter { .. })) =>
-            {
+            _ if effort.is_some() => {
                 self.parameter("reasoning_effort") == Some(true)
                     || details.is_some_and(|r| r.supported_efforts.is_some())
             }
@@ -160,7 +178,11 @@ impl super::ModelFacets {
 }
 
 impl super::ReasoningInfo {
-    fn check_request(&self, contract: ModelContract) -> Result<()> {
+    fn check_request(
+        &self,
+        contract: ModelContract,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<()> {
         let mandatory = self.mandatory == Some(true);
         if mandatory && contract.thinking == Some(false) {
             return Err(Error::Unavailable("selected model requires reasoning"));
@@ -173,23 +195,18 @@ impl super::ReasoningInfo {
                 "default model reasoning conflicts with request",
             ));
         }
-        let effort = match contract.options {
-            Some(Openrouter {
-                reasoning: RouterReasoning::MaxTokens(_),
-            }) if self.supports_max_tokens == Some(false) => {
-                return Err(Error::Unavailable(
-                    "selected model rejects reasoning budgets",
-                ));
-            }
-            Some(Openrouter {
-                reasoning: RouterReasoning::Effort(level),
-            }) => Some(level),
-            // Chat Disabled and Responses Instant both send effort: "none".
-            Some(Openrouter {
-                reasoning: RouterReasoning::Disabled,
-            }) => Some(ReasoningEffort::Instant),
-            _ => contract.reasoning_effort,
-        };
+        if self.supports_max_tokens == Some(false)
+            && matches!(
+                contract.options,
+                Some(Openrouter {
+                    reasoning: RouterReasoning::MaxTokens(_)
+                })
+            )
+        {
+            return Err(Error::Unavailable(
+                "selected model rejects reasoning budgets",
+            ));
+        }
         if let (Some(level), Some(supported)) = (effort, &self.supported_efforts) {
             if !supported.iter().flatten().any(|s| s == level.api_value()) {
                 return Err(Error::Unavailable(

@@ -109,6 +109,18 @@ async fn serve(
     }
     let _ = socket.write_all(b"0\r\n\r\n").await;
 }
+#[cfg(any(feature = "structured-output", feature = "prompt-image"))]
+fn messages_sse(block: Value, stop: &str) -> Vec<u8> {
+    use serde_json::json;
+    [
+        json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"writer","usage":{"input_tokens":7}}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
+}
+
 fn sse(text: &str) -> Vec<u8> {
     format!("data: {}\r\n\r\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":text}}]})).into_bytes()
 }
@@ -683,7 +695,22 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
     info.origin = aw::catalog::ModelOrigin::ProviderDiscovery;
     info.output_tokens = Some(400);
     info.supports_tools = Some(true);
+    let reasoning = |effort: &str| aw::catalog::ReasoningInfo {
+        supported_efforts: Some(vec![Some(effort.into())]),
+        ..Default::default()
+    };
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    info.facets.supported_parameters = Some(vec!["max_tokens".into(), "tools".into()]);
+    cache.store(&profile, vec![info.clone()], now)?;
+    assert!(cache
+        .admit_request(&profile, "writer", request(400))
+        .is_err());
+    info.facets.reasoning = Some(reasoning("low"));
+    cache.store(&profile, vec![info.clone()], now)?;
+    assert!(cache
+        .admit_request(&profile, "writer", request(400))
+        .is_err());
+    info.facets.reasoning = Some(reasoning("high"));
     cache.store(&profile, vec![info], now)?;
     assert!(cache
         .admit_request(&profile, "writer", request(401))
@@ -833,6 +860,110 @@ async fn text_runtime_contract_survives_a_different_listener() {
     assert_eq!(body["stream_options"]["include_usage"], true);
 }
 
+#[cfg(feature = "prompt-image")]
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+
+#[cfg(feature = "prompt-image")]
+#[tokio::test]
+async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
+    use aw::metering::Meter;
+    use aw_agent_core::{
+        Agent, AgentOptions, Error, InvocationContext, Message, PromptMedia, PromptPart, Provider,
+        Role, Tool, TurnOptions,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+    use std::sync::{mpsc, Arc};
+
+    let image = |png: &str| TurnOptions {
+        parts: vec![PromptPart::Media(
+            PromptMedia::from_bytes(STANDARD.decode(png).unwrap()).unwrap(),
+        )],
+        ..Default::default()
+    };
+    let original = image(PNG);
+    let changed = image("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==");
+    let prompt = TurnOptions::project_input_parts(&original.parts);
+    assert_eq!(prompt, TurnOptions::project_input_parts(&changed.parts));
+
+    let gemini = |part: Value| {
+        let event = json!({"candidates":[{"content":{"parts":[part]},"finishReason":"STOP"}]});
+        format!("data: {event}\n\n").into_bytes()
+    };
+    let tools = [compaction::Echo.spec()];
+    for (kind, call, answer) in [
+        (
+            config::ProviderKind::Gemini,
+            gemini(json!({"functionCall":{"id":"a","name":"echo","args":{}}})),
+            gemini(json!({"text":"seen"})),
+        ),
+        (
+            config::ProviderKind::Anthropic,
+            messages_sse(
+                json!({"type":"tool_use","id":"a","name":"echo","input":{}}),
+                "tool_use",
+            ),
+            messages_sse(json!({"type":"text","text":"seen"}), "end_turn"),
+        ),
+    ] {
+        let (base, requests) = script(vec![
+            (200, "text/event-stream", call),
+            (200, "text/event-stream", answer),
+        ])
+        .await;
+        let (tx, rx) = mpsc::channel();
+        let meter = Meter::new("work", move |r| {
+            tx.send(r.observation.usage.input_images).unwrap()
+        })?;
+        let http = Arc::new(
+            HttpProvider::new_with_credential(
+                config::Profile::for_endpoint(kind, base),
+                zeroize::Zeroizing::new("fixture".into()),
+                Duration::from_secs(3),
+            )?
+            .with_meter(meter),
+        );
+        let agent = Agent::builder(http.clone(), AgentOptions::new("work", "writer")).build()?;
+        let mut ctx = InvocationContext {
+            identity: agent.default_selection()?.identity().clone(),
+            turn_id: 1,
+            ordinal: 1,
+            purpose: Default::default(),
+            scope: None,
+        };
+        let mut history = vec![Message::text(1024, Role::User, prompt.clone())];
+        let first = http
+            .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &original)
+            .await?;
+        assert!(first.provider_context.is_some());
+        let mut assistant = Message::text(1025, Role::Assistant, "");
+        assistant.tool_calls = first.tool_calls;
+        assistant.provider_context = first.provider_context;
+        let mut result = Message::text(1026, Role::Tool, "from-tool");
+        result.tool_call_id = Some(assistant.tool_calls[0].id.clone());
+        result.name = Some("echo".into());
+        history.extend([assistant, result]);
+        ctx.ordinal = 2;
+
+        // The listener still has the real follow-up queued. Reject before dispatch.
+        let bad = http
+            .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &changed)
+            .await;
+        assert!(matches!(bad, Err(Error::Denied(_))), "{kind:?}: {bad:?}");
+        let good = http
+            .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &original)
+            .await?;
+        assert!(good.meta.complete());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Some(1), Some(1)]);
+        for request in requests {
+            let (_, body) = request.await.unwrap();
+            assert!(body.to_string().contains(PNG));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "prompt-image", feature = "durable"))]
 #[tokio::test]
 async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> aw::Result<()> {
@@ -848,7 +979,6 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
     use serde_json::json;
     use std::sync::Arc;
 
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
     let response = |message| {
         let body = json!({"message":message,"done":true,"done_reason":"stop",
             "prompt_eval_count":7,"eval_count":2});

@@ -107,7 +107,7 @@ impl Continuation {
     }
 
     /// Messages and Gemini own the size and signature checks on their native
-    /// JSON blocks. A request override additionally binds them to this Turn.
+    /// JSON blocks. Input parts or generation overrides also bind them to this Turn.
     pub(super) fn native_content<'a>(
         scope: Option<&Self>,
         index: usize,

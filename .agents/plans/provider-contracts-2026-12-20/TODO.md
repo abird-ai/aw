@@ -87,17 +87,21 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   Gemini method lists, Gemini/Anthropic continuation fields and thinking
   flags, and OpenAI-compatible tool-call flags before replacing the cache.
   Check Gemini generation exclusions against all pages before filtering.
-  List only model IDs that fit the native inference path.
+  List only model IDs that fit the native inference path. Reject
+  malformed `top_provider` and OpenRouter `architecture` objects.
 - [x] **Advertised controls.** With a selected OpenRouter parameter list,
   check effective token, sampling, verbosity and reasoning controls.
-  Check the transmitted effort including explicit `"none"` against a
-  supplied effort list. Carry strict-output support to Turn preflight
-  without a cache reread.
+  Check the transmitted effort against a supplied list, including
+  OpenRouter `"none"` and resolved DeepSeek levels. Carry strict-output
+  support to Turn preflight without a cache reread.
 - [x] **Native strict answers.** Exact per-request codec under managed
   options policy. Standard Chat, OpenRouter Chat and standard Messages
   preserve native controls and tools. Gemini and native Ollama support
   schema requests without tools or tool history. Responses remains the
   default; durable and delegated surfaces unchanged.
+- [x] **Native media follow-ups.** Bind provider-private Messages and
+  Gemini tool context to the original attachments even when a Turn
+  does not override generation settings.
 - [x] **Native Ollama images.** One optional caption then ordered PNG/JPEG
   images. Check projection, MIME, model refusals and existing part limits.
   Bind private follow-ups to the original media; no new durable format,
@@ -105,11 +109,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: selected catalog constraints.** Reproduce an invalid
-  `top_provider` container hiding a narrower output limit. Check whether
-  a selected effort list constrains a resolved DeepSeek effort. Keep
-  missing observations unknown. Also check private tool follow-ups on
-  Messages and Gemini media Turns without generation overrides.
+- [ ] **Next offline: stream evidence.** Reproduce a Chat audio or
+  Responses reasoning overrun followed by a smaller count. Check
+  conflicting model labels before Ollama's terminal frame. Preserve
+  valid split updates, settled answers and independent charges.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -196,6 +199,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   `tests/native_tui_pty.py` 15/15. Daily build unchanged.
 
 ### Live snapshot admission
+
+- [x] On `fe7c2146`, the CLI published 128 tokens despite malformed
+  `top_provider` data. OpenRouter also lost malformed modality evidence.
+  Refresh now fails; the CLI still used the prior 256-token snapshot.
+  An SDK selection accepted DeepSeek high with no reasoning parameter
+  or a low-only list. It now rejects both; high still spans tool calls.
+- [x] Messages and Gemini loopback both accepted a different PNG with
+  the same public projection on an unmodified request. After binding,
+  replacement was denied before dispatch. The original succeeded with
+  just two metered calls including the first round. Isolated provider
+  media 126/126, HTTP 25/25, fmt, scoped strict Clippy, feature cuts
+  (same two warnings), full build, five codecs, attachment and strict
+  recovery, Chrome coding, Git Review, cold reopen and PTY 15/15 passed.
 
 - [x] On `a7de9423`, Gemini filtered an embedding-only duplicate and
   published the conflicting 8-token row. Discovery also returned three

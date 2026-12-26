@@ -227,6 +227,13 @@ fn token_limit(value: &Value) -> Result<Option<u64>> {
     }
 }
 
+fn optional_object(value: &Value) -> Result<&Value> {
+    match value {
+        Value::Null | Value::Object(_) => Ok(value),
+        _ => Err(Error::Protocol("invalid catalog object")),
+    }
+}
+
 fn catalog_flag(value: &Value) -> Result<Option<bool>> {
     match value {
         Value::Null => Ok(None),
@@ -352,11 +359,10 @@ fn collect_page(
                 info.display_name = label(entry, "name");
                 info.context_tokens = token_limit(&entry["context_length"])?;
                 info.input_tokens = token_limit(&entry["max_input_tokens"])?;
+                let top_provider = optional_object(&entry["top_provider"])?;
                 info.output_tokens = token_limit(&entry["max_output_tokens"])?
                     .into_iter()
-                    .chain(token_limit(
-                        &entry["top_provider"]["max_completion_tokens"],
-                    )?)
+                    .chain(token_limit(&top_provider["max_completion_tokens"])?)
                     .min();
                 info.supports_thinking = entry.get("reasoning").and_then(Value::as_bool);
                 let listed = listed(&entry["supported_parameters"], "tools")?;
@@ -617,6 +623,19 @@ mod tests {
         .is_err());
         let tools = json!({"data":[{"id":"writer","capabilities":{"supports":{"tool_calls":0}}}]});
         assert!(parse_page(ProviderKind::Openai, &tools, false).is_err());
+        let router = |architecture| {
+            parse_page(
+                ProviderKind::Openai,
+                &json!({"data":[
+                    {"id":"writer","architecture":architecture,"top_provider":null}
+                ]}),
+                true,
+            )
+        };
+        assert!(router(json!([{"input_modalities":["image"]}])).is_err());
+        let (models, _) = router(Value::Null).unwrap();
+        assert!(models[0].facets.input_modalities.is_none());
+        assert!(models[0].output_tokens.is_none());
         let (entries, cursor) = gemini(json!({"name":"models/writer"})).unwrap();
         assert_eq!(entries[0].supports_thinking, None);
         assert_eq!(cursor, None);

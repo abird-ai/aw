@@ -304,16 +304,19 @@ def exercise(aw, root, server):
                               cwd=root, env={**env, "AW_FIXTURE_KEY": "loopback-only"}, capture_output=True, timeout=20)
 
     refresh(model, model).check_returncode()
-    # Neither a conflicting duplicate nor a malformed bound can replace good evidence.
+    # Conflicting duplicates, malformed bounds and non-object top_provider cannot replace good evidence.
     conflict = refresh(model, {**model, "max_output_tokens": 32})
     malformed = refresh({**model, "max_output_tokens": "unknown"})
     assert conflict.returncode != 0 and malformed.returncode != 0, (conflict, malformed)
+    invalid_provider = refresh({**model, "max_output_tokens": 128,
+                                "top_provider": [{"max_completion_tokens": 32}]})
+    assert invalid_provider.returncode != 0, invalid_provider
     proc = run(profile="work", parts=[*snapshot, "--model-request", '{"max_tokens":257}', *ordered])
-    assert proc.returncode == 2 and server.calls == 0 and server.catalog_reads == 3, proc
+    assert proc.returncode == 2 and server.calls == 0 and server.catalog_reads == 4, proc
     assert json.loads(proc.stdout)["data"] == refusal, proc
     result = settled(run(profile="work", parts=[
         *snapshot, "--model-request", '{"max_tokens":256}', *ordered]), 0)
-    assert server.catalog_reads == 3 and server.calls == 2 and result["outcome"] == "completed", result
+    assert server.catalog_reads == 4 and server.calls == 2 and result["outcome"] == "completed", result
     assert "answer" not in result
     assert result["structured_answer"] == {"status": "validated", "value": {"marker": server.marker}}
     assert len(result["attempts"]) == 2
@@ -348,7 +351,7 @@ def exercise(aw, root, server):
     assert proc.returncode == 2 and server.calls == 3, (proc.returncode, server.calls)
     assert json.loads(proc.stdout)["data"] == refusal, proc
     result = settled(local_request(512), 0)
-    assert server.catalog_reads == 3 and server.calls == 4 and result["answer"] == "Image received."
+    assert server.catalog_reads == 4 and server.calls == 4 and result["answer"] == "Image received."
     assert "structured_answer" not in result
 
     server.mode = "large"

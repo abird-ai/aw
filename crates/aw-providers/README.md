@@ -280,8 +280,10 @@ user's settings elsewhere.
   serving variants. One public read, no key, probing or route selection.
 - On refresh, identical observations for an ID collapse across pages.
   Conflicting rows, malformed token limits or invalid parameter lists
-  fail before replacing the cache. A mistyped Gemini `nextPageToken`
-  or Anthropic `has_more` fails refresh rather than ending it early.
+  fail before replacing the cache. When present and non-null,
+  `top_provider` and OpenRouter `architecture` must be objects.
+  A mistyped Gemini `nextPageToken` or Anthropic `has_more` fails
+  refresh rather than ending it early.
   Within one row the tighter output ceiling and any explicit tool denial
   win. Null limits remain unknown.
 - Gemini discovery accepts a single model ID after `models/`, as for
@@ -294,6 +296,8 @@ user's settings elsewhere.
   intersects the local contract with the exact cached model. A local
   correction in the display projection cannot erase a discovery refusal.
   Missing facts remain unknown. Refresh separately; no automatic fallback.
+  A supplied effort list also constrains native DeepSeek effort, including
+  a level selected by shorthand. DeepSeek off sends no effort.
 - OpenRouter `supported_parameters` is a list of normalized controls. If
   present, check `max_tokens` (also Responses `max_output_tokens`),
   `temperature`, `verbosity`, tools and reasoning. An effort listing
@@ -412,7 +416,9 @@ settled window releases it; no carryover to another method or Session.
   closed. [Live continuations](src/provider/continuation.rs) for Ollama,
   Responses and reasoning Chat APIs stay bound to the destination, model,
   dialect, controls, available Turn identity, public prefix and tool calls.
-  No transcript or diagnostic export.
+  Messages and Gemini use this binding for generation overrides or input
+  parts. A follow-up must keep the original attachments in order, not
+  just the same MIME labels. No transcript or diagnostic export.
 - A genuinely different backend can implement the SDK's
   [Provider trait](../../.agents/docs/SDK.md#identity-aware-provider-invocation)
   without the HTTP crate. See [CLI](../../.agents/docs/CLI.md#choose-a-provider)

@@ -1,4 +1,7 @@
-use super::{compaction::Echo, config, pending, script, sse, Duration, HttpProvider, Value};
+use super::{
+    compaction::Echo, config, messages_sse as messages, pending, script, sse, Duration,
+    HttpProvider,
+};
 use aw_agent_core::{
     Agent, AgentOptions, OutputSchema, PrincipalId, StructuredAnswer, ToolEffect, ToolPolicy,
     TurnOptions,
@@ -6,16 +9,6 @@ use aw_agent_core::{
 use config::{Protocol, ProviderKind, RequestOptions};
 use serde_json::json;
 use std::sync::Arc;
-
-fn messages(block: Value, stop: &str) -> Vec<u8> {
-    [
-        json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"writer","usage":{"input_tokens":7}}}),
-        json!({"type":"content_block_start","index":0,"content_block":block}),
-        json!({"type":"content_block_stop","index":0}),
-        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":2}}),
-        json!({"type":"message_stop"}),
-    ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
-}
 
 fn chat_call(refusal: Option<&str>) -> Vec<u8> {
     let call = json!({"choices":[{"delta":{"refusal":refusal,
