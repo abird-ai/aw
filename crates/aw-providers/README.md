@@ -533,8 +533,11 @@ releases it; no carryover to another method or Session.
   Indices may be sparse; unindexed text does not claim a slot.
   Malformed non-null indices on those events or
   `response.function_call_arguments.done` prevent call release.
-  The latter's non-null `arguments` must be a string. An omitted
-  confirmation is still allowed for an otherwise complete call.
+  The latter's non-null `arguments` must be a string. A completed
+  function item or indexed argument string confirms that slot: later
+  deltas cannot add bytes. An empty string on `.added` can be a
+  placeholder, not on `.done`. Matching argument confirmations can
+  repeat. They remain optional for an otherwise complete call.
 - Chat and Gemini accept a single candidate. A supplied index must
   be the integer zero, including on later fragments. Chat and native
   Ollama accept only `function` tool calls. Missing or null candidate

@@ -94,6 +94,8 @@ struct Fragments {
     id: String,
     name: String,
     arguments: String,
+    // Responses can confirm one slot while others are still streaming.
+    arguments_done: bool,
 }
 #[derive(Default)]
 pub struct OpenAiDecoder {
@@ -394,7 +396,10 @@ impl ResponsesDecoder {
         if self.calls.len() >= MAX_TOOL_CALLS_PER_ROUND && !self.calls.contains_key(&index) {
             return Err(Error::Limit("too many tool calls"));
         }
-        let mut call = Fragments::default();
+        let mut call = Fragments {
+            arguments_done: complete,
+            ..Default::default()
+        };
         append(&mut call.id, item.get("call_id"), 128)?;
         append(&mut call.name, item.get("name"), 128)?;
         append(
@@ -519,11 +524,13 @@ impl ResponsesDecoder {
                 let call = self.calls.get_mut(&index).ok_or(Error::Protocol(
                     "Responses tool delta preceded its call item",
                 ))?;
+                let before = call.arguments.len();
                 append(
                     &mut call.arguments,
                     event.get("delta"),
                     MAX_TOOL_ARGUMENT_BYTES,
                 )?;
+                self.invalid_confirmation |= call.arguments_done && call.arguments.len() != before;
                 Ok(Decoded::default())
             }
             "response.output_item.added" | "response.output_item.done" => {
@@ -569,7 +576,9 @@ impl ResponsesDecoder {
                     if arguments.len() > MAX_TOOL_ARGUMENT_BYTES {
                         return Err(Error::Limit("tool delta too large"));
                     }
-                    // A repeated aggregate may complete an absent value, never replace a call.
+                    // Only an announcement can use an empty string as a placeholder.
+                    self.invalid_confirmation |= arguments.is_empty();
+                    call.arguments_done = true;
                     if call.arguments.is_empty() {
                         call.arguments.push_str(arguments);
                     } else if call.arguments != arguments {
@@ -928,6 +937,8 @@ mod tests {
                 .event(r#"{"type":"response.output_text.delta","output_index":"1","delta":"hi"}"#)
                 .unwrap();
             decoder.event(r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":{}}"#).unwrap();
+            decoder.event(r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":"{"}"#).unwrap();
+            decoder.event(r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"}"}"#).unwrap();
             assert!(decoder.event(terminal).unwrap().done);
             let reply = decoder.finish().unwrap();
             assert!(reply.tool_calls.is_empty());
@@ -1008,7 +1019,13 @@ mod tests {
         let null_index = r#"{"type":"response.output_item.added","output_index":null,"item":{"type":"message"}}"#;
         let null_arguments =
             r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":null}"#;
+        let start = added.replace("{}", "");
+        let omitted = r#"{"type":"response.function_call_arguments.done","output_index":0}"#;
+        let args_done =
+            r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":"{}"}"#;
         for reply in [
+            decode(&[&start, null_arguments, omitted, args_done], complete),
+            decode(&[&start, args_done, args_done, done], aggregate),
             decode(&[done], aggregate),
             decode(&[&added, null_index, unindexed, null_arguments], complete),
             decode(&[&added, done], aggregate),
@@ -1024,9 +1041,26 @@ mod tests {
         let bad_text = r#"{"type":"response.output_text.delta","output_index":"1","delta":"hi"}"#;
         let bad_item =
             r#"{"type":"response.output_item.added","output_index":-1,"item":{"type":"message"}}"#;
+        let partial_done = done.replace("{}", "{");
+        let suffix =
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"}"}"#;
+        // Confirming slot zero doesn't close the argument stream for slot one.
+        let second = r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c2","name":"read","arguments":"{"}}"#;
+        let second_suffix =
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"}"}"#;
+        let both = decode(&[second, done, second_suffix], complete).unwrap();
+        assert_eq!(both.tool_calls.len(), 2);
+
+        let empty_args = args_done.replace("{}", "");
+        assert!(matches!(
+            decode(&[&start, &empty_args, args_done], complete),
+            Err(Error::Protocol(_))
+        ));
         // An optional aggregate cannot erase malformed or conflicting evidence.
         for (first, second, terminal) in [
             (added.as_str(), message, aggregate),
+            (&partial_done, suffix, complete),
+            (&start, &empty_args, aggregate),
             (&added, bad_arguments, aggregate),
             (&added, bad_slot, complete),
             (&added, bad_text, aggregate),

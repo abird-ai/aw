@@ -1283,6 +1283,26 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] On `e9179e9c`, isolated `aw --state-memory-only --output-print
+  --output-format jsonl --provider-profile openai-responses
+  --tools-mode read-only --tools-allow read` sent the marker on a
+  second POST in eight cases. A delta could complete a truncated
+  argument or item confirmation. Later evidence could replace an
+  explicit empty final argument string. Echo reproduced the late
+  delta with a matching aggregate in ordinary and in-band modes.
+  Track confirmation per slot. Reject changes on release; preserve
+  repeated identical evidence and other slots still streaming.
+  Structured refusal and incomplete still discard calls and keep usage.
+  All eight now stop after one POST. Both Echo modes report a
+  single unconfirmed attempt and no tool record. All 23 CLI cases
+  passed, including omissions, nulls and empty deltas.
+  `cargo test -p aw-providers --features prompt-media --lib` 162/162;
+  `cargo test -p aw-cli --test http_providers` 52/52, stateless 43/43.
+  Tool loop 16/16, provider retry 6/6, fmt, scoped strict Clippy,
+  feature checks, full CLI, five codecs, attachment and structured
+  recovery, both Chrome workflows and PTY 16/16 passed. Two existing
+  minimal warnings.
+
 - [x] On `360c0680`, isolated `aw --state-memory-only --output-print
   --output-format jsonl --provider-profile openai-responses
   --tools-mode read-only --tools-allow read` returned the fixture

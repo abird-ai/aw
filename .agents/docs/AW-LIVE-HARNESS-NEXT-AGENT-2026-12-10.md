@@ -145,7 +145,8 @@ Check Responses function indices against streamed non-function items,
 text, refusals and content parts before releasing calls. Ordinary
 streams can omit the final output list and text indices. Malformed
 non-null indices or final argument fields block tool release, not
-structured refusal or incomplete handling.
+structured refusal or incomplete handling. After argument or item
+confirmation, further bytes on that slot invalidate the proposal.
 Keep private windows with the live executor. Recheck live journal scope
 before replay and HTTP dispatch. A paid window incompatible with the
 model's tool settings stays pending, never pruned or resent.

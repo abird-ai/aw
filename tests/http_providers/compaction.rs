@@ -535,10 +535,18 @@ async fn responses_require_consistent_call_evidence() {
     let announced = json!({"type":"response.output_item.added","output_index":0,"item":call});
     let arguments =
         json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":{}});
+    let mut started = announced.clone();
+    started["item"]["status"] = json!("in_progress");
+    started["item"]["arguments"] = json!("");
+    let mut truncated = arguments.clone();
+    truncated["arguments"] = json!("{");
+    let late =
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"}"});
     for first in [
         format!("data: {added}\n\n"),
         format!("data: {malformed}\n\n"),
         format!("data: {announced}\n\ndata: {arguments}\n\n"),
+        format!("data: {started}\n\ndata: {truncated}\n\ndata: {late}\n\n"),
     ] {
         let mut reply = events("", vec![call.clone()]);
         reply.2.splice(..0, first.bytes());
