@@ -35,6 +35,7 @@ Testing requests a fresh catalog, not inference. Saving a profile is offline.
 - **ChatGPT subscriptions** use AW's existing full-build OAuth + Responses
   setup, not an API key preset. AW omits advisory `max_tokens` and
   `temperature` on that route, including saved model preferences.
+  Use the connector and host ID together, without an API key reference.
   Required tuning fails before refresh; see [OAuth limits](../../.agents/docs/SDK.md#override-one-request).
 - **Copilot** takes an explicitly authorized inference bearer via
   `COPILOT_INFERENCE_TOKEN`. AW identifies itself as AW. No GitHub login,

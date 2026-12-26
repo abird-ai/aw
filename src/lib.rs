@@ -241,29 +241,53 @@ struct OAuthStoreHttpProvider {
     idle_timeout: std::time::Duration,
     store: SessionStore,
     actor: PrincipalId,
-    connector_id: String,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
 #[cfg(feature = "oidc")]
 impl OAuthStoreHttpProvider {
-    async fn resolve(&self) -> Result<provider::HttpProvider> {
-        if self.profile.kind != config::ProviderKind::OpenaiResponses {
-            return Err(Error::Denied(
-                "OAuth-backed ChatGPT plan inference requires the Responses adapter",
+    fn connector_id(profile: &config::Profile) -> Result<&str> {
+        let id = profile
+            .oauth_connector
+            .as_deref()
+            .ok_or_else(|| Error::Config("OAuth-backed profile has no connector".into()))?;
+        if profile.kind != config::ProviderKind::OpenaiResponses {
+            return Err(Error::Config(
+                "OAuth-backed ChatGPT profile must use openai-responses".into(),
             ));
         }
+        Ok(id)
+    }
+
+    fn new(
+        profile: &config::Profile,
+        idle_timeout: std::time::Duration,
+        actor: &PrincipalId,
+        store: SessionStore,
+    ) -> Result<Self> {
+        let id = Self::connector_id(profile)?;
+        profile.validate()?;
+        let connector = store.oauth_connector_for_owner(actor, id)?;
+        if connector.status != "active" {
+            return Err(Error::Denied("selected ChatGPT connection is not active"));
+        }
+        Ok(Self {
+            profile: profile.clone(),
+            idle_timeout,
+            store,
+            actor: actor.clone(),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn resolve(&self) -> Result<provider::HttpProvider> {
+        let id = Self::connector_id(&self.profile)?;
         // Refresh tokens rotate. Serialize access-token refresh for one
         // registered ChatGPT account so concurrent callers cannot race and
         // invalidate each other's replacement refresh token.
         let _refresh_guard = self.refresh_lock.lock().await;
-        let token =
-            oidc_flow::chatgpt_plan_access_token(&self.store, &self.actor, &self.connector_id)
-                .await?;
-        let mut profile = self.profile.clone();
-        profile.api_key_env = None;
-        // Preserve the same policy inputs used by generation preflight.
-        provider::HttpProvider::new_with_credential(profile, token, self.idle_timeout)
+        let token = oidc_flow::chatgpt_plan_access_token(&self.store, &self.actor, id).await?;
+        provider::HttpProvider::new_with_credential(self.profile.clone(), token, self.idle_timeout)
     }
 }
 
@@ -393,28 +417,12 @@ fn oauth_provider_account(
     actor: &PrincipalId,
     store: SessionStore,
 ) -> Result<(AccountDescriptor, Arc<dyn Provider>)> {
-    let connector_id = settings
-        .profile
-        .oauth_connector
-        .clone()
-        .ok_or_else(|| Error::Config("OAuth-backed profile has no connector".into()))?;
-    if settings.profile.kind != config::ProviderKind::OpenaiResponses {
-        return Err(Error::Config(
-            "OAuth-backed ChatGPT profile must use openai-responses".into(),
-        ));
-    }
-    let connector = store.oauth_connector_for_owner(actor, &connector_id)?;
-    if connector.status != "active" {
-        return Err(Error::Denied("selected ChatGPT connection is not active"));
-    }
-    let provider: Arc<dyn Provider> = Arc::new(OAuthStoreHttpProvider {
-        profile: settings.profile.clone(),
-        idle_timeout: settings.idle_timeout,
+    let provider = Arc::new(OAuthStoreHttpProvider::new(
+        &settings.profile,
+        settings.idle_timeout,
+        actor,
         store,
-        actor: actor.clone(),
-        connector_id,
-        refresh_lock: tokio::sync::Mutex::new(()),
-    });
+    )?);
     Ok((
         AccountDescriptor::personal(
             settings.profile_name.clone(),
@@ -521,48 +529,13 @@ pub fn configured_oauth_execution_with_runtime<'a>(
     store: SessionStore,
     web_owner: bool,
 ) -> Result<ConfiguredExecution> {
-    let connector_id = settings
-        .profile
-        .oauth_connector
-        .clone()
-        .ok_or_else(|| Error::Config("OAuth-backed profile has no connector".into()))?;
-    if settings.profile.kind != config::ProviderKind::OpenaiResponses {
-        return Err(Error::Config(
-            "OAuth-backed ChatGPT profile must use openai-responses".into(),
-        ));
-    }
-    let model = settings
-        .profile
-        .model
-        .clone()
-        .ok_or_else(|| Error::Config("model missing".into()))?;
+    let options = configured_agent_options(settings)?;
     let actor = if web_owner {
         PrincipalId::new("browser:paired")?
     } else {
         PrincipalId::new(aw_platform::local_principal()?)?
     };
-    let connector = store.oauth_connector_for_owner(&actor, &connector_id)?;
-    if connector.status != "active" {
-        return Err(Error::Denied("selected ChatGPT connection is not active"));
-    }
-    let provider: Arc<dyn Provider> = Arc::new(OAuthStoreHttpProvider {
-        profile: settings.profile.clone(),
-        idle_timeout: settings.idle_timeout,
-        store,
-        actor: actor.clone(),
-        connector_id,
-        refresh_lock: tokio::sync::Mutex::new(()),
-    });
-    let mut options = AgentOptions::new(settings.profile_name.clone(), model.clone());
-    options.system_prompt = settings.system_prompt.clone();
-    options.request_timeout = settings.request_timeout;
-    options.max_output_bytes = settings.max_output_bytes;
-    let account = AccountDescriptor::personal(
-        settings.profile_name.clone(),
-        actor.clone(),
-        "local",
-        settings.profile.effective_models(),
-    );
+    let (account, provider) = oauth_provider_account(settings, &actor, store)?;
     let builder = Agent::builder(provider, options).account(account, actor.clone(), "local");
     let configured =
         aw_host::LocalHost::new(actor, tool_options).configure_with_runtime(builder)?;
@@ -744,32 +717,19 @@ pub fn register_oauth_profile(
     idle_timeout: std::time::Duration,
     store: SessionStore,
 ) -> Result<bool> {
-    let connector_id = profile
-        .oauth_connector
-        .clone()
-        .ok_or_else(|| Error::Config("OAuth-backed profile has no connector".into()))?;
-    if profile.kind != config::ProviderKind::OpenaiResponses {
-        return Err(Error::Config(
-            "OAuth-backed ChatGPT profile must use openai-responses".into(),
-        ));
-    }
     let models = profile.effective_models();
     if models.is_empty() {
+        // Withdrawal needs an OAuth profile, not a usable connector.
+        OAuthStoreHttpProvider::connector_id(profile)?;
         agent.provider_accounts().revoke(name)?;
         return Ok(false);
     }
-    let connector = store.oauth_connector_for_owner(agent.actor(), &connector_id)?;
-    if connector.status != "active" {
-        return Err(Error::Denied("selected ChatGPT connection is not active"));
-    }
-    let provider: Arc<dyn Provider> = Arc::new(OAuthStoreHttpProvider {
-        profile: profile.clone(),
+    let provider = Arc::new(OAuthStoreHttpProvider::new(
+        profile,
         idle_timeout,
+        agent.actor(),
         store,
-        actor: agent.actor().clone(),
-        connector_id,
-        refresh_lock: tokio::sync::Mutex::new(()),
-    });
+    )?);
     agent.register_provider_account(
         AccountDescriptor::personal(name, agent.actor().clone(), "local", models),
         provider,
@@ -865,6 +825,96 @@ mod execution_policy_tests {
             }
         );
         assert!(agent.tool_specs().is_empty());
+    }
+
+    #[cfg(feature = "oidc")]
+    #[test]
+    fn oauth_registration_validates_before_replacing_a_live_account() -> Result<()> {
+        use aw_store::{MemorySecretStore, OAuthTokenSet};
+        use config::{GenerationOptions, Profile, ProviderKind, Verbosity};
+
+        let agent = Agent::builder(
+            Arc::new(UnconfiguredProvider),
+            AgentOptions::new("base", "writer"),
+        )
+        .build()?;
+        let actor = agent.actor();
+        let store = SessionStore::in_memory()?;
+        let secrets = MemorySecretStore::default();
+        store.create_oauth_connector(
+            actor,
+            &secrets,
+            "fixture",
+            "https://auth.invalid/authorize",
+            "https://auth.invalid/token",
+            "client",
+            "none",
+            ["read".into()].into(),
+            None,
+        )?;
+        store.store_oauth_token_set(
+            actor,
+            &secrets,
+            "fixture",
+            &OAuthTokenSet {
+                access_token: "fixture-only".into(),
+                refresh_token: None,
+                id_token: None,
+                oidc_issuer: None,
+                oidc_subject: None,
+                token_type: "Bearer".into(),
+                scopes: ["read".into()].into(),
+                access_expires_at: None,
+            },
+        )?;
+        drop(secrets); // Registration needs only the connector metadata.
+
+        let mut plan =
+            Profile::for_endpoint(ProviderKind::OpenaiResponses, "https://plan.invalid/v1");
+        plan.model = Some("writer".into());
+        plan.oauth_connector = Some("fixture".into());
+        plan.oauth_host_id = Some("urn:uuid:00000000-0000-4000-8000-000000000001".into());
+        let register = |profile: &Profile| {
+            register_oauth_profile(
+                &agent,
+                "plan",
+                profile,
+                std::time::Duration::from_secs(2),
+                store.clone(),
+            )
+        };
+        assert!(register(&plan)?);
+        let selected = agent.provider_accounts().select(actor, "plan", "writer")?;
+
+        let mut mixed = plan.clone();
+        mixed.api_key_env = Some("AW_UNUSED_FIXTURE".into());
+        let mut unpaired = plan.clone();
+        unpaired.oauth_host_id = None;
+        let mut sibling = plan.clone();
+        sibling.model_options.insert(
+            "reader".into(),
+            GenerationOptions::Responses {
+                verbosity: Verbosity::Low,
+            },
+        );
+        let checks = [mixed, unpaired, sibling].map(|profile| {
+            assert!(matches!(profile.validate(), Err(Error::Config(_))));
+            register(&profile)
+        });
+        assert!(
+            checks.iter().all(|r| matches!(r, Err(Error::Config(_)))),
+            "{checks:?}"
+        );
+        selected.revalidate()?;
+
+        plan.model = None;
+        plan.oauth_connector = None;
+        assert!(matches!(register(&plan), Err(Error::Config(_))));
+        selected.revalidate()?;
+        plan.oauth_connector = Some("absent".into());
+        assert!(!register(&plan)?);
+        assert!(matches!(selected.revalidate(), Err(Error::Denied(_))));
+        Ok(())
     }
 
     #[cfg(feature = "durable")]

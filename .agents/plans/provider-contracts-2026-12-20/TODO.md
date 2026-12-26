@@ -675,6 +675,18 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] At `86bebe64`, SDK OAuth registration replaced a live account
+  with each of three profiles that failed `Profile::validate`: a second
+  credential source, a missing host ID or unsupported Responses options
+  on a sibling model. Share one constructor for executable OAuth profiles.
+  Validate before connector lookup, with the original profile at dispatch.
+  An invalid replacement leaves the selected grant usable. Withdrawal
+  with no effective models still requires an OAuth reference and Responses
+  kind, not a live connector. In-memory connector metadata only; no refresh.
+  Passed execution policy 3, OIDC 3, accounts 18, providers 139, HTTP 34,
+  fmt, scoped strict Clippy, minimal, OIDC-only and full builds/checks,
+  six OAuth CLI refusals, codecs, cold recovery, Chrome and PTY 15/15.
+
 - [x] At `ee79c011`, a saved personal Messages or OpenRouter budget
   of 2,048 or 3,072 under an explicit 2,048-token ceiling prevented
   model selection. Treat an otherwise valid personal budget at or over
