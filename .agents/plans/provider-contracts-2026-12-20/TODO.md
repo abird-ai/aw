@@ -800,6 +800,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] `Pricing`, `ReportedTariff` and isolated `aw model price
+  estimate` at $100,000/MTok: 100,000,000 input plus 84,467,440
+  output gave 18,446,744,000,000 µUSD. One more token overflowed
+  the picoUSD sum. Both line amounts survived; no subtotal, estimate
+  or comparison. No change to precision or limits.
+  Minimal and full CLI: four JSON/text pairs per build, including
+  line overflow and a zero supplied charge. Rejected $100,000.000001
+  without changing the saved rate. `cargo test -p aw-providers
+  --features prompt-media --lib` 165/165, workspace fmt and strict
+  provider Clippy passed. Two existing minimal warnings.
+
 - [x] `e23551c8` plus temporary typed/discovery probes: six tests
   passed in the provider media library. At 11 tokens, an empty
   winning typed band kept 11 µUSD outside the time window and 22

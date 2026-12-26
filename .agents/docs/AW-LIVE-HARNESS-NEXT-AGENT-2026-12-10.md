@@ -249,6 +249,8 @@ Malformed search counter containers invalidate usage in Messages and
 OpenAI-compatible replies. Preserve earlier counts on omission.
 OpenRouter server-tool details are not a second charge. Keep reported
 credits separate from known lines and incomplete estimates.
+Check the picoUSD sum before rounding. Overflow leaves no subtotal
+even when the individual lines and rounded amount would fit.
 Chat, Responses and Gemini reconcile split usage before publishing each
 report. Responses returns the latest input and output counts even
 without a meter. Totals bound omitted parents without filling them in.

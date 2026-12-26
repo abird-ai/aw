@@ -158,6 +158,8 @@
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
   The meter's name selects the rate card, not a name on the cache.
   Missing rates on a named card stay unknown even with shared prices.
+  A picoUSD sum can overflow even when each line fits. Keep those
+  lines, not a subtotal or comparison.
   At the winning prompt threshold compare exact picoUSD rates for
   the same units, not decimal spellings or rounded display amounts.
   An OpenRouter override without prices leaves the tariff unresolved.

@@ -1548,5 +1548,33 @@ mod tests {
             price.estimate_with_cache_micro_usd(1000, 1000, 0, 0),
             Some(18_000)
         );
+
+        // Both lines fit; one more token overflows the sum before rounding.
+        let rate = parse_usd_per_mtok("100000").unwrap();
+        let maximum = Pricing {
+            input_micro_usd_per_mtok: rate,
+            output_micro_usd_per_mtok: rate,
+            ..price
+        };
+        let input = 100_000_000;
+        assert_eq!(
+            maximum.estimate_micro_usd(input, 84_467_440),
+            Some(18_446_744_000_000)
+        );
+        let output = 84_467_441;
+        assert_eq!(maximum.estimate_micro_usd(input, output), None);
+        let usage =
+            crate::metering::Breakdown::from_disjoint_tokens(input, output, 0, 0, 0, 0).unwrap();
+        let over = ReportedTariff::from(&maximum).estimate(&usage, None);
+        assert_eq!(over.gaps, [crate::metering::Gap::Overflow].into());
+        assert_eq!(
+            over.lines[&RateUnit::InputToken].amount_pico_usd,
+            Some(input * rate)
+        );
+        assert_eq!(
+            over.lines[&RateUnit::OutputToken].amount_pico_usd,
+            Some(output * rate)
+        );
+        assert_eq!(over.subtotal_pico_usd, None);
     }
 }

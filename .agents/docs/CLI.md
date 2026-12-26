@@ -941,6 +941,9 @@ For `model price estimate`, supply **disjoint** quantities for one request:
 - Inspect `coverage.lines`, `coverage.gaps` and `coverage.subtotal_pico_usd`.
   Missing or inapplicable prices, stale discovery and unsupported terms
   leave `estimated_micro_usd` and `comparison` null. Explicit zero is valid.
+  AW sums exact trillionths of USD before rounding. On `overflow`,
+  representable line amounts remain visible but the subtotal,
+  estimate and comparison are null.
   Conditional prices use the current evaluation time, not a historical bill.
 
 [Per-connection and per-model declarations](../../examples/config.toml)
