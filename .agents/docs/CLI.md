@@ -590,7 +590,8 @@ Canonical options, full and JSONL-minimal unless noted:
   a same-branch checkpoint or a failed switch. Starting a new Session
   or switching Session, branch, provider or model discards it.
   The method must still be available and permitted when applied.
-  These controls neither rewrite the profile nor invoke a model.
+  Local Workspace prompts check the same pending choice and profile
+  default. These controls neither rewrite the profile nor invoke a model.
 - To set a profile default, add `compaction = { method = "recent", keep_recent = 8 }`
   under `[profiles.NAME]`. Recent keeps whole completed Turns **in the request**;
   off uses the full active history. Neither erases Turns nor undoes a saved
@@ -1259,6 +1260,11 @@ Provider account, payer, credential custody and inference executor remain indepe
 ### 3.2 Durable shared provider accounts
 
 `--account-id ID` remains explicit selection. If `ID` names a durable Phase-31 `provider-account`, aw requires the current stable user grant plus exact provider kind/model/executor/endpoint/credential version and resolves the secret through SecretStore immediately before dispatch. Failure is fail-closed; it does **not** fall back to a profile/environment account with the same textual ID.
+
+Local Workspace prompts honor the explicit selection. A failed lookup
+preserves the draft instead of sending it to the default account.
+For a same-user SQLite Actor, the selected account and model must match
+the bound Agent before Input submission. Participant grants are separate.
 
 Shared credentials are administered under `aw provider-account`; native rotating login/refresh state is administered under `aw auth`. Raw provider keys and refresh bearers are private-file material, not ordinary CLI-string arguments.
 

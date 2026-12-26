@@ -62,6 +62,8 @@
   server accounts. Server authorization remains first; secrets stay lazy.
   Model changes cannot replace a live server registration with a personal
   profile. Only the original local personal grant can add models.
+  Workspace checks compaction and explicit accounts before dispatch.
+  Reject a different same-user Actor identity before submitting Input.
   OAuth Responses omits advisory token and temperature preferences after
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or

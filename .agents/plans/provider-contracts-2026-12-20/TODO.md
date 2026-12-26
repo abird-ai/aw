@@ -740,6 +740,14 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] Workspace ignored unsupported compaction and sent drafts to the
+  default account despite a missing or different selector. Check the
+  method and use the live selection before dispatch. Preserve rejected
+  drafts and the next Turn ID. Reject same-user Actor mismatches before
+  submission, not after creating an `Unknown` Input receipt. Verified
+  same-draft recovery, participant authority, compaction, CLI, browser
+  recovery and PTY (16/16).
+
 - [x] `/model` replaced a same-ID server registration with the personal
   provider, owner and payer. A 129th ID also poisoned later allowed
   switches. A shared default could grant a new model to another user.

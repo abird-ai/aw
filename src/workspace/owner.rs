@@ -684,20 +684,27 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 s.status = "Preparing request with current account/tool grants".into();
                 s.performance = None;
             });
-            if let Err(error) = host.ensure(false, &prompt) {
-                host.shell_return.not_sent();
-                view.change(|s| {
-                    s.pending_prompt.clear();
-                    s.live.clear();
-                    s.rejected_prompt = prompt.clone();
-                    s.rejected_error = Some(crate::terminal::safe_text(&error.to_string()));
-                    s.rejected_revision = s.rejected_revision.wrapping_add(1);
-                    s.activity(
-                        "Prompt was not admitted; rejected input preserved for recovery".into(),
-                    );
-                });
-                return Err(error);
-            }
+            let selection = host
+                .ensure(false, &prompt)
+                .and_then(|()| host.configure_compaction(crate::compaction_cli::Command::Ensure))
+                .and_then(|()| host.direct_prompt_selection());
+            let selected = match selection {
+                Ok(selected) => selected,
+                Err(error) => {
+                    host.shell_return.not_sent();
+                    view.change(|s| {
+                        s.pending_prompt.clear();
+                        s.live.clear();
+                        s.rejected_prompt = prompt.clone();
+                        s.rejected_error = Some(crate::terminal::safe_text(&error.to_string()));
+                        s.rejected_revision = s.rejected_revision.wrapping_add(1);
+                        s.activity(
+                            "Prompt was not admitted; rejected input preserved for recovery".into(),
+                        );
+                    });
+                    return Err(error);
+                }
+            };
             if host.runtime.is_none() {
                 host.runtime = Some(runtime()?);
             }
@@ -731,7 +738,8 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     host.agent
                         .as_mut()
                         .ok_or(Error::Storage("agent missing"))?
-                        .prompt(
+                        .prompt_as(
+                            &selected,
                             prompt,
                             async move {
                                 tokio::select! {_=cancel.cancelled()=>{},_=crate::interrupt()=>{}}
@@ -1222,6 +1230,150 @@ mod branch_reader_tests {
             cancel: Arc::new(Mutex::new(None)),
             branch_reader: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn prompt_host(root: &Path, bound: bool) -> Result<(Host, Projection)> {
+        use aw_agent_core::{CompletionFuture, CompletionMeta, DeltaSink, Message, Provider};
+
+        struct Reply(&'static str);
+        impl Provider for Reply {
+            fn stream<'a>(
+                &'a self,
+                _: &'a [Message],
+                _: &'a str,
+                sink: &'a mut DeltaSink<'_>,
+            ) -> CompletionFuture<'a> {
+                Box::pin(async move {
+                    sink(self.0)?;
+                    Ok(CompletionMeta {
+                        finish_reason: "stop".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let mut host = host(root, SessionStoreBackendArg::Sqlite);
+        host.state_dir = None;
+        host.settings.profile.base_url = "http://127.0.0.1:1/v1".into();
+        if bound {
+            host.persistent = Some(aw::sessions::PersistentSession::create(
+                aw_store::SessionStore::in_memory()?,
+                aw::sessions::actor(&host.context, false)?,
+                aw::sessions::binding(&host.settings, &host.context, &host.tools)?,
+                "fixture",
+            )?);
+        }
+        host.ensure(false, "fixture")?;
+        let agent = host.agent.as_ref().unwrap();
+        let default = host.settings.profile_name.as_str();
+        for (id, answer) in [(default, "fallback"), ("alternate", "selected")] {
+            agent.register_provider_account(
+                aw::AccountDescriptor::personal(
+                    id,
+                    agent.actor().clone(),
+                    "local",
+                    ["fixture".into()],
+                ),
+                Arc::new(Reply(answer)),
+            )?;
+        }
+        let view = projection(&host);
+        view.set_cancel(Some(CancellationToken::new()));
+        Ok((host, view))
+    }
+
+    #[test]
+    fn prompt_checks_pending_compaction_before_dispatch() -> Result<()> {
+        let root = crate::test_support::temp_dir("workspace-prompt-method");
+        let (mut host, view) = prompt_host(&root, false)?;
+        let next = host.agent.as_ref().unwrap().next_turn_id();
+        host.initial_compaction = Some("summary".into());
+        let result = execute(&mut host, &view, Command::Prompt("draft".into()));
+        assert!(
+            matches!(
+                result,
+                Err(Error::Unavailable("compaction method not installed"))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(view.snapshot().rejected_prompt, "draft");
+        assert_eq!(host.initial_compaction.as_deref(), Some("summary"));
+        assert_eq!(host.agent.as_ref().unwrap().next_turn_id(), next);
+
+        host.initial_compaction = Some("recent".into());
+        execute(&mut host, &view, Command::Prompt("draft".into()))?;
+        assert!(host.initial_compaction.is_none());
+        let agent = host.agent.as_ref().unwrap();
+        let choice = agent
+            .compaction_choice(&agent.default_selection()?)?
+            .unwrap();
+        assert_eq!(choice.active, "recent");
+        assert!(!choice.inherited);
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_preserves_draft_on_missing_account_then_uses_explicit_selection() -> Result<()> {
+        let root = crate::test_support::temp_dir("workspace-prompt-account");
+        let (mut host, view) = prompt_host(&root, false)?;
+        let draft = "keep this\ninput";
+        host.account_selector = Some("missing".into());
+        let missing = execute(&mut host, &view, Command::Prompt(draft.into()));
+        let rejected = view.snapshot();
+
+        host.account_selector = Some("alternate".into());
+        execute(&mut host, &view, Command::Prompt(draft.into()))?;
+        let sent = view.snapshot();
+        let turn = sent.turns.last().unwrap();
+        assert_eq!(turn.answer, "selected", "missing selector: {missing:?}");
+        assert!(matches!(missing, Err(Error::Denied(_))));
+        assert_eq!(rejected.rejected_revision, 1);
+        assert_eq!(rejected.rejected_prompt, draft);
+        assert!(rejected.rejected_error.is_some());
+        assert!(rejected.pending_prompt.is_empty() && rejected.turns.is_empty());
+        assert_eq!(sent.turns.len(), 1);
+        assert_eq!(turn.prompt, draft);
+        assert_eq!(turn.outcome, aw_agent_core::Outcome::Completed);
+        assert_eq!(turn.invocations.len(), 1);
+        assert_eq!(turn.invocations[0].identity.account_id, "alternate");
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_rejects_an_alternate_account_before_bound_actor_submission() -> Result<()> {
+        let root = crate::test_support::temp_dir("workspace-bound-prompt");
+        let (mut host, view) = prompt_host(&root, true)?;
+        let agent = host.agent.as_ref().unwrap();
+        let binding = agent.execution_binding().unwrap();
+        let id = aw::actor_owner::Service::bound_text_request_id(
+            binding.session_id(),
+            binding.branch_id(),
+            agent.next_turn_id(),
+            "draft",
+        );
+        host.account_selector = Some("alternate".into());
+        let result = execute(&mut host, &view, Command::Prompt("draft".into()));
+        assert!(matches!(result, Err(Error::Denied(_))));
+        assert_eq!(view.snapshot().rejected_prompt, "draft");
+
+        let send = |host: &mut Host| {
+            host.prompt_prepared_with("draft".into(), CancellationToken::new(), |_| Ok(()))
+        };
+        assert!(matches!(send(&mut host), Err(Error::Denied(_))));
+        assert!(host.agent.as_ref().unwrap().turns().is_empty());
+        assert!(matches!(
+            host.agent_jobs_owner.as_ref().unwrap().fact(&id),
+            Err(Error::Denied("Actor Input admission not found"))
+        ));
+
+        // The same draft and Turn ID are usable under the bound registration.
+        host.account_selector = Some(host.settings.profile_name.clone());
+        assert_eq!(send(&mut host)?.answer, "fallback");
+        std::fs::remove_dir(root)?;
+        Ok(())
     }
 
     #[test]

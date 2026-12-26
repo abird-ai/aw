@@ -6695,10 +6695,20 @@ impl Host {
                 .provider_accounts()
                 .select(agent.actor(), account, model);
         }
-        let identity = agent.default_identity()?;
-        agent
-            .provider_accounts()
-            .select(agent.actor(), &identity.account_id, &identity.model)
+        agent.default_selection()
+    }
+
+    fn direct_prompt_selection(&self) -> Result<aw::ProviderSelection> {
+        let selected = self.current_provider_selection()?;
+        if self.account_selector.is_some() && self.agent_jobs_owner.is_some() {
+            // Same-user Input carries no participant authority. Refuse before
+            // submission, not after the owner marks the Input Dispatching.
+            let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
+            if !selected.same_selection(&agent.default_selection()?) {
+                return Err(Error::Denied("selected provider differs from legacy bound Agent identity"));
+            }
+        }
+        Ok(selected)
     }
 
     fn edit_title(
@@ -7890,6 +7900,11 @@ impl Host {
             retry_routing_operation = op.routing_operation_id.clone();
             _retry_binding = Some(p.handle.bind_retry_operation_scoped(operation)?);
         }
+        let explicit = if retry_identity.is_none() && self.account_selector.is_some() {
+            Some(self.direct_prompt_selection()?)
+        } else {
+            None
+        };
         if self.runtime.is_none() {
             self.runtime = Some(runtime()?);
         }
@@ -7952,20 +7967,8 @@ impl Host {
         };
         #[cfg(feature = "routing")]
         let mut _routing_binding = None;
-        let selected = if let Some(selected) = retry_selected {
+        let selected = if let Some(selected) = retry_selected.or(explicit) {
             Some(selected)
-        } else if let Some(account) = self.account_selector.as_deref() {
-            let model = self
-                .settings
-                .profile
-                .model
-                .as_deref()
-                .ok_or_else(|| Error::Config("model required".into()))?;
-            Some(
-                agent
-                    .provider_accounts()
-                    .select(agent.actor(), account, model)?,
-            )
         } else {
             #[cfg(feature = "routing")]
             let routed = if !self.routing_enabled {
