@@ -152,6 +152,8 @@ can have a terminal report even though the Turn is incomplete.
 Keep private windows with the live executor. Recheck live journal scope
 before replay and HTTP dispatch. A paid window incompatible with the
 model's tool settings stays pending, never pruned or resent.
+Usage on a rejected compact response does not establish a paid window
+or permission to settle or retry.
 Per-request overrides (including thinking budgets) require memory-only
 Turns. Cache::admit_request and full CLI --model-require-snapshot select
 fresh evidence for one request; dispatch never opens the cache.

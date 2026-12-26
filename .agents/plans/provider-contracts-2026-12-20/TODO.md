@@ -1470,6 +1470,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] Standalone `/responses/compact` with an unsupported output
+  item kept 10/3 tokens including four cache reads on the unconfirmed
+  report. Matched operation and source. No receipt, settlement,
+  redispatch or private content in the report or public history.
+  Truncated JSON supplied no counts. Stale authority blocked the
+  request. No production change. `cargo test -p aw-cli --test
+  http_providers` 58/58, stateless 47/47, provider media library
+  164/164, fmt, strict HTTP Clippy, CLI build and five codecs passed.
+  Two existing stateless warnings.
+
 - [x] On `e9179e9c`, isolated `aw --state-memory-only --output-print
   --output-format jsonl --provider-profile openai-responses
   --tools-mode read-only --tools-allow read` sent the marker on a

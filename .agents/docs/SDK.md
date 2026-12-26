@@ -1889,6 +1889,8 @@ session.apply_compaction(&agent, &receipt)?;
   tool exclusion: retained calls or results block the entire swap, not
   settlement. Pending work still prevents switching methods. With no
   confirmed result, inspect the intent; do not assume cancellation was free.
+  If a parsed response contains an unsupported item, its usage can
+  appear on the unconfirmed report without a receipt to settle.
 - No built-in durable compact journal or restart continuation. Losing the
   live Agent loses private items. The meter identifies standalone work by
   `attempt.compaction`, not a synthetic chat ordinal or generation price.

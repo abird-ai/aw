@@ -487,14 +487,20 @@ async fn standalone_checks_model_tools_when_applying_a_paid_window() {
 
 #[tokio::test]
 async fn standalone_refuses_stale_authority_and_never_retries_an_uncertain_request() {
-    for revoke_before_send in [true, false] {
-        let (base, _requests) = script(vec![
+    let truncated = r#"{"object":"response.compaction","output":["#;
+    let rejected = json!({"id":"opaque-id","object":"response.compaction",
+        "output":[compact_item(),{"type":"unsupported","text":"opaque-rejected"}],
+        "usage":{"input_tokens":10,"output_tokens":3,"input_tokens_details":{"cached_tokens":4}}})
+    .to_string();
+    for (stale, body) in [
+        (true, truncated),
+        (false, truncated),
+        (false, rejected.as_str()),
+    ] {
+        let (base, mut requests) = script(vec![
             answer("done"),
-            (
-                200,
-                "application/json",
-                br#"{"object":"response.compaction","output":["#.to_vec(),
-            ),
+            (200, "application/json", body.into()),
+            answer("unexpected"),
         ])
         .await;
         let owner = Arc::new(Owner::default());
@@ -507,20 +513,55 @@ async fn standalone_refuses_stale_authority_and_never_retries_an_uncertain_reque
         );
         ask(&mut agent, "once", "done").await;
 
-        owner.stale.store(revoke_before_send, SeqCst);
-        assert!(session(&agent).compact(&agent, "uncertain").await.is_err());
+        let source = agent.accepted_context_digest().unwrap();
+        let session = session(&agent);
+        owner.stale.store(stale, SeqCst);
+        owner.fail_finish.store(true, SeqCst);
+        let err = session.compact(&agent, "uncertain").await.unwrap_err();
         owner.stale.store(false, SeqCst);
-        assert!(session(&agent).compact(&agent, "again").await.is_err());
-        assert!(session(&agent).pending_receipt().unwrap().is_none());
-        assert!(session(&agent).retry_settlement().await.is_err());
+        assert!(session.compact(&agent, "again").await.is_err());
+        assert!(session.pending_receipt().unwrap().is_none());
+        assert!(matches!(
+            session.retry_settlement().await,
+            Err(Error::Conflict("no paid result to settle"))
+        ));
+        assert!(owner.fail_finish.load(SeqCst), "unexpected settlement");
         let attempts: Vec<_> = reports.try_iter().collect();
-        if revoke_before_send {
+        if stale {
+            assert!(matches!(err, Error::Conflict("writer changed")));
             assert_eq!(attempts.len(), 1);
+            assert!(requests[1].try_recv().is_err());
+            continue;
+        }
+        assert!(switch_off(&mut agent).is_err());
+        let (header, _) = requests[1].try_recv().unwrap();
+        assert!(header.starts_with("POST /v1/responses/compact "));
+        assert!(requests[2].try_recv().is_err(), "second compact dispatch");
+        assert_eq!(attempts.len(), 2);
+        let report = &attempts[1];
+        assert_eq!(report.outcome, aw::metering::Outcome::Unconfirmed);
+        let intent = report.compaction.as_deref().unwrap();
+        assert_eq!(intent.operation_id, "uncertain");
+        assert_eq!(intent.source_sha256, source);
+        assert!(report.context.is_none() && report.quote.is_none());
+        assert!(!serde_json::to_string(&(report, agent.history_state()))
+            .unwrap()
+            .contains("opaque"));
+        let usage = &report.observation.usage;
+        if body == truncated {
+            assert!(matches!(
+                err,
+                Error::Protocol("invalid JSON compact response")
+            ));
+            assert!(usage.totals.input_tokens.is_none());
         } else {
-            assert!(switch_off(&mut agent).is_err());
-            assert_eq!(attempts.len(), 2);
-            assert_eq!(attempts[1].outcome, aw::metering::Outcome::Unconfirmed);
-            assert!(attempts[1].observation.usage.totals.input_tokens.is_none());
+            assert!(matches!(
+                err,
+                Error::Protocol("unsupported private Responses item")
+            ));
+            assert_eq!(usage.totals.input_tokens, Some(10));
+            assert_eq!(usage.totals.output_tokens, Some(3));
+            assert_eq!(usage.cache_read, Some(4));
         }
     }
 }

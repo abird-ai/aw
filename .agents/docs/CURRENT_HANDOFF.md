@@ -117,6 +117,8 @@
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.
+  An unsupported standalone output item can leave observed usage
+  but no confirmed receipt. Do not redispatch.
   A pending compaction method stays with the same Session, branch and
   model. A failed switch or a same-branch checkpoint keeps it.
   Workspace New refuses a selected JSONL Session without resetting
