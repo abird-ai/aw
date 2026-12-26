@@ -2,7 +2,7 @@
 
 Base: `796225e9b50e824606586859d7bcc88722b4919e`
 
-Status: local Linux mount scope complete. See [design](README.md).
+Status: Linux mount scope complete and published. See [design](README.md).
 
 ## Committed
 
@@ -59,7 +59,7 @@ Status: local Linux mount scope complete. See [design](README.md).
 
 ## Uncommitted
 
-None in the local mount scope. Publication and deployment remain separate.
+None for mounts. Deployment remains separate.
 
 ## Tests and verification
 
@@ -84,4 +84,8 @@ None in the local mount scope. Publication and deployment remain separate.
 Clean-source limit: two unrelated Job assertions fail both on dotlink
 `c054bcc` with AW `20a63a4d` and on `a1c4fe8`. Existing local fixes are not
 part of this work. See dotlink's `017-sandbox-consumer-deferred-2026-11-18/TODO.md`.
-AW's Git pin is local; remote consumers need it published first.
+
+Publication: verified GitHub `main` by `git ls-remote` after pushing AW
+`9e4d0610` then dotlink `696ec0d`. The consumer keeps the implementation
+pin `f711e95c`. Targeted dotlink Nix evaluation passed without a Git
+override; no build or activation.

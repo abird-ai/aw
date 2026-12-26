@@ -1,6 +1,6 @@
 # AW — next-agent prompt · provider contracts
 
-Provider work is paused. Use this prompt only if the owner resumes it.
+Offline plan work resumed. Keep subsequent commits local.
 
 ```text
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
@@ -13,7 +13,7 @@ No live calls, spend, pushes, deployments or policy changes without approval.
 
 ## Provider scope
 
-Start from local `main`, not the last push (`6e4e1678`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
+Start from local `main`, not the last push (`9e4d0610`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
 The exact-model, owner and split usage checks passed. For a new media
 operation, confirm the codec, executor, custody and billing requirements.

@@ -1,21 +1,23 @@
 # Current handoff — AW programmable harness
 
-## Shared sandbox mounts — local Linux checkpoint
+## Shared sandbox mounts — published Linux checkpoint
 
 [Mounts and dotlink v13](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md)
-landed locally: AW `aa145910` + `f711e95c`, dotlink `a1c4fe8`. The latter
-pins unpublished AW. Both hosts passed real Bubblewrap checks. Two Job
-tests also fail on the original dotlink base without unrelated local edits.
-This supersedes the older mount freeze, not the separate publication gate.
+landed in AW `aa145910` + `f711e95c` and dotlink `a1c4fe8`. GitHub
+`main` verified at AW `9e4d0610`, then dotlink `696ec0d`. Both hosts passed
+real Bubblewrap checks. Nix evaluation resolved the published AW pin.
+Two Job tests also fail on the original dotlink base without unrelated
+local edits. No deployment.
 
-## Provider contracts — paused
+## Provider contracts — offline work
 
 **[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
-- **Start from local `main`.** Last pushed: `6e4e1678`. Preserve all local
+- **Start from local `main`.** Last pushed: `9e4d0610`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
 - **[Remaining provider work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).**
-  The requested offline comparisons passed. For another media operation,
+  [Named connections and OpenRouter inputs](../plans/provider-contracts-2026-12-20/TODO.md#named-profiles-and-openrouter-inputs)
+  passed offline (`e7c87144`, `e61f0f88`). For another media operation,
   establish the codec, executor, custody and billing scope first.
   Reproduce any new contract mismatch offline before changing behavior.
 - **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
