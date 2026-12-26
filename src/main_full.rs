@@ -7862,22 +7862,25 @@ impl Host {
         self.resources.render_prompt(self.project.as_ref(), text)
     }
 
-    fn prepare_durable_retry(&mut self, operation: &str) -> Result<(String, u32)> {
-        let saved = self.stored()?;
-        let op = saved.store.durable_operation(&saved.actor, operation)?;
-        if self.agent.as_ref().is_some_and(Agent::needs_reconciliation) {
+    fn prepare_durable_retry(&mut self) -> Result<Option<(String, u32)>> {
+        let (Some(saved), Some(agent)) = (&self.persistent, &self.agent) else {
+            return Ok(None);
+        };
+        let Some(turn) = agent.turns().last() else {
+            return Ok(None);
+        };
+        if agent.needs_reconciliation() {
             return Err(Error::Denied(
                 "inspect and acknowledge uncertain effects before switching Agents",
             ));
         }
-        if op.retry_policy.mode != aw_store::RetryMode::Interactive {
-            return Err(Error::Denied(
-                "autonomous retry authority belongs to its persisted policy",
-            ));
-        }
-        if op.attempts >= op.retry_policy.max_attempts {
-            return Err(Error::Limit("retry attempt limit reached"));
-        }
+        let Some(op) = saved.store.interactive_retry_for_turn(
+            &saved.actor,
+            saved.handle.session_id(),
+            turn.id,
+        )? else {
+            return Ok(None);
+        };
         // A fork is already durable. Check the bound grant before creating it.
         if self.agent_jobs_owner.is_some() {
             self.retry_selection(saved, &op.identity, op.routing_operation_id.as_deref())?;
@@ -7890,7 +7893,7 @@ impl Host {
         let branch = saved.fork(&name, Some(&op.origin_head))?;
         self.replace(branch)?;
         self.next_retry_operation = Some(op.id);
-        Ok((op.prompt, attempt))
+        Ok(Some((op.prompt, attempt)))
     }
 
     fn retry_selection(
@@ -10016,41 +10019,26 @@ fn interactive(
                         continue;
                     }
                 }
-                if let Some(p) = &host.persistent {
-                    match p
-                        .store
-                        .recovery_hints(&p.actor, Some(p.handle.session_id()))
-                        .ok()
-                        .and_then(|h| h.into_iter().rev().find(|h| h.kind == "retry_available"))
-                    {
-                        Some(h) => match host.prepare_durable_retry(&h.operation_id) {
-                            Ok((prompt, attempt)) => {
-                                feedback.line(format_args!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {attempt}."));
-                                prompt
-                            }
-                            Err(e) => {
-                                feedback.line(format_args!("aw: {e}"));
-                                continue;
-                            }
-                        },
-                        None => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
-                            Some(s) => {
-                                feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
-                                s.to_owned()
-                            }
-                            None => {
-                                feedback.line(format_args!("No safely retryable failed attempt."));
-                                continue;
-                            }
-                        },
+                match host.prepare_durable_retry() {
+                    Ok(Some((prompt, attempt))) => {
+                        feedback.line(format_args!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {attempt}."));
+                        prompt
                     }
-                } else {
-                    match host.agent.as_ref().and_then(Agent::retryable_prompt) {
-                        Some(s) => s.to_owned(),
+                    Ok(None) => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
+                        Some(s) => {
+                            if host.persistent.is_some() {
+                                feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
+                            }
+                            s.to_owned()
+                        }
                         None => {
                             feedback.line(format_args!("No safely retryable failed attempt."));
                             continue;
                         }
+                    },
+                    Err(e) => {
+                        feedback.line(format_args!("aw: {e}"));
+                        continue;
                     }
                 }
             }

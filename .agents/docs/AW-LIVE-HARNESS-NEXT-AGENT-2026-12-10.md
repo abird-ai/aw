@@ -113,6 +113,9 @@ Check the known target or all classifier candidates before admission.
 For a bound native SQLite retry hint, check the live identity and any
 consumed route before forking, then reselect after switching branches.
 Use current Session controls. Do not reclassify or replay an unknown attempt.
+For /retry use the exact last Turn, not the Session hint page. A refusal
+is not permission to submit a new operation. Keep autonomous retries
+separate from interactive authorization. Both respect the stored limit.
 For autonomous retries, check the shared root and the child's synthetic
 Run root. Acknowledgement settles only the affected Session. A historical
 hint is not a schedule, and a claim is not dispatch.

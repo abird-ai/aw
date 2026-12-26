@@ -3686,6 +3686,13 @@ CompactionPolicy (default Ask, Auto requires explicit paid authorization and a v
 
 AgentOptions.retry uses the distinctly exported PreDispatchRetryPolicy (0..=2 extra attempts; default 0), separate from the full SQLite store's own RetryPolicy. Every provider attempt has its own durable InvocationStarted/Finished ordinal. Error::BeforeDispatch from a TRUSTED Rust adapter positively attests no dispatch bytes, permitting an explicit bounded retry with exact same actor/model/account; generic Transport/Timeout/HTTP or streamed fragments NEVER satisfy that predicate. Current standard HTTP transports do not promise no-dispatch retries; the option is primarily for adapters with a real preflight guarantee. No auto-replay of tool effects or hidden model/account rerouting.
 
+For SQLite recovery, `SessionStore::interactive_retry_for_turn` checks
+an exact Session and Turn ID, not the prompt text or a page of open
+hints. `Ok(None)` means no matching hint; an error must not trigger a
+fresh submission. An offer is not permission to dispatch. Recheck live
+effects and grants, then use explicit `authorize_retry` and the original
+journal binding. See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
+
 
 ---
 

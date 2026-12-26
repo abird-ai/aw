@@ -79,6 +79,9 @@
   fork and again before authorization. A failed switch can leave a fork
   without consuming an attempt. Routed retries reuse the consumed
   decision with the live Agent's settings. Prior unknowns stay unknown.
+  Native `/retry` checks the last visible Turn's Run. Do not fall back
+  to a fresh prompt or an older offer after a refusal. Recovery and
+  interactive authorization enforce the original attempt budget.
   Recovery and explicit autonomous scheduling both wait for inspection.
   Check the physical root and the child's own delegation effects.
   Parent acknowledgement does not clear a child's hazard or schedule a retry.

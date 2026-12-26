@@ -472,6 +472,24 @@ fn retryable_operation_in(
     Ok((session, state, policy))
 }
 
+fn check_interactive_retry(policy: &RetryPolicy, state: &str, attempts: u32) -> Result<()> {
+    if policy.mode != RetryMode::Interactive {
+        return Err(Error::Denied(
+            "autonomous retry authority belongs to its persisted policy",
+        ));
+    }
+    if !matches!(state, "interrupted" | "failed" | "needs_attention") {
+        return Err(Error::Conflict(
+            "operation is not awaiting an interactive retry",
+        ));
+    }
+    policy.validate()?;
+    if attempts >= policy.max_attempts {
+        return Err(Error::Limit("retry attempt limit reached"));
+    }
+    Ok(())
+}
+
 impl SessionStore {
     pub fn store_id(&self) -> Result<String> {
         let c = self.connection()?;
@@ -1140,14 +1158,57 @@ impl SessionStore {
         }
         Ok(out)
     }
+    /// Preview one Turn's interactive offer, not authority to retry.
+    /// Only absence of a recovery hint returns None. Check live effects and
+    /// grants before preparing the retry, including after inspection.
+    pub fn interactive_retry_for_turn(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        turn: u64,
+    ) -> Result<Option<DurableOperation>> {
+        self.read_agent_snapshot(|tx| {
+            authorize(tx, session, actor, false)?;
+            // Turn IDs are Session-wide. Only this attempt's Run counts;
+            // a concurrent attachment conflict must veto its retry offer.
+            let hint: Option<(String, bool)> = db(tx
+                .query_row(
+                    "SELECT r.operation_id,min(h.kind='retry_available' AND h.state='open')
+                 FROM runs r JOIN recovery_hints h ON h.session_id=r.session_id
+                   AND h.operation_id=r.operation_id AND json_extract(h.action_json,'$.run_id')=r.id
+                 WHERE r.session_id=?1 AND r.turn_id=?2 GROUP BY r.operation_id",
+                    params![session, turn],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional())?;
+            let Some((id, offered)) = hint else {
+                return Ok(None);
+            };
+            let op = Self::durable_operation_in(tx, actor, &id)?;
+            check_interactive_retry(&op.retry_policy, &op.state, op.attempts)?;
+            if !offered {
+                return Err(Error::Denied("Turn does not offer an interactive retry"));
+            }
+            Ok(Some(op))
+        })
+    }
+
     pub fn durable_operation(
         &self,
         actor: &PrincipalId,
         operation: &str,
     ) -> Result<DurableOperation> {
         let c = self.connection()?;
+        Self::durable_operation_in(&c, actor, operation)
+    }
+
+    fn durable_operation_in(
+        c: &Connection,
+        actor: &PrincipalId,
+        operation: &str,
+    ) -> Result<DurableOperation> {
         let row=db(c.query_row("SELECT o.session_id,o.origin_branch_id,o.origin_head,o.origin_revision,n.payload,o.identity_json,o.routing_operation_id,o.retry_policy_json,o.state,(SELECT count(*) FROM llm_attempts a WHERE a.operation_id=o.id),(SELECT count(*) FROM llm_attempts a WHERE a.operation_id=o.id AND a.dispatch_state='unknown'),(SELECT due_at FROM retry_schedules rs WHERE rs.operation_id=o.id AND rs.state='scheduled') FROM llm_operations o JOIN nodes n ON n.id=o.prompt_node WHERE o.id=?1",[operation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,u32>(9)?,r.get::<_,u32>(10)?,r.get::<_,Option<i64>>(11)?))).optional())?.ok_or(Error::Denied("operation unavailable or not permitted"))?;
-        authorize(&c, &row.0, actor, false)?;
+        authorize(c, &row.0, actor, false)?;
         let payload: serde_json::Value = decode(&row.4)?;
         Ok(DurableOperation {
             id: operation.into(),
@@ -1180,25 +1241,13 @@ impl SessionStore {
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (session, state, policy) = retryable_operation_in(&tx, actor, operation)?;
         let p: RetryPolicy = decode(&policy)?;
-        if !matches!(p.mode, RetryMode::Interactive) {
-            return Err(Error::Denied(
-                "autonomous retry authority belongs to its persisted policy",
-            ));
-        }
-        if !matches!(state.as_str(), "interrupted" | "failed" | "needs_attention") {
-            return Err(Error::Conflict(
-                "operation is not awaiting an interactive retry",
-            ));
-        }
-        let attempts: i64 = db(tx.query_row(
+        let attempts: u32 = db(tx.query_row(
             "SELECT count(*) FROM llm_attempts WHERE operation_id=?1",
             [operation],
             |r| r.get(0),
         ))?;
+        check_interactive_retry(&p, &state, attempts)?;
         let next = attempts + 1;
-        if next > 16 {
-            return Err(Error::Limit("retry attempt limit reached"));
-        }
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,next,now()]))?;
         let txid = tx_id()?;
         commit_event(
@@ -1242,10 +1291,6 @@ impl SessionStore {
             |r| r.get(0),
         ))?;
         if attempts >= p.max_attempts {
-            db(tx.execute(
-                "UPDATE llm_operations SET state='exhausted',settled_at=?1 WHERE id=?2",
-                params![now(), operation],
-            ))?;
             return Err(Error::Conflict("autonomous retry policy exhausted"));
         }
         if context::needs_reconciliation_in(&tx, &session_in(&tx, &session)?)? {

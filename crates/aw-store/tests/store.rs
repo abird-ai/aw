@@ -10790,26 +10790,20 @@ async fn foreground_turn_cancel_rechecks_control_and_original_writer_before_sign
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
-    let temp = Temp::new();
+async fn recover_unknown_attempt(
+    temp: &Temp,
+    policy: RetryPolicy,
+) -> (SessionStore, PrincipalId, RecoveryHint) {
     let (sid, actor) = {
         let store = SessionStore::open(&temp.0).unwrap();
         let (a, _, _) = agent();
         let actor = a.actor().clone();
-        let (s, b) = store.create(&actor, "autonomous", binding()).unwrap();
+        let (s, b) = store.create(&actor, "retry policy", binding()).unwrap();
         let (_, h) = store.activate(&actor, &s.id, &b.id).unwrap();
-        h.configure_next_retry(RetryPolicy {
-            mode: RetryMode::Autonomous,
-            max_attempts: 3,
-            retry_unknown: true,
-            initial_backoff_ms: 0,
-            max_backoff_ms: 1000,
-        })
-        .unwrap();
+        h.configure_next_retry(policy).unwrap();
         h.begin(TurnStart {
             turn_id: 1,
-            prompt: "autonomous unfinished".into(),
+            prompt: "unfinished".into(),
             identity: a.default_identity().unwrap(),
         })
         .await
@@ -10828,13 +10822,90 @@ async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
     };
     let store = SessionStore::open(&temp.0).unwrap();
     let hints = store.recovery_hints(&actor, Some(&sid)).unwrap();
-    assert!(hints.iter().any(|h| h.kind == "retry_scheduled"));
-    let opid = hints
-        .iter()
-        .find(|h| h.kind == "retry_scheduled")
-        .unwrap()
-        .operation_id
-        .clone();
+    let [hint] = hints.try_into().expect("expected one recovery hint");
+    (store, actor, hint)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unknown_attempt_without_retry_authority_offers_no_retry() {
+    for policy in [
+        RetryPolicy {
+            retry_unknown: false,
+            ..autonomous_retry_policy()
+        },
+        RetryPolicy {
+            max_attempts: 1,
+            ..autonomous_retry_policy()
+        },
+        RetryPolicy {
+            max_attempts: 1,
+            ..Default::default()
+        },
+    ] {
+        let temp = Temp::new();
+        let (store, actor, hint) = recover_unknown_attempt(&temp, policy.clone()).await;
+        let id = &hint.operation_id;
+        assert_eq!(hint.kind, "llm_unknown");
+        assert_eq!(hint.actions["provider_dispatch_unknown"], true);
+        assert_eq!(
+            hint.actions["actions"],
+            serde_json::json!(["leave_unresolved"])
+        );
+        assert!(store
+            .interactive_retry_for_turn(&actor, &hint.session_id, 1)
+            .is_err());
+        let authorization = store.authorize_retry(&actor, id);
+        match policy.mode {
+            RetryMode::Interactive => assert!(matches!(authorization, Err(Error::Limit(_)))),
+            RetryMode::Autonomous => {
+                assert!(matches!(authorization, Err(Error::Denied(_))));
+                assert!(matches!(
+                    store.schedule_autonomous_retry(&actor, id, 0),
+                    Err(Error::Conflict(_))
+                ));
+            }
+        }
+        let op = store.durable_operation(&actor, id).unwrap();
+        assert_eq!(op.retry_policy, policy);
+        assert_eq!(op.state, "interrupted");
+        assert_eq!(
+            (op.attempts, op.unknown_attempts, op.next_retry_at),
+            (1, 1, None)
+        );
+
+        // An unusable waiting_user row also has no due time but blocks harness activation.
+        drop(store);
+        let db = rusqlite::Connection::open_with_flags(
+            temp.0.join("sessions.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let scheduled: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!scheduled, "{policy:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
+    let temp = Temp::new();
+    let policy = RetryPolicy {
+        max_attempts: 3,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 1000,
+        ..autonomous_retry_policy()
+    };
+    let (store, actor, hint) = recover_unknown_attempt(&temp, policy).await;
+    assert_eq!(hint.kind, "retry_scheduled");
+    assert_eq!(hint.actions["actions"], serde_json::json!([]));
+    let opid = hint.operation_id;
     let op = store.durable_operation(&actor, &opid).unwrap();
     assert_eq!(op.attempts, 1);
     assert!(op.next_retry_at.is_some());

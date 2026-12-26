@@ -3392,36 +3392,64 @@ fn persist_finish_in(c: &Connection, run: &str, mut turn: Turn, recovered: bool)
         let policy: crate::RetryPolicy = decode(&policy_json)?;
         let has_turn_options = prompt.payload["has_input_media"].as_bool() == Some(true);
         let autonomous = matches!(policy.mode, crate::RetryMode::Autonomous);
-        let auto_retry = autonomous && policy.retry_unknown && attempt_no < policy.max_attempts;
+        let remaining = attempt_no < policy.max_attempts;
+        let interactive = !autonomous && remaining && !has_turn_options;
+        let auto_retry = autonomous && policy.retry_unknown && remaining && !has_turn_options;
         // A clean child Run can still share an interrupted parent's physical root.
         let inspect = possible != 0
-            || (auto_retry
-                && !has_turn_options
-                && context::needs_reconciliation_in(c, &session_in(c, &session)?)?);
-        let can_retry = !inspect && !has_turn_options;
-        let schedule = auto_retry && can_retry;
-        let kind = if inspect && (autonomous || has_turn_options) {
+            || (auto_retry && context::needs_reconciliation_in(c, &session_in(c, &session)?)?);
+        let schedule = auto_retry && !inspect;
+        let kind = if interactive {
+            // Interactive text retries find this hint again after inspection.
+            "retry_available"
+        } else if inspect {
             "effects_unknown"
-        } else if has_turn_options {
-            "llm_unknown"
         } else if schedule {
             "retry_scheduled"
         } else {
-            // Interactive text retries find this hint again after inspection.
-            "retry_available"
+            "llm_unknown"
         };
         let severity = if inspect { "blocking" } else { "warning" };
         let message = if possible != 0 {
-            "The process stopped after an external effect may have begun. Reconcile tool effects before retrying."
+            "The process stopped after an external effect may have begun. Inspect and reconcile tool effects."
         } else if inspect {
             "The execution root requires inspection before retrying this operation."
         } else if has_turn_options {
             "The request was interrupted. Inspect the original receipt. A new attempt requires a new submission with the original Input options."
+        } else if !remaining {
+            "The request was interrupted. Usage may have occurred; the retry attempt limit was reached."
+        } else if schedule {
+            "Usage may have occurred. The autonomous retry policy has scheduled a new attempt."
+        } else if autonomous {
+            "The request was interrupted. Usage may have occurred; the autonomous policy does not permit a retry."
         } else {
             "The process stopped after an LLM call may have been dispatched. Usage may have occurred; retry creates a new paid attempt."
         };
+        let actions: &[&str] = if inspect {
+            &["inspect_effects", "leave_unresolved"]
+        } else if interactive {
+            &[
+                "retry_same_context",
+                "retry_from_current_branch",
+                "leave_unresolved",
+            ]
+        } else if schedule {
+            &[]
+        } else {
+            &["leave_unresolved"]
+        };
         let hint = id("hint")?;
-        db(c.execute("INSERT INTO recovery_hints(id,operation_id,session_id,branch_id,kind,severity,message,action_json,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'open',?9)",params![hint,operation,session,branch,kind,severity,message,json(&serde_json::json!({"operation_id":operation,"run_id":run,"attempt_no":attempt_no,"provider_dispatch_unknown":unknown>0,"effects_unknown":possible!=0,"origin_head":source_head,"origin_revision":source_revision,"prompt":turn.prompt,"actions":if inspect{serde_json::json!(["inspect_effects","leave_unresolved"])}else if has_turn_options{serde_json::json!(["leave_unresolved"])}else{serde_json::json!(["retry_same_context","retry_from_current_branch","leave_unresolved"])}}))?,now()]))?;
+        let details = serde_json::json!({
+            "operation_id": operation, "run_id": run, "attempt_no": attempt_no,
+            "provider_dispatch_unknown": unknown > 0, "effects_unknown": possible != 0,
+            "origin_head": source_head, "origin_revision": source_revision,
+            "prompt": turn.prompt, "actions": actions,
+        });
+        db(c.execute(
+            "INSERT INTO recovery_hints(id,operation_id,session_id,branch_id,kind,severity,message,action_json,state,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'open',?9)",
+            params![hint, operation, session, branch, kind, severity, message, json(&details)?, now()],
+        ))?;
         if schedule {
             let shift = attempt_no.saturating_sub(1).min(20);
             let delay = policy
@@ -3434,7 +3462,7 @@ fn persist_finish_in(c: &Connection, run: &str, mut turn: Turn, recovered: bool)
                 "UPDATE llm_operations SET state='retry_scheduled' WHERE id=?1",
                 [&operation],
             ))?;
-        } else if can_retry {
+        } else if interactive && !inspect {
             db(c.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,attempt_no+1,now()]))?;
         }
     } else {

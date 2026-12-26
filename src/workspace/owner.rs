@@ -1496,8 +1496,7 @@ mod branch_reader_tests {
         Ok(())
     }
 
-    #[test]
-    fn durable_retry_checks_the_live_model_before_each_fork() -> Result<()> {
+    fn lose_response(host: &mut Host, prompt: String) -> Result<()> {
         use aw_agent_core::{CompletionFuture, DeltaSink, Message, Provider};
 
         struct Lost;
@@ -1512,36 +1511,63 @@ mod branch_reader_tests {
             }
         }
 
+        let agent = host.agent.as_ref().unwrap();
+        agent.register_provider_account(
+            aw::AccountDescriptor::personal(
+                "llama",
+                agent.actor().clone(),
+                "local",
+                ["fixture".into(), "small".into()],
+            ),
+            Arc::new(Lost),
+        )?;
+        let turn = host.prompt_prepared_with(prompt, CancellationToken::new(), |_| Ok(()))?;
+        assert_eq!(turn.outcome, aw::conversation::Outcome::Failed);
+        Ok(())
+    }
+
+    #[test]
+    fn durable_retry_refuses_an_exhausted_turn_despite_an_older_matching_hint() -> Result<()> {
+        let root = crate::test_support::temp_dir("bound-retry-exhausted");
+        let (mut host, _) = prompt_host(&root, true)?;
+        let saved = host.stored()?.clone();
+        lose_response(&mut host, "draft".into())?;
+
+        saved.handle.configure_next_retry(aw_store::RetryPolicy {
+            max_attempts: 1,
+            ..Default::default()
+        })?;
+        lose_response(&mut host, "draft".into())?;
+        let earlier = saved
+            .store
+            .interactive_retry_for_turn(&saved.actor, saved.handle.session_id(), 1)?
+            .unwrap();
+        // Ok(None) would let /retry submit the failed prompt as a fresh request.
+        assert!(matches!(host.prepare_durable_retry(), Err(Error::Limit(_))));
+        assert!(host.next_retry_operation.is_none());
+        assert_eq!(saved.branches()?.len(), 1);
+
+        lose_response(&mut host, "draft".into())?;
+        assert_eq!(host.prepare_durable_retry()?, Some(("draft".into(), 2)));
+        assert_ne!(host.next_retry_operation.as_ref().unwrap(), &earlier.id);
+        assert_eq!(saved.branches()?.len(), 2);
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn durable_retry_checks_the_live_model_before_each_fork() -> Result<()> {
         let root = crate::test_support::temp_dir("bound-retry");
         let (mut host, _) = prompt_host(&root, true)?;
         let saved = host.stored()?.clone();
-        let lose = |host: &mut Host, prompt| -> Result<()> {
-            let agent = host.agent.as_ref().unwrap();
-            agent.register_provider_account(
-                aw::AccountDescriptor::personal(
-                    "llama",
-                    agent.actor().clone(),
-                    "local",
-                    ["fixture".into(), "small".into()],
-                ),
-                Arc::new(Lost),
-            )?;
-            let turn = host.prompt_prepared_with(prompt, CancellationToken::new(), |_| Ok(()))?;
-            assert_eq!(turn.outcome, aw::conversation::Outcome::Failed);
-            Ok(())
-        };
-        lose(&mut host, "draft".into())?;
-        let hints = saved
+        lose_response(&mut host, "draft".into())?;
+        let op = saved
             .store
-            .recovery_hints(&saved.actor, Some(saved.handle.session_id()))?;
-        let id = &hints
-            .iter()
-            .find(|h| h.kind == "retry_available")
-            .unwrap()
-            .operation_id;
+            .interactive_retry_for_turn(&saved.actor, saved.handle.session_id(), 1)?
+            .unwrap();
         host.select_runtime_model("small")?;
         assert!(matches!(
-            host.prepare_durable_retry(id),
+            host.prepare_durable_retry(),
             Err(Error::Denied(_))
         ));
         assert!(host.next_retry_operation.is_none());
@@ -1551,19 +1577,24 @@ mod branch_reader_tests {
         // Fail Agent construction after the durable fork, before admission.
         host.pre_dispatch_retries = 3;
         assert!(matches!(
-            host.prepare_durable_retry(id),
+            host.prepare_durable_retry(),
             Err(Error::Config(_))
         ));
         assert!(host.next_retry_operation.is_none());
         assert_eq!(saved.branches()?.len(), 2);
         host.pre_dispatch_retries = 0;
-        let (prompt, attempt) = host.prepare_durable_retry(id)?;
+        let (prompt, attempt) = host.prepare_durable_retry()?.unwrap();
         assert_eq!(attempt, 2);
-        lose(&mut host, prompt)?;
+        lose_response(&mut host, prompt)?;
+        // The original Turn cannot offer the new attempt's retry.
+        assert!(saved
+            .store
+            .interactive_retry_for_turn(&saved.actor, saved.handle.session_id(), 1,)
+            .is_err());
         // Another lost response must not collide with the first retry branch.
-        assert_eq!(host.prepare_durable_retry(id)?, ("draft".into(), 3));
+        assert_eq!(host.prepare_durable_retry()?, Some(("draft".into(), 3)));
         assert_eq!(saved.branches()?.len(), 4);
-        let op = saved.store.durable_operation(&saved.actor, id)?;
+        let op = saved.store.durable_operation(&saved.actor, &op.id)?;
         assert_eq!((op.attempts, op.unknown_attempts), (2, 2));
         assert_eq!(host.stored()?.handle.branch()?.head, op.origin_head);
         std::fs::remove_dir(root)?;

@@ -844,6 +844,26 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   Formatting, strict CLI Clippy, durable and routing checks, RPC,
   five codecs, recovery, Chrome and PTY (16/16) passed.
 
+- [x] Recovery offered manual retry and wrote `waiting_user` for a
+  disabled or exhausted autonomous policy. Interactive authorization
+  accepted a second attempt under a one-attempt limit even though
+  final admission would refuse. Check the stored policy at recovery
+  and authorization. Keep the unknown attempt; no historical rewrite.
+  Removing the offer alone made native SQLite `/retry` issue a 17th
+  POST as a fresh operation or retry an older offer. Match the last
+  visible Turn's exact Run, including refusals and consumed hints.
+  Loopback now stops at 16 unknowns, one route, 15 authorizations
+  and no schedule. With an older identical prompt still open, the
+  refusal leaves its offer untouched. A later tool-free incomplete
+  answer can still be retried as a new operation.
+  `aw-store --features routing`: 22 integration and 29 unit checks
+  passed, including process loss before settlement and before branch
+  attachment. Harness admission 6/6, owner and recursive delegation
+  17/17, SQLite Actor and participant checks, 14 isolated native
+  retry scenarios, fmt, scoped strict Clippy, feature checks, full
+  CLI build, five codecs, browser and attachment recovery, Chrome
+  and PTY 16/16 passed. Three existing durable-only warnings.
+
 - [x] An interrupted write reported `retry_scheduled` without a due
   time. The Store then allowed explicit autonomous scheduling before
   inspection. Recovery also scheduled a child with no effects of its

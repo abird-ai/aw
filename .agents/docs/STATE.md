@@ -185,6 +185,12 @@ physical root even when the child's own Run has no uncertain effect.
 Acknowledging the parent cannot settle a recursive delegation on the
 child's synthetic root. Inspect and acknowledge each affected Session.
 
+If the attempt limit is reached or autonomous retries are disabled,
+recovery records `llm_unknown` without offering a retry or creating a
+`waiting_user` schedule. Inspection takes precedence. Scheduled autonomous
+retries offer no manual retry action. Interactive authorization rechecks
+the stored limit. Older hints and schedules are not migrated.
+
 Acknowledgement alone does not schedule a retry or remove the old
 `effects_unknown` hint. After scheduling, both hints can remain visible
 until admission. Read `DurableOperation::next_retry_at` for a scheduled

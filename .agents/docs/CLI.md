@@ -1277,11 +1277,18 @@ The working request keeps the live grant and Session settings. A
 classifier on that account needs an already granted model. A separately
 configured classifier account does not become the working account.
 
-When `/retry` finds a `retry_available` hint for a bound native SQLite
-operation, it requests a **new attempt** from the original head. It may
-incur another charge. Earlier unknown usage stays unknown. The Actor,
-account and its owner, payer, credential custody, executor and model
-must still match. A fresh grant or credential version is allowed.
+Native SQLite `/retry` checks the last visible Turn's own Run. It
+does not pick an older offer, even for identical prompt text. A denied,
+exhausted or consumed retry cannot fall through to a new submission.
+Without a recovery hint, a retryable prompt (for example, a tool-free
+incomplete answer) can still be submitted as a **new operation**.
+
+A `retry_available` hint can require inspection first. Reconcile any
+uncertain effects before retrying. An admitted retry creates a **new
+attempt** from the original head and may incur another charge. Earlier
+unknown usage stays unknown. The bound Actor, account and its owner,
+payer, credential custody, executor and model must still match. A fresh
+grant or credential version is allowed.
 
 A routed retry also requires the original destination. It uses the
 consumed decision and current Session settings, not a new classification.
