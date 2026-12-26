@@ -38,6 +38,8 @@
   generation preflight, not just when constructing the URL. Configured,
   replacement and cached candidates use the same native path checks,
   including when slash completion falls back to configured IDs.
+  Azure uses the deployment ID for policy, URL and body. The profile's
+  `token_field` changes the wire key only.
   Local memory-only JSONL print reports saved and Session policy
   failures, missing model and incompatible Agent selection before
   the Turn, even with a valid request override.

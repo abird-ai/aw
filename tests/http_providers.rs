@@ -947,6 +947,10 @@ async fn azure_uses_deployment_path_and_only_api_key_header() {
     for invalid in ["..", "a/b", "x?api-version=y", "%2F"] {
         assert!(profile.inference_endpoint(invalid).is_err());
     }
+    profile.token_field = config::TokenField::MaxCompletionTokens;
+    let deployment = profile.policy.models.entry("deploy-1".into()).or_default();
+    deployment.constraints.max_tokens = Some(128);
+    assert_eq!(profile.resolve_model("deploy-2").unwrap().max_tokens, None);
     let provider = HttpProvider::new_with_credential(
         profile,
         "fixture-only".to_owned().into(),
@@ -974,6 +978,9 @@ async fn azure_uses_deployment_path_and_only_api_key_header() {
     assert!(headers.contains("\r\napi-key: fixture-only"));
     assert!(!headers.contains("authorization:"));
     assert!(!body.to_string().contains("fixture-only"));
+    assert_eq!(body["model"], "deploy-1");
+    assert_eq!(body["max_completion_tokens"], 128);
+    assert!(body.get("max_tokens").is_none());
 }
 
 #[tokio::test]

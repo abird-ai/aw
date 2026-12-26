@@ -32,6 +32,9 @@ Testing requests a fresh catalog, not inference. Saving a profile is offline.
 
 - **Azure OpenAI** needs a resource origin and a deployment, not a public model
   ID. Use Azure setup or the command below. No automatic deployment discovery.
+  Set limits per deployment with `constraints.max_tokens`. For deployments
+  that expect `max_completion_tokens`, set `token_field = "max_completion_tokens"`
+  on the profile. SDK and CLI overrides still use `max_tokens`.
 - **ChatGPT subscriptions** use AW's existing full-build OAuth + Responses
   setup, not an API key preset. AW omits advisory `max_tokens` and
   `temperature` on that route, including saved model preferences.

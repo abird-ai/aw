@@ -172,8 +172,9 @@ Flash-Lite's saved rate is visible even when local controls are null.
 OpenRouter parameter checks include inherited settings and strict schemas.
 Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.
-Gemini and Azure check model paths in generation preflight. The full
-memory-only print path also checks inherited settings with no override.
+Gemini and Azure check model paths in generation preflight. Azure
+limits apply per deployment, independent of the Chat token field.
+Full CLI memory-only print checks inherited settings with no override.
 Saved profile and Session policy refusals use one JSONL error.
 An allowed model list is not a selection, even with only one entry.
 A valid request does not repair an invalid Session during startup.

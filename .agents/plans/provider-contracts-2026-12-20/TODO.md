@@ -1370,6 +1370,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] Azure loopback, both Chat token fields: `deploy-1` sent its
+  128 ceiling, 64 on request and 128 after reset. Both a 129 request
+  and `--model-require-snapshot` failed before a Turn. Uncapped
+  `deploy-2` accepted 129.
+  Full CLI `--state-memory-only --output-print --model-request`:
+  12 POSTs, four refusals, no GET. Three focused SDK tests passed.
+  `cargo test -p aw-cli --test http_providers` full 61/61, stateless
+  49/49. Fmt, strict HTTP Clippy and full build passed. Two existing
+  non-durable warnings. No production change.
+
 - [x] Exact-model `max_tokens` reset under an 8,192 ceiling:
   Messages sent its lower default of 4,096; Chat resolved 8,192,
   failed admission against 4,096 and sent 8,192 once the observation
