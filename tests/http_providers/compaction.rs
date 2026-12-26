@@ -657,9 +657,6 @@ async fn responses_require_consistent_call_evidence() {
 
 #[tokio::test]
 async fn in_band_checks_indexed_text_across_the_compaction_cut() -> Result<()> {
-    use aw::metering::Outcome as Dispatch;
-
-    let call = json!({"type":"function_call","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
     // The stream always says "aβc". Only the claimed owners change.
     for (middle, last, valid) in [
         (Some(0), 2, true),
@@ -676,54 +673,91 @@ async fn in_band_checks_indexed_text_across_the_compaction_cut() -> Result<()> {
                 json!({"type":"response.output_text.delta","output_index":index,"delta":delta});
             data.push_str(&format!("data: {event}\n\n"));
         }
-        let reply = output_events(
-            data,
-            json!({"status":"completed",
-            "output":[message("aβ"), compact_item(), message("c"), call],
-            "usage":{"input_tokens":7,"output_tokens":2}}),
-        );
-        let (base, mut requests) = script(vec![reply, answer("next")]).await;
-        let owner = Arc::new(Owner::default());
-        let (mut agent, _http, reports) = native(base, &owner, true);
-        install(
-            &mut agent,
-            Mode::InBand {
-                compact_threshold: 4096,
-            },
-        );
-        let source = agent.accepted_context_digest()?;
-        let turn = agent.prompt("source", pending(), |_| Ok(())).await?;
-        let report = reports.try_recv().unwrap();
-        let usage = &report.observation.usage.totals;
-        assert_eq!(
-            (usage.input_tokens, usage.output_tokens),
-            (Some(7), Some(2))
-        );
-        assert!(!serde_json::to_string(&(&report, &turn))
-            .unwrap()
-            .contains("opaque"));
+        check_in_band_text(data, valid).await?;
+    }
+    Ok(())
+}
 
-        if valid {
-            assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
-            assert_eq!(report.outcome, Dispatch::Terminal);
-            let (_, body) = requests[1].try_recv().unwrap();
-            assert_eq!(
-                body["input"],
-                json!([compact_item(), message("c"), call,
-                {"type":"function_call_output","call_id":"call","output":"from-tool"}])
-            );
-        } else {
-            assert_eq!(
-                (turn.outcome, turn.tool_records.len()),
-                (Outcome::Failed, 0)
-            );
-            assert_eq!(report.outcome, Dispatch::Unconfirmed);
-            assert_eq!(agent.accepted_context_digest()?, source);
-            assert!(switch_off(&mut agent).is_err());
-            let _ = agent.prompt("follow", pending(), |_| Ok(())).await;
-            assert!(requests[1].try_recv().is_err(), "replayed conflicting text");
-            assert!(reports.try_recv().is_err());
+#[tokio::test]
+async fn in_band_checks_completed_text_parts() -> Result<()> {
+    let delta = json!({"type":"response.output_text.delta","delta":"aβc"});
+    let text = |s: &str| {
+        json!({"type":"response.output_text.done","output_index":0,
+        "content_index":1,"text":s})
+    };
+    let part = |i, j, s: &str| {
+        json!({"type":"response.content_part.done","output_index":i,
+        "content_index":j,"part":{"type":"output_text","text":s}})
+    };
+    for (confirmations, valid) in [
+        (vec![text("β"), part(0, 1, "β"), part(2, 0, "c")], true),
+        (vec![text("a")], false),
+        (vec![part(2, 0, "βc")], false),
+        (vec![part(2, 1, "c")], false),
+        (vec![text(""), part(0, 1, "β")], false),
+    ] {
+        let mut data = format!("data: {delta}\n\n");
+        for event in confirmations {
+            data.push_str(&format!("data: {event}\n\n"));
         }
+        check_in_band_text(data, valid).await?;
+    }
+    Ok(())
+}
+
+async fn check_in_band_text(data: String, valid: bool) -> Result<()> {
+    use aw::metering::Outcome as Dispatch;
+
+    let call = json!({"type":"function_call","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
+    let first = json!({"type":"message","role":"assistant","content":[
+        {"type":"output_text","text":"a"},{"type":"output_text","text":"β"}]});
+    let reply = output_events(
+        data,
+        json!({"status":"completed",
+        "output":[first, compact_item(), message("c"), call],
+        "usage":{"input_tokens":7,"output_tokens":2}}),
+    );
+    let (base, mut requests) = script(vec![reply, answer("next")]).await;
+    let owner = Arc::new(Owner::default());
+    let (mut agent, _http, reports) = native(base, &owner, true);
+    install(
+        &mut agent,
+        Mode::InBand {
+            compact_threshold: 4096,
+        },
+    );
+    let source = agent.accepted_context_digest()?;
+    let turn = agent.prompt("source", pending(), |_| Ok(())).await?;
+    let report = reports.try_recv().unwrap();
+    let usage = &report.observation.usage.totals;
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(7), Some(2))
+    );
+    assert!(!serde_json::to_string(&(&report, &turn))
+        .unwrap()
+        .contains("opaque"));
+
+    if valid {
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(report.outcome, Dispatch::Terminal);
+        let (_, body) = requests[1].try_recv().unwrap();
+        assert_eq!(
+            body["input"],
+            json!([compact_item(), message("c"), call,
+            {"type":"function_call_output","call_id":"call","output":"from-tool"}])
+        );
+    } else {
+        assert_eq!(
+            (turn.outcome, turn.tool_records.len()),
+            (Outcome::Failed, 0)
+        );
+        assert_eq!(report.outcome, Dispatch::Unconfirmed);
+        assert_eq!(agent.accepted_context_digest()?, source);
+        assert!(switch_off(&mut agent).is_err());
+        let _ = agent.prompt("follow", pending(), |_| Ok(())).await;
+        assert!(requests[1].try_recv().is_err(), "replayed conflicting text");
+        assert!(reports.try_recv().is_err());
     }
     Ok(())
 }

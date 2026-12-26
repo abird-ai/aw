@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, ops::Range};
 
 pub(super) const MAX_WINDOW: usize = MAX_CONTEXT_BYTES * 2;
+// Even empty confirmed parts must all fit in the terminal SSE event.
+const MAX_TEXT_PARTS: usize =
+    crate::provider::framing::MAX_FRAME_BYTES / r#"{"type":"output_text","text":""}"#.len();
 
 pub(super) fn bound(items: &(impl Serialize + ?Sized)) -> Result<()> {
     json_size_within(items, MAX_WINDOW)
@@ -37,9 +40,32 @@ pub(in crate::provider) struct Capture {
     done: BTreeMap<usize, [u8; 32]>,
     // A message is contiguous, so its first and last indexed bytes suffice.
     spans: BTreeMap<usize, Range<usize>>,
+    parts: BTreeMap<(usize, usize), [u8; 32]>,
+    invalid_parts: bool,
 }
 
 impl Capture {
+    fn confirm_text(&mut self, event: &Value, text: &Value) -> Result<()> {
+        let part = &event["content_index"];
+        if self.invalid_parts || event["output_index"].is_null() || part.is_null() || text.is_null()
+        {
+            return Ok(());
+        }
+        // Defer conflicts to response.completed so we still observe usage.
+        let (Some(item), Some(part)) = (
+            output_index(event),
+            part.as_u64().filter(|&i| i < MAX_TEXT_PARTS as u64),
+        ) else {
+            self.invalid_parts = true;
+            return Ok(());
+        };
+        let digest = fingerprint(text)?;
+        let previous = self.parts.insert((item, part as usize), digest);
+        self.invalid_parts =
+            self.parts.len() > MAX_TEXT_PARTS || previous.is_some_and(|old| old != digest);
+        Ok(())
+    }
+
     pub(in crate::provider) fn event(&mut self, kind: &str, event: &Value) -> Result<()> {
         match kind {
             "response.output_text.delta" => {
@@ -60,6 +86,10 @@ impl Capture {
                     self.text.push_str(delta);
                 }
             }
+            "response.output_text.done" => self.confirm_text(event, &event["text"])?,
+            "response.content_part.done" if event["part"]["type"] == "output_text" => {
+                self.confirm_text(event, &event["part"]["text"])?;
+            }
             "response.output_item.done" => {
                 let index =
                     output_index(event).ok_or(Error::Protocol("invalid Responses output index"))?;
@@ -77,6 +107,21 @@ impl Capture {
                     if items.get(index).map(fingerprint).transpose()?.as_ref() != Some(digest) {
                         return Err(Error::Protocol(
                             "Responses terminal items conflict with the stream",
+                        ));
+                    }
+                }
+                if self.invalid_parts {
+                    return Err(Error::Protocol("invalid Responses text confirmation"));
+                }
+                for (&(index, part), digest) in &self.parts {
+                    let text = items
+                        .get(index)
+                        .filter(|item| item["type"] == "message")
+                        .and_then(|item| item["content"].get(part))
+                        .map(|part| &part["text"]);
+                    if text.map(fingerprint).transpose()?.as_ref() != Some(digest) {
+                        return Err(Error::Protocol(
+                            "Responses terminal text conflicts with the stream",
                         ));
                     }
                 }

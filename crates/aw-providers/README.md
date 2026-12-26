@@ -525,6 +525,9 @@ releases it; no carryover to another method or Session.
   For private replay, each indexed text delta must fit its terminal
   assistant message. Matching the combined text is not enough across
   a cut. Unindexed text still counts toward the combined answer.
+  Optional `response.output_text.done` and `response.content_part.done`
+  events with both indices and non-null output text must agree with
+  the exact terminal part and each other. They do not supply deltas.
 - Standalone: after a committed Turn and separate paid intent, POST
   `/responses/compact` at the **same** destination. Send the current
   input array and instructions, not a new prompt or executable tools.

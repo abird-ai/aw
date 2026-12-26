@@ -1548,6 +1548,24 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] On `dbc0b2bf`, matching deltas and completed items still
+  released Echo despite a contradictory `output_text.done` part.
+  Isolated in-band CLI: 22 conflicts in 35 cases sent the synthetic
+  read result on a second POST, including both completion kinds,
+  invalid slots and a contradiction followed by a match. Check
+  supplied text at its original output and part indices, keeping
+  one fingerprint per confirmed part. No text reconstruction or
+  new ordinary Responses requirements.
+  Rechecked `aw --state-backend jsonl --output-print --output-format
+  jsonl --tools-mode read-only --tools-allow read`: 35/35. All 22
+  conflicts stopped after one POST. Matching, repeated and omitted
+  confirmations passed. Echo conflicts kept 7/2 unconfirmed and the
+  original accepted context. `cargo test -p aw-cli --test http_providers`
+  60/60, stateless 49/49, provider media library 165/165, tool loop
+  16/16, retry 6/6, fmt, strict scoped Clippy, feature checks, CLI
+  build, five codecs, attachment and structured recovery, both Chrome
+  workflows and PTY 16/16 passed. Two existing non-durable warnings.
+
 - [x] Standalone `CompactJournal::check` succeeded but changed
   branches. AW refused before dispatch: no compact POST, meter event,
   receipt or settlement. Restoring the branch did not allow a second
