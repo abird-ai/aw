@@ -71,19 +71,20 @@ impl MountLayout<'_> {
             self.check_spec(index, &spec)?;
             let mut pin = || -> Result<_, MountError> {
                 let unavailable = |error: io::Error| {
-                    let kind = if error.kind() == io::ErrorKind::NotADirectory {
-                        MountErrorKind::NotDirectory
+                    let path = spec.source.display();
+                    if error.kind() == io::ErrorKind::NotADirectory {
+                        MountError::classified(
+                            MountErrorKind::NotDirectory,
+                            index,
+                            format!("mount source {path} is not a directory"),
+                        )
                     } else {
-                        MountErrorKind::Unavailable
-                    };
-                    MountError::classified(
-                        kind,
-                        index,
-                        format!(
-                            "source {} cannot be prepared: {error}",
-                            spec.source.display()
-                        ),
-                    )
+                        MountError::classified(
+                            MountErrorKind::Unavailable,
+                            index,
+                            format!("mount source {path} cannot be prepared: {error}"),
+                        )
+                    }
                 };
                 let source = spec.source.canonicalize().map_err(unavailable)?;
                 let file = open_no_symlinks(&source, libc::O_RDONLY | libc::O_DIRECTORY)

@@ -188,11 +188,10 @@ impl<'a> MountLayout<'a> {
 
     pub(crate) fn check_set<'s>(
         &self,
-        mounts: impl Iterator<Item = (usize, &'s SandboxMountSpec)>,
+        mounts: impl Iterator<Item = (usize, &'s SandboxMountSpec)> + Clone,
     ) -> Result<(), MountError> {
         let mut targets = BTreeMap::new();
-        let mut env = BTreeMap::new();
-        for (i, spec) in mounts {
+        for (i, spec) in mounts.clone() {
             let target = spec.target.as_path();
             if let Some(j) = targets.insert(target, i) {
                 return Err(MountError {
@@ -214,6 +213,30 @@ impl<'a> MountLayout<'a> {
                     ),
                 ));
             }
+        }
+        // Path ordering groups every subtree immediately after its root.
+        let mut previous: Option<(&Path, usize)> = None;
+        for (path, i) in targets {
+            if let Some((parent, j)) = previous {
+                if path.starts_with(parent) {
+                    return Err(MountError {
+                        second: Some(i),
+                        ..MountError::new(
+                            j,
+                            format!(
+                                "mount targets must not nest: {} and {}",
+                                parent.display(),
+                                path.display()
+                            ),
+                        )
+                    });
+                }
+            }
+            previous = Some((path, i));
+        }
+        // Report a layout error before a conflicting variable derived from it.
+        let mut env = BTreeMap::new();
+        for (i, spec) in mounts {
             for (name, value) in &spec.env {
                 if self.reserved_env.contains(&name.as_str()) {
                     return Err(MountError::new(
@@ -241,26 +264,6 @@ impl<'a> MountLayout<'a> {
                     }
                 }
             }
-        }
-        // Path ordering groups every subtree immediately after its root.
-        let mut previous: Option<(&Path, usize)> = None;
-        for (path, i) in targets {
-            if let Some((parent, j)) = previous {
-                if path.starts_with(parent) {
-                    return Err(MountError {
-                        second: Some(i),
-                        ..MountError::new(
-                            j,
-                            format!(
-                                "mount targets must not nest: {} and {}",
-                                parent.display(),
-                                path.display()
-                            ),
-                        )
-                    });
-                }
-            }
-            previous = Some((path, i));
         }
         Ok(())
     }
@@ -326,7 +329,11 @@ mod tests {
             ..layout
         };
         a.env = [("CACHE".into(), "different".into())].into();
+        let error = layout.validate(&[b.clone(), a.clone()]).unwrap_err();
+        assert!(error.to_string().contains("CACHE"));
+        a.target = "/data/b/child".into();
         let error = layout.validate(&[b, a]).unwrap_err();
+        assert!(error.to_string().contains("must not nest"));
         assert_eq!(error.indices().collect::<Vec<_>>(), [0, 1]);
     }
 }
