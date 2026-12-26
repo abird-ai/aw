@@ -1620,9 +1620,11 @@ let restored = session.with_session_policy(None)?;
   Scope and Session bindings are not serialized with the Profile.
 - `Cache::view` and `detail` are offline. `refresh` is explicit. The
   returned `ModelView` keeps the observation, projected capabilities, source
-  layers and local contract distinct. A corrected tool claim is never a
-  ToolPolicy grant. Use `profile.selected_compaction()` for the currently
-  selected model's defaults before installing a live menu.
+  layers and local contract distinct. `detail` resolves only the requested
+  ID after merging sources. The profile and stored observations still
+  require validation. A corrected tool claim is never a ToolPolicy grant.
+  Use `profile.selected_compaction()` for the selected model's defaults
+  before installing a live menu.
 
 ### Override one request
 

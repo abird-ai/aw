@@ -107,7 +107,9 @@ model's tool settings stays pending, never pruned or resent.
 Per-request overrides (including thinking budgets) require memory-only
 Turns. Cache::admit_request and full CLI --model-require-snapshot select
 fresh evidence for one request; dispatch never opens the cache.
-Conflicting refreshes preserve prior data.
+Conflicting refreshes preserve prior data. Cache::detail and
+`aw model show` resolve just the requested ID. Check a valid Gemini
+2.5 budget alongside incompatible bundled 3.x references.
 OpenRouter parameter checks include inherited settings and strict schemas.
 Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.

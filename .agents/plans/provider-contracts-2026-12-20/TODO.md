@@ -506,6 +506,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Typed contracts and discovery
 
+- [x] With an empty cache, a valid Gemini 2.5 Pro budget of 128 failed
+  `Cache::detail` and `aw model show` because unrelated bundled 3.x
+  models reject budgets. Resolve only the requested ID after merging
+  sources. The 3.x selection still fails and a missing ID stays absent.
+  List, refresh and whole-profile validation are unchanged.
+- [x] An exact-model personal image correction changes Ollama's local
+  view but cannot defeat a connection or selected snapshot exclusion.
+  With no reported exclusion, the PNG survives an actual tool round.
+  Provider media 142/142, HTTP 38/38, fmt, scoped strict Clippy,
+  feature cuts, full CLI and five codecs passed.
+
 - [x] Reproduced two bad refreshes on `2282b631`: conflicting rows and
   a malformed output limit both published 1,024 tokens. Rebuilt full
   CLI + isolated `test_responses_input.py`: identical rows accepted,

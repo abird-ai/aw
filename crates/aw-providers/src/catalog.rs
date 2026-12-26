@@ -840,6 +840,7 @@ impl View {
         snapshot: Option<CatalogSnapshot>,
         prices: &BTreeMap<String, Pricing>,
         now: u64,
+        only: Option<&str>,
     ) -> Result<Self> {
         let mut models = BTreeMap::<String, ModelInfo>::new();
         let observations = profile.discovery_mode() != DiscoveryMode::Manual;
@@ -863,6 +864,8 @@ impl View {
         }
         let models = models
             .into_values()
+            // A valid setting for one model may not apply to its catalog siblings.
+            .filter(|info| only.is_none_or(|id| info.id == id))
             .map(|info| {
                 let price = prices.get(&info.id).cloned();
                 ModelView::new(profile, info, price)
@@ -983,10 +986,14 @@ impl Cache {
         }))
     }
 
-    pub fn view(&self, profile: &Profile) -> Result<View> {
+    fn project(&self, profile: &Profile, only: Option<&str>) -> Result<View> {
         let snapshot = self.load(profile)?;
         let prices = self.effective_prices(profile)?;
-        View::merge(profile, snapshot, &prices, now()?)
+        View::merge(profile, snapshot, &prices, now()?, only)
+    }
+
+    pub fn view(&self, profile: &Profile) -> Result<View> {
+        self.project(profile, None)
     }
     /// Offline only. Freshness pertains to this observation, not a bundled
     /// reference, a local override or some other model in the same listing.
@@ -995,21 +1002,17 @@ impl Cache {
         if !profile.model_allowed(id) {
             return Ok(None);
         }
-        let view = self.view(profile)?;
-        Ok(view
-            .models
-            .into_iter()
-            .find(|m| m.info.id == id)
-            .map(|model| {
-                let fetched_at = view
-                    .fetched_at
-                    .filter(|_| model.info.origin == ModelOrigin::ProviderDiscovery);
-                ModelDetail {
-                    model,
-                    fetched_at,
-                    fresh: fetched_at.map(|_| view.fresh),
-                }
-            }))
+        let view = self.project(profile, Some(id))?;
+        Ok(view.models.into_iter().next().map(|model| {
+            let fetched_at = view
+                .fetched_at
+                .filter(|_| model.info.origin == ModelOrigin::ProviderDiscovery);
+            ModelDetail {
+                model,
+                fetched_at,
+                fresh: fetched_at.map(|_| view.fresh),
+            }
+        }))
     }
 
     async fn refresh_snapshot(&self, profile: &Profile) -> Result<CatalogSnapshot> {
@@ -1025,6 +1028,7 @@ impl Cache {
             Some(saved),
             &self.effective_prices(profile)?,
             now()?,
+            None,
         )
     }
     /// Explicit connection check: no stale, configured or bundled substitutes.
@@ -1170,6 +1174,33 @@ mod tests {
         assert!(cache.load(&other).unwrap().is_none());
         std::env::remove_var(ENV);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn detail_does_not_resolve_unrelated_bundled_models() -> Result<()> {
+        use crate::config::GenerationOptions;
+
+        let cache =
+            Cache::at(std::env::temp_dir().join(format!("aw-detail-{}", std::process::id())));
+        let mut profile = crate::config::builtins().remove("gemini").unwrap();
+        profile.api_key_env = None;
+        let pro = "gemini-2.5-pro";
+        profile.model = Some(pro.into());
+        profile.options = Some(GenerationOptions::Gemini {
+            thinking_budget: 128,
+        });
+
+        let contract = profile.validate_generation(pro, &[], &[])?;
+        let detail = cache.detail(&profile, pro)?.expect("configured Pro");
+        assert_eq!(detail.model.info.id, pro);
+        assert_eq!(detail.model.local, contract);
+        assert_eq!((detail.fetched_at, detail.fresh), (None, None));
+
+        let sibling = "gemini-3.8-flash";
+        assert!(profile.validate_generation(sibling, &[], &[]).is_err());
+        assert!(cache.detail(&profile, sibling).is_err());
+        assert!(cache.detail(&profile, "gemini-missing")?.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1400,7 +1431,7 @@ mod tests {
     #[test]
     fn bundled_reference_is_descriptive_not_auto_selected_or_cross_host_available() {
         let mut p = crate::config::builtins().remove("anthropic").unwrap();
-        let catalog = View::merge(&p, None, &BTreeMap::new(), 1).unwrap();
+        let catalog = View::merge(&p, None, &BTreeMap::new(), 1, None).unwrap();
         assert!(catalog
             .models
             .iter()
@@ -1412,7 +1443,7 @@ mod tests {
         assert_eq!(p.model, None, "reference catalog must not select a model");
         p.base_url = "https://custom-provider.example/v1".into();
         assert!(
-            View::merge(&p, None, &BTreeMap::new(), 1)
+            View::merge(&p, None, &BTreeMap::new(), 1, None)
                 .unwrap()
                 .models
                 .is_empty(),
@@ -1420,7 +1451,7 @@ mod tests {
         );
         let mut local = crate::config::builtins().remove("ollama").unwrap();
         local.model = Some("my-model".into());
-        let catalog = View::merge(&local, None, &BTreeMap::new(), 1).unwrap();
+        let catalog = View::merge(&local, None, &BTreeMap::new(), 1, None).unwrap();
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0].info.origin, ModelOrigin::Configured);
         assert_eq!(catalog.models[0].pricing, None);

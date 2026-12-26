@@ -295,9 +295,10 @@ user's settings elsewhere.
   aliases are not immutable inference pins.
 - `aw model refresh` stores observations, not local constraints.
   `aw model show` separates source metadata, the local request contract,
-  projected limits and the effective token rate. An observation never
-  changes a running Agent. OpenRouter's two fixed roots/API pairs can
-  report modalities, parameters, reasoning defaults and efforts. Only
+  projected limits and the effective token rate. Inspecting one ID does
+  not resolve settings for unrelated entries or change a running Agent.
+  OpenRouter's two fixed roots/API pairs can report modalities,
+  parameters, reasoning defaults and efforts. Only
   `aw model endpoints AUTHOR/MODEL --provider-profile openrouter` requests
   serving variants. One public read, no key, probing or route selection.
 - On refresh, identical observations for an ID collapse across pages.

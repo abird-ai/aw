@@ -1654,6 +1654,11 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
     ]).await;
     let mut profile = config::Profile::for_endpoint(config::ProviderKind::Ollama, base);
     profile.think = Some(true);
+    config::parse(
+        "model_policy.user.providers.work.models.fixture.capabilities.image_input = true",
+        None,
+    )?
+    .bind_model_policy("work", &mut profile);
     let dir = test_support::temp_dir("vision");
     let cache = Cache::at(&dir);
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
@@ -1668,10 +1673,24 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
         )],
         ..Default::default()
     };
+    // A personal correction changes the projection, not either hard refusal.
+    let detail = cache.detail(&profile, "fixture")?.unwrap();
+    assert_eq!((detail.fetched_at, detail.fresh), (Some(now), Some(true)));
+    let view = detail.model;
+    assert_eq!(view.local.capabilities.image_input, Some(true));
+    assert_eq!(view.projected.image_input, Some(true));
+    let mut denied = profile.clone();
+    denied.capabilities.image_input = Some(false);
+    assert!(matches!(
+        denied.validate_model_options("fixture", &options),
+        Err(aw::Error::Unavailable(_))
+    ));
     let blocked = cache.admit_request(&profile, "fixture", Default::default())?;
-    assert!(profile
-        .validate_model_options("fixture", &options.clone().with_generation(blocked))
-        .is_err());
+    assert_eq!(blocked.contract().capabilities.image_input, Some(false));
+    assert!(matches!(
+        profile.validate_model_options("fixture", &options.clone().with_generation(blocked)),
+        Err(aw::Error::Unavailable(_))
+    ));
 
     model.facets.input_modalities = None;
     let mut card = ReportedTariff::default();
