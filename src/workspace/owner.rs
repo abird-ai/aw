@@ -1088,13 +1088,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 s.status = "Explicit context checkpoint saved; no model call".into();
             });
         }
-        Command::Model(model) => {
-            aw::config::validate_model(&model)?;
-            if let Some(a) = &mut host.agent {
-                a.set_model(&model)?;
-            }
-            host.record_model_selection(model);
-        }
+        Command::Model(model) => host.select_runtime_model(&model)?,
         Command::Think(effort) => {
             host.set_reasoning_effort(effort)?;
             view.change(|s| {
@@ -1229,6 +1223,53 @@ mod branch_reader_tests {
             cancel: Arc::new(Mutex::new(None)),
             branch_reader: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn model_setters_check_the_candidate_before_changing_the_selection() {
+        let root = crate::test_support::temp_dir("memory-model-setters");
+        let mut host = host(&root, SessionStoreBackendArg::Sqlite);
+        host.state_dir = None;
+        let flash = "gemini-2.5-flash";
+        let lite = "gemini-2.5-flash-lite";
+        let pro = "gemini-2.5-pro";
+        let mut profile = config::Profile::for_endpoint(
+            config::ProviderKind::Gemini,
+            "http://127.0.0.1:1/v1beta",
+        );
+        profile.model = Some(flash.into());
+        profile.models = vec![lite.into(), pro.into()];
+        profile.policy.exclude.push(pro.into());
+        profile.options = Some(config::GenerationOptions::Gemini {
+            thinking_budget: 128,
+        });
+        host.settings.profile_name = "fixture".into();
+        host.settings.profile = profile;
+        host.initial_compaction = Some("recent".into());
+        let view = projection(&host);
+
+        assert!(matches!(
+            aw::headless::Driver::set_model(&mut host, lite),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            execute(&mut host, &view, Command::Model(pro.into())),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            execute(&mut host, &view, Command::Model(lite.into())),
+            Err(Error::Config(_))
+        ));
+        assert_eq!(host.settings.profile.model.as_deref(), Some(flash));
+        assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
+        assert!(host.agent.is_none());
+
+        host.settings.profile.policy.exclude.clear();
+        execute(&mut host, &view, Command::Model(pro.into())).unwrap();
+        assert_eq!(host.settings.profile.model.as_deref(), Some(pro));
+        assert!(host.initial_compaction.is_none());
+        assert!(host.agent.is_none());
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[cfg(unix)]

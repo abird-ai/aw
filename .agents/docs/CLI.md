@@ -854,7 +854,10 @@ In the local Agent:
   Use either settings shorthand or a complete policy, not a mixture.
   `/model-policy default` clears the override and restores inherited values.
   `/think` edits the current model's Session preference. Use `/model` to
-  explicitly select a different model.
+  explicitly select a different model. Local and Workspace `/model`
+  check the exact ID against policy and model-specific settings before
+  switching. Memory-only RPC `set_model` also requires the ID to be
+  listed by the selected profile. Listing alone does not authorize use.
 - Changes do not spend, rewrite the profile or edit a frozen harness.
   A local runtime rebuild keeps public history, not private continuation
   items. Overrides end with this Session. No remote RPC policy editor.

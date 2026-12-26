@@ -740,6 +740,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] Full memory RPC and Workspace accepted Flash-Lite with a
+  128-token thinking budget. Workspace also accepted an excluded Pro.
+  Resolve the candidate before changing the Agent, model or pending
+  compaction. RPC still requires an allowlisted ID. Verified full and
+  minimal RPC without Turns, Workspace owner 7/7, headless 10/10,
+  fmt, strict CLI Clippy, all CLI cuts, five codecs and PTY 16/16.
+
 - [x] Exact-model wire coverage: moving a DeepSeek listener drops the
   connection's 32-token rule, applies the bound Chat ceiling 128 and
   retains `max_completion_tokens`, disabled thinking and no usage option.

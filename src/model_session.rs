@@ -53,6 +53,16 @@ impl Host {
     }
 
     #[cfg(feature = "durable")]
+    pub(super) fn select_runtime_model(&mut self, model: &str) -> Result<()> {
+        self.settings.profile.resolve_model(model)?;
+        if let Some(agent) = &mut self.agent {
+            agent.set_model(model)?;
+        }
+        self.record_model_selection(model.into());
+        Ok(())
+    }
+
+    #[cfg(feature = "durable")]
     pub(super) fn record_model_selection(&mut self, model: String) {
         let previous = self.settings.profile.model.replace(model);
         self.clear_stale_compaction(previous.as_deref());

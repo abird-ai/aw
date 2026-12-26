@@ -9384,6 +9384,7 @@ impl aw::headless::Driver for Host {
                 "new RPC model is not in the selected profile allowlist",
             ));
         }
+        self.settings.profile.resolve_model(model)?;
         self.ensure(false, "RPC model selection")?;
         self.agent
             .as_mut()
@@ -9900,14 +9901,7 @@ fn interactive(
                 continue;
             }
             Input::Model(Some(model)) => {
-                let res = host.settings.profile.resolve_model(model).and_then(|_| {
-                    if let Some(a) = &mut host.agent {
-                        a.set_model(model)?;
-                    }
-                    host.record_model_selection(model.into());
-                    Ok(())
-                });
-                if let Err(e) = res {
+                if let Err(e) = host.select_runtime_model(model) {
                     feedback.line(format_args!("aw: {e}"));
                     if !palette_command {
                         draft = line.clone();

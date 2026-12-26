@@ -54,7 +54,9 @@
   Missing metadata remains unknown.
   A same-API URL change retains unmanaged generation defaults and resets,
   not endpoint trust, model-specific settings or credentials. Bound
-  exact-model rules still follow the selected API kind.
+  exact-model rules still follow the selected API kind. Workspace
+  and memory-only RPC validate the candidate before switching models.
+  RPC also checks the selected profile's allowlist.
   Validate executable SDK profiles before replacing OAuth or persisted
   server accounts. Server authorization remains first; secrets stay lazy.
   OAuth Responses omits advisory token and temperature preferences after
