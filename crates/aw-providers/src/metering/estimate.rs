@@ -124,6 +124,13 @@ fn signed_delta<S: serde::Serializer>(n: &i128, serializer: S) -> Result<S::Ok, 
     serializer.collect_str(n)
 }
 
+#[derive(Default)]
+struct Reasoning {
+    observed: bool,
+    // Gemini adds reported thoughts to candidates. Chat splits inclusive output.
+    additive: bool,
+}
+
 impl Attempt {
     pub fn estimate(&self) -> Estimate {
         let obs = &self.observation;
@@ -135,7 +142,10 @@ impl Attempt {
                 self.quote.as_ref(),
                 &obs.usage,
                 self.started_at,
-                obs.saw_chat_reasoning,
+                Reasoning {
+                    observed: obs.saw_reasoning,
+                    additive: self.protocol == crate::config::Protocol::Gemini,
+                },
             )
         };
         for (condition, gap) in [
@@ -198,7 +208,11 @@ fn rates_agree(
 
 impl ReportedTariff {
     pub fn estimate(&self, usage: &Breakdown, at: Option<u64>) -> Estimate {
-        price_units(self.rates(at, usage.totals.input_tokens), usage, false)
+        price_units(
+            self.rates(at, usage.totals.input_tokens),
+            usage,
+            Reasoning::default(),
+        )
     }
 
     fn rates(
@@ -252,20 +266,20 @@ impl ReportedTariff {
 
 /// Evaluate at the request instant, never at settlement time.
 pub fn estimate(quote: Option<&Quote>, usage: &Breakdown, at: Option<u64>) -> Estimate {
-    estimate_observed(quote, usage, at, false)
+    estimate_observed(quote, usage, at, Reasoning::default())
 }
 
 fn estimate_observed(
     quote: Option<&Quote>,
     usage: &Breakdown,
     at: Option<u64>,
-    saw_chat_reasoning: bool,
+    reasoning: Reasoning,
 ) -> Estimate {
     let Some(quote) = quote else {
-        return price_units(Err(Gap::NoQuote), usage, saw_chat_reasoning);
+        return price_units(Err(Gap::NoQuote), usage, reasoning);
     };
     let rates = quote.tariff.rates(at, usage.totals.input_tokens);
-    let mut result = price_units(rates, usage, saw_chat_reasoning);
+    let mut result = price_units(rates, usage, reasoning);
     if quote.observed_at.is_some() && at.and_then(|t| quote.fresh_at(t)) != Some(true) {
         result.gaps.insert(Gap::StaleQuote);
     }
@@ -275,14 +289,14 @@ fn estimate_observed(
 fn price_units(
     rates: Result<BTreeMap<RateUnit, ReportedRate>, Gap>,
     usage: &Breakdown,
-    saw_chat_reasoning: bool,
+    reasoning: Reasoning,
 ) -> Estimate {
     let mut result = Estimate::default();
     let rates = rates.unwrap_or_else(|gap| {
         result.gaps.insert(gap);
         BTreeMap::new()
     });
-    let units = usage.disjoint(&rates, &mut result.gaps, saw_chat_reasoning);
+    let units = usage.disjoint(&rates, &mut result.gaps, reasoning);
     let mut subtotal: Option<u64> = None;
     for (unit, quantity) in units {
         if quantity == 0 && !rates.contains_key(&unit) {
@@ -375,7 +389,7 @@ impl Breakdown {
         &self,
         rates: &BTreeMap<RateUnit, ReportedRate>,
         gaps: &mut BTreeSet<Gap>,
-        saw_chat_reasoning: bool,
+        reasoning: Reasoning,
     ) -> BTreeMap<RateUnit, u64> {
         let mut units = BTreeMap::new();
         if rates.contains_key(&Request) {
@@ -460,10 +474,15 @@ impl Breakdown {
                 || (unit == AudioInputToken && (self.sent_audio || cached_audio))
                 || (unit == VideoInputToken && self.sent_video)
                 || (unit == CacheReadToken && cached)
-                || (unit == ReasoningToken && saw_chat_reasoning && total.is_some_and(|n| n > 0))
+                || (unit == ReasoningToken
+                    && reasoning.observed
+                    && (reasoning.additive || total.is_some_and(|n| n > 0)))
             {
-                // Without the subset even a plain card can't price the remainder.
-                *total = None;
+                // A missing subset hides the remainder. Missing additive thoughts
+                // leave the independent candidate count intact.
+                if unit != ReasoningToken || !reasoning.additive {
+                    *total = None;
+                }
                 gaps.insert(Gap::MissingDetail(unit));
             }
         };

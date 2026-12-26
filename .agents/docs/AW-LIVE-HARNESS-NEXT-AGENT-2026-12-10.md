@@ -247,8 +247,9 @@ check bounds without assuming omitted counts are zero. Reconcile known
 modalities at publication; unknown labels cannot be matched across frames.
 Keep tool prompt work out of ordinary tokens and compare candidate details
 without thoughts.
-A nonempty Chat reasoning delta can require a numeric split for
-Attempt::estimate(). Requested effort alone cannot establish usage.
+Chat reasoning can leave the output split unknown. Gemini thought
+text without a count leaves candidate tokens priced but no total.
+Effort or a signature alone is not usage. Never infer a thought count.
 A count for one cache lifetime is not the total writes. Keep independent
 prices. Messages adds reads and writes to ordinary input. If a lifetime
 shows writes but the aggregate is missing, leave inclusive input unknown.

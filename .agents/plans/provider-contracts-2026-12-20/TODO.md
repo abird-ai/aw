@@ -697,6 +697,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Gemini on `0e570a2d`: with nonempty thought text, 7 prompt
+  tokens and 2 candidate tokens but no thought count, a plain card
+  gave a false 9 µUSD total. A reasoning rate left only 7 µUSD priced;
+  a reported total of 12 discarded all lines. Keep the independent
+  9 µUSD subtotal and report `MissingDetail(ReasoningToken)` in each
+  case. A total of 8 is inconsistent. Neither zero candidate tokens
+  nor a matching total supplies a thought count. Trailers reporting
+  0 or 3 thoughts give 9 or 12 µUSD on the three-rate card. A signature
+  and empty thought text alone leave the plain estimate complete.
+  Keep the presence flag out of serialized reports and raw usage.
+  `cargo test -p aw-providers --features prompt-media --lib` 162/162;
+  `cargo test -p aw-cli --test http_providers` 55/55, stateless 45/45,
+  tool loop 16/16 and provider retry 6/6. Fmt, scoped strict Clippy,
+  feature checks, full CLI, five schema codecs (including Gemini 7/2),
+  attachment and structured recovery, both Chrome workflows and PTY
+  16/16 passed. Two existing minimal warnings.
+
 - [x] On `eab24657`, Messages reported one cache read and `u64::MAX`
   writes without ordinary input. Correcting the writes to zero with
   2 ordinary input and 1 output gave a false 4 µUSD estimate. Check

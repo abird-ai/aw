@@ -1783,6 +1783,9 @@ for attempt in reports.try_iter() {
   and output may still be priced; they are not a total.
   Use `attempt.estimate()` rather than pricing raw counters alone: a
   nonempty Chat reasoning delta can leave the output split unknown.
+  Gemini counts candidates separately. With observed thought text
+  but no thought count, the attempt keeps those reported tokens and
+  their price without treating the subtotal as complete.
   No reasoning text or presence flag is serialized.
 - A host with independent evidence can call
   `attempt.record_charge(original_id, charge)?` on the retained report.

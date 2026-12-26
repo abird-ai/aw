@@ -340,6 +340,82 @@ fn micro_quote(model: &str, units: &[aw::catalog::RateUnit]) -> aw::metering::Qu
 }
 
 #[tokio::test]
+async fn gemini_thoughts_without_a_count_leave_candidate_tokens_priced() -> aw::Result<()> {
+    use aw::{catalog::RateUnit::*, metering::Gap};
+    use serde_json::json;
+
+    async fn receive(
+        text: &str,
+        candidates: u64,
+        thoughts: Option<u64>,
+        total: Option<u64>,
+    ) -> aw::Result<aw::metering::Attempt> {
+        let event = json!({"candidates":[{"content":{"parts":[
+            {"thought":true,"text":text}, {"text":"ok","thoughtSignature":"fixture"}
+        ]},"finishReason":"STOP"}]});
+        let mut usage = json!({"promptTokenCount":7,"candidatesTokenCount":candidates});
+        if let Some(n) = thoughts {
+            usage["thoughtsTokenCount"] = json!(n);
+        }
+        if let Some(n) = total {
+            usage["totalTokenCount"] = json!(n);
+        }
+        let trailer = json!({"usageMetadata":usage});
+        let body = format!("data: {event}\n\ndata: {trailer}\n\n");
+        let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
+        let (mut agent, rx) = metered_echo_agent(config::ProviderKind::Gemini, base)?;
+        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(turn.answer, "ok");
+        request.await.unwrap();
+
+        let report = rx.try_recv().unwrap();
+        assert_eq!(report.observation.usage.reasoning, thoughts);
+        assert_eq!(report.observation.usage.totals, turn.meta.unwrap().usage);
+        assert_eq!(
+            report.observation.usage.totals.output_tokens,
+            Some(candidates + thoughts.unwrap_or(0))
+        );
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(!encoded.contains("synthetic-thought") && !encoded.contains("saw_reasoning"));
+        Ok(report)
+    }
+
+    let private = "synthetic-thought";
+    let plain = micro_quote("writer", &[InputToken, OutputToken]);
+    let rated = micro_quote("writer", &[InputToken, OutputToken, ReasoningToken]);
+    for (candidates, total) in [(2, None), (2, Some(12)), (0, Some(7))] {
+        let mut report = receive(private, candidates, None, total).await?;
+        for quote in [&plain, &rated] {
+            report.quote = Some(quote.clone());
+            let estimate = report.estimate();
+            assert_eq!(estimate.total_pico_usd(), None);
+            assert_eq!(estimate.gaps, [Gap::MissingDetail(ReasoningToken)].into());
+            assert_eq!(estimate.lines[&OutputToken].quantity, candidates);
+            assert_eq!(
+                estimate.subtotal_pico_usd,
+                Some((7 + candidates) * 1_000_000)
+            );
+        }
+    }
+    assert!(
+        receive(private, 2, None, Some(8))
+            .await?
+            .observation
+            .invalid_usage
+    );
+    let mut empty = receive("", 2, None, None).await?;
+    empty.quote = Some(plain);
+    assert_eq!(empty.estimate().estimated_micro_usd(), Some(9));
+    for n in [0, 3] {
+        let mut report = receive(private, 2, Some(n), Some(9 + n)).await?;
+        report.quote = Some(rated.clone());
+        assert_eq!(report.estimate().estimated_micro_usd(), Some(9 + n));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn gemini_overflow_trailer_blocks_stale_estimates() -> aw::Result<()> {
     use aw::{
         catalog::RateUnit::*,
@@ -651,7 +727,7 @@ async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> 
         assert!(reply.provider_context.is_none());
         let mut report = rx.try_recv().unwrap();
         let encoded = serde_json::to_string(&report).unwrap();
-        assert!(!encoded.contains("private-chain") && !encoded.contains("saw_chat_reasoning"));
+        assert!(!encoded.contains("private-chain") && !encoded.contains("saw_reasoning"));
         report.quote = Some(quote.clone());
         let estimate = report.estimate();
         let Some(updates) = updates else {

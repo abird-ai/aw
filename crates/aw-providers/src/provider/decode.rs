@@ -209,7 +209,7 @@ impl OpenAiDecoder {
                 .ok_or(Error::Protocol("invalid chat continuation delta"))?;
             self.saw_reasoning |= !part.is_empty();
             if let Some(obs) = observation {
-                obs.saw_chat_reasoning |= self.saw_reasoning;
+                obs.saw_reasoning |= self.saw_reasoning;
             }
             if self.capture_reasoning {
                 if self.reasoning.len().saturating_add(part.len()) > MAX_REASONING {

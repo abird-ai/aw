@@ -358,7 +358,7 @@ impl Decoder {
     pub(super) fn event_observed(
         &mut self,
         data: &str,
-        observation: Option<&mut crate::metering::Observation>,
+        mut observation: Option<&mut crate::metering::Observation>,
     ) -> Result<Decoded> {
         if data.trim().is_empty() {
             return Err(Error::Protocol("empty Gemini SSE data frame"));
@@ -384,7 +384,7 @@ impl Decoder {
         };
         // Observe the failed frame before propagating an overflowing sum.
         self.meta.usage.output_tokens = output.as_ref().copied().unwrap_or(None);
-        if let Some(obs) = observation {
+        if let Some(obs) = observation.as_deref_mut() {
             obs.invalid_usage |= output.is_err();
             obs.gemini(&chunk, &self.meta.usage);
         }
@@ -482,7 +482,11 @@ impl Decoder {
                     }
                     self.calls.push(proposal);
                 } else if let Some(part_text) = part.get("text").and_then(Value::as_str) {
-                    if !part["thought"].as_bool().unwrap_or(false) {
+                    if part["thought"] == true {
+                        if let Some(obs) = observation.as_deref_mut() {
+                            obs.saw_reasoning |= !part_text.is_empty();
+                        }
+                    } else {
                         if self.visible_bytes.saturating_add(part_text.len()) > MAX_TEXT {
                             return Err(Error::Limit("Gemini visible response exceeds 512 KiB"));
                         }

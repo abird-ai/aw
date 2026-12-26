@@ -50,9 +50,9 @@ pub struct Observation {
     pub additional_work: bool,
     #[serde(skip)]
     pub(crate) router: bool,
-    /// Evidence of a split, not a token count or a continuation.
+    /// Nonempty reasoning text, not a token count or a continuation.
     #[serde(skip)]
-    pub(crate) saw_chat_reasoning: bool,
+    pub(crate) saw_reasoning: bool,
     // Cross-checks only, never additional billable quantities.
     #[serde(skip)]
     pub(super) reported_total: Option<u64>,
@@ -290,7 +290,7 @@ impl GeminiChecks {
         input: Option<u64>,
         reads: Option<u64>,
         thoughts: Option<u64>,
-        terminal: bool,
+        settled: bool,
     ) -> bool {
         let (Some(candidates), Some(tools)) = (self.candidates.minimum(), self.tools.minimum())
         else {
@@ -301,12 +301,11 @@ impl GeminiChecks {
         {
             return true;
         }
-        // Only a terminal stream can rule out a later thought or tool
-        // count. Tool detail without its parent is still a lower bound.
+        // Missing counters with evidence of work are still unknown at EOF.
         let complete = self.candidate_tokens.is_some()
-            && (terminal || thoughts.is_some())
+            && (settled || thoughts.is_some())
             && (self.tool_tokens.is_some()
-                || (terminal && tools == 0 && !self.tools.saw_other_work));
+                || (settled && tools == 0 && !self.tools.saw_other_work));
         let parts = [
             Some(self.candidate_tokens.unwrap_or(candidates)),
             thoughts,
@@ -368,7 +367,7 @@ impl Observation {
             b.totals.input_tokens,
             b.cache_read,
             b.reasoning,
-            outcome == Outcome::Terminal,
+            outcome == Outcome::Terminal && (!self.saw_reasoning || b.reasoning.is_some()),
         );
     }
 

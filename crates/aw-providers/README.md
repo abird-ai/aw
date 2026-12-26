@@ -430,12 +430,15 @@ user's settings elsewhere.
   modalities must fit. Tool prompt tokens can explain part of that
   total but remain `AdditionalWork`, not ordinary input or output.
   Neither totals nor cache misses are extra billable units.
-- A nonempty Chat `reasoning_content` delta is evidence of reasoning,
-  not a token count. With positive output and no numeric split,
-  `Attempt::estimate()` reports `MissingDetail(ReasoningToken)` and
-  omits the ordinary output line. A later count, including zero, wins.
-  Requested effort alone does not show usage. The meter retains only
-  a nonserialized presence flag, not the content or its length.
+- Nonempty Chat `reasoning_content` or Gemini `thought: true` text
+  shows reasoning, not its token count. On Chat, a missing split
+  leaves positive output unpriced. Gemini thoughts are additional:
+  `Attempt::estimate()` keeps the independent candidate line. With
+  thought text but no `thoughtsTokenCount`, it withholds the total even
+  for zero candidate tokens. Both gaps are `MissingDetail(ReasoningToken)`.
+  A reported count, including zero, wins. Requested effort and
+  signatures alone do not show usage. The meter retains only a
+  nonserialized presence flag, not the content or its length.
 - Gemini tool prompt details can prove extra work without a scalar count.
   A later zero can clear a known modality's `AdditionalWork`, not an
   earlier contradiction. Unknown labels are not retained, so a zero

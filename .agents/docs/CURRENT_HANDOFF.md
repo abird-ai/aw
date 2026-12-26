@@ -163,13 +163,13 @@
   lifetime without a write total. Messages adds writes to ordinary
   input. If a lifetime shows work but the write total is missing,
   inclusive input stays unknown.
-  Chat reasoning deltas, unlike requested effort,
-  can leave the ordinary output split unknown. Gemini keeps candidate
-  detail separate from thoughts and tool work. Corrections replace
-  known modalities. Stream loss does not establish zero thoughts or
-  tool work. Invalid hosted-search counter containers block arithmetic
-  without discarding observed counts or the answer. OpenRouter
-  compares final executions and searches.
+  Chat reasoning deltas, unlike requested effort, can leave the
+  ordinary output split unknown. Gemini keeps candidate pricing
+  separate: thought text without a count blocks only the total.
+  Corrections replace known modalities. Stream loss does not establish
+  zero thoughts or tool work. Invalid hosted-search containers block
+  arithmetic without discarding observed counts or the answer.
+  OpenRouter compares final executions and searches.
   Unpriced hosted work blocks a total, not reported credits. A
   conflicting credit report blocks comparison, not the estimate.
   Cache details or fewer misses than prompt tokens can reveal a missing
