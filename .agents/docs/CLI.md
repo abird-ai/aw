@@ -1328,6 +1328,13 @@ Turn and rendered text. After review, an authorized owner can issue
 This records a disposition, not success or consent to retry. It
 does not call the provider.
 
+Inspection does not free a request ID. If the owner stopped **before**
+a Run advanced the Turn, resubmitting the same rendered text on the
+same branch would reuse that ID. Fresh routing checks for this conflict
+and for held Agent admission before recording a decision, setting a
+route-once preference or calling a classifier. Different text at that
+Turn or the same text at a later Turn has a different ID.
+
 Reconcile any uncertain effects before retrying. An admitted retry
 creates a **new attempt** from the original head and may incur another
 charge. Earlier unknown usage stays unknown. The bound Actor, account

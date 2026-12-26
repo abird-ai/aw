@@ -2232,34 +2232,57 @@ impl Service {
         format!("ui_{:x}", hash.finalize())
     }
 
-    /// Mint exactly one current owned Input from an RPC-supplied bounded
-    /// request correlation and text. No caller may supply Runtime/Actor key,
-    /// sender/site, Envelope, process incarnation or writer epoch.
-    /// Same-user fast-path admission for one new original Agent Turn. It
-    /// creates the exact Actor Input message from the already bound owner and
-    /// current Agent next-Turn identity; no queue hop or caller-supplied Actor
-    /// metadata is involved.
-    pub fn submit_bound_text(&self, agent: &Agent, text: &str) -> Result<ActorInputFact> {
+    fn checked_text_id(&self, agent: &Agent, text: &str) -> Result<String> {
         if text.is_empty() || text.len() > crate::config::MAX_PROMPT_BYTES || text.contains('\0') {
             return Err(Error::Denied("Agent Input text is invalid or too large"));
         }
         self.verify_rpc_agent(agent)?;
-        let turn = agent.next_turn_id();
-        let request_id = Self::bound_text_request_id(&self.session, &self.branch, turn, text);
+        Ok(Self::bound_text_request_id(
+            &self.session,
+            &self.branch,
+            agent.next_turn_id(),
+            text,
+        ))
+    }
+
+    fn duplicate_text_input(state: InputAdmissionState) -> Error {
+        match state {
+            InputAdmissionState::Settled => {
+                Error::Conflict("Agent Input already settled; do not replay")
+            }
+            _ => {
+                Error::Conflict("Agent Input already exists or is uncertain; inspect before retry")
+            }
+        }
+    }
+
+    /// Check a fresh prompt on the current Agent before routing. Unlike
+    /// a retry fork, this requires admission on the current branch.
+    pub fn preflight_bound_text(&self, agent: &Agent, text: &str) -> Result<()> {
+        let id = self.checked_text_id(agent, text)?;
+        if let Some(state) = self.store.preflight_actor_input_slot(
+            &self.owner,
+            &self.session,
+            &self.branch,
+            self.epoch.get(),
+            &id,
+        )? {
+            return Err(Self::duplicate_text_input(state));
+        }
+        Ok(())
+    }
+
+    /// Same-user fast-path admission for the bound Agent's exact next Turn.
+    /// No queue hop or caller-supplied Actor metadata.
+    pub fn submit_bound_text(&self, agent: &Agent, text: &str) -> Result<ActorInputFact> {
+        let request_id = self.checked_text_id(agent, text)?;
         if let Ok(existing) = self.fact(&request_id) {
-            return Err(match existing.state {
-                InputAdmissionState::Settled => {
-                    Error::Conflict("Agent Input already settled; do not replay")
-                }
-                _ => Error::Conflict(
-                    "Agent Input already exists or is uncertain; inspect before retry",
-                ),
-            });
+            return Err(Self::duplicate_text_input(existing.state));
         }
         self.submit(
             agent,
             request_id,
-            self.immediate_text_input(self.actor, turn, text)?,
+            self.immediate_text_input(self.actor, agent.next_turn_id(), text)?,
         )
     }
 

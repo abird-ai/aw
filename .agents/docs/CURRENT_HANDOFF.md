@@ -92,6 +92,8 @@
   After a process loss, the recovered Run can leave its Actor Input
   unsettled. Check the whole Session before routing or preparing a
   retry. Explicit Input inspection neither retries nor resolves usage.
+  It does not free a pre-Run ID. Before fresh routing check the current
+  Agent's admission and exact rendered text at the next Turn.
   Native `/retry` checks the last visible Turn's Run. Do not fall back
   to a fresh prompt or an older offer after a refusal. Recovery and
   interactive authorization enforce the original attempt budget.

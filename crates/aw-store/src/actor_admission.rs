@@ -689,6 +689,35 @@ impl SessionStore {
         })
     }
 
+    /// Check future admission on this Agent and Input custody across the
+    /// Session. Return any prior use of this exact ID, even after inspection.
+    /// This snapshot does not reserve a Turn or replace writer checks.
+    pub fn preflight_actor_input_slot(
+        &self,
+        owner: &PrincipalId,
+        session: &str,
+        branch: &str,
+        expected_epoch: u64,
+        request_id: &str,
+    ) -> Result<Option<InputAdmissionState>> {
+        self.read_agent_snapshot(|tx| {
+            require_owner_epoch_in(tx, owner, session, expected_epoch)?;
+            let mut prior = None;
+            let mut unsettled = BTreeMap::new();
+            scan_events(tx, session, |fact| {
+                if fact.admission.request_id == request_id {
+                    prior = Some(fact.state);
+                }
+                retain_unsettled(&mut unsettled, fact, None);
+            })?;
+            if take_one_unsettled(unsettled)?.is_some() {
+                return Err(UNSETTLED_INPUT);
+            }
+            agent_owner::require_open_admission(tx, agent_owner::AgentKey::new(session, branch))?;
+            Ok(prior)
+        })
+    }
+
     /// Check current admission before consuming the live Runtime message. This
     /// read neither reserves dispatch nor replaces its transactional checks.
     pub fn preflight_actor_input_claim(

@@ -1472,6 +1472,29 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   Formatting, strict CLI Clippy, durable and routing checks, RPC,
   five codecs, recovery, Chrome and PTY (16/16) passed.
 
+- [x] Dropped a native owner after Input acceptance but before a Run.
+  On `0308d58f`, after explicit inspection the same rendered prompt
+  at the unchanged Turn still recorded an unused fixed decision or
+  made a classifier POST before duplicate-ID refusal. `route_once`
+  also established affinity reused by different text. Holding an
+  otherwise idle Agent similarly allowed a decision or classifier.
+  Check current Agent admission and exact Input identity before fresh
+  routing, in the same owner/epoch snapshot as Session-wide custody.
+  Inspection never frees an ID. No change to retry forks, transactional
+  admission, or existing paid results.
+  Six focused owner tests with temporary probes and three full CLI
+  loopback Sessions passed: fixed, per-prompt and route-once. No POST,
+  route, attempt or affinity on a duplicate. Reopening admission and
+  changing the text at the same Turn worked. The original text worked
+  at Turn 2, with route-once reusing only the accepted preference.
+  Seven process-loss comparisons passed. Selected
+  `cargo test -p aw-store --features routing`: integration 38/38,
+  library 50/50. Harness admission 6/6, core routing 4/4, CLI
+  owner/delegation 19/19 and Actor/headless 13/13 passed. Fmt, strict
+  Store/CLI Clippy, Store no-default, CLI durable/routing, five codecs,
+  web recovery, Chrome and PTY 16/16 passed. Existing durable/routing
+  warnings (3/2). No pre-cutover model pause seeded.
+
 - [x] Interrupted the native SQLite client after a complete loopback
   POST, before any reply. On `96feecbe` the Run recovered but the
   Actor Input remained `Dispatching`. Identical input left a second

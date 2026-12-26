@@ -1405,8 +1405,13 @@ mod branch_reader_tests {
         host.routing_enabled = true;
         let saved = host.persistent.clone().unwrap();
         let owner = host.agent_jobs_owner.clone().unwrap();
-        let (_, session, branch, _, _) = owner.bound_peer_scope();
+        let (actor, session, branch, _, epoch) = owner.bound_peer_scope();
         let agent = host.agent.as_ref().unwrap();
+        let reference = agent
+            .execution_binding()
+            .unwrap()
+            .canonical_ref()
+            .to_owned();
         let next = agent.next_turn_id();
         let original = agent.default_selection()?;
         let other = agent
@@ -1460,6 +1465,21 @@ mod branch_reader_tests {
         strategy.mode = RoutingMode::Fixed;
         strategy.fixed_target = Some("working".into());
         strategy.classifier = None;
+        let store = &saved.store;
+        let rev = store.agent_get(actor, &reference)?.rev;
+        let held =
+            store.agent_admission(actor, &reference, aw_store::AgentAdmission::Held, Some(rev))?;
+        assert!(matches!(
+            send(&mut host, &strategy),
+            Err(Error::Denied("Agent admission is held"))
+        ));
+        assert!(host.last_route_operation.is_none());
+        store.agent_admission(
+            actor,
+            &reference,
+            aw_store::AgentAdmission::Open,
+            Some(held.rev),
+        )?;
         let turn = send(&mut host, &strategy)?;
         assert_eq!(turn.id, next);
         assert_eq!(turn.answer, "fallback");
@@ -1496,7 +1516,10 @@ mod branch_reader_tests {
         // Even a valid fixed route cannot be consumed with an outstanding Input.
         host.file_config.profiles.insert("llama".into(), profile);
         strategy.candidates[0].destination_fingerprint = destination;
-        owner.submit_bound_text(host.agent.as_ref().unwrap(), "waiting")?;
+        let agent = host.agent.as_ref().unwrap();
+        let pending =
+            aw::actor_owner::Service::attach_for_agent(store.clone(), session, branch, agent)?
+                .submit_bound_text(agent, "waiting")?;
         assert!(matches!(
             send(&mut host, &strategy),
             Err(Error::Conflict(
@@ -1504,6 +1527,25 @@ mod branch_reader_tests {
             ))
         ));
         assert!(host.last_route_operation.is_none());
+
+        // The undriven owner is gone. Inspection settles custody, not ID reuse.
+        let id = &pending.admission.request_id;
+        let inspected = store.actor_input_inspect(
+            actor,
+            session,
+            id,
+            epoch,
+            "owner dropped before dispatch",
+        )?;
+        assert!(matches!(
+            host.prompt_prepared_with("waiting".into(), None, CancellationToken::new(), |_| Ok(())),
+            Err(Error::Conflict(
+                "Agent Input already exists or is uncertain; inspect before retry"
+            ))
+        ));
+        assert!(host.last_route_operation.is_none());
+        assert_eq!(send(&mut host, &strategy)?.id, pending.admission.turn_id);
+        assert_eq!(owner.fact(id)?, inspected);
         std::fs::remove_dir(root)?;
         Ok(())
     }

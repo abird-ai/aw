@@ -213,7 +213,7 @@ where
         return Ok(None);
     };
     if let Some(owner) = environment.bound_actor {
-        owner.preflight_bound_input(agent)?;
+        owner.preflight_bound_text(agent, prompt)?;
     }
     // Reject missing native custody or incompatible original operation constraints
     // before routing can construct a provider or pay for a classifier decision.
