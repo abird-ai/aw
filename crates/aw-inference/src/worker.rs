@@ -305,22 +305,25 @@ impl DeviceWorker {
         if !ToolInputLimit::NoTools.accepts(&messages, &tools)
             && self.receipts.lookup(&request.id).is_none()
         {
-            let model = &self.grant.binding.model;
-            // Only new schemas require protocol support; model limits also apply to history.
-            let allowed = if tools.is_empty() || self.provider.supports_tools() {
-                self.provider.recorded_inference(model).map(|facts| {
-                    facts.is_none_or(|f| {
-                        f.supports_tools != Some(false)
-                            && !(f.requires_tool_continuation == Some(true)
-                                && missing_tool_continuation(&messages, &tools))
-                    })
-                })
-            } else {
-                Ok(false)
-            };
-            match allowed {
-                Ok(true) => {}
-                Ok(false) => return Self::fail(tx, &request.id, sequence, Failure::Denied).await,
+            // Recheck local consent after each provider callback, even on refusal.
+            if !tools.is_empty() {
+                let supported = self.provider.supports_tools();
+                self.recheck()?;
+                if !supported {
+                    return Self::fail(tx, &request.id, sequence, Failure::Denied).await;
+                }
+            }
+            let facts = self.provider.recorded_inference(&self.grant.binding.model);
+            self.recheck()?;
+            match facts {
+                Ok(Some(f))
+                    if f.supports_tools == Some(false)
+                        || (f.requires_tool_continuation == Some(true)
+                            && missing_tool_continuation(&messages, &tools)) =>
+                {
+                    return Self::fail(tx, &request.id, sequence, Failure::Denied).await;
+                }
+                Ok(_) => {}
                 // A metadata conflict is not evidence of a prior invocation.
                 Err(Error::Conflict(_)) => {
                     return Self::fail(tx, &request.id, sequence, Failure::Provider).await

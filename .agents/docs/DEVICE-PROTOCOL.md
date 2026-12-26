@@ -66,7 +66,8 @@ Allowed failure categories: denied, limit, already_attempted, unknown, provider,
 2. Validate request structure/scope/schema and reconstruct only legitimate private continuation.
    For a new ID, check model tool exclusions even for history without active
    schemas. Check for required assistant continuations before reservation.
-   A metadata conflict does not establish a prior attempt.
+   Recheck the local grant after each capability callback. Revocation
+   closes the link; a metadata conflict does not establish a prior attempt.
 3. Atomically reserve the semantic invocation ID and full per-call output allowance in the private ledger.
 4. Poll only the injected local provider, with fixed model/token settings and deadline.
 5. Recheck local consent while waiting/streaming; emit bounded text; never run a tool.

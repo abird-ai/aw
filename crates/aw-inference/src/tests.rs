@@ -26,13 +26,22 @@ use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 struct Fake {
     calls: Arc<AtomicUsize>,
     kind: &'static str,
+    grant_path: PathBuf,
 }
 impl Provider for Fake {
     fn supports_tools(&self) -> bool {
-        matches!(self.kind, "tools" | "model-denied")
+        if self.kind == "revoke-on-support" {
+            std::fs::remove_file(&self.grant_path).unwrap();
+            return true;
+        }
+        matches!(self.kind, "tools" | "model-denied" | "revoke-on-metadata")
     }
     fn recorded_inference(&self, model: &str) -> Result<Option<ModelFacts>> {
         assert_eq!(model, "fixture");
+        assert_ne!(self.kind, "revoke-on-support", "metadata after revocation");
+        if self.kind == "revoke-on-metadata" {
+            std::fs::remove_file(&self.grant_path).unwrap();
+        }
         if self.kind == "metadata-conflict" {
             return Err(crate::Error::Conflict("model configuration changed"));
         }
@@ -148,6 +157,7 @@ impl Harness {
             Arc::new(Fake {
                 calls: calls.clone(),
                 kind,
+                grant_path: dir.join("grant.json"),
             }),
             &dir.join("grant.json"),
             &dir.join("receipts.json"),
@@ -346,6 +356,7 @@ fn worker_requires_the_grant_used_to_configure_the_provider() -> Result<()> {
     let provider = Arc::new(Fake {
         calls: Arc::default(),
         kind: "text",
+        grant_path: path.clone(),
     });
     let open = |expected: &str| {
         DeviceWorker::open_pinned(provider.clone(), &path, &receipts, &profile, expected)
@@ -385,6 +396,25 @@ async fn deleting_grant_stops_future_processing() {
     drop(tx);
     drop(rx);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn revocation_during_tool_admission_closes_before_reservation() {
+    for kind in ["revoke-on-support", "revoke-on-metadata"] {
+        let mut g = grant();
+        g.allowed_tools.insert("read".into());
+        let mut request = request(&g);
+        request.tools.push(read_schema());
+        let mut h = Harness::start_custom(kind, Some((g, request))).await;
+        h.tx.send(&h.request).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), h.rx.next::<Event>()).await;
+        let ledger = ReceiptBook::inspect(&h.dir.join("receipts.json")).unwrap();
+        let counts = (h.calls.load(Ordering::SeqCst), ledger.receipts.len());
+        assert!(!h.dir.join("grant.json").exists());
+        h.close().await;
+        assert_eq!(counts, (0, 0), "{kind}: {frame:?}");
+        assert!(matches!(frame, Ok(Ok(None))), "{kind}: {frame:?}");
+    }
 }
 
 fn read_schema() -> WireTool {

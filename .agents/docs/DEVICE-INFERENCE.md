@@ -81,9 +81,10 @@ The owner maintains its existing durable prompt/model journal. Both sides may re
 ## 5. Model tools and continuation
 
 For new tool-bearing input, the worker checks the exact model before
-reservation. An explicit tool exclusion rejects both new schemas and past
-calls or results. History alone needs no new schema permission or protocol
-for proposing tools.
+reservation. Recheck local consent after each protocol or metadata
+callback. Revocation closes the link. An explicit tool exclusion rejects
+both new schemas and past calls or results. History alone needs no new
+schema permission or protocol for proposing tools.
 
 If the selected model requires live assistant continuations with tools,
 the worker checks for them after reconstructing local handles. Missing

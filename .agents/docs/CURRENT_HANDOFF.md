@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 58/58, provider media 141/141, CLI HTTP 38/38,
+  passed. Inference 59/59, provider media 141/141, CLI HTTP 38/38,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -66,7 +66,8 @@
   resolved model must keep a cap within the grant. Worker startup checks
   the same grant before opening receipts. An explicit model tool refusal
   also blocks history-only input. Check required private context after
-  reconstruction, before reservation. No ledger or wire changes.
+  reconstruction. Recheck local consent after each provider capability
+  callback, before reservation. No ledger or wire changes.
 - **Media follow-ups.** Messages and Gemini bind private tool context to
   attachment content and order, even without generation overrides.
 - **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**

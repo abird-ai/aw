@@ -256,6 +256,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Device admission
 
+- [x] Revocation during a local metadata read still allowed one device
+  reservation and provider poll. Recheck the grant after protocol and
+  model callbacks. Either revocation closes the link before another
+  callback, receipt or poll. Inference 59/59 including both hooks,
+  isolated HTTP-backed worker, fmt, strict inference Clippy and CLI
+  codec checks passed.
+
 - [x] DeepSeek thinking with tools: in an isolated duplex worker, a
   missing assistant continuation returned `Unknown` and consumed a
   reservation before any HTTP dispatch. In live SDK snapshot replay,
