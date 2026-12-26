@@ -1357,6 +1357,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] Exact-model `max_tokens` reset under an 8,192 ceiling:
+  Messages sent its lower default of 4,096; Chat resolved 8,192,
+  failed admission against 4,096 and sent 8,192 once the observation
+  allowed it. Both sent an explicit replacement of 8,192. At a
+  3,072 ceiling both sent 3,072. Every next ordinary Turn sent the
+  original 2,048. Four focused HTTP tests passed, including 12
+  loopback requests in the temporary comparison. Retained the policy
+  and admission cases. `cargo test -p aw-providers --features
+  prompt-media --lib` 168/168, fmt and strict provider Clippy passed.
+  No production change.
+
 - [x] Under a 4,096 shared ceiling and inherited 2,048 preference,
   a personal reset alone sent Messages 4,096/3,072 (cap/budget).
   With an inactive 8,192 replacement, with or without reset, it sent

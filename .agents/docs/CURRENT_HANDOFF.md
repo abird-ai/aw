@@ -101,6 +101,8 @@
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or
   OpenRouter budget inactive. A lower output default is not a ceiling.
+  After a cap reset, Messages uses 4,096 or the lower shared ceiling.
+  A selected snapshot rejects an excessive cap rather than reducing it.
 - **Tool identity.** Check the sole Chat or Gemini candidate's index
   on every frame. Only function calls are supported on Chat and native
   Ollama. A malformed Gemini role or call ID is not an omission.

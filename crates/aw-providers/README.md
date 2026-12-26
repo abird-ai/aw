@@ -238,8 +238,11 @@ user's settings elsewhere.
   `defaults` level. Native reasoning options require both option and
   reasoning permission. Restrict actual model use with `include`/`exclude`,
   not a lock on the startup preference.
-- Shared `constraints.max_tokens` sets an output ceiling; if no value is
-  configured the ceiling is sent (or a lower adapter default).
+- Shared `constraints.max_tokens` sets an output ceiling. Without a
+  preference, including after a reset alone, send the ceiling or a
+  lower adapter default. At an 8,192 ceiling standard Chat sends
+  8,192 and Messages sends 4,096. An explicit Messages request can
+  exceed that default, not the ceiling.
   `constraints.temperature = [0.0, 1.0]` requires an in-range value.
   Bounds intersect. A saved personal preference outside the bounds or
   delegation is inactive in that scope, not deleted. This includes a

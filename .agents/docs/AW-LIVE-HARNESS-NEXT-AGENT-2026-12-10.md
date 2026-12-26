@@ -185,6 +185,8 @@ resolve exact-model rules for the new API kind and check its wire fields.
 Personal Messages and OpenRouter budgets must leave room under a
 shared output ceiling. Keep inherited options for an inactive preference.
 An inactive personal max_tokens replacement also skips its own reset.
+For an authorized reset alone under an 8,192 ceiling, check Messages
+at 4,096 and standard Chat at 8,192 before snapshot admission.
 Validate executable OAuth and persisted server profiles before replacing
 a live account. Keep explicit server checks first and secret reads lazy.
 OAuth Responses omits advisory max_tokens and temperature only after

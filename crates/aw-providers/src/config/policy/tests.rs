@@ -357,6 +357,36 @@ options = { type = "anthropic", budget_tokens = 4294967295 }
 }
 
 #[test]
+fn request_cap_reset_respects_the_lower_messages_default_before_admission() -> Result<()> {
+    let reset = RequestOptions {
+        reset: [Reset::MaxTokens].into(),
+        ..Default::default()
+    };
+    let mut info = ModelInfo::configured("writer".into());
+    info.output_tokens = Some(4096);
+    for (kind, ceiling, expected) in [
+        (ProviderKind::Anthropic, 8192, 4096),
+        (ProviderKind::Anthropic, 3072, 3072),
+        (ProviderKind::Openai, 8192, 8192),
+        (ProviderKind::Openai, 3072, 3072),
+    ] {
+        let mut p = Profile::for_endpoint(kind, "https://example.invalid/v1");
+        p.policy.defaults.constraints.max_tokens = Some(ceiling);
+        p.policy
+            .models
+            .entry("writer".into())
+            .or_default()
+            .max_tokens = Some(2048);
+        let contract = p.resolve_request("writer", &reset)?;
+        assert_eq!(contract.max_tokens, Some(expected));
+        // The snapshot checks the resolved cap; it does not lower it.
+        assert_eq!(info.admit(contract).is_ok(), expected <= 4096);
+        assert_eq!(p.resolve_model("writer")?.max_tokens, Some(2048));
+    }
+    Ok(())
+}
+
+#[test]
 fn request_can_change_generation_only_under_exact_model_delegation() -> Result<()> {
     let file = parse(
         r#"
