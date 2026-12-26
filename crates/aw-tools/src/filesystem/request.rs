@@ -226,7 +226,9 @@ pub struct Grep {
     #[serde(default)]
     pub context: usize,
     /// Overrides the symmetric `context` on the respective side.
+    #[serde(default, deserialize_with = "grep_context_side")]
     pub before: Option<usize>,
+    #[serde(default, deserialize_with = "grep_context_side")]
     pub after: Option<usize>,
     #[serde(default)]
     pub hidden: bool,
@@ -236,6 +238,10 @@ pub struct Grep {
     pub offset: usize,
     #[serde(default = "default_grep_limit")]
     pub limit: usize,
+}
+
+fn grep_context_side<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(de).map(Some)
 }
 
 impl Grep {
@@ -1263,6 +1269,7 @@ mod tests {
             panic!("grep request");
         };
         assert_eq!(grep.context, 0);
+        assert_eq!((grep.before, grep.after), (None, None));
         assert_eq!(grep.limit, 200);
         assert_eq!(grep.path, ".");
 
@@ -1295,7 +1302,9 @@ mod tests {
         );
         let schema = crate::filesystem::schema::spec(Tool::Grep, caps.schema);
         for key in ["context", "before", "after"] {
+            assert_eq!(schema.parameters["properties"][key]["type"], "integer");
             assert_eq!(schema.parameters["properties"][key]["maximum"], 128);
+            assert!(parse(Tool::Grep, &json!({"pattern":"x",(key):null}), caps).is_err());
         }
         assert!(parse(Tool::Grep, &json!({"pattern":"x","before":129}), caps).is_err());
         assert!(parse(Tool::Grep, &json!({"pattern":"x","after":129}), caps).is_err());

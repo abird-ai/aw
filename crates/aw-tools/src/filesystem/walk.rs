@@ -1,7 +1,7 @@
 //! Descriptor-backed traversal, hidden/ignore semantics, and bounded work.
 //! Consumers provide opened-capability access; the walker never opens paths
 //! through the ambient OS namespace.
-use crate::filesystem::Kind;
+use crate::filesystem::{path, Kind};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
     path::Path,
@@ -81,111 +81,88 @@ struct IgnoreWork {
     unavailable: bool,
 }
 impl IgnoreWork {
-    fn charge(&mut self, bytes: usize) -> Result<(), WalkError<()>> {
+    fn capacity(&self) -> usize {
+        if self.files >= MAX_IGNORE_FILES {
+            return 0;
+        }
+        (MAX_IGNORE_BYTES + 1).min(MAX_IGNORE_TOTAL_BYTES.saturating_sub(self.bytes))
+    }
+    fn charge(&mut self, bytes: usize) {
         self.files += 1;
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.files > MAX_IGNORE_FILES || self.bytes > MAX_IGNORE_TOTAL_BYTES {
-            return Err(WalkError::IgnoreLimit);
-        }
-        Ok(())
     }
 }
 struct IgnoreLevel {
-    rules: Option<Gitignore>,
+    rules: Gitignore,
     parent: Option<Arc<IgnoreLevel>>,
 }
 impl IgnoreLevel {
     fn ignored(&self, path: &str, is_dir: bool) -> bool {
         let mut level = Some(self);
         while let Some(value) = level {
-            if let Some(rules) = &value.rules {
-                match rules.matched(Path::new(path), is_dir) {
-                    ignore::Match::Ignore(_) => return true,
-                    ignore::Match::Whitelist(_) => return false,
-                    ignore::Match::None => {}
-                }
+            match value.rules.matched(Path::new(path), is_dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
             }
             level = value.parent.as_deref();
         }
         false
     }
 }
+fn parse_ignore(dir: &str, bytes: &[u8]) -> Option<Gitignore> {
+    let contents = std::str::from_utf8(bytes).ok()?;
+    if contents.lines().count() > MAX_IGNORE_LINES {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    for line in contents.lines() {
+        builder.add_line(None, line).ok()?;
+    }
+    builder.build().ok()
+}
 fn ignore_file<B: Backend>(
     backend: &B,
     dir: &str,
     parent: Option<Arc<IgnoreLevel>>,
     work: &mut IgnoreWork,
-) -> Result<Arc<IgnoreLevel>, WalkError<B::Error>> {
-    let path = if dir.is_empty() {
-        ".gitignore".into()
-    } else {
-        format!("{dir}/.gitignore")
-    };
-    // An optional ignore filter is not authorization. Malformed/truncated/
-    // unreadable/over-budget inputs cannot apply a partial rule set.
-    let rules = if work.files >= MAX_IGNORE_FILES || work.bytes >= MAX_IGNORE_TOTAL_BYTES {
-        work.unavailable = true;
-        None
-    } else {
-        match backend.read_bytes(&path, MAX_IGNORE_BYTES + 1) {
-            Ok(bytes) => {
-                if bytes.len() > MAX_IGNORE_BYTES || work.charge(bytes.len()).is_err() {
-                    work.unavailable = true;
-                    None
-                } else if let Ok(contents) = std::str::from_utf8(&bytes) {
-                    if contents.lines().count() > MAX_IGNORE_LINES {
-                        work.unavailable = true;
-                        None
-                    } else {
-                        let mut builder = GitignoreBuilder::new(dir);
-                        let parsed = contents
-                            .lines()
-                            .all(|line| builder.add_line(None, line).is_ok());
-                        if parsed {
-                            match builder.build() {
-                                Ok(rules) => Some(rules),
-                                Err(_) => {
-                                    work.unavailable = true;
-                                    None
-                                }
-                            }
-                        } else {
-                            work.unavailable = true;
-                            None
-                        }
-                    }
-                } else {
-                    work.unavailable = true;
-                    None
-                }
-            }
-            Err(error) => match backend.classify(&error) {
-                BackendErrorKind::Missing => None,
-                BackendErrorKind::Unavailable | BackendErrorKind::Limit => {
-                    work.unavailable = true;
-                    None
-                }
-                BackendErrorKind::Other => return Err(WalkError::Source(error)),
-            },
-        }
-    };
-    Ok(Arc::new(IgnoreLevel { rules, parent }))
-}
-fn ancestors<B: Backend>(
-    backend: &B,
-    path: &str,
-    work: &mut IgnoreWork,
 ) -> Result<Option<Arc<IgnoreLevel>>, WalkError<B::Error>> {
-    let mut state = None;
-    let mut prefix = String::new();
-    for part in path.split('/').filter(|p| !p.is_empty()) {
-        state = Some(ignore_file(backend, &prefix, state, work)?);
-        if !prefix.is_empty() {
-            prefix.push('/');
-        }
-        prefix.push_str(part);
+    let max = work.capacity();
+    if max == 0 {
+        work.unavailable = true;
+        return Ok(parent);
     }
-    Ok(state)
+    let Ok(path) = path::join_relative(dir, ".gitignore") else {
+        work.unavailable = true;
+        return Ok(parent);
+    };
+    // Ignore files are optional filters, not authority. Keep inherited rules
+    // on failure, but never apply a partial file or retry in another namespace.
+    let rules = match backend.read_bytes(&path, max) {
+        Ok(bytes) => {
+            work.charge(bytes.len());
+            if bytes.len() > MAX_IGNORE_BYTES || bytes.len() > max {
+                None
+            } else {
+                parse_ignore(dir, &bytes)
+            }
+        }
+        Err(error) => match backend.classify(&error) {
+            BackendErrorKind::Missing => return Ok(parent),
+            BackendErrorKind::Limit => {
+                // No actual byte count; reserve the full request.
+                work.charge(max);
+                None
+            }
+            BackendErrorKind::Unavailable => None,
+            BackendErrorKind::Other => return Err(WalkError::Source(error)),
+        },
+    };
+    let Some(rules) = rules else {
+        work.unavailable = true;
+        return Ok(parent);
+    };
+    Ok(Some(Arc::new(IgnoreLevel { rules, parent })))
 }
 struct Level {
     path: String,
@@ -204,11 +181,10 @@ pub fn walk<B: Backend>(
     let mut work = IgnoreWork::default();
     // The named directory is the traversal root, not its ancestors.
     // No parent or global ignore config is imported into this search.
-    let state = None;
     let mut stack = vec![Level {
         path: start.into(),
         depth: 0,
-        rules: state,
+        rules: None,
     }];
     let mut progress = Progress::default();
     let mut visited = 0usize;
@@ -233,7 +209,7 @@ pub fn walk<B: Backend>(
             }
         };
         let rules = if gitignore {
-            Some(ignore_file(backend, &level.path, level.rules, &mut work)?)
+            ignore_file(backend, &level.path, level.rules, &mut work)?
         } else {
             None
         };
@@ -291,11 +267,30 @@ pub fn explicitly_ignored<B: Backend>(
     exact_path: &str,
     is_dir: bool,
 ) -> Result<(bool, bool), WalkError<B::Error>> {
+    if path::validate(exact_path).is_err() {
+        return Ok((false, true));
+    }
+    let root = path::root_prefix(exact_path);
+    if exact_path == root || exact_path == "." {
+        return Ok((false, false));
+    }
     let mut work = IgnoreWork::default();
-    let parent = exact_path.rsplit_once('/').map_or("", |(p, _)| p);
-    let state = ancestors(backend, parent, &mut work)?;
-    let level = ignore_file(backend, parent, state, &mut work)?;
-    Ok((level.ignored(exact_path, is_dir), work.unavailable))
+    let mut parent = root;
+    let mut rules = None;
+    // As in a walk, an excluded directory is pruned before its rules are read.
+    let directories = exact_path
+        .match_indices('/')
+        .filter(|(end, _)| *end > root.len())
+        .map(|(end, _)| &exact_path[..end]);
+    for child in directories.chain(std::iter::once(exact_path)) {
+        rules = ignore_file(backend, parent, rules, &mut work)?;
+        let directory = is_dir || child != exact_path;
+        if rules.as_ref().is_some_and(|r| r.ignored(child, directory)) {
+            return Ok((true, work.unavailable));
+        }
+        parent = child;
+    }
+    Ok((false, work.unavailable))
 }
 #[cfg(test)]
 mod tests {
@@ -314,15 +309,59 @@ mod tests {
                 path_encoding: false,
             })
         }
-        fn read_bytes(&self, path: &str, _: usize) -> Result<Vec<u8>, Self::Error> {
-            self.ignore.get(path).cloned().ok_or("missing")
+        fn read_bytes(&self, path: &str, max: usize) -> Result<Vec<u8>, Self::Error> {
+            let bytes = self.ignore.get(path).ok_or("missing")?;
+            if bytes.len() > max {
+                return Err("limit");
+            }
+            Ok(bytes.clone())
         }
         fn classify(&self, error: &&'static str) -> BackendErrorKind {
-            if *error == "missing" {
-                BackendErrorKind::Missing
-            } else {
-                BackendErrorKind::Other
+            match *error {
+                "missing" => BackendErrorKind::Missing,
+                "limit" => BackendErrorKind::Limit,
+                _ => BackendErrorKind::Other,
             }
+        }
+    }
+    #[test]
+    fn oversized_ignore_reads_consume_the_remaining_budget() {
+        let fake = Fake {
+            dirs: BTreeMap::new(),
+            ignore: BTreeMap::from([
+                (".gitignore".into(), vec![b'x'; MAX_IGNORE_BYTES + 1]),
+                ("last/.gitignore".into(), b"*".to_vec()),
+            ]),
+        };
+        let mut work = IgnoreWork {
+            bytes: MAX_IGNORE_TOTAL_BYTES - MAX_IGNORE_BYTES - 2,
+            ..Default::default()
+        };
+        // Missing is free, then an oversized success leaves a one-byte request.
+        for dir in ["missing", "", "", "last"] {
+            assert!(ignore_file(&fake, dir, None, &mut work).unwrap().is_none());
+        }
+        assert_eq!((work.files, work.bytes), (2, MAX_IGNORE_TOTAL_BYTES));
+        assert!(work.unavailable);
+    }
+    #[test]
+    fn absolute_ignore_lookups_stay_in_their_namespace() {
+        let fake = Fake {
+            dirs: BTreeMap::new(),
+            ignore: BTreeMap::from([
+                (".gitignore".into(), vec![0xff]),
+                ("/.gitignore".into(), b"/src/\n".to_vec()),
+                ("/src/.gitignore".into(), vec![0xff]),
+                ("C:/.gitignore".into(), b"/code.rs\n".to_vec()),
+                ("//server/.gitignore".into(), vec![0xff]),
+                ("//server/share/.gitignore".into(), b"/code.rs\n".to_vec()),
+            ]),
+        };
+        for path in ["/src/code.rs", "C:/code.rs", "//server/share/code.rs"] {
+            assert_eq!(
+                explicitly_ignored(&fake, path, false).unwrap(),
+                (true, false)
+            );
         }
     }
     #[test]

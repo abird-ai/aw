@@ -34,18 +34,28 @@ pub fn is_absolute(path: &str) -> bool {
     path.starts_with('/') || drive_absolute(path)
 }
 
+/// Lexical namespace root; a UNC server and share are indivisible.
+pub(super) fn root_prefix(path: &str) -> &str {
+    if is_unc(path) {
+        path[2..]
+            .match_indices('/')
+            .nth(1)
+            .map_or(path, |(i, _)| &path[..i + 2])
+    } else if drive_absolute(path) {
+        &path[..3]
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    }
+}
+
 pub fn is_root(path: &str) -> bool {
-    if matches!(path, "." | "/") || (drive_absolute(path) && path.len() == 3) {
-        return true;
-    }
-    if !is_unc(path) {
-        return false;
-    }
-    path[2..].split('/').count() == 2
+    path == "." || (!path.is_empty() && root_prefix(path) == path)
 }
 
 /// Validate one canonical UTF-8 model path. `/` is the only separator on every
-/// platform; `.`/`..`, NUL, repeated separators and bare roots are rejected.
+/// platform; embedded `.`/`..`, NUL and repeated separators are rejected.
 /// POSIX `/a/b` and Windows-style `C:/a/b` absolute spellings are accepted so
 /// host adapters can prepare them against pinned grants without rewriting the
 /// user/model namespace.
@@ -114,19 +124,55 @@ pub fn validate_relative(path: &str) -> Result<(), Error> {
 pub fn join(base: &str, child: &str) -> Result<String, Error> {
     validate(base)?;
     validate(child)?;
-    if is_absolute(child) || base == "." {
+    if is_absolute(child) {
         return Ok(child.to_owned());
     }
-    if child == "." {
-        return Ok(base.to_owned());
-    }
-    let joined = if base.ends_with('/') {
+    join_relative(base, child)
+}
+
+/// Walks also use `""` for `.`. A suffix must never retarget the namespace.
+pub(super) fn join_relative(base: &str, child: &str) -> Result<String, Error> {
+    let joined = if matches!(child, "" | ".") {
+        base.to_owned()
+    } else if matches!(base, "" | ".") {
+        child.to_owned()
+    } else if base.ends_with('/') {
         format!("{base}{child}")
     } else {
         format!("{base}/{child}")
     };
     validate(&joined)?;
+    if root_prefix(&joined) != root_prefix(base) {
+        return Err(Error::Invalid);
+    }
     Ok(joined)
+}
+
+#[cfg(feature = "read")]
+pub(crate) fn remainder<'a>(root: &str, path: &'a str) -> Result<&'a str, Error> {
+    if root == path {
+        return Ok("");
+    }
+    if root_prefix(root) != root_prefix(path) {
+        return Err(Error::Invalid);
+    }
+    if matches!(root, "" | ".") {
+        return Ok(path);
+    }
+    path.strip_prefix(root.trim_end_matches('/'))
+        .and_then(|tail| tail.strip_prefix('/'))
+        .ok_or(Error::Invalid)
+}
+
+/// Filter on the backend-relative name, render under the caller's lexical root.
+#[cfg(feature = "read")]
+pub(crate) fn project<'a>(
+    backend_root: &str,
+    path: &'a str,
+    model_root: &str,
+) -> Result<(&'a str, String), Error> {
+    let relative = remainder(backend_root, path)?;
+    Ok((relative, join_relative(model_root, relative)?))
 }
 
 #[cfg(test)]

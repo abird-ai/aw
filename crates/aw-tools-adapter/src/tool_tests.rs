@@ -1728,7 +1728,10 @@ async fn grep_filters_exact_file_and_classifies_binary_consistently() {
     let dir = Tree::new();
     fs::write(dir.path("code.rs"), "NEEDLE\n").unwrap();
     fs::write(dir.path("binary.txt"), b"NEEDLE\0ALSO\x1b[31m\n").unwrap();
-    fs::write(dir.path(".gitignore"), "code.rs\n").unwrap();
+    fs::create_dir(dir.path("target")).unwrap();
+    fs::write(dir.path("target/generated.rs"), "NEEDLE\n").unwrap();
+    fs::write(dir.path("target/.gitignore"), "!generated.rs\n").unwrap();
+    fs::write(dir.path(".gitignore"), "code.rs\ntarget/\n").unwrap();
     let root = dir.root();
     let grep = native(root.clone(), FsTool::Grep);
     let wrong_glob = call(
@@ -1745,8 +1748,19 @@ async fn grep_filters_exact_file_and_classifies_binary_consistently() {
     )
     .await;
     assert_eq!(ignored.content, "");
+    for (path, expected) in [
+        ("target/generated.rs", ""),
+        ("target", "target/generated.rs\n"),
+    ] {
+        let page = call(
+            &grep,
+            json!({"path":path,"pattern":"NEEDLE","gitignore":true,"mode":"files"}),
+        )
+        .await;
+        assert_eq!(page.content, expected);
+    }
     let all = call(&grep, json!({"pattern":"NEEDLE","mode":"files"})).await;
-    assert_eq!(all.content, "code.rs\n");
+    assert_eq!(all.content, "code.rs\ntarget/generated.rs\n");
     let reader = native(root, FsTool::Read);
     let invalid = call(&reader, json!({"path":"binary.txt"})).await;
     assert!(invalid.is_error);

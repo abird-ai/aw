@@ -4,6 +4,30 @@ Base AW: `53206b2`; dotlink: `fc53fc9` plus uncommitted tool-hardening tree.
 
 Design/decisions: [README.md](README.md).
 
+## Current scope — 2026-12-27
+
+- [x] Shared filesystem follow-up: omitted grep context sides inherit
+  `context`, explicit zero overrides it and null is invalid. Relative
+  filters and displayed paths preserve the caller's root. An exact file
+  cannot override exclusion of a parent with a nested whitelist; a named
+  directory still starts a new walk. Charge oversized ignore reads before
+  parsing and bound each read by remaining aggregate work.
+- [x] Linux, locked/offline: `cargo test --all-features --lib` for
+  `aw-tools` (364) and `aw-tools-adapter` (356), no-default and read-only
+  feature checks, strict affected Clippy and formatting passed. Drive and
+  UNC spellings used synthetic backends, not Windows execution.
+- [x] A8 landed in dotlink `b31683c`; the current published mount consumer
+  uses AW `f711e95c`, **not** this later filesystem follow-up. The historical
+  vocabulary is superseded by the shared Toolset, direct-only `bread`,
+  `batch` and six `jobs_*` controls. Do not reinstate `job_start` or
+  `job_restart`. The original Job and journal owners remain authoritative.
+- [x] Repeated the ignored `jobs_list` binary-copy recovery with the built
+  `aw-owner-client-example` / `copy_finite` and isolated Python bridge.
+  The existing original-owner ACK recovery passed.
+- [ ] Native Windows/macOS checks, provider-visible tool-result media,
+  strong containment and any further recovery contract remain separate.
+  Older dated boxes are historical, not a request for a new rename matrix.
+
 ## AW post-merge status — 2026-11-18
 
 - Published AW baseline before this typed-media checkpoint is `7e6fe20`; the

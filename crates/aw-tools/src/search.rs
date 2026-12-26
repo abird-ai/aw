@@ -4,6 +4,7 @@
 use crate::filesystem::{
     self,
     backend::MetadataBackend,
+    path,
     walk::{self, BackendErrorKind},
     Kind,
 };
@@ -324,15 +325,13 @@ pub fn validate_grep(options: &GrepOptions<'_>) -> Result<(), QueryError> {
 }
 
 fn matches_path(glob: &(GlobMatcher, bool), entry: &str, name: &str, start: &str) -> bool {
-    let relative = if start.is_empty() {
-        entry
-    } else {
-        entry
-            .strip_prefix(start)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(entry)
-    };
-    glob.0.is_match(if glob.1 { relative } else { name })
+    if !glob.1 {
+        return glob.0.is_match(name);
+    }
+    if start.is_empty() {
+        return glob.0.is_match(entry);
+    }
+    path::remainder(start, entry).is_ok_and(|relative| glob.0.is_match(relative))
 }
 
 fn retain_best<T: Ord>(heap: &mut BinaryHeap<T>, value: T, limit: usize) -> bool {
@@ -486,27 +485,6 @@ fn progress_flags(progress: walk::Progress) -> Incomplete {
         ignore_rules: progress.ignore_rules,
         path_encoding: progress.path_encoding,
         ..Incomplete::default()
-    }
-}
-
-fn model_path_for(backend_path: &str, backend_root: &str, model_root: &str) -> String {
-    if backend_path == backend_root {
-        return model_root.to_owned();
-    }
-    let relative = if backend_root.is_empty() {
-        backend_path
-    } else {
-        backend_path
-            .strip_prefix(backend_root)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(backend_path)
-    };
-    if model_root.is_empty() {
-        relative.to_owned()
-    } else if relative.is_empty() {
-        model_root.to_owned()
-    } else {
-        format!("{model_root}/{relative}")
     }
 }
 
@@ -667,6 +645,10 @@ pub fn grep<B: MetadataBackend>(
         if hits.peek().is_none() {
             continue;
         }
+        let Ok((_, display_file)) = path::project(backend_root, &file, options.path) else {
+            flags.path_encoding = true;
+            continue;
+        };
         // One additional primary proves the continuation, even across files.
         if emitted == options.limit {
             more = true;
@@ -679,8 +661,7 @@ pub fn grep<B: MetadataBackend>(
                     skip -= 1;
                     continue;
                 }
-                let path = model_path_for(&file, backend_root, options.path);
-                let label = filesystem::safe_label(&path);
+                let label = filesystem::safe_label(&display_file);
                 let row = if options.mode == GrepMode::Count {
                     format!("{}  {label}\n", hits.count())
                 } else {
@@ -708,7 +689,6 @@ pub fn grep<B: MetadataBackend>(
                     continue;
                 }
                 let expected = emitted + selected.len();
-                let display_file = model_path_for(&file, backend_root, options.path);
 
                 let context_enabled = options.before != 0 || options.after != 0;
                 let render = visit_context_groups(
@@ -903,6 +883,25 @@ mod tests {
             "top.txt-1-a\ntop.txt:2:hit\ntop.txt-3-ctx\ntop.txt:4:hit\ntop.txt-5-z\n"
         );
         assert!(!page.content.contains("nested"));
+    }
+    #[test]
+    fn rooted_grep_matches_relative_globs_and_preserves_model_roots() {
+        let mut fs = FakeFs::default();
+        fs.dirs.insert("C:/".into(), vec![dir("src", "C:/src")]);
+        fs.dirs
+            .insert("C:/src".into(), vec![file("code.rs", "C:/src/code.rs")]);
+        fs.files.insert("C:/src/code.rs".into(), b"hit\n".to_vec());
+        let mut query = options("hit");
+        query.backend_path = Some("C:/");
+        query.glob = Some("src/*.rs");
+        for (root, expected) in [
+            ("C:/", "\"C:/src/code.rs\":1:hit\n"),
+            ("/", "/src/code.rs:1:hit\n"),
+            (".", "src/code.rs:1:hit\n"),
+        ] {
+            query.path = root;
+            assert_eq!(grep(&fs, query, &|| false).unwrap().content, expected);
+        }
     }
     #[test]
     fn wide_asymmetric_context_is_bounded_and_supports_direct_file() {

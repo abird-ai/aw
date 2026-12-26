@@ -2,7 +2,7 @@
 //! Both AW and future dotlink adapters reuse traversal, selection and
 //! rendering instead of maintaining their own copies.
 use super::{
-    backend::MetadataBackend, walk, Entry, Filter, MetaKey, Progress, Selection, Sort,
+    backend::MetadataBackend, path, walk, Entry, Filter, MetaKey, Progress, Selection, Sort,
     MAX_WALK_DEPTH,
 };
 pub struct Options<'a> {
@@ -57,27 +57,17 @@ pub fn run<B: MetadataBackend>(
             if !options.filter.kind.accepts(node.kind) {
                 return Ok(false);
             }
+            let Ok((relative, model_path)) = path::project(backend_path, &node.path, options.path)
+            else {
+                progress.path_encoding = true;
+                return Ok(false);
+            };
             let meta = match backend.entry_meta(&node.path) {
                 Ok(meta) => meta,
                 Err(_) => {
                     progress.unreadable_entries = true;
                     return Ok(false);
                 }
-            };
-            let relative = if backend_path.is_empty() {
-                node.path.as_str()
-            } else {
-                node.path
-                    .strip_prefix(backend_path)
-                    .and_then(|path| path.strip_prefix('/'))
-                    .unwrap_or(&node.path)
-            };
-            let model_path = if options.path.is_empty() {
-                relative.to_owned()
-            } else if relative.is_empty() {
-                options.path.to_owned()
-            } else {
-                format!("{}/{}", options.path, relative)
             };
             let entry = Entry {
                 path: model_path,
@@ -210,28 +200,29 @@ mod tests {
     fn resolved_backend_root_keeps_model_prefix() {
         let fake = Fake {
             dirs: BTreeMap::from([(
-                "real".into(),
+                "/".into(),
                 vec![walk::WalkEntry {
                     name: "child.rs".into(),
-                    path: "real/child.rs".into(),
+                    path: "/child.rs".into(),
                     kind: Kind::File,
                     hidden: false,
                 }],
             )]),
             meta: BTreeMap::from([(
-                "real/child.rs".into(),
+                "/child.rs".into(),
                 EntryMeta {
                     kind: Kind::File,
                     ..Default::default()
                 },
             )]),
         };
-        let filter = Filter::compile(None, None, Kind::File, None, None, None).unwrap();
+        let filter =
+            Filter::compile(None, Some(r"^child\.rs$"), Kind::File, None, None, None).unwrap();
         let page = run(
             &fake,
             Options {
                 path: "alias",
-                backend_path: Some("real"),
+                backend_path: Some("/"),
                 depth: 1,
                 hidden: false,
                 gitignore: false,
