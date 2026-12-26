@@ -163,12 +163,7 @@ impl ServeArgs {
                 "standalone MCP inspect has no executing Agent for local tool grants",
             ));
         }
-        let tools = crate::ToolCliArgs {
-            local: self.local,
-            tools_parallel: "off".into(),
-            tools_parallel_limit: 1,
-            ..Default::default()
-        };
+        let tools = crate::ToolCliArgs::serial(self.local);
         let mut run = crate::RunArgs::compose(
             Vec::new(),
             false,

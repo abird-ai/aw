@@ -87,6 +87,14 @@ surfaces before closing this plan.
 
 ### A · Open a directory without starting a conversation
 
+- [x] Linux first send (2026-12-27): bare `aw w` used invalid zero
+  scheduler limits outside Clap. Share the serial defaults with MCP.
+  At 80×24, pin a file before setup, retain the draft through Connections,
+  submit once to loopback, then open a second preview and return to the
+  pin. No file contents sent or Session database created during browsing.
+  All 17 PTYs and eight CLI/MCP checks passed, plus strict CLI Clippy.
+  This covers the local first-send path, not the full startup audit.
+
 - [ ] Preserve quiet `aw`; expose Files and Git in the empty state. Open
   `aw w` directly on All files when appropriate. Respect explicit run/resume
   and saved-layout choices. Keep optional browser entry owner-admitted.

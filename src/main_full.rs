@@ -543,6 +543,18 @@ pub(crate) struct ToolCliArgs {
     subagent_route_revision: Option<String>,
 }
 
+impl ToolCliArgs {
+    // Non-Clap entry points still need valid scheduler limits with tools off.
+    fn serial(local: LocalToolSelection) -> Self {
+        Self {
+            local,
+            tools_parallel: "off".into(),
+            tools_parallel_limit: 1,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(clap::Args, Debug)]
 struct AgentStartupArgs {
     /// Select one existing local SQLite Agent by canonical ref. Never creates or resumes a default.
@@ -2364,7 +2376,7 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
                     false,
                     false,
                     ProviderCliArgs::default(),
-                    ToolCliArgs::default(),
+                    ToolCliArgs::serial(LocalToolSelection::default()),
                     TargetCliArgs::default(),
                     WebCliArgs::default(),
                     OwnerCliArgs::default(),

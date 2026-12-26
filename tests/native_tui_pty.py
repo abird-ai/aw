@@ -1,6 +1,6 @@
 """Linux PTY smoke: run with AW_TEST_BINARY pointing to a full aw build.
 
-No model requests, user profiles, credentials or terminal emulator required.
+No live providers, user profiles, credentials or terminal emulator required.
 """
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -68,6 +68,15 @@ class NativeTerminal(unittest.TestCase):
             self.output.extend(os.read(self.master, 65536))
         self.assertEqual(termios.tcgetattr(self.slave), self.original)
         self.assertNotIn(b"\x1b[3J", self.output)
+
+    def serve_fixture(self, handler):
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}".encode()
 
     def test_one_screen_across_workspace_resize_and_empty_exit(self):
         self.check_screen_resize({}, "↑↓".encode())
@@ -266,6 +275,68 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse(self.config.exists())
 
+    def test_browse_before_setup_and_send_first_draft_with_pinned_file(self):
+        requests = []
+
+        class Ollama(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, body))
+                stream = body.get("stream", True)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson" if stream else "application/json")
+                self.end_headers()
+                reply = dict(model="fixture", created_at="2025-01-01T00:00:00Z",
+                             message=dict(role="assistant", content="OfflineAnswer"), done=False)
+                if stream:
+                    self.wfile.write(json.dumps(reply).encode() + b"\n")
+                    reply["message"]["content"] = ""
+                reply.update(done=True, done_reason="stop", prompt_eval_count=2, eval_count=1)
+                self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+            def log_message(self, *args):
+                pass
+
+        url = self.serve_fixture(Ollama)
+        project = tempfile.TemporaryDirectory()
+        self.addCleanup(project.cleanup)
+        folder = Path(project.name)
+        (folder / "alpha.txt").write_text("PinnedOnly")
+        (folder / "beta.txt").write_text("OtherPreview")
+        self.launch("w", unconfigured=True, cwd=folder)
+        self.expect(b"beta.txt")
+        termios.tcsetwinsize(self.slave, (24, 80))
+        self.child.send_signal(signal.SIGWINCH)
+        self.expect(b"Main")
+        self.expect(b"PinnedOnly", b"\r")
+        self.expect(b"Start here", b"\x1bOP>pin\r\x1be")
+        self.expect(b"Nothing", b"s")
+        self.expect(b"endpoint.", b"FirstDraft\r")
+        self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
+        self.expect(b"choices", b"a")
+        self.expect(b"Paste or type", b"ollama local\r\x15desk\r\x15" + url + b"\r")
+        self.expect(b"Saved", b"\rfixture\r\r")
+        self.expect(b"confirm", b"u")
+        self.expect(b"FirstDraft", b"y")
+        self.assertEqual(requests, [])
+        # Wait for the owner refresh, not just the streamed answer.
+        self.expect(b"Completed", b"Reviewed\r")
+        self.assertIn(b"OfflineAnswer", self.output)
+
+        # A new preview would replace alpha if setup or first send lost its pin.
+        self.expect(b"beta.txt", b"\x1be")
+        self.expect(b"OtherPreview", b"\x1b[B\r")
+        self.expect(b"PinnedOnly", b"\x1bOP!alpha.txt\r")
+        self.expect(LEAVE, b"\x1bOP/quit\r")
+        self.finished(0)
+        self.assertEqual([path for path, _ in requests], ["/api/chat"])
+        body = requests[0][1]
+        self.assertEqual(body["model"], "fixture")
+        self.assertEqual([m["content"] for m in body["messages"] if m["role"] == "user"],
+                         ["FirstDraftReviewed"])
+        self.assertNotIn("PinnedOnly", json.dumps(body))
+        self.assertTrue(list(self.home.rglob("sessions.sqlite3")))
+
     def test_cold_subdirectory_keeps_files_local_while_reviewing_git(self):
         project = tempfile.TemporaryDirectory()
         self.addCleanup(project.cleanup)
@@ -395,13 +466,7 @@ class NativeTerminal(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = HTTPServer(("127.0.0.1", 0), Catalog)
-        self.addCleanup(server.server_close)
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}".encode()
+        url = self.serve_fixture(Catalog)
 
         self.launch()
         self.expect(b"Ask")

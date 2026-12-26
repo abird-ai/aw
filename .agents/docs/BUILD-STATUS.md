@@ -45,12 +45,13 @@ output or pass the actual path via the probe's override (for example
 `AW_TEST_BINARY`). `cargo metadata --locked --no-deps --format-version 1` gives
 `target_directory` for the selected checkout and environment.
 
-Linux native terminal smoke (full CLI, Python 3.11+, no model requests):
+Linux native terminal smoke (full CLI, Python 3.11+, loopback fixtures only):
 `AW_TEST_BINARY=/absolute/path/to/aw python3 tests/native_tui_pty.py -v`.
 It checks screen ownership across Agent/Workspace switches and resize
 (including `NO_COLOR=1`), browsing a dirty Git subdirectory before setup,
 draft recovery without a Session database, empty exit,
-Connections against a loopback catalog, a saved shell override on explicit
+Connections against a loopback catalog, one reviewed first send with a
+pinned file and a synthetic Ollama reply, a saved shell override on explicit
 terminal launch, and terminal restoration on a signal in compat mode.
 
 ## Validate the current candidate
