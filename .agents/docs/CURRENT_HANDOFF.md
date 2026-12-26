@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 59/59, provider media 145/145, CLI HTTP 40/40,
+  passed. Inference 59/59, provider media 146/146, CLI HTTP 40/40,
   five-codec CLI, Chrome, recovery, native PTY 16/16, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -25,9 +25,10 @@
   is available in the SDK and CLI. Conflicting rows (including Gemini
   generation exclusions), malformed limits, method lists or pagination
   fields fail refresh without replacing the prior snapshot. This includes
-  malformed containers for tool and thinking flags. Refresh
-  explicitly to pick up tighter limits; no migration or grant. Local
-  context limits apply to generation even without a snapshot.
+  malformed tool and thinking containers, native reasoning flags and
+  Messages lifecycle values. Refresh explicitly to pick up tighter
+  limits; no migration or grant. Local context limits apply to generation
+  even without a snapshot.
   `aw model show` resolves the requested ID, not unrelated catalog rows.
   A personal capability correction cannot lift a selected snapshot denial.
   Gemini model paths and Azure deployment names are checked during

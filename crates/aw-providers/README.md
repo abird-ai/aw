@@ -307,6 +307,10 @@ user's settings elsewhere.
   `top_provider` and OpenRouter `architecture` must be objects. The same
   rule applies to `capabilities` and its nested `supports` (compatible
   Chat and Responses) or `thinking` (Messages).
+  Native compatible `reasoning` accepts booleans or opaque objects;
+  only OpenRouter interprets a reasoning descriptor. Messages
+  `lifecycle` accepts `active`, `deprecated` or `retired`. Missing and
+  null values remain unknown.
   A mistyped Gemini `nextPageToken` or Anthropic `has_more` fails
   refresh rather than ending it early.
   Within one row the tighter output ceiling and any explicit tool denial

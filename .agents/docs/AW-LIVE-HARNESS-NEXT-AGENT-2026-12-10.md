@@ -164,8 +164,9 @@ test_responses_input.py covers two-page Gemini refresh. A bad cursor,
 malformed list or conflicting generation eligibility in either order
 cannot replace a usable snapshot. Check Gemini thinking defaults after
 a reset, including a snapshot denial and temperature zero.
-Malformed top_provider, OpenRouter architecture or nested tool and
-thinking flags cannot erase previous observations.
+Malformed top_provider, OpenRouter architecture, tool and thinking
+flags or Messages lifecycle values cannot erase previous observations.
+Only OpenRouter interprets object-shaped reasoning descriptors.
 A selected effort list constrains resolved DeepSeek levels, not switches
 or deterministic text. Use ModelContract::wire_effort for admission and
 encoding. Request resets of Responses verbosity or Ollama thinking last

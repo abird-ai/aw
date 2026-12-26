@@ -516,6 +516,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Typed contracts and discovery
 
+- [x] A malformed refresh replaced Chat `reasoning: false` or Messages
+  `lifecycle: "retired"` and allowed a loopback POST. Reject invalid
+  flags and lifecycle values before cache replacement. Missing and null
+  remain unknown. Keep compatible reasoning descriptors opaque outside
+  OpenRouter. Both saved denials block the next request without a POST.
+  Provider 146/146, HTTP full 40/40 and stateless 32/32, fmt, scoped
+  strict Clippy, builds, five codecs, cold recovery, Chrome and PTY
+  16/16 passed.
+
 - [x] With an empty cache, a valid Gemini 2.5 Pro budget of 128 failed
   `Cache::detail` and `aw model show` because unrelated bundled 3.x
   models reject budgets. Resolve only the requested ID after merging

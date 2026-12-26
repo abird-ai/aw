@@ -344,11 +344,12 @@ fn collect_page(
                 info.input_tokens = token_limit(&entry["max_input_tokens"])?;
                 info.output_tokens = token_limit(&entry["max_tokens"])?;
                 info.supports_thinking = capability_flag(entry, "thinking", "supported")?;
-                info.lifecycle = entry
-                    .get("lifecycle")
-                    .and_then(Value::as_str)
-                    .filter(|v| matches!(*v, "active" | "deprecated" | "retired"))
-                    .map(str::to_owned);
+                // ModelInfo::validate checks the exact lifecycle vocabulary.
+                info.lifecycle = match &entry["lifecycle"] {
+                    Value::Null => None,
+                    Value::String(status) => Some(status.clone()),
+                    _ => return Err(Error::Protocol("invalid catalog lifecycle")),
+                };
             }
             ProviderKind::Gemini => {
                 info.display_name = label(entry, "displayName");
@@ -368,7 +369,15 @@ fn collect_page(
                     .into_iter()
                     .chain(token_limit(&top_provider["max_completion_tokens"])?)
                     .min();
-                info.supports_thinking = entry.get("reasoning").and_then(Value::as_bool);
+                // Compatible roots can expose opaque reasoning descriptors.
+                // Only OpenRouter interprets those objects.
+                let reasoning = &entry["reasoning"];
+                info.supports_thinking = if route == CatalogRoute::Models && !reasoning.is_object()
+                {
+                    catalog_flag(reasoning)?
+                } else {
+                    reasoning.as_bool()
+                };
                 let parameters = &entry["supported_parameters"];
                 let listed = listed(parameters, "tools")?;
                 let calls = capability_flag(entry, "supports", "tool_calls")?;
@@ -799,6 +808,51 @@ mod tests {
                     "selected model rejects reasoning control"
                 ))
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_reasoning_and_lifecycle_reject_malformed_observations() -> Result<()> {
+        use crate::config::ReasoningEffort;
+        use serde_json::json;
+
+        for (kind, field, denial, invalid) in [
+            (
+                ProviderKind::Openai,
+                "reasoning",
+                json!(false),
+                [json!("false"), json!([])],
+            ),
+            (
+                ProviderKind::Anthropic,
+                "lifecycle",
+                json!("retired"),
+                [json!(false), json!("retired ")],
+            ),
+        ] {
+            let mut p = profile(kind, "https://models.invalid/v1");
+            if kind == ProviderKind::Openai {
+                p.reasoning_effort = Some(ReasoningEffort::High);
+            }
+            let contract = p.resolve_model("writer")?;
+            let parse = |value| {
+                parse_page(
+                    kind,
+                    &json!({"data":[{"id":"writer",(field):value}]}),
+                    false,
+                )
+            };
+            let (models, _) = parse(denial)?;
+            assert!(matches!(
+                models[0].admit(contract),
+                Err(Error::Unavailable(_))
+            ));
+            let (unknown, _) = parse(Value::Null)?;
+            unknown[0].admit(contract)?;
+            for bad in invalid {
+                assert!(parse(bad.clone()).is_err(), "{field}: {bad}");
+            }
         }
         Ok(())
     }
