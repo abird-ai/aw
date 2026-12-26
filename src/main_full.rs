@@ -2689,8 +2689,9 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
+    let local_jsonl = local_one_shot && args.output == aw::headless::Output::Jsonl;
     let selection_error = |error| {
-        if local_one_shot {
+        if local_jsonl {
             option_error(error, true)
         } else {
             Err(error)
@@ -2932,6 +2933,9 @@ fn run_agent_with_shell_containment(
         resources_cli::SessionStoreBackendArg::Jsonl
     );
     if args.agent_ref.is_some() {
+        if local_jsonl {
+            return selection_error(Error::Denied("--agent-ref requires local SQLite Agent startup"));
+        }
         if args.no_state
             || using_jsonl
             || wants_workspace
@@ -3095,7 +3099,10 @@ fn run_agent_with_shell_containment(
     }
     let cfg = match launch_config {
         Some(cfg) => cfg,
-        None => aw::connection_keys::load(args.config.as_deref())?,
+        None => match aw::connection_keys::load(args.config.as_deref()) {
+            Ok(cfg) => cfg,
+            Err(error) => return selection_error(error),
+        },
     };
     let ui_config = cfg.ui.clone();
     let mut file_config = cfg.clone();
@@ -3335,8 +3342,13 @@ fn run_agent_with_shell_containment(
     };
     let turn_options = if local_one_shot {
         match args.turn_options.preflight(turn_options, &profile) {
+            // No Agent was activated. The general print path must treat
+            // errors after activation as potentially needing inspection.
+            Ok(_) if local_jsonl && profile.model.is_none() => {
+                return selection_error(Error::Config("model missing".into()));
+            }
             Ok(options) => options,
-            Err(error) => return option_error(error, true),
+            Err(error) => return selection_error(error),
         }
     } else {
         turn_options

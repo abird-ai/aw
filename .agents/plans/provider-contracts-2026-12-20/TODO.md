@@ -285,6 +285,20 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] At `4020f649`, invalid saved profiles and shared model policies
+  printed stderr alone in local memory-only JSONL. So did a SQLite
+  Agent reference without per-request settings. A missing model needed
+  inspection unless snapshot admission was requested. Report these
+  pre-activation refusals through the existing selection error path.
+  Do not infer a default from a one-entry model list or reclassify
+  errors after Agent activation.
+  Provider media 139/139, HTTP 34/34, headless 10/10; fmt, strict
+  scoped Clippy, feature cuts (two existing warnings) and CLI build
+  passed. Corrected a plain-text probe to allow the existing trailing
+  newline on late account failure. All 12 paired JSONL/text checks,
+  redacted diagnostics, three positive model selections, five codecs,
+  cold recovery, Chrome and PTY 15/15 passed.
+
 - [x] At `1ca51351`, Flash-Lite omission and a reset of an inherited
   zero budget both passed a local thinking denial despite a selected
   SDK default-on observation. Reject that conflict: neither sends off.

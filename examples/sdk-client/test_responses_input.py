@@ -252,9 +252,10 @@ def exercise(aw, root, server):
             stdin=subprocess.DEVNULL, tools=True, model="fixture"):
         base = f"http://127.0.0.1:{server.server_port}" + {"gemini": "/v1beta", "ollama": ""}.get(profile, "/v1")
         tool_args = ["--tools-mode", "read-only", "--tools-allow", "read"] if tools else ["--tools-mode", "off"]
+        model_args = ["--model-id", model] if model is not None else []
         args = [aw, "--state-memory-only", "--output-print", "--output-format", "jsonl",
                 "--provider-profile", profile, "--provider-base-url", base,
-                "--model-id", model, *tool_args, "--tools-root", root, *parts]
+                *model_args, *tool_args, "--tools-root", root, *parts]
         if image_path is not None:
             args.extend(["--agent-input-image", image_path])
         if profile in ("gemini", "anthropic"):
@@ -296,8 +297,9 @@ def exercise(aw, root, server):
     model = {"id": "fixture", "max_output_tokens": 256,
              "top_provider": {"max_completion_tokens": 1024}, "supported_parameters": ["tools"]}
     config = root / "profile.toml"
-    work_profile = ('[profiles.work]\nkind = "openai-responses"\nmodel = "fixture"\n'
+    profile_base = ('[profiles.work]\nkind = "openai-responses"\n'
                     f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n')
+    work_profile = profile_base + 'model = "fixture"\n'
     # An implicit Responses schema still writes Options, before any snapshot lookup.
     config.write_text(work_profile + '[profiles.work.policy.models.fixture]\noverrides.options = []\n')
     for extra in (["--model-require-snapshot"], []):
@@ -306,6 +308,20 @@ def exercise(aw, root, server):
         frame = json.loads(proc.stdout)
         assert frame["type"] == "error" and frame["data"] == {
             "code": "invalid_configuration", "needs_inspection": False}, frame
+
+    def selection_error(code, profile="work", flags=(), model="fixture"):
+        proc = run(profile=profile, model=model, parts=["--config-file", config, *flags], tools=False, with_schema=False)
+        assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
+        assert not proc.stderr and proc.stdout, proc
+        frame = json.loads(proc.stdout)
+        assert frame["v"] == 1 and frame["type"] == "error", frame
+        assert frame["data"] == {"code": code, "needs_inspection": False}, frame
+
+    for saved in (work_profile + 'max_tokens = 0\n',
+                  work_profile + '[model_policy.organization.all.defaults]\nmax_tokens = 0\n',
+                  profile_base + 'models = ["candidate"]\n'):
+        config.write_text(saved)
+        selection_error("invalid_configuration", model=None)
 
     config.write_text(work_profile + '[profiles.work.model_capabilities.fixture]\ncontext_tokens = 512\n')
     # Refuse invalid Session settings regardless of a per-Turn override.
@@ -316,16 +332,12 @@ def exercise(aw, root, server):
         ("invalid_configuration", "work", [policy, '{"max_tokens":0}', *request]),
         ("denied", "work", [policy, '{"exclude":["fixture"]}', *request]),
         ("denied", "work", ["--account-id", "unbound", *request]),
+        ("denied", "work", ["--agent-ref", "/d:local/i:test/p:repo/a:root"]),
         ("denied", "work", ["--agent-ref", "/d:local/i:test/p:repo/a:root", policy, "{}"]),
         ("invalid_configuration", "missing", request),
         ("invalid_configuration", "work", ["--auth-api-key-env", "bad env name"]),
     ]:
-        proc = run(profile=profile, parts=["--config-file", config, *flags], tools=False, with_schema=False)
-        assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
-        assert not proc.stderr and proc.stdout, proc
-        frame = json.loads(proc.stdout)
-        assert frame["v"] == 1 and frame["type"] == "error", frame
-        assert frame["data"] == {"code": code, "needs_inspection": False}, frame
+        selection_error(code, profile, flags)
 
     snapshot = ["--config-file", config, "--model-require-snapshot"]
     proc = run(profile="work", parts=[*snapshot, *ordered])

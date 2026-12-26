@@ -821,9 +821,12 @@ The profile and Session policy must be valid before a request can
 override them. For example, Flash-Lite rejects a Session thinking
 budget of 128 even if the request asks for 512. With local memory-only
 print and `--output-format jsonl`, a profile selection or model policy
-failure returns exit 2 and one `error` frame. A policy exclusion or
-incompatible account or Agent selection returns `denied`. Argument
-syntax errors remain CLI diagnostics.
+failure returns exit 2 and one `error` frame. Invalid saved settings
+and a missing model fail before activation with `needs_inspection: false`.
+Listing one ID under `models` does not select it. A policy exclusion or
+incompatible account or Agent selection returns `denied`. Errors after
+activation can still require inspection. Argument syntax errors remain
+CLI diagnostics.
 
 Add `--model-require-snapshot` with or without `--model-request` to require
 a fresh [cached observation](SDK.md#require-a-model-snapshot) for this exact

@@ -30,8 +30,9 @@
   context limits apply to generation even without a snapshot.
   Gemini model paths and Azure deployment names are checked during
   generation preflight, not just when constructing the URL.
-  Local memory-only JSONL print reports profile and Session policy
-  failures before the Turn, even with a valid request override.
+  Local memory-only JSONL print reports saved and Session policy
+  failures, missing model and incompatible Agent selection before
+  the Turn, even with a valid request override.
   In an already selected SDK Turn, use the effective generation contract
   for media and visible tools, including any tighter snapshot limits.
   With live generation options, reject incompatible projected tool

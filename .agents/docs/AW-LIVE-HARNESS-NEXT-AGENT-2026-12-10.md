@@ -113,7 +113,8 @@ Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.
 Gemini and Azure check model paths in generation preflight. The full
 memory-only print path also checks inherited settings with no override.
-Profile selection and Session policy refusals use one JSONL error.
+Saved profile and Session policy refusals use one JSONL error.
+An allowed model list is not a selection, even with only one entry.
 A valid request does not repair an invalid Session during startup.
 In an already selected SDK Turn, check media and visible tools against
 the effective request, not the generation settings it replaced.
