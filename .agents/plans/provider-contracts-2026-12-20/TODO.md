@@ -790,8 +790,30 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   routing (11) and retry (5), core routing (4), harness admission (6),
   Actor and participant dispatch, HTTP (40), and 13 native loopback cases.
   Refused routes produced no POST, routing receipt or Actor Input.
+  Cold route-once resume with the same or a separate classifier used
+  the new Session cap (80, previously 96) without reclassification.
+  An incompatible model left the preference and both receipts intact.
   Formatting, strict CLI Clippy, durable and routing checks, RPC,
   five codecs, recovery, Chrome and PTY (16/16) passed.
+
+- [x] Native SQLite `/retry` reinstalled the saved provider, losing the
+  Session cap and sending to the old endpoint after a transfer. A changed
+  model could fail only after a fork, authorization and Actor Input.
+  Check the bound selection before forking and again before authorization.
+  Use the journal's stable identity fields, original consumed route and
+  active destination. Keep the new Agent's exact grant and settings.
+  A second lost response or a switch interrupted after forking could
+  leave the next attempt blocked by the same branch name. Give each
+  explicit fork a fresh name; never overwrite or resume a prior fork.
+  Verified 13 isolated PTY/SQLite retry cases: unchanged and resumed
+  caps (96 and 80), changed model, endpoint or allowlist refused with
+  no new branch, authorization, Actor Input or POST. Corrected selection
+  reused the hint. A third attempt kept two unknowns and one consumed
+  route; the 17th was refused. A pre-existing fork stayed untouched.
+  Owner/selection 17/17, Store routing, retry and recovery 20/20,
+  core routing 4/4, harness 6/6, HTTP 40/40, Actor, participant, headless,
+  strict Store and CLI Clippy, fmt, feature checks, RPC, five codecs,
+  recovery, Chrome and PTY 16/16 passed.
 
 - [x] Workspace ignored unsupported compaction and sent drafts to the
   default account despite a missing or different selector. Check the

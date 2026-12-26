@@ -72,6 +72,9 @@
   Fresh main routing pins the working account, model and destination to
   that live Agent. Check all possible working targets before a classifier
   request; retain the original grant and Session controls.
+  Native SQLite `/retry` checks the bound selection before the fork and
+  again before authorization. Reuse the original route, not the saved
+  provider's defaults. Preserve every prior unknown attempt.
   OAuth Responses omits advisory token and temperature preferences after
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or

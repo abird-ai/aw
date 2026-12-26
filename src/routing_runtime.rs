@@ -165,6 +165,25 @@ pub(crate) fn routing_input(
     Ok(input)
 }
 
+fn check_bound_target(
+    persistent: &PersistentSession,
+    selected: &ProviderSelection,
+    target: &RoutingTargetRef,
+) -> Result<()> {
+    let identity = selected.identity();
+    if target.account_id != identity.account_id || target.model != identity.model {
+        return Err(Error::Denied(
+            "selected provider differs from legacy bound Agent identity",
+        ));
+    }
+    if target.destination_fingerprint != persistent.binding.destination_fingerprint {
+        return Err(Error::Conflict(
+            "routing target differs from the active provider destination",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn select_main<C>(
     agent: &Agent,
     persistent: &PersistentSession,
@@ -210,26 +229,10 @@ where
         prompt,
         environment.request_timeout,
     )?;
-    let check_working = |target: &RoutingTargetRef| {
-        if environment.bound_actor {
-            let identity = default.identity();
-            if target.account_id != identity.account_id || target.model != identity.model {
-                return Err(Error::Denied(
-                    "selected provider differs from legacy bound Agent identity",
-                ));
-            }
-            if target.destination_fingerprint != persistent.binding.destination_fingerprint {
-                return Err(Error::Conflict(
-                    "routing target differs from the active provider destination",
-                ));
-            }
-        }
-        Ok(())
-    };
     let select_working = |id: &str| -> Result<ProviderSelection> {
         let target = target(strategy, id).map_err(|error| Error::Config(error.to_string()))?;
-        check_working(target)?;
         let selected = if environment.bound_actor {
+            check_bound_target(persistent, &default, target)?;
             // Re-registering even the same ID would replace the live grant
             // and drop Session settings from the installed provider.
             default.clone()
@@ -285,7 +288,9 @@ where
     // A classifier can choose any candidate. Never prune the immutable
     // evidence or pay for a decision the bound Actor cannot consume.
     if environment.bound_actor {
-        strategy.candidates.iter().try_for_each(check_working)?;
+        for candidate in &strategy.candidates {
+            check_bound_target(persistent, &default, candidate)?;
+        }
         default.revalidate()?;
     }
     let classifier = strategy.classifier.as_ref().ok_or(Error::Storage(
@@ -397,6 +402,7 @@ pub(crate) fn select_routed_retry(
     idle_timeout: std::time::Duration,
     routing_operation_id: &str,
     original: &aw_agent_core::InvocationIdentity,
+    bound: Option<ProviderSelection>,
 ) -> Result<ProviderSelection> {
     let operation = persistent
         .store
@@ -409,14 +415,7 @@ pub(crate) fn select_routed_retry(
     let recorded = operation.working_identity.as_ref().ok_or(Error::Storage(
         "consumed routing receipt has no working identity",
     ))?;
-    if recorded.actor != original.actor
-        || recorded.account_id != original.account_id
-        || recorded.account_owner != original.account_owner
-        || recorded.payer != original.payer
-        || recorded.credential_custody != original.credential_custody
-        || recorded.inference_executor != original.inference_executor
-        || recorded.model != original.model
-    {
+    if !aw_store::same_retry_destination(recorded, original) {
         return Err(Error::Conflict(
             "routed retry identity differs from the original logical operation",
         ));
@@ -438,6 +437,11 @@ pub(crate) fn select_routed_retry(
         ));
     }
     let profiles = preflight_strategy(file_config, &strategy.definition)?;
+    if let Some(selected) = bound {
+        check_bound_target(persistent, &selected, target)?;
+        selected.revalidate()?;
+        return Ok(selected);
+    }
     let selected = register_target(agent, &persistent.store, &profiles, target, idle_timeout)?;
     selected.revalidate()?;
     Ok(selected)

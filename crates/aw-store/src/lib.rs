@@ -210,7 +210,7 @@ pub use job_exposure::{
     HostTurnListing, JobRootPager, PreparedRootPage, PreparedTurnTimeline, TurnPageDecision,
     TurnTimelineItem, TurnTimelinePage,
 };
-pub use journal::{SessionHandle, SessionOperationGuard};
+pub use journal::{same_retry_destination, SessionHandle, SessionOperationGuard};
 pub use model_agent_pause::{
     model_agent_pause_id, ModelAgentPauseFact, ModelAgentPauseRequest, ModelAgentPauseState,
 };

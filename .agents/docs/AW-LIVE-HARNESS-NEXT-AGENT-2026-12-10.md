@@ -107,6 +107,9 @@ Workspace prompts must not fall back from an explicit account. Reject
 same-user Actor identity mismatches before submitting Input.
 Fresh main routes must preserve the working lease and Session controls.
 Check the known target or all classifier candidates before admission.
+On native SQLite `/retry`, check the live identity and original route
+before forking, then reselect after switching branches. Use the current
+Session controls. Do not reclassify or replay an unknown attempt.
 Restore history before publishing a new Agent or Job runtime on a
 profile edit. A Job-bound memory Agent cannot transfer history.
 Profile defaults and /compaction select live methods. After /model-policy

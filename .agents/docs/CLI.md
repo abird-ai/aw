@@ -1277,6 +1277,14 @@ The working request keeps the live grant and Session settings. A
 classifier on that account needs an already granted model. A separately
 configured classifier account does not become the working account.
 
+When native SQLite offers a durable retry, `/retry` requests a **new
+attempt** from the original head. It may incur another charge. Earlier
+unknown usage stays unknown. The bound Agent must still match the
+original provider identity. A routed retry uses the consumed decision
+and current Session settings, not a new classification. Changing models
+or moving the endpoint does not retarget that decision, even with
+`--context-allow-transfer`. Restore a compatible selection before retrying.
+
 Shared credentials are administered under `aw provider-account`; native rotating login/refresh state is administered under `aw auth`. Raw provider keys and refresh bearers are private-file material, not ordinary CLI-string arguments.
 
 ### 3.3 Explicit materialized-fact context

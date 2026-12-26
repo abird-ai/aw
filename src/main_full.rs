@@ -7862,6 +7862,85 @@ impl Host {
         self.resources.render_prompt(self.project.as_ref(), text)
     }
 
+    fn prepare_durable_retry(&mut self, operation: &str) -> Result<(String, u32)> {
+        let saved = self.stored()?;
+        let op = saved.store.durable_operation(&saved.actor, operation)?;
+        if self.agent.as_ref().is_some_and(Agent::needs_reconciliation) {
+            return Err(Error::Denied(
+                "inspect and acknowledge uncertain effects before switching Agents",
+            ));
+        }
+        if op.retry_policy.mode != aw_store::RetryMode::Interactive {
+            return Err(Error::Denied(
+                "autonomous retry authority belongs to its persisted policy",
+            ));
+        }
+        if op.attempts >= op.retry_policy.max_attempts {
+            return Err(Error::Limit("retry attempt limit reached"));
+        }
+        // A fork is already durable. Check the bound grant before creating it.
+        if self.agent_jobs_owner.is_some() {
+            self.retry_selection(saved, &op.identity, op.routing_operation_id.as_deref())?;
+        }
+        let attempt = op.attempts + 1;
+        let suffix = op.id.get(op.id.len().saturating_sub(8)..).unwrap_or(&op.id);
+        // An interrupted switch can leave a fork without consuming the attempt.
+        let nonce = getrandom::u64().map_err(|_| Error::Storage("retry branch nonce unavailable"))?;
+        let name = format!("retry-{suffix}-{attempt}-{nonce:016x}");
+        let branch = saved.fork(&name, Some(&op.origin_head))?;
+        self.replace(branch)?;
+        self.next_retry_operation = Some(op.id);
+        Ok((op.prompt, attempt))
+    }
+
+    fn retry_selection(
+        &self,
+        saved: &PersistentSession,
+        original: &aw_agent_core::InvocationIdentity,
+        route: Option<&str>,
+    ) -> Result<aw::ProviderSelection> {
+        let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
+        let bound = self
+            .agent_jobs_owner
+            .as_ref()
+            .map(|_| agent.default_selection())
+            .transpose()?;
+        let selected = if let Some(route) = route {
+            #[cfg(feature = "routing")]
+            {
+                routing_runtime::select_routed_retry(
+                    agent,
+                    saved,
+                    &self.file_config,
+                    self.settings.idle_timeout,
+                    route,
+                    original,
+                    bound,
+                )?
+            }
+            #[cfg(not(feature = "routing"))]
+            {
+                let _ = (saved, route);
+                return Err(Error::Config(
+                    "this build cannot retry a routed operation; use a build with routing support"
+                        .into(),
+                ));
+            }
+        } else if let Some(selected) = bound {
+            selected
+        } else {
+            agent
+                .provider_accounts()
+                .select(agent.actor(), &original.account_id, &original.model)?
+        };
+        if !aw_store::same_retry_destination(original, selected.identity()) {
+            return Err(Error::Denied(
+                "same-context retry must keep the original account/model/payer/custody/executor selection",
+            ));
+        }
+        Ok(selected)
+    }
+
     fn prompt_prepared_with(
         &mut self,
         text: String,
@@ -7882,25 +7961,33 @@ impl Host {
         {
             self.last_route_operation = None;
         }
-        let mut retry_identity: Option<aw_agent_core::InvocationIdentity> = None;
-        let mut retry_routing_operation: Option<String> = None;
         let mut _retry_binding = None;
-        if let Some(operation) = self.next_retry_operation.take() {
+        let requested = if let Some(operation) = self.next_retry_operation.take() {
             let p = self
                 .persistent
                 .as_ref()
                 .ok_or(Error::Denied("durable retry requires a saved session"))?;
-            let op = p.store.authorize_retry(&p.actor, &operation)?;
+            // A branch switch can rebuild the Agent. Check its live selection
+            // again before arming the retry. Unbound registration still needs
+            // prior authorization.
+            let bound = self.agent_jobs_owner.is_some();
+            let op = if bound {
+                p.store.durable_operation(&p.actor, &operation)?
+            } else {
+                p.store.authorize_retry(&p.actor, &operation)?
+            };
             if op.prompt != text {
                 return Err(Error::Conflict(
                     "durable retry prompt changed; create a new operation instead",
                 ));
             }
-            retry_identity = Some(op.identity.clone());
-            retry_routing_operation = op.routing_operation_id.clone();
+            let selected = self.retry_selection(p, &op.identity, op.routing_operation_id.as_deref())?;
+            if bound {
+                p.store.authorize_retry(&p.actor, &operation)?;
+            }
             _retry_binding = Some(p.handle.bind_retry_operation_scoped(operation)?);
-        }
-        let explicit = if retry_identity.is_none() && self.account_selector.is_some() {
+            Some(selected)
+        } else if self.account_selector.is_some() {
             Some(self.direct_prompt_selection()?)
         } else {
             None
@@ -7927,47 +8014,9 @@ impl Host {
                 _ = token.cancelled() => {},
             }
         };
-        let retry_selected = if let Some(identity) = retry_identity.as_ref() {
-            #[cfg(feature = "routing")]
-            if let Some(route_operation) = retry_routing_operation.as_deref() {
-                let persistent = self.persistent.as_ref().ok_or(Error::Denied(
-                    "routed retry requires a saved SQLite session",
-                ))?;
-                Some(routing_runtime::select_routed_retry(
-                    &*agent,
-                    persistent,
-                    &self.file_config,
-                    self.settings.idle_timeout,
-                    route_operation,
-                    identity,
-                )?)
-            } else {
-                Some(agent.provider_accounts().select(
-                    agent.actor(),
-                    &identity.account_id,
-                    &identity.model,
-                )?)
-            }
-            #[cfg(not(feature = "routing"))]
-            {
-                if retry_routing_operation.is_some() {
-                    return Err(Error::Config(
-                        "this build cannot retry a routed operation; use a build with routing support"
-                            .into(),
-                    ));
-                }
-                Some(agent.provider_accounts().select(
-                    agent.actor(),
-                    &identity.account_id,
-                    &identity.model,
-                )?)
-            }
-        } else {
-            None
-        };
         #[cfg(feature = "routing")]
         let mut _routing_binding = None;
-        let selected = if let Some(selected) = retry_selected.or(explicit) {
+        let selected = if let Some(selected) = requested {
             Some(selected)
         } else {
             #[cfg(feature = "routing")]
@@ -9974,35 +10023,9 @@ fn interactive(
                         .ok()
                         .and_then(|h| h.into_iter().rev().find(|h| h.kind == "retry_available"))
                     {
-                        Some(h) => match p.store.durable_operation(&p.actor, &h.operation_id) {
-                            Ok(op) => {
-                                let retry_name = format!(
-                                    "retry-{}",
-                                    op.id
-                                        .chars()
-                                        .rev()
-                                        .take(8)
-                                        .collect::<String>()
-                                        .chars()
-                                        .rev()
-                                        .collect::<String>()
-                                );
-                                let new = match p.fork(&retry_name, Some(&op.origin_head)) {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        feedback.line(format_args!("aw: cannot create exact retry branch: {e}"));
-                                        continue;
-                                    }
-                                };
-                                let prompt = op.prompt.clone();
-                                let op_id = op.id.clone();
-                                let attempt = op.attempts + 1;
-                                if let Err(e) = host.replace(new) {
-                                    feedback.line(format_args!("aw: {e}"));
-                                    continue;
-                                }
-                                feedback.line(format_args!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {}.",attempt));
-                                host.next_retry_operation = Some(op_id);
+                        Some(h) => match host.prepare_durable_retry(&h.operation_id) {
+                            Ok((prompt, attempt)) => {
+                                feedback.line(format_args!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {attempt}."));
                                 prompt
                             }
                             Err(e) => {

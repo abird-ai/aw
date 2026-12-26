@@ -1470,6 +1470,14 @@ mod branch_reader_tests {
         assert_eq!(op.working_identity.as_ref(), Some(original.identity()));
         assert!(op.consumed_at.is_some());
 
+        // Inspect the consumed target without arming another attempt.
+        let retry = host.retry_selection(&saved, original.identity(), Some(&op.id))?;
+        assert!(
+            retry.same_selection(&original),
+            "retry changed the installed provider"
+        );
+        original.revalidate()?;
+
         // A newly pinned saved destination is not the running Agent's.
         let moved = host.file_config.profiles.get_mut("llama").unwrap();
         moved.base_url = "http://127.0.0.1:2/v1".into();
@@ -1484,6 +1492,80 @@ mod branch_reader_tests {
         ));
         assert!(host.last_route_operation.is_none());
         original.revalidate()?;
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn durable_retry_checks_the_live_model_before_each_fork() -> Result<()> {
+        use aw_agent_core::{CompletionFuture, DeltaSink, Message, Provider};
+
+        struct Lost;
+        impl Provider for Lost {
+            fn stream<'a>(
+                &'a self,
+                _: &'a [Message],
+                _: &'a str,
+                _: &'a mut DeltaSink<'_>,
+            ) -> CompletionFuture<'a> {
+                Box::pin(async { Err(Error::Unavailable("lost response")) })
+            }
+        }
+
+        let root = crate::test_support::temp_dir("bound-retry");
+        let (mut host, _) = prompt_host(&root, true)?;
+        let saved = host.stored()?.clone();
+        let lose = |host: &mut Host, prompt| -> Result<()> {
+            let agent = host.agent.as_ref().unwrap();
+            agent.register_provider_account(
+                aw::AccountDescriptor::personal(
+                    "llama",
+                    agent.actor().clone(),
+                    "local",
+                    ["fixture".into(), "small".into()],
+                ),
+                Arc::new(Lost),
+            )?;
+            let turn = host.prompt_prepared_with(prompt, CancellationToken::new(), |_| Ok(()))?;
+            assert_eq!(turn.outcome, aw::conversation::Outcome::Failed);
+            Ok(())
+        };
+        lose(&mut host, "draft".into())?;
+        let hints = saved
+            .store
+            .recovery_hints(&saved.actor, Some(saved.handle.session_id()))?;
+        let id = &hints
+            .iter()
+            .find(|h| h.kind == "retry_available")
+            .unwrap()
+            .operation_id;
+        host.select_runtime_model("small")?;
+        assert!(matches!(
+            host.prepare_durable_retry(id),
+            Err(Error::Denied(_))
+        ));
+        assert!(host.next_retry_operation.is_none());
+        assert_eq!(saved.branches()?.len(), 1);
+
+        host.select_runtime_model("fixture")?;
+        // Fail Agent construction after the durable fork, before admission.
+        host.pre_dispatch_retries = 3;
+        assert!(matches!(
+            host.prepare_durable_retry(id),
+            Err(Error::Config(_))
+        ));
+        assert!(host.next_retry_operation.is_none());
+        assert_eq!(saved.branches()?.len(), 2);
+        host.pre_dispatch_retries = 0;
+        let (prompt, attempt) = host.prepare_durable_retry(id)?;
+        assert_eq!(attempt, 2);
+        lose(&mut host, prompt)?;
+        // Another lost response must not collide with the first retry branch.
+        assert_eq!(host.prepare_durable_retry(id)?, ("draft".into(), 3));
+        assert_eq!(saved.branches()?.len(), 4);
+        let op = saved.store.durable_operation(&saved.actor, id)?;
+        assert_eq!((op.attempts, op.unknown_attempts), (2, 2));
+        assert_eq!(host.stored()?.handle.branch()?.head, op.origin_head);
         std::fs::remove_dir(root)?;
         Ok(())
     }

@@ -503,7 +503,10 @@ pub(crate) fn require_participant_child_attempt_in(
     Ok(())
 }
 
-fn same_retry_destination(
+/// Compare the stable identity fields required by the retry journal.
+/// A fresh lease or credential version is possible. This is not a grant
+/// check or proof of the original prompt, head or route destination.
+pub fn same_retry_destination(
     previous: &aw_agent_core::InvocationIdentity,
     current: &aw_agent_core::InvocationIdentity,
 ) -> bool {
