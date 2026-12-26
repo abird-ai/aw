@@ -117,6 +117,8 @@
   A structured refusal in another slot, even only in the final list,
   discards a confirmed call. Incomplete replies also discard proposals.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
+  Indexed text must match its terminal message before tool release
+  or replay, even if the combined answer is unchanged.
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.
   An unsupported standalone output item can leave observed usage

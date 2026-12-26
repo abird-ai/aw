@@ -1526,6 +1526,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] On `e0ef348d`, matching completed items and identical total
+  text hid a changed message boundary. In-band Echo ran; six isolated
+  CLI streams sent a synthetic read result on a second POST. Check
+  each indexed text span against its terminal message before cutting
+  private output. Keep 7/2 tokens unconfirmed on conflict; no tool,
+  replay, method switch or change to the accepted context digest.
+  Isolated `aw --state-backend jsonl --output-print --output-format
+  jsonl --tools-mode read-only --tools-allow read`: 12/12. Indexed,
+  unindexed and mixed UTF-8 passed; all nine conflicts stopped after
+  one POST. `cargo test -p aw-cli --test http_providers` 59/59,
+  stateless 48/48, including reruns with both directions and exact
+  replay. Provider media library 164/164, tool loop 16/16, retry 6/6,
+  fmt, scoped strict Clippy, feature checks, CLI build, five codecs,
+  attachment and structured recovery, both Chrome workflows and
+  PTY 16/16 passed. Two existing non-durable warnings.
+
 - [x] Standalone `/responses/compact` with an unsupported output
   item kept 10/3 tokens including four cache reads on the unconfirmed
   report. Matched operation and source. No receipt, settlement,

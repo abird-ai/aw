@@ -149,9 +149,11 @@ structured refusal or incomplete handling. After argument or item
 confirmation, further bytes on that slot invalidate the proposal.
 For strict answers, a refusal in any slot discards all calls. The meter
 can have a terminal report even though the Turn is incomplete.
-Keep private windows with the live executor. Recheck live journal scope
-before replay and HTTP dispatch. A paid window incompatible with the
-model's tool settings stays pending, never pruned or resent.
+Keep private windows with the live executor. Conflicting indexed text
+blocks calls and replay; preserve observed usage as unconfirmed.
+Recheck live journal scope before replay and HTTP dispatch. A paid
+window incompatible with the model's tool settings stays pending,
+never pruned or resent.
 Usage on a rejected compact response does not establish a paid window
 or permission to settle or retry.
 Per-request overrides (including thinking budgets) require memory-only

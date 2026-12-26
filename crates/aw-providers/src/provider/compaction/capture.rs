@@ -4,7 +4,7 @@ use aw_agent_core::limits::{json_size_within, MAX_CONTEXT_BYTES, MAX_MESSAGES, M
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 pub(super) const MAX_WINDOW: usize = MAX_CONTEXT_BYTES * 2;
 
@@ -23,11 +23,20 @@ fn fingerprint(item: &Value) -> Result<[u8; 32]> {
     Ok(digest.finalize().into())
 }
 
+fn output_index(event: &Value) -> Option<usize> {
+    event["output_index"]
+        .as_u64()
+        .filter(|&i| i < MAX_MESSAGES as u64)
+        .map(|i| i as usize)
+}
+
 #[derive(Default)]
 pub(in crate::provider) struct Capture {
     pub(super) text: String,
     pub(super) output: Vec<Value>,
     done: BTreeMap<usize, [u8; 32]>,
+    // A message is contiguous, so its first and last indexed bytes suffice.
+    spans: BTreeMap<usize, Range<usize>>,
 }
 
 impl Capture {
@@ -35,18 +44,25 @@ impl Capture {
         match kind {
             "response.output_text.delta" => {
                 if let Some(delta) = event["delta"].as_str() {
-                    if self.text.len() + delta.len() > MAX_OUTPUT_BYTES {
+                    let start = self.text.len();
+                    let end = start + delta.len();
+                    if end > MAX_OUTPUT_BYTES {
                         return Err(Error::Limit("Responses visible output too large"));
+                    }
+                    if !delta.is_empty() && !event["output_index"].is_null() {
+                        // One unmatched slot for invalid indices. Wait for terminal usage.
+                        let index = output_index(event).unwrap_or(MAX_MESSAGES);
+                        self.spans
+                            .entry(index)
+                            .and_modify(|span| span.end = end)
+                            .or_insert(start..end);
                     }
                     self.text.push_str(delta);
                 }
             }
             "response.output_item.done" => {
-                let index = event["output_index"]
-                    .as_u64()
-                    .filter(|&i| i < MAX_MESSAGES as u64)
-                    .ok_or(Error::Protocol("invalid Responses output index"))?
-                    as usize;
+                let index =
+                    output_index(event).ok_or(Error::Protocol("invalid Responses output index"))?;
                 if self
                     .done
                     .insert(index, fingerprint(&event["item"])?)
@@ -56,7 +72,7 @@ impl Capture {
                 }
             }
             "response.completed" => {
-                let items = output(&event["response"], Some(&self.text))?;
+                let items = output(&event["response"], Some(self))?;
                 for (&index, digest) in &self.done {
                     if items.get(index).map(fingerprint).transpose()?.as_ref() != Some(digest) {
                         return Err(Error::Protocol(
@@ -74,15 +90,16 @@ impl Capture {
 
 /// Standalone windows can include retained user input and call results.
 /// Do not accept new instruction, configuration or tool-declaration items.
-pub(super) fn output<'a>(response: &'a Value, streamed: Option<&str>) -> Result<&'a [Value]> {
+pub(super) fn output<'a>(response: &'a Value, streamed: Option<&Capture>) -> Result<&'a [Value]> {
     let items = response["output"]
         .as_array()
         .filter(|items| !items.is_empty() && items.len() <= MAX_MESSAGES)
         .ok_or(Error::Protocol("missing or oversized Responses output"))?;
     bound(items)?;
-    let mut text = String::new();
+    let mut offset = 0;
+    let mut confirmed = 0;
     let mut compacted = false;
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         let kind = item["type"].as_str();
         match kind {
             Some("compaction" | "reasoning") => {
@@ -105,6 +122,7 @@ pub(super) fn output<'a>(response: &'a Value, streamed: Option<&str>) -> Result<
                 if item["content"].is_string() && streamed.is_none() {
                     continue;
                 }
+                let start = offset;
                 let parts = item["content"]
                     .as_array()
                     .ok_or(Error::Protocol("invalid Responses message"))?;
@@ -114,11 +132,22 @@ pub(super) fn output<'a>(response: &'a Value, streamed: Option<&str>) -> Result<
                     {
                         return Err(Error::Protocol("unsupported compacted message content"));
                     }
-                    text.push_str(
-                        part["text"]
-                            .as_str()
-                            .ok_or(Error::Protocol("missing Responses text"))?,
-                    );
+                    let text = part["text"]
+                        .as_str()
+                        .ok_or(Error::Protocol("missing Responses text"))?;
+                    let end = offset + text.len();
+                    if streamed.is_some_and(|s| s.text.get(offset..end) != Some(text)) {
+                        return Err(Error::Protocol("unconfirmed Responses output window"));
+                    }
+                    offset = end;
+                }
+                if let Some(span) = streamed.and_then(|s| s.spans.get(&index)) {
+                    if span.start < start || span.end > offset {
+                        return Err(Error::Protocol(
+                            "Responses text conflicts with its output index",
+                        ));
+                    }
+                    confirmed += 1;
                 }
             }
             Some("message") | None if streamed.is_none() && item["role"] == "user" => {
@@ -143,7 +172,9 @@ pub(super) fn output<'a>(response: &'a Value, streamed: Option<&str>) -> Result<
             _ => return Err(Error::Protocol("unsupported private Responses item")),
         }
     }
-    if streamed.is_some_and(|s| s != text) || (streamed.is_none() && !compacted) {
+    if streamed.is_some_and(|s| offset != s.text.len() || confirmed != s.spans.len())
+        || (streamed.is_none() && !compacted)
+    {
         return Err(Error::Protocol("unconfirmed Responses output window"));
     }
     Ok(items)

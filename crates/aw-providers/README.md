@@ -518,6 +518,9 @@ releases it; no carryover to another method or Session.
   on ordinary streamed `/responses` requests with `store:false`. Check
   completed items against the stream, then keep the latest encrypted
   compaction item and all following output in order. No extra request.
+  For private replay, each indexed text delta must fit its terminal
+  assistant message. Matching the combined text is not enough across
+  a cut. Unindexed text still counts toward the combined answer.
 - Standalone: after a committed Turn and separate paid intent, POST
   `/responses/compact` at the **same** destination. Send the current
   input array and instructions, not a new prompt or executable tools.

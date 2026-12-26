@@ -194,7 +194,11 @@ pub(super) fn events(text: &str, items: Vec<Value>) -> Reply {
             json!({"type":"response.output_text.delta","delta":text})
         ));
     }
-    for (index, item) in items.iter().enumerate() {
+    output_events(data, json!({"status":"completed","output":items}))
+}
+
+fn output_events(mut data: String, response: Value) -> Reply {
+    for (index, item) in response["output"].as_array().unwrap().iter().enumerate() {
         data.push_str(&format!(
             "data: {}\n\n",
             json!({"type":"response.output_item.done","item":item,"output_index":index})
@@ -202,7 +206,7 @@ pub(super) fn events(text: &str, items: Vec<Value>) -> Reply {
     }
     data.push_str(&format!(
         "data: {}\n\n",
-        json!({"type":"response.completed","response":{"status":"completed","output":items}})
+        json!({"type":"response.completed","response":response})
     ));
     (200, "text/event-stream", data.into_bytes())
 }
@@ -624,6 +628,79 @@ async fn responses_require_consistent_call_evidence() {
             assert!(reports.try_recv().is_err());
         }
     }
+}
+
+#[tokio::test]
+async fn in_band_checks_indexed_text_across_the_compaction_cut() -> Result<()> {
+    use aw::metering::Outcome as Dispatch;
+
+    let call = json!({"type":"function_call","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
+    // The stream always says "aβc". Only the claimed owners change.
+    for (middle, last, valid) in [
+        (Some(0), 2, true),
+        (None, 2, true),
+        (Some(0), 0, false),
+        (Some(2), 2, false),
+        (Some(1), 2, false),
+        (Some(4), 2, false),
+        (Some(u64::MAX), 2, false),
+    ] {
+        let mut data = String::new();
+        for (index, delta) in [(Some(0), "a"), (middle, "β"), (Some(last), "c")] {
+            let event =
+                json!({"type":"response.output_text.delta","output_index":index,"delta":delta});
+            data.push_str(&format!("data: {event}\n\n"));
+        }
+        let reply = output_events(
+            data,
+            json!({"status":"completed",
+            "output":[message("aβ"), compact_item(), message("c"), call],
+            "usage":{"input_tokens":7,"output_tokens":2}}),
+        );
+        let (base, mut requests) = script(vec![reply, answer("next")]).await;
+        let owner = Arc::new(Owner::default());
+        let (mut agent, _http, reports) = native(base, &owner, true);
+        install(
+            &mut agent,
+            Mode::InBand {
+                compact_threshold: 4096,
+            },
+        );
+        let source = agent.accepted_context_digest()?;
+        let turn = agent.prompt("source", pending(), |_| Ok(())).await?;
+        let report = reports.try_recv().unwrap();
+        let usage = &report.observation.usage.totals;
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(7), Some(2))
+        );
+        assert!(!serde_json::to_string(&(&report, &turn))
+            .unwrap()
+            .contains("opaque"));
+
+        if valid {
+            assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+            assert_eq!(report.outcome, Dispatch::Terminal);
+            let (_, body) = requests[1].try_recv().unwrap();
+            assert_eq!(
+                body["input"],
+                json!([compact_item(), message("c"), call,
+                {"type":"function_call_output","call_id":"call","output":"from-tool"}])
+            );
+        } else {
+            assert_eq!(
+                (turn.outcome, turn.tool_records.len()),
+                (Outcome::Failed, 0)
+            );
+            assert_eq!(report.outcome, Dispatch::Unconfirmed);
+            assert_eq!(agent.accepted_context_digest()?, source);
+            assert!(switch_off(&mut agent).is_err());
+            let _ = agent.prompt("follow", pending(), |_| Ok(())).await;
+            assert!(requests[1].try_recv().is_err(), "replayed conflicting text");
+            assert!(reports.try_recv().is_err());
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
