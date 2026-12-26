@@ -127,6 +127,8 @@
   callback, before reservation. No ledger or wire changes.
 - **Media follow-ups.** Messages and Gemini bind private tool context to
   attachment content and order, even without generation overrides.
+  Two PNGs separated by text stay on the original message on both
+  requests. Swapping them blocks replay before dispatch.
 - **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**
   `--output-schema` alone still requires Responses. For a memory-only
   Turn, add `--model-request '{"schema_protocol":"chat"}'` or the matching

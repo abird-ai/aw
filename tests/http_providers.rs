@@ -2451,23 +2451,32 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
     use serde_json::json;
     use std::sync::{mpsc, Arc};
 
-    let image = |png: &str| TurnOptions {
-        parts: vec![PromptPart::Media(
-            PromptMedia::from_bytes(STANDARD.decode(png).unwrap()).unwrap(),
-        )],
+    const WHITE: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==";
+    let image = |png: &str| {
+        PromptPart::Media(PromptMedia::from_bytes(STANDARD.decode(png).unwrap()).unwrap())
+    };
+    let original = TurnOptions {
+        parts: vec![image(PNG), PromptPart::Text("then".into()), image(WHITE)],
         ..Default::default()
     };
-    let original = image(PNG);
-    let changed = image("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==");
+    let mut changed = original.clone();
+    changed.parts.swap(0, 2);
     let prompt = TurnOptions::project_input_parts(&original.parts);
     assert_eq!(prompt, TurnOptions::project_input_parts(&changed.parts));
 
     let tools = [compaction::Echo.spec()];
-    for (kind, call, answer) in [
+    for (kind, call, answer, key, expected_user) in [
         (
             config::ProviderKind::Gemini,
             gemini_sse(json!({"functionCall":{"id":"a","name":"echo","args":{}}})),
             gemini_sse(json!({"text":"seen"})),
+            "contents",
+            json!({"role":"user","parts":[
+                {"inlineData":{"mimeType":"image/png","data":PNG}},
+                {"text":"then"},
+                {"inlineData":{"mimeType":"image/png","data":WHITE}},
+            ]}),
         ),
         (
             config::ProviderKind::Anthropic,
@@ -2476,9 +2485,15 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
                 "tool_use",
             ),
             messages_sse(json!({"type":"text","text":"seen"}), "end_turn"),
+            "messages",
+            json!({"role":"user","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}},
+                {"type":"text","text":"then"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":WHITE}},
+            ]}),
         ),
     ] {
-        let (base, requests) = script(vec![
+        let (base, mut requests) = script(vec![
             (200, "text/event-stream", call),
             (200, "text/event-stream", answer),
         ])
@@ -2522,14 +2537,22 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
             .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &changed)
             .await;
         assert!(matches!(bad, Err(Error::Denied(_))), "{kind:?}: {bad:?}");
+        assert!(matches!(
+            requests[1].try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         let good = http
             .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &original)
             .await?;
         assert!(good.meta.complete());
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Some(1), Some(1)]);
-        for request in requests {
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Some(2), Some(2)]);
+        for (round, request) in requests.into_iter().enumerate() {
             let (_, body) = request.await.unwrap();
-            assert!(body.to_string().contains(PNG));
+            assert_eq!(body[key][0], expected_user, "{kind:?} round {round}");
+            let payload = body.to_string();
+            for png in [PNG, WHITE] {
+                assert_eq!(payload.matches(png).count(), 1, "{kind:?} round {round}");
+            }
         }
     }
     Ok(())

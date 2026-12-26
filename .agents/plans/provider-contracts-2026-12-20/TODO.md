@@ -406,6 +406,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] Messages and Gemini SDK: PNG, text, then a different PNG.
+  Check the exact original user blocks, one copy of each image and
+  two metered images on both requests. Swapping the PNGs preserves
+  the public projection but fails before dispatch. No generation
+  override. Four memory-only CLI runs with `--agent-input-media` and
+  `--agent-input-text` preserved either order through a fixture read.
+  On `090d0f8a`, both standalone HTTP test builds failed to import
+  `base64`. Use the existing version as a test dependency, not a
+  runtime feature.
+  `cargo test -p aw-cli --test http_providers --no-default-features`
+  passed 46/46; adding `--features prompt-image` passed 48/48 and
+  `--features prompt-media` 49/49. Full HTTP 56/56, provider media
+  162/162, fmt, strict HTTP Clippy, full build, five CLI codecs and
+  cold attachment recovery passed. Two existing non-durable warnings.
+
 - [x] With an exact-model 1,024-token cap on Chat, `aw model refresh`
   then `aw --model-require-snapshot` sent 1,024 for native `["tools"]`
   or an absent list. An empty list stopped before POST. In contrast,

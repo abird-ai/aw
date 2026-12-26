@@ -213,7 +213,8 @@ encoding. Request resets of Responses verbosity or Ollama thinking last
 one Turn. A verbosity reset keeps the strict schema. Ollama's effort metadata
 in the HTTP test is SDK-supplied, not native discovery. Messages and
 Gemini bind private tool follow-ups to attachments even without
-generation overrides. Check tests/http_providers.rs.
+generation overrides. Check ordered PNGs in tests/http_providers.rs
+with standalone prompt-image, prompt-media and Full.
 OpenRouter: Chat and Responses explicit off send the effort "none".
 OpenAI-compatible Chat/Responses discovery retains an empty parameter
 list. Reject standalone DeepSeek switches, native Ollama booleans and
