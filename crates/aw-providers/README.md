@@ -360,7 +360,10 @@ user's settings elsewhere.
   even its default sends `think: false`.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
   pricing. The simple token projection omits conditional prices, discounts
-  and nonzero request fees. Use `Cache::quote` for the whole selected card.
+  and nonzero request fees. A separate five-minute cache-write rate
+  leaves the simple write rate unknown: the simple estimator cannot
+  split out those tokens. Input, output and read rates remain available.
+  Use `Cache::quote` for the whole selected card.
   Apply matching time windows in order, then only the highest exceeded
   prompt threshold. Tied rates must cover the same units. Exact picoUSD
   amounts agree across decimal spellings (`3e-6` and `0.000003`); a

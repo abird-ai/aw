@@ -677,6 +677,20 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] SDK `ReportedTariff::token_pricing` on `063601ac` returned a
+  14 µUSD estimate for 3 input, 2 output, 1 read and 4 writes even
+  with a separate dynamic, free or paid five-minute rate. The full
+  tariff reported `UnknownWriteLifetime`. Withhold the simple write
+  rate in those cases. No writes still cost 6 µUSD. An explicitly
+  zero one-hour count without a separate five-minute price still
+  permits 14 µUSD. No change to CLI whole-card estimates.
+  `cargo test -p aw-providers --features prompt-media --lib` 162/162;
+  `cargo test -p aw-cli --test http_providers` 52/52, stateless 43/43.
+  Tool loop 16/16, provider retry 6/6, fmt, scoped strict Clippy,
+  feature checks, full CLI, five codecs, attachment and structured
+  recovery, both Chrome workflows and PTY 16/16 passed. Two existing
+  minimal warnings.
+
 - [x] At `4d708f7a`, `ReportedTariff::estimate` without a timestamp
   returned `UnresolvedRule` even for a timed threshold not exceeded
   or superseded by a higher match. Ten input tokens at the exclusive

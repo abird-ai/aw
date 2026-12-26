@@ -155,9 +155,11 @@
   Retain explicit counts from rejected Ollama terminal payloads and
   ordinary Messages refusal or context-limit stops. Valid counts can
   still yield a partial subtotal, not a confirmed total.
-  Cache writes with a known lifetime can be priced without a write
-  total. Messages adds writes to ordinary input. If the write count is
-  missing but a lifetime shows work, inclusive input stays unknown.
+  The SDK's simple price projection omits generic writes on a card
+  with a separate five-minute rate. The full tariff can price a known
+  lifetime without a write total. Messages adds writes to ordinary
+  input. If a lifetime shows work but the write total is missing,
+  inclusive input stays unknown.
   Chat reasoning deltas, unlike requested effort,
   can leave the ordinary output split unknown. Gemini keeps candidate
   detail separate from thoughts and tool work. Corrections replace

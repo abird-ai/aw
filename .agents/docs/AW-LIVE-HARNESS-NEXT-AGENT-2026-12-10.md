@@ -224,6 +224,7 @@ zero or instant. Test both omission and reset, not just the resolved flag.
 Prompt-band selection ignores conflicts and unknown UTC conditions
 below a definite higher match. A possible tie still needs resolution.
 At a tie compare the same units and exact picoUSD, not display strings.
+A five-minute write rate needs a split the simple SDK price cannot express.
 Malformed search counter containers invalidate usage in Messages and
 OpenAI-compatible replies. Preserve earlier counts on omission.
 OpenRouter server-tool details are not a second charge. Keep reported

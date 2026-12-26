@@ -236,7 +236,9 @@ impl ReportedTariff {
             input_micro_usd_per_mtok: rate(InputToken)?,
             output_micro_usd_per_mtok: rate(OutputToken)?,
             cache_read_micro_usd_per_mtok: rate(CacheReadToken),
-            cache_write_micro_usd_per_mtok: rate(CacheWriteToken),
+            // Simple estimates set other lifetimes to zero but leave 5m unknown.
+            cache_write_micro_usd_per_mtok: rate(CacheWriteToken)
+                .filter(|_| !self.per_unit.contains_key(&CacheWriteToken5m)),
             origin: PriceOrigin::ProviderReported,
         })
     }

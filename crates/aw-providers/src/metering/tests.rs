@@ -627,6 +627,36 @@ fn gemini_unpriced_modalities_still_bound_partial_usage() {
 }
 
 #[test]
+fn token_projection_distinguishes_unknown_and_zero_write_lifetimes() {
+    let mut card =
+        micro_quote(&[InputToken, OutputToken, CacheReadToken, CacheWriteToken1h]).tariff;
+    card.per_unit
+        .insert(CacheWriteToken, ReportedRate::Usd("2e-6".into()));
+    let writes = Breakdown::from_disjoint_tokens(3, 2, 1, 4, 0, 0).unwrap();
+    assert_eq!((writes.write_5m, writes.write_1h), (None, Some(0)));
+    let projected = card.token_pricing().unwrap();
+    assert_eq!(card.estimate(&writes, None).estimated_micro_usd(), Some(14));
+    assert_eq!(
+        projected.estimate_with_cache_micro_usd(3, 2, 1, 4),
+        Some(14)
+    );
+
+    for rate in [
+        ReportedRate::Dynamic,
+        ReportedRate::Usd("0".into()),
+        ReportedRate::Usd("1e-6".into()),
+    ] {
+        card.per_unit.insert(CacheWriteToken5m, rate);
+        let full = card.estimate(&writes, None);
+        assert_eq!(full.gaps, [Gap::UnknownWriteLifetime].into());
+        assert_eq!(full.estimated_micro_usd(), None);
+        let projected = card.token_pricing().unwrap();
+        assert_eq!(projected.estimate_with_cache_micro_usd(3, 2, 1, 0), Some(6));
+        assert_eq!(projected.estimate_with_cache_micro_usd(3, 2, 1, 4), None);
+    }
+}
+
+#[test]
 fn openai_write_ttl_does_not_supply_the_write_total() {
     use serde_json::json;
     let quote = micro_quote(&[InputToken, OutputToken, CacheWriteToken5m]);
