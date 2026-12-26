@@ -45,7 +45,8 @@
   `--output-schema` alone still requires Responses. For a memory-only
   Turn, add `--model-request '{"schema_protocol":"chat"}'` or the matching
   `messages`, `gemini` or `ollama` codec. The latter two require tools off
-  and no tool history. All five passed loopback. No durable expansion.
+  and no tool history. All five passed loopback. Even a bare Responses
+  schema requires request permission for `options` on the selected model.
 - **[Native Ollama images](../../crates/aw-providers/README.md#send-images-to-native-ollama).**
   Optional single caption, then ordered PNG/JPEG. CLI, tool follow-ups,
   private attachment recovery and changed-input refusals passed offline.

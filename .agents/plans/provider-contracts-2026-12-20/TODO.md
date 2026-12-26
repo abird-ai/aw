@@ -111,8 +111,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Native strict answers.** Exact per-request codec under managed
   options policy. Standard Chat, OpenRouter Chat and standard Messages
   preserve native controls and tools. Gemini and native Ollama support
-  schema requests without tools or tool history. Responses remains the
-  default; durable and delegated surfaces unchanged.
+  schema requests without tools or tool history. Implicit Responses
+  schemas need the same exact-model Options permission as explicit
+  codecs. No new durable or delegated option format.
 - [x] **Native media follow-ups.** Bind provider-private Messages and
   Gemini tool context to the original attachments even when a Turn
   does not override generation settings.
@@ -188,6 +189,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   Loopback only; no live vision model, invoice or Cloud qualification.
 
 ### Native strict answers
+
+- [x] At `8b2dd3c2` an Options-locked model accepted a bare Responses
+  schema and a schema attached after snapshot admission. Local CLI
+  sent two loopback POSTs; requiring a missing snapshot masked the
+  policy refusal. Both CLI cases now return `invalid_configuration`
+  before any Turn, POST or catalog read. The SDK checks an exact-model
+  lock under a permissive default. A sibling with permission sends the
+  admitted verbosity and strict schema after the cache is removed.
+- [x] Isolated CLI with synthetic snapshot facets: a bare schema or an
+  image excluded by the row reported `needs_inspection: true` despite
+  zero POSTs. With combined options checked in preflight, both match
+  the explicit codec: `unavailable`, no inspection or POST.
+- [x] Provider media 130/130, HTTP 27/27, fmt, scoped strict Clippy,
+  feature cuts (same two minimal warnings), full CLI, five codecs,
+  attachment and strict recovery, Chrome coding, Git Review, cold
+  reopen and native PTY 15/15 passed.
 
 - [x] Isolated provider media library 114/114 and CLI HTTP 22/22 (commands
   below). Managed codec selection, snapshot refusal, Chat and Messages

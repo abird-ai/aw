@@ -47,7 +47,10 @@ selection.validate_turn_options(&options)?;
 ```
 
 The [native codec](../../crates/aw-providers/README.md#select-a-strict-final-answer)
-must match. Gemini and Ollama require tools off and no tool history.
+must match. The model must permit the `request` writer for `options`,
+including for a Responses schema without a generation override. A
+snapshot advertising strict output support does not grant permission.
+Gemini and Ollama require tools off and no tool history.
 This request-only choice does not extend durable Input, OAuth or attachment
 support.
 

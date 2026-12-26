@@ -91,16 +91,15 @@ impl PromptOptionsArgs {
         options: TurnOptions,
         profile: &aw::config::Profile,
     ) -> Result<TurnOptions> {
-        // Refuse known local conflicts before starting the Agent. Snapshot
-        // selection also checks the model before looking up credentials.
+        // The schema and media live outside RequestOptions. Check their
+        // exact local model policy before any cache or credential lookup.
+        match profile.model.as_deref() {
+            Some(model) => profile.validate_model_options(model, &options)?,
+            None => profile.validate_turn_options(&options)?,
+        }
         if !self.require_snapshot {
-            match profile.model.as_deref() {
-                Some(model) => profile.validate_model_options(model, &options)?,
-                None => profile.validate_turn_options(&options)?,
-            }
             return Ok(options);
         }
-        profile.validate_turn_options(&options)?;
         let model = profile.model.as_deref().ok_or_else(|| {
             Error::Config("--model-require-snapshot needs a selected model".into())
         })?;
@@ -110,7 +109,10 @@ impl PromptOptionsArgs {
             .unwrap_or_default();
         let admitted =
             aw::catalog::Cache::default_user()?.admit_request(profile, model, request)?;
-        Ok(options.with_generation(admitted))
+        // The admitted row may rule out the attached schema or media.
+        let options = options.with_generation(admitted);
+        profile.validate_model_options(model, &options)?;
+        Ok(options)
     }
 }
 

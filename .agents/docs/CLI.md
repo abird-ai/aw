@@ -533,8 +533,11 @@ in the same memory-only request. For example:
 - `chat` (standard or OpenRouter) and `messages` (standard) allow tool
   follow-ups when authorized. `gemini` and `ollama` require tools off and no
   tool history. The Ollama Cloud preset does not support this option.
-- The choice requires request permission for `options`, a matching adapter
-  and a schema. It never switches models or substitutes ordinary JSON mode.
+- A strict schema requires request permission for `options` on the exact
+  model, including when `--output-schema` selects Responses by default.
+  The CLI checks local policy before looking up a required snapshot,
+  then checks the schema and media against that snapshot. It never
+  switches models or substitutes ordinary JSON mode.
   A model may still reject a schema. Media support is independent.
 
 For example, a schema can require a single string field with `{"type":"object","properties":{"description":{"type":"string"}},"required":["description"],"additionalProperties":false}`. Plain print writes the validated JSON to stdout on success. JSONL includes `data.result.structured_answer` on the settled frame with a `status` of `validated`, `refused`, `incomplete` or `invalid` when the corresponding outcome exists. Only `validated` carries a typed `value`. This value occupies the settled result once. The ordinary text stream stays available through the delta events. Each `attempt_finished` frame carries the provider's available usage. Tool-round progress stays outside the final value.

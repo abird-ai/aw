@@ -565,6 +565,17 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     let mut profile = config::Profile::for_endpoint(config::ProviderKind::OpenaiResponses, base);
     profile.dialect = Some(config::Dialect::Openrouter);
     profile.max_tokens = Some(128);
+    profile.policy.defaults.overrides.insert(
+        config::ModelField::Options,
+        [config::OverrideScope::Request].into(),
+    );
+    profile
+        .policy
+        .models
+        .entry("reader".into())
+        .or_default()
+        .overrides
+        .insert(config::ModelField::Options, Default::default());
     let dir = test_support::temp_dir("schema-snapshot");
     let cache = Cache::at(&dir);
     let mut model = ModelInfo::configured("writer".into());
@@ -577,9 +588,11 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     let select = |parameters: &[&str], request| {
         let mut info = model.clone();
         info.facets.supported_parameters = Some(parameters.iter().map(|s| s.to_string()).collect());
+        let mut reader = info.clone();
+        reader.id = "reader".into();
         cache.store(
             &profile,
-            vec![info],
+            vec![info, reader],
             std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
         )?;
         cache.admit_request(&profile, "writer", request)
@@ -598,29 +611,55 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     assert!(select(&["max_tokens", "temperature"], request.clone()).is_err());
 
     let mut params = vec!["max_tokens", "temperature", "verbosity", "response_format"];
-    assert!(select(
-        &params,
-        config::RequestOptions {
-            schema_protocol: Some(config::Protocol::Responses),
-            ..request.clone()
-        }
-    )
-    .is_err());
+    let explicit = config::RequestOptions {
+        schema_protocol: Some(config::Protocol::Responses),
+        ..Default::default()
+    };
+    assert!(select(&params, explicit.clone()).is_err());
     let prior = select(&params, request.clone())?;
     params.push("structured_outputs");
+    let resolved = profile.resolve_request("writer", &request)?;
     let current = select(&params, request)?;
+    assert_eq!(current.contract().options, resolved.options);
+    assert_eq!(
+        current.contract().option_source,
+        config::OptionSource::Request
+    );
+    let reader = cache.admit_request(&profile, "reader", Default::default())?;
     std::fs::remove_dir_all(dir)?;
     let mut options = TurnOptions::default().with_generation(prior);
     profile.validate_model_options("writer", &options)?;
-    options.output_schema = Some(OutputSchema::from_slice(
+    let schema = OutputSchema::from_slice(
         br#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#,
-    )?);
+    )?;
+    options.output_schema = Some(schema.clone());
     assert!(matches!(
         profile.validate_model_options("writer", &options),
         Err(aw::Error::Unavailable(
             "selected model rejects strict schemas"
         ))
     ));
+
+    // Both models advertise strict schemas, but only writer permits request Options.
+    assert!(matches!(
+        profile.resolve_request("reader", &explicit),
+        Err(aw::Error::Config(_))
+    ));
+    let mut reader = TurnOptions::default().with_generation(reader);
+    profile.validate_model_options("reader", &reader)?;
+    options.generation = None;
+    profile.validate_model_options("writer", &options)?;
+    reader.output_schema = Some(schema.clone());
+    let checks = [
+        profile.validate_model_options("reader", &options),
+        profile.validate_model_options("reader", &reader),
+    ];
+    assert!(
+        checks
+            .iter()
+            .all(|r| matches!(r, Err(aw::Error::Config(_)))),
+        "{checks:?}"
+    );
 
     let http = HttpProvider::new(profile, Duration::from_secs(3))?;
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
@@ -635,7 +674,9 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     assert_eq!(body["temperature"], 0.0);
     assert_eq!(body["reasoning"], serde_json::json!({"effort":"none"}));
     assert_eq!(body["text"]["verbosity"], "low");
+    assert_eq!(body["model"], "writer");
     assert_eq!(body["text"]["format"]["strict"], true);
+    assert_eq!(&body["text"]["format"]["schema"], schema.schema());
     Ok(())
 }
 

@@ -145,7 +145,9 @@ See [multi-instance configuration](../../examples/config.toml) and the
 - A schema alone uses Responses. For a single live HTTP Turn, set
   `RequestOptions.schema_protocol` to the exact adapter and supply
   `TurnOptions.output_schema` separately. No schema text in the prompt,
-  automatic negotiation or fallback. The request needs `options` permission.
+  automatic negotiation or fallback. The request needs `options`
+  permission on the exact model, including for a bare Responses schema
+  or a schema attached after snapshot admission.
 - Chat (standard or OpenRouter) uses strict `response_format.json_schema`;
   standard Messages uses `output_config.format` alongside any effort.
   Tool follow-ups keep the schema. Only the final answer is validated.

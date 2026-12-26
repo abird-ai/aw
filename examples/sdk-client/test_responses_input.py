@@ -292,6 +292,15 @@ def exercise(aw, root, server):
     config = root / "profile.toml"
     work_profile = ('[profiles.work]\nkind = "openai-responses"\nmodel = "fixture"\n'
                     f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n')
+    # An implicit Responses schema still writes Options, before any snapshot lookup.
+    config.write_text(work_profile + '[profiles.work.policy.models.fixture]\noverrides.options = []\n')
+    for extra in (["--model-require-snapshot"], []):
+        proc = run(profile="work", parts=["--config-file", config, "--model-max-tokens", "256", *extra, *ordered])
+        assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
+        frame = json.loads(proc.stdout)
+        assert frame["type"] == "error" and frame["data"] == {
+            "code": "invalid_configuration", "needs_inspection": False}, frame
+
     config.write_text(work_profile + '[profiles.work.model_capabilities.fixture]\ncontext_tokens = 512\n')
     # Refuse invalid Session settings regardless of a per-Turn override.
     policy = "--model-policy"

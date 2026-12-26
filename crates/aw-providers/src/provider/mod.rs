@@ -12,13 +12,16 @@ mod stream;
 
 use crate::{
     catalog::AdmittedRequest,
-    config::{Adapter, Dialect, GenerationOptions, ModelContract, Profile, Protocol, ToolSupport},
+    config::{
+        Adapter, Dialect, GenerationOptions, ModelContract, Profile, Protocol, RequestOptions,
+        ToolSupport,
+    },
     Error, Message, Result,
 };
 use continuation::Continuation;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Read, time::Duration};
+use std::{borrow::Cow, io::Read, time::Duration};
 use zeroize::Zeroizing;
 
 pub use aw_agent_core::provider::{CompletionFuture, DeltaSink, ModelFuture, ModelReply, Provider};
@@ -564,7 +567,7 @@ impl Profile {
             Some(options) => self.request_options(options)?,
             None => None,
         };
-        let local = self.generation_contract(model, request)?;
+        let local = self.generation_contract(model, request.as_deref())?;
         let contract = match options.and_then(AdmittedRequest::from_turn) {
             Some(admitted) => admitted.revalidate(self, model, local)?,
             None => local,
@@ -584,7 +587,7 @@ impl Profile {
     fn request_options<'a>(
         &self,
         options: &'a TurnOptions,
-    ) -> Result<Option<&'a crate::config::RequestOptions>> {
+    ) -> Result<Option<Cow<'a, RequestOptions>>> {
         options.validate_input_parts()?;
         if options.is_empty() {
             return Ok(None);
@@ -613,13 +616,22 @@ impl Profile {
         };
         let protocol = request.and_then(|r| r.schema_protocol);
         if options.output_schema().is_some() {
-            self.check_schema_protocol(protocol.unwrap_or(Protocol::Responses))?;
+            let codec = protocol.unwrap_or(Protocol::Responses);
+            self.check_schema_protocol(codec)?;
+            // Authorize a bare schema just like an explicit codec. Keep the
+            // original Turn options and any admitted snapshot untouched.
+            if protocol.is_none() {
+                return Ok(Some(Cow::Owned(RequestOptions {
+                    schema_protocol: Some(codec),
+                    ..request.cloned().unwrap_or_default()
+                })));
+            }
         } else if protocol.is_some() {
             return Err(Error::Unavailable(
                 "schema_protocol requires a final answer schema",
             ));
         }
-        Ok(request)
+        Ok(request.map(Cow::Borrowed))
     }
 }
 impl Provider for HttpProvider {

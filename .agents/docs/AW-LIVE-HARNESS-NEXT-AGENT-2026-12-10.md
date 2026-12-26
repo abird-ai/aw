@@ -115,13 +115,15 @@ A valid request does not repair an invalid Session during startup.
 Keep metadata resolution separate from generation checks. Device run
 checks the final token cap after model policy and pins the grant before
 opening receipts. Do not treat a connection default as the effective cap.
-Strict answers: schema alone means Responses. For a memory-only Turn,
-RequestOptions.schema_protocol can also select chat, messages, gemini or
-ollama. The latter two reject tools and tool history. Reuse the five-codec
-CLI, cold receipt and Chrome checks in the provider TODO. Native Ollama
-now accepts one optional caption then PNG/JPEG images (not Cloud). Check
-test_web_attachments.py for lost replies and cold downloads. A flat image
-fee does not identify how many input tokens were ordinary text.
+Strict answers: schema alone means Responses. Check request permission
+for Options even without schema_protocol and after snapshot admission.
+For a memory-only Turn, RequestOptions.schema_protocol can also select
+chat, messages, gemini or ollama. The latter two reject tools and tool
+history. Reuse the five-codec CLI, cold receipt and Chrome checks in
+the provider TODO. Native Ollama accepts one optional caption then
+PNG/JPEG images (not Cloud). Check test_web_attachments.py for lost
+replies and cold downloads. A flat image fee does not identify how many
+input tokens were ordinary text.
 test_responses_input.py covers two-page Gemini refresh. A bad cursor,
 malformed list or conflicting generation eligibility in either order
 cannot replace a usable snapshot. Check Gemini thinking defaults after
