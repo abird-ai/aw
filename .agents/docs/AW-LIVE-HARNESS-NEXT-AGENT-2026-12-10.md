@@ -176,6 +176,8 @@ Chat, Responses and Gemini reconcile split usage before publishing each
 report. A reported total bounds omitted parents without filling them
 in. Gemini totals can precede thoughts. Keep tool prompt work out of
 ordinary tokens and compare candidate details without thoughts.
+A nonempty Chat reasoning delta can require a numeric split for
+Attempt::estimate(). Requested effort alone cannot establish usage.
 A partial cache breakdown is not a hit count. Check cached-audio prices
 even without a generic cache rate. Do not sum overlapping subsets; only
 known uncached tokens are disjoint from reads. Gemini tool prompt

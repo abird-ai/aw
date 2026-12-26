@@ -90,7 +90,7 @@ impl OpenAiDecoder {
     pub(super) fn event_observed(
         &mut self,
         data: &str,
-        observation: Option<&mut crate::metering::Observation>,
+        mut observation: Option<&mut crate::metering::Observation>,
     ) -> Result<Decoded> {
         if self.ended {
             return Err(Error::Protocol("data after provider completion"));
@@ -125,7 +125,7 @@ impl OpenAiDecoder {
         }
         let o: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
-        if let Some(obs) = observation {
+        if let Some(obs) = observation.as_deref_mut() {
             obs.openai(&o, data, false);
         }
         if o.get("error").is_some_and(|v| !v.is_null()) {
@@ -173,6 +173,9 @@ impl OpenAiDecoder {
                 .as_str()
                 .ok_or(Error::Protocol("invalid chat continuation delta"))?;
             self.saw_reasoning |= !part.is_empty();
+            if let Some(obs) = observation {
+                obs.saw_chat_reasoning |= self.saw_reasoning;
+            }
             if self.capture_reasoning {
                 if self.reasoning.len().saturating_add(part.len()) > MAX_REASONING {
                     return Err(Error::Limit("chat continuation exceeds 128 KiB"));

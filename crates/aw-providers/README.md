@@ -389,6 +389,12 @@ user's settings elsewhere.
   count. Even unpriced modalities must fit. Tool prompt tokens can
   explain part of that total but remain `AdditionalWork`, not ordinary
   input or output. Neither totals nor cache misses are extra billable units.
+- A nonempty Chat `reasoning_content` delta is evidence of reasoning,
+  not a token count. With positive output and no numeric split,
+  `Attempt::estimate()` reports `MissingDetail(ReasoningToken)` and
+  omits the ordinary output line. A later count, including zero, wins.
+  Requested effort alone does not show usage. The meter retains only
+  a nonserialized presence flag, not the content or its length.
 - Gemini tool prompt details can prove extra work without a scalar count.
   OpenRouter compares executed calls with reported web searches at
   delivery. Excess executions, deferred tools and separate server-tool

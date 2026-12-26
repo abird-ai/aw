@@ -543,6 +543,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Chat priced all output as ordinary after a nonempty private
+  reasoning delta without a token split (9 µUSD). The same loopback
+  now retains only the 7 µUSD input subtotal. High effort alone, null
+  and empty deltas, later zero and positive counts, and absent usage
+  checked. No private content, marker or inferred count in the report
+  JSON. Provider media 143/143, HTTP full 39/39 and stateless 31/31,
+  fmt, strict scoped Clippy, builds, five codecs, cold recovery,
+  Chrome and PTY 16/16 passed.
+
 - [x] Chat and Responses accepted subset counts that could not fit
   beside the other parent within the reported total. Gemini accepted
   two candidate text tokens in a frame totaling one, then lost the

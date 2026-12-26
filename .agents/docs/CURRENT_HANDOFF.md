@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 59/59, provider media 143/143, CLI HTTP 38/38,
+  passed. Inference 59/59, provider media 143/143, CLI HTTP 39/39,
   five-codec CLI, Chrome, recovery, native PTY 16/16, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -95,8 +95,10 @@
   rate. Unknown overlap is not a counter overrun.
   Chat, Responses and Gemini check each frame and reconcile split
   counts at delivery. Totals bound missing parents without supplying
-  billable quantities. Gemini keeps candidate detail separate from
-  thoughts and tool work. OpenRouter compares final executions and searches.
+  billable quantities. Chat reasoning deltas, unlike requested effort,
+  can leave the ordinary output split unknown. Gemini keeps candidate
+  detail separate from thoughts and tool work. OpenRouter compares final
+  executions and searches.
   Cache details or fewer misses than prompt tokens can reveal a missing
   read count. A later update cannot erase an impossible breakdown or
   conflicting Ollama route. Keep answers and independent charges.

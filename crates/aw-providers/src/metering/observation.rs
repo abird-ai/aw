@@ -50,6 +50,9 @@ pub struct Observation {
     pub additional_work: bool,
     #[serde(skip)]
     pub(crate) router: bool,
+    /// Evidence of a split, not a token count or a continuation.
+    #[serde(skip)]
+    pub(crate) saw_chat_reasoning: bool,
     // Cross-checks only, never additional billable quantities.
     #[serde(skip)]
     pub(super) reported_total: Option<u64>,

@@ -319,6 +319,108 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
 }
 
 #[tokio::test]
+async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> {
+    use aw::{
+        catalog::{PriceOrigin, RateUnit::*, ReportedRate, ReportedTariff},
+        metering::{Gap, Meter, Quote},
+        provider::Provider,
+    };
+    use aw_agent_core::{Message, Role};
+    use serde_json::json;
+
+    let private = Some("private-chain");
+    let answer = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+    let totals = json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}});
+    let cases = [
+        (None, Some(&[][..])),
+        (Some(""), Some(&[])),
+        (private, Some(&[1, 0])),
+        (private, Some(&[0, 1])),
+        (private, Some(&[])),
+        (private, None),
+    ];
+    let responses = cases.map(|(reasoning, updates)| {
+        let hidden = json!({"choices":[{"delta":{"reasoning_content":reasoning}}]});
+        let mut body = format!("data: {hidden}\n\ndata: {answer}\n\n");
+        if updates.is_some() {
+            body.push_str(&format!("data: {totals}\n\n"));
+        }
+        for n in updates.unwrap_or_default() {
+            let detail = json!({"choices":[],"usage":{
+                "completion_tokens_details":{"reasoning_tokens":n}
+            }});
+            body.push_str(&format!("data: {detail}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        (200, "text/event-stream", body.into_bytes())
+    });
+    let (base, requests) = script(responses.into()).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Openai, base);
+    profile.dialect = Some(config::Dialect::ReasoningContent);
+    profile.reasoning_effort = Some(config::ReasoningEffort::High);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?
+        .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let messages = [Message::text(1, Role::User, "hello")];
+    let mut tariff = ReportedTariff::default();
+    for unit in [InputToken, OutputToken] {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    for ((reasoning, updates), request) in cases.into_iter().zip(requests) {
+        let mut visible = String::new();
+        let reply = http
+            .stream_tools(&messages, "m", &[], &mut |text| {
+                visible.push_str(text);
+                Ok(())
+            })
+            .await?;
+        let (_, body) = request.await.unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(visible, "ok");
+        assert!(reply.provider_context.is_none());
+        let mut report = rx.try_recv().unwrap();
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(!encoded.contains("private-chain") && !encoded.contains("saw_chat_reasoning"));
+        report.quote = Some(Quote {
+            model: "m".into(),
+            origin: PriceOrigin::UserOverride,
+            observed_at: None,
+            tariff: tariff.clone(),
+        });
+        let estimate = report.estimate();
+        let Some(updates) = updates else {
+            assert_eq!(
+                estimate.gaps,
+                [Gap::MissingInput, Gap::MissingOutput].into()
+            );
+            continue;
+        };
+        assert_eq!(estimate.lines[&InputToken].quantity, 7);
+        let count = updates.last().copied();
+        assert_eq!(report.observation.usage.totals.output_tokens, Some(2));
+        assert_eq!(report.observation.usage.reasoning, count);
+        match count {
+            None if reasoning == private => {
+                assert_eq!(estimate.gaps, [Gap::MissingDetail(ReasoningToken)].into());
+                assert_eq!(estimate.lines.len(), 1);
+                assert_eq!(estimate.subtotal_pico_usd, Some(7_000_000));
+                assert_eq!(estimate.total_pico_usd(), None);
+            }
+            None | Some(0) => assert_eq!(estimate.estimated_micro_usd(), Some(9)),
+            Some(n) => {
+                assert_eq!(estimate.gaps, [Gap::MissingRate(ReasoningToken)].into());
+                assert_eq!(estimate.lines[&ReasoningToken].quantity, n);
+                assert_eq!(estimate.lines[&OutputToken].quantity, 2 - n);
+                assert_eq!(estimate.subtotal_pico_usd, Some(8_000_000));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn openai_stream_and_request_shape() {
     let (base, request) = fixture(200, "text/event-stream", sse("héllo 🐦")).await;
     let mut p = config::builtins().remove("llama").unwrap();
