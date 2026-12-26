@@ -510,8 +510,10 @@ impl Profile {
             self.options = None;
             self.think = None;
             self.reasoning_effort = None;
+            self.policy = Default::default();
         } else if moved {
             self.dialect = Some(self.adapter().dialect);
+            self.policy = self.policy.portable_defaults();
         }
         self.kind = kind;
         if let Some(url) = base_url {
@@ -522,7 +524,6 @@ impl Profile {
             self.model_capabilities.clear();
             self.model_options.clear();
             self.compaction = None;
-            self.policy = Default::default();
             self.model = None;
             self.models.clear();
             if self.dialect.is_none() {

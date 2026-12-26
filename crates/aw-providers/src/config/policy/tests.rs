@@ -87,6 +87,121 @@ max_tokens = 7000
 }
 
 #[test]
+fn same_api_move_keeps_only_unmanaged_generation_defaults() -> Result<()> {
+    let file = parse(
+        r#"
+[profiles.work]
+kind = "openai"
+base_url = "https://a.invalid/v1"
+model = "reader"
+api_key_env = "AW_FIXTURE_ORIGINAL"
+[profiles.work.policy]
+discovery = "manual"
+catalog = ["reader"]
+[profiles.work.policy.defaults]
+max_tokens = 512
+temperature = 0.25
+capabilities.tools = false
+compaction.keep_recent = 3
+[profiles.work.policy.models.reader]
+max_tokens = 64
+[model_policy.organization.providers.work.models.reader]
+overrides.max_tokens = []
+"#,
+        None,
+    )?;
+    let work = file.connection("work").unwrap();
+    let before = work.resolve_model("writer")?;
+    assert_eq!(
+        (before.max_tokens, before.temperature),
+        (Some(512), Some(0.25))
+    );
+    assert_eq!(work.resolve_model("reader")?.max_tokens, Some(64));
+
+    let mut moved = work.clone();
+    let new_url = Some("https://b.invalid/v1");
+    moved.apply_api_overrides(Some(ProviderKind::Openai), new_url, None)?;
+    let after = moved.resolve_model("writer")?;
+    assert_eq!(
+        (after.max_tokens, after.temperature),
+        (before.max_tokens, before.temperature)
+    );
+    assert!(moved.api_key_env.is_none() && moved.model.is_none());
+    assert_eq!(moved.resolve_model("reader")?.max_tokens, Some(512));
+    assert_eq!(
+        moved.policy,
+        ModelPolicy {
+            defaults: ModelSettings {
+                max_tokens: Some(512),
+                temperature: Some(0.25),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    );
+    assert!(!moved
+        .explain_model("reader")?
+        .allows(OverrideScope::Request, ModelField::MaxTokens));
+
+    let mut same = work.clone();
+    same.apply_api_overrides(None, Some(&work.base_url), None)?;
+    assert!(same.api_key_env.is_none());
+    assert_eq!(same.policy, work.policy);
+    same.apply_api_overrides(Some(ProviderKind::Anthropic), new_url, None)?;
+    assert!(same.policy.empty());
+
+    let mut managed = work.clone();
+    managed
+        .policy
+        .defaults
+        .overrides
+        .insert(ModelField::Temperature, BTreeSet::new());
+    managed.apply_api_overrides(None, new_url, None)?;
+    assert!(managed.policy.empty());
+    let mut bounded = work;
+    bounded.policy.defaults.constraints.max_tokens = Some(512);
+    bounded.apply_api_overrides(None, new_url, None)?;
+    assert!(bounded.policy.empty());
+    Ok(())
+}
+
+#[test]
+fn same_api_move_keeps_native_controls_and_generation_resets() -> Result<()> {
+    let file = parse(
+        r#"
+[profiles.work]
+kind = "gemini"
+base_url = "https://a.invalid/v1beta"
+max_tokens = 4096
+temperature = 0.75
+[profiles.work.policy.defaults]
+reset = ["all"]
+max_tokens = 128
+options = {type = "gemini", thinking_budget = 0}
+"#,
+        None,
+    )?;
+    let mut work = file.connection("work").unwrap();
+    let model = "gemini-2.5-flash";
+    let before = work.resolve_model(model)?;
+    assert_eq!(before.thinking, Some(false));
+    assert_eq!(before.temperature, None);
+    work.apply_api_overrides(None, Some("https://b.invalid/v1beta"), None)?;
+    assert_eq!(work.resolve_model(model)?, before);
+    assert_eq!(
+        work.policy.defaults.reset,
+        [
+            Reset::MaxTokens,
+            Reset::Temperature,
+            Reset::Reasoning,
+            Reset::Options
+        ]
+        .into()
+    );
+    Ok(())
+}
+
+#[test]
 fn bounded_temperature_reset_uses_the_adapter_default_when_available() -> Result<()> {
     let file = parse(
         r#"

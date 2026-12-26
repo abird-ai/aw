@@ -94,6 +94,9 @@ No generated code, quality or foreign package claim. H6 is independent.
 Providers — Start with .agents/plans/provider-contracts-2026-12-20/{TODO,README}.md
 and crates/aw-providers/README.md. Portable dialects, typed controls and
 model/endpoint observations and opt-in local metering are in place.
+A same-API URL override preserves unmanaged connection generation
+values and resets, not destination claims, keys or the old profile's
+exact model rules. Separate bound policy and Session layers still apply.
 Model policies flow from organization, user and connection to workspace,
 project and Session. /models and /model-policy share the local HTTP contract.
 Profile defaults and /compaction select live methods. Native menus can

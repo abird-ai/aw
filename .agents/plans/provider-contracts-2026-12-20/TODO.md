@@ -631,6 +631,25 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] At `56f88283`, changing only the URL dropped unmanaged
+  `policy.defaults` but kept direct profile fields. Chat lost its 512
+  token cap and 0.25 temperature. Gemini restored 4,096 and 0.75 instead
+  of 128 with a temperature reset and thinking disabled. Preserve only
+  connection generation preferences and their resets across this move.
+  Keep managed defaults, credentials, model-specific settings, discovery
+  and trust at the original destination. Bound selectors remain separate.
+- [x] Provider media 135/135, HTTP 30/30 and nine CLI loopback
+  comparisons. Chat kept 512 and 0.25, Gemini sent 128 and budget
+  zero without temperature. Verified individual resets, `all`, generic
+  effort, shared override, identical URL, managed and direct controls.
+  No inherited key or catalog read. No migration of managed settings;
+  direct profile fields and bound Session policy keep existing semantics.
+- [x] Fmt, strict scoped Clippy, feature cuts (same two warnings),
+  CLI, five codecs, receipt recovery and native PTY 15/15 passed.
+  Chrome twice failed the open command output assertion after steering
+  and queueing. The unchanged binary then passed both browser workflows.
+  Intermittent, cause undetermined. No UX or fixture changes.
+
 - [x] At `48a3e97d`, deterministic Chat accepted omission or explicit
   zero under an exact-model [0, 1] temperature range. Resetting the
   field or all generation settings failed before dispatch, and a

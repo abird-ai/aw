@@ -86,6 +86,15 @@ pub struct RequestOptions {
     pub reset: BTreeSet<Reset>,
 }
 
+fn generation_resets(reset: &BTreeSet<Reset>) -> BTreeSet<Reset> {
+    use Reset::*;
+    let all = reset.contains(&All);
+    [MaxTokens, Temperature, Reasoning, Options]
+        .into_iter()
+        .filter(|field| all || reset.contains(field))
+        .collect()
+}
+
 impl RequestOptions {
     pub(super) fn patch(&self) -> Result<ModelSettings> {
         use Reset::*;
@@ -99,11 +108,7 @@ impl RequestOptions {
             temperature: self.temperature,
             reasoning_effort: self.reasoning_effort,
             options: self.options,
-            reset: if self.reset.contains(&All) {
-                BTreeSet::from([MaxTokens, Temperature, Reasoning, Options])
-            } else {
-                self.reset.clone()
-            },
+            reset: generation_resets(&self.reset),
             ..Default::default()
         })
     }
@@ -217,6 +222,26 @@ impl ModelSettings {
 }
 
 impl ModelPolicy {
+    /// Same API, new destination. Keep the sparse generation preferences,
+    /// never a resolved model or values detached from managed defaults.
+    pub(super) fn portable_defaults(&self) -> Self {
+        let d = &self.defaults;
+        if !d.constraints.empty() || !d.overrides.is_empty() || !d.limits.empty() {
+            return Self::default();
+        }
+        Self {
+            defaults: ModelSettings {
+                max_tokens: d.max_tokens,
+                temperature: d.temperature,
+                reasoning_effort: d.reasoning_effort,
+                options: d.options,
+                reset: generation_resets(&d.reset),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     pub(super) fn empty(&self) -> bool {
         self == &Self::default()
     }

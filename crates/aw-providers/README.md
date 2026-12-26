@@ -90,7 +90,13 @@ See [multi-instance configuration](../../examples/config.toml) and the
 - Use `Profile::apply_api_overrides` to change destinations. A same-API
   move preserves the wire dialect and connection generation defaults,
   not keys, OAuth, CA, insecure HTTP, the default or additional models,
-  or per-model rules. Select a model explicitly at the new destination.
+  or the old profile's per-model rules. Select a model explicitly at
+  the new destination.
+  An unmanaged `policy.defaults` block carries only generation values
+  and resets. With `constraints`, `limits` or `overrides` in that block,
+  leave the block behind rather than detach values from their rules.
+  This does not change direct profile fields or separately bound
+  `model_policy` and Session layers. Recheck restrictions at the new URL.
   Assigning a new URL directly to a mutable config is **not** a safe move.
 - [Typed controls](src/config/options.rs): `options` sets a default;
   `model_options."<id>"` replaces the whole set. No arbitrary JSON patches.

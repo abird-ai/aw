@@ -771,6 +771,9 @@ Reduced builds omit full-product services; they still use the same Agent and cur
   uses the deployment name directly. No shared resource default or automatic deployment listing.
 - Changing API kind or specifying a base URL clears inherited credentials.
   Only pass an environment-variable name to `--auth-api-key-env`.
+  With the same API kind, a new URL keeps the dialect and
+  [unmanaged generation defaults](../../crates/aw-providers/README.md#choose-a-request-dialect),
+  not the previous model list or its per-model rules. Specify `--model-id`.
   `zerogravity`, `hyperbolic`, `mira` and `perplexity` require `--tools-mode off` and no tool history.
 
 ### Native Anthropic API key setup (R3a)
