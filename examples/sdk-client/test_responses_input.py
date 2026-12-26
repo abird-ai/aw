@@ -167,6 +167,7 @@ class Responses(BaseHTTPRequestHandler):
             check_image(image, "image/png", server.png)
             if server.mode == "read":
                 assert request["max_output_tokens"] == 256
+                assert request["text"]["verbosity"] == "low"
                 between, second, end = tail
                 assert between == {"type": "input_text", "text": "Compare it with this image."}
                 check_image(second, "image/webp", WEBP)
@@ -371,11 +372,15 @@ def exercise(aw, root, server):
     invalid_provider = refresh({**model, "max_output_tokens": 128,
                                 "top_provider": [{"max_completion_tokens": 32}]})
     assert invalid_provider.returncode != 0, invalid_provider
-    proc = run(profile="work", parts=[*snapshot, "--model-request", '{"max_tokens":257}', *ordered])
+
+    def read_with_limit(limit):
+        request = {"max_tokens": limit, "options": {"type": "responses", "verbosity": "low"}}
+        return run(profile="work", parts=[*snapshot, "--model-request", json.dumps(request), *ordered])
+
+    proc = read_with_limit(257)
     assert proc.returncode == 2 and server.calls == 0 and server.catalog_reads == 5, proc
     assert json.loads(proc.stdout)["data"] == refusal, proc
-    result = settled(run(profile="work", parts=[
-        *snapshot, "--model-request", '{"max_tokens":256}', *ordered]), 0)
+    result = settled(read_with_limit(256), 0)
     assert server.catalog_reads == 5 and server.calls == 2 and result["outcome"] == "completed", result
     assert "answer" not in result
     assert result["structured_answer"] == {"status": "validated", "value": {"marker": server.marker}}

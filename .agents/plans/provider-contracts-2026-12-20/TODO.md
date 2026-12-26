@@ -125,16 +125,18 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   images. Check projection, MIME, model refusals and existing part limits.
   Bind private follow-ups to the original media; no new durable format,
   automatic discovery, Cloud support or vision claim for a listed ID.
+- [x] **Exact-model request coverage.** Compare local resolution,
+  snapshot refusal and actual requests in the existing
+  [CLI](../../../examples/sdk-client/test_responses_input.py) and
+  [HTTP](../../../tests/http_providers.rs) fixtures. No negotiation,
+  implicit refresh or cross-Turn private reasoning custody.
 
 ## Remaining work
 
-- [ ] **Next offline: further request coverage.** Extend exact model
-  and native control coverage from a documented rule. Reuse the
-  [CLI](../../../examples/sdk-client/test_responses_input.py) and
-  [HTTP](../../../tests/http_providers.rs) fixtures to compare the
-  resolved contract, pre-dispatch refusal and actual wire fields.
-  No automatic negotiation, implicit refresh or cross-Turn private
-  reasoning custody.
+- [ ] **Offline follow-up.** Check same-ID grant replacement during model
+  selection and Workspace New with a selected JSONL Session. Verify
+  partial Responses usage at terminal delivery against the documented
+  cumulative-counter rule before any production change.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -304,6 +306,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   reopen and PTY 15/15. No external bridge or live account.
 
 ### Live snapshot admission
+
+- [x] OpenRouter: the exact 1024-token output ceiling leaves the
+  personal 1024-token reasoning budget inactive. The sibling sends
+  that budget without an output limit. DeepSeek omission assumes
+  thinking; Instant sends explicit off even with thinking denied.
+  Gemini bare and prefixed IDs sent budgets 128 and 0 on one path.
+  Flash admitted 24576, not 24577. An empty SDK parameter list
+  refused 24577 on Pro; with the list absent, Pro sent it.
+  Messages requires both writer permissions to change or clear a
+  manual budget. Three Turns sent 4095, omitted thinking with
+  temperature 0.5, then restored 1024.
+  CLI Responses refused 257 before dispatch and kept the 256 cap,
+  Low verbosity and strict schema through both tool rounds.
+  HTTP full 42/42, stateless 34/34, provider media 147/147,
+  five-codec CLI, fmt and strict HTTP Clippy passed.
 
 - [x] Loopback Responses: exact High, connection Medium and request
   Low. A snapshot without verbosity refuses inherited High. A permitted

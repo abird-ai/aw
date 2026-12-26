@@ -6,16 +6,15 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [further request coverage](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Start with documented exact-model controls. Compare local selection,
-  an admitted snapshot and the wire request in an isolated fixture.
-  Do not infer new model rules from an alias or from a listing.
+- **Next offline:** [owner and usage regressions](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Check same-ID grant replacement, selected JSONL Workspace New and
+  partial Responses usage through HTTP delivery. Reproduce before fixing.
 - **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 59/59, provider media 147/147, CLI HTTP 40/40,
-  five-codec CLI, Chrome, recovery, native PTY 16/16, formatting, scoped
+  passed. Inference 59/59, provider media 147/147, HTTP 42/42 full and
+  34/34 stateless, five-codec CLI, Chrome, recovery, PTY 16/16, fmt, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
   Chrome's open command output check was intermittent after steer/queue;
@@ -46,7 +45,10 @@
   Recheck the selected grant between protocol and metadata callbacks.
   OpenRouter checks inherited controls and schemas attached later.
   On Responses, resetting verbosity preserves a permitted strict schema.
-  Verified next-Turn restoration of verbosity and Ollama thinking.
+  The CLI keeps Low verbosity and the schema through a tool follow-up.
+  Verified next-Turn restoration of verbosity, Ollama thinking and
+  Messages manual budgets. Bare and prefixed Gemini IDs share a
+  URL, not model policy.
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,
   native Ollama or the Messages and DeepSeek off switches.

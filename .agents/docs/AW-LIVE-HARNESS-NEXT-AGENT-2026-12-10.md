@@ -3,16 +3,19 @@
 ```text
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
-Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with
-further request coverage. Reproduce offline, verify, update notes and
+Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Check
+owner and usage regressions offline, verify, update notes and
 sign each phase locally. Report briefly and continue the roadmap.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — further request coverage
+## First task — owner and usage regressions
 
 Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
+The exact-model request comparisons passed. Check same-ID grant replacement,
+Workspace New with a selected JSONL Session and split Responses usage at
+delivery. Reproduce any mismatch before making production changes.
 Preserve `target/aw-daily/aw` and other edits.
 
 ## UX checkpoint

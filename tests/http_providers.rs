@@ -1000,7 +1000,8 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
 }
 
 #[tokio::test]
-async fn messages_manual_budget_must_fit_the_maximum_after_reset() -> aw::Result<()> {
+async fn messages_manual_budget_respects_reset_limits_and_request_locks() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
     use aw::config::{
         GenerationOptions::Anthropic, ModelField, OverrideScope, RequestOptions, Reset,
     };
@@ -1009,10 +1010,13 @@ async fn messages_manual_budget_must_fit_the_maximum_after_reset() -> aw::Result
     use std::sync::Arc;
 
     let reply = messages_sse(json!({"type":"text","text":"ok"}), "end_turn");
-    let (base, wire) = fixture(200, "text/event-stream", reply).await;
+    let (base, wires) = script(vec![(200, "text/event-stream", reply); 3]).await;
     let mut profile = config::Profile::for_endpoint(config::ProviderKind::Anthropic, base);
     let writer = profile.policy.models.entry("writer".into()).or_default();
     writer.max_tokens = Some(2048);
+    writer.options = Some(Anthropic {
+        budget_tokens: 1024,
+    });
     writer
         .overrides
         .insert(ModelField::MaxTokens, [OverrideScope::Request].into());
@@ -1029,29 +1033,251 @@ async fn messages_manual_budget_must_fit_the_maximum_after_reset() -> aw::Result
     for invalid in [budget(4095), reset(4096)] {
         assert!(matches!(
             profile.resolve_request("writer", &invalid),
-            Err(aw::Error::Config(_))
+            Err(aw::Error::Config(message)) if message == "Messages thinking requires 1024 or more tokens below max_tokens and no reasoning_effort"
         ));
     }
 
-    let accepted = reset(4095);
-    assert_eq!(
-        profile.resolve_request("writer", &accepted)?.max_tokens,
-        Some(4096)
-    );
+    let dir = test_support::temp_dir("messages-budget");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured("writer".into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.supports_thinking = Some(true);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info.clone()], now)?;
+
+    // A permissive snapshot cannot authorize replacing or clearing the budget.
+    let clear = RequestOptions {
+        reset: [Reset::Options].into(),
+        ..Default::default()
+    };
+    for field in [ModelField::Options, ModelField::Reasoning] {
+        let mut locked = profile.clone();
+        locked
+            .policy
+            .defaults
+            .overrides
+            .insert(field, Default::default());
+        cache.admit_request(&locked, "writer", Default::default())?;
+        for request in [budget(1536), clear.clone()] {
+            assert!(matches!(
+                cache.admit_request(&locked, "writer", request),
+                Err(aw::Error::Config(message)) if message == "Request cannot override Options under the active model policy"
+            ));
+        }
+    }
+
+    let accepted = cache.admit_request(&profile, "writer", reset(4095))?;
+    assert_eq!(accepted.contract().max_tokens, Some(4096));
+    info.supports_thinking = Some(false);
+    cache.store(&profile, vec![info], now)?;
+    assert!(matches!(
+        cache.admit_request(&profile, "writer", Default::default()),
+        Err(aw::Error::Unavailable(
+            "active thinking unavailable on selected model"
+        ))
+    ));
+    let cleared = cache.admit_request(
+        &profile,
+        "writer",
+        RequestOptions {
+            temperature: Some(0.5),
+            ..clear
+        },
+    )?;
+    assert_eq!(cleared.contract().options, None);
+    std::fs::remove_dir_all(dir)?;
+
     let http = HttpProvider::new(profile, Duration::from_secs(2))?;
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
-    let options = TurnOptions::default().with_generation(accepted);
+    let cases = [
+        (
+            TurnOptions::default().with_generation(accepted),
+            4096,
+            Some(4095),
+            None,
+        ),
+        (
+            TurnOptions::default().with_generation(cleared),
+            2048,
+            None,
+            Some(0.5),
+        ),
+        (TurnOptions::default(), 2048, Some(1024), None),
+    ];
+    for ((options, cap, budget, temperature), wire) in cases.into_iter().zip(wires) {
+        let turn = agent
+            .prompt_with_options("go", &options, pending(), |_| Ok(()))
+            .await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(turn.answer, "ok");
+        let (headers, body) = wire.await.unwrap();
+        assert!(headers.starts_with("POST /messages "));
+        assert_eq!(body["model"], "writer");
+        assert_eq!(body["max_tokens"], cap);
+        let thinking = budget.map(|n| json!({"type":"enabled","budget_tokens":n}));
+        assert_eq!(body.get("thinking"), thinking.as_ref());
+        assert_eq!(
+            body.get("temperature"),
+            temperature.map(Value::from).as_ref()
+        );
+    }
+    Ok(())
+}
+
+async fn chat_snapshot_body(
+    provider: std::sync::Arc<HttpProvider>,
+    model: &str,
+    admitted: aw::catalog::AdmittedRequest,
+    wire: Request,
+) -> aw::Result<Value> {
+    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+
+    let mut agent = Agent::builder(provider, AgentOptions::new("work", model)).build()?;
+    let options = TurnOptions::default().with_generation(admitted);
     let turn = agent
-        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+        .prompt_with_options("question", &options, pending(), |_| Ok(()))
         .await?;
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.answer, "ok");
-    let (_, body) = wire.await.unwrap();
-    assert_eq!(body["model"], "writer");
-    assert_eq!(body["max_tokens"], 4096);
-    assert_eq!(
-        body["thinking"],
-        json!({"type":"enabled","budget_tokens":4095})
-    );
+    let (headers, body) = wire.await.unwrap();
+    assert!(headers.starts_with("POST /chat/completions "));
+    assert_eq!(body["model"], model);
+    assert!(body.get("reasoning_effort").is_none());
+    Ok(body)
+}
+
+#[tokio::test]
+async fn openrouter_personal_budget_is_inactive_only_on_the_capped_model() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin, ReasoningInfo};
+    use aw::config::{
+        GenerationOptions::Openrouter, ModelField, OptionSource, PolicySource, RouterReasoning,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let (base, wires) = script(vec![(200, "text/event-stream", sse("ok")); 2]).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Openai, base);
+    profile.dialect = Some(config::Dialect::Openrouter);
+    let disabled = Openrouter {
+        reasoning: RouterReasoning::Disabled,
+    };
+    let budget = |tokens| Openrouter {
+        reasoning: RouterReasoning::MaxTokens(tokens),
+    };
+    profile.model_options.insert("writer".into(), disabled);
+    let mut policies = config::ModelPolicies::default();
+    let writer = policies
+        .organization
+        .all
+        .models
+        .entry("writer".into())
+        .or_default();
+    writer.constraints.max_tokens = Some(1024);
+    policies.user.base.all.defaults.options = Some(budget(1024));
+    let profile = policies.resolve(&Default::default(), "work", profile, None)?;
+
+    // The ceiling supplies the output limit, not a max_tokens preference.
+    let exact = profile.explain_model("writer")?;
+    assert_eq!(exact.constraints.max_tokens, Some(1024));
+    assert_eq!(exact.sources[&ModelField::Options], PolicySource::Provider);
+    assert_eq!(exact.inactive, [(ModelField::Options, PolicySource::User)]);
+    let other = profile.explain_model("writer-2")?;
+    assert_eq!(other.constraints.max_tokens, None);
+    assert_eq!(other.sources[&ModelField::Options], PolicySource::User);
+    assert!(other.inactive.is_empty());
+    for trace in [&exact, &other] {
+        assert!(!trace.sources.contains_key(&ModelField::Reasoning));
+        assert!(!trace.sources.contains_key(&ModelField::MaxTokens));
+    }
+
+    // Top-level output and nested reasoning budgets are independent controls.
+    let mut writer = ModelInfo::configured("writer".into());
+    writer.origin = ModelOrigin::ProviderDiscovery;
+    writer.facets.supported_parameters = Some(vec!["max_tokens".into()]);
+    writer.facets.reasoning = Some(ReasoningInfo {
+        supported_efforts: Some(vec![Some("none".into())]),
+        supports_max_tokens: Some(false),
+        ..Default::default()
+    });
+    let mut sibling = ModelInfo::configured("writer-2".into());
+    sibling.origin = ModelOrigin::ProviderDiscovery;
+    sibling.facets.supported_parameters = Some(vec![]);
+    sibling.facets.reasoning = Some(ReasoningInfo {
+        supports_max_tokens: Some(true),
+        ..Default::default()
+    });
+
+    let dir = test_support::temp_dir("openrouter-siblings");
+    let cache = Cache::at(&dir);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![writer, sibling], now)?;
+    let admit = |id: &str, request| cache.admit_request(&profile, id, request);
+    let request = |tokens| config::RequestOptions {
+        options: Some(budget(tokens)),
+        ..Default::default()
+    };
+    assert!(matches!(
+        admit("writer", request(1024)),
+        Err(aw::Error::Config(message)) if message == "reasoning budget must be positive and below max_tokens"
+    ));
+    assert!(matches!(
+        admit("writer", request(1023)),
+        Err(aw::Error::Unavailable(
+            "selected model rejects reasoning budgets"
+        ))
+    ));
+    let output = config::RequestOptions {
+        max_tokens: Some(1025),
+        ..Default::default()
+    };
+    assert!(matches!(
+        admit("writer-2", output),
+        Err(aw::Error::Unavailable("selected model rejects max_tokens"))
+    ));
+    let capped = admit("writer", Default::default())?;
+    let uncapped = admit("writer-2", Default::default())?;
+    std::fs::remove_dir_all(dir)?;
+
+    let http = Arc::new(HttpProvider::new(profile.clone(), Duration::from_secs(2))?);
+    let cases = [
+        (
+            "writer",
+            capped,
+            Some(1024),
+            disabled,
+            OptionSource::Model,
+            json!({"effort":"none"}),
+        ),
+        (
+            "writer-2",
+            uncapped,
+            None,
+            budget(1024),
+            OptionSource::Connection,
+            json!({"max_tokens":1024}),
+        ),
+    ];
+    for ((model, admitted, cap, options, source, reasoning), wire) in cases.into_iter().zip(wires) {
+        for contract in [profile.resolve_model(model)?, admitted.contract()] {
+            assert_eq!(contract.max_tokens, cap);
+            assert_eq!(contract.option_source, source);
+            assert_eq!(contract.options, Some(options));
+            assert_eq!(contract.thinking, Some(model == "writer-2"));
+            assert_eq!(contract.reasoning_effort, None);
+        }
+        let body = chat_snapshot_body(http.clone(), model, admitted, wire).await?;
+        assert_eq!(body["reasoning"], reasoning);
+        assert_eq!(body.get("max_tokens"), cap.map(Value::from).as_ref());
+        for key in [
+            "max_completion_tokens",
+            "max_output_tokens",
+            "effort",
+            "thinking",
+            "think",
+        ] {
+            assert!(body.get(key).is_none(), "unexpected {key} for {model}");
+        }
+    }
     Ok(())
 }
 
@@ -1116,7 +1342,6 @@ async fn portable_chat_dialects_select_native_options_without_carrying_trust() {
 async fn deepseek_switches_respect_explicitly_empty_snapshot_controls() -> aw::Result<()> {
     use aw::catalog::{Cache, ModelInfo, ModelOrigin};
     use aw::config::{GenerationOptions, ReasoningEffort, RequestOptions};
-    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
     use std::sync::Arc;
 
     let (base, wires) = script(vec![(200, "text/event-stream", sse("ok")); 3]).await;
@@ -1157,28 +1382,40 @@ async fn deepseek_switches_respect_explicitly_empty_snapshot_controls() -> aw::R
     cache.store(&profile, vec![info.clone()], now)?;
     let enabled = admit(switch(true))?;
     info.facets.supported_parameters = Some(vec!["reasoning".into()]);
+    info.supports_thinking = Some(false);
     cache.store(&profile, vec![info], now)?;
+    // Omission assumes on; Instant is an actual off switch.
+    assert_eq!(profile.resolve_model("writer")?.thinking, Some(true));
+    for request in [RequestOptions::default(), switch(true)] {
+        assert!(matches!(
+            admit(request),
+            Err(aw::Error::Unavailable(
+                "active thinking unavailable on selected model"
+            ))
+        ));
+    }
+    assert_eq!(
+        profile.resolve_request("writer", &instant)?.options,
+        switch(false).options
+    );
     let disabled = admit(instant)?;
+    assert_eq!(disabled.contract().capabilities.thinking, Some(false));
     std::fs::remove_dir_all(dir)?;
 
     let http = Arc::new(HttpProvider::new(profile, Duration::from_secs(2))?);
-    for ((admitted, expected), wire) in [
-        (omitted, None),
-        (enabled, Some("enabled")),
-        (disabled, Some("disabled")),
+    for ((admitted, active, expected), wire) in [
+        (omitted, true, None),
+        (enabled, true, Some("enabled")),
+        (disabled, false, Some("disabled")),
     ]
     .into_iter()
     .zip(wires)
     {
-        let mut agent =
-            Agent::builder(http.clone(), AgentOptions::new("work", "writer")).build()?;
-        let options = TurnOptions::default().with_generation(admitted);
-        agent
-            .prompt_with_options("question", &options, pending(), |_| Ok(()))
-            .await?;
-        let (_, body) = wire.await.unwrap();
-        assert_eq!(body["thinking"]["type"].as_str(), expected);
-        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(admitted.contract().thinking, Some(active));
+        let body = chat_snapshot_body(http.clone(), "writer", admitted, wire).await?;
+        let expected = expected.map(|kind| serde_json::json!({"type":kind}));
+        assert_eq!(body.get("thinking"), expected.as_ref());
+        assert!(body.get("reasoning").is_none());
     }
     Ok(())
 }
@@ -1303,13 +1540,18 @@ async fn text_runtime_contract_survives_a_different_listener() -> aw::Result<()>
 const FLASH_LITE: &str = "gemini-2.5-flash-lite";
 
 async fn gemini_fixture() -> aw::Result<(config::Profile, Request)> {
+    let (profile, mut wires) = gemini_script(1).await?;
+    Ok((profile, wires.pop().unwrap()))
+}
+
+async fn gemini_script(count: usize) -> aw::Result<(config::Profile, Vec<Request>)> {
     let answer = gemini_sse(serde_json::json!({"text":"ok"}));
-    let (base, wire) = fixture(200, "text/event-stream", answer).await;
+    let (base, wires) = script(vec![(200, "text/event-stream", answer); count]).await;
     let mut profile = config::Profile::for_endpoint(config::ProviderKind::Gemini, base);
     let mut key = config::StoredKey::fresh()?;
     key.bind("work", |_, _| Ok("fixture-only".to_owned().into()));
     profile.api_key_id = Some(key);
-    Ok((profile, wire))
+    Ok((profile, wires))
 }
 
 async fn gemini_snapshot_config(
@@ -1337,8 +1579,9 @@ async fn gemini_snapshot_config(
 #[tokio::test]
 async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
     use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+    use aw::config::{GenerationOptions::Gemini, OptionSource, Reset};
 
-    let (mut profile, wire) = gemini_fixture().await?;
+    let (mut profile, wires) = gemini_script(2).await?;
     let bare = "gemini-2.5-flash";
     let prefixed = "models/gemini-2.5-flash";
     for (id, limit) in [(bare, 128), (prefixed, 256)] {
@@ -1374,14 +1617,58 @@ async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
             "selected model missing from discovery snapshot"
         ))
     ));
-    info.id = prefixed.into();
-    cache.store(&profile, vec![info], now)?;
-    let admitted = cache.admit_request(&profile, prefixed, request)?;
-    assert_eq!(admitted.contract().capabilities.context_tokens, Some(256));
+
+    let budget = |thinking_budget| Gemini { thinking_budget };
+    profile.options = Some(budget(128));
+    profile.model_options.insert(prefixed.into(), budget(0));
+
+    // Synthetic SDK observations for two exact IDs, not native discovery aliases.
+    info.supports_thinking = Some(true);
+    let mut alias = info.clone();
+    alias.id = prefixed.into();
+    alias.supports_thinking = Some(false);
+    cache.store(&profile, vec![info, alias], now)?;
+
+    let reset = config::RequestOptions {
+        reset: [Reset::Options].into(),
+        ..request.clone()
+    };
+    let default = profile.resolve_request(prefixed, &reset)?;
+    assert_eq!((default.options, default.thinking), (None, Some(true)));
+    assert!(matches!(
+        cache.admit_request(&profile, prefixed, reset),
+        Err(aw::Error::Unavailable(
+            "active thinking unavailable on selected model"
+        ))
+    ));
+
+    let inherited = cache.admit_request(&profile, bare, Default::default())?;
+    let exact = cache.admit_request(&profile, prefixed, request)?;
+    assert_eq!(exact.contract().capabilities.context_tokens, Some(256));
     std::fs::remove_dir_all(dir)?;
 
-    let config = gemini_snapshot_config(profile, prefixed, admitted, wire).await?;
-    assert_eq!(config["maxOutputTokens"], 192);
+    for ((id, admitted, source, tokens), wire) in [
+        (bare, inherited, OptionSource::Connection, 128),
+        (prefixed, exact, OptionSource::Model, 0),
+    ]
+    .into_iter()
+    .zip(wires)
+    {
+        for contract in [profile.resolve_model(id)?, admitted.contract()] {
+            assert_eq!(contract.option_source, source);
+            assert_eq!(contract.options, Some(budget(tokens)));
+            assert_eq!(contract.thinking, Some(tokens != 0));
+        }
+        assert_eq!(admitted.contract().capabilities.thinking, Some(tokens != 0));
+
+        let config = gemini_snapshot_config(profile.clone(), id, admitted, wire).await?;
+        assert_eq!(
+            config["thinkingConfig"],
+            serde_json::json!({"thinkingBudget":tokens})
+        );
+        let limit = (id == prefixed).then(|| Value::from(192));
+        assert_eq!(config.get("maxOutputTokens"), limit.as_ref());
+    }
     Ok(())
 }
 
@@ -1550,6 +1837,60 @@ async fn flash_lite_default_off_is_not_a_wire_switch() -> aw::Result<()> {
     assert_eq!(
         gemini_snapshot_config(profile, FLASH_LITE, disabled, wire).await?,
         serde_json::json!({"thinkingConfig":{"thinkingBudget":0}})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_pro_budget_above_flash_limit_respects_snapshot_controls() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+    use aw::config::{GenerationOptions::Gemini, RequestOptions};
+
+    let (profile, wire) = gemini_fixture().await?;
+    let flash = "gemini-2.5-flash";
+    let pro = "gemini-2.5-pro";
+    let budget = |thinking_budget| RequestOptions {
+        options: Some(Gemini { thinking_budget }),
+        ..Default::default()
+    };
+    profile.resolve_request(flash, &budget(24_576))?;
+    let request = budget(24_577);
+    assert!(matches!(
+        profile.resolve_request(flash, &request),
+        Err(aw::Error::Config(message)) if message == "unsupported thinking budget for selected Gemini model"
+    ));
+    assert_eq!(
+        profile.resolve_request(pro, &request)?.options,
+        request.options
+    );
+
+    let dir = test_support::temp_dir("gemini-pro-budget");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured(pro.into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.supports_thinking = Some(true);
+    info.facets.supported_parameters = Some(vec![]);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info.clone()], now)?;
+    // An empty SDK parameter list excludes the budget, not Pro's inferred default.
+    let inferred = cache
+        .admit_request(&profile, pro, Default::default())?
+        .contract();
+    assert_eq!((inferred.thinking, inferred.options), (Some(true), None));
+    assert!(matches!(
+        cache.admit_request(&profile, pro, request.clone()),
+        Err(aw::Error::Unavailable(
+            "selected model rejects reasoning control"
+        ))
+    ));
+
+    info.facets.supported_parameters = None;
+    cache.store(&profile, vec![info], now)?;
+    let admitted = cache.admit_request(&profile, pro, request)?;
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(
+        gemini_snapshot_config(profile, pro, admitted, wire).await?,
+        serde_json::json!({"thinkingConfig":{"thinkingBudget":24577}})
     );
     Ok(())
 }
