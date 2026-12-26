@@ -285,6 +285,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] At `c8989756`, an SDK-supplied Gemini default-on or mandatory
+  reasoning observation rejected temperature 0.4 on a model with no
+  local thinking default. Use the same compatibility rule as the native
+  codec. A local thinking exclusion still wins; do not infer a new model
+  default or synthesize a switch. After cache removal the loopback
+  request sent only temperature in `generationConfig`. Provider media
+  139/139, HTTP 32/32, fmt, scoped strict Clippy, feature cuts (two
+  existing warnings), full CLI, five codecs, cold recovery, Chrome and
+  PTY 15/15 passed.
+
 - [x] At `94877336`, the SDK admitted explicit DeepSeek on, off and
   Instant with `supported_parameters: []`. They transmit a switch even
   without an effort. Reject all three against the empty list, not

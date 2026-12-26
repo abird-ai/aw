@@ -992,17 +992,80 @@ async fn text_runtime_contract_survives_a_different_listener() -> aw::Result<()>
 
 const FLASH_LITE: &str = "gemini-2.5-flash-lite";
 
-async fn flash_lite_fixture(
-    thinking_budget: i32,
-) -> aw::Result<(config::Profile, config::RequestOptions, Request)> {
-    use aw::config::GenerationOptions::Gemini;
-
+async fn gemini_fixture() -> aw::Result<(config::Profile, Request)> {
     let answer = gemini_sse(serde_json::json!({"text":"ok"}));
     let (base, wire) = fixture(200, "text/event-stream", answer).await;
     let mut profile = config::Profile::for_endpoint(config::ProviderKind::Gemini, base);
     let mut key = config::StoredKey::fresh()?;
     key.bind("work", |_, _| Ok("fixture-only".to_owned().into()));
     profile.api_key_id = Some(key);
+    Ok((profile, wire))
+}
+
+#[tokio::test]
+async fn gemini_snapshot_reasoning_defaults_allow_independent_temperature() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin, ReasoningInfo};
+    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use std::sync::Arc;
+
+    let (mut profile, wire) = gemini_fixture().await?;
+    profile.temperature = Some(0.4);
+    let model = "gemini-fixture";
+    let local = profile.resolve_request(model, &Default::default())?;
+    assert_eq!((local.temperature, local.thinking), (Some(0.4), None));
+
+    let dir = test_support::temp_dir("gemini-defaults");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured(model.into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.supports_thinking = Some(true);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let mut denied = profile.clone();
+    denied.capabilities.thinking = Some(false);
+    // Explicit SDK observations, not an inferred default for this model ID.
+    let observe = |reasoning| {
+        let mut row = info.clone();
+        row.facets.reasoning = Some(reasoning);
+        cache.store(&profile, vec![row], now)?;
+        assert!(matches!(
+            cache.admit_request(&denied, model, Default::default()),
+            Err(aw::Error::Unavailable(
+                "default model reasoning conflicts with request"
+            ))
+        ));
+        cache.admit_request(&profile, model, Default::default())
+    };
+    let default_on = observe(ReasoningInfo {
+        default_enabled: Some(true),
+        ..Default::default()
+    })?;
+    observe(ReasoningInfo {
+        mandatory: Some(true),
+        ..Default::default()
+    })?;
+    std::fs::remove_dir_all(dir)?;
+
+    let http = HttpProvider::new(profile, Duration::from_secs(2))?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", model)).build()?;
+    let options = TurnOptions::default().with_generation(default_on);
+    let turn = agent
+        .prompt_with_options("question", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(turn.answer, "ok");
+    let (_, body) = wire.await.unwrap();
+    assert_eq!(
+        body["generationConfig"],
+        serde_json::json!({"temperature":0.4})
+    );
+    Ok(())
+}
+
+async fn flash_lite_fixture(
+    thinking_budget: i32,
+) -> aw::Result<(config::Profile, config::RequestOptions, Request)> {
+    use aw::config::GenerationOptions::Gemini;
+
+    let (mut profile, wire) = gemini_fixture().await?;
     profile.options = Some(Gemini {
         thinking_budget: 128,
     });

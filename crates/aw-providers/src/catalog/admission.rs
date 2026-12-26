@@ -178,7 +178,8 @@ impl super::ReasoningInfo {
         // Deterministic text requires thinking off but sends no switch.
         if (contract.thinking.is_none() || contract.dialect == Dialect::DeterministicText)
             && (mandatory || self.default_enabled == Some(true))
-            && (contract.capabilities.thinking == Some(false) || contract.temperature.is_some())
+            && (contract.capabilities.thinking == Some(false)
+                || contract.temperature_conflicts_with_thinking())
         {
             return Err(Error::Unavailable(
                 "default model reasoning conflicts with request",

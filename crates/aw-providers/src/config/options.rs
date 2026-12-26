@@ -149,6 +149,10 @@ impl ModelContract {
         Ok(self)
     }
 
+    pub(crate) fn temperature_conflicts_with_thinking(&self) -> bool {
+        self.temperature.is_some() && !matches!(self.protocol, Protocol::Ollama | Protocol::Gemini)
+    }
+
     pub(crate) fn requires_replay(self) -> bool {
         self.dialect == Dialect::Deepseek && self.thinking == Some(true)
     }
@@ -542,15 +546,7 @@ impl Profile {
             }
             None => {}
         }
-        if thinking == Some(true)
-            && controls.temperature.is_some()
-            && !matches!(protocol, Protocol::Ollama | Protocol::Gemini)
-        {
-            return Err(Error::Config(
-                "temperature conflicts with active thinking".into(),
-            ));
-        }
-        Ok(ModelContract {
+        let contract = ModelContract {
             protocol,
             dialect,
             max_tokens,
@@ -565,6 +561,12 @@ impl Profile {
             option_source,
             reasoning_effort: effort,
             thinking,
-        })
+        };
+        if thinking == Some(true) && contract.temperature_conflicts_with_thinking() {
+            return Err(Error::Config(
+                "temperature conflicts with active thinking".into(),
+            ));
+        }
+        Ok(contract)
     }
 }
