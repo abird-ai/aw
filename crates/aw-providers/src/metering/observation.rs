@@ -201,7 +201,13 @@ impl Modalities {
             .try_fold(self.other.unwrap_or(0), u64::checked_add)
     }
 
-    fn invalid_prompt(&self, input: u64, reads: Option<u64>, cache: &Self) -> bool {
+    fn invalid_prompt(
+        &self,
+        input: u64,
+        reads: Option<u64>,
+        misses: Option<u64>,
+        cache: &Self,
+    ) -> bool {
         // Cached details share prompt tokens. Count only established
         // uncached portions alongside the inclusive read count.
         let Some(hits) = cache.minimum() else {
@@ -225,6 +231,7 @@ impl Modalities {
         self.other.max(cache.other).unwrap_or(0) > prompt
             || hits > reads.unwrap_or(input)
             || reads.unwrap_or(hits) > input - uncached
+            || misses.is_some_and(|n| uncached > n)
     }
 }
 
@@ -274,7 +281,9 @@ impl Breakdown {
         };
         let exact = input.is_some() || (total.is_some() && output.is_some());
         invalid_parts(output, &details, false)
-            || media_bound.is_none_or(|n| prompt.invalid_prompt(n, self.cache_read, &cache))
+            || media_bound.is_none_or(|n| {
+                prompt.invalid_prompt(n, self.cache_read, self.cache_misses, &cache)
+            })
             || self.cache_write.is_some_and(|n| n > write_limit)
             || invalid_parts(
                 Some(self.cache_write.unwrap_or(write_limit)),
@@ -318,7 +327,7 @@ impl GeminiChecks {
             Some(self.tool_tokens.unwrap_or(tools)),
         ];
         prompt_bound(total, input, &parts, complete)
-            .is_none_or(|bound| self.prompt.invalid_prompt(bound, reads, &self.cache))
+            .is_none_or(|bound| self.prompt.invalid_prompt(bound, reads, None, &self.cache))
     }
 }
 

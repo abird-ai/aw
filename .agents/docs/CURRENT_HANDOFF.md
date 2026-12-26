@@ -189,7 +189,8 @@
   conflicting credit report blocks comparison, not the estimate.
   Cache details or fewer misses than prompt tokens can reveal a
   missing read count. Hits plus misses bound media tokens without
-  supplying a prompt count. Later updates cannot erase a conflicting
+  supplying a prompt count. Known uncached audio must fit in misses
+  even without a read count. Later updates cannot erase a conflicting
   Ollama route or impossible breakdown, including Messages cache reads
   plus writes overflowing before ordinary input arrives. Keep answers
   and independent charges.

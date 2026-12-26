@@ -477,7 +477,9 @@ user's settings elsewhere.
   Zero reads or misses covering the whole prompt rule out overlap.
   With known reads and audio, an unknown intersection is ambiguous, not
   itself a contradiction. Check reads plus known uncached tokens against
-  the prompt, including Gemini's text and audio details.
+  the prompt, including Gemini's text and audio details. Known
+  uncached tokens also have to fit in reported misses even when
+  the read count is missing. Do not add overlapping cache writes.
 - If a dispatched image, audio or video part lacks an input token count,
   the ordinary remainder is unknown. A per-image rate can price the
   dispatched image count, not prove the token split. Check `MissingDetail`

@@ -268,7 +268,8 @@ shows writes but the aggregate is missing, leave inclusive input unknown.
 A partial cache breakdown is not a hit count. Hits plus misses bound
 media input tokens but never supply a missing prompt count. Check
 cached-audio prices even without a generic cache rate. Do not sum
-overlapping subsets; only known uncached tokens are disjoint from reads.
+overlapping subsets. Known uncached tokens are disjoint from reads
+and cannot exceed reported misses.
 Gemini tool prompt details alone can show extra work. Compare
 OpenRouter executions, not requests, with searches after the last
 usage update. Co-reported detail overruns survive later corrections.

@@ -163,6 +163,23 @@ fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
     overlap.cached_audio = Some(3);
     assert_eq!(price(&overlap).estimated_micro_usd(), Some(15));
 
+    // Three uncached audio tokens must fit in misses even without a read count.
+    overlap.cached_audio = Some(2);
+    overlap.cache_read = None;
+    overlap.cache_misses = Some(2);
+    let overrun = price(&overlap);
+    assert!(
+        overrun.gaps.contains(&Gap::InconsistentCounters),
+        "{overrun:?}"
+    );
+    assert_eq!(overrun.subtotal_pico_usd, None);
+    overlap.cache_misses = Some(3);
+    let exact = price(&overlap);
+    assert_eq!(exact.gaps, [Gap::MissingDetail(CacheReadToken)].into());
+    assert!(!exact.lines.contains_key(&CacheReadToken));
+    assert!(!exact.lines.contains_key(&InputToken));
+    assert_eq!(exact.subtotal_pico_usd, Some(14_000_000));
+
     let mut unknown_cache = Breakdown::from_disjoint_tokens(10, 2, 0, 0, 0, 0).unwrap();
     unknown_cache.cache_read = None;
     let partial = price(&unknown_cache);

@@ -774,6 +774,20 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `122e76b7`, a direct SDK `Breakdown` with seven input
+  tokens, five audio, two cached audio and no read count priced a
+  14 µUSD subtotal despite only two misses. Three known uncached
+  audio tokens cannot fit. Report `InconsistentCounters` and no
+  token subtotal. Three misses retain 14 µUSD and
+  `MissingDetail(CacheReadToken)`, without inferring reads.
+  No single HTTP adapter was shown to report both details.
+  `cargo test -p aw-providers --features prompt-media --lib`
+  164/164, `cargo test -p aw-cli --test http_providers` 58/58,
+  stateless 47/47, tool loop 16/16, retry 6/6, fmt, strict scoped
+  Clippy, feature checks, CLI build, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] Gave two meters each other's connection-scoped cache on
   one endpoint. Pinned both before removing the named override.
   At 1,000 each of ordinary input, output and reads, the shared
