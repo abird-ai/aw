@@ -883,6 +883,24 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   full-CLI retry comparisons, fmt, strict CLI Clippy, durable check
   and PTY 16/16 passed. Existing minimal/durable warnings remain.
 
+- [x] A Session append member could record `llm.retry_authorized`
+  for someone else's operation. Align interactive preview and
+  authorization with the original-actor check at admission. Preserve
+  ordinary read access. No provider dispatch in the Store trials.
+  On a recovered `waiting_user` operation, explicit trusted binding
+  and begin admitted attempt 2 both with and without a separate
+  authorization event. The host must confirm first; the schedule
+  cannot prove that step. No change to durable states or claim scope.
+  Verified no claim a microsecond early, one at the due time, and
+  claimant-only abandonment restoring the same deadline. Reclaiming did
+  not advance the attempt. `aw-store --features routing`: 30 selected
+  integration checks passed (private two-AwNode fixture ignored),
+  29 unit passed. Harness admission 6/6, owner and delegation 18/18,
+  SQLite Actor, participant and web receipt checks, 14 isolated retries,
+  fmt, strict Store and CLI Clippy, feature checks, full CLI, five
+  codecs, recovery, Chrome and PTY 16/16 passed. Three pre-existing
+  durable-only warnings.
+
 - [x] An interrupted write reported `retry_scheduled` without a due
   time. The Store then allowed explicit autonomous scheduling before
   inspection. Recovery also scheduled a child with no effects of its

@@ -118,6 +118,8 @@ is not permission to submit a new operation. Keep autonomous retries
 separate from interactive authorization. Both respect the stored limit.
 Check project approval before a retry fork and at submission. Never
 reapply the default template or carry retry authority across commands.
+Require the original actor for interactive confirmation. Do not treat
+waiting_user as proof of approval; the trusted host must obtain it.
 For autonomous retries, check the shared root and the child's synthetic
 Run root. Acknowledgement settles only the affected Session. A historical
 hint is not a schedule, and a claim is not dispatch.

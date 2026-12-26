@@ -10828,6 +10828,61 @@ async fn recover_unknown_attempt(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn interactive_retry_requires_the_original_actor_before_authorization() -> Result<()> {
+    let temp = Temp::new();
+    let (store, actor, hint) = recover_unknown_attempt(&temp, RetryPolicy::default()).await;
+    let session = &hint.session_id;
+    let id = &hint.operation_id;
+    let member = PrincipalId::new("member")?;
+    store.grant(&actor, session, &member, Some(true))?;
+    assert_eq!(store.durable_operation(&member, id)?.attempts, 1);
+    let preview = store.interactive_retry_for_turn(&member, session, 1);
+    let approval = store.authorize_retry(&member, id);
+    let authorizations = || -> Result<Vec<CommitEvent>> {
+        Ok(store
+            .commit_events_after(&actor, 0, 512)?
+            .into_iter()
+            .filter(|e| {
+                e.entity_type == "llm_operation"
+                    && e.entity_id == *id
+                    && e.kind == "llm.retry_authorized"
+            })
+            .collect())
+    };
+    assert!(
+        authorizations()?.is_empty(),
+        "member recorded a retry approval"
+    );
+    assert!(matches!(preview, Err(Error::Denied(_))));
+    assert!(matches!(approval, Err(Error::Denied(_))));
+
+    let offer = store
+        .interactive_retry_for_turn(&actor, session, 1)?
+        .unwrap();
+    let branch = store.fork(&actor, session, "retry", &offer.origin_head)?;
+    let (view, handle) = store.activate(&actor, session, &branch.id)?;
+    let op = store.authorize_retry(&actor, id)?;
+    assert_eq!((op.attempts, op.unknown_attempts), (1, 1));
+    let [event] = authorizations()?.try_into().expect("one explicit approval");
+    assert_eq!(event.actor.as_deref(), Some(actor.as_str()));
+    assert_eq!(event.payload["session_id"], *session);
+    assert_eq!(event.payload["next_attempt"], 2);
+
+    let _binding = handle.bind_retry_operation_scoped(op.id)?;
+    handle
+        .begin(TurnStart {
+            turn_id: view.session.next_turn,
+            prompt: op.prompt,
+            identity: op.identity,
+        })
+        .await?;
+    let started = store.durable_operation(&actor, id)?;
+    assert_eq!((started.attempts, started.unknown_attempts), (2, 1));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unknown_attempt_without_retry_authority_offers_no_retry() {
     for policy in [
         RetryPolicy {
@@ -10896,28 +10951,40 @@ async fn unknown_attempt_without_retry_authority_offers_no_retry() {
 #[tokio::test]
 async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
     let temp = Temp::new();
-    let policy = RetryPolicy {
-        max_attempts: 3,
-        initial_backoff_ms: 0,
-        max_backoff_ms: 1000,
-        ..autonomous_retry_policy()
-    };
-    let (store, actor, hint) = recover_unknown_attempt(&temp, policy).await;
+    let (store, actor, hint) = recover_unknown_attempt(&temp, autonomous_retry_policy()).await;
     assert_eq!(hint.kind, "retry_scheduled");
     assert_eq!(hint.actions["actions"], serde_json::json!([]));
     let opid = hint.operation_id;
-    let op = store.durable_operation(&actor, &opid).unwrap();
-    assert_eq!(op.attempts, 1);
-    assert!(op.next_retry_at.is_some());
+    let scheduled = store.durable_operation(&actor, &opid).unwrap();
+    let due = scheduled.next_retry_at.unwrap();
+    let (owner, other) = ("client-fixture", "other-client");
+
+    let early = store.claim_due_autonomous_retry(owner, due - 1).unwrap();
+    assert!(early.is_none());
     let claimed = store
-        .claim_due_autonomous_retry("client-fixture", i64::MAX)
+        .claim_due_autonomous_retry(owner, due)
         .unwrap()
         .unwrap();
     assert_eq!(claimed.id, opid);
-    assert!(store
-        .claim_due_autonomous_retry("other-client", i64::MAX)
+    assert_eq!(claimed.next_retry_at, None);
+    let competing = store.claim_due_autonomous_retry(other, due).unwrap();
+    assert!(competing.is_none());
+
+    assert!(matches!(
+        store.abandon_retry_claim(&actor, &opid, other),
+        Err(Error::Conflict(_))
+    ));
+    store.abandon_retry_claim(&actor, &opid, owner).unwrap();
+    let restored = store.durable_operation(&actor, &opid).unwrap();
+    assert_eq!(restored.next_retry_at, Some(due));
+    let reclaimed = store
+        .claim_due_autonomous_retry(other, due)
         .unwrap()
-        .is_none());
+        .unwrap();
+    assert_eq!(reclaimed.id, opid);
+    for op in [&scheduled, &claimed, &restored, &reclaimed] {
+        assert_eq!((op.attempts, op.unknown_attempts), (1, 1));
+    }
 }
 
 #[test]

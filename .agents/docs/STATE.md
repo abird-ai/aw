@@ -188,8 +188,17 @@ child's synthetic root. Inspect and acknowledge each affected Session.
 If the attempt limit is reached or autonomous retries are disabled,
 recovery records `llm_unknown` without offering a retry or creating a
 `waiting_user` schedule. Inspection takes precedence. Scheduled autonomous
-retries offer no manual retry action. Interactive authorization rechecks
-the stored limit. Older hints and schedules are not migrated.
+retries offer no manual retry action. Interactive preview and authorization
+require the operation's original actor and remaining attempts. Ordinary
+Session readers retain their existing access to hints and operations.
+Older hints and schedules are not migrated.
+
+An interactive `waiting_user` row can come from recovery or explicit
+confirmation. It does not prove consent. The trusted host must obtain
+confirmation and call `authorize_retry` before binding. This records
+`llm.retry_authorized` in the semantic commit log, not a provider call.
+Admission does not consult that event. A rejected begin can consume the
+in-memory binding without consuming the durable schedule.
 
 Acknowledgement alone does not schedule a retry or remove the old
 `effects_unknown` hint. After scheduling, both hints can remain visible

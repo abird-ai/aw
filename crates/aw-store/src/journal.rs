@@ -673,8 +673,9 @@ impl SessionHandle {
         *slot = Some(policy);
         Ok(())
     }
-    /// Host-only interactive/autonomous retry lineage binding. It does not itself
-    /// dispatch a provider and is consumed only by the next successful begin.
+    /// Trusted hosts must first confirm an interactive retry or claim an
+    /// autonomous one. The next journal admission takes this lineage binding
+    /// even if admission fails. Only success consumes the durable schedule.
     pub fn bind_retry_operation(&self, operation: impl Into<String>) -> Result<()> {
         self.bind_retry_pending(operation.into()).map(|_| ())
     }

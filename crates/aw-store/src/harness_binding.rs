@@ -909,9 +909,7 @@ pub(crate) fn retry_constraint_in(
         "retry operation is unavailable or not permitted",
     ))?;
     crate::authorize(connection, &session, caller, true)?;
-    if actor != caller.as_str() {
-        return Err(Error::Denied("retry must retain its original actor"));
-    }
+    crate::durability::require_retry_actor(caller, &actor)?;
     crate::context::authorize_node(connection, &session, &head, caller)?;
     if !matches!(
         state.as_str(),

@@ -3689,9 +3689,14 @@ AgentOptions.retry uses the distinctly exported PreDispatchRetryPolicy (0..=2 ex
 For SQLite recovery, `SessionStore::interactive_retry_for_turn` checks
 an exact Session and Turn ID, not the prompt text or a page of open
 hints. `Ok(None)` means no matching hint; an error must not trigger a
-fresh submission. An offer is not permission to dispatch. Recheck live
-effects and grants, then use explicit `authorize_retry` and the original
-journal binding. See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
+fresh submission. Only the original actor can preview an interactive
+retry or call `authorize_retry`. Session append permission is not enough.
+
+Trusted hosts must recheck live effects and grants, obtain explicit
+confirmation, call `authorize_retry`, then hold the scoped journal
+binding through admission. Recovery can create `waiting_user` before
+confirmation. Admission checks that schedule, not a separate approval
+event. See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
 
 
 ---

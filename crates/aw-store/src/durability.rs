@@ -452,16 +452,23 @@ pub(crate) fn ref_event(
     )
 }
 
+pub(crate) fn require_retry_actor(caller: &PrincipalId, original: &str) -> Result<()> {
+    if caller.as_str() != original {
+        return Err(Error::Denied("retry must retain its original actor"));
+    }
+    Ok(())
+}
+
 fn retryable_operation_in(
     tx: &Connection,
     actor: &PrincipalId,
     operation: &str,
-) -> Result<(String, String, String)> {
-    let (session, state, policy, has_turn_options): (String, String, String, bool) = db(tx.query_row(
-        "SELECT o.session_id,o.state,o.retry_policy_json,coalesce(json_extract(n.payload,'$.has_input_media'),0)
+) -> Result<(String, String, RetryPolicy, String)> {
+    let (session, original, state, policy, has_turn_options): (String, String, String, String, bool) = db(tx.query_row(
+        "SELECT o.session_id,o.actor,o.state,o.retry_policy_json,coalesce(json_extract(n.payload,'$.has_input_media'),0)
          FROM llm_operations o JOIN nodes n ON n.id=o.prompt_node WHERE o.id=?1",
         [operation],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     ))?;
     authorize(tx, &session, actor, true)?;
     if has_turn_options {
@@ -469,10 +476,17 @@ fn retryable_operation_in(
             "retry requires a new submission with the original Input options",
         ));
     }
-    Ok((session, state, policy))
+    Ok((session, state, decode(&policy)?, original))
 }
 
-fn check_interactive_retry(policy: &RetryPolicy, state: &str, attempts: u32) -> Result<()> {
+fn check_interactive_retry(
+    caller: &PrincipalId,
+    original: &str,
+    policy: &RetryPolicy,
+    state: &str,
+    attempts: u32,
+) -> Result<()> {
+    require_retry_actor(caller, original)?;
     if policy.mode != RetryMode::Interactive {
         return Err(Error::Denied(
             "autonomous retry authority belongs to its persisted policy",
@@ -1185,7 +1199,13 @@ impl SessionStore {
                 return Ok(None);
             };
             let op = Self::durable_operation_in(tx, actor, &id)?;
-            check_interactive_retry(&op.retry_policy, &op.state, op.attempts)?;
+            check_interactive_retry(
+                actor,
+                op.identity.actor.as_str(),
+                &op.retry_policy,
+                &op.state,
+                op.attempts,
+            )?;
             if !offered {
                 return Err(Error::Denied("Turn does not offer an interactive retry"));
             }
@@ -1230,8 +1250,9 @@ impl SessionStore {
             next_retry_at: row.11,
         })
     }
-    /// Explicit interactive retry permission. This does not dispatch a provider.
-    /// It only arms the exact next admitted run to join the existing operation.
+    /// Record the original actor's explicit confirmation for the next attempt.
+    /// The trusted host must confirm before binding: recovery can also create
+    /// a waiting_user schedule. Neither operation dispatches a provider.
     pub fn authorize_retry(
         &self,
         actor: &PrincipalId,
@@ -1239,14 +1260,13 @@ impl SessionStore {
     ) -> Result<DurableOperation> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, state, policy) = retryable_operation_in(&tx, actor, operation)?;
-        let p: RetryPolicy = decode(&policy)?;
+        let (session, state, policy, original) = retryable_operation_in(&tx, actor, operation)?;
         let attempts: u32 = db(tx.query_row(
             "SELECT count(*) FROM llm_attempts WHERE operation_id=?1",
             [operation],
             |r| r.get(0),
         ))?;
-        check_interactive_retry(&p, &state, attempts)?;
+        check_interactive_retry(actor, &original, &policy, &state, attempts)?;
         let next = attempts + 1;
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,next,now()]))?;
         let txid = tx_id()?;
@@ -1271,8 +1291,7 @@ impl SessionStore {
     ) -> Result<DurableOperation> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, state, policy) = retryable_operation_in(&tx, actor, operation)?;
-        let p: RetryPolicy = decode(&policy)?;
+        let (session, state, p, _) = retryable_operation_in(&tx, actor, operation)?;
         if !matches!(p.mode, RetryMode::Autonomous) {
             return Err(Error::Denied(
                 "interactive operation requires user-confirmed retry",
