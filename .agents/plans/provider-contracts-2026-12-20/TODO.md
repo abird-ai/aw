@@ -864,6 +864,25 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   CLI build, five codecs, browser and attachment recovery, Chrome
   and PTY 16/16 passed. Three existing durable-only warnings.
 
+- [x] A project approval failure after a native SQLite retry fork
+  left the next ordinary prompt bound to the failed operation.
+  Identical text authorized attempt 2; different text was refused.
+  Check project trust before the fork and again at submission. Pass
+  the retry ID with that command only. An incomplete answer without
+  a hint also applied the default template twice in both builds.
+  Reuse the already rendered Turn prompt without skipping approval.
+  Cold full-CLI `/prompt:NAME` and `/skill:NAME` also failed with
+  `agent missing` before any POST. Initialize the Agent after
+  validating the selected resource, as for ordinary input.
+  `aw-cli`: owner/selection 20/20, headless 10/10, project resources
+  3/3, SQLite Actor and participant checks passed. Full and minimal
+  model RPC, 23 isolated retries, five codecs, attachment and structured
+  recovery, Chrome and PTY 16/16 passed before the named-command fix.
+  Final checks: 18 owner/compaction tests, first prompt and skill
+  on both builds (memory and persistent), both template RPCs, seven
+  full-CLI retry comparisons, fmt, strict CLI Clippy, durable check
+  and PTY 16/16 passed. Existing minimal/durable warnings remain.
+
 - [x] An interrupted write reported `retry_scheduled` without a due
   time. The Store then allowed explicit autonomous scheduling before
   inspection. Recovery also scheduled a child with no effects of its

@@ -116,6 +116,8 @@ Use current Session controls. Do not reclassify or replay an unknown attempt.
 For /retry use the exact last Turn, not the Session hint page. A refusal
 is not permission to submit a new operation. Keep autonomous retries
 separate from interactive authorization. Both respect the stored limit.
+Check project approval before a retry fork and at submission. Never
+reapply the default template or carry retry authority across commands.
 For autonomous retries, check the shared root and the child's synthetic
 Run root. Acknowledgement settles only the affected Session. A historical
 hint is not a schedule, and a claim is not dispatch.

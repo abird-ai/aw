@@ -1167,7 +1167,7 @@ mod publication_benchmarks;
 #[cfg(test)]
 mod branch_reader_tests {
     use super::*;
-    use crate::{config, resources_cli::SessionStoreBackendArg};
+    use crate::{config, resources_cli::SessionStoreBackendArg, PromptSource};
     use aw::context::ExecutionContext;
     use std::{path::Path, time::Duration};
 
@@ -1360,7 +1360,7 @@ mod branch_reader_tests {
         assert_eq!(view.snapshot().rejected_prompt, "draft");
 
         let send = |host: &mut Host| {
-            host.prompt_prepared_with("draft".into(), CancellationToken::new(), |_| Ok(()))
+            host.prompt_prepared_with("draft".into(), None, CancellationToken::new(), |_| Ok(()))
         };
         assert!(matches!(send(&mut host), Err(Error::Denied(_))));
         assert!(host.agent.as_ref().unwrap().turns().is_empty());
@@ -1426,7 +1426,7 @@ mod branch_reader_tests {
                 .store
                 .routing_strategy_define(&saved.actor, strategy.clone())?;
             host.routing.selector = Some(route.strategy_id);
-            host.prompt_prepared_with("draft".into(), CancellationToken::new(), |_| Ok(()))
+            host.prompt_prepared_with("draft".into(), None, CancellationToken::new(), |_| Ok(()))
         };
         for target_id in [Some("alternate"), Some("sibling"), None] {
             strategy.fixed_target = target_id.map(str::to_owned);
@@ -1496,7 +1496,7 @@ mod branch_reader_tests {
         Ok(())
     }
 
-    fn lose_response(host: &mut Host, prompt: String) -> Result<()> {
+    fn lose_response(host: &mut Host, prompt: String, source: PromptSource) -> Result<()> {
         use aw_agent_core::{CompletionFuture, DeltaSink, Message, Provider};
 
         struct Lost;
@@ -1521,8 +1521,67 @@ mod branch_reader_tests {
             ),
             Arc::new(Lost),
         )?;
-        let turn = host.prompt_prepared_with(prompt, CancellationToken::new(), |_| Ok(()))?;
+        let turn = host.prompt_with(prompt, source, CancellationToken::new(), |_| Ok(()))?;
         assert_eq!(turn.outcome, aw::conversation::Outcome::Failed);
+        Ok(())
+    }
+
+    #[test]
+    fn refused_retry_does_not_capture_the_next_identical_prompt() -> Result<()> {
+        let root = crate::test_support::temp_dir("bound-retry-preflight");
+        let (mut host, _) = prompt_host(&root, true)?;
+        let prompts = root.join(".agents/prompts");
+        std::fs::create_dir_all(&prompts)?;
+        let template = prompts.join("review.md");
+        let approved = "Review {{input}}";
+        std::fs::write(&template, approved)?;
+        let project = aw::project_resources::Catalog::scan(&root, &root)?;
+        host.resource_config_path = Some(root.join("fixture.toml"));
+        project.trust(host.resource_config_path.as_deref())?;
+        host.project = Some(project);
+        host.resources.template = Some("review".into());
+        lose_response(&mut host, "draft".into(), PromptSource::Input)?;
+
+        // A known refusal must not switch away from the failed Turn.
+        std::fs::write(&template, "changed")?;
+        assert!(matches!(
+            host.prepare_durable_retry(),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(host.stored()?.branches()?.len(), 1);
+        std::fs::write(&template, approved)?;
+        let retry = host.prepare_durable_retry()?.unwrap();
+        assert_eq!(retry.prompt, "Review draft");
+
+        // The approved snapshot can also change after the fork.
+        std::fs::write(&template, "changed again")?;
+        assert!(matches!(
+            lose_response(
+                &mut host,
+                retry.prompt,
+                PromptSource::DurableRetry(retry.id.clone())
+            ),
+            Err(Error::Denied(_))
+        ));
+        std::fs::write(&template, approved)?;
+        let turn = host.prompt_with(
+            "draft".into(),
+            PromptSource::Input,
+            CancellationToken::new(),
+            |_| Ok(()),
+        )?;
+        assert_eq!(turn.prompt, "Review draft");
+        let saved = host.stored()?;
+        let prior = saved.store.durable_operation(&saved.actor, &retry.id)?;
+        assert_eq!((prior.attempts, prior.unknown_attempts), (1, 1));
+        let fresh = saved
+            .store
+            .interactive_retry_for_turn(&saved.actor, saved.handle.session_id(), turn.id)?
+            .unwrap();
+        assert_ne!(fresh.id, retry.id);
+        assert_eq!(fresh.attempts, 1);
+        drop(host);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -1531,25 +1590,25 @@ mod branch_reader_tests {
         let root = crate::test_support::temp_dir("bound-retry-exhausted");
         let (mut host, _) = prompt_host(&root, true)?;
         let saved = host.stored()?.clone();
-        lose_response(&mut host, "draft".into())?;
+        lose_response(&mut host, "draft".into(), PromptSource::Input)?;
 
         saved.handle.configure_next_retry(aw_store::RetryPolicy {
             max_attempts: 1,
             ..Default::default()
         })?;
-        lose_response(&mut host, "draft".into())?;
+        lose_response(&mut host, "draft".into(), PromptSource::Input)?;
         let earlier = saved
             .store
             .interactive_retry_for_turn(&saved.actor, saved.handle.session_id(), 1)?
             .unwrap();
         // Ok(None) would let /retry submit the failed prompt as a fresh request.
         assert!(matches!(host.prepare_durable_retry(), Err(Error::Limit(_))));
-        assert!(host.next_retry_operation.is_none());
         assert_eq!(saved.branches()?.len(), 1);
 
-        lose_response(&mut host, "draft".into())?;
-        assert_eq!(host.prepare_durable_retry()?, Some(("draft".into(), 2)));
-        assert_ne!(host.next_retry_operation.as_ref().unwrap(), &earlier.id);
+        lose_response(&mut host, "draft".into(), PromptSource::Input)?;
+        let retry = host.prepare_durable_retry()?.unwrap();
+        assert_eq!((retry.prompt.as_str(), retry.attempts), ("draft", 1));
+        assert_ne!(retry.id, earlier.id);
         assert_eq!(saved.branches()?.len(), 2);
         std::fs::remove_dir(root)?;
         Ok(())
@@ -1560,7 +1619,7 @@ mod branch_reader_tests {
         let root = crate::test_support::temp_dir("bound-retry");
         let (mut host, _) = prompt_host(&root, true)?;
         let saved = host.stored()?.clone();
-        lose_response(&mut host, "draft".into())?;
+        lose_response(&mut host, "draft".into(), PromptSource::Input)?;
         let op = saved
             .store
             .interactive_retry_for_turn(&saved.actor, saved.handle.session_id(), 1)?
@@ -1570,7 +1629,6 @@ mod branch_reader_tests {
             host.prepare_durable_retry(),
             Err(Error::Denied(_))
         ));
-        assert!(host.next_retry_operation.is_none());
         assert_eq!(saved.branches()?.len(), 1);
 
         host.select_runtime_model("fixture")?;
@@ -1580,19 +1638,22 @@ mod branch_reader_tests {
             host.prepare_durable_retry(),
             Err(Error::Config(_))
         ));
-        assert!(host.next_retry_operation.is_none());
         assert_eq!(saved.branches()?.len(), 2);
         host.pre_dispatch_retries = 0;
-        let (prompt, attempt) = host.prepare_durable_retry()?.unwrap();
-        assert_eq!(attempt, 2);
-        lose_response(&mut host, prompt)?;
+        let retry = host.prepare_durable_retry()?.unwrap();
+        assert_eq!(retry.attempts, 1);
+        lose_response(
+            &mut host,
+            retry.prompt,
+            PromptSource::DurableRetry(retry.id),
+        )?;
         // The original Turn cannot offer the new attempt's retry.
         assert!(saved
             .store
             .interactive_retry_for_turn(&saved.actor, saved.handle.session_id(), 1,)
             .is_err());
         // Another lost response must not collide with the first retry branch.
-        assert_eq!(host.prepare_durable_retry()?, Some(("draft".into(), 3)));
+        assert_eq!(host.prepare_durable_retry()?.unwrap().id, op.id);
         assert_eq!(saved.branches()?.len(), 4);
         let op = saved.store.durable_operation(&saved.actor, &op.id)?;
         assert_eq!((op.attempts, op.unknown_attempts), (2, 2));

@@ -536,21 +536,14 @@ impl Host {
         Ok(())
     }
 
-    fn prompt(
+    fn prompt_with(
         &mut self,
         text: String,
-        sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
-    ) -> Result<aw::conversation::Turn> {
-        self.prompt_with_cancel(text,aw::CancellationToken::new(),sink)
-    }
-    fn prompt_with_cancel(
-        &mut self,
-        text: String,
+        source: PromptSource,
         cancel: aw::CancellationToken,
         mut sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
-        self.verify_project()?;
-        let text = self.resources.render_prompt(self.project.as_ref(), &text)?;
+        let text = self.prepare_prompt_text(text, &source)?;
         self.configure_compaction(compaction_cli::Command::Ensure)?;
         #[cfg(feature = "jsonl")]
         self.maybe_compact()?;
@@ -576,7 +569,7 @@ impl aw::headless::Driver for Host {
         &mut self,text:String,cancel:aw::CancellationToken,
         emit:&mut (dyn FnMut(&AgentEvent)->Result<()> + Send),
     )->Result<aw::conversation::Turn> {
-        self.prompt_with_cancel(text,cancel,emit)
+        self.prompt_with(text, PromptSource::Input, cancel, emit)
     }
     fn state(&self)->aw::headless::State {
         let state=self.agent.as_ref().map(Agent::history_state);
@@ -608,10 +601,7 @@ impl aw::headless::Driver for Host {
         &mut self,text:String,cancel:aw::CancellationToken,
         emit:&mut (dyn FnMut(&AgentEvent)->Result<()> + Send),
     )->Result<aw::conversation::Turn> {
-        let before=self.resources.template.take();
-        let outcome=self.prompt_with_cancel(text,cancel,emit);
-        self.resources.template=before;
-        outcome
+        self.prompt_with(text, PromptSource::Rendered, cancel, emit)
     }
     fn can_sessions(&self)->bool {
         #[cfg(feature="jsonl")]
@@ -1197,7 +1187,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         if args.output == aw::headless::Output::Jsonl {
             return aw::headless::emit_print(&mut host,prompt,io::stdout(),args.diagnostics_protocol);
         }
-        let turn = host.prompt(prompt, output_event)?;
+        let turn = host.prompt(prompt, PromptSource::Input)?;
         println!();
         return Ok(report(&turn));
     }
@@ -1387,9 +1377,7 @@ fn interactive(
                     let name=&verb["/skill:".len()..];
                     match host.render_named_skill(name,rest) {
                         Ok(prompt) => {
-                            let prior=host.resources.template.take();
-                            let result=host.prompt(prompt,output_event);
-                            host.resources.template=prior;
+                            let result = host.prompt(prompt, PromptSource::Rendered);
                             host.remember_turn(&result, host.ui.tui_mode);
                             let turn=result?;
                             feedback.line(format_args!("aw: {}",terminal::safe_text(&turn.answer)));
@@ -1402,11 +1390,7 @@ fn interactive(
                     let name=&verb["/prompt:".len()..];
                     match host.render_named_prompt(name,rest) {
                         Ok(prompt) => {
-                            // Already a complete trusted template projection;
-                            // don't apply the default --resources-template twice.
-                            let prior = host.resources.template.take();
-                            let result = host.prompt(prompt, output_event);
-                            host.resources.template = prior;
+                            let result = host.prompt(prompt, PromptSource::Rendered);
                             host.remember_turn(&result, host.ui.tui_mode);
                             let turn = result?;
                             feedback.line(format_args!("aw: {}", terminal::safe_text(&turn.answer)));
@@ -1539,7 +1523,7 @@ fn interactive(
             }
         }
 
-        let prompt = match terminal::parse_input(&line) {
+        let (prompt, source) = match terminal::parse_input(&line) {
             Input::Help => {
                 feedback.help(&host.ui, &tui::commands::slash_help(false))?;
                 feedback.help(&host.ui, tui::commands::INLINE_KEYMAP)?;
@@ -1588,7 +1572,7 @@ aw: {}",
             Input::Retry => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
                 Some(prompt) => {
                     feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
-                    prompt.to_owned()
+                    (prompt.to_owned(), PromptSource::Rendered)
                 }
                 None => {
                     feedback.line(format_args!("No safely retryable failed attempt."));
@@ -1668,7 +1652,7 @@ aw: {}",
                 if !palette_command { draft = line; }
                 continue;
             }
-            Input::Prompt(prompt) => prompt.to_owned(),
+            Input::Prompt(prompt) => (prompt.to_owned(), PromptSource::Input),
         };
 
         // /retry resolves to a real prompt after a command temporarily released its view.
@@ -1754,7 +1738,7 @@ aw: {}",
                 &prompt_for_ui,
                 current_ui.clone(),
                 |events, cancel| {
-                    host.prompt_with_cancel(prompt, cancel, |event| {
+                    host.prompt_with(prompt, source, cancel, |event| {
                         let _ = events.send(event.clone());
                         Ok(())
                     })

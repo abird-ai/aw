@@ -573,6 +573,10 @@ Normal full and JSONL-minimal builds share one grouped --resources-* family. Thi
 
 The user-private configuration stores canonical root and exact SHA-256 hashes, never project-derived provider/tool authority. Sources include ancestor AGENTS.md/CLAUDE.md/AGENTS.override.md, root .agents/prompts/NAME.md, .agents/skills/NAME/SKILL.md and .agents/themes/NAME.json. Every newly admitted prompt rechecks exact current snapshots; changed/added/deleted/symlinked sources require reapproval. Templates expand only explicit input and NAME=VALUE variables as the User prompt; selected skills require explicit --agent-skill NAME or interactive /skill:NAME TASK. Native local Agent /prompt and /skill show approved resource names; /prompt:NAME TASK executes an approved named template; /theme NAME selects an approved semantic palette, while /theme auto|light|dark resets any named accent.
 
+An approved `/prompt:NAME TASK` or `/skill:NAME TASK` can start the
+first Turn. Each supplies the whole user message; the default template
+applies to subsequent ordinary input, not to the named command.
+
 This phase deliberately admits project files only in the local single-user Agent, NOT browser/owner or Workspace execution. The existing full+minimal CLI /help categories now include Project resources & trust.
 
 ---
@@ -1282,6 +1286,11 @@ does not pick an older offer, even for identical prompt text. A denied,
 exhausted or consumed retry cannot fall through to a new submission.
 Without a recovery hint, a retryable prompt (for example, a tool-free
 incomplete answer) can still be submitted as a **new operation**.
+
+In both CLI builds, `/retry` rechecks project approval and uses the
+saved prompt without applying the default template again. A failed
+`/retry` never turns subsequent typing into a retry. An ordinary
+prompt uses the current template, even if the text is identical.
 
 A `retry_available` hint can require inspection first. Reconcile any
 uncertain effects before retrying. An admitted retry creates a **new

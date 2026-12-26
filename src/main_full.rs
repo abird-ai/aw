@@ -4605,13 +4605,18 @@ fn run_agent_with_shell_containment(
         host.ensure(false, &prompt)?;
         host.describe(&mut Default::default())?;
         if host.next_turn_options.output_schema().is_some() {
-            let turn = host.prompt_with(prompt, aw::CancellationToken::new(), |_| Ok(()))?;
+            let turn = host.prompt_with(
+                prompt,
+                PromptSource::Input,
+                aw::CancellationToken::new(),
+                |_| Ok(()),
+            )?;
             if turn.outcome == Outcome::Completed {
                 writeln!(io::stdout(), "{}", turn.answer)?;
             }
             return Ok(report(&turn));
         }
-        let result = host.prompt(prompt);
+        let result = host.prompt(prompt, PromptSource::Input);
         writeln!(io::stdout())?;
         return result.map(|turn| report(&turn));
     }
@@ -4802,7 +4807,7 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                     host.ensure(false, &input)?;
                 }
                 let preflight = (|| -> Result<_> {
-                    let effective_prompt = host.prepare_prompt_text(&input)?;
+                    let effective_prompt = host.prepare_prompt_text(input, &PromptSource::Input)?;
                     let saved = host.persistent.as_ref().ok_or(Error::Storage(
                         "durable pipeline agent is missing its Session",
                     ))?;
@@ -4841,6 +4846,7 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                     };
                 let result = host.prompt_prepared_with(
                     effective_prompt,
+                    None,
                     aw::CancellationToken::new(),
                     |_| Ok(()),
                 );
@@ -4961,7 +4967,6 @@ struct Host {
     mcp: aw_mcp::Options,
     extensions: aw_extensions::Options,
     runtime: Option<tokio::runtime::Runtime>,
-    next_retry_operation: Option<String>,
     next_turn_options: aw_agent_core::TurnOptions,
     last_performance: Option<tui::performance::PerformanceStats>,
     session_performance: tui::performance::SessionPerformance,
@@ -6869,7 +6874,6 @@ impl Host {
             self.jsonl_persistent = None;
         }
         self.account_selector = None;
-        self.next_retry_operation = None;
         #[cfg(feature = "routing")]
         {
             self.last_route_operation = None;
@@ -6980,7 +6984,6 @@ impl Host {
             mcp: aw_mcp::Options::default(),
             extensions: aw_extensions::Options::default(),
             runtime: None,
-            next_retry_operation: None,
             next_turn_options: Default::default(),
             last_performance: None,
             session_performance: tui::performance::SessionPerformance::default(),
@@ -7836,33 +7839,23 @@ impl Host {
         self.agent = Some(agent);
         Ok(())
     }
-    fn prompt(&mut self, text: String) -> Result<aw::conversation::Turn> {
-        let cancel = aw::CancellationToken::new();
-        self.prompt_with(text, cancel, output_event)
-    }
 
     fn prompt_with(
         &mut self,
         text: String,
+        source: PromptSource,
         cancel: aw::CancellationToken,
         sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
-        let text = if self.next_retry_operation.is_some() {
-            // The durable operation already owns the rendered prompt.
-            self.verify_project()?;
-            text
-        } else {
-            self.prepare_prompt_text(&text)?
+        let text = self.prepare_prompt_text(text, &source)?;
+        let retry = match source {
+            PromptSource::DurableRetry(operation) => Some(operation),
+            _ => None,
         };
-        self.prompt_prepared_with(text, cancel, sink)
+        self.prompt_prepared_with(text, retry, cancel, sink)
     }
 
-    fn prepare_prompt_text(&self, text: &str) -> Result<String> {
-        self.verify_project()?;
-        self.resources.render_prompt(self.project.as_ref(), text)
-    }
-
-    fn prepare_durable_retry(&mut self) -> Result<Option<(String, u32)>> {
+    fn prepare_durable_retry(&mut self) -> Result<Option<aw_store::DurableOperation>> {
         let (Some(saved), Some(agent)) = (&self.persistent, &self.agent) else {
             return Ok(None);
         };
@@ -7881,7 +7874,9 @@ impl Host {
         )? else {
             return Ok(None);
         };
-        // A fork is already durable. Check the bound grant before creating it.
+        // Don't switch away from the failed Turn if its project or grant
+        // already fails preflight. Recheck both on the new Agent at submission.
+        self.verify_project()?;
         if self.agent_jobs_owner.is_some() {
             self.retry_selection(saved, &op.identity, op.routing_operation_id.as_deref())?;
         }
@@ -7892,8 +7887,23 @@ impl Host {
         let name = format!("retry-{suffix}-{attempt}-{nonce:016x}");
         let branch = saved.fork(&name, Some(&op.origin_head))?;
         self.replace(branch)?;
-        self.next_retry_operation = Some(op.id);
-        Ok(Some((op.prompt, attempt)))
+        Ok(Some(op))
+    }
+
+    fn rpc_prompt(
+        &mut self,
+        text: String,
+        source: PromptSource,
+        cancel: aw::CancellationToken,
+        emit: &mut (dyn FnMut(&AgentEvent) -> Result<()> + Send),
+    ) -> Result<aw::conversation::Turn> {
+        if self.actor_owner.is_some() {
+            return Err(Error::Denied(
+                "Actor RPC accepts only the original queue-to-Agent path; raw prompt disabled",
+            ));
+        }
+        self.ensure(false, &text)?;
+        self.prompt_with(text, source, cancel, emit)
     }
 
     fn retry_selection(
@@ -7947,6 +7957,7 @@ impl Host {
     fn prompt_prepared_with(
         &mut self,
         text: String,
+        retry: Option<String>,
         cancel: aw::CancellationToken,
         mut sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
@@ -7965,7 +7976,7 @@ impl Host {
             self.last_route_operation = None;
         }
         let mut _retry_binding = None;
-        let requested = if let Some(operation) = self.next_retry_operation.take() {
+        let requested = if let Some(operation) = retry {
             let p = self
                 .persistent
                 .as_ref()
@@ -8281,7 +8292,6 @@ impl Host {
         let old_agent = self.agent.take();
         let old_persistent = self.persistent.take();
         let old_account_selector = self.account_selector.take();
-        let old_retry = self.next_retry_operation.take();
         let old_performance = self.last_performance.clone();
         let old_session_performance = self.session_performance.clone();
         #[cfg(feature = "routing")]
@@ -8295,7 +8305,6 @@ impl Host {
         self.context = context;
         self.tools = tools;
         self.persistent = Some(p);
-        self.next_retry_operation = None;
         self.last_performance = None;
         self.session_performance.clear();
         #[cfg(feature = "routing")]
@@ -8318,7 +8327,6 @@ impl Host {
                 self.agent = old_agent;
                 self.persistent = old_persistent;
                 self.account_selector = old_account_selector;
-                self.next_retry_operation = old_retry;
                 self.last_performance = old_performance;
                 self.session_performance = old_session_performance;
                 #[cfg(feature = "routing")]
@@ -8537,20 +8545,16 @@ impl Host {
             _ if verb.starts_with("/skill:") => {
                 let name = &verb["/skill:".len()..];
                 let prompt = self.render_named_skill(name, rest)?;
-                let prior = self.resources.template.take();
-                let result = self.prompt(prompt);
-                self.resources.template = prior;
+                self.ensure(false, line)?;
+                let result = self.prompt(prompt, PromptSource::Rendered);
                 self.remember_turn(&result, self.ui.tui_mode);
                 result?;
             }
             _ if verb.starts_with("/prompt:") => {
                 let name = &verb["/prompt:".len()..];
                 let prompt = self.render_named_prompt(name, rest)?;
-                // The named template is a whole user message, not a second
-                // interpolation of the default --resources-template.
-                let previous = self.resources.template.take();
-                let result = self.prompt(prompt);
-                self.resources.template = previous;
+                self.ensure(false, line)?;
+                let result = self.prompt(prompt, PromptSource::Rendered);
                 self.remember_turn(&result, self.ui.tui_mode);
                 result?;
             }
@@ -9313,13 +9317,7 @@ impl aw::headless::Driver for Host {
         cancel: aw::CancellationToken,
         emit: &mut (dyn FnMut(&AgentEvent) -> Result<()> + Send),
     ) -> Result<aw::conversation::Turn> {
-        if self.actor_owner.is_some() {
-            return Err(Error::Denied(
-                "Actor RPC accepts only the original queue-to-Agent path; raw prompt disabled",
-            ));
-        }
-        self.ensure(false, &text)?;
-        self.prompt_with(text, cancel, emit)
+        self.rpc_prompt(text, PromptSource::Input, cancel, emit)
     }
     fn state(&self) -> aw::headless::State {
         let state = self.agent.as_ref().map(Agent::history_state);
@@ -9366,10 +9364,7 @@ impl aw::headless::Driver for Host {
         cancel: aw::CancellationToken,
         emit: &mut (dyn FnMut(&AgentEvent) -> Result<()> + Send),
     ) -> Result<aw::conversation::Turn> {
-        let before = self.resources.template.take();
-        let result = <Self as aw::headless::Driver>::prompt(self, text, cancel, emit);
-        self.resources.template = before;
-        result
+        self.rpc_prompt(text, PromptSource::Rendered, cancel, emit)
     }
     fn can_sessions(&self) -> bool {
         self.actor_owner.is_none()
@@ -9881,7 +9876,7 @@ fn interactive(
                 }
             }
         }
-        let prompt = match terminal::parse_input(&line) {
+        let (prompt, source) = match terminal::parse_input(&line) {
             Input::Help => {
                 feedback.help(&host.ui, &tui::commands::slash_help(false))?;
                 feedback.line(format_args!("{HELP_FOOTER}"));
@@ -10020,16 +10015,17 @@ fn interactive(
                     }
                 }
                 match host.prepare_durable_retry() {
-                    Ok(Some((prompt, attempt))) => {
+                    Ok(Some(op)) => {
+                        let attempt = op.attempts + 1;
                         feedback.line(format_args!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {attempt}."));
-                        prompt
+                        (op.prompt, PromptSource::DurableRetry(op.id))
                     }
                     Ok(None) => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
                         Some(s) => {
                             if host.persistent.is_some() {
                                 feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
                             }
-                            s.to_owned()
+                            (s.to_owned(), PromptSource::Rendered)
                         }
                         None => {
                             feedback.line(format_args!("No safely retryable failed attempt."));
@@ -10051,7 +10047,7 @@ fn interactive(
                 }
                 continue;
             }
-            Input::Prompt(p) => p.to_owned(),
+            Input::Prompt(p) => (p.to_owned(), PromptSource::Input),
         };
         // /retry resolves to a real prompt after a command temporarily released its view.
         if presenter.is_none() {
@@ -10148,7 +10144,7 @@ fn interactive(
                 &prompt_for_ui,
                 current_ui.clone(),
                 |events, cancel| {
-                    host.prompt_with(prompt, cancel, |event| {
+                    host.prompt_with(prompt, source, cancel, |event| {
                         let _ = events.send(event.clone());
                         Ok(())
                     })

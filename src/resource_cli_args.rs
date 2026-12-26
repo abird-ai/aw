@@ -92,12 +92,12 @@ impl ResourcesArgs {
             None => Ok(None),
         }
     }
-    pub fn render_prompt(&self, catalog: Option<&Catalog>, prompt: &str) -> Result<String> {
+    pub fn render_prompt(&self, catalog: Option<&Catalog>, prompt: String) -> Result<String> {
         match &self.template {
             Some(name) => catalog
                 .ok_or(Error::Denied("approved project resources not loaded"))?
-                .template(name, prompt, &self.vars),
-            None => Ok(prompt.to_owned()),
+                .template(name, &prompt, &self.vars),
+            None => Ok(prompt),
         }
     }
 }

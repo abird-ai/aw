@@ -42,6 +42,29 @@ fn cli_styles() -> clap::builder::Styles {
         .placeholder(AnsiColor::Magenta.on_default())
 }
 
+enum PromptSource {
+    Input,
+    Rendered,
+    #[cfg(feature = "durable")]
+    DurableRetry(String),
+}
+
+impl Host {
+    fn prepare_prompt_text(&self, text: String, source: &PromptSource) -> aw::Result<String> {
+        self.verify_project()?;
+        // Stored Turns and named resources already contain the whole user message.
+        if matches!(source, PromptSource::Input) {
+            self.resources.render_prompt(self.project.as_ref(), text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    fn prompt(&mut self, text: String, source: PromptSource) -> aw::Result<aw::conversation::Turn> {
+        self.prompt_with(text, source, aw::CancellationToken::new(), output_event)
+    }
+}
+
 fn sync_agent_presenter(
     presenter: &mut Option<tui::inline::AgentPresenter>,
     screen: &mut tui::terminal_session::AppScreen,

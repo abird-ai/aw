@@ -82,6 +82,8 @@
   Native `/retry` checks the last visible Turn's Run. Do not fall back
   to a fresh prompt or an older offer after a refusal. Recovery and
   interactive authorization enforce the original attempt budget.
+  Keep retry identity local to that submission. Recheck project trust;
+  the stored prompt is already rendered in both CLI builds.
   Recovery and explicit autonomous scheduling both wait for inspection.
   Check the physical root and the child's own delegation effects.
   Parent acknowledgement does not clear a child's hazard or schedule a retry.
