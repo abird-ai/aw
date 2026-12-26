@@ -1376,6 +1376,118 @@ mod branch_reader_tests {
         Ok(())
     }
 
+    #[cfg(feature = "routing")]
+    #[test]
+    fn main_routes_preserve_the_bound_registration_before_actor_input() -> Result<()> {
+        use aw_routing::{RoutingMode, RoutingStrategyDefinition, RoutingTargetRef};
+
+        let root = crate::test_support::temp_dir("workspace-bound-route");
+        let (mut host, _) = prompt_host(&root, true)?;
+        let mut profile = host.settings.profile.clone();
+        profile.models.push("sibling".into());
+        let destination = aw::sessions::destination_fingerprint(&profile)?;
+        let target = |id: &str, account: &str, model: &str| RoutingTargetRef {
+            id: id.into(),
+            account_id: account.into(),
+            model: model.into(),
+            destination_fingerprint: destination.clone(),
+            description: String::new(),
+        };
+        let working = target("working", "llama", "fixture");
+        let alternate = target("alternate", "alternate", "fixture");
+        let sibling = target("sibling", "llama", "sibling");
+        host.file_config
+            .profiles
+            .insert("llama".into(), profile.clone());
+        host.file_config
+            .profiles
+            .insert("alternate".into(), profile);
+        host.routing_enabled = true;
+        let saved = host.persistent.clone().unwrap();
+        let owner = host.agent_jobs_owner.clone().unwrap();
+        let (_, session, branch, _, _) = owner.bound_peer_scope();
+        let agent = host.agent.as_ref().unwrap();
+        let next = agent.next_turn_id();
+        let original = agent.default_selection()?;
+        let other = agent
+            .provider_accounts()
+            .select(agent.actor(), "alternate", "fixture")?;
+        let id = aw::actor_owner::Service::bound_text_request_id(session, branch, next, "draft");
+        let mut strategy = RoutingStrategyDefinition {
+            name: "main-route".into(),
+            role: "main".into(),
+            mode: RoutingMode::Fixed,
+            fixed_target: None,
+            classifier: None,
+            candidates: vec![working, alternate, sibling],
+        };
+        let send = |host: &mut Host, strategy: &RoutingStrategyDefinition| {
+            let route = saved
+                .store
+                .routing_strategy_define(&saved.actor, strategy.clone())?;
+            host.routing.selector = Some(route.strategy_id);
+            host.prompt_prepared_with("draft".into(), CancellationToken::new(), |_| Ok(()))
+        };
+        for target_id in [Some("alternate"), Some("sibling"), None] {
+            strategy.fixed_target = target_id.map(str::to_owned);
+            if target_id.is_none() {
+                strategy.mode = RoutingMode::RouteOnce;
+                strategy.classifier = Some(target("judge", "llama", "fixture"));
+            }
+            let result = send(&mut host, &strategy);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Denied(
+                        "selected provider differs from legacy bound Agent identity"
+                    ))
+                ),
+                "{:?}",
+                result.as_ref().err()
+            );
+            assert!(matches!(
+                owner.fact(&id),
+                Err(Error::Denied("Actor Input admission not found"))
+            ));
+            assert!(host.last_route_operation.is_none());
+            original.revalidate()?;
+            other.revalidate()?;
+            let agent = host.agent.as_ref().unwrap();
+            assert!(agent.turns().is_empty());
+            assert_eq!(agent.next_turn_id(), next);
+        }
+        // Only the fixed target matters; the other candidates need not match.
+        strategy.mode = RoutingMode::Fixed;
+        strategy.fixed_target = Some("working".into());
+        strategy.classifier = None;
+        let turn = send(&mut host, &strategy)?;
+        assert_eq!(turn.id, next);
+        assert_eq!(turn.answer, "fallback");
+        original.revalidate()?;
+        let op = saved
+            .store
+            .routing_operation(&saved.actor, host.last_route_operation.as_deref().unwrap())?;
+        assert_eq!(op.working_identity.as_ref(), Some(original.identity()));
+        assert!(op.consumed_at.is_some());
+
+        // A newly pinned saved destination is not the running Agent's.
+        let moved = host.file_config.profiles.get_mut("llama").unwrap();
+        moved.base_url = "http://127.0.0.1:2/v1".into();
+        strategy.candidates.truncate(1);
+        strategy.candidates[0].destination_fingerprint =
+            aw::sessions::destination_fingerprint(moved)?;
+        assert!(matches!(
+            send(&mut host, &strategy),
+            Err(Error::Conflict(
+                "routing target differs from the active provider destination"
+            ))
+        ));
+        assert!(host.last_route_operation.is_none());
+        original.revalidate()?;
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
+
     #[test]
     fn new_clears_pending_memory_session_policy_and_compaction() {
         let root = crate::test_support::temp_dir("workspace-memory-new");

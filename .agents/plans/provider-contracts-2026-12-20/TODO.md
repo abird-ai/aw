@@ -780,6 +780,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] A fresh main route to another account or model left an unconsumed
+  selection and an `Unknown` Actor Input. A matching route replaced the
+  provider and sent `max_tokens: 512` instead of the Session's 96. Check
+  the bound target and destination before fixed or affinity admission; check
+  all possible working targets before classification. Reuse the live
+  registration. No changes to retry, worker or participant authority.
+  Verified `aw` owner/selection checks (16), `aw-store --features routing`
+  routing (11) and retry (5), core routing (4), harness admission (6),
+  Actor and participant dispatch, HTTP (40), and 13 native loopback cases.
+  Refused routes produced no POST, routing receipt or Actor Input.
+  Formatting, strict CLI Clippy, durable and routing checks, RPC,
+  five codecs, recovery, Chrome and PTY (16/16) passed.
+
 - [x] Workspace ignored unsupported compaction and sent drafts to the
   default account despite a missing or different selector. Check the
   method and use the live selection before dispatch. Preserve rejected

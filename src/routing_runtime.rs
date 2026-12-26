@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, future::Future};
 
 #[derive(Clone, Copy)]
 pub(crate) struct RoutingEnvironment<'a> {
+    pub bound_actor: bool,
     pub file_config: &'a config::FileConfig,
     pub idle_timeout: std::time::Duration,
     pub request_timeout: std::time::Duration,
@@ -194,10 +195,10 @@ where
     };
     // Reject missing native custody or incompatible original operation constraints
     // before routing can construct a provider or pay for a classifier decision.
-    let identity = agent.default_identity()?;
+    let default = agent.default_selection()?;
     persistent
         .handle
-        .validate_harness(&identity, prompt, agent.harness_execution_pin())
+        .validate_harness(default.identity(), prompt, agent.harness_execution_pin())
         .await?;
     let strategy = &resolved.strategy.definition;
     let profiles = preflight_strategy(environment.file_config, strategy)?;
@@ -209,30 +210,58 @@ where
         prompt,
         environment.request_timeout,
     )?;
-    match strategy.mode {
-        RoutingMode::Fixed => {
-            let target_id = strategy
-                .fixed_target
-                .as_deref()
-                .ok_or(Error::Storage("fixed routing strategy lost its target"))?;
-            let target =
-                target(strategy, target_id).map_err(|error| Error::Config(error.to_string()))?;
-            let selection = register_target(
+    let check_working = |target: &RoutingTargetRef| {
+        if environment.bound_actor {
+            let identity = default.identity();
+            if target.account_id != identity.account_id || target.model != identity.model {
+                return Err(Error::Denied(
+                    "selected provider differs from legacy bound Agent identity",
+                ));
+            }
+            if target.destination_fingerprint != persistent.binding.destination_fingerprint {
+                return Err(Error::Conflict(
+                    "routing target differs from the active provider destination",
+                ));
+            }
+        }
+        Ok(())
+    };
+    let select_working = |id: &str| -> Result<ProviderSelection> {
+        let target = target(strategy, id).map_err(|error| Error::Config(error.to_string()))?;
+        check_working(target)?;
+        let selected = if environment.bound_actor {
+            // Re-registering even the same ID would replace the live grant
+            // and drop Session settings from the installed provider.
+            default.clone()
+        } else {
+            register_target(
                 agent,
                 &persistent.store,
                 &profiles,
                 target,
                 environment.idle_timeout,
-            )?;
-            let operation = persistent.handle.routing_admit_resolved(
-                &input,
-                RoutingSelectionSource::Fixed,
-                target_id,
-            )?;
-            Ok(Some(RouteDecision {
-                selection,
-                operation,
-            }))
+            )?
+        };
+        selected.revalidate()?;
+        Ok(selected)
+    };
+    let resolved_target = |id: &str, source| {
+        let selection = select_working(id)?;
+        let operation = persistent
+            .handle
+            .routing_admit_resolved(&input, source, id)?;
+        Ok(Some(RouteDecision {
+            selection,
+            operation,
+        }))
+    };
+    let affinity_revision = match strategy.mode {
+        RoutingMode::Fixed => {
+            let id = strategy
+                .fixed_target
+                .as_deref()
+                .ok_or(Error::Storage("fixed routing strategy lost its target"))?;
+            return resolved_target(id, RoutingSelectionSource::Fixed);
         }
         RoutingMode::RouteOnce => {
             let affinity = persistent.store.routing_affinity(
@@ -242,84 +271,81 @@ where
                 &options.role,
                 &options.lineage,
             )?;
-            if let Some(affinity) = affinity
+            if let Some(hit) = affinity
                 .as_ref()
-                .filter(|affinity| affinity.strategy_revision_id == resolved.strategy.revision_id)
+                .filter(|a| a.strategy_revision_id == resolved.strategy.revision_id)
             {
-                let target = target(strategy, &affinity.target_id)
-                    .map_err(|error| Error::Config(error.to_string()))?;
-                let selection = register_target(
-                    agent,
-                    &persistent.store,
-                    &profiles,
-                    target,
-                    environment.idle_timeout,
-                )?;
-                // The fresh selection is the authority check. `grant_revision` is
-                // intentionally process-local and is never persisted as affinity
-                // authority; destination/model pins below survive process restart.
-                selection.revalidate()?;
-                let operation = persistent.handle.routing_admit_resolved(
-                    &input,
-                    RoutingSelectionSource::Affinity,
-                    &affinity.target_id,
-                )?;
-                return Ok(Some(RouteDecision {
-                    selection,
-                    operation,
-                }));
+                // Affinity pins a target, never a process-local grant.
+                return resolved_target(&hit.target_id, RoutingSelectionSource::Affinity);
             }
-            classify(
-                agent,
-                persistent,
-                &profiles,
-                strategy,
-                input,
-                affinity.map(|affinity| affinity.revision),
-                environment.idle_timeout,
-                cancel,
-            )
-            .await
-            .map(Some)
+            affinity.map(|a| a.revision)
         }
-        RoutingMode::RouteEachPrompt => classify(
-            agent,
-            persistent,
-            &profiles,
-            strategy,
-            input,
-            None,
-            environment.idle_timeout,
-            cancel,
-        )
-        .await
-        .map(Some),
+        RoutingMode::RouteEachPrompt => None,
+    };
+    // A classifier can choose any candidate. Never prune the immutable
+    // evidence or pay for a decision the bound Actor cannot consume.
+    if environment.bound_actor {
+        strategy.candidates.iter().try_for_each(check_working)?;
+        default.revalidate()?;
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn classify<C>(
-    agent: &Agent,
-    persistent: &PersistentSession,
-    profiles: &BTreeMap<String, config::Profile>,
-    strategy: &aw_routing::RoutingStrategyDefinition,
-    input: RoutingInput,
-    affinity_expected_revision: Option<u64>,
-    idle_timeout: std::time::Duration,
-    cancel: C,
-) -> Result<RouteDecision>
-where
-    C: Future<Output = ()> + Send,
-{
     let classifier = strategy.classifier.as_ref().ok_or(Error::Storage(
         "classified routing strategy lost its classifier",
     ))?;
-    let classifier_selection =
-        register_target(agent, &persistent.store, profiles, classifier, idle_timeout)?;
+    let classifier_selection = if environment.bound_actor
+        && classifier.account_id == default.identity().account_id
+        && agent.harness_execution_pin().is_none()
+    {
+        // A separate classifier model still needs a live grant. Do not
+        // publish the saved profile's entire allowlist over the working lease.
+        let selected = agent.provider_accounts().select(
+            agent.actor(),
+            &classifier.account_id,
+            &classifier.model,
+        )?;
+        selected.validate_model_change_from(&default)?;
+        selected
+    } else {
+        register_target(
+            agent,
+            &persistent.store,
+            &profiles,
+            classifier,
+            environment.idle_timeout,
+        )?
+    };
+    let (operation_id, proposal) =
+        classify(agent, persistent, &input, &classifier_selection, cancel).await?;
+    let selection = select_working(&proposal.candidate_id)?;
+    if strategy.mode == RoutingMode::RouteOnce {
+        persistent.store.routing_affinity_establish(
+            &persistent.actor,
+            &operation_id,
+            affinity_revision,
+        )?;
+    }
+    let operation = persistent
+        .store
+        .routing_operation(&persistent.actor, &operation_id)?;
+    Ok(Some(RouteDecision {
+        selection,
+        operation,
+    }))
+}
+
+async fn classify<C>(
+    agent: &Agent,
+    persistent: &PersistentSession,
+    input: &RoutingInput,
+    classifier_selection: &ProviderSelection,
+    cancel: C,
+) -> Result<(String, aw_routing::RoutingProposal)>
+where
+    C: Future<Output = ()> + Send,
+{
     // Construct the tool-free evaluator before durable admission so a local
     // extension/configuration error cannot leave an unstarted route behind.
     let executor = agent.routing_executor()?;
-    let operation = persistent.handle.routing_admit_classifier(&input)?;
+    let operation = persistent.handle.routing_admit_classifier(input)?;
     let journal = match persistent
         .store
         .routing_classifier_journal(persistent.actor.clone(), &operation.id)
@@ -336,7 +362,7 @@ where
         }
     };
     let result = match executor
-        .execute(&classifier_selection, &input, &journal, cancel)
+        .execute(classifier_selection, input, &journal, cancel)
         .await
     {
         Ok(result) => result,
@@ -358,32 +384,10 @@ where
             "routing classifier did not produce one valid completed candidate; inspect `aw route status` before retrying",
         ));
     }
-    let target_id = result
-        .proposal
-        .as_ref()
-        .ok_or(Error::Protocol(
-            "completed routing decision has no candidate",
-        ))?
-        .candidate_id
-        .clone();
-    let target = target(strategy, &target_id).map_err(|error| Error::Config(error.to_string()))?;
-    let selection = register_target(agent, &persistent.store, profiles, target, idle_timeout)?;
-    selection.revalidate()?;
-
-    if strategy.mode == RoutingMode::RouteOnce {
-        persistent.store.routing_affinity_establish(
-            &persistent.actor,
-            &operation.id,
-            affinity_expected_revision,
-        )?;
-    }
-    let operation = persistent
-        .store
-        .routing_operation(&persistent.actor, &operation.id)?;
-    Ok(RouteDecision {
-        selection,
-        operation,
-    })
+    let proposal = result.proposal.ok_or(Error::Protocol(
+        "completed routing decision has no candidate",
+    ))?;
+    Ok((operation.id, proposal))
 }
 
 pub(crate) fn select_routed_retry(

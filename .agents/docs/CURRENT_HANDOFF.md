@@ -69,6 +69,9 @@
   profile. Only the original local personal grant can add models.
   Workspace checks compaction and explicit accounts before dispatch.
   Reject a different same-user Actor identity before submitting Input.
+  Fresh main routing pins the working account, model and destination to
+  that live Agent. Check all possible working targets before a classifier
+  request; retain the original grant and Session controls.
   OAuth Responses omits advisory token and temperature preferences after
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or

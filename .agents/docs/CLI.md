@@ -1268,6 +1268,15 @@ preserves the draft instead of sending it to the default account.
 For a same-user SQLite Actor, the selected account and model must match
 the bound Agent before Input submission. Participant grants are separate.
 
+For a fresh native SQLite prompt, `--route-id` and saved main-route
+bindings must agree with the bound Agent's account, model and destination.
+Fixed routes and matching route-once preferences check the selected
+target. Before a new classifier request, **every** possible working target
+must match. A mixed strategy is refused, not silently narrowed.
+The working request keeps the live grant and Session settings. A
+classifier on that account needs an already granted model. A separately
+configured classifier account does not become the working account.
+
 Shared credentials are administered under `aw provider-account`; native rotating login/refresh state is administered under `aw auth`. Raw provider keys and refresh bearers are private-file material, not ordinary CLI-string arguments.
 
 ### 3.3 Explicit materialized-fact context

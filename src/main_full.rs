@@ -7978,6 +7978,7 @@ impl Host {
                     &*agent,
                     &persistent,
                     routing_runtime::RoutingEnvironment {
+                        bound_actor: self.agent_jobs_owner.is_some(),
                         file_config: &self.file_config,
                         idle_timeout: self.settings.idle_timeout,
                         request_timeout: self.settings.request_timeout,
