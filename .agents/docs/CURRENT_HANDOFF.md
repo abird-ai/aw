@@ -119,8 +119,9 @@
   A structured refusal in another slot, even only in the final list,
   discards a confirmed call. Incomplete replies also discard proposals.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
-  Indexed deltas must fit their terminal message. Check completed
-  text against the exact content part before tool release or replay,
+  Indexed deltas must fit their terminal message. Indexed nonempty
+  text confirmations must name a message even without a part index.
+  When supplied, check the exact part before tool release or replay,
   even if the combined answer is unchanged.
   A journal branch change stops replay and standalone dispatch, even
   if the owner's check succeeded. A model tool exclusion blocks

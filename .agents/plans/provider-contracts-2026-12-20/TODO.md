@@ -1559,6 +1559,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] On `54ff2f8c`, eight more in-band streams released the read
+  result on a second POST. With an omitted or null `content_index`,
+  both kinds of completed text could point to a compaction or absent
+  slot. The metered Echo case also completed with a tool record.
+  Require an assistant message for indexed nonempty text even without
+  a part number. Do not guess a part or compare it to a whole message.
+  Isolated JSONL `aw --tools-mode read-only --tools-allow read`:
+  51/51, 30 conflicts stopped after one POST, 21 compatible streams
+  replayed the correct suffix. Echo failures retained 7/2 unconfirmed.
+  `cargo test -p aw-cli --test http_providers` 60/60, stateless
+  49/49, provider media library 165/165, tool loop 16/16, retry 6/6,
+  fmt, strict scoped Clippy, feature checks, CLI build, five codecs,
+  attachment and structured recovery, both Chrome workflows and PTY
+  16/16 passed. Two existing non-durable warnings.
+
 - [x] On `dbc0b2bf`, matching deltas and completed items still
   released Echo despite a contradictory `output_text.done` part.
   Isolated in-band CLI: 22 conflicts in 35 cases sent the synthetic

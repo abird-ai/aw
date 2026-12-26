@@ -150,8 +150,9 @@ confirmation, further bytes on that slot invalidate the proposal.
 For strict answers, a refusal in any slot discards all calls. The meter
 can have a terminal report even though the Turn is incomplete.
 Keep private windows with the live executor. Check indexed deltas
-against the message and indexed text confirmations against the exact
-part. Conflicts block calls and replay; keep usage unconfirmed.
+against the message. Nonempty text confirmations with an output index
+require a message; check the exact part if its index is supplied.
+Conflicts block calls and replay; keep usage unconfirmed.
 Recheck live journal scope before replay and HTTP dispatch, including
 after CompactJournal::check. Restoring the branch does not unlock a
 reserved request. A paid window incompatible with the model's tool

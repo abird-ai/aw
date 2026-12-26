@@ -689,8 +689,13 @@ async fn in_band_checks_completed_text_parts() -> Result<()> {
         json!({"type":"response.content_part.done","output_index":i,
         "content_index":j,"part":{"type":"output_text","text":s}})
     };
+    let item = |i| json!({"type":"response.output_text.done","output_index":i,"text":"β"});
     for (confirmations, valid) in [
         (vec![text("β"), part(0, 1, "β"), part(2, 0, "c")], true),
+        // Without a part number, the slot still has to be a message.
+        (vec![item(0)], true),
+        (vec![item(1)], false),
+        (vec![item(4)], false),
         (vec![text("a")], false),
         (vec![part(2, 0, "βc")], false),
         (vec![part(2, 1, "c")], false),

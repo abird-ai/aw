@@ -38,8 +38,9 @@ pub(in crate::provider) struct Capture {
     pub(super) text: String,
     pub(super) output: Vec<Value>,
     done: BTreeMap<usize, [u8; 32]>,
-    // A message is contiguous, so its first and last indexed bytes suffice.
-    spans: BTreeMap<usize, Range<usize>>,
+    // A message owns its first through last indexed byte. A completion
+    // without a part number claims the message but no byte positions.
+    messages: BTreeMap<usize, Option<Range<usize>>>,
     parts: BTreeMap<(usize, usize), [u8; 32]>,
     invalid_parts: bool,
 }
@@ -47,8 +48,14 @@ pub(in crate::provider) struct Capture {
 impl Capture {
     fn confirm_text(&mut self, event: &Value, text: &Value) -> Result<()> {
         let part = &event["content_index"];
-        if self.invalid_parts || event["output_index"].is_null() || part.is_null() || text.is_null()
-        {
+        if self.invalid_parts || event["output_index"].is_null() || text.is_null() {
+            return Ok(());
+        }
+        if part.is_null() {
+            if text.as_str().is_some_and(|s| !s.is_empty()) {
+                let index = output_index(event).unwrap_or(MAX_MESSAGES);
+                self.messages.entry(index).or_default();
+            }
             return Ok(());
         }
         // Defer conflicts to response.completed so we still observe usage.
@@ -78,10 +85,8 @@ impl Capture {
                     if !delta.is_empty() && !event["output_index"].is_null() {
                         // One unmatched slot for invalid indices. Wait for terminal usage.
                         let index = output_index(event).unwrap_or(MAX_MESSAGES);
-                        self.spans
-                            .entry(index)
-                            .and_modify(|span| span.end = end)
-                            .or_insert(start..end);
+                        let span = self.messages.entry(index).or_default();
+                        span.get_or_insert(start..end).end = end;
                     }
                     self.text.push_str(delta);
                 }
@@ -186,8 +191,11 @@ pub(super) fn output<'a>(response: &'a Value, streamed: Option<&Capture>) -> Res
                     }
                     offset = end;
                 }
-                if let Some(span) = streamed.and_then(|s| s.spans.get(&index)) {
-                    if span.start < start || span.end > offset {
+                if let Some(span) = streamed.and_then(|s| s.messages.get(&index)) {
+                    if span
+                        .as_ref()
+                        .is_some_and(|r| r.start < start || r.end > offset)
+                    {
                         return Err(Error::Protocol(
                             "Responses text conflicts with its output index",
                         ));
@@ -217,7 +225,7 @@ pub(super) fn output<'a>(response: &'a Value, streamed: Option<&Capture>) -> Res
             _ => return Err(Error::Protocol("unsupported private Responses item")),
         }
     }
-    if streamed.is_some_and(|s| offset != s.text.len() || confirmed != s.spans.len())
+    if streamed.is_some_and(|s| offset != s.text.len() || confirmed != s.messages.len())
         || (streamed.is_none() && !compacted)
     {
         return Err(Error::Protocol("unconfirmed Responses output window"));
