@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 58/58, provider media 139/139, CLI HTTP 32/32,
+  passed. Inference 58/58, provider media 139/139, CLI HTTP 34/34,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -75,6 +75,7 @@
 - **[Gemini defaults](../../crates/aw-providers/README.md#choose-a-request-dialect).**
   A reset restores native thinking, not an explicit off switch. Local
   and admitted model denials apply even when no switch goes on the wire.
+  Flash-Lite's inferred off cannot override a selected default-on observation.
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
   Only conflicting rates at the winning prompt threshold block a band.
   A cached-audio price can require a split even without a generic read

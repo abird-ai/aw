@@ -4,7 +4,8 @@ use crate::{
     config::{
         destination_fingerprint, Capabilities, CatalogRoute, Dialect, DiscoveryMode,
         GenerationOptions::{Deepseek, Openrouter, Responses},
-        ModelContract, Profile, ReasoningEffort, RequestOptions, RouterReasoning, TokenField,
+        ModelContract, Profile, Protocol, ReasoningEffort, RequestOptions, RouterReasoning,
+        TokenField,
     },
     Error, Result,
 };
@@ -175,8 +176,13 @@ impl super::ReasoningInfo {
         if mandatory && contract.thinking == Some(false) {
             return Err(Error::Unavailable("selected model requires reasoning"));
         }
-        // Deterministic text requires thinking off but sends no switch.
-        if (contract.thinking.is_none() || contract.dialect == Dialect::DeterministicText)
+        // Neither an inferred Gemini default nor deterministic text's off
+        // requirement sends a switch that can override a default-on model.
+        let gemini_default =
+            contract.protocol == Protocol::Gemini && contract.options.is_none() && effort.is_none();
+        if (contract.thinking.is_none()
+            || gemini_default
+            || contract.dialect == Dialect::DeterministicText)
             && (mandatory || self.default_enabled == Some(true))
             && (contract.capabilities.thinking == Some(false)
                 || contract.temperature_conflicts_with_thinking())

@@ -155,6 +155,8 @@ switch. Do not infer an effort or invent a normalized switch name.
 Test both the list value and conflicts with inherited temperature.
 Gemini temperature remains independent with an SDK-supplied default-on
 or mandatory reasoning observation. Native refresh need not report it.
+With thinking denied and default-on selected, Flash-Lite needs explicit
+zero or instant. Test both omission and reset, not just the resolved flag.
 Prompt-band selection ignores conflicts below the highest match.
 Chat, Responses and Gemini reconcile split usage before publishing each
 report. Gemini totals can precede thoughts. Keep tool prompt work out

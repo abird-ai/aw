@@ -1002,11 +1002,29 @@ async fn gemini_fixture() -> aw::Result<(config::Profile, Request)> {
     Ok((profile, wire))
 }
 
+async fn gemini_snapshot_config(
+    profile: config::Profile,
+    model: &str,
+    admitted: aw::catalog::AdmittedRequest,
+    wire: Request,
+) -> aw::Result<Value> {
+    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use std::sync::Arc;
+
+    let http = HttpProvider::new(profile, Duration::from_secs(2))?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", model)).build()?;
+    let options = TurnOptions::default().with_generation(admitted);
+    let turn = agent
+        .prompt_with_options("question", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(turn.answer, "ok");
+    let (_, body) = wire.await.unwrap();
+    Ok(body["generationConfig"].clone())
+}
+
 #[tokio::test]
 async fn gemini_snapshot_reasoning_defaults_allow_independent_temperature() -> aw::Result<()> {
     use aw::catalog::{Cache, ModelInfo, ModelOrigin, ReasoningInfo};
-    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
-    use std::sync::Arc;
 
     let (mut profile, wire) = gemini_fixture().await?;
     profile.temperature = Some(0.4);
@@ -1045,17 +1063,126 @@ async fn gemini_snapshot_reasoning_defaults_allow_independent_temperature() -> a
     })?;
     std::fs::remove_dir_all(dir)?;
 
-    let http = HttpProvider::new(profile, Duration::from_secs(2))?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", model)).build()?;
-    let options = TurnOptions::default().with_generation(default_on);
-    let turn = agent
-        .prompt_with_options("question", &options, pending(), |_| Ok(()))
-        .await?;
-    assert_eq!(turn.answer, "ok");
-    let (_, body) = wire.await.unwrap();
     assert_eq!(
-        body["generationConfig"],
+        gemini_snapshot_config(profile, model, default_on, wire).await?,
         serde_json::json!({"temperature":0.4})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn flash_lite_default_off_is_not_a_wire_switch() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin, ReasoningInfo};
+    use aw::config::{GenerationOptions::Gemini, ReasoningEffort, RequestOptions, Reset};
+
+    let (unrestricted, wire) = gemini_fixture().await?;
+    let mut profile = unrestricted.clone();
+    profile.capabilities.thinking = Some(false);
+    let local = profile.resolve_request(FLASH_LITE, &Default::default())?;
+    assert_eq!((local.thinking, local.options), (Some(false), None));
+    let dir = test_support::temp_dir("flash-lite-default");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured(FLASH_LITE.into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.supports_thinking = Some(true);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info.clone()], now)?;
+    cache.admit_request(&profile, FLASH_LITE, Default::default())?;
+
+    info.facets.reasoning = Some(ReasoningInfo {
+        default_enabled: Some(true),
+        ..Default::default()
+    });
+    cache.store(&profile, vec![info.clone()], now)?;
+    cache.admit_request(&unrestricted, FLASH_LITE, Default::default())?;
+    let omitted = cache.admit_request(&profile, FLASH_LITE, Default::default());
+    let mut inherited = profile.clone();
+    inherited.options = Some(Gemini { thinking_budget: 0 });
+    cache.admit_request(&inherited, FLASH_LITE, Default::default())?;
+    let reset = cache.admit_request(
+        &inherited,
+        FLASH_LITE,
+        RequestOptions {
+            reset: [Reset::Options].into(),
+            ..Default::default()
+        },
+    );
+    let checks = [omitted, reset].map(|r| r.map(|_| ()));
+    assert!(
+        checks.iter().all(|r| matches!(
+            r,
+            Err(aw::Error::Unavailable(
+                "default model reasoning conflicts with request"
+            ))
+        )),
+        "{checks:?}"
+    );
+
+    let off = RequestOptions {
+        reasoning_effort: Some(ReasoningEffort::Instant),
+        ..Default::default()
+    };
+    let disabled = cache.admit_request(&profile, FLASH_LITE, off.clone())?;
+    info.facets.reasoning.as_mut().unwrap().mandatory = Some(true);
+    cache.store(&profile, vec![info], now)?;
+    for request in [
+        cache.admit_request(&unrestricted, FLASH_LITE, Default::default()),
+        cache.admit_request(&profile, FLASH_LITE, off),
+    ] {
+        assert!(matches!(
+            request,
+            Err(aw::Error::Unavailable("selected model requires reasoning"))
+        ));
+    }
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(
+        gemini_snapshot_config(profile, FLASH_LITE, disabled, wire).await?,
+        serde_json::json!({"thinkingConfig":{"thinkingBudget":0}})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_pro_effort_must_fit_both_model_and_snapshot() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin, ReasoningInfo};
+    use aw::config::{ReasoningEffort, RequestOptions};
+
+    let (profile, wire) = gemini_fixture().await?;
+    let request = |level| RequestOptions {
+        reasoning_effort: Some(level),
+        ..Default::default()
+    };
+    let preview = "models/gemini-3-pro-preview";
+    for model in ["gemini-3-pro", preview] {
+        profile.resolve_request(model, &request(ReasoningEffort::High))?;
+        assert!(matches!(
+            profile.resolve_request(model, &request(ReasoningEffort::Medium)),
+            Err(aw::Error::Config(_))
+        ));
+    }
+    let dir = test_support::temp_dir("gemini-pro");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured(preview.into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.facets.reasoning = Some(ReasoningInfo {
+        supported_efforts: Some(vec![Some("high".into())]),
+        ..Default::default()
+    });
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info], now)?;
+    let low = request(ReasoningEffort::Low);
+    profile.resolve_request(preview, &low)?;
+    assert!(matches!(
+        cache.admit_request(&profile, preview, low),
+        Err(aw::Error::Unavailable(
+            "unsupported reasoning effort for selected model"
+        ))
+    ));
+    let high = cache.admit_request(&profile, preview, request(ReasoningEffort::High))?;
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(
+        gemini_snapshot_config(profile, preview, high, wire).await?,
+        serde_json::json!({"thinkingConfig":{"thinkingLevel":"high"}})
     );
     Ok(())
 }

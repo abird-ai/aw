@@ -132,10 +132,9 @@ See [multi-instance configuration](../../examples/config.toml) and the
   `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-3-pro`, `gemini-3-pro-preview`
   and `gemini-3-flash-preview` default on; `gemini-2.5-flash-lite` defaults
   off. Omission sends no thinking control. A reset restores the default,
-  not an off switch. With a thinking denial, use `instant` or a zero
-  budget on a model that supports it. Temperature remains independent,
-  including when an SDK snapshot supplies an otherwise unknown reasoning
-  default.
+  not an off switch. With a thinking denial and a selected default-on
+  observation, even Flash-Lite needs `instant` or a zero budget. Neither
+  is valid if thinking is mandatory. Temperature remains independent.
 
 ### Send images to native Ollama
 

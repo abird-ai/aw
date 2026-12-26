@@ -285,6 +285,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] At `1ca51351`, Flash-Lite omission and a reset of an inherited
+  zero budget both passed a local thinking denial despite a selected
+  SDK default-on observation. Reject that conflict: neither sends off.
+  Without the observation omission still works. Zero and `instant`
+  remain valid unless reasoning is mandatory. After cache removal
+  `instant` sent `thinkingBudget: 0`. Gemini 3 Pro and Preview rejected
+  medium locally; a high-only Preview observation excluded low and
+  admitted `thinkingLevel: "high"`. Provider media 139/139, HTTP 34/34,
+  fmt, scoped strict Clippy, feature cuts (two existing warnings), full
+  CLI, five codecs, receipt recovery, Chrome and PTY 15/15 passed.
+
 - [x] At `c8989756`, an SDK-supplied Gemini default-on or mandatory
   reasoning observation rejected temperature 0.4 on a model with no
   local thinking default. Use the same compatibility rule as the native
