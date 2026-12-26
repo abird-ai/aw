@@ -6,12 +6,12 @@
 
 - **Start from local `main`.** Last pushed: `4d8f0002`. Preserve all local
   commits. Do not reset or reuse the earlier push approval.
-- **Next offline:** [stream evidence](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
-  Test co-reported Chat/Responses detail overruns followed by smaller
-  counts, plus conflicting Ollama model labels before the final frame.
-- **Verified offline:** [split usage and tool work](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
+- **Next offline:** [native model preflight](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).
+  Compare SDK and CLI rejection of unusable path IDs before a Turn.
+  Check the Flash-Lite budget boundary without live calls.
+- **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
   and [discovery, admission and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
-  Provider media 126/126, CLI HTTP 25/25, five-codec CLI, Chrome,
+  Provider media 127/127, CLI HTTP 25/25, five-codec CLI, Chrome,
   recovery, native PTY 15/15, formatting, scoped strict Clippy and
   builds passed. Two existing minimal warnings. No live provider,
   invoice or owner UX acceptance.
@@ -47,7 +47,8 @@
   Gemini checks partial modality sums separately from thoughts and tool
   work. OpenRouter compares the last execution and web search counts.
   Cache details or fewer misses than prompt tokens can reveal a missing
-  read count. Contradictions block estimates, not answers or charges.
+  read count. A later update cannot erase an impossible breakdown or
+  conflicting Ollama route. Keep answers and independent charges.
 - **Separate approvals.** Production journals, settlement across restarts
   and live trials remain gated. For [A1 real use](../plans/harness-trial-foundations-2026-12-20/TODO.md#a1--usable-coding-path-first)
   get the owner's task, provider and spend authorization first.

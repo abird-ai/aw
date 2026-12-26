@@ -332,11 +332,16 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
     use serde_json::json;
     let mut obs = Observation::default();
     let mut frame = |usage| obs.openai(&json!({"usage":usage}), "", true);
-    frame(json!({"input_tokens":7, "output_tokens":1, "total_tokens":8}));
-    frame(json!({"total_tokens":9}));
+    // Cache and audio may overlap. A detail may precede its updated parent.
+    frame(
+        json!({"input_tokens":7, "output_tokens":1, "total_tokens":8,
+        "input_tokens_details":{"cached_tokens":3,"audio_tokens":5}}),
+    );
+    frame(json!({"total_tokens":9, "output_tokens_details":{"reasoning_tokens":2}}));
     frame(json!({"output_tokens":2}));
     obs.check_totals();
     assert!(!obs.invalid_usage);
+    assert_eq!(obs.usage.reasoning, Some(2));
 
     let mut bad = obs.clone();
     bad.openai(&json!({"usage":{"input_tokens":8}}), "", true);
@@ -352,6 +357,41 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
     );
     chat.check_totals();
     assert!(chat.invalid_usage);
+}
+
+#[test]
+fn later_updates_cannot_erase_co_reported_subset_overruns() {
+    use serde_json::json;
+    let revised = |first, last| {
+        let mut obs = Observation::default();
+        for usage in [first, last] {
+            obs.openai(&json!({"usage":usage}), "", true);
+        }
+        obs.check_totals();
+        obs.invalid_usage
+    };
+    let input = revised(
+        json!({"input_tokens":7,"input_tokens_details":{"audio_tokens":5,"video_tokens":3}}),
+        json!({"input_tokens_details":{"video_tokens":0}}),
+    );
+    let output = revised(
+        json!({"output_tokens":3,"output_tokens_details":{"reasoning_tokens":2,"audio_tokens":2}}),
+        json!({"output_tokens_details":{"reasoning_tokens":0}}),
+    );
+    let writes = revised(
+        json!({"input_tokens":8,"input_tokens_details":{"cache_write_tokens":3,
+            "cache_write_tokens_details":{"ttl_5m_tokens":2,"ttl_1h_tokens":2}}}),
+        json!({"input_tokens_details":{"cache_write_tokens":4}}),
+    );
+    let mut messages = Observation::default();
+    for usage in [
+        json!({"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4}}),
+        json!({"cache_creation_input_tokens":4}),
+    ] {
+        messages.messages(&json!({"usage":usage}), &Default::default());
+    }
+    messages.check_totals();
+    assert_eq!([input, output, writes, messages.invalid_usage], [true; 4]);
 }
 
 #[test]

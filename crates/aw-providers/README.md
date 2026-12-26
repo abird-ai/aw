@@ -332,7 +332,9 @@ user's settings elsewhere.
   Without an ordinary input or candidate count the respective total stays
   unknown. Chat and Responses details already sit inside totals.
   Cache hits and misses must fit the prompt. Cache write lifetimes sit
-  inside writes.
+  inside writes. A later correction cannot erase a same-frame overrun
+  of the parent count, including Messages cache writes. Cache and media
+  can overlap; do not sum them as disjoint subsets.
 - Chat, Responses and Gemini check each frame for contradictions, then
   reconcile the latest counts when delivering the attempt, even after
   stream loss. A Gemini `totalTokenCount` can precede the final candidate
@@ -343,6 +345,9 @@ user's settings elsewhere.
   OpenRouter compares executed calls with reported web searches at
   delivery. Excess executions, deferred tools and separate server-tool
   costs prevent a full estimate. Requested calls are not executions.
+- Ollama checks route labels on every accepted frame. Conflicting model
+  names prevent a full estimate, even if the final frame reports only
+  counts. The answer and measured quantities remain available.
 - If misses are fewer than prompt tokens or Gemini reports cached text
   or audio tokens, a missing cache read count leaves the ordinary input
   unknown. Even a text-only card reports `MissingDetail(CacheReadToken)`.

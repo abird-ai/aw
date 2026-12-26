@@ -979,19 +979,25 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
     use serde_json::json;
     use std::sync::Arc;
 
-    let response = |message| {
+    let response = |prefix: &str, message| {
         let body = json!({"message":message,"done":true,"done_reason":"stop",
             "prompt_eval_count":7,"eval_count":2});
         (
             200,
             "application/x-ndjson",
-            format!("{body}\n").into_bytes(),
+            format!("{prefix}{body}\n").into_bytes(),
         )
     };
+    let mixed = format!(
+        "{}\n{}\n",
+        json!({"model":"fixture","message":{"content":"mix"},"done":false}),
+        json!({"model":"other","message":{"content":"ed"},"done":false}),
+    );
     let (base, requests) = script(vec![
-        response(json!({"thinking":"private fixture","tool_calls":[{"function":{"name":"echo","arguments":{}}}]})),
-        response(json!({"content":"seen"})),
-        response(json!({"content":"plain"})),
+        response("", json!({"thinking":"private fixture","tool_calls":[{"function":{"name":"echo","arguments":{}}}]})),
+        response("", json!({"content":"seen"})),
+        response(&mixed, json!({"content":""})),
+        response("", json!({"content":"plain"})),
     ]).await;
     let mut profile = config::Profile::for_endpoint(config::ProviderKind::Ollama, base);
     profile.think = Some(true);
@@ -1044,6 +1050,10 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
     assert_eq!(first.answer, "seen", "{:?}", first.error);
     assert!(!serde_json::to_string(&first).unwrap().contains(PNG));
     assert_eq!(
+        agent.prompt("Mix", pending(), |_| Ok(())).await?.answer,
+        "mixed"
+    );
+    assert_eq!(
         agent.prompt("Next", pending(), |_| Ok(())).await?.answer,
         "plain"
     );
@@ -1079,7 +1089,16 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
             assert!(with_images.is_empty());
             assert!(messages.iter().all(|m| m.get("thinking").is_none()));
             assert_eq!(report.observation.usage.input_images, Some(0));
-            assert_eq!(estimate.estimated_micro_usd(), Some(11));
+            if round == 2 {
+                assert!(
+                    estimate.gaps.contains(&Gap::ConflictingRoute),
+                    "{estimate:?}"
+                );
+                assert_eq!(estimate.total_pico_usd(), None);
+                assert_eq!(estimate.subtotal_pico_usd, Some(11_000_000));
+            } else {
+                assert_eq!(estimate.estimated_micro_usd(), Some(11));
+            }
         }
     }
     Ok(())

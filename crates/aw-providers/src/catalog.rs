@@ -1291,6 +1291,30 @@ mod tests {
         report.observation.reported_model = Some("other".into());
         assert!(report.estimate().gaps.contains(&Gap::DifferentModel));
         assert!(report.compare(CreditPolicy::UsdOnly).is_none());
+
+        // A later detail must not erase reasoning that exceeded the completion total.
+        let mut pending = meter.begin(&profile, "m", None, None);
+        for frame in [
+            serde_json::json!({"prompt_tokens":1,"completion_tokens":1,
+                "completion_tokens_details":{"reasoning_tokens":2}}),
+            serde_json::json!({"completion_tokens_details":{"reasoning_tokens":0}}),
+        ] {
+            pending
+                .observation()
+                .openai(&serde_json::json!({"usage":frame}), "", false);
+        }
+        pending.terminal(&usage.totals);
+        drop(pending);
+        let mut report = rx.try_recv().unwrap();
+        let estimate = report.estimate();
+        assert!(
+            estimate.gaps.contains(&Gap::InconsistentCounters),
+            "{estimate:?}"
+        );
+        assert_eq!(estimate.total_pico_usd(), None);
+        report.record_charge(report.id, late).unwrap();
+        assert_eq!(report.observation.reported_charge, Some(late));
+
         drop(meter.begin(&profile, "m", None, Some("different-key")));
         let unconfirmed = rx.try_recv().unwrap();
         assert!(

@@ -61,8 +61,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   cumulative counters across partial frames. Check Chat and Responses
   totals and cache counts. Reconcile Gemini totals and modality details
   at report delivery. Keep Gemini tool work separate and reconcile
-  OpenRouter executions against searches. A missing cache total with
-  evidence of reads prevents a complete estimate.
+  OpenRouter executions against searches. Missing read counts, known
+  detail overruns and conflicting Ollama route labels prevent a full
+  estimate.
   CLI estimates use explicit quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
@@ -109,10 +110,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: stream evidence.** Reproduce a Chat audio or
-  Responses reasoning overrun followed by a smaller count. Check
-  conflicting model labels before Ollama's terminal frame. Preserve
-  valid split updates, settled answers and independent charges.
+- [ ] **Next offline: native model preflight.** Check whether SDK
+  resolution and the CLI reject an unusable Gemini model or Azure
+  deployment ID before starting a Turn. Preserve exact model policy
+  and grant identities. Exercise Flash-Lite's 511/512 budget boundary
+  against the loopback codec.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -315,6 +317,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   scratch workspace; no Settings request or renderer failures.
 
 ### Metering and rate coverage
+
+- [x] On `9de106df` a smaller reasoning count hid an impossible Chat
+  frame and yielded a complete 3 µUSD estimate. Reproduced the same
+  problem for Responses media, output and cache subsets and Messages
+  write lifetimes. The meter now retains the contradiction and an
+  independent late charge. A legitimate split update remains valid.
+- [x] Ollama loopback produced a complete 11 µUSD estimate after two
+  different model labels before `done`. Now the answer and subtotal
+  survive with `ConflictingRoute`, but only the next clean Turn has a
+  total. Isolated provider media 127/127, HTTP 25/25, fmt, scoped
+  strict Clippy, both feature cuts (same two warnings), full build,
+  five-codec CLI and recovery fixtures, Chrome coding and Git Review,
+  cold history and native PTY 15/15 passed.
 
 - [x] At `b6aa2d3c`, two OpenRouter executions followed by two
   searches left `AdditionalWork` set; revising two searches to one

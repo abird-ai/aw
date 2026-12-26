@@ -121,9 +121,24 @@ fn invalid_sum(total: Option<u64>, a: Option<u64>, b: Option<u64>) -> bool {
 }
 
 impl Breakdown {
-    pub(super) fn invalid_cache(&self) -> bool {
+    // Check disjoint subsets only. A cached token may also be a media token.
+    pub(super) fn invalid_details(&self) -> bool {
         let input = self.totals.input_tokens;
-        invalid_sum(input, self.cache_read, self.cache_misses)
+        invalid_parts(
+            input,
+            &[self.audio_input, self.video_input, self.image_tokens],
+            false,
+        ) || invalid_parts(
+            self.totals.output_tokens,
+            &[self.reasoning, self.audio_output],
+            false,
+        ) || invalid_parts(input, &[self.cache_read, self.cache_write], false)
+            || invalid_parts(
+                self.cache_write.or(input),
+                &[self.write_5m, self.write_30m, self.write_1h, self.write_12h],
+                false,
+            )
+            || invalid_sum(input, self.cache_read, self.cache_misses)
             || invalid_parts(
                 self.cache_read.or(input),
                 &[self.cached_text, self.cached_audio],
@@ -157,7 +172,7 @@ impl Observation {
         let b = &self.usage;
         let input = b.totals.input_tokens;
         let output = b.totals.output_tokens;
-        self.invalid_usage |= b.invalid_cache();
+        self.invalid_usage |= b.invalid_details();
         let Some(g) = &self.gemini else {
             self.invalid_usage |= invalid_sum(self.reported_total, input, output);
             self.additional_work |= self
@@ -217,22 +232,32 @@ impl Observation {
         let hits = counter(&mut b.cache_read, &u["prompt_cache_hit_tokens"], invalid);
         let total = counter(&mut self.reported_total, &u["total_tokens"], invalid);
         let misses = counter(&mut b.cache_misses, &u["prompt_cache_miss_tokens"], invalid);
-        // A contradiction within one frame stays invalid even if later replaced.
-        *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b)
-            || invalid_sum(total, prompt, completion)
-            || invalid_sum(prompt, hits.or(cached), misses);
-        counter(&mut b.cache_write, &i["cache_write_tokens"], invalid);
         let ttl = &i["cache_write_tokens_details"];
         *invalid |= !ttl.is_null() && !ttl.is_object();
-        counter(&mut b.write_5m, &ttl["ttl_5m_tokens"], invalid);
-        counter(&mut b.write_30m, &ttl["ttl_30m_tokens"], invalid);
-        counter(&mut b.write_1h, &ttl["ttl_1h_tokens"], invalid);
-        counter(&mut b.write_12h, &ttl["ttl_12h_tokens"], invalid);
-        counter(&mut b.reasoning, &o["reasoning_tokens"], invalid);
-        counter(&mut b.audio_input, &i["audio_tokens"], invalid);
-        counter(&mut b.audio_output, &o["audio_tokens"], invalid);
-        counter(&mut b.video_input, &i["video_tokens"], invalid);
-        counter(&mut b.image_tokens, &i["image_tokens"], invalid);
+        // Keep only co-reported counts here. Combining a revised subset with
+        // an earlier parent would reject a valid split update.
+        let frame = Breakdown {
+            totals: Usage {
+                input_tokens: prompt,
+                output_tokens: completion,
+            },
+            cache_read: hits.or(cached),
+            cache_misses: misses,
+            cache_write: counter(&mut b.cache_write, &i["cache_write_tokens"], invalid),
+            write_5m: counter(&mut b.write_5m, &ttl["ttl_5m_tokens"], invalid),
+            write_30m: counter(&mut b.write_30m, &ttl["ttl_30m_tokens"], invalid),
+            write_1h: counter(&mut b.write_1h, &ttl["ttl_1h_tokens"], invalid),
+            write_12h: counter(&mut b.write_12h, &ttl["ttl_12h_tokens"], invalid),
+            reasoning: counter(&mut b.reasoning, &o["reasoning_tokens"], invalid),
+            audio_input: counter(&mut b.audio_input, &i["audio_tokens"], invalid),
+            audio_output: counter(&mut b.audio_output, &o["audio_tokens"], invalid),
+            video_input: counter(&mut b.video_input, &i["video_tokens"], invalid),
+            image_tokens: counter(&mut b.image_tokens, &i["image_tokens"], invalid),
+            ..Default::default()
+        };
+        *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b)
+            || invalid_sum(total, prompt, completion)
+            || frame.invalid_details();
         let tools = &u["server_tool_use_details"];
         *invalid |= !tools.is_null() && !tools.is_object();
         counter(&mut b.web_searches, &tools["web_search_requests"], invalid);
@@ -269,15 +294,17 @@ impl Observation {
         b.totals.clone_from(totals);
         let invalid = &mut self.invalid_usage;
         counter(&mut b.cache_read, &u["cache_read_input_tokens"], invalid);
-        counter(
+        let writes = counter(
             &mut b.cache_write,
             &u["cache_creation_input_tokens"],
             invalid,
         );
         let ttl = &u["cache_creation"];
         *invalid |= !ttl.is_null() && !ttl.is_object();
-        counter(&mut b.write_5m, &ttl["ephemeral_5m_input_tokens"], invalid);
-        counter(&mut b.write_1h, &ttl["ephemeral_1h_input_tokens"], invalid);
+        let five = counter(&mut b.write_5m, &ttl["ephemeral_5m_input_tokens"], invalid);
+        let hour = counter(&mut b.write_1h, &ttl["ephemeral_1h_input_tokens"], invalid);
+        // Messages input_tokens excludes cache work, so only writes bound these.
+        *invalid |= invalid_parts(writes, &[five, hour], false);
         counter(
             &mut b.web_searches,
             &u["server_tool_use"]["web_search_requests"],

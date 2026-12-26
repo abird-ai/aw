@@ -449,7 +449,7 @@ impl Breakdown {
             input = None;
             gaps.insert(Gap::MissingDetail(CacheWriteToken));
         }
-        if self.invalid_cache() {
+        if self.invalid_details() {
             gaps.insert(Gap::InconsistentCounters);
         }
         // Modality and cache counters may overlap. Do not price both sets

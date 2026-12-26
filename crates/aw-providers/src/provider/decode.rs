@@ -753,9 +753,9 @@ impl OllamaDecoder {
             .into();
             self.meta.usage.input_tokens = o.get("prompt_eval_count").and_then(Value::as_u64);
             self.meta.usage.output_tokens = o.get("eval_count").and_then(Value::as_u64);
-            if let Some(obs) = observation {
-                obs.ollama(&o, &self.meta.usage);
-            }
+        }
+        if let Some(obs) = observation {
+            obs.ollama(&o, &self.meta.usage);
         }
         Ok(Decoded {
             text: visible,
