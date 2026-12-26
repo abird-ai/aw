@@ -293,9 +293,10 @@ Chat reasoning can leave the output split unknown even on a rejected
 frame. Keep the meter separate from the failed invocation record.
 Gemini thought text without a count leaves candidates priced but no total.
 Effort or a signature alone is not usage. Never infer a thought count.
-A count for one cache lifetime is not the total writes. Keep independent
-prices. Messages adds reads and writes to ordinary input. If a lifetime
-shows writes but the aggregate is missing, leave inclusive input unknown.
+A zero count for one cache lifetime does not rule out other writes.
+Omit overlapping media tokens, not independent reads or fees. Messages
+adds reads and writes to ordinary input. If a lifetime shows writes
+but the aggregate is missing, leave inclusive input unknown.
 A partial cache breakdown is not a hit count. Hits plus misses bound
 media input tokens but never supply a missing prompt count. Check
 cached-audio prices even without a generic cache rate. Conversely,

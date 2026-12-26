@@ -574,6 +574,12 @@ impl Breakdown {
             units.retain(|unit, _| {
                 matches!(unit, Request | WebSearch) || (*unit == ImageInput && flat)
             });
+        } else if gaps.contains(&Gap::MissingDetail(CacheWriteToken)) {
+            // Positive input media outside known reads could still be writes.
+            // Keep the reads, explicit zeros, output and independent fees.
+            units.retain(|unit, n| {
+                *n == 0 || !matches!(unit, AudioInputToken | VideoInputToken | ImageToken)
+            });
         }
         units
     }

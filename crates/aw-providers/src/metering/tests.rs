@@ -864,6 +864,30 @@ fn openai_write_ttl_does_not_supply_the_write_total() {
     let reduced = quote.tariff.estimate(&zero, None);
     assert_eq!(reduced.gaps, partial.gaps);
     assert_eq!(reduced.subtotal_pico_usd, Some(2_000_000));
+
+    // The cached audio is a read. Other audio and image tokens may be writes.
+    let mut media = zero.clone();
+    media.cache_read = Some(1);
+    media.cached_audio = Some(1);
+    media.audio_input = Some(2);
+    media.image_tokens = Some(1);
+    let card = micro_quote(&[
+        InputToken,
+        OutputToken,
+        AudioInputToken,
+        CachedAudioInputToken,
+        ImageToken,
+    ])
+    .tariff;
+    let unknown = card.estimate(&media, None);
+    assert_eq!(unknown.gaps, reduced.gaps);
+    assert_eq!(unknown.subtotal_pico_usd, Some(3_000_000));
+    assert_eq!(unknown.lines[&CachedAudioInputToken].quantity, 1);
+    assert!(!unknown.lines.contains_key(&AudioInputToken));
+    assert!(!unknown.lines.contains_key(&ImageToken));
+    media.cache_write = Some(0);
+    assert_eq!(card.estimate(&media, None).estimated_micro_usd(), Some(9));
+
     zero.cache_write = Some(0);
     assert_eq!(
         quote.tariff.estimate(&zero, None).estimated_micro_usd(),

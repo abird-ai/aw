@@ -438,9 +438,11 @@ user's settings elsewhere.
   In Messages, cache writes are **additional** to ordinary input.
   Positive lifetime counts without a write total leave inclusive input
   unknown, even without a meter. A later aggregate resolves the split.
-  Zero corrects only the lifetime it names. Writes must fit within
-  reported cache misses. Audio already counted as a cache read cannot
-  also be a write.
+  Zero corrects only the lifetime it names. If a write rate or
+  lifetime detail requires a missing write total, omit input audio,
+  video and image tokens that could be writes. Keep independently
+  priced reads and flat fees. Writes must fit within reported misses
+  and cannot overlap cached audio.
 - Chat, Responses and Gemini check each frame for contradictions, then
   reconcile the latest counts when delivering the attempt, even after
   stream loss. A total bounds the missing prompt or output count after

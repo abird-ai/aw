@@ -213,9 +213,10 @@
   or permission to run tools.
   The SDK's simple price projection omits generic writes on a card
   with a separate five-minute rate. The full tariff can price a known
-  lifetime without a write total. Messages adds writes to ordinary
-  input. If a lifetime shows work but the write total is missing,
-  inclusive input stays unknown.
+  lifetime without a write total. Zero writes for one lifetime do not
+  rule out writes overlapping media. Keep independent reads and fees.
+  Messages adds writes to ordinary input. If a lifetime shows work
+  but the write total is missing, inclusive input stays unknown.
   Chat reasoning deltas, unlike requested effort, can leave the
   ordinary output split unknown even alongside a provider error.
   That frame contributes no answer or calls. Gemini keeps candidate pricing

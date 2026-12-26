@@ -839,6 +839,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `364a8290`, Chat WAV and Responses PNG usage corrected
+  five-minute writes from 2 to 0 without reporting total writes.
+  With 7 input, 3 media, 0 reads and 2 output, both priced 6 µUSD
+  including the request. Omit the 3 potentially overlapping media
+  tokens: subtotal 3 µUSD. An explicit total of 0 restores
+  10 µUSD; 2 writes leave just the 1 µUSD fee. No new counts or gaps.
+  Eight SDK and five HTTP tests passed with temporary comparisons.
+  A missing write total also withheld video tokens. A separate
+  mixed-audio case kept 6 µUSD for reads, output and a flat image fee.
+  Final `cargo test -p aw-providers --features prompt-media --lib`
+  170/170, HTTP full/stateless 61/61 and 49/49, core tool/retry
+  16/16 and 6/6, fmt, scoped strict Clippy, feature checks, full CLI,
+  five codecs, web recovery, Chrome and PTY 16/16 passed. Two existing
+  non-durable warnings.
+
 - [x] On `e557bbd8`, a Gemini PNG reply with 7 prompt tokens, 2 image
   tokens, 2 output and 1 cached image token gave a 4 µUSD subtotal
   without the read total. A late total of 1 blocked those same lines.
