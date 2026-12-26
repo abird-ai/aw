@@ -101,7 +101,9 @@
   values. Only the former can allow an implicit stop.
 - **Responses tool calls.** Reject an index shared with a non-function
   output item before releasing calls, with or without a private window.
-  Structured refusals and incomplete replies still discard proposals.
+  A malformed explicit index or final argument field blocks release
+  even if the aggregate repeats the call. Structured refusals and
+  incomplete replies still discard proposals.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.

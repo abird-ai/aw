@@ -313,6 +313,7 @@ pub struct ResponsesDecoder {
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
     non_function_slots: BTreeSet<u64>,
+    invalid_confirmation: bool,
     reasoning: String,
     missing_continuation: bool,
 }
@@ -324,11 +325,20 @@ fn message_refuses(item: &Value) -> bool {
 }
 
 impl ResponsesDecoder {
+    // Optional evidence may be absent, but a malformed field cannot
+    // be ignored if we later release calls.
+    fn confirmation_index(&mut self, event: &Value) -> Option<u64> {
+        let value = &event["output_index"];
+        let index = value.as_u64();
+        self.invalid_confirmation |= !value.is_null() && index.is_none();
+        index
+    }
+
     fn note_non_function(&mut self, event: &Value) {
         // Indices can be sparse. One extra entry marks overflow;
         // only a reply releasing calls needs a complete check.
         if self.allow_tools && self.non_function_slots.len() <= MAX_MESSAGES {
-            if let Some(index) = event["output_index"].as_u64() {
+            if let Some(index) = self.confirmation_index(event) {
                 self.non_function_slots.insert(index);
             }
         }
@@ -341,6 +351,9 @@ impl ResponsesDecoder {
             return Err(Error::Limit(
                 "too many Responses output items to confirm calls",
             ));
+        }
+        if !self.calls.is_empty() && self.invalid_confirmation {
+            return Err(Error::Protocol("invalid Responses call confirmation"));
         }
         if self
             .calls
@@ -546,10 +559,10 @@ impl ResponsesDecoder {
                 Ok(Decoded::default())
             }
             "response.function_call_arguments.done" => {
-                if let (Some(index), Some(arguments)) = (
-                    event.get("output_index").and_then(Value::as_u64),
-                    event.get("arguments").and_then(Value::as_str),
-                ) {
+                let index = self.confirmation_index(&event);
+                let arguments = &event["arguments"];
+                self.invalid_confirmation |= !arguments.is_null() && !arguments.is_string();
+                if let (Some(index), Some(arguments)) = (index, arguments.as_str()) {
                     let call = self.calls.get_mut(&index).ok_or(Error::Protocol(
                         "Responses tool completion preceded its call item",
                     ))?;
@@ -897,6 +910,10 @@ mod tests {
             decoder.event(r#"{"type":"response.in_progress","response":{"usage":{"input_tokens":13,"output_tokens":2}}}"#).unwrap();
             decoder.event(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c0","name":"read","arguments":""}}"#).unwrap();
             decoder.event(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}"#).unwrap();
+            decoder
+                .event(r#"{"type":"response.output_text.delta","output_index":"1","delta":"hi"}"#)
+                .unwrap();
+            decoder.event(r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":{}}"#).unwrap();
             assert!(decoder.event(terminal).unwrap().done);
             let reply = decoder.finish().unwrap();
             assert!(reply.tool_calls.is_empty());
@@ -973,8 +990,13 @@ mod tests {
         let content = r#"{"type":"response.content_part.done","output_index":0,"part":{"type":"output_text","text":"hi"}}"#;
         let text_done = r#"{"type":"response.output_text.done","output_index":0,"text":"hi"}"#;
         let refusal = r#"{"type":"response.refusal.done","output_index":0,"refusal":"declined"}"#;
+        let unindexed = r#"{"type":"response.output_text.delta","delta":"hi"}"#;
+        let null_index = r#"{"type":"response.output_item.added","output_index":null,"item":{"type":"message"}}"#;
+        let null_arguments =
+            r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":null}"#;
         for reply in [
             decode(&[done], aggregate),
+            decode(&[&added, null_index, unindexed, null_arguments], complete),
             decode(&[&added, done], aggregate),
             decode(&[&other, done], complete),
         ] {
@@ -982,9 +1004,19 @@ mod tests {
             assert_eq!(reply.tool_calls.len(), 1);
             assert_eq!(reply.tool_calls[0].id, "c1");
         }
-        // An optional aggregate cannot erase an indexed item conflict.
+        let bad_arguments =
+            r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":{}}"#;
+        let bad_slot = r#"{"type":"response.function_call_arguments.done","output_index":"0","arguments":"{}"}"#;
+        let bad_text = r#"{"type":"response.output_text.delta","output_index":"1","delta":"hi"}"#;
+        let bad_item =
+            r#"{"type":"response.output_item.added","output_index":-1,"item":{"type":"message"}}"#;
+        // An optional aggregate cannot erase malformed or conflicting evidence.
         for (first, second, terminal) in [
             (added.as_str(), message, aggregate),
+            (&added, bad_arguments, aggregate),
+            (&added, bad_slot, complete),
+            (&added, bad_text, aggregate),
+            (bad_item, done, complete),
             (message, done, complete),
             (done, message, complete),
             (delta, done, complete),

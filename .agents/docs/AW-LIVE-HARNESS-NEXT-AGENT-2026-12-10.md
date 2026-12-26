@@ -138,7 +138,9 @@ Reject records after done:true. A malformed non-null finish reason is
 not an implicit stop on Chat or Ollama. Preserve SSE marker handling.
 Check Responses function indices against streamed non-function items,
 text, refusals and content parts before releasing calls. Ordinary
-streams can omit the final output list and text indices.
+streams can omit the final output list and text indices. Malformed
+non-null indices or final argument fields block tool release, not
+structured refusal or incomplete handling.
 Keep private windows with the live executor. Recheck live journal scope
 before replay and HTTP dispatch. A paid window incompatible with the
 model's tool settings stays pending, never pruned or resent.

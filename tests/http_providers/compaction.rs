@@ -526,43 +526,54 @@ async fn standalone_refuses_stale_authority_and_never_retries_an_uncertain_reque
 }
 
 #[tokio::test]
-async fn responses_cannot_complete_a_message_as_a_tool_call() {
+async fn responses_require_consistent_call_evidence() {
     let added = json!({"type":"response.output_item.added","output_index":0,
         "item":{"type":"message","role":"assistant","content":[]}});
     let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
-    let mut reply = events("", vec![call]);
-    reply.2.splice(..0, format!("data: {added}\n\n").bytes());
-    for in_band in [true, false] {
-        let (base, requests) = script(vec![reply.clone(), answer("after-tool")]).await;
-        let owner = Arc::new(Owner::default());
-        let (mut agent, _http, reports) = native(base, &owner, true);
-        if in_band {
-            install(
-                &mut agent,
-                Mode::InBand {
-                    compact_threshold: 4096,
-                },
+    let mut malformed = added.clone();
+    malformed["output_index"] = json!("1");
+    let announced = json!({"type":"response.output_item.added","output_index":0,"item":call});
+    let arguments =
+        json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":{}});
+    for first in [
+        format!("data: {added}\n\n"),
+        format!("data: {malformed}\n\n"),
+        format!("data: {announced}\n\ndata: {arguments}\n\n"),
+    ] {
+        let mut reply = events("", vec![call.clone()]);
+        reply.2.splice(..0, first.bytes());
+        for in_band in [true, false] {
+            let (base, requests) = script(vec![reply.clone(), answer("after-tool")]).await;
+            let owner = Arc::new(Owner::default());
+            let (mut agent, _http, reports) = native(base, &owner, true);
+            if in_band {
+                install(
+                    &mut agent,
+                    Mode::InBand {
+                        compact_threshold: 4096,
+                    },
+                );
+            }
+            let turn = agent.prompt("source", pending(), |_| Ok(())).await.unwrap();
+            let (headers, body) = requests.into_iter().next().unwrap().await.unwrap();
+            assert!(headers.starts_with("POST /v1/responses "));
+            assert_eq!(body.get("context_management").is_some(), in_band);
+            assert_eq!(body["tools"][0]["name"], "echo");
+            assert_eq!(
+                (
+                    turn.outcome,
+                    turn.tool_records.len(),
+                    owner.starts.load(SeqCst)
+                ),
+                (Outcome::Failed, 0, 1),
+                "{first} in_band={in_band}"
             );
+            assert_eq!(
+                reports.try_recv().unwrap().outcome,
+                aw::metering::Outcome::Unconfirmed
+            );
+            assert!(reports.try_recv().is_err());
         }
-        let turn = agent.prompt("source", pending(), |_| Ok(())).await.unwrap();
-        let (headers, body) = requests.into_iter().next().unwrap().await.unwrap();
-        assert!(headers.starts_with("POST /v1/responses "));
-        assert_eq!(body.get("context_management").is_some(), in_band);
-        assert_eq!(body["tools"][0]["name"], "echo");
-        assert_eq!(
-            (
-                turn.outcome,
-                turn.tool_records.len(),
-                owner.starts.load(SeqCst)
-            ),
-            (Outcome::Failed, 0, 1),
-            "in_band={in_band}"
-        );
-        assert_eq!(
-            reports.try_recv().unwrap().outcome,
-            aw::metering::Outcome::Unconfirmed
-        );
-        assert!(reports.try_recv().is_err());
     }
 }
 

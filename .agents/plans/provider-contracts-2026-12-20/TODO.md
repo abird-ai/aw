@@ -1172,6 +1172,24 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] On `360c0680`, isolated `aw --state-memory-only --output-print
+  --output-format jsonl --provider-profile openai-responses
+  --tools-mode read-only --tools-allow read` returned the fixture
+  marker on a second POST despite malformed final arguments, a string
+  argument index, a string message index or a negative text index.
+  All four now stop after one POST. Valid, omitted and null controls
+  still complete; an unannounced numeric index still fails (9/9).
+  Ordinary and in-band Echo reproduced the malformed message and
+  argument cases even with a matching function in the aggregate.
+  Both now return one unconfirmed report, no tool record or follow-up.
+  Structured refusal and incomplete still keep usage and discard calls.
+  `cargo test -p aw-providers --features prompt-media --lib` 156/156;
+  `cargo test -p aw-cli --test http_providers` 48/48, stateless
+  40/40. Tool loop 16/16, provider retry 6/6, fmt, scoped strict
+  Clippy, feature checks, full CLI, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] A Responses stream announced a message, completed the same slot
   as a function and repeated it in the final output. With and without
   an in-band window, loopback ran Echo and made a second request.

@@ -516,6 +516,10 @@ releases it; no carryover to another method or Session.
   function in the final output does not resolve a conflict. To confirm
   calls, track up to `MAX_MESSAGES` distinct non-function indices.
   Indices may be sparse; unindexed text does not claim a slot.
+  Malformed non-null indices on those events or
+  `response.function_call_arguments.done` prevent call release.
+  The latter's non-null `arguments` must be a string. An omitted
+  confirmation is still allowed for an otherwise complete call.
 - Chat and Gemini accept a single candidate. A supplied index must
   be the integer zero, including on later fragments. Chat and native
   Ollama accept only `function` tool calls. Missing or null candidate
