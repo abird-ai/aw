@@ -357,6 +357,12 @@ user's settings elsewhere.
   or audio tokens, a missing cache read count leaves the ordinary input
   unknown. Even a text-only card reports `MissingDetail(CacheReadToken)`.
   A later count can resolve the split, not supply the missing rate.
+- A tariff can price cached audio without pricing cache reads generally.
+  For audio input, do not assume a missing split means zero cached audio.
+  Zero reads or misses covering the whole prompt rule out overlap.
+  With known reads and audio, an unknown intersection is ambiguous, not
+  itself a contradiction. Check reads plus known uncached tokens against
+  the prompt, including Gemini's text and audio details.
 - If a dispatched image, audio or video part lacks an input token count,
   the ordinary remainder is unknown. A per-image rate can price the
   dispatched image count, not prove the token split. Check `MissingDetail`

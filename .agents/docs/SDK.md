@@ -1733,6 +1733,9 @@ for attempt in reports.try_iter() {
   `input_images` counts the images actually sent on each model round.
   A per-image fee can be priced independently; omitted `image_tokens`
   still prevents a complete estimate when images were sent.
+  A separately priced cached-audio split can be missing even on a
+  tariff without a general cache-read rate. In that case the request fee
+  and output may still be priced; they are not a total.
 - A host with independent evidence can call
   `attempt.record_charge(original_id, charge)?` on the retained report.
   A conflicting amount or wrong attempt fails. IDs are process-local.

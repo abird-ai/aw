@@ -134,11 +134,13 @@ Prompt-band selection ignores conflicts below the highest match.
 Chat, Responses and Gemini reconcile split usage before publishing each
 report. Gemini totals can precede thoughts. Keep tool prompt work out
 of ordinary tokens and compare candidate details without thoughts.
-A partial cache breakdown is not a hit count. Preserve unknowns even
-on a card with no cache rate. Gemini tool prompt details alone can show
-extra work. Compare OpenRouter executions, not requests, with searches
-after the last usage update. Co-reported detail overruns survive later
-corrections. Ollama route observations include nonterminal frames.
+A partial cache breakdown is not a hit count. Check cached-audio prices
+even without a generic cache rate. Do not sum overlapping subsets; only
+known uncached tokens are disjoint from reads. Gemini tool prompt
+details alone can show extra work. Compare OpenRouter executions, not
+requests, with searches after the last usage update. Co-reported detail
+overruns survive later corrections. Ollama route observations include
+nonterminal frames.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

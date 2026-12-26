@@ -121,30 +121,60 @@ fn invalid_sum(total: Option<u64>, a: Option<u64>, b: Option<u64>) -> bool {
 }
 
 impl Breakdown {
-    // Check disjoint subsets only. A cached token may also be a media token.
-    pub(super) fn invalid_details(&self) -> bool {
+    fn invalid_prompt(&self, text: Option<u64>) -> bool {
         let input = self.totals.input_tokens;
+        // A cached count is a lower bound if its prompt modality is absent.
+        // Only the known uncached portion is disjoint from the read total.
+        let uncached = |total: Option<u64>, cached| {
+            total.zip(cached).and_then(|(n, hits)| n.checked_sub(hits))
+        };
         invalid_parts(
             input,
-            &[self.audio_input, self.video_input, self.image_tokens],
+            &[
+                text.or(self.cached_text),
+                self.audio_input.or(self.cached_audio),
+                self.video_input,
+                self.image_tokens,
+            ],
             false,
         ) || invalid_parts(
-            self.totals.output_tokens,
-            &[self.reasoning, self.audio_output],
+            self.cache_read.or(input),
+            &[self.cached_text, self.cached_audio],
             false,
-        ) || invalid_parts(input, &[self.cache_read, self.cache_write], false)
+        ) || invalid_parts(text, &[self.cached_text], false)
+            || invalid_parts(self.audio_input, &[self.cached_audio], false)
             || invalid_parts(
-                self.cache_write.or(input),
+                input,
+                &[
+                    self.cache_read,
+                    uncached(text, self.cached_text),
+                    uncached(self.audio_input, self.cached_audio),
+                ],
+                false,
+            )
+    }
+
+    pub(super) fn invalid_details(&self, prompt_text: Option<u64>) -> bool {
+        let input = self.totals.input_tokens;
+        // Reads and writes are disjoint even before the write total arrives.
+        let write_bound = self.cache_write.unwrap_or_else(|| {
+            input
+                .unwrap_or(u64::MAX)
+                .saturating_sub(self.cache_read.unwrap_or(0))
+        });
+        self.invalid_prompt(prompt_text)
+            || invalid_parts(
+                self.totals.output_tokens,
+                &[self.reasoning, self.audio_output],
+                false,
+            )
+            || invalid_parts(input, &[self.cache_read, self.cache_write], false)
+            || invalid_parts(
+                Some(write_bound),
                 &[self.write_5m, self.write_30m, self.write_1h, self.write_12h],
                 false,
             )
             || invalid_sum(input, self.cache_read, self.cache_misses)
-            || invalid_parts(
-                self.cache_read.or(input),
-                &[self.cached_text, self.cached_audio],
-                false,
-            )
-            || invalid_parts(self.audio_input, &[self.cached_audio], false)
     }
 }
 
@@ -172,7 +202,7 @@ impl Observation {
         let b = &self.usage;
         let input = b.totals.input_tokens;
         let output = b.totals.output_tokens;
-        self.invalid_usage |= b.invalid_details();
+        self.invalid_usage |= b.invalid_details(self.gemini.as_ref().and_then(|g| g.prompt_text));
         let Some(g) = &self.gemini else {
             self.invalid_usage |= invalid_sum(self.reported_total, input, output);
             self.additional_work |= self
@@ -195,10 +225,6 @@ impl Observation {
             self.reported_total,
             &[input, output.or(b.reasoning), tools],
             input.is_some() && output.is_some() && !partial_tools,
-        ) || invalid_parts(
-            input,
-            &[g.prompt_text, b.audio_input, b.video_input, b.image_tokens],
-            false,
         ) || invalid_parts(
             output,
             &[g.candidate_text, b.audio_output, b.reasoning],
@@ -257,7 +283,7 @@ impl Observation {
         };
         *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b)
             || invalid_sum(total, prompt, completion)
-            || frame.invalid_details();
+            || frame.invalid_details(None);
         let tools = &u["server_tool_use_details"];
         *invalid |= !tools.is_null() && !tools.is_object();
         counter(&mut b.web_searches, &tools["web_search_requests"], invalid);
@@ -341,8 +367,16 @@ impl Observation {
         // Compare only co-reported values here. A later frame may supply
         // thoughts or tool work, but cannot excuse a same-frame overrun.
         let parts = [prompt, candidates, thoughts, tools];
-        *invalid |= invalid_parts(total, &parts, parts.iter().all(Option::is_some))
-            || invalid_parts(prompt, &[cached], false);
+        *invalid |= invalid_parts(total, &parts, parts.iter().all(Option::is_some));
+        let mut text = None;
+        let mut frame = Breakdown {
+            totals: Usage {
+                input_tokens: prompt,
+                ..Default::default()
+            },
+            cache_read: cached,
+            ..Default::default()
+        };
         for (key, limit) in [
             ("promptTokensDetails", prompt),
             ("cacheTokensDetails", cached),
@@ -366,12 +400,12 @@ impl Observation {
                 self.invalid_usage |= !seen.insert(kind) || n > remaining;
                 remaining = remaining.saturating_sub(n);
                 match (key, kind) {
-                    ("promptTokensDetails", "TEXT") => g.prompt_text = Some(n),
-                    ("promptTokensDetails", "AUDIO") => b.audio_input = Some(n),
-                    ("promptTokensDetails", "VIDEO") => b.video_input = Some(n),
-                    ("promptTokensDetails", "IMAGE") => b.image_tokens = Some(n),
-                    ("cacheTokensDetails", "TEXT") => b.cached_text = Some(n),
-                    ("cacheTokensDetails", "AUDIO") => b.cached_audio = Some(n),
+                    ("promptTokensDetails", "TEXT") => text = Some(n),
+                    ("promptTokensDetails", "AUDIO") => frame.audio_input = Some(n),
+                    ("promptTokensDetails", "VIDEO") => frame.video_input = Some(n),
+                    ("promptTokensDetails", "IMAGE") => frame.image_tokens = Some(n),
+                    ("cacheTokensDetails", "TEXT") => frame.cached_text = Some(n),
+                    ("cacheTokensDetails", "AUDIO") => frame.cached_audio = Some(n),
                     ("candidatesTokensDetails", "TEXT") => g.candidate_text = Some(n),
                     ("candidatesTokensDetails", "AUDIO") => b.audio_output = Some(n),
                     ("toolUsePromptTokensDetails", _) => {
@@ -385,6 +419,13 @@ impl Observation {
                 }
             }
         }
+        self.invalid_usage |= frame.invalid_prompt(text);
+        g.prompt_text = text.or(g.prompt_text);
+        b.audio_input = frame.audio_input.or(b.audio_input);
+        b.video_input = frame.video_input.or(b.video_input);
+        b.image_tokens = frame.image_tokens.or(b.image_tokens);
+        b.cached_text = frame.cached_text.or(b.cached_text);
+        b.cached_audio = frame.cached_audio.or(b.cached_audio);
     }
 
     pub(crate) fn ollama(&mut self, root: &Value, totals: &Usage) {

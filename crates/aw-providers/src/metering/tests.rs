@@ -82,6 +82,19 @@ fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
     usage.reasoning = Some(4);
     assert!(price(&usage).gaps.contains(&Gap::InconsistentCounters));
 
+    // Five reads and five audio tokens fit in seven prompt tokens if they overlap.
+    let mut overlap = Breakdown::from_disjoint_tokens(2, 2, 5, 0, 0, 0).unwrap();
+    overlap.audio_input = Some(5);
+    let ambiguous = price(&overlap);
+    assert!(ambiguous.gaps.contains(&Gap::AmbiguousOverlap));
+    assert!(!ambiguous.gaps.contains(&Gap::InconsistentCounters));
+    overlap.cached_audio = Some(2);
+    overlap.image_tokens = Some(1); // Another ambiguity can't hide the known audio overrun.
+    assert!(price(&overlap).gaps.contains(&Gap::InconsistentCounters));
+    overlap.image_tokens = Some(0);
+    overlap.cached_audio = Some(3);
+    assert_eq!(price(&overlap).estimated_micro_usd(), Some(15));
+
     let mut unknown_cache = Breakdown::from_disjoint_tokens(10, 2, 0, 0, 0, 0).unwrap();
     unknown_cache.cache_read = None;
     let partial = price(&unknown_cache);
@@ -248,6 +261,69 @@ fn gemini_modality_counts_cannot_exceed_their_parent_total() {
 }
 
 #[test]
+fn gemini_cache_details_must_fit_the_matching_prompt_modality() {
+    use serde_json::json;
+
+    let totals = aw_agent_core::completion::Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(2),
+    };
+    let invalid = |kind, prompt, cached, update| {
+        let mut obs = Observation::default();
+        obs.gemini(
+            &json!({"usageMetadata":{
+                "promptTokenCount":7, "cachedContentTokenCount":5,
+                "promptTokensDetails":[{"modality":kind,"tokenCount":prompt}],
+                "cacheTokensDetails":[{"modality":kind,"tokenCount":cached}]
+            }}),
+            &totals,
+        );
+        if update {
+            obs.gemini(
+                &json!({"usageMetadata":{
+                    "cacheTokensDetails":[{"modality":kind,"tokenCount":3}]
+                }}),
+                &totals,
+            );
+        }
+        obs.check_totals();
+        obs.invalid_usage
+    };
+    for kind in ["TEXT", "AUDIO"] {
+        assert!(!invalid(kind, 5, 3, false));
+        assert!(invalid(kind, 5, 2, true), "{kind}: eight tokens in seven");
+        assert!(invalid(kind, 3, 4, true), "{kind}: cached more than sent");
+        assert!(invalid(kind, 3, 4, false));
+    }
+
+    // Cached text can't overlap audio, even without a prompt text count.
+    let mut mixed = Observation::default();
+    for usage in [
+        json!({"promptTokenCount":7, "cachedContentTokenCount":3,
+            "cacheTokensDetails":[{"modality":"TEXT","tokenCount":3}],
+            "promptTokensDetails":[{"modality":"AUDIO","tokenCount":5}]}),
+        json!({"promptTokensDetails":[{"modality":"AUDIO","tokenCount":4}]}),
+    ] {
+        mixed.gemini(&json!({"usageMetadata":usage}), &totals);
+    }
+    mixed.check_totals();
+    assert!(mixed.invalid_usage);
+
+    // A revised prompt can precede the corresponding cache correction.
+    let mut split = Observation::default();
+    for usage in [
+        json!({"promptTokenCount":7,"cachedContentTokenCount":5,
+            "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":2}]}),
+        json!({"promptTokensDetails":[{"modality":"AUDIO","tokenCount":5}]}),
+        json!({"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":3}]}),
+    ] {
+        split.gemini(&json!({"usageMetadata":usage}), &totals);
+    }
+    split.check_totals();
+    assert!(!split.invalid_usage);
+}
+
+#[test]
 fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
     use aw_agent_core::completion::Usage;
     use serde_json::json;
@@ -383,6 +459,13 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
             "cache_write_tokens_details":{"ttl_5m_tokens":2,"ttl_1h_tokens":2}}}),
         json!({"input_tokens_details":{"cache_write_tokens":4}}),
     );
+    let split_writes = revised(
+        json!({"input_tokens":7,"input_tokens_details":{"cached_tokens":5,
+            "cache_write_tokens_details":{"ttl_5m_tokens":3}}}),
+        json!({"input_tokens_details":{"cache_write_tokens":2,
+            "cache_write_tokens_details":{"ttl_5m_tokens":2}}}),
+    );
+    assert!(split_writes);
     let mut messages = Observation::default();
     for usage in [
         json!({"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4}}),

@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 56/56, provider media 128/128, CLI HTTP 27/27,
+  passed. Inference 56/56, provider media 130/130, CLI HTTP 27/27,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -54,6 +54,8 @@
   and admitted model denials apply even when no switch goes on the wire.
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
   Only conflicting rates at the winning prompt threshold block a band.
+  A cached-audio price can require a split even without a generic read
+  rate. Unknown overlap is not a counter overrun.
   Chat, Responses and Gemini reconcile split counts at report delivery.
   Gemini checks partial modality sums separately from thoughts and tool
   work. OpenRouter compares the last execution and web search counts.

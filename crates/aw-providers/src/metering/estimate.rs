@@ -367,13 +367,11 @@ impl Breakdown {
         let cached_audio = self.cached_audio.is_some_and(|n| n > 0);
         // A partial cache breakdown or fewer misses than prompt tokens
         // establishes a split, not the missing hit count or its price.
+        let misses = self.cache_misses.zip(self.totals.input_tokens);
         let cached = self.cache_read.is_some_and(|n| n > 0)
             || cached_audio
             || self.cached_text.is_some_and(|n| n > 0)
-            || self
-                .cache_misses
-                .zip(self.totals.input_tokens)
-                .is_some_and(|(misses, input)| misses < input);
+            || misses.is_some_and(|(n, input)| n < input);
         let mut input = self.totals.input_tokens;
         let mut output = self.totals.output_tokens;
         if input.is_none() {
@@ -381,6 +379,20 @@ impl Breakdown {
         }
         if output.is_none() {
             gaps.insert(Gap::MissingOutput);
+        }
+        // Subtracting overlapping subsets as if disjoint can manufacture
+        // an overrun. Check the known parent bounds independently below.
+        let visual = self.video_input.map_or(self.sent_video, |n| n > 0)
+            || self.image_tokens.map_or(sent_image, |n| n > 0);
+        let has_audio = self
+            .audio_input
+            .map_or(self.sent_audio || cached_audio, |n| n > 0);
+        let unsplit_audio = has_audio && self.cached_audio.is_none();
+        if (cached && (visual || unsplit_audio))
+            || (self.cache_write.unwrap_or(0) > 0 && (has_audio || visual))
+        {
+            gaps.insert(Gap::AmbiguousOverlap);
+            input = None;
         }
         let mut take = |total: &mut Option<u64>, unit, count| {
             if let Some(n) = count {
@@ -449,20 +461,20 @@ impl Breakdown {
             input = None;
             gaps.insert(Gap::MissingDetail(CacheWriteToken));
         }
-        if self.invalid_details() {
+        if self.invalid_details(None) {
             gaps.insert(Gap::InconsistentCounters);
         }
-        // Modality and cache counters may overlap. Do not price both sets
-        // without knowing their intersection.
-        let visual = self.video_input.map_or(self.sent_video, |n| n > 0)
-            || self.image_tokens.map_or(sent_image, |n| n > 0);
-        let audio = self
-            .audio_input
-            .map_or(self.sent_audio || cached_audio, |n| n > 0);
-        if (cached && (visual || (audio && self.cached_audio.is_none())))
-            || (self.cache_write.unwrap_or(0) > 0 && (audio || visual))
+        // A card can price cached audio without a generic cache-read rate.
+        // No reported reads is not evidence that all audio was uncached.
+        if unsplit_audio
+            && self.cache_read.is_none()
+            && self.totals.input_tokens != Some(0)
+            && misses.is_none_or(|(n, input)| n != input)
+            && rates.contains_key(&CachedAudioInputToken)
         {
-            gaps.insert(Gap::AmbiguousOverlap);
+            input = None;
+            units.remove(&AudioInputToken);
+            gaps.insert(Gap::MissingDetail(CachedAudioInputToken));
         }
         if let Some(n) = input {
             units.insert(InputToken, n);

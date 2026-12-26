@@ -63,8 +63,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   at report delivery. Keep Gemini tool work separate and reconcile
   OpenRouter executions against searches. Missing read counts, known
   detail overruns and conflicting Ollama route labels prevent a full
-  estimate.
-  CLI estimates use explicit quantities, not stored Turns.
+  estimate. Check cached text and audio against their prompt counts.
+  Distinguish missing cached-audio detail, possible overlap and
+  contradictory counters. CLI estimates use explicit quantities, not
+  stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
   Text and native tool rounds, accepted Turn confirmation and explicit
@@ -351,6 +353,20 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   scratch workspace; no Settings request or renderer failures.
 
 ### Metering and rate coverage
+
+- [x] At `be381d19`, an OpenRouter prompt band pricing cached audio
+  but not generic reads returned 18 µUSD for an unknown split. Now
+  only the 6 µUSD request/output subtotal remains. Verified the
+  threshold, explicit zero and all-miss controls. Five reads and five
+  audio tokens in seven prompt tokens are ambiguous without a split;
+  two overlapping are impossible, three fit. Gemini text and audio
+  contradictions survive later corrections; split updates can converge.
+  Even without their parent totals, cached text must fit alongside
+  audio, and write lifetimes alongside reads.
+- [x] Isolated provider media 130/130, HTTP 27/27, fmt, scoped strict
+  Clippy, feature cuts (same two minimal warnings), full build,
+  five-codec CLI, attachment and strict recovery, Chrome coding,
+  Git Review, cold reopen and native PTY 15/15 passed.
 
 - [x] On `9de106df` a smaller reasoning count hid an impossible Chat
   frame and yielded a complete 3 µUSD estimate. Reproduced the same

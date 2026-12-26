@@ -525,6 +525,49 @@ mod tests {
     }
 
     #[test]
+    fn router_cached_audio_needs_an_observed_split() {
+        use crate::{
+            catalog::RateUnit::*,
+            metering::{Gap, Observation},
+        };
+        use serde_json::json;
+        let entry = json!({"data":[{"id":"demo/m","pricing":{
+            "prompt":"1e-6","completion":"1e-6","audio":"2e-6","request":"4e-6",
+            "overrides":[{"min_prompt_tokens":6,"input_audio_cache":"3e-6"}]
+        }}]});
+        let (mut models, _) = parse_page(ProviderKind::Openai, &entry, true).unwrap();
+        let tariff = models.pop().unwrap().facets.tariff.unwrap();
+        let mut obs = Observation::default();
+        obs.openai(
+            &json!({"usage":{"prompt_tokens":6,"completion_tokens":2,
+            "prompt_tokens_details":{"audio_tokens":5}}}),
+            "",
+            false,
+        );
+        let price = |obs: &Observation| tariff.estimate(&obs.usage, None);
+        assert_eq!(price(&obs).estimated_micro_usd(), Some(17));
+
+        // Only the higher band prices cached audio. No generic read rate.
+        obs.openai(&json!({"usage":{"prompt_tokens":7}}), "", false);
+        let partial = price(&obs);
+        assert_eq!(partial.estimated_micro_usd(), None);
+        assert!(partial
+            .gaps
+            .contains(&Gap::MissingDetail(CachedAudioInputToken)));
+        assert!(!partial.lines.contains_key(&AudioInputToken));
+        assert_eq!(partial.subtotal_pico_usd, Some(6_000_000)); // request and output
+        let mut all_misses = obs.clone();
+        all_misses.openai(&json!({"usage":{"prompt_cache_miss_tokens":7}}), "", false);
+        assert_eq!(price(&all_misses).estimated_micro_usd(), Some(18));
+        obs.openai(
+            &json!({"usage":{"prompt_tokens_details":{"cached_tokens":0}}}),
+            "",
+            false,
+        );
+        assert_eq!(price(&obs).estimated_micro_usd(), Some(18));
+    }
+
+    #[test]
     fn router_variants_are_bounded_exact_and_not_inference_routes() {
         use crate::catalog::{RateUnit, ReportedRate};
         use serde_json::json;
