@@ -64,6 +64,8 @@
   Chat cannot override default-on reasoning. Its temperature reset
   resolves to zero, subject to the same bounds and write permission.
   Missing metadata remains unknown.
+  An inactive personal token cap leaves the inherited cap and source
+  intact, even with a reset in the same patch.
   A same-API URL change retains unmanaged generation defaults and resets,
   not endpoint trust, model-specific settings or credentials. Bound
   exact-model rules still follow the selected API kind. Workspace

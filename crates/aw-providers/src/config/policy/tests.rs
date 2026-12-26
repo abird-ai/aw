@@ -432,6 +432,11 @@ constraints.max_tokens = 768
 max_tokens = 1024
 [model_policy.user.workspaces.lab.all.defaults]
 max_tokens = 128
+[model_policy.user.workspaces.lab.all.models.clear]
+reset = ["max_tokens"]
+[model_policy.user.workspaces.lab.all.models.high]
+reset = ["max_tokens"]
+max_tokens = 1024
 "#,
         None,
     )?;
@@ -439,13 +444,15 @@ max_tokens = 128
     let profile = file.connection("openai").unwrap();
     assert_eq!(profile.resolve_model("writer")?.max_tokens, Some(768));
     file.model_scope.workspace = Some("lab".into());
-    assert_eq!(
-        file.connection("openai")
-            .unwrap()
-            .resolve_model("writer")?
-            .max_tokens,
-        Some(128)
-    );
+    let lab = file.connection("openai").unwrap();
+    assert_eq!(lab.resolve_model("writer")?.max_tokens, Some(128));
+    assert_eq!(lab.resolve_model("clear")?.max_tokens, Some(768));
+    // Filtering an inactive replacement must not raise the inherited cap.
+    assert_eq!(lab.resolve_model("high")?.max_tokens, Some(128));
+    assert!(lab
+        .explain_model("high")?
+        .inactive
+        .contains(&(ModelField::MaxTokens, PolicySource::UserWorkspace)));
     assert_eq!(profile.resolve_model("writer")?.max_tokens, Some(768));
     Ok(())
 }

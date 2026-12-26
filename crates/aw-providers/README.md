@@ -249,8 +249,11 @@ user's settings elsewhere.
   Session and request edits fail. Inspect `explain_model`, `explain_request`
   or `aw model show`. In the example the list allows Session edits to
   `max_tokens` but **not** per-request edits.
-- `reset` clears preferences **before** applying values. Choose
-  `capabilities`, `temperature`, `max_tokens`, `reasoning`, `options`,
+- For an accepted field, `reset` clears preferences **before** applying
+  values. An inactive personal `max_tokens` replacement also skips
+  its reset in the same patch. A reset alone clears the preference,
+  not the shared ceiling. Choose `capabilities`, `temperature`,
+  `max_tokens`, `reasoning`, `options`,
   `compaction` or `all`. Reset requires the same permission as writing.
   Under a temperature bound, deterministic Chat resets to zero if
   permitted and in range. Ordinary Chat needs an explicit replacement.

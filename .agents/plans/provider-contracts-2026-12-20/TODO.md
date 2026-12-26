@@ -1265,6 +1265,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] Under a 4,096 shared ceiling and inherited 2,048 preference,
+  a personal reset alone sent Messages 4,096/3,072 (cap/budget).
+  With an inactive 8,192 replacement, with or without reset, it sent
+  2,048/1,536 and rejected 3,072 before dispatch. Valid replacement:
+  3,584/3,072. TOML and wire probes confirmed `User` versus
+  `UserWorkspace` provenance; request-only budget permission did
+  not grant a cap reset. Five provider and three HTTP tests passed
+  with temporary comparisons. Retained the smaller cap regression.
+  `cargo test -p aw-providers --features prompt-media --lib` 165/165,
+  fmt and strict provider Clippy passed. No policy change.
+
 - [x] Same-ID account replacement inside the binding callback invalidates
   the old lease. Model selection cannot overwrite the replacement or add
   a model to it. Workspace New refuses a selected dormant JSONL Session,
