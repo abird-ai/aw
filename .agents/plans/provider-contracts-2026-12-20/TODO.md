@@ -1537,6 +1537,13 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] Standalone `CompactJournal::check` succeeded but changed
+  branches. AW refused before dispatch: no compact POST, meter event,
+  receipt or settlement. Restoring the branch did not allow a second
+  reservation. No production change. `cargo test -p aw-cli --test
+  http_providers` 59/59 and stateless 48/48, fmt and strict HTTP
+  Clippy passed. Two existing stateless warnings.
+
 - [x] On `e0ef348d`, matching completed items and identical total
   text hid a changed message boundary. In-band Echo ran; six isolated
   CLI streams sent a synthetic read result on a second POST. Check

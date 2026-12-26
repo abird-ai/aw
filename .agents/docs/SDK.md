@@ -1885,6 +1885,8 @@ session.apply_compaction(&agent, &receipt)?;
 - `check`: revalidate the held source and writer fence before sending
   and before applying. Keep the reservation through the local swap.
   AW rechecks the active journal, owner and branch after this callback.
+  If the branch moved, restoring it does not release the reservation
+  or permit a second request.
   `finish`: idempotently record the exact receipt, even on authority loss.
   Release the reservation under the owner's protocol after application.
 - A failed receipt write leaves the paid window at this executor. Use

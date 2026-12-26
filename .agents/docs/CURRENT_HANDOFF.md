@@ -119,7 +119,8 @@
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   Indexed text must match its terminal message before tool release
   or replay, even if the combined answer is unchanged.
-  A journal branch change stops replay. A model tool exclusion blocks
+  A journal branch change stops replay and standalone dispatch, even
+  if the owner's check succeeded. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.
   An unsupported standalone output item can leave observed usage
   but no confirmed receipt. Do not redispatch.

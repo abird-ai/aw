@@ -151,9 +151,10 @@ For strict answers, a refusal in any slot discards all calls. The meter
 can have a terminal report even though the Turn is incomplete.
 Keep private windows with the live executor. Conflicting indexed text
 blocks calls and replay; preserve observed usage as unconfirmed.
-Recheck live journal scope before replay and HTTP dispatch. A paid
-window incompatible with the model's tool settings stays pending,
-never pruned or resent.
+Recheck live journal scope before replay and HTTP dispatch, including
+after CompactJournal::check. Restoring the branch does not unlock a
+reserved request. A paid window incompatible with the model's tool
+settings stays pending, never pruned or resent.
 Usage on a rejected compact response does not establish a paid window
 or permission to settle or retry.
 Per-request overrides (including thinking budgets) require memory-only

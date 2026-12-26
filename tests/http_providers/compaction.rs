@@ -496,10 +496,16 @@ async fn standalone_refuses_stale_authority_and_never_retries_an_uncertain_reque
         "output":[compact_item(),{"type":"unsupported","text":"opaque-rejected"}],
         "usage":{"input_tokens":10,"output_tokens":3,"input_tokens_details":{"cached_tokens":4}}})
     .to_string();
-    for (stale, body) in [
-        (true, truncated),
-        (false, truncated),
-        (false, rejected.as_str()),
+    enum Check {
+        Stale,
+        MoveBranch,
+        Pass,
+    }
+    for (check, body) in [
+        (Check::Stale, truncated),
+        (Check::MoveBranch, truncated),
+        (Check::Pass, truncated),
+        (Check::Pass, rejected.as_str()),
     ] {
         let (base, mut requests) = script(vec![
             answer("done"),
@@ -519,11 +525,30 @@ async fn standalone_refuses_stale_authority_and_never_retries_an_uncertain_reque
 
         let source = agent.accepted_context_digest().unwrap();
         let session = session(&agent);
-        owner.stale.store(stale, SeqCst);
+        let conflict = match check {
+            Check::Stale => {
+                owner.stale.store(true, SeqCst);
+                Some("writer changed")
+            }
+            Check::MoveBranch => {
+                owner.move_on_check.store(true, SeqCst);
+                Some("Responses journal binding changed")
+            }
+            Check::Pass => None,
+        };
         owner.fail_finish.store(true, SeqCst);
         let err = session.compact(&agent, "uncertain").await.unwrap_err();
         owner.stale.store(false, SeqCst);
-        assert!(session.compact(&agent, "again").await.is_err());
+        assert_eq!(
+            owner.other_branch.swap(false, SeqCst),
+            matches!(check, Check::MoveBranch)
+        );
+        assert!(matches!(
+            session.compact(&agent, "again").await,
+            Err(Error::Conflict(
+                "Responses window is not ready for compaction"
+            ))
+        ));
         assert!(session.pending_receipt().unwrap().is_none());
         assert!(matches!(
             session.retry_settlement().await,
@@ -531,8 +556,8 @@ async fn standalone_refuses_stale_authority_and_never_retries_an_uncertain_reque
         ));
         assert!(owner.fail_finish.load(SeqCst), "unexpected settlement");
         let attempts: Vec<_> = reports.try_iter().collect();
-        if stale {
-            assert!(matches!(err, Error::Conflict("writer changed")));
+        if let Some(expected) = conflict {
+            assert!(matches!(err, Error::Conflict(reason) if reason == expected));
             assert_eq!(attempts.len(), 1);
             assert!(requests[1].try_recv().is_err());
             continue;
