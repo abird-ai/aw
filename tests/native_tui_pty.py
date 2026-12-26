@@ -25,11 +25,15 @@ LEAVE = b"\x1b[?1049l"
 
 
 class NativeTerminal(unittest.TestCase):
-    def launch(self, *args, unconfigured=False, env=None, cwd=None):
+    def launch(self, *args, unconfigured=False, env=None, cwd=None, config=None):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
         self.config = self.home / ".config/abird/aw/config.toml"
+        if config is not None:
+            self.config.parent.mkdir(mode=0o700, parents=True)
+            self.config.write_text(config)
+            self.config.chmod(0o600)
         defaults = [] if unconfigured else ["--state-memory-only", "--model-id", "fixture"]
         if unconfigured:
             (self.home / "example.txt").write_text("PreviewOnly")
@@ -109,6 +113,8 @@ class NativeTerminal(unittest.TestCase):
         self.launch(unconfigured=True)
         self.expect(b"skip")
         self.expect(b"Ask", b"\x1b")
+        self.expect(b"saved", b"/resume\r")
+        self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.expect(b"draft", b"/sessions\r")
         self.expect(b"Watch", b"\x0bc")  # Ctrl+K C
         self.expect(b"Rules", b"\t")
@@ -275,6 +281,19 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse(self.config.exists())
 
+    def test_browse_does_not_require_the_configured_key(self):
+        self.launch("w", unconfigured=True, config=(
+            'default_profile="unavailable"\n[profiles.unavailable]\nkind="openai"\n'
+            'base_url="https://example.invalid/v1"\nmodel="fixture"\n'
+            'api_key_id="12345678901234567890123456789012"\n'
+        ))
+        self.expect(b"example.txt")
+        self.expect(b"PreviewOnly", b"\x1b[B\r")  # skip .config/
+        self.expect(LEAVE, b"\x1bOP/quit\r")
+        self.finished(0)
+        self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
+        self.assertFalse((self.home / ".local/state/abird/aw/connections").exists())
+
     def test_browse_before_setup_and_send_first_draft_with_pinned_file(self):
         requests = []
 
@@ -303,7 +322,9 @@ class NativeTerminal(unittest.TestCase):
         folder = Path(project.name)
         (folder / "alpha.txt").write_text("PinnedOnly")
         (folder / "beta.txt").write_text("OtherPreview")
-        self.launch("w", unconfigured=True, cwd=folder)
+        self.launch("w", unconfigured=True, cwd=folder, config=(
+            '[model_policy.workspaces."another".all.defaults]\nmax_tokens=1200\n'
+        ))
         self.expect(b"beta.txt")
         termios.tcsetwinsize(self.slave, (24, 80))
         self.child.send_signal(signal.SIGWINCH)

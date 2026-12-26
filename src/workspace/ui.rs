@@ -691,6 +691,13 @@ struct ConversationPending {
 }
 
 enum UiBackgroundResult {
+    StartHere {
+        pane: Id,
+        generation: u64,
+        files: Access,
+        git: Option<git::Access>,
+        current: bool,
+    },
     AgentView(agent_views::Reply),
     #[cfg(all(feature = "net", feature = "surfaces"))]
     RemoteAgentDiscovery(agent_views::DiscoveryReply),
@@ -2930,7 +2937,6 @@ mod tests {
                 actor: "unix:fixture".into(),
                 root: "/tmp".into(),
                 agent_root: Some(PathBuf::from("/tmp")),
-                #[cfg(target_os = "linux")]
                 agent_root_id: None,
                 execution_site: "local".into(),
                 working_directory: "/tmp".into(),
@@ -3089,7 +3095,6 @@ mod render_tests {
             actor: "unix:fixture".into(),
             root: "/tmp".into(),
             agent_root: Some(PathBuf::from("/tmp")),
-            #[cfg(target_os = "linux")]
             agent_root_id: None,
             execution_site: "local".into(),
             working_directory: "/tmp".into(),

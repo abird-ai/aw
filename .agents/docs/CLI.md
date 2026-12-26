@@ -1045,8 +1045,10 @@ aw workspace list|create|show|archive|writer-* ...
   `←/→` switches views, and `Esc` returns to the workspace.
 - To browse before choosing a model, run `aw w` in a directory. **Enter**
   previews a file; `Alt+E` focuses the sidebar and `Alt+W` the main view.
-  Sending without a configured model opens Connections. The draft stays
-  unsent until you explicitly submit it again.
+  Browsing and an empty `/resume` do not create a Session database. Sending
+  without a configured model opens Connections. The draft stays unsent until
+  you explicitly submit it again. Workspace and `--output-print` cannot be
+  combined.
 
 On a clean final exit after a foreground prompt, `AW_TUI_RETURN` controls what
 is appended to the invoking shell:

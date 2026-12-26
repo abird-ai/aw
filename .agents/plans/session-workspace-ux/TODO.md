@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `f7b65f22` — Native committed source
+
+- Browse a pinned branch or HEAD in the launch checkout without changing
+  live Files, Review, the index or the draft.
+
 ### `eaf4f5b9` — Local file Activity
 
 - Link observed direct calls and successful Batch nodes to their exact
@@ -205,6 +210,23 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Native browse entry and first use · 2026-12-27**
+
+- Bare `aw w` with Workspace policy and empty Resume leave absent SQLite
+  history alone. Preview works with an unavailable key. First use resolves
+  the creation Workspace under the same owner. Same-Session Resume keeps
+  its policy override; switching Sessions clears it.
+- Use the retained directory identity (`23e3241c`) for **Start here** and
+  fresh local Agent startup. Linux replacement tests preserved the old
+  reader and draft, refused rebind and did not start a Session.
+- Locked offline CLI tests: one initial remote Files read denial. All three
+  remote projections passed in isolation; the full rerun with eight test
+  threads passed 519, one ignored. Cause of the first denial unconfirmed.
+- All 19 isolated Linux PTYs passed, including the loopback first send.
+  Adapter 357 and Unix filesystem 47 passed. Formatting, strict affected
+  Clippy and Workspace/minimal checks passed (existing reduced-build
+  warnings). No native Windows run, live account setup or UX acceptance.
 
 **Native committed source · 2026-12-27**
 

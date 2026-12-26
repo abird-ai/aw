@@ -1,22 +1,15 @@
 //! One foreground drive, one exact local Files reader. No authority enters
 //! the observer or the projection, and no contents enter the history.
 use super::{Host, Projection, Snapshot};
-use crate::workspace::files::{Access, Identity};
+use crate::workspace::files::{root_id, Access, Identity};
 use aw::file_activity::Activity;
 use aw_agent_core::{InvocationScope, PrincipalId};
 use aw_tools_adapter::native_filesystem::{observe_files, FileCall};
 use std::{
     future::Future,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
-
-pub(super) fn root_id(path: &Path) -> Option<(u64, u64)> {
-    aw_platform::DirectoryIdentity::open(path)
-        .ok()?
-        .identity()
-        .ok()
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection {

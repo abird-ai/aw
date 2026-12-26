@@ -10,7 +10,7 @@ use aw::{
     config::Profile,
 };
 
-pub(crate) fn models(connection: &str, profile: &Profile) -> Vec<Value> {
+pub(crate) fn models(connection: Option<&str>, profile: &Profile) -> Vec<Value> {
     let mut rows = Vec::new();
     let configured = profile.effective_models();
     let mut add = |id: String, origin| {
@@ -31,16 +31,19 @@ pub(crate) fn models(connection: &str, profile: &Profile) -> Vec<Value> {
         rows.push(Value::new(id, detail));
     };
     // Same account-scoped offline view as /models. Never refresh on completion.
-    match Cache::default_user()
-        .and_then(|c| c.for_connection(connection))
-        .and_then(|c| c.view(profile))
-    {
-        Ok(view) => {
+    let cached = connection.and_then(|name| {
+        Cache::default_user()
+            .and_then(|c| c.for_connection(name))
+            .and_then(|c| c.view(profile))
+            .ok()
+    });
+    match cached {
+        Some(view) => {
             for model in view.models {
                 add(model.info.id, model.info.origin);
             }
         }
-        Err(_) => {
+        None => {
             for id in aw::catalog::configured_ids(profile) {
                 add(id, ModelOrigin::Configured);
             }
@@ -63,7 +66,7 @@ fn model_completions_filter_invalid_gemini_paths_on_cache_error() {
     profile.models = vec!["models/gemini-other".into(), "models/bad/path".into()];
 
     // An empty connection forces the fallback before Cache::view.
-    let rows = models("", &profile);
+    let rows = models(Some(""), &profile);
     let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(names, ["gemini-current", "models/gemini-other"]);
 }
@@ -109,7 +112,7 @@ impl Host {
         let mut choices = Choices::default();
         let name = self.settings.profile_name.clone();
         let profile = self.settings.profile.clone();
-        choices.add("model", move || models(&name, &profile));
+        choices.add("model", move || models(Some(&name), &profile));
         let current = self.settings.profile_name.clone();
         let saved = self
             .file_config

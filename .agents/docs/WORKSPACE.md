@@ -6,8 +6,10 @@
   the conversation and each child terminal owns its own grid. See
   [terminal modes and exit behavior](CLI.md#native-terminal-modes).
 - Bare `aw w` / `aw workspace` focuses **Files → All files** in the launch
-  directory. No setup or saved conversation is required. Explicit prompts,
-  resume targets, named Workspaces and layout files keep their launch behavior.
+  directory. File previews need neither a model nor a working provider key.
+  Browsing and an empty Resume picker leave missing SQLite history absent.
+  Explicit prompts, resume targets, named Workspaces and layout files keep
+  their launch behavior.
 - **Enter** opens a folder or previews a file or Git change. A wide sidebar
   keeps focus. A folded sidebar shows the preview; a delayed Git result only
   takes focus if its row is still selected. **Esc** from an unpinned, unzoomed
@@ -16,9 +18,12 @@
   or changing the Agent's root.
 - Before the first turn, press `s` or click **Start here** in Files or Git
   Changes to focus the unsent draft in the local launch folder. The folder
-  must match the Agent’s current execution binding. Other checkouts, remote
-  roots and historical comparisons remain browse-only. No attachment or
-  Session is created by this action.
+  must match the Agent’s current execution binding. **Start here** checks
+  the physical folder and, for Git, the checkout. A fresh local Agent
+  rechecks the folder before startup. If it was replaced at the same path,
+  reopen the Workspace. Other checkouts, remote roots and historical
+  comparisons remain browse-only. This action creates no attachment or
+  Session.
 - `Alt+W` focuses the main view. Choose **Conversation** to draft. Without a
   model, Send opens Connections and keeps the text unsent. After connecting,
   review the draft and send again.

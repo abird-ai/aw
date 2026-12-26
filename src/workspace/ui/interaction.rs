@@ -601,25 +601,7 @@ impl Ui {
                     self.apply(Action::Focus(pane));
                 }
             }
-            Control::StartHere(pane) => {
-                if !self.can_start_here(pane) {
-                    self.notice =
-                        "Browse only · start a draft in the Agent’s local launch folder".into();
-                    return;
-                }
-                self.chrome.leave_dashboard(self.group());
-                self.open(Target::Conversation);
-                if self
-                    .layout
-                    .active(self.layout.focused)
-                    .is_some_and(|tab| matches!(tab.target, Target::Conversation))
-                {
-                    self.notice = format!(
-                        "Draft · local · {} · Nothing sent",
-                        aw_editor::display(&self.snapshot.root)
-                    );
-                }
-            }
+            Control::StartHere(pane) => self.start_here(pane),
             Control::Center(page) => self.show_center(page),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Control::MachineLocation => self.show_focused_machine(),

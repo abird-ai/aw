@@ -59,6 +59,13 @@ pub(super) fn run(
         None => files::Scopes::new(host.tools.root.clone())?,
     };
     let root = file_scopes.launch_root().to_owned();
+    if host.workspace_launch.is_none()
+        && !host.has_persistence()
+        && host.tools.execution_site == "local"
+        && host.context.working_directory == root
+    {
+        host.workspace_launch = Some(file_scopes.launch().clone());
+    }
     let git_contexts = host
         .workspace_git_contexts
         .take()

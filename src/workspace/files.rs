@@ -20,13 +20,34 @@ const MAX_SCOPES: usize = 8;
 #[cfg(all(feature = "net", feature = "surfaces"))]
 mod remote;
 
+/// Observed identity only. Comparing it never supplies a read or execution grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Location {
+    pub(crate) path: PathBuf,
+    pub(crate) id: (u64, u64),
+}
+
+impl Location {
+    /// Blocking check for the owner or a background worker.
+    pub(crate) fn is_current(&self) -> bool {
+        root_id(&self.path) == Some(self.id)
+    }
+}
+
+pub(super) fn root_id(path: &Path) -> Option<(u64, u64)> {
+    aw_platform::DirectoryIdentity::open(path)
+        .ok()?
+        .identity()
+        .ok()
+}
+
 /// Opened by an explicit human action, never deserialized from a layout.
 pub struct Grant {
     reader: Reader,
 }
 enum Reader {
     Local {
-        root: PathBuf,
+        location: Location,
         files: WorkspaceFiles,
     },
     #[cfg(all(feature = "net", feature = "surfaces"))]
@@ -36,13 +57,20 @@ impl Grant {
     fn open(path: &Path) -> Result<Self> {
         let root = path.canonicalize()?;
         let files = WorkspaceFiles::open(&root)?;
+        let location = Location {
+            path: root,
+            id: files.root_identity()?,
+        };
         Ok(Self {
-            reader: Reader::Local { root, files },
+            reader: Reader::Local { location, files },
         })
     }
     fn local_root(&self) -> Option<&Path> {
+        self.location().map(|location| location.path.as_path())
+    }
+    fn location(&self) -> Option<&Location> {
         match &self.reader {
-            Reader::Local { root, .. } => Some(root),
+            Reader::Local { location, .. } => Some(location),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Reader::Remote(_) => None,
         }
@@ -117,7 +145,7 @@ impl Access {
             return None;
         }
         match &self.binding.grant.reader {
-            Reader::Local { root, files } => Some((root, files)),
+            Reader::Local { location, files } => Some((&location.path, files)),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Reader::Remote(_) => None,
         }
@@ -157,7 +185,7 @@ impl fmt::Debug for Access {
 /// UI-owned capability registry, retained by Host across presentation switches.
 /// Its paths never enter layouts or grant Agent/provider/execution authority.
 pub struct Scopes {
-    launch_root: PathBuf,
+    launch: Location,
     bindings: BTreeMap<ScopeId, Access>,
     #[cfg(all(feature = "net", feature = "surfaces"))]
     pub(super) failures: BTreeMap<ScopeId, super::remote::ReadFailure>,
@@ -167,7 +195,7 @@ impl Scopes {
     pub fn new(root: PathBuf) -> Result<Self> {
         let grant = Grant::open(&root)?;
         let mut scopes = Self {
-            launch_root: grant.local_root().expect("local launch grant").to_owned(),
+            launch: grant.location().expect("local launch grant").clone(),
             bindings: BTreeMap::new(),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             failures: BTreeMap::new(),
@@ -177,7 +205,10 @@ impl Scopes {
         Ok(scopes)
     }
     pub fn launch_root(&self) -> &Path {
-        &self.launch_root
+        &self.launch.path
+    }
+    pub(super) fn launch(&self) -> &Location {
+        &self.launch
     }
     pub fn access(&self, scope_id: &ScopeId) -> Option<Access> {
         self.bindings
@@ -278,8 +309,7 @@ impl Scopes {
                 "remote Files scopes cannot be rebound; open a new remote Files view",
             ));
         }
-        if *scope_id == ScopeId::launch() && grant.local_root() != Some(self.launch_root.as_path())
-        {
+        if *scope_id == ScopeId::launch() && grant.location() != Some(&self.launch) {
             return Err(Error::Denied(
                 "the launch Files root stays fixed; open another Files container",
             ));
@@ -720,6 +750,12 @@ mod tests {
         let root = roots.root("alpha");
         fs::rename(&root, roots.root("original-alpha")).unwrap();
         fs::rename(roots.root("beta"), &root).unwrap();
+        assert!(!scopes.launch().is_current());
+        let mut scopes = scopes;
+        assert!(scopes
+            .rebind(&ScopeId::launch(), Grant::open(&root).unwrap())
+            .is_err());
+        assert!(access.same_binding(&scopes.access(&ScopeId::launch()).unwrap()));
         let mut browser = Browser::new(Executor::new().unwrap());
         browser
             .request(1, &access, Request::Read("src/lib.rs".into()))

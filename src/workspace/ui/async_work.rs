@@ -689,6 +689,40 @@ impl Ui {
     }
     pub(super) fn apply_background_result(&mut self, result: UiBackgroundResult) {
         match result {
+            UiBackgroundResult::StartHere {
+                pane,
+                generation,
+                files,
+                git,
+                current,
+            } => {
+                if self.layout_generation != generation
+                    || !files.is_valid()
+                    || git.is_some_and(|g| !g.is_valid())
+                    || self.palette.is_some()
+                    || self.settings.is_some()
+                    || self.search.is_some()
+                    || !self.can_start_here(pane)
+                {
+                    return;
+                }
+                if !current {
+                    self.notice = "Browse only · launch folder or checkout changed".into();
+                    return;
+                }
+                self.chrome.leave_dashboard(self.group());
+                self.open(Target::Conversation);
+                if self
+                    .layout
+                    .active(self.layout.focused)
+                    .is_some_and(|tab| matches!(tab.target, Target::Conversation))
+                {
+                    self.notice = format!(
+                        "Draft · local · {} · Nothing sent",
+                        aw_editor::display(&self.snapshot.root)
+                    );
+                }
+            }
             UiBackgroundResult::AgentView(reply) => self.apply_agent_view_reply(reply),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             UiBackgroundResult::RemoteAgentDiscovery(reply) => {

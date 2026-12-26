@@ -27,6 +27,7 @@ impl Ui {
             || s.working_directory != self.file_scopes.launch_root()
             || s.execution_site != "local"
             || s.agent_root.as_deref() != Some(self.file_scopes.launch_root())
+            || s.agent_root_id != Some(self.file_scopes.launch().id)
         {
             return false;
         }
@@ -51,6 +52,43 @@ impl Ui {
                     == s.agent_root.as_deref()
             }
             _ => false,
+        }
+    }
+
+    pub(super) fn start_here(&mut self, pane: Id) {
+        if !self.can_start_here(pane) {
+            self.notice = "Browse only · start a draft in the Agent’s local launch folder".into();
+            return;
+        }
+        let Some(files) = self.file_scopes.access(&ScopeId::launch()) else {
+            return;
+        };
+        let git = self
+            .layout
+            .git_context_for(pane)
+            .and_then(|id| self.git.contexts.access(id));
+        let checkout = git.clone();
+        let launch = self.file_scopes.launch().clone();
+        let generation = self.layout_generation;
+        let out = self.background_tx.clone();
+        let reply = move |current| {
+            let _ = out.blocking_send(UiBackgroundResult::StartHere {
+                pane,
+                generation,
+                files,
+                git,
+                current,
+            });
+        };
+        let failed = reply.clone();
+        if let Err(error) = self.background.try_submit_with_panic(
+            "launch folder",
+            move || {
+                reply(launch.is_current() && checkout.is_none_or(|g| g.validate_binding().is_ok()))
+            },
+            move || failed(false),
+        ) {
+            self.notice = error.to_string();
         }
     }
 
@@ -1726,6 +1764,29 @@ mod tests {
             .iter()
             .any(|entry| entry.path == "old-only.rs"));
         assert_eq!(ui.palette.as_ref().unwrap().text(), "@only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_here_rechecks_the_pinned_folder_before_focusing_a_draft() {
+        let roots = Roots::new();
+        let (mut ui, mut browser) = fixture(&roots);
+        let pane = ui.layout.focused;
+        ui.snapshot.working_directory = roots.a.clone();
+        ui.snapshot.agent_root_id = Some(ui.file_scopes.launch().id);
+        assert!(ui.can_start_here(pane));
+        let draft = (ui.draft.text().to_owned(), ui.draft.cursor());
+        std::fs::rename(&roots.a, roots.base.join("moved")).unwrap();
+        std::fs::rename(&roots.b, &roots.a).unwrap();
+        // No owner refresh between painting Start here and activating it.
+        ui.activate_control(Control::StartHere(pane));
+        pump(&mut ui, &mut browser, |ui| {
+            ui.notice.contains("checkout changed")
+        });
+        assert_eq!(ui.layout.focused, pane);
+        assert_eq!((ui.draft.text().to_owned(), ui.draft.cursor()), draft);
+        ui.snapshot.agent_root_id = super::super::super::files::root_id(&roots.a);
+        assert!(!ui.can_start_here(pane));
     }
 
     #[test]

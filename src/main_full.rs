@@ -2574,6 +2574,23 @@ fn run() -> Result<u8> {
     run_agent(cli.run.into_run())
 }
 
+fn sqlite_history_exists(directory: &Path) -> Result<bool> {
+    Ok(directory.join("sessions.sqlite3").try_exists()?)
+}
+
+fn policy_workspace(
+    store: &SessionStore,
+    actor: &aw::PrincipalId,
+    domain: Option<&str>,
+    workspace: Option<&str>,
+) -> Result<aw_store::WorkspaceInfo> {
+    let Some(workspace) = workspace else {
+        return store.local_workspace(actor, domain);
+    };
+    let domain = domain.map(|id| store.domain(actor, id)).transpose()?;
+    store.workspace(actor, domain.as_ref().map(|d| d.id.as_str()), workspace)
+}
+
 fn run_agent(args: RunArgs) -> Result<u8> {
     run_agent_with_shell_containment(args, aw::context::local_shell_containment_from_env()?)
 }
@@ -2690,6 +2707,11 @@ fn run_agent_with_shell_containment(
         native_source_root::require_native_tools(args.tools, &args.tool_allow)?;
     }
     let wants_workspace = args.open_workspace_ui || args.app_mode == AppModeArg::Workspace;
+    if wants_workspace && args.print {
+        return Err(Error::Config(
+            "--output-print requires the Agent, not an interactive Workspace".into(),
+        ));
+    }
     if wants_workspace && args.tui_mode_override.is_some() {
         return Err(Error::Config(
             "--tui-mode applies only to --ui-mode=agent; Workspace owns its own presentation"
@@ -3183,6 +3205,17 @@ fn run_agent_with_shell_containment(
     #[cfg(feature = "workspace")]
     let mut native_sandbox_definitions = None;
     let mut rpc_definitions = None;
+    // A directory can be inspected before choosing a provider or starting a Session.
+    #[cfg(feature = "workspace")]
+    let browse_workspace = wants_workspace
+        && args.workspace.is_none()
+        && args.domain.is_none()
+        && args.workspace_layout.is_none()
+        && !exact_target
+        && !args.resume
+        && args.prompt.is_empty();
+    #[cfg(not(feature = "workspace"))]
+    let browse_workspace = false;
     let mut store = if !using_jsonl
         && (managing
             || (owner_settings_web && directory.is_some())
@@ -3191,7 +3224,11 @@ fn run_agent_with_shell_containment(
             || args.import.is_some()
             || args.workspace.is_some()
             || args.domain.is_some()
-            || (directory.is_some() && file_config.model_policy.needs_workspace()))
+            || (file_config.model_policy.needs_workspace()
+                && match directory.as_deref() {
+                    Some(path) => !browse_workspace || sqlite_history_exists(path)?,
+                    None => false,
+                }))
     {
         let path = directory
             .as_deref()
@@ -3324,12 +3361,7 @@ fn run_agent_with_shell_containment(
             let workspace = if let Some(info) = &saved {
                 s.workspace(&actor, None, &info.workspace_id)?
             } else {
-                let domain = match args.domain.as_deref() {
-                    Some(id) => Some(s.domain(&actor, id)?.id),
-                    None if args.workspace.is_none() => Some(s.default_domain(&actor)?.id),
-                    None => None,
-                };
-                s.workspace(&actor, domain.as_deref(), args.workspace.as_deref().unwrap_or("local"))?
+                policy_workspace(s, &actor, args.domain.as_deref(), args.workspace.as_deref())?
             };
             file_config.model_scope.organization = Some(workspace.domain_id);
             file_config.model_scope.workspace = Some(workspace.id);
@@ -3396,17 +3428,6 @@ fn run_agent_with_shell_containment(
 
     let mut screen = tui::terminal_session::AppScreen::default();
     let mode = args.tui_mode_override.unwrap_or(file_config.ui.tui_mode);
-    // A directory can be inspected before choosing a provider or starting a Session.
-    #[cfg(feature = "workspace")]
-    let browse_workspace = wants_workspace
-        && args.workspace.is_none()
-        && args.domain.is_none()
-        && args.workspace_layout.is_none()
-        && !exact_target
-        && !args.resume
-        && args.prompt.is_empty();
-    #[cfg(not(feature = "workspace"))]
-    let browse_workspace = false;
     let should_onboard = !browse_workspace
         && profile.model.is_none()
         && (wants_workspace || mode != config::TuiMode::Compat)
@@ -3446,10 +3467,14 @@ fn run_agent_with_shell_containment(
                     // Stable OAuth host identity is created/read under the
                     // shared config mutation lock before authorization begins.
                     let host_id = ensure_chatgpt_host_id(args.config.as_deref(), &mut file_config)?;
-                    if let Some(update) = chatgpt_plan_profile_update(
-                        sessions::open_sqlite_owner(directory.as_deref().ok_or(Error::Denied(
+                    let owner = match &store {
+                        Some(owner) => owner.clone(),
+                        None => sessions::open_sqlite_owner(directory.as_deref().ok_or(Error::Denied(
                             "Sign in with ChatGPT requires durable local state for SecretStore custody",
                         ))?)?,
+                    };
+                    if let Some(update) = chatgpt_plan_profile_update(
+                        owner,
                         &actor,
                         &file_config,
                         host_id,
@@ -3628,7 +3653,8 @@ fn run_agent_with_shell_containment(
     let mut persistent = None;
     #[cfg(feature = "workspace")]
     let mut native_actor = None;
-    if let Some(s) = store.take() {
+    // Browsing keeps an existing owner, not a provider or Session binding.
+    if let Some(s) = store.take_if(|_| !wants_workspace || saved.is_some()) {
         // Never create a durable binding for a browser's placeholder account.
         let defer_web_session = standalone_web
             && settings.profile.model.is_none()
@@ -4306,6 +4332,9 @@ fn run_agent_with_shell_containment(
         args.workspace.clone(),
         args.account.clone(),
     );
+    if let Some(owner) = store {
+        host.sqlite_store = Some(owner);
+    }
     if let (Some(project), Some(name)) = (&host.project, &host.resources.theme) {
         let theme = project.theme(name)?;
         host.ui.theme = theme.base;
@@ -4992,6 +5021,8 @@ struct Host {
     ssh_terminal: Option<std::sync::Arc<workspace::terminals::SshBinding>>,
     #[cfg(feature = "workspace")]
     workspace_file_scopes: Option<workspace::files::Scopes>,
+    #[cfg(feature = "workspace")]
+    workspace_launch: Option<workspace::files::Location>,
     #[cfg(feature = "workspace")]
     workspace_git_contexts: Option<workspace::git::Contexts>,
     #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
@@ -7010,6 +7041,8 @@ impl Host {
             #[cfg(feature = "workspace")]
             workspace_file_scopes: None,
             #[cfg(feature = "workspace")]
+            workspace_launch: None,
+            #[cfg(feature = "workspace")]
             workspace_git_contexts: None,
             #[cfg(all(feature = "workspace", feature = "net", feature = "surfaces"))]
             workspace_remote_router: None,
@@ -7220,6 +7253,22 @@ impl Host {
         })
     }
 
+    fn existing_sqlite_store(&mut self) -> Result<Option<SessionStore>> {
+        if self.persistent.is_none() && self.sqlite_store.is_none() {
+            let Some(path) = self.state_dir.as_deref() else {
+                return Ok(None);
+            };
+            if !sqlite_history_exists(path)? {
+                return Ok(None);
+            }
+        }
+        self.sqlite_store().map(Some)
+    }
+
+    fn saved_session_store(&mut self) -> Result<SessionStore> {
+        self.existing_sqlite_store()?.ok_or(Error::Denied("no saved Sessions"))
+    }
+
     /// One owner-lock lifetime for browsing and later Session activation. A
     /// cached store never changes the configured State or supplies a fallback.
     fn sqlite_store(&mut self) -> Result<SessionStore> {
@@ -7279,6 +7328,46 @@ impl Host {
         mode: AgentHostMode,
         startup: Option<&aw_store::LocalAgentStartup>,
     ) -> Result<()> {
+        // The unsent draft may have crossed Connections or returned to the
+        // Agent presentation. Do not start in a replacement launch folder.
+        #[cfg(feature = "workspace")]
+        if let Some(launch) = &self.workspace_launch {
+            if !self.has_persistence()
+                && self.context.working_directory == launch.path
+                && (!launch.is_current() || self.tools.root.canonicalize()? != launch.path)
+            {
+                return Err(Error::Denied("launch folder changed; reopen the Workspace"));
+            }
+        }
+        // Cold browsing may have no State. A connection change after Resume
+        // can also leave the previous Session's Workspace in the projection.
+        // Resolve the actual creation target before any execution resources.
+        if self.file_config.model_policy.needs_workspace()
+            && self.store_backend == resources_cli::SessionStoreBackendArg::Sqlite
+            && self.state_dir.is_some()
+            && self.persistent.is_none()
+        {
+            let store = self.sqlite_store()?;
+            let actor = sessions::actor(&self.context, web)?;
+            let workspace = policy_workspace(
+                &store,
+                &actor,
+                self.domain_selector.as_deref(),
+                self.workspace_selector.as_deref(),
+            )?;
+            let mut scope = self.file_config.model_scope.clone();
+            scope.organization = Some(workspace.domain_id);
+            scope.workspace = Some(workspace.id);
+            if scope != self.file_config.model_scope {
+                self.settings.profile = self.file_config.model_policy.resolve(
+                    &scope,
+                    &self.settings.profile_name,
+                    self.settings.profile.clone(),
+                    self.settings.profile.session_policy().cloned(),
+                )?;
+                self.file_config.model_scope = scope;
+            }
+        }
         // Prepare a private jobs slot: failed setup cannot replace the old
         // Agent's router, and capturing the root must see its final slot epoch.
         let mut build_tools = self.tools.clone();
@@ -8235,7 +8324,12 @@ impl Host {
     #[cfg(feature = "workspace")]
     fn activate_saved_session(&mut self, p: PersistentSession) -> Result<()> {
         let scope = self.sqlite_model_scope(&p)?;
-        if scope != self.file_config.model_scope || self.settings.profile.session_policy().is_some() {
+        let same_session = self.persistent.as_ref().is_some_and(|old| {
+            old.actor == p.actor && old.handle.session_id() == p.handle.session_id()
+        });
+        if scope != self.file_config.model_scope
+            || (!same_session && self.settings.profile.session_policy().is_some())
+        {
             return self.with_new_model_scope(scope, |host| host.activate_saved_session_bound(p));
         }
         self.activate_saved_session_bound(p)
@@ -8412,7 +8506,7 @@ impl Host {
                 let persistent = if let Some(current) = &self.persistent {
                     current.open_session(id, branch)?
                 } else {
-                    let store = self.sqlite_store()?;
+                    let store = self.saved_session_store()?;
                     PersistentSession::open(
                         store,
                         sessions::actor(&self.context, false)?,
@@ -8480,19 +8574,18 @@ impl Host {
     }
 
     fn choose_resume_session(&mut self, feedback: &mut tui::feedback::Feedback) -> Result<Option<String>> {
-        let mut authority = None;
-        let rows = match self.store_backend {
+        let (rows, authority) = match self.store_backend {
             resources_cli::SessionStoreBackendArg::Sqlite => {
                 let actor = sessions::actor(&self.context, false)?;
-                let store = self.sqlite_store()?;
-                let rows = store.list(&actor)?;
-                authority = Some((store, actor));
-                rows
+                match self.existing_sqlite_store()? {
+                    Some(store) => (store.list(&actor)?, Some((store, actor))),
+                    None => (Vec::new(), None),
+                }
             }
             resources_cli::SessionStoreBackendArg::Jsonl => {
                 #[cfg(feature = "jsonl")]
                 {
-                    self.jsonl_histories()?
+                    (self.jsonl_histories()?, None)
                 }
                 #[cfg(not(feature = "jsonl"))]
                 return Err(Error::Config(
@@ -10403,11 +10496,17 @@ mod phase54_cli_tests {
             assert!(host.account_selector.is_none());
             assert!(host.initial_compaction.is_none());
 
+            host.model_policy_command(Some(r#"{"max_tokens":128}"#), &mut Default::default())?;
+            let policy = host.settings.profile.session_policy().cloned().unwrap();
             host.select_runtime_model("changed")?;
             host.initial_compaction = Some("recent".into());
             host.activate_saved_session(saved)?;
             assert_eq!(host.settings.profile.model.as_deref(), Some("fixture"));
             assert!(host.initial_compaction.is_none());
+            assert_eq!(host.settings.profile.session_policy(), Some(&policy));
+            let next = host.stored()?.new_session("another")?;
+            host.activate_saved_session(next)?;
+            assert!(host.settings.profile.session_policy().is_none());
         }
         Ok(())
     }

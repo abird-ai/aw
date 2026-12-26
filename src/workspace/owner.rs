@@ -75,7 +75,6 @@ pub struct Snapshot {
     /// Lossless current Agent binding for same-root disclosure admission.
     /// `root` above is display text; Files retain their own launch capability.
     pub agent_root: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
     pub(super) agent_root_id: Option<(u64, u64)>,
     /// Configured tool site, not the provider or a human browsing target.
     pub execution_site: String,
@@ -126,6 +125,7 @@ impl Snapshot {
     }
 
     fn new(host: &Host) -> Self {
+        let agent_root = host.tools.root.canonicalize().ok();
         Self {
             generation: 0,
             busy: false,
@@ -137,11 +137,7 @@ impl Snapshot {
             session_title: None,
             title_target: None,
             branch: "main".into(),
-            model_choices: crate::completions::models(
-                &host.settings.profile_name,
-                &host.settings.profile,
-            )
-            .into(),
+            model_choices: workspace_models(host),
             model: host.settings.profile.model.clone(),
             profile: host.settings.profile_name.clone(),
             provider: host.settings.profile.kind.label().into(),
@@ -157,9 +153,8 @@ impl Snapshot {
                     .map_or("unknown".into(), |n| n.to_string())
             ),
             root: host.tools.root.display().to_string(),
-            agent_root: host.tools.root.canonicalize().ok(),
-            #[cfg(target_os = "linux")]
-            agent_root_id: None,
+            agent_root_id: agent_root.as_deref().and_then(super::files::root_id),
+            agent_root,
             execution_site: host.tools.execution_site.clone(),
             working_directory: host.context.working_directory.clone(),
             tools: host.tools.mode.to_string(),
@@ -508,22 +503,22 @@ fn saved_workspace_sessions(
     Ok((sessions, subagents, reader))
 }
 
+fn workspace_models(host: &Host) -> Arc<[crate::tui::completion::Value]> {
+    // Even offline catalog reads may consult a personal credential.
+    let connection = (host.persistent.is_some() || host.agent.is_some())
+        .then_some(host.settings.profile_name.as_str());
+    crate::completions::models(connection, &host.settings.profile).into()
+}
+
 fn workspace_source(
     host: &mut Host,
 ) -> Result<Option<(aw_store::SessionStore, aw_agent_core::PrincipalId)>> {
     if host.store_backend != crate::resources_cli::SessionStoreBackendArg::Sqlite {
         return Ok(None);
     }
-    if host.persistent.is_none() && host.sqlite_store.is_none() {
-        let Some(path) = host.state_dir.as_ref() else {
-            return Ok(None);
-        };
-        // Do not initialize missing State merely to browse a saved view.
-        if !path.join("sessions.sqlite3").try_exists()? {
-            return Ok(None);
-        }
-    }
-    let store = host.sqlite_store()?;
+    let Some(store) = host.existing_sqlite_store()? else {
+        return Ok(None);
+    };
     let actor = match &host.persistent {
         Some(saved) => saved.actor.clone(),
         None => aw::sessions::actor(&host.context, false)?,
@@ -601,18 +596,17 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         _ => None,
     };
     let agent_root = host.tools.root.canonicalize().ok();
-    #[cfg(target_os = "linux")]
-    let agent_root_id = agent_root.as_deref().and_then(observations::root_id);
+    let agent_root_id = agent_root.as_deref().and_then(super::files::root_id);
     let reload_models = with_sessions || {
         let previous = view.data.lock().unwrap_or_else(|e| e.into_inner());
         previous.profile != host.settings.profile_name
             || previous.model != host.settings.profile.model
+            || previous.session.is_some() != current.is_some()
     };
-    let model_choices = reload_models
-        .then(|| crate::completions::models(&host.settings.profile_name, &host.settings.profile));
+    let model_choices = reload_models.then(|| workspace_models(host));
     view.change(|s| {
         if let Some(models) = model_choices {
-            s.model_choices = models.into();
+            s.model_choices = models;
         }
         s.session_title = title_target.as_ref().map(|target| target.title.clone());
         s.title_target = title_target;
@@ -634,10 +628,7 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
             .map_or_else(String::new, |effort| effort.label().into());
         s.root = host.tools.root.display().to_string();
         s.agent_root = agent_root;
-        #[cfg(target_os = "linux")]
-        {
-            s.agent_root_id = agent_root_id;
-        }
+        s.agent_root_id = agent_root_id;
         s.execution_site.clone_from(&host.tools.execution_site);
         s.working_directory = host.context.working_directory.clone();
         s.tools = host.tools.mode.to_string();
@@ -1055,7 +1046,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     .store
                     .set_sessions_archived(&persistent.actor, &sessions, archived)?;
             } else {
-                let store = host.sqlite_store()?;
+                let store = host.saved_session_store()?;
                 let actor = aw::sessions::actor(&host.context, false)?;
                 store.set_sessions_archived(&actor, &sessions, archived)?;
             }
@@ -1078,7 +1069,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             let p = if let Some(current) = &host.persistent {
                 current.open_saved_session(&session, &branch)?
             } else {
-                let store = host.sqlite_store()?;
+                let store = host.saved_session_store()?;
                 aw::sessions::PersistentSession::open_saved(
                     store,
                     aw::sessions::actor(&host.context, false)?,
@@ -2038,6 +2029,88 @@ mod branch_reader_tests {
             assert!(host.agent.is_none() && host.persistent.is_none());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_send_does_not_follow_a_replaced_launch_directory() -> Result<()> {
+        let root = crate::test_support::temp_dir("workspace-replaced-launch");
+        let launch = root.join("launch");
+        std::fs::create_dir(&launch)?;
+        {
+            let mut host = host(&launch, SessionStoreBackendArg::Sqlite);
+            let files = super::super::files::Scopes::new(launch.clone())?;
+            host.workspace_launch = Some(files.launch().clone());
+            let view = projection(&host);
+            std::fs::rename(&launch, root.join("original"))?;
+            std::fs::create_dir(&launch)?;
+            let result = execute(&mut host, &view, Command::Prompt("unsent".into(), None));
+            assert!(matches!(
+                result,
+                Err(Error::Denied("launch folder changed; reopen the Workspace"))
+            ));
+            assert_eq!(view.snapshot().rejected_prompt, "unsent");
+            assert!(host.agent.is_none() && host.persistent.is_none());
+            assert!(!launch.join("state").exists());
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn first_send_checks_workspace_policy_if_state_appeared_while_browsing() -> Result<()> {
+        let root = crate::test_support::temp_dir("workspace-deferred-policy");
+        {
+            let mut host = host(&root, SessionStoreBackendArg::Sqlite);
+            let view = projection(&host);
+            let resume = Command::Resume {
+                session: "missing".into(),
+                branch: "main".into(),
+            };
+            assert!(execute(&mut host, &view, resume).is_err());
+            assert!(!root.join("state").exists());
+
+            let store = host.sqlite_store()?;
+            let actor = aw::sessions::actor(&host.context, false)?;
+            let ws = store.local_workspace(&actor, None)?;
+            host.file_config
+                .model_policy
+                .workspaces
+                .entry(ws.id)
+                .or_default()
+                .all
+                .exclude
+                .push("fixture".into());
+            host.model_policy_command(Some(r#"{"max_tokens":128}"#), &mut Default::default())?;
+            let policy = host.settings.profile.session_policy().cloned().unwrap();
+            let result = execute(&mut host, &view, Command::Prompt("unsent".into(), None));
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Denied("model excluded by active policy"))
+                ),
+                "{result:?}"
+            );
+            assert_eq!(view.snapshot().rejected_prompt, "unsent");
+            assert_eq!(host.settings.profile.session_policy(), Some(&policy));
+            assert!(host.agent.is_none() && host.persistent.is_none());
+            assert!(store.list(&actor)?.is_empty());
+
+            // A fresh connection after Resume creates in the selected Workspace,
+            // never under the policy of the Session just inspected.
+            let other = store.create_workspace(&actor, None, "Other")?;
+            host.file_config.model_scope.workspace = Some(other.id);
+            let mut profile = host.settings.profile.clone();
+            host.file_config.bind_model_policy("llama", &mut profile);
+            host.activate_profile("llama".into(), profile)?;
+            assert!(matches!(
+                host.ensure(false, "fresh"),
+                Err(Error::Denied("model excluded by active policy"))
+            ));
+            assert!(store.list(&actor)?.is_empty());
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
