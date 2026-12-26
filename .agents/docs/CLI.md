@@ -1312,12 +1312,27 @@ saved prompt without applying the default template again. A failed
 `/retry` never turns subsequent typing into a retry. An ordinary
 prompt uses the current template, even if the text is identical.
 
-A `retry_available` hint can require inspection first. Reconcile any
-uncertain effects before retrying. An admitted retry creates a **new
-attempt** from the original head and may incur another charge. Earlier
-unknown usage stays unknown. The bound Actor, account and its owner,
-payer, credential custody, executor and model must still match. A fresh
-grant or credential version is allowed.
+After a process interruption, an Actor Input can remain unsettled
+even when the Run has recovered and offers `retry_available`. This
+blocks new Inputs across the Session. Native SQLite checks it before
+routing, forking a retry or authorizing another attempt. Reopening,
+`/history` and acknowledging journal hazards do not settle that Input.
+
+Use [bound Actor RPC](SDK.md#inspect-a-bound-actor-receipt) on the
+original branch (`aw rpc --agent-stdio --agent-actor-owner`, tools off).
+Query the exact request ID with `actor_query` → `query_input`. For
+direct text, a trusted host can derive it with
+`Service::bound_text_request_id` from the original Session, branch,
+Turn and rendered text. After review, an authorized owner can issue
+`actor_op` → `inspect_input` with that ID and an inspection note.
+This records a disposition, not success or consent to retry. It
+does not call the provider.
+
+Reconcile any uncertain effects before retrying. An admitted retry
+creates a **new attempt** from the original head and may incur another
+charge. Earlier unknown usage stays unknown. The bound Actor, account
+and its owner, payer, credential custody, executor and model must
+still match. A fresh grant or credential version is allowed.
 
 A routed retry also requires the original destination. It uses the
 consumed decision and current Session settings, not a new classification.

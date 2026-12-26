@@ -1455,6 +1455,28 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   Formatting, strict CLI Clippy, durable and routing checks, RPC,
   five codecs, recovery, Chrome and PTY (16/16) passed.
 
+- [x] Interrupted the native SQLite client after a complete loopback
+  POST, before any reply. On `96feecbe` the Run recovered but the
+  Actor Input remained `Dispatching`. Identical input left a second
+  fixed decision or sent a classifier POST before refusal. `/retry`
+  forked and recorded approval without admitting attempt 2. Check
+  Session-wide Input custody before routing, retry fork and approval;
+  retain transactional admission. No automatic disposition.
+  After explicit owner `query_input` → `inspect_input` → `query_input`
+  on the original branch, retyping made a fresh operation; `/retry`
+  made attempt 2 of the original operation from its pinned head.
+  Both used the live 80-token cap (originally 96). The unknown first
+  receipt survived both paths and another cold open.
+  Verified seven synthetic process-loss cases with the full CLI, compat
+  PTY, loopback HTTP and read-only SQLite checks after owner exit.
+  No second POST, new decision, fork or authorization while blocked.
+  Selected `cargo test -p aw-store --features routing` integration
+  37/37 and library 50/50, harness admission 6/6, core routing 4/4,
+  CLI owner/delegation 19/19 and Actor/headless 9/9 passed. Fmt,
+  strict Store/CLI Clippy, Store no-default, CLI durable/routing,
+  five codecs, web recovery, Chrome and PTY 16/16 passed. Existing
+  durable/routing warnings (3/2).
+
 - [x] Recovery offered manual retry and wrote `waiting_user` for a
   disabled or exhausted autonomous policy. Interactive authorization
   accepted a second attempt under a one-attempt limit even though

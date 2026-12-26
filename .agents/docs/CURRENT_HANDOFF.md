@@ -89,6 +89,9 @@
   fork and again before authorization. A failed switch can leave a fork
   without consuming an attempt. Routed retries reuse the consumed
   decision with the live Agent's settings. Prior unknowns stay unknown.
+  After a process loss, the recovered Run can leave its Actor Input
+  unsettled. Check the whole Session before routing or preparing a
+  retry. Explicit Input inspection neither retries nor resolves usage.
   Native `/retry` checks the last visible Turn's Run. Do not fall back
   to a fresh prompt or an older offer after a refusal. Recovery and
   interactive authorization enforce the original attempt budget.

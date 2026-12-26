@@ -110,6 +110,8 @@ Workspace prompts must not fall back from an explicit account. Reject
 same-user Actor identity mismatches before submitting Input.
 Fresh main routes must preserve the working lease and Session controls.
 Check the known target or all classifier candidates before admission.
+A recovered Run is not a settled Actor Input. Refuse native routing
+and retry before side effects if any branch holds an unsettled Input.
 For a bound native SQLite retry hint, check the live identity and any
 consumed route before forking, then reselect after switching branches.
 Use current Session controls. Do not reclassify or replay an unknown attempt.

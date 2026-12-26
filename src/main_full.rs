@@ -7913,11 +7913,13 @@ impl Host {
         route: Option<&str>,
     ) -> Result<aw::ProviderSelection> {
         let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
-        let bound = self
-            .agent_jobs_owner
-            .as_ref()
-            .map(|_| agent.default_selection())
-            .transpose()?;
+        // Both before the fork and on the replacement Agent before approval.
+        let bound = if let Some(owner) = &self.agent_jobs_owner {
+            owner.preflight_bound_input(agent)?;
+            Some(agent.default_selection()?)
+        } else {
+            None
+        };
         let selected = if let Some(route) = route {
             #[cfg(feature = "routing")]
             {
@@ -8041,7 +8043,7 @@ impl Host {
                     &*agent,
                     &persistent,
                     routing_runtime::RoutingEnvironment {
-                        bound_actor: self.agent_jobs_owner.is_some(),
+                        bound_actor: self.agent_jobs_owner.as_ref(),
                         file_config: &self.file_config,
                         idle_timeout: self.settings.idle_timeout,
                         request_timeout: self.settings.request_timeout,

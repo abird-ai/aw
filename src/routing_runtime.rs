@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, future::Future};
 
 #[derive(Clone, Copy)]
 pub(crate) struct RoutingEnvironment<'a> {
-    pub bound_actor: bool,
+    pub bound_actor: Option<&'a aw::actor_owner::Service>,
     pub file_config: &'a config::FileConfig,
     pub idle_timeout: std::time::Duration,
     pub request_timeout: std::time::Duration,
@@ -212,6 +212,9 @@ where
     else {
         return Ok(None);
     };
+    if let Some(owner) = environment.bound_actor {
+        owner.preflight_bound_input(agent)?;
+    }
     // Reject missing native custody or incompatible original operation constraints
     // before routing can construct a provider or pay for a classifier decision.
     let default = agent.default_selection()?;
@@ -231,7 +234,7 @@ where
     )?;
     let select_working = |id: &str| -> Result<ProviderSelection> {
         let target = target(strategy, id).map_err(|error| Error::Config(error.to_string()))?;
-        let selected = if environment.bound_actor {
+        let selected = if environment.bound_actor.is_some() {
             check_bound_target(persistent, &default, target)?;
             // Re-registering even the same ID would replace the live grant
             // and drop Session settings from the installed provider.
@@ -287,7 +290,7 @@ where
     };
     // A classifier can choose any candidate. Never prune the immutable
     // evidence or pay for a decision the bound Actor cannot consume.
-    if environment.bound_actor {
+    if environment.bound_actor.is_some() {
         for candidate in &strategy.candidates {
             check_bound_target(persistent, &default, candidate)?;
         }
@@ -296,7 +299,7 @@ where
     let classifier = strategy.classifier.as_ref().ok_or(Error::Storage(
         "classified routing strategy lost its classifier",
     ))?;
-    let classifier_selection = if environment.bound_actor
+    let classifier_selection = if environment.bound_actor.is_some()
         && classifier.account_id == default.identity().account_id
         && agent.harness_execution_pin().is_none()
     {

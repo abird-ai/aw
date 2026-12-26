@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 pub(super) const ACTION: &str = "actor.input";
 pub(super) const OUTPUT_SCHEMA_ACTION: &str = "actor.input.output_schema";
+const UNSETTLED_INPUT: Error = Error::Conflict("an unsettled Actor Input blocks automatic replay");
 const MAX_ADMISSIONS_PER_SESSION: i64 = 4096;
 const MAX_EVENTS: usize = 32_768;
 pub(super) const AUDIT: crate::ActorAudit = crate::ActorAudit {
@@ -671,6 +672,23 @@ fn append(c: &rusqlite::Connection, actor: &PrincipalId, fact: &ActorInputFact) 
     )
 }
 impl SessionStore {
+    /// Check Session-wide custody before preparing a new Input. This read
+    /// does not reserve the next Turn or replace transactional admission.
+    pub fn require_settled_actor_inputs(
+        &self,
+        owner: &PrincipalId,
+        session: &str,
+        expected_epoch: u64,
+    ) -> Result<()> {
+        self.read_agent_snapshot(|tx| {
+            require_owner_epoch_in(tx, owner, session, expected_epoch)?;
+            if one_unsettled_in(tx, session, None)?.is_some() {
+                return Err(UNSETTLED_INPUT);
+            }
+            Ok(())
+        })
+    }
+
     /// Check current admission before consuming the live Runtime message. This
     /// read neither reserves dispatch nor replaces its transactional checks.
     pub fn preflight_actor_input_claim(
@@ -962,9 +980,7 @@ impl SessionStore {
             latest.insert(&event.admission.request_id, event.state);
         }
         if latest.values().any(|state| state.needs_inspection()) {
-            return Err(Error::Conflict(
-                "an unsettled Actor Input blocks automatic replay",
-            ));
+            return Err(UNSETTLED_INPUT);
         }
         if admission.message_id <= notices.last_message_id {
             return Err(Error::Denied(

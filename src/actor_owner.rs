@@ -2208,6 +2208,14 @@ impl Service {
         self.controller.validate_agent_binding(agent)
     }
 
+    /// Refuse preparatory work for a new Input while any branch still
+    /// holds an unsettled one. Submission rechecks in the writer transaction.
+    pub fn preflight_bound_input(&self, agent: &Agent) -> Result<()> {
+        self.verify_rpc_agent(agent)?;
+        self.store
+            .require_settled_actor_inputs(&self.owner, &self.session, self.epoch.get())
+    }
+
     /// Stable identity of the same-user direct Input, including the exact Turn.
     pub fn bound_text_request_id(session: &str, branch: &str, turn: u64, text: &str) -> String {
         let mut hash = Sha256::new();

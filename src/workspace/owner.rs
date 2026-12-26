@@ -1401,7 +1401,7 @@ mod branch_reader_tests {
             .insert("llama".into(), profile.clone());
         host.file_config
             .profiles
-            .insert("alternate".into(), profile);
+            .insert("alternate".into(), profile.clone());
         host.routing_enabled = true;
         let saved = host.persistent.clone().unwrap();
         let owner = host.agent_jobs_owner.clone().unwrap();
@@ -1492,6 +1492,18 @@ mod branch_reader_tests {
         ));
         assert!(host.last_route_operation.is_none());
         original.revalidate()?;
+
+        // Even a valid fixed route cannot be consumed with an outstanding Input.
+        host.file_config.profiles.insert("llama".into(), profile);
+        strategy.candidates[0].destination_fingerprint = destination;
+        owner.submit_bound_text(host.agent.as_ref().unwrap(), "waiting")?;
+        assert!(matches!(
+            send(&mut host, &strategy),
+            Err(Error::Conflict(
+                "an unsettled Actor Input blocks automatic replay"
+            ))
+        ));
+        assert!(host.last_route_operation.is_none());
         std::fs::remove_dir(root)?;
         Ok(())
     }
@@ -1610,6 +1622,26 @@ mod branch_reader_tests {
         assert_eq!((retry.prompt.as_str(), retry.attempts), ("draft", 1));
         assert_ne!(retry.id, earlier.id);
         assert_eq!(saved.branches()?.len(), 2);
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unsettled_input_blocks_retry_before_the_fork() -> Result<()> {
+        let root = crate::test_support::temp_dir("bound-retry-input");
+        let (mut host, _) = prompt_host(&root, true)?;
+        lose_response(&mut host, "draft".into(), PromptSource::Input)?;
+        let owner = host.agent_jobs_owner.clone().unwrap();
+        let pending = owner.submit_bound_text(host.agent.as_ref().unwrap(), "waiting")?;
+
+        assert!(matches!(
+            host.prepare_durable_retry(),
+            Err(Error::Conflict(
+                "an unsettled Actor Input blocks automatic replay"
+            ))
+        ));
+        assert_eq!(host.stored()?.branches()?.len(), 1);
+        assert_eq!(owner.fact(&pending.admission.request_id)?, pending);
         std::fs::remove_dir(root)?;
         Ok(())
     }
