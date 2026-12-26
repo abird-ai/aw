@@ -2508,6 +2508,106 @@ async fn gemini_snapshot_budget_applies_to_png_input() -> aw::Result<()> {
 
 #[cfg(feature = "prompt-image")]
 #[tokio::test]
+async fn openai_media_stays_on_the_current_user_despite_identical_history() -> aw::Result<()> {
+    use aw_agent_core::{PromptMedia, PromptPart, TurnOptions};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+
+    let options = TurnOptions {
+        parts: vec![
+            PromptPart::Media(PromptMedia::from_bytes(STANDARD.decode(PNG).unwrap()).unwrap()),
+            PromptPart::Text("describe".into()),
+        ],
+        ..Default::default()
+    };
+    let prompt = TurnOptions::project_input_parts(&options.parts);
+    assert_eq!(prompt, "[attachment image/png]\ndescribe");
+    let plain = json!({"role":"user","content":prompt});
+    let url = format!("data:image/png;base64,{PNG}");
+
+    let chat = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"call","type":"function","function":{"name":"echo","arguments":"{}"}
+    }]},"finish_reason":"tool_calls"}]});
+    let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"echo",
+        "arguments":"{}","status":"completed"});
+    let stream = |body| (200, "text/event-stream", body);
+    for (kind, replies, key, current, result) in [
+        (
+            config::ProviderKind::Openai,
+            vec![
+                stream(sse("prior")),
+                stream(format!("data: {chat}\n\ndata: [DONE]\n\n").into_bytes()),
+                stream(sse("seen")),
+                stream(sse("next")),
+            ],
+            "messages",
+            json!({"role":"user","content":[
+                {"type":"image_url","image_url":{"url":url,"detail":"auto"}},
+                {"type":"text","text":"describe"},
+            ]}),
+            json!({"role":"tool","tool_call_id":"call","content":"from-tool"}),
+        ),
+        (
+            config::ProviderKind::OpenaiResponses,
+            vec![
+                compaction::answer("prior"),
+                compaction::events("", vec![call]),
+                compaction::answer("seen"),
+                compaction::answer("next"),
+            ],
+            "input",
+            json!({"role":"user","content":[
+                {"type":"input_image","image_url":url,"detail":"auto"},
+                {"type":"input_text","text":"describe"},
+            ]}),
+            json!({"type":"function_call_output","call_id":"call","output":"from-tool"}),
+        ),
+    ] {
+        let (base, requests) = script(replies).await;
+        let (mut agent, rx) = metered_echo_agent(kind, base)?;
+        let prior = agent.prompt(&prompt, pending(), |_| Ok(())).await?;
+        assert_eq!(prior.outcome, Outcome::Completed, "{:?}", prior.error);
+        let turn = agent
+            .prompt_with_options("", &options, pending(), |_| Ok(()))
+            .await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(turn.answer, "seen");
+        assert_eq!(turn.tool_records.len(), 1);
+        assert_eq!(turn.prompt, prompt);
+        assert!(!serde_json::to_string(&turn).unwrap().contains(PNG));
+        assert_eq!(
+            agent.prompt(&prompt, pending(), |_| Ok(())).await?.answer,
+            "next"
+        );
+
+        let images: Vec<_> = rx
+            .try_iter()
+            .map(|r| r.observation.usage.input_images)
+            .collect();
+        assert_eq!(images, [Some(0), Some(1), Some(1), Some(0)], "{kind:?}");
+        for (round, request) in requests.into_iter().enumerate() {
+            let (_, body) = request.await.unwrap();
+            let messages = body[key].as_array().unwrap();
+            let users: Vec<_> = messages.iter().filter(|m| m["role"] == "user").collect();
+            match round {
+                0 => assert_eq!(users, [&plain]),
+                1 | 2 => assert_eq!(users, [&plain, &current], "{kind:?} round {round}"),
+                _ => assert_eq!(users, [&plain, &plain, &plain]),
+            }
+            assert_eq!(
+                body.to_string().matches(PNG).count(),
+                usize::from(matches!(round, 1 | 2))
+            );
+            if round == 2 {
+                assert_eq!(messages.last(), Some(&result));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "prompt-image")]
+#[tokio::test]
 async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
     use aw::metering::Meter;
     use aw_agent_core::{

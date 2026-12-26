@@ -406,6 +406,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] Chat and Responses: three SDK Turns had the same public text,
+  `[attachment image/png]\ndescribe`. Only the middle Turn supplied
+  bytes. Both its initial POST and the Echo follow-up attached one
+  PNG to that user message, never to the identical earlier one.
+  The next Turn sent all three as text. Meter counts: 0, 1, 1, 0.
+  Four independent memory-only CLI comparisons kept two PNGs in
+  either order across a fixture read. No adapter change.
+  `cargo test -p aw-cli --test http_providers` 58/58; with
+  `--no-default-features` 47/47, adding `--features prompt-image`
+  50/50 or `--features prompt-media` 51/51. Provider media 162/162,
+  fmt, strict HTTP Clippy, full build, five CLI codecs and cold
+  attachment recovery passed. Two existing non-durable warnings.
+
 - [x] Messages and Gemini SDK: PNG, text, then a different PNG.
   Check the exact original user blocks, one copy of each image and
   two metered images on both requests. Swapping the PNGs preserves

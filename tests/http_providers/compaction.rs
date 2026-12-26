@@ -186,7 +186,7 @@ fn compact_item() -> Value {
 fn message(text: &str) -> Value {
     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]})
 }
-fn events(text: &str, items: Vec<Value>) -> Reply {
+pub(super) fn events(text: &str, items: Vec<Value>) -> Reply {
     let mut data = String::new();
     if !text.is_empty() {
         data.push_str(&format!(
