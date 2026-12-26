@@ -92,6 +92,9 @@
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or
   OpenRouter budget inactive. A lower output default is not a ceiling.
+- **Tool identity.** Check the sole Chat or Gemini candidate's index
+  on every frame. Only function calls are supported on Chat and native
+  Ollama. A malformed Gemini role or call ID is not an omission.
 - **Stream completion.** Native Ollama waits for the complete HTTP body
   after `done:true`. Extra records or body loss block tool execution.
   Chat and Ollama distinguish omitted or null reasons from malformed

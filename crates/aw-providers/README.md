@@ -516,6 +516,12 @@ releases it; no carryover to another method or Session.
   function in the final output does not resolve a conflict. To confirm
   calls, track up to `MAX_MESSAGES` distinct non-function indices.
   Indices may be sparse; unindexed text does not claim a slot.
+- Chat and Gemini accept a single candidate. A supplied index must
+  be the integer zero, including on later fragments. Chat and native
+  Ollama accept only `function` tool calls. Missing or null candidate
+  indices and call types are allowed. A Chat tool fragment still needs
+  its own numeric call index. Gemini's supplied content role must be
+  `model`. An invalid call ID cannot trigger legacy ID generation.
 - Native Ollama requires one `done:true` record and a complete HTTP
   body before releasing tool calls. Blank lines and a missing final
   newline are fine. Later records, transport loss or an idle timeout

@@ -49,6 +49,23 @@ fn update_totals(totals: &mut Usage, input: &Value, output: &Value) {
     totals.output_tokens = output.as_u64().or(totals.output_tokens);
 }
 
+// Chat and Gemini can omit the sole candidate's index, never select another.
+pub(super) fn single_choice(choices: &[Value]) -> Option<&Value> {
+    let [choice] = choices else {
+        return None;
+    };
+    let index = &choice["index"];
+    (index.is_null() || index.as_u64() == Some(0)).then_some(choice)
+}
+
+fn check_function_kind(call: &Value) -> Result<()> {
+    let kind = &call["type"];
+    if !kind.is_null() && kind != "function" {
+        return Err(Error::Protocol("unknown tool-call type"));
+    }
+    Ok(())
+}
+
 // Only missing or null reasons can use an adapter's implicit stop.
 fn reported_reason(value: &Value) -> Option<&str> {
     match value {
@@ -165,20 +182,14 @@ impl OpenAiDecoder {
             .get("choices")
             .and_then(Value::as_array)
             .ok_or(Error::Protocol("missing choices"))?;
-        let Some(choice) = choices.first() else {
+        if choices.is_empty() {
             return Ok(Decoded::default());
-        };
+        }
         if !self.meta.finish_reason.is_empty() {
             return Err(Error::Protocol("choice after Chat finish reason"));
         }
-        if choices.len() != 1
-            || choice
-                .get("index")
-                .and_then(Value::as_u64)
-                .is_some_and(|i| i != 0)
-        {
-            return Err(Error::Protocol("multiple choices unsupported"));
-        }
+        let choice =
+            single_choice(choices).ok_or(Error::Protocol("multiple choices unsupported"))?;
         let d = choice
             .get("delta")
             .ok_or(Error::Protocol("missing delta"))?;
@@ -223,13 +234,7 @@ impl OpenAiDecoder {
                 if index >= MAX_TOOL_CALLS_PER_ROUND as u64 {
                     return Err(Error::Limit("too many tool calls"));
                 }
-                if call
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t != "function")
-                {
-                    return Err(Error::Protocol("unknown tool-call type"));
-                }
+                check_function_kind(call)?;
                 let f = self.calls.entry(index).or_default();
                 append(&mut f.id, call.get("id"), 128)?;
                 if let Some(fun) = call.get("function") {
@@ -756,6 +761,7 @@ impl OllamaDecoder {
             // Native Ollama emits complete argument objects, not the OpenAI
             // string fragments. Do not guess/merge two incompatible protocols.
             for item in array {
+                check_function_kind(item)?;
                 let f = item
                     .get("function")
                     .ok_or(Error::Protocol("tool function missing"))?;
@@ -1175,6 +1181,23 @@ mod tool_tests {
         d.event("[DONE]").unwrap();
         assert!(d.finish().is_err());
     }
+    #[test]
+    fn native_tool_kind_must_not_contradict_its_function() {
+        let decode = |kind: Value| -> Result<usize> {
+            let mut decoder = OllamaDecoder::with_tools(true);
+            let item = json!({"type":kind,"function":{"name":"read","arguments":{}}});
+            decoder.line(&json!({"message":{"tool_calls":[item]},"done":true}).to_string())?;
+            Ok(decoder.finish()?.tool_calls.len())
+        };
+        assert_eq!(decode(Value::Null).unwrap(), 1);
+        assert_eq!(decode(json!("function")).unwrap(), 1);
+        let results = [decode(json!("custom")), decode(json!(false))];
+        assert!(
+            results.iter().all(|r| matches!(r, Err(Error::Protocol(_)))),
+            "{results:?}"
+        );
+    }
+
     #[test]
     fn native_argument_strings_not_guessed_as_json() {
         let mut d = OllamaDecoder::with_tools(true);

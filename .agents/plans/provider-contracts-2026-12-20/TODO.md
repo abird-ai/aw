@@ -166,6 +166,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Stream completion
 
+- [x] Isolated `aw --state-memory-only --output-print --output-format
+  jsonl --tools-mode read-only --tools-allow read` on `bd20f4bf`:
+  six malformed proposals returned a synthetic file marker in a
+  second POST. Cases: Chat and Gemini index `"1"`, Chat call type
+  `false`, Ollama `"custom"` with a function, Gemini role `false`
+  and numeric function ID. Each now fails in one attempt and one POST.
+  Three omission controls kept their valid two-request tool rounds.
+  Fragmented Chat with null or valid fields still executes Echo.
+  Malformed fields give one unconfirmed attempt, the earlier usage,
+  no tool record or follow-up. Legacy Gemini pairing still works.
+  `cargo test -p aw-providers --features prompt-media --lib` 156/156;
+  `cargo test -p aw-cli --test http_providers` 48/48, stateless
+  40/40. Tool loop 16/16, provider retry 6/6, fmt, scoped strict
+  Clippy, feature checks, full CLI, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] On `c750e169`, Ollama released Echo and made a second POST in
   two cases: a contradictory second terminal record and a lone
   `done_reason:false`. Chat and Ollama mapped that value to `stop`.

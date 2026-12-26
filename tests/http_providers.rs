@@ -2573,12 +2573,86 @@ async fn ollama_snapshot_checks_the_wire_switch_not_the_effort_preference() -> a
     Ok(())
 }
 
-#[tokio::test]
-async fn ollama_requires_consistent_completion_before_releasing_calls() -> aw::Result<()> {
+async fn check_echo_release(
+    kind: config::ProviderKind,
+    replies: Vec<(u16, &str, Vec<u8>)>,
+    accept: bool,
+) -> aw::Result<()> {
     use aw::metering::{Meter, Outcome as Dispatch};
     use aw_agent_core::{Agent, AgentOptions, PrincipalId, ToolEffect, ToolPolicy};
-    use serde_json::json;
     use std::sync::Arc;
+
+    let (base, mut requests) = script(replies).await;
+    let profile = config::Profile::for_endpoint(kind, base);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?
+        .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let mut policy = ToolPolicy::default();
+    policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture"))
+        .tool_policy(policy)
+        .tool(compaction::Echo)
+        .build()?;
+    let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+    let (_, body) = requests[0].try_recv().unwrap();
+    assert_eq!(body["tools"][0]["function"]["name"], "echo");
+    let report = rx.try_recv().unwrap();
+    assert_eq!(report.observation.usage.totals.output_tokens, Some(2));
+    if accept {
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(turn.tool_records.len(), 1);
+        assert_eq!(turn.invocations.len(), 2);
+        assert_eq!(report.outcome, Dispatch::Terminal);
+        let (_, body) = requests[1].try_recv().unwrap();
+        let result = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["content"], "from-tool");
+        assert_eq!(rx.try_recv().unwrap().outcome, Dispatch::Terminal);
+    } else {
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert!(turn.tool_records.is_empty());
+        assert_eq!(turn.invocations.len(), 1);
+        assert_eq!(report.outcome, Dispatch::Unconfirmed);
+        assert_eq!(turn.answer, "ok");
+        assert!(requests[1].try_recv().is_err());
+    }
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_checks_choice_and_kind_across_tool_fragments() -> aw::Result<()> {
+    use serde_json::json;
+
+    let first = json!({"choices":[{"index":0,"delta":{"content":"ok","tool_calls":[{
+        "index":0,"id":"a","type":"function","function":{"name":"echo","arguments":"{"}
+    }]}}],"usage":{"completion_tokens":2}});
+    for (index, kind, accept) in [
+        (json!(0), json!("function"), true),
+        (Value::Null, Value::Null, true),
+        (json!("1"), Value::Null, false),
+        (Value::Null, json!(false), false),
+    ] {
+        let last = json!({"choices":[{"index":index,"delta":{"tool_calls":[{
+            "index":0,"type":kind,"function":{"arguments":"}"}
+        }]},"finish_reason":"tool_calls"}]});
+        let stream = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+        check_echo_release(
+            config::ProviderKind::Openai,
+            vec![
+                (200, "text/event-stream", stream.into_bytes()),
+                (200, "text/event-stream", sse("after")),
+            ],
+            accept,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ollama_requires_consistent_completion_before_releasing_calls() -> aw::Result<()> {
+    use serde_json::json;
 
     let call = |reason: Value| {
         json!({"message":{"content":"ok","tool_calls":[{"function":{
@@ -2595,48 +2669,15 @@ async fn ollama_requires_consistent_completion_before_releasing_calls() -> aw::R
         (json!("stop"), conflict.to_string(), false),
         (json!("stop"), format!("{conflict}\n"), false),
     ] {
-        let (base, requests) = script(vec![
-            reply(format!("{}\r\n{tail}", call(reason))),
-            reply(followup.to_string()),
-        ])
-        .await;
-        let profile = config::Profile::for_endpoint(config::ProviderKind::Ollama, base);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let http = HttpProvider::new(profile, Duration::from_secs(3))?
-            .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
-        let mut policy = ToolPolicy::default();
-        policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-        let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture"))
-            .tool_policy(policy)
-            .tool(compaction::Echo)
-            .build()?;
-        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
-        let (_, body) = requests.into_iter().next().unwrap().await.unwrap();
-        assert_eq!(body["tools"][0]["function"]["name"], "echo");
-        let report = rx.try_recv().unwrap();
-        assert_eq!(report.observation.usage.totals.output_tokens, Some(2));
-        let observed = (
-            turn.outcome,
-            turn.tool_records.len(),
-            turn.invocations.len(),
-            report.outcome,
-        );
-        if accept {
-            assert_eq!(
-                observed,
-                (Outcome::Completed, 1, 2, Dispatch::Terminal),
-                "{:?}",
-                turn.error
-            );
-        } else {
-            assert_eq!(
-                observed,
-                (Outcome::Failed, 0, 1, Dispatch::Unconfirmed),
-                "{tail:?}"
-            );
-            assert_eq!(turn.answer, "ok");
-            assert!(rx.try_recv().is_err());
-        }
+        check_echo_release(
+            config::ProviderKind::Ollama,
+            vec![
+                reply(format!("{}\r\n{tail}", call(reason))),
+                reply(followup.to_string()),
+            ],
+            accept,
+        )
+        .await?;
     }
     Ok(())
 }

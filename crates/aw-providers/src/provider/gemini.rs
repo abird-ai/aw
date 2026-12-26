@@ -1,7 +1,7 @@
 //! Native Gemini GenerateContent (stateless, streamed SSE) adapter.
 //! Provider-private per-part thought signatures are preserved in memory only,
 //! scoped to the chosen provider/model/endpoint; they are not journaled.
-use super::decode::Decoded;
+use super::decode::{single_choice, Decoded};
 use crate::{config::Profile, Error, Message, Result};
 use aw_agent_core::{
     completion::CompletionMeta, tool::MAX_TOOL_CALLS_PER_ROUND, ModelReply, Role, ToolCall,
@@ -138,12 +138,13 @@ fn validate_part(part: &Value) -> Result<()> {
         (None, Some(call)) => {
             let name = read_str(call, "name")?;
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            let id = if call["id"].is_null() {
+                "missing_legacy_id"
+            } else {
+                read_str(call, "id")?
+            };
             let placeholder = ToolCall {
-                id: call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("missing_legacy_id")
-                    .to_owned(),
+                id: id.to_owned(),
                 name: name.to_owned(),
                 arguments: args,
             };
@@ -418,23 +419,17 @@ impl Decoder {
         if candidates.is_empty() && chunk.get("usageMetadata").is_some() {
             return Ok(Decoded::default());
         }
-        if candidates.len() != 1 || candidates[0]["index"].as_u64().is_some_and(|i| i != 0) {
-            return Err(Error::Protocol(
-                "Gemini requires exactly one response candidate",
-            ));
-        }
+        let candidate = single_choice(candidates).ok_or(Error::Protocol(
+            "Gemini requires exactly one response candidate",
+        ))?;
         if self.seen_finish {
             return Err(Error::Protocol(
                 "Gemini returned candidate after finishReason",
             ));
         }
         self.candidate_seen = true;
-        let candidate = &candidates[0];
-        if candidate["content"]
-            .get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|role| role != "model")
-        {
+        let role = &candidate["content"]["role"];
+        if !role.is_null() && role != "model" {
             return Err(Error::Protocol("Gemini response content has invalid role"));
         }
         let mut text = String::new();
@@ -870,6 +865,28 @@ mod tests {
             .get("id")
             .is_none());
     }
+    #[test]
+    fn malformed_candidate_fields_do_not_turn_into_legacy_calls() {
+        let decode = |index: Value, role: Value, id: Value| -> Result<usize> {
+            let mut decoder = Decoder::new(true, "gemini-2.5-flash", &profile());
+            let mut part = call(None, "a", None);
+            part["functionCall"]["id"] = id;
+            decoder.event(&payload(json!({"candidates":[{"index":index,
+                "content":{"role":role,"parts":[part]},"finishReason":"STOP"}]})))?;
+            Ok(decoder.finish()?.tool_calls.len())
+        };
+        assert_eq!(decode(Value::Null, Value::Null, Value::Null).unwrap(), 1);
+        let results = [
+            decode(json!("1"), json!("model"), json!("fc")),
+            decode(json!(0), json!(false), json!("fc")),
+            decode(json!(0), json!("model"), json!(42)),
+        ];
+        assert!(
+            results.iter().all(|r| matches!(r, Err(Error::Protocol(_)))),
+            "{results:?}"
+        );
+    }
+
     #[test]
     fn incomplete_or_unsigned_or_ungranted_tool_streams_fail_closed() {
         let p = profile();
