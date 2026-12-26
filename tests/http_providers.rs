@@ -669,10 +669,20 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     use aw_agent_core::{Agent, AgentOptions, OutputSchema, TurnOptions};
     use std::sync::Arc;
 
-    let (base, mut requests) = script(vec![compaction::answer(r#"{"value":1}"#)]).await;
+    let (base, requests) = script(vec![
+        compaction::answer(r#"{"value":1}"#),
+        compaction::answer(r#"{"value":2}"#),
+        compaction::answer("next"),
+    ])
+    .await;
+    let mut requests = requests.into_iter();
     let mut profile = config::Profile::for_endpoint(config::ProviderKind::OpenaiResponses, base);
     profile.dialect = Some(config::Dialect::Openrouter);
     profile.max_tokens = Some(128);
+    let responses = |verbosity| config::GenerationOptions::Responses { verbosity };
+    profile.options = Some(responses(config::Verbosity::Medium));
+    let high = responses(config::Verbosity::High);
+    profile.model_options.insert("writer".into(), high);
     profile.policy.defaults.overrides.insert(
         config::ModelField::Options,
         [config::OverrideScope::Request].into(),
@@ -706,34 +716,88 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
         cache.admit_request(&profile, "writer", request)
     };
     // Check inherited controls as well as explicit overrides, including zero.
-    assert!(select(&[], config::RequestOptions::default()).is_err());
+    assert!(matches!(
+        select(&["verbosity"], config::RequestOptions::default()),
+        Err(aw::Error::Unavailable("selected model rejects max_tokens"))
+    ));
     let request = config::RequestOptions {
         temperature: Some(0.0),
         reasoning_effort: Some(config::ReasoningEffort::Instant),
-        options: Some(config::GenerationOptions::Responses {
-            verbosity: config::Verbosity::Low,
-        }),
+        options: Some(responses(config::Verbosity::Low)),
         ..Default::default()
     };
-    assert!(select(&["max_tokens", "verbosity"], request.clone()).is_err());
-    assert!(select(&["max_tokens", "temperature"], request.clone()).is_err());
+    assert!(matches!(
+        select(&["max_tokens", "verbosity"], request.clone()),
+        Err(aw::Error::Unavailable("selected model rejects temperature"))
+    ));
+    assert!(matches!(
+        select(&["max_tokens", "temperature"], request.clone()),
+        Err(aw::Error::Unavailable("selected model rejects verbosity"))
+    ));
 
     let mut params = vec!["max_tokens", "temperature", "verbosity", "response_format"];
     let explicit = config::RequestOptions {
         schema_protocol: Some(config::Protocol::Responses),
         ..Default::default()
     };
-    assert!(select(&params, explicit.clone()).is_err());
+    assert!(matches!(
+        select(&params, explicit.clone()),
+        Err(aw::Error::Unavailable(
+            "selected model rejects strict schemas"
+        ))
+    ));
     let prior = select(&params, request.clone())?;
     params.push("structured_outputs");
-    let resolved = profile.resolve_request("writer", &request)?;
-    let current = select(&params, request)?;
-    assert_eq!(current.contract().options, resolved.options);
+    let current = select(&params, request.clone())?;
+    assert_eq!(
+        current.contract().options,
+        Some(responses(config::Verbosity::Low))
+    );
     assert_eq!(
         current.contract().option_source,
         config::OptionSource::Request
     );
     let reader = cache.admit_request(&profile, "reader", Default::default())?;
+    assert_eq!(
+        reader.contract().options,
+        Some(responses(config::Verbosity::Medium))
+    );
+    assert_eq!(
+        reader.contract().option_source,
+        config::OptionSource::Connection
+    );
+
+    // The exact writer setting blocks this snapshot until reset. The
+    // reset must leave sampling, effort, output cap and schema intact.
+    let inherited = profile.resolve_request("writer", &explicit)?;
+    assert_eq!(inherited.options, Some(high));
+    assert_eq!(inherited.option_source, config::OptionSource::Model);
+    assert!(matches!(
+        select(
+            &["max_tokens", "temperature", "structured_outputs"],
+            explicit.clone()
+        ),
+        Err(aw::Error::Unavailable("selected model rejects verbosity"))
+    ));
+    let clear = config::RequestOptions {
+        reset: [config::Reset::Options].into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        profile.resolve_request("reader", &clear),
+        Err(aw::Error::Config(_))
+    ));
+    let reset = cache.admit_request(
+        &profile,
+        "writer",
+        config::RequestOptions {
+            temperature: request.temperature,
+            reasoning_effort: request.reasoning_effort,
+            schema_protocol: explicit.schema_protocol,
+            ..clear
+        },
+    )?;
+    assert_eq!(reset.contract().options, None);
     std::fs::remove_dir_all(dir)?;
     let mut options = TurnOptions::default().with_generation(prior);
     profile.validate_model_options("writer", &options)?;
@@ -771,20 +835,32 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
 
     let http = HttpProvider::new(profile, Duration::from_secs(3))?;
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
-    let turn = agent
-        .prompt_with_options("go", &options.with_generation(current), pending(), |_| {
-            Ok(())
-        })
-        .await?;
+    for generation in [current, reset] {
+        options = options.with_generation(generation);
+        let turn = agent
+            .prompt_with_options("go", &options, pending(), |_| Ok(()))
+            .await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    }
+    let (_, low) = requests.next().unwrap().await.unwrap();
+    let (_, reset) = requests.next().unwrap().await.unwrap();
+    for body in [&low, &reset] {
+        assert_eq!(body["model"], "writer");
+        assert_eq!(body["max_output_tokens"], 128);
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["reasoning"], serde_json::json!({"effort":"none"}));
+        assert_eq!(body["text"]["format"]["strict"], true);
+        assert_eq!(&body["text"]["format"]["schema"], schema.schema());
+    }
+    assert_eq!(low["text"]["verbosity"], "low");
+    assert!(reset["text"].get("verbosity").is_none());
+
+    let turn = agent.prompt("next", pending(), |_| Ok(())).await?;
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
-    let (_, body) = requests.pop().unwrap().await.unwrap();
-    assert_eq!(body["max_output_tokens"], 128);
-    assert_eq!(body["temperature"], 0.0);
-    assert_eq!(body["reasoning"], serde_json::json!({"effort":"none"}));
-    assert_eq!(body["text"]["verbosity"], "low");
+    let (_, body) = requests.next().unwrap().await.unwrap();
     assert_eq!(body["model"], "writer");
-    assert_eq!(body["text"]["format"]["strict"], true);
-    assert_eq!(&body["text"]["format"]["schema"], schema.schema());
+    assert_eq!(body["text"]["verbosity"], "high");
+    assert!(body["text"].get("format").is_none());
     Ok(())
 }
 
@@ -1873,6 +1949,98 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
             } else {
                 assert_eq!(estimate.estimated_micro_usd(), Some(11));
             }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ollama_snapshot_checks_the_wire_switch_not_the_effort_preference() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin, ReasoningInfo};
+    use aw::config::{ModelField, OverrideScope, ReasoningEffort, RequestOptions, Reset};
+    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use std::sync::Arc;
+
+    let reply = br#"{"message":{"content":"ok"},"done":true,"done_reason":"stop"}"#;
+    let (base, wires) = script(vec![(200, "application/x-ndjson", reply.to_vec()); 3]).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Ollama, base);
+    let writer = profile.policy.models.entry("writer".into()).or_default();
+    writer.reasoning_effort = Some(ReasoningEffort::High);
+    writer
+        .overrides
+        .insert(ModelField::Reasoning, [OverrideScope::Request].into());
+    writer
+        .overrides
+        .insert(ModelField::Options, Default::default());
+    let reset = RequestOptions {
+        reset: [Reset::Reasoning].into(),
+        ..Default::default()
+    };
+
+    // Synthetic SDK cache evidence, not metadata from Ollama's /api/tags.
+    let dir = test_support::temp_dir("ollama-switch");
+    let cache = Cache::at(&dir);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let mut info = ModelInfo::configured("writer".into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.facets.reasoning = Some(ReasoningInfo {
+        supported_efforts: Some(vec![Some("low".into())]),
+        ..Default::default()
+    });
+    let admit = |request| cache.admit_request(&profile, "writer", request);
+    let mut empty = info.clone();
+    empty.facets.supported_parameters = Some(vec![]);
+    cache.store(&profile, vec![empty], now)?;
+    for request in [RequestOptions::default(), reset.clone()] {
+        assert!(matches!(
+            admit(request),
+            Err(aw::Error::Unavailable(
+                "selected model rejects reasoning control"
+            ))
+        ));
+    }
+
+    let mut unsupported = info.clone();
+    unsupported.supports_thinking = Some(false);
+    cache.store(&profile, vec![unsupported], now)?;
+    assert!(matches!(
+        admit(RequestOptions::default()),
+        Err(aw::Error::Unavailable(
+            "active thinking unavailable on selected model"
+        ))
+    ));
+
+    let off = admit(reset)?;
+    assert_eq!(off.contract().capabilities.thinking, Some(false));
+
+    cache.store(&profile, vec![info], now)?;
+    let high = admit(RequestOptions::default())?;
+    std::fs::remove_dir_all(dir)?;
+
+    let http = HttpProvider::new(profile, Duration::from_secs(2))?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+    assert_eq!(
+        high.contract().reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(off.contract().reasoning_effort, None);
+    let cases = [
+        (TurnOptions::default().with_generation(high), true),
+        (TurnOptions::default().with_generation(off), false),
+        (TurnOptions::default(), true),
+    ];
+    for ((options, enabled), wire) in cases.into_iter().zip(wires) {
+        let turn = agent
+            .prompt_with_options("question", &options, pending(), |_| Ok(()))
+            .await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(turn.answer, "ok");
+        let (headers, body) = wire.await.unwrap();
+        assert!(headers.starts_with("POST /api/chat "));
+        assert_eq!(body["model"], "writer");
+        assert_eq!(body["think"], enabled);
+        for key in ["reasoning_effort", "effort", "reasoning", "options"] {
+            assert!(body.get(key).is_none(), "unexpected {key}");
         }
     }
     Ok(())

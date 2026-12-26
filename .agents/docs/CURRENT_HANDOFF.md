@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 59/59, provider media 143/143, CLI HTTP 39/39,
+  passed. Inference 59/59, provider media 145/145, CLI HTTP 40/40,
   five-codec CLI, Chrome, recovery, native PTY 16/16, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -42,6 +42,8 @@
   tools requires live continuations, including on older assistant messages.
   Recheck the selected grant between protocol and metadata callbacks.
   OpenRouter checks inherited controls and schemas attached later.
+  On Responses, resetting verbosity preserves a permitted strict schema.
+  Verified next-Turn restoration of verbosity and Ollama thinking.
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,
   native Ollama or the Messages and DeepSeek off switches.

@@ -305,6 +305,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] Loopback Responses: exact High, connection Medium and request
+  Low. A snapshot without verbosity refuses inherited High. A permitted
+  reset omits verbosity but retains the strict schema, temperature zero,
+  effort `none` and 128-token cap. The next Turn restores High.
+  Native Ollama sent `think: true`, `false`, `true` across a request
+  reset and recovery, never an effort. The SDK fixture supplies a
+  low-only effort list, empty controls and a thinking denial separately
+  from native discovery. HTTP full 40/40, stateless 32/32, provider
+  media 145/145, fmt and strict HTTP Clippy passed.
+
 - [x] At `4020f649`, invalid saved profiles and shared model policies
   printed stderr alone in local memory-only JSONL. So did a SQLite
   Agent reference without per-request settings. A missing model needed
