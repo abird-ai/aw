@@ -1,6 +1,6 @@
 use super::*;
 use crate::catalog::{ModelInfo, ModelOrigin, ModelView};
-use crate::config::{parse, CompactMethod, ProviderKind};
+use crate::config::{parse, CompactMethod, ProviderKind, RouterReasoning};
 
 #[test]
 fn personal_preferences_follow_the_target_without_bypassing_shared_policy() -> Result<()> {
@@ -275,6 +275,84 @@ reset = ["temperature"]
     let mut incompatible = text.clone();
     incompatible.policy.defaults.constraints.temperature = Some([0.1, 0.9]);
     assert!(incompatible.resolve_model("writer").is_err());
+    Ok(())
+}
+
+#[test]
+fn personal_native_budget_at_or_above_the_shared_ceiling_is_inactive() -> Result<()> {
+    for name in ["anthropic", "openrouter"] {
+        let budget = |tokens| {
+            Some(match name {
+                "anthropic" => GenerationOptions::Anthropic {
+                    budget_tokens: tokens,
+                },
+                _ => GenerationOptions::Openrouter {
+                    reasoning: RouterReasoning::MaxTokens(tokens),
+                },
+            })
+        };
+        let mut file = FileConfig::default();
+        let shared = &mut file.model_policy.organization.all.defaults;
+        shared.constraints.max_tokens = Some(2048);
+        shared.options = budget(1024);
+        let models = &mut file.model_policy.user.base.all.models;
+        for (id, tokens) in [("below", 1536), ("equal", 2048), ("above", 3072)] {
+            models.entry(id.into()).or_default().options = budget(tokens);
+        }
+        let profile = file.connection(name).unwrap();
+        profile.validate()?;
+        let field = ModelField::Options;
+        let active = profile.resolve_model("below")?;
+        assert_eq!(active.options, budget(1536));
+        assert_eq!(active.thinking, Some(true));
+        let report = profile.explain_model("below")?;
+        assert_eq!(report.sources[&field], PolicySource::User);
+        assert!(report.inactive.is_empty());
+        let request = RequestOptions {
+            max_tokens: Some(1536),
+            ..Default::default()
+        };
+        assert!(matches!(
+            profile.resolve_request("below", &request),
+            Err(Error::Config(_))
+        ));
+
+        for id in ["equal", "above"] {
+            let resolved = profile.resolve_model(id)?;
+            assert_eq!(resolved.max_tokens, Some(2048));
+            assert_eq!(resolved.options, budget(1024));
+            let report = profile.explain_model(id)?;
+            assert_eq!(report.sources[&field], PolicySource::Organization);
+            assert!(report.inactive.contains(&(field, PolicySource::User)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn personal_native_budget_does_not_mask_invalid_combinations() -> Result<()> {
+    let file = parse(
+        r#"
+[model_policy.organization.all.defaults]
+constraints.max_tokens = 2048
+max_tokens = 1280
+[model_policy.user.providers.anthropic.models.writer]
+options = { type = "anthropic", budget_tokens = 1536 }
+[model_policy.user.providers.anthropic.models.conflict]
+options = { type = "anthropic", budget_tokens = 2048 }
+temperature = 0.2
+[model_policy.user.providers.anthropic.models.impossible]
+options = { type = "anthropic", budget_tokens = 4294967295 }
+"#,
+        None,
+    )?;
+    let profile = file.connection("anthropic").unwrap();
+    for model in ["writer", "conflict", "impossible"] {
+        assert!(
+            matches!(profile.resolve_model(model), Err(Error::Config(_))),
+            "{model}"
+        );
+    }
     Ok(())
 }
 

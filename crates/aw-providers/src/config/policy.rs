@@ -663,7 +663,13 @@ impl Controls<'_> {
         }
     }
 
-    fn apply(&mut self, source: PolicySource, patch: &ModelSettings, exact: bool) {
+    fn apply(
+        &mut self,
+        profile: &Profile,
+        source: PolicySource,
+        patch: &ModelSettings,
+        exact: bool,
+    ) {
         use ModelField::*;
         let reset = |field| patch.reset.contains(&Reset::All) || patch.reset.contains(&field);
         let bounds = self.report.constraints;
@@ -725,7 +731,11 @@ impl Controls<'_> {
             };
             let permitted = !(native_reasoning(patch.options) || native_reasoning(self.options))
                 || self.report.permits(source, Reasoning);
-            if self.accept(source, Options, permitted) {
+            let over_ceiling = source.personal()
+                && bounds
+                    .max_tokens
+                    .is_some_and(|max| profile.inactive_budget(patch, max));
+            if self.accept(source, Options, permitted && !over_ceiling) {
                 self.options = patch.options;
                 self.model_options = exact && self.options.is_some();
             }
@@ -813,6 +823,7 @@ impl Profile {
             ..Default::default()
         };
         result.apply(
+            self,
             PolicySource::Provider,
             &ModelSettings {
                 max_tokens: self.max_tokens,
@@ -839,7 +850,7 @@ impl Profile {
                     result.catalog = Some(catalog);
                 }
             }
-            result.apply(source, &policy.defaults, false);
+            result.apply(self, source, &policy.defaults, false);
             if let Some(id) = model {
                 if source == PolicySource::Provider {
                     if let Some(options) = self.model_options.get(id) {
@@ -851,12 +862,12 @@ impl Profile {
                     }
                 }
                 if let Some(patch) = policy.models.get(id) {
-                    result.apply(source, patch, true);
+                    result.apply(self, source, patch, true);
                 }
             }
         }
         if let Some(request) = request {
-            result.apply(PolicySource::Request, request, false);
+            result.apply(self, PolicySource::Request, request, false);
         }
         if result.max_tokens.is_none() {
             if let Some(max) = result.report.constraints.max_tokens {

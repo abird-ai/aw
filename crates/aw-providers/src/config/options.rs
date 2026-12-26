@@ -43,6 +43,8 @@ pub enum Verbosity {
     High,
 }
 
+const MIN_MESSAGES_BUDGET: u32 = 1024;
+
 /// Replaced as a unit at each scope; never merged into arbitrary payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
@@ -171,6 +173,31 @@ fn check_gemini_budget(model: Option<&str>, tokens: i32) -> Result<()> {
 }
 
 impl Profile {
+    /// Skip only a valid saved budget. Incompatible recipes and conflicts
+    /// within the same patch must still reach native validation.
+    pub(super) fn inactive_budget(&self, patch: &super::ModelSettings, ceiling: u32) -> bool {
+        if patch.reasoning_effort.is_some() || patch.temperature.is_some() {
+            return false;
+        }
+        let budget = match patch.options {
+            Some(GenerationOptions::Anthropic { budget_tokens })
+                if self.kind.protocol() == Protocol::Messages
+                    && (MIN_MESSAGES_BUDGET..u32::MAX).contains(&budget_tokens) =>
+            {
+                budget_tokens
+            }
+            Some(GenerationOptions::Openrouter {
+                reasoning: RouterReasoning::MaxTokens(n),
+            }) if self.kind.protocol() == Protocol::Chat
+                && self.adapter().dialect == Dialect::Openrouter =>
+            {
+                n
+            }
+            _ => return false,
+        };
+        budget >= ceiling && patch.max_tokens.is_none_or(|max| budget < max)
+    }
+
     fn validate_controls(&self, controls: &super::policy::Controls) -> Result<()> {
         controls.check()?;
         let dialect = self.adapter().dialect;
@@ -441,7 +468,7 @@ impl Profile {
                 if protocol == Protocol::Messages =>
             {
                 if effort.is_some()
-                    || budget_tokens < 1024
+                    || budget_tokens < MIN_MESSAGES_BUDGET
                     || max_tokens.is_none_or(|max| budget_tokens >= max)
                 {
                     return Err(Error::Config(

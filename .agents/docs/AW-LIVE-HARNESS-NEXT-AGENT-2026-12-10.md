@@ -119,6 +119,8 @@ In an already selected SDK Turn, check media and visible tools against
 the effective request, not the generation settings it replaced.
 Deterministic Chat resets temperature to zero. Check the bound and
 writer even if the resulting value is unchanged.
+Personal Messages and OpenRouter budgets must leave room under a
+shared output ceiling. Keep inherited options for an inactive preference.
 OAuth Responses omits advisory max_tokens and temperature only after
 policy resolution. Refuse required values before refresh.
 Revalidate the selection between protocol and metadata callbacks.

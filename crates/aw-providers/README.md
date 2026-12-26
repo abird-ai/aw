@@ -237,7 +237,10 @@ user's settings elsewhere.
   configured the ceiling is sent (or a lower adapter default).
   `constraints.temperature = [0.0, 1.0]` requires an in-range value.
   Bounds intersect. A saved personal preference outside the bounds or
-  delegation is inactive in that scope, not deleted. Explicit conflicting
+  delegation is inactive in that scope, not deleted. This includes a
+  personal Messages or OpenRouter reasoning budget at or above a shared
+  `constraints.max_tokens` ceiling. A lower output **preference** does not
+  deactivate reasoning: incompatible settings still fail. Explicit conflicting
   Session and request edits fail. Inspect `explain_model`, `explain_request`
   or `aw model show`. In the example the list allows Session edits to
   `max_tokens` but **not** per-request edits.

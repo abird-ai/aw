@@ -631,6 +631,25 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] At `ee79c011`, a saved personal Messages or OpenRouter budget
+  of 2,048 or 3,072 under an explicit 2,048-token ceiling prevented
+  model selection. Treat an otherwise valid personal budget at or over
+  the ceiling as inactive, retaining inherited options and provenance.
+  A lower output preference is not a shared bound.
+- [x] Provider media 139/139, HTTP 30/30. All 18 loopback CLI comparisons
+  passed. Both codecs sent a 2,048 output cap and the inherited 1,024
+  budget, or a permitted personal 2,047. Conflicting output preferences,
+  Session and request edits, malformed budgets and incompatible option
+  types returned `invalid_configuration` before a Turn or POST.
+- [x] The first filter also hid invalid combinations. Seven more
+  comparisons reproduced a POST after a conflicting temperature, effort
+  or smaller maximum in the same patch, or a Messages budget too large
+  for any output maximum. Leave those settings to native validation.
+  All seven now fail before dispatch. Repeated the full 25 cases,
+  library and HTTP tests, fmt, strict scoped Clippy, feature cuts
+  (two existing warnings), full build, five codecs, receipt recovery,
+  Chrome and native PTY 15/15.
+
 - [x] At `08e6ac30`, clearing raw OAuth tuning fields after validation
   exposed a 512-token policy ceiling instead of the admitted 64. A
   different model still encoded 96 and temperature 0.5. Clearing a
