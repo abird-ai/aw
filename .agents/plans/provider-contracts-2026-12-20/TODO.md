@@ -702,6 +702,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Typed contracts and discovery
 
+- [x] On `f4374b83`, a Gemini Pro budget of 128 blocked text and
+  JSON `aw model price show` for unlisted Flash-Lite. The same
+  endpoint override already gave 3,500 µUSD for 1,000 input and
+  1,000 output tokens in `aw model price estimate`. Show the
+  saved rate without a generation contract. No listing, refresh
+  or grant. Keep policy exclusions and ordinary model lookup.
+  Minimal and full CLI 12/12 each: endpoint and named prices,
+  zero, removal, text, JSON, compatible detail, no override,
+  exclusions, invalid policy and invalid path. Also passed
+  `test_responses_input.py` (price-only check and five codecs),
+  `cargo test -p aw-providers --features prompt-media --lib`
+  164/164, `cargo test -p aw-cli --test http_providers` 58/58,
+  stateless 47/47, tool loop 16/16, retry 6/6, fmt, strict
+  scoped Clippy, feature checks, attachment and structured recovery,
+  both Chrome workflows and PTY 16/16. Two existing minimal warnings.
+
 - [x] Manual and cached setup suggested nested Gemini paths. Replacement
   catalogs also suggested slash-bearing Azure deployments. Reuse native
   path checks in scoped candidate lists, including the CLI fallback

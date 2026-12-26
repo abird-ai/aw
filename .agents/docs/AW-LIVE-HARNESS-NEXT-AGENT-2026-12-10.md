@@ -158,6 +158,8 @@ fresh evidence for one request; dispatch never opens the cache.
 Conflicting refreshes preserve prior data. Cache::detail and
 `aw model show` resolve just the requested ID. Check a valid Gemini
 2.5 budget alongside incompatible bundled 3.x references.
+An unlisted price is not a contract. With a Pro budget of 128,
+Flash-Lite's saved rate is visible even when local controls are null.
 OpenRouter parameter checks include inherited settings and strict schemas.
 Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.

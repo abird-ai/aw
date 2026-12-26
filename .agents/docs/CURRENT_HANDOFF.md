@@ -29,6 +29,8 @@
   limits; no migration or grant. Local context limits apply to generation
   even without a snapshot.
   `aw model show` resolves the requested ID, not unrelated catalog rows.
+  `aw model price show` can show a saved rate for an allowed unlisted
+  model without claiming its generation defaults work.
   A personal capability correction cannot lift a selected snapshot denial.
   Gemini model paths and Azure deployment names are checked during
   generation preflight, not just when constructing the URL. Configured,

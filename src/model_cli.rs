@@ -454,7 +454,12 @@ fn print_single(name: &str, profile: &Profile, detail: &ModelDetail, scope: &Sco
             terminal::safe_text(&serde_json::json!(info.facets).to_string())
         );
     }
-    if let Some(price) = &model.pricing {
+    print_rates(model.pricing.as_ref());
+    Ok(())
+}
+
+fn print_rates(price: Option<&Pricing>) {
+    if let Some(price) = price {
         println!(
             "rates: {} / {} microUSD per million input/output tokens ({:?})",
             price.input_micro_usd_per_mtok, price.output_micro_usd_per_mtok, price.origin
@@ -463,7 +468,34 @@ fn print_single(name: &str, profile: &Profile, detail: &ModelDetail, scope: &Sco
         println!("fixed token rates: unknown");
     }
     println!("Observations are not grants, route guarantees or invoices.");
-    Ok(())
+}
+
+fn print_unlisted_rate(
+    name: &str,
+    profile: &Profile,
+    info: &ModelInfo,
+    rate: &Pricing,
+    json: bool,
+) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "profile":name, "endpoint":profile.base_url, "policy":null,
+                "selection":{
+                    "info":info, "pricing":rate, "fetched_at":null, "fresh":null,
+                    "local":null, "projected":null, "policy_sources":null
+                }
+            })
+        );
+    } else {
+        println!(
+            "{} · {} · unlisted · generation settings unavailable",
+            terminal::safe_text(name),
+            terminal::safe_text(&info.id)
+        );
+        print_rates(Some(rate));
+    }
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -529,15 +561,21 @@ pub(crate) fn run(command: Action) -> Result<u8> {
                     Some(item) => item,
                     None => {
                         let price = cache.price(&profile, &model)?;
+                        let info = ModelInfo {
+                            origin: aw::catalog::ModelOrigin::Unlisted,
+                            ..ModelInfo::configured(model)
+                        };
+                        // An explicit price can outlive compatible generation defaults.
+                        // Never substitute a contract or ignore a selection denial.
+                        if let (Some(rate), Err(Error::Config(_))) =
+                            (&price, profile.resolve_model(&info.id))
+                        {
+                            profile.inference_endpoint(&info.id)?;
+                            print_unlisted_rate(&name, &profile, &info, rate, scope.json);
+                            return Ok(0);
+                        }
                         ModelDetail {
-                            model: ModelView::new(
-                                &profile,
-                                ModelInfo {
-                                    origin: aw::catalog::ModelOrigin::Unlisted,
-                                    ..ModelInfo::configured(model)
-                                },
-                                price,
-                            )?,
+                            model: ModelView::new(&profile, info, price)?,
                             fetched_at: None,
                             fresh: None,
                         }

@@ -914,6 +914,13 @@ Use `--model-price-scope endpoint` to inspect or change that layer across
 names. Removing a named override reveals lower layers, not necessarily
 an unknown price. Renaming a connection does not move its rates.
 
+For an allowed, unlisted ID with a saved rate, `model price show`
+can display that rate even when the connection's generation defaults
+are incompatible. Check `selection.pricing` and `selection.info.origin`
+(`unlisted`). In this price-only result, `local`, `projected`,
+`policy_sources`, observation time, freshness and `policy` are null.
+The price does not add the ID to `model show` or enable generation.
+
 For `model price estimate`, supply **disjoint** quantities for one request:
 
 - Exclude reads, writes and reasoning from ordinary input/output. Supply

@@ -502,6 +502,28 @@ def exercise(aw, root, server):
     lite = server.video_model = "gemini-2.5-flash-lite"
     before = server.catalog_reads
 
+    # A price for unlisted Flash-Lite doesn't require Pro's budget to work on it.
+    config.write_text('[profiles.pro]\nkind = "gemini"\nmodel = "gemini-2.5-pro"\n'
+                      f'base_url = "http://127.0.0.1:{server.server_port}/v1beta"\n'
+                      'options = { type = "gemini", thinking_budget = 128 }\n')
+    price_args = [lite, "--provider-profile", "pro", "--config-file", config, "--output-json"]
+
+    def model_command(*args):
+        return subprocess.run([aw, "model", *args], cwd=root, env=env, capture_output=True, timeout=20)
+
+    saved = model_command("price", "set", *price_args, "--model-input-usd-per-mtok", "0.5",
+                          "--model-output-usd-per-mtok", "3")
+    saved.check_returncode()
+    shown = model_command("price", "show", *price_args)
+    shown.check_returncode()
+    selection = json.loads(shown.stdout)["selection"]
+    assert selection["pricing"] == json.loads(saved.stdout)["rate"]
+    assert selection["info"]["origin"] == "unlisted" and selection["local"] is None
+    assert model_command("show", *price_args).returncode == 2
+    excluded = json.dumps({"exclude": [lite]})
+    assert model_command("price", "show", *price_args, "--model-policy", excluded).returncode == 2
+    assert server.calls == 7 and server.catalog_reads == before
+
     def manual_request(model, **controls):
         return run(profile="gemini", model=model, with_schema=False, prompt=None,
                    parts=["--model-request", json.dumps(controls), *video])
