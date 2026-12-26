@@ -217,7 +217,7 @@ data: {trailer}
 async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     use aw::{
         catalog::{RateUnit::*, ReportedRate, ReportedTariff},
-        metering::{Gap, Meter},
+        metering::{Charge, Currency, Gap, Meter},
     };
     use aw_agent_core::{Agent, AgentOptions, PromptMedia, PromptPart, TurnOptions};
     use std::sync::Arc;
@@ -226,15 +226,16 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         "candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
         "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}
     });
-    let trailer = serde_json::json!({"candidates":[], "usageMetadata":{
-        "thoughtsTokenCount":3, "totalTokenCount":12
-    }});
-    let (base, request) = fixture(
-        200,
-        "text/event-stream",
-        format!("data: {event}\n\ndata: {trailer}\n\n").into_bytes(),
-    )
-    .await;
+    let response = |total| {
+        let count = serde_json::json!({"usageMetadata":{"totalTokenCount":total}});
+        let trailer =
+            serde_json::json!({"candidates":[], "usageMetadata":{"thoughtsTokenCount":3}});
+        let body = format!("data: {event}\n\ndata: {count}\n\ndata: {trailer}\n\n");
+        (200, "text/event-stream", body.into_bytes())
+    };
+    // The first total anticipates the thoughts; the second contradicts them.
+    let (base, requests) = script(vec![response(12), response(9)]).await;
+    let mut requests = requests.into_iter();
     let (tx, rx) = std::sync::mpsc::channel();
     let http = HttpProvider::new_with_credential(
         config::Profile::for_endpoint(config::ProviderKind::Gemini, base),
@@ -254,13 +255,22 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         .prompt_with_options("Describe", &options, pending(), |_| Ok(()))
         .await?;
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
-    let (_, body) = request.await.unwrap();
+    let (_, body) = requests.next().unwrap().await.unwrap();
     assert_eq!(
         body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
         "video/webm"
     );
     let observed = rx.try_recv().unwrap().observation;
-    assert!(!observed.invalid_usage);
+    let turn = agent.prompt("Again", pending(), |_| Ok(())).await?;
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    assert_eq!(turn.answer, "ok");
+    requests.next().unwrap().await.unwrap();
+    let mut report = rx.try_recv().unwrap();
+    assert_eq!(
+        (observed.invalid_usage, report.observation.invalid_usage),
+        (false, true)
+    );
+
     let usage = observed.usage;
     assert_eq!(usage.totals.input_tokens, Some(7));
     assert_eq!(usage.totals.output_tokens, Some(5));
@@ -280,6 +290,13 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     assert_eq!(estimate.lines[&OutputToken].quantity, 2);
     assert!(!estimate.lines.contains_key(&InputToken));
     assert_eq!(estimate.subtotal_pico_usd, Some(2_000_000));
+
+    let charge = Charge::parse(Currency::Usd, "0.00001")?;
+    report.record_charge(report.id, charge)?;
+    let estimate = report.estimate();
+    assert!(estimate.gaps.contains(&Gap::InconsistentCounters));
+    assert!(estimate.lines.is_empty());
+    assert_eq!(report.observation.reported_charge, Some(charge));
     Ok(())
 }
 

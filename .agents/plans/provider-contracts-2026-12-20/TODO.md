@@ -58,9 +58,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   charges. Handle lost streams, retries and matching late charges in
   process. Missing image, audio or video token counts prevent a complete
   estimate. Messages input and Gemini output totals retain independent
-  cumulative counters across partial frames. Check Gemini modality
-  breakdowns against their own totals before pricing a live attempt.
-  Check Chat and Responses totals and cache counts across partial frames.
+  cumulative counters across partial frames. Check Chat and Responses
+  totals and cache counts. Reconcile Gemini totals and modality details
+  at report delivery; keep tool prompt work separate.
   CLI estimates use explicit quantities, not stored Turns.
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
@@ -99,15 +99,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Remaining work
 
-- [ ] **Next offline: Gemini split usage.** Trace [decoder accumulation](../../../crates/aw-providers/src/provider/gemini.rs)
-  into [`Observation::gemini` and `check_totals`](../../../crates/aw-providers/src/metering/observation.rs).
-  Candidate and thought counts already accumulate. Check `totalTokenCount`
-  and modality details arriving before or after their component counts.
-  Reuse [metering tests](../../../crates/aw-providers/src/metering/tests.rs)
-  and [the Gemini video loopback](../../../tests/http_providers.rs).
-  Reproduce first. Valid updates can converge; contradictory final counts
-  must not produce a total or discard the answer or a reported charge.
-  Keep tool usage separate and missing counts distinct from zero.
+- [ ] **Next offline: incomplete cache counts.** With a plain token card,
+  check Gemini `cacheTokensDetails` without `cachedContentTokenCount`
+  and split Chat cache misses without a hit count. Reproduce before
+  fixing. Missing evidence must not price known cache work as ordinary
+  input. Keep independent quantities and reported charges.
 - [ ] **Beyond one executor.** Production owner journal and crash-safe
   private custody need a separately approved protocol. Media, strict
   output, configuration updates and stored chains remain unsupported.
@@ -277,6 +273,18 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   scratch workspace; no Settings request or renderer failures.
 
 ### Metering and rate coverage
+
+- [x] Gemini on `45385607`: the [video loopback](../../../tests/http_providers.rs)
+  rejected 12 and accepted 9 before the final 3 thoughts (7 prompt, 2
+  candidate). The [meter](../../../crates/aw-providers/src/metering/tests.rs)
+  priced 8 itemized prompt tokens against 7. Now 12 reconciles, 9 and
+  excess detail block all lines, and the reply and independent charge
+  survive. Checked late tool counts and partial prompt, cache and candidate
+  details. Repeated isolated provider media 124/124, HTTP 24/24, fmt,
+  scoped strict Clippy, feature cuts (same two warnings), full build,
+  five-codec, attachment, structured recovery and Chrome fixtures above.
+  Native PTY 15/15 after exposing system Bash read-only in the namespace
+  (one skip without it). Daily binary unchanged.
 
 - [x] Loopback Chat on `a0d4e3d2` accepted 10 prompt tokens, 3 hits and
   8 misses split over two trailers. At `6912d1ef`: `InconsistentCounters`,

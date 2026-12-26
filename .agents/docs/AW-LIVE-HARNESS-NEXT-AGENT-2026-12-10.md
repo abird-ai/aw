@@ -3,17 +3,17 @@
 ```text
 Continue AW on local main in /home/pvl/spaces/abird/src/aw.
 Read AGENTS.md and .agents/docs/AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md.
-Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with Gemini usage
-split across stream frames. Reproduce offline, verify, update notes and
+Follow .agents/docs/CURRENT_HANDOFF.md and the provider TODO. Start with
+incomplete cache counts. Reproduce offline, verify, update notes and
 sign each phase locally. Report briefly and continue the roadmap.
 No live calls, spend, pushes, deployments or policy changes without approval.
 ```
 
-## First task — Gemini usage
+## First task — incomplete cache counts
 
-Start from local `main`, not the last push (`4d8f0002`). The [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
-has the next check and source paths. The [last combined run](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
-covers code through `6912d1ef`. Preserve `target/aw-daily/aw` and other edits.
+Start from local `main`, not the last push (`4d8f0002`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
+and [metering checks](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage).
+Preserve `target/aw-daily/aw` and other edits.
 
 ## UX checkpoint
 
@@ -116,7 +116,9 @@ defaults after a reset, including a snapshot denial and temperature zero.
 OpenRouter: Chat and Responses explicit off send the effort "none".
 Test both the list value and conflicts with inherited temperature.
 Prompt-band selection ignores conflicts below the highest match.
-Chat and Responses check split usage before publishing each report.
+Chat, Responses and Gemini reconcile split usage before publishing each
+report. Gemini totals can precede thoughts. Keep tool prompt work out
+of ordinary tokens and compare candidate details without thoughts.
 No permission for durable changes, automatic probing or secret inheritance.
 
 Pi — Follow PARITY.md "Delivery order" and HP-6 AUTHORING.md. Start with

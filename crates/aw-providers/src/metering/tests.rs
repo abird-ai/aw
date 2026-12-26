@@ -144,25 +144,97 @@ fn gemini_modality_counts_cannot_exceed_their_parent_total() {
         observed_at: None,
         tariff,
     });
-    let frame = |text, candidates| {
-        json!({"usageMetadata":{
-            "promptTokensDetails":[{"modality":"TEXT","tokenCount":text},{"modality":"VIDEO","tokenCount":4}],
-            "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":candidates}],
-            "thoughtsTokenCount":3
-        }})
+    let price = |text, candidates, cached| {
+        let mut report = attempt.clone();
+        let obs = &mut report.observation;
+        // The details arrive first. The later video count doesn't replace text.
+        obs.gemini(
+            &json!({"usageMetadata":{
+                "promptTokensDetails":[{"modality":"TEXT","tokenCount":text}],
+                "cacheTokensDetails":[{"modality":"TEXT","tokenCount":cached}],
+                "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":candidates}]
+            }}),
+            &Usage::default(),
+        );
+        obs.gemini(
+            &json!({"usageMetadata":{
+                "promptTokenCount":7, "cachedContentTokenCount":0,
+                "promptTokensDetails":[{"modality":"VIDEO","tokenCount":4}],
+                "candidatesTokenCount":2, "thoughtsTokenCount":3
+            }}),
+            &totals,
+        );
+        obs.check_totals();
+        report.estimate()
     };
-    attempt.observation.gemini(&frame(3, 2), &totals);
-    assert_eq!(attempt.estimate().estimated_micro_usd(), Some(12));
+    assert_eq!(price(3, 2, 0).estimated_micro_usd(), Some(12));
     // Thoughts are not part of the candidate breakdown.
-    let cache = json!({"usageMetadata":{"cachedContentTokenCount":1,
-        "cacheTokensDetails":[{"modality":"TEXT","tokenCount":2}]}});
-    for invalid in [frame(4, 2), frame(3, 3), cache] {
-        let mut bad = attempt.clone();
-        bad.observation.gemini(&invalid, &totals);
-        let estimate = bad.estimate();
+    for estimate in [price(4, 2, 0), price(3, 3, 0), price(3, 2, 1)] {
         assert_eq!(estimate.estimated_micro_usd(), None);
         assert!(estimate.gaps.contains(&Gap::InconsistentCounters));
     }
+}
+
+#[test]
+fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
+    use aw_agent_core::completion::Usage;
+    use serde_json::json;
+    let mut obs = Observation::default();
+    let initial = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(1),
+    };
+    obs.gemini(
+        &json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":1,
+            "totalTokenCount":8}}),
+        &initial,
+    );
+    obs.gemini(
+        &json!({"usageMetadata":{"totalTokenCount":12,
+            "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":2}]}}),
+        &initial,
+    );
+    let totals = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(2),
+    };
+    obs.gemini(
+        &json!({"usageMetadata":{"candidatesTokenCount":2}}),
+        &totals,
+    );
+    let mut tool = obs.clone();
+    tool.gemini(
+        &json!({"usageMetadata":{"toolUsePromptTokenCount":3}}),
+        &totals,
+    );
+    tool.check_totals();
+    assert!(tool.additional_work && !tool.invalid_usage);
+    assert_eq!(tool.usage.totals.output_tokens, Some(2));
+
+    let final_counts = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(5),
+    };
+    obs.gemini(
+        &json!({"usageMetadata":{"thoughtsTokenCount":3}}),
+        &final_counts,
+    );
+    obs.check_totals();
+    assert!(!obs.invalid_usage && !obs.additional_work);
+
+    // A same-frame overrun isn't a split update, even if replaced later.
+    obs.gemini(
+        &json!({"usageMetadata":{"candidatesTokenCount":2,
+        "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":3}]}}),
+        &final_counts,
+    );
+    obs.gemini(
+        &json!({"usageMetadata":{
+        "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":0}]}}),
+        &final_counts,
+    );
+    obs.check_totals();
+    assert!(obs.invalid_usage);
 }
 
 #[test]

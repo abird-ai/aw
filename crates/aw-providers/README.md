@@ -319,21 +319,26 @@ user's settings elsewhere.
   join candidate output. Each cumulative component replaces its previous
   value, including zero. A partial frame does not clear omitted components.
   Without an ordinary input or candidate count the respective total stays
-  unknown. Chat and Responses details already sit inside totals. Check
-  each frame for contradictions, then compare the latest input, output
-  and reported total when delivering the attempt, even after stream loss.
-  Cache hits and misses must fit the prompt. Neither a reported total nor
-  misses are extra units. Cache write lifetimes sit inside writes.
+  unknown. Chat and Responses details already sit inside totals.
+  Cache hits and misses must fit the prompt. Cache write lifetimes sit
+  inside writes.
+- Chat, Responses and Gemini check each frame for contradictions, then
+  reconcile the latest counts when delivering the attempt, even after
+  stream loss. A Gemini `totalTokenCount` can precede the final candidate
+  or thought count. Tool prompt tokens can explain part of that total,
+  but remain `AdditionalWork`, not ordinary input or output. Never add a
+  reported total or cache misses to billable units.
 - If a dispatched image, audio or video part lacks an input token count,
   the ordinary remainder is unknown. A per-image rate can price the
   dispatched image count, not prove the token split. Check `MissingDetail`
   and any ambiguous cache overlap. Explicit zero differs from a missing
   count; other priced lines are not a total.
 - For live billing diagnostics use `Attempt::estimate()`, not just the
-  raw counters. Each Gemini breakdown can be partial, but cannot repeat
-  a modality or exceed the known prompt, cached or candidate count.
-  Candidate counts exclude thoughts. Inconsistent usage blocks arithmetic
-  without discarding the model reply or an independent reported charge.
+  raw counters. Gemini can report a partial breakdown before or after
+  its parent count. Each modality updates independently; duplicates in
+  one list or sums above the prompt, cache or candidate count are invalid.
+  Thoughts cannot cover excess candidate tokens. Inconsistent usage
+  blocks arithmetic without discarding the reply or an independent charge.
 - [Estimator](src/metering/estimate.rs): disjoint lines, checked trillionths
   of USD, round the sum once for microUSD display. Price requests, tokens,
   input images and searches only with compatible evidence. Inspect gaps:

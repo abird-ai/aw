@@ -49,6 +49,18 @@ pub struct Observation {
     pub(super) reported_total: Option<u64>,
     #[serde(skip)]
     pub(super) cache_misses: Option<u64>,
+    #[serde(skip)]
+    pub(super) gemini: Option<GeminiChecks>,
+}
+
+// Only the counters not already retained in Breakdown. Text details are
+// partial, not a substitute for the ordinary remainder used for pricing.
+#[derive(Clone, Debug, Default)]
+pub(super) struct GeminiChecks {
+    prompt_text: Option<u64>,
+    cached_text: Option<u64>,
+    candidate_text: Option<u64>,
+    tool_tokens: Option<u64>,
 }
 
 fn label(field: &mut Option<String>, value: &Value, conflict: &mut bool) {
@@ -86,12 +98,17 @@ fn invalid_counts(usage: &Value, input: &str, output: &str) -> bool {
             .any(|n| !n.is_null() && !n.is_u64())
 }
 
+fn invalid_parts(total: Option<u64>, parts: &[Option<u64>], complete: bool) -> bool {
+    let remaining = parts
+        .iter()
+        .flatten()
+        .copied()
+        .try_fold(total.unwrap_or(u64::MAX), u64::checked_sub);
+    remaining.is_none() || (complete && total.is_some() && remaining != Some(0))
+}
+
 fn invalid_sum(total: Option<u64>, a: Option<u64>, b: Option<u64>) -> bool {
-    match (total, a, b) {
-        (Some(t), Some(a), Some(b)) => a.checked_add(b) != Some(t),
-        (Some(t), Some(n), None) | (Some(t), None, Some(n)) => n > t,
-        _ => false,
-    }
+    invalid_parts(total, &[a, b], a.is_some() && b.is_some())
 }
 
 impl Observation {
@@ -116,12 +133,30 @@ impl Observation {
     // Compare cumulative components at publication, not midway through a split update.
     pub(super) fn check_totals(&mut self) {
         let b = &self.usage;
-        self.invalid_usage |=
-            invalid_sum(
+        let input = b.totals.input_tokens;
+        let output = b.totals.output_tokens;
+        if let Some(g) = &self.gemini {
+            // Without candidates, thoughts are only a lower bound on output.
+            self.invalid_usage |= invalid_parts(
                 self.reported_total,
-                b.totals.input_tokens,
-                b.totals.output_tokens,
-            ) || invalid_sum(b.totals.input_tokens, b.cache_read, self.cache_misses);
+                &[input, output.or(b.reasoning), g.tool_tokens],
+                input.is_some() && output.is_some(),
+            ) || invalid_parts(input, &[b.cache_read], false)
+                || invalid_parts(
+                    input,
+                    &[g.prompt_text, b.audio_input, b.video_input, b.image_tokens],
+                    false,
+                )
+                || invalid_parts(b.cache_read, &[g.cached_text, b.cached_audio], false)
+                || invalid_parts(
+                    output,
+                    &[g.candidate_text, b.audio_output, b.reasoning],
+                    false,
+                );
+        } else {
+            self.invalid_usage |= invalid_sum(self.reported_total, input, output)
+                || invalid_sum(input, b.cache_read, self.cache_misses);
+        }
     }
 
     pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {
@@ -234,34 +269,30 @@ impl Observation {
             &mut self.conflicting_route,
         );
         let u = &value["usageMetadata"];
-        self.invalid_usage |= invalid_counts(u, "promptTokenCount", "candidatesTokenCount");
         let b = &mut self.usage;
         b.totals.clone_from(totals);
-        counter(
-            &mut b.cache_read,
-            &u["cachedContentTokenCount"],
-            &mut self.invalid_usage,
-        );
-        counter(
-            &mut b.reasoning,
-            &u["thoughtsTokenCount"],
-            &mut self.invalid_usage,
-        );
-        let tool_tokens = &u["toolUsePromptTokenCount"];
-        self.additional_work |= !tool_tokens.is_null() && tool_tokens.as_u64() != Some(0);
-        if !self.additional_work && !u["totalTokenCount"].is_null() {
-            let total = u["totalTokenCount"].as_u64();
-            self.invalid_usage |=
-                total.is_none() || invalid_sum(total, totals.input_tokens, totals.output_tokens);
+        if u.is_null() {
+            return;
         }
-        // Candidate details exclude thoughts even though our output total includes them.
-        let candidates = totals
-            .output_tokens
-            .and_then(|n| n.checked_sub(b.reasoning.unwrap_or(0)));
-        for (key, limit) in [
-            ("promptTokensDetails", totals.input_tokens),
-            ("cacheTokensDetails", b.cache_read),
-            ("candidatesTokensDetails", candidates),
+        let g = self.gemini.get_or_insert_default();
+        let invalid = &mut self.invalid_usage;
+        *invalid |= invalid_counts(u, "promptTokenCount", "candidatesTokenCount");
+        let prompt = u["promptTokenCount"].as_u64();
+        let candidates = u["candidatesTokenCount"].as_u64();
+        let cached = counter(&mut b.cache_read, &u["cachedContentTokenCount"], invalid);
+        let thoughts = counter(&mut b.reasoning, &u["thoughtsTokenCount"], invalid);
+        let tools = counter(&mut g.tool_tokens, &u["toolUsePromptTokenCount"], invalid);
+        let total = counter(&mut self.reported_total, &u["totalTokenCount"], invalid);
+        self.additional_work |= tools.is_some_and(|n| n != 0);
+        // Compare only co-reported values here. A later frame may supply
+        // thoughts or tool work, but cannot excuse a same-frame overrun.
+        let parts = [prompt, candidates, thoughts, tools];
+        *invalid |= invalid_parts(total, &parts, parts.iter().all(Option::is_some))
+            || invalid_parts(prompt, &[cached], false);
+        for (key, limit, text) in [
+            ("promptTokensDetails", prompt, &mut g.prompt_text),
+            ("cacheTokensDetails", cached, &mut g.cached_text),
+            ("candidatesTokensDetails", candidates, &mut g.candidate_text),
         ] {
             let Some(list) = u[key].as_array() else {
                 self.invalid_usage |= !u[key].is_null();
@@ -285,7 +316,7 @@ impl Observation {
                     ("promptTokensDetails", "IMAGE") => b.image_tokens = Some(n),
                     ("cacheTokensDetails", "AUDIO") => b.cached_audio = Some(n),
                     ("candidatesTokensDetails", "AUDIO") => b.audio_output = Some(n),
-                    (_, "TEXT") => {}
+                    (_, "TEXT") => *text = Some(n),
                     _ => self.additional_work |= n != 0,
                 }
             }
