@@ -119,6 +119,8 @@ In an already selected SDK Turn, check media and visible tools against
 the effective request, not the generation settings it replaced.
 Deterministic Chat resets temperature to zero. Check the bound and
 writer even if the resulting value is unchanged.
+OAuth Responses omits advisory max_tokens and temperature only after
+policy resolution. Refuse required values before refresh.
 Revalidate the selection between protocol and metadata callbacks.
 Keep metadata resolution separate from generation checks. Device run
 checks the final token cap after model policy and pins the grant before

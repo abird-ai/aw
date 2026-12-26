@@ -1168,6 +1168,94 @@ mod tool_body_tests {
         assert!(responses.validate().is_err());
     }
 
+    fn plan_profile() -> Result<Profile> {
+        Ok(crate::config::parse(
+            r#"
+[profiles.plan]
+kind = "openai-responses"
+base_url = "https://plan.invalid/v1"
+oauth_connector = "fixture"
+oauth_host_id = "urn:uuid:00000000-0000-4000-8000-000000000001"
+max_tokens = 64
+temperature = 0.2
+[profiles.plan.policy.models.tuned]
+max_tokens = 96
+temperature = 0.5
+[profiles.plan.policy.models.capped]
+constraints.max_tokens = 512
+[profiles.plan.policy.models.delegated]
+overrides.max_tokens = ["workspace", "project", "user", "session", "request"]
+[model_policy.organization.providers.plan.models.bounded]
+constraints.temperature = [0.0, 1.0]
+[model_policy.organization.providers.plan.models.locked]
+overrides.max_tokens = []
+"#,
+            None,
+        )?
+        .connection("plan")
+        .unwrap())
+    }
+
+    #[test]
+    fn oauth_responses_omit_advisory_tuning_after_policy_resolution() -> Result<()> {
+        let plan = plan_profile()?;
+        let timeout = Duration::from_secs(1);
+        let http = HttpProvider::new(plan.clone(), timeout)?;
+        for (id, cap, temp) in [
+            ("tuned", 96, 0.5),
+            ("plain", 64, 0.2),
+            ("delegated", 64, 0.2),
+        ] {
+            let saved = plan.resolve_model(id)?;
+            assert_eq!(
+                (saved.max_tokens, saved.temperature),
+                (Some(cap), Some(temp))
+            );
+            let admitted = plan.validate_generation(id, &[], &[])?;
+            let body = http.request_body(&[], id, &[], None, None)?;
+            assert_eq!(body["store"], false);
+            assert!(
+                body.get("max_output_tokens").is_none() && body.get("temperature").is_none(),
+                "{body}"
+            );
+            assert_eq!((admitted.max_tokens, admitted.temperature), (None, None));
+        }
+        let mut api = plan;
+        api.oauth_connector = None;
+        api.oauth_host_id = None;
+        let http = HttpProvider::new(api, timeout)?;
+        let body = http.request_body(&[], "tuned", &[], None, None)?;
+        assert_eq!(body["max_output_tokens"], 96);
+        assert_eq!(body["temperature"], 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_responses_refuse_required_tuning_before_refresh() -> Result<()> {
+        let plan = plan_profile()?;
+        assert_eq!(plan.resolve_model("capped")?.max_tokens, Some(64));
+        for id in ["capped", "bounded", "locked"] {
+            assert!(
+                matches!(
+                    plan.validate_generation(id, &[], &[]),
+                    Err(Error::Unavailable(_))
+                ),
+                "{id}"
+            );
+        }
+        let session = serde_json::from_str(r#"{"models":{"plain":{"max_tokens":32}}}"#).unwrap();
+        let session = plan.with_session_policy(Some(session))?;
+        assert!(matches!(
+            session.validate_generation("plain", &[], &[]),
+            Err(Error::Unavailable(_))
+        ));
+        let reset = serde_json::from_str(r#"{"models":{"plain":{"reset":["all"]}}}"#).unwrap();
+        plan.with_session_policy(Some(reset))?
+            .validate_generation("plain", &[], &[])?;
+        assert!(plan.resolve_request("plain", &Default::default()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn native_thinking_budgets_use_the_selected_model_and_effective_ceiling() -> Result<()> {
         use crate::config::{Preset, ReasoningEffort, RequestOptions};

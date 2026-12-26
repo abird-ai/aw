@@ -262,11 +262,7 @@ impl OAuthStoreHttpProvider {
                 .await?;
         let mut profile = self.profile.clone();
         profile.api_key_env = None;
-        // The ChatGPT-plan direct route currently accepts only the stateless
-        // Responses subset. Keep profile tuning metadata from leaking into
-        // unsupported request fields on this credential path.
-        profile.max_tokens = None;
-        profile.temperature = None;
+        // Preserve the same policy inputs used by generation preflight.
         provider::HttpProvider::new_with_credential(profile, token, self.idle_timeout)
     }
 }

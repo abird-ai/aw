@@ -33,7 +33,9 @@ Testing requests a fresh catalog, not inference. Saving a profile is offline.
 - **Azure OpenAI** needs a resource origin and a deployment, not a public model
   ID. Use Azure setup or the command below. No automatic deployment discovery.
 - **ChatGPT subscriptions** use AW's existing full-build OAuth + Responses
-  setup, not an API key preset.
+  setup, not an API key preset. AW omits advisory `max_tokens` and
+  `temperature` on that route, including saved model preferences.
+  Required tuning fails before refresh; see [OAuth limits](../../.agents/docs/SDK.md#override-one-request).
 - **Copilot** takes an explicitly authorized inference bearer via
   `COPILOT_INFERENCE_TOKEN`. AW identifies itself as AW. No GitHub login,
   editor token exchange or refresh. Service acceptance is unverified.

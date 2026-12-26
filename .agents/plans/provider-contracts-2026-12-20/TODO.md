@@ -631,6 +631,26 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] At `08e6ac30`, clearing raw OAuth tuning fields after validation
+  exposed a 512-token policy ceiling instead of the admitted 64. A
+  different model still encoded 96 and temperature 0.5. Clearing a
+  temperature could also invalidate a sibling model after refresh.
+  Keep the original profile. Omit advisory tuning from the generation
+  contract after resolution, not by mutating the profile. Refuse
+  unenforceable settings before credential resolution.
+- [x] A fully delegated list initially caused a false refusal. Check the
+  effective writer restriction, not just whether a list exists. Trace
+  Session edits independently of diagnostic source collection. Provider
+  media 137/137 including the credential-free request body, original
+  metadata, ordinary Responses, Session reset and model-specific checks.
+- [x] HTTP 30/30. Six isolated CLI cases (bounds, lock, two Session
+  values, request) returned one `unavailable` error before a Turn, exit
+  2 and no inspection. Stock device run rejected a saved 64-token OAuth
+  preference as missing a wire cap before pairing. No account access,
+  provider traffic outside loopback or real token refresh. Fmt, scoped
+  strict Clippy, feature cuts (same two warnings), full CLI, five codecs,
+  cold receipt recovery, Chrome workflows and PTY 15/15 passed.
+
 - [x] At `56f88283`, changing only the URL dropped unmanaged
   `policy.defaults` but kept direct profile fields. Chat lost its 512
   token cap and 0.25 temperature. Gemini restored 4,096 and 0.75 instead

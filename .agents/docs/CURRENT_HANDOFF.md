@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 58/58, provider media 135/135, CLI HTTP 30/30,
+  passed. Inference 58/58, provider media 137/137, CLI HTTP 30/30,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -46,6 +46,8 @@
   Missing metadata remains unknown.
   A same-API URL change retains unmanaged generation defaults and resets,
   not endpoint trust, model-specific settings or credentials.
+  OAuth Responses omits advisory token and temperature preferences
+  after policy resolution. Refuse required tuning before refresh.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.

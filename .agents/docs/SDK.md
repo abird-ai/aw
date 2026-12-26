@@ -1650,6 +1650,12 @@ let turn = agent.prompt_with_options("Review the diff", &options,
   generation also check the effective maximum against local context
   limits. An OpenRouter reasoning budget must leave room for an answer,
   even when no maximum was set. No prompt sizing or implicit cache read.
+- For ChatGPT-plan OAuth, `resolve_model` retains saved metadata.
+  `validate_generation` and the wire omit advisory `max_tokens` and
+  `temperature` after all layers resolve. The adapter refuses numeric
+  constraints and any effective value set by the Session or subject to
+  restricted writers. This happens before token refresh. A saved preference
+  is not an output guarantee.
 - On an already selected account, HTTP media and visible tool checks use
   the resolved request, including any snapshot restrictions. The adapter
   must still implement tools and the Actor must still have permission.

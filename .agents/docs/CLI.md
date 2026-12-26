@@ -2147,6 +2147,11 @@ SecretStore; config holds opaque connector and host references. For ChatGPT,
 `E` picks from saved models and `R` disconnects the account. AW reports if it
 cannot confirm remote revocation.
 
+ChatGPT-plan Responses omits saved output-token and temperature preferences.
+Do not rely on these as caps. AW refuses numeric constraints, values with
+restricted writers and explicit Session values (including `--model-max-tokens`)
+for those settings before refresh.
+
 The Chat Completions adapter remains separate. ChatGPT-subscription OAuth is **never** passed through that adapter: it uses the dedicated Responses adapter with `store:false`, provider-private reasoning hidden from UI/journal, and same-provider opaque encrypted continuation only where needed inside an active tool loop.
 
 ## 7. Advanced personal-device inference

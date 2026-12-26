@@ -27,6 +27,16 @@ pub enum OverrideScope {
     Request,
 }
 
+impl OverrideScope {
+    pub(super) const ALL: [Self; 5] = [
+        Self::Workspace,
+        Self::Project,
+        Self::User,
+        Self::Session,
+        Self::Request,
+    ];
+}
+
 impl PolicySource {
     fn writer(self) -> Option<OverrideScope> {
         match self {
@@ -121,7 +131,6 @@ impl ModelExplanation {
     }
 
     pub(super) fn collect(profile: &Profile, model: Option<&str>) -> Self {
-        use OverrideScope::*;
         let mut rules = Self::default();
         for (owner, policy) in profile.policies() {
             if owner.personal() || owner == PolicySource::Session {
@@ -133,9 +142,10 @@ impl ModelExplanation {
                 rules.constraints.constrain(patch.constraints);
                 for (&field, allowed) in &patch.overrides {
                     // A workspace can limit its children, not its own or an ancestor's authority.
-                    let writers = rules.overrides.entry(field).or_insert_with(|| {
-                        BTreeSet::from([Workspace, Project, User, Session, Request])
-                    });
+                    let writers = rules
+                        .overrides
+                        .entry(field)
+                        .or_insert_with(|| BTreeSet::from(OverrideScope::ALL));
                     writers.retain(|writer| {
                         owner.writer().is_some_and(|scope| *writer <= scope)
                             || allowed.contains(writer)

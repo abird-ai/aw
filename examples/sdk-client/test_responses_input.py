@@ -585,6 +585,12 @@ def exercise(aw, root, server):
     assert b"pairing capability must be exactly" in lower, lower
     assert b"local profile token cap exceeds device grant" in above and b"token cap" in missing, (above, missing)
 
+    # An advisory OAuth preference cannot satisfy a device's required wire cap.
+    config.write_text('[profiles.work]\nkind="openai-responses"\nbase_url="https://plan.invalid/v1"\n'
+                      'oauth_connector="fixture"\noauth_host_id="urn:uuid:00000000-0000-4000-8000-000000000001"\n'
+                      'max_tokens=64\n')
+    assert b"must retain an output token cap" in start_device()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

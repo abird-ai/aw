@@ -269,15 +269,15 @@ impl Profile {
         if let Some(session) = self.session_policy() {
             session.validate_personal()?;
         }
-        self.contract(None, None)?;
+        self.local_contract(None)?;
         for id in self.model_options.keys() {
             super::validate_model(id)?;
-            self.contract(Some(id), None)?;
+            self.local_contract(Some(id))?;
         }
         for (_, policy) in self.policies() {
             policy.validate()?;
             for id in policy.models.keys() {
-                self.contract(Some(id), None)?;
+                self.local_contract(Some(id))?;
             }
         }
         Ok(())
@@ -305,7 +305,8 @@ impl Profile {
     }
 
     pub fn resolve_model(&self, model: &str) -> Result<ModelContract> {
-        self.selected_contract(model, None)
+        self.check_model_selection(model)?;
+        self.local_contract(Some(model))
     }
 
     /// Resolve one operation without mutating this profile or its Session.
@@ -322,35 +323,50 @@ impl Profile {
         model: &str,
         request: Option<&super::RequestOptions>,
     ) -> Result<ModelContract> {
-        if request.is_some() && self.oauth_connector.is_some() {
+        let oauth = self.oauth_connector.is_some();
+        if request.is_some() && oauth {
             return Err(Error::Unavailable(
                 "generation overrides are unavailable for OAuth",
             ));
         }
-        let contract = self.selected_contract(model, request)?;
+        self.check_model_selection(model)?;
+        let controls = self.request_controls(Some(model), request, false)?;
+        let contract = self.contract(Some(model), request, &controls)?;
         self.inference_model(model)?;
-        contract.check_generation(None)
+        let mut contract = contract.check_generation(None)?;
+        if oauth {
+            // The ChatGPT plan accepts a stateless Responses subset. Project
+            // after resolution so policy cannot restore unsupported fields.
+            if controls.requires_tuning() {
+                return Err(Error::Unavailable(
+                    "OAuth Responses cannot enforce max_tokens or temperature",
+                ));
+            }
+            contract.max_tokens = None;
+            contract.temperature = None;
+        }
+        Ok(contract)
     }
 
-    fn selected_contract(
-        &self,
-        model: &str,
-        request: Option<&super::RequestOptions>,
-    ) -> Result<ModelContract> {
+    fn check_model_selection(&self, model: &str) -> Result<()> {
         super::validate_model(model)?;
         if !self.model_allowed(model) {
             return Err(Error::Denied("model excluded by active policy"));
         }
-        self.contract(Some(model), request)
+        Ok(())
+    }
+
+    fn local_contract(&self, model: Option<&str>) -> Result<ModelContract> {
+        self.contract(model, None, &self.controls(model, Capabilities::default()))
     }
 
     fn contract(
         &self,
         model: Option<&str>,
         request: Option<&super::RequestOptions>,
+        controls: &super::policy::Controls,
     ) -> Result<ModelContract> {
-        let controls = self.request_controls(model, request, false)?;
-        self.validate_controls(&controls)?;
+        self.validate_controls(controls)?;
         let adapter = self.adapter();
         let dialect = adapter.dialect;
         let protocol = adapter.protocol;

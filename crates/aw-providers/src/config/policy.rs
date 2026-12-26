@@ -605,6 +605,8 @@ pub(super) struct Controls<'a> {
     trace: bool,
     refused: Option<(ModelField, PolicySource)>,
     default_temperature: Option<f64>,
+    session_max_tokens: bool,
+    session_temperature: bool,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -677,6 +679,7 @@ impl Controls<'_> {
             )
         {
             self.max_tokens = patch.max_tokens;
+            self.session_max_tokens = source == PolicySource::Session;
         }
         let clear = reset(Reset::Temperature);
         // A reset must satisfy the range with what the adapter will send.
@@ -691,6 +694,7 @@ impl Controls<'_> {
             )
         {
             self.temperature = patch.temperature;
+            self.session_temperature = source == PolicySource::Session;
         }
         let clear = reset(Reset::Capabilities);
         if (clear || !patch.capabilities.empty()) && self.accept(source, Capabilities, true) {
@@ -740,6 +744,22 @@ impl Controls<'_> {
                 });
             }
         }
+    }
+
+    /// Only advisory tuning may be omitted. Session edits are explicit,
+    /// even on a profile without shared constraints or writer restrictions.
+    pub(super) fn requires_tuning(&self) -> bool {
+        let restricted = |field| {
+            self.report
+                .overrides
+                .get(&field)
+                .is_some_and(|writers| writers.len() < OverrideScope::ALL.len())
+        };
+        !self.report.constraints.empty()
+            || (self.max_tokens.is_some()
+                && (self.session_max_tokens || restricted(ModelField::MaxTokens)))
+            || (self.temperature.is_some()
+                && (self.session_temperature || restricted(ModelField::Temperature)))
     }
 
     pub(super) fn option_source(&self) -> OptionSource {
