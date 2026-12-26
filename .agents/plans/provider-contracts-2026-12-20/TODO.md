@@ -740,6 +740,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] `/model` replaced a same-ID server registration with the personal
+  provider, owner and payer. A 129th ID also poisoned later allowed
+  switches. A shared default could grant a new model to another user.
+  Check both live grants when selecting under a replacement.
+  Only the original local personal registration may publish an extension;
+  compare the grant revision again at publication. A rejected change
+  leaves the cached descriptor intact. Reselecting a model keeps its
+  exact lease and menu; revocation cannot be undone by model selection.
+  Discard pending compaction when saved activation drops an explicit
+  account selector, not on a rejected activation.
+  Core 150 passed (one ignored), SDK 16/16, accounts 19/19, delegated
+  10/10, host 4/4, CLI owners 12/12, HTTP 39/39, both CLI and RPC cuts,
+  same-model PTYs, strict scoped Clippy, fmt, codecs, recovery, Chrome
+  and full PTY 16/16 passed.
+
 - [x] A rejected memory-only `/model-policy` edit replaced the bound
   shell Agent after publishing its replacement Job runtime. Restore
   history on the candidate first. The binding guard still rejects the

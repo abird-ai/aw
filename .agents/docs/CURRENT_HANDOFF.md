@@ -60,6 +60,8 @@
   history restore leaves the original Agent and Job owner installed.
   Validate executable SDK profiles before replacing OAuth or persisted
   server accounts. Server authorization remains first; secrets stay lazy.
+  Model changes cannot replace a live server registration with a personal
+  profile. Only the original local personal grant can add models.
   OAuth Responses omits advisory token and temperature preferences after
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or

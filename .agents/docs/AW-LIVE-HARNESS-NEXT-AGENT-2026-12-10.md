@@ -101,6 +101,8 @@ Model policies flow from organization, user and connection to workspace,
 project and Session. /models and /model-policy share the local HTTP contract.
 Check the exact candidate before a Workspace or memory-only RPC model
 change. RPC additionally requires the approved model list.
+Revalidate the live account when changing models. Never restore a
+revoked or replaced grant from the Agent's original descriptor.
 Restore history before publishing a new Agent or Job runtime on a
 profile edit. A Job-bound memory Agent cannot transfer history.
 Profile defaults and /compaction select live methods. After /model-policy

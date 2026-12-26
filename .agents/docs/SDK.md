@@ -1884,6 +1884,13 @@ session.apply_compaction(&agent, &receipt)?;
 
 A native Extension can stage a local adapter with `stage.provider(id, version, Arc::new(adapter))`. Publication does not add an account. A definition snapshot lists names and pins; only the trusted `ExtensionRegistry` owner can call `bind_provider(&handle, &accounts, descriptor)`. Binding uses the existing `ProviderAccounts::register_versioned` checks; selecting an Actor, account and model is still separate. Revoking an account invalidates its selections, not the definition. See the [local SDK consumer](../../examples/sdk-host/src/main.rs).
 
+A configured Agent's `set_model` checks its live registration. Selecting
+an already granted model does not re-register the account or invalidate
+leases. A replacement must permit both the current and requested model.
+Only the original local personal registration can add a new model;
+publication rechecks its revision. A shared, delegated, replaced or
+revoked grant cannot be extended by changing models.
+
 An Agent built with `Agent::builder_from_selection` keeps that account registration for shorthand prompts. `set_model` can select another model already allowed by the same registration; it does not publish a grant. Rebinding the same account ID does not retarget this Agent. To use the replacement, select it explicitly.
 
 A trusted host that already owns the adapter can also register it on its existing `ProviderAccounts` pool:
@@ -3870,7 +3877,7 @@ Consult the release-readiness TODO for executed and unfinished gates. [Device co
 
 The optional application API `aw::web::team::serve(roster, Vec<ParticipantRuntime>, address, stop)` owns the actual invite/cookie gateway. Each supplied runtime must match its roster principal and owned persistent session and have no exposed tools. The stock CLI factory supplies no arbitrary extensions or surfaces. Native embedding code remains trusted and is not sandboxed by a roster type.
 
-The core now supports `AgentBuilder::delegated_account(descriptor, actor, owner_executor)` for an explicitly nonlocal personal default. It uses `register_delegated` validation, not an arbitrary execution-location label or fallback provider. `set_model` on that path selects only pregranted models and cannot widen or revive a revoked account. Existing `account()`/local-provider behavior and the one shared model/tool loop remain.
+The core now supports `AgentBuilder::delegated_account(descriptor, actor, owner_executor)` for an explicitly nonlocal personal default. It uses `register_delegated` validation, not an arbitrary execution-location label or fallback provider. `set_model` on that path selects only pregranted models and cannot widen or revive a revoked account. Configured local personal accounts can add models under their original grant; shared accounts cannot. Both use the same model/tool loop.
 
 Per-person controllers have separate `Agent` state and registries while sharing the existing SQLite owner and, where explicitly configured, common stateless HTTP provider clients. Request cookies select the participant before any actor-bound handler; no prompt field chooses identity. History/default account remains private in the first team mode.
 

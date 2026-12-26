@@ -860,6 +860,8 @@ In the local Agent:
   check the exact ID against policy and model-specific settings before
   switching. Memory-only RPC `set_model` also requires the ID to be
   listed by the selected profile. Listing alone does not authorize use.
+  If a server account replaces the profile's same-named personal account,
+  `/model` must use its grants. It cannot restore the personal provider.
 - Changes do not spend, rewrite the profile or edit a frozen harness.
   A local runtime rebuild keeps public history, not private continuation
   items. If the memory-only Agent is bound to its Job runtime, a

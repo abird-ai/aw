@@ -303,6 +303,51 @@ fn limits_and_bad_models_rejected() {
     o.max_output_bytes = 0;
     assert!(Agent::builder(p, o).build().is_err());
 }
+#[test]
+fn rejected_model_at_account_limit_preserves_lease_and_allows_authorized_switch() {
+    let (p, calls, _) = fixture();
+    let actor = PrincipalId::new("local").unwrap();
+    let models = (1..=128).map(|i| format!("m{i}"));
+    let account = AccountDescriptor::personal("main", actor.clone(), "local", models);
+    let mut a = Agent::builder(p, AgentOptions::new("main", "m1"))
+        .account(account, actor, "local")
+        .build()
+        .unwrap();
+    let original = a.default_selection().unwrap();
+
+    assert!(matches!(a.set_model("m129"), Err(Error::Config(_))));
+    original.revalidate().unwrap();
+    assert!(original.same_selection(&a.default_selection().unwrap()));
+
+    a.set_model("m128").unwrap();
+    assert_eq!(a.default_identity().unwrap().model, "m128");
+    assert!(matches!(a.set_model("m129"), Err(Error::Config(_))));
+    original.revalidate().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+#[test]
+fn model_selection_respects_live_registration_and_revocation() -> Result<()> {
+    use aw_agent_core::compaction::live::{Menu, Method};
+    let (p, calls, _) = fixture();
+    let mut agent = Agent::builder(p, AgentOptions::new("main", "m")).build()?;
+    let original = agent.default_selection()?;
+    let menu = Menu::new("off", |_| Ok(()))
+        .with("off", Method::Off)?
+        .with("recent", Method::Recent { keep: 1 })?;
+    let choice = agent.install_compaction_with(&original, menu, Some("recent"))?;
+    agent.set_model("m")?;
+    let same = agent.default_selection()?;
+    assert!(original.same_selection(&same));
+    assert_eq!(agent.compaction_choice(&same)?, Some(choice));
+
+    agent.provider_accounts().revoke("main")?;
+    assert!(matches!(agent.set_model("m"), Err(Error::Denied(_))));
+    assert!(matches!(agent.set_model("another"), Err(Error::Denied(_))));
+    assert!(agent.default_selection().is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn reset_clears_history_and_model_change_preserves_it() {
     let (p, _, _) = fixture();
@@ -315,4 +360,6 @@ async fn reset_clears_history_and_model_change_preserves_it() {
     a.reset().unwrap();
     assert!(a.turns().is_empty());
     assert_eq!(a.options().model, "second");
+    a.set_model("third").unwrap();
+    assert_eq!(a.default_identity().unwrap().model, "third");
 }

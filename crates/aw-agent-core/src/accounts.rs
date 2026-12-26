@@ -242,7 +242,8 @@ impl ProviderAccounts {
         descriptor: AccountDescriptor,
         provider: Arc<dyn Provider>,
     ) -> Result<()> {
-        self.register_local(descriptor, provider, None)
+        self.register_local(descriptor, provider, None, None)
+            .map(|_| ())
     }
 
     /// Register a local adapter with an exact implementation pin. The pin changes
@@ -255,7 +256,23 @@ impl ProviderAccounts {
     ) -> Result<()> {
         registry::validate_token(&component.owner, 128)?;
         registry::validate_token(&component.id, 128)?;
-        self.register_local(descriptor, provider, Some(Arc::new(component)))
+        self.register_local(descriptor, provider, Some(Arc::new(component)), None)
+            .map(|_| ())
+    }
+
+    /// Only the original local registration may add a configured model.
+    pub(crate) fn extend_local_model(
+        &self,
+        account: &mut AccountDescriptor,
+        revision: u64,
+        provider: Arc<dyn Provider>,
+        model: String,
+    ) -> Result<u64> {
+        let mut next = account.clone();
+        next.allowed_models.insert(model.clone());
+        let revision = self.register_local(next, provider, None, Some(revision))?;
+        account.allowed_models.insert(model);
+        Ok(revision)
     }
 
     fn register_local(
@@ -263,7 +280,8 @@ impl ProviderAccounts {
         descriptor: AccountDescriptor,
         provider: Arc<dyn Provider>,
         component: Option<Arc<ProviderComponent>>,
-    ) -> Result<()> {
+        expected_revision: Option<u64>,
+    ) -> Result<u64> {
         descriptor.validate()?;
         if descriptor.inference_executor != self.executor || provider.delegated_binding().is_some()
         {
@@ -273,7 +291,15 @@ impl ProviderAccounts {
         // old adapter in the inactive slot until an unrelated account update.
         self.state
             .update_if(None, true, move |state| {
-                if state.entries.len() >= 128 && !state.entries.contains_key(&descriptor.id) {
+                let prior = state.entries.get(&descriptor.id);
+                if expected_revision.is_some()
+                    && prior.map(|entry| entry.revision) != expected_revision
+                {
+                    return Err(Error::Denied(
+                        "provider grant changed during model selection",
+                    ));
+                }
+                if state.entries.len() >= 128 && prior.is_none() {
                     return Err(Error::Limit("account registry full"));
                 }
                 let revision = state
@@ -291,10 +317,10 @@ impl ProviderAccounts {
                         revision,
                     }),
                 );
-                Ok((next, ()))
+                Ok((next, revision))
             })
-            .map_err(registry_error)?;
-        Ok(())
+            .map(|(_, revision)| revision)
+            .map_err(registry_error)
     }
 
     /// Explicit host-only registration of a personal-device adapter. Keeps the

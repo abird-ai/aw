@@ -320,11 +320,17 @@ impl AgentBuilder {
             } else {
                 pool.register(descriptor.clone(), self.provider.clone())?;
             }
-            pool.select(&actor, &descriptor.id, &self.options.model)?;
+            let selected = pool.select(&actor, &descriptor.id, &self.options.model)?;
+            let extend_revision = (!self.delegated_default
+                && matches!(descriptor.owner, AccountOwner::User(_)))
+            .then_some(selected.identity().grant_revision);
             (
                 self.provider.clone(),
                 pool,
-                Some(DefaultAccount::Configured(descriptor)),
+                Some(DefaultAccount::Configured {
+                    account: descriptor,
+                    extend_revision,
+                }),
                 actor,
             )
         };
@@ -539,7 +545,10 @@ impl crate::hooks::HookAdmission for TurnHookDelivery<'_> {
 
 #[derive(Clone)]
 enum DefaultAccount {
-    Configured(AccountDescriptor),
+    Configured {
+        account: AccountDescriptor,
+        extend_revision: Option<u64>,
+    },
     Selected(ProviderSelection),
 }
 
@@ -1462,7 +1471,7 @@ impl Agent {
                 "Agent requires an explicit provider selection",
             ))?;
             match account {
-                DefaultAccount::Configured(account) => {
+                DefaultAccount::Configured { account, .. } => {
                     self.default_pool
                         .select(&self.default_actor, &account.id, &self.options.model)
                 }
@@ -1859,14 +1868,29 @@ impl Agent {
             DefaultAccount::Selected(original) => {
                 *original = original.select_model(&options.model)?
             }
-            DefaultAccount::Configured(account) if self.provider.delegated_binding().is_some() => {
-                self.default_pool
-                    .select(&self.default_actor, &account.id, &options.model)?;
-            }
-            DefaultAccount::Configured(account) => {
-                account.allowed_models.insert(options.model.clone());
-                self.default_pool
-                    .register(account.clone(), self.provider.clone())?;
+            DefaultAccount::Configured {
+                account,
+                extend_revision,
+            } => {
+                let current = self.default_pool.select(
+                    &self.default_actor,
+                    &account.id,
+                    &self.options.model,
+                )?;
+                let revision = current.identity().grant_revision;
+                if *extend_revision == Some(revision)
+                    && !account.allowed_models.contains(&options.model)
+                {
+                    *extend_revision = Some(self.default_pool.extend_local_model(
+                        account,
+                        revision,
+                        self.provider.clone(),
+                        options.model.clone(),
+                    )?);
+                } else {
+                    // A replacement may grant the model, but it is not ours to rewrite.
+                    current.select_model(&options.model)?;
+                }
             }
         }
         self.options = options;
@@ -4654,6 +4678,7 @@ mod native_context_tests {
         agent.validate_frozen_execution(&next, None).unwrap();
         assert!(agent.validate_frozen_execution(&original, None).is_err());
         assert!(agent.validate_frozen_execution(&foreign, None).is_err());
+        assert!(agent.set_model("next").is_err());
         assert!(agent.set_model("ungranted").is_err());
         assert!(pool.select(&actor, "main", "ungranted").is_err());
 

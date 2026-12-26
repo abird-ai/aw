@@ -1,6 +1,9 @@
 //! Trusted-host registration, not a transport/authentication implementation.
 use aw_agent_core::*;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, Weak},
+};
 struct Delegated;
 impl Provider for Delegated {
     fn delegated_binding(&self) -> Option<DelegatedBinding> {
@@ -18,8 +21,18 @@ impl Provider for Delegated {
         Box::pin(async { Err(Error::Denied("unscoped fixture never runs")) })
     }
 }
-struct Local;
+#[derive(Default)]
+struct Local {
+    revoke_on_binding: Mutex<Option<Weak<ProviderAccounts>>>,
+}
 impl Provider for Local {
+    fn delegated_binding(&self) -> Option<DelegatedBinding> {
+        let revoke = self.revoke_on_binding.lock().unwrap().take();
+        if let Some(pool) = revoke {
+            pool.upgrade().unwrap().revoke("personal").unwrap();
+        }
+        None
+    }
     fn stream<'a>(
         &'a self,
         _: &'a [Message],
@@ -59,12 +72,13 @@ fn ordinary_registration_still_refuses_nonlocal_default() {
 }
 #[test]
 fn local_provider_cannot_masquerade_as_device() {
-    assert!(
-        Agent::builder(Arc::new(Local), AgentOptions::new("personal", "m1"))
-            .delegated_account(descriptor(), person(), "owner")
-            .build()
-            .is_err()
-    );
+    assert!(Agent::builder(
+        Arc::new(Local::default()),
+        AgentOptions::new("personal", "m1")
+    )
+    .delegated_account(descriptor(), person(), "owner")
+    .build()
+    .is_err());
 }
 #[test]
 fn wrong_principal_cannot_use_personal_default() {
@@ -107,6 +121,23 @@ fn delegated_set_model_keeps_existing_lease_valid() {
         .unwrap();
     a.set_model("m2").unwrap();
     assert!(lease.revalidate().is_ok());
+}
+#[test]
+fn adding_a_model_cannot_republish_a_grant_revoked_during_binding() -> Result<()> {
+    let provider = Arc::new(Local::default());
+    let mut agent = Agent::builder(provider.clone(), AgentOptions::new("personal", "m1"))
+        .account(descriptor(), person(), "laptop")
+        .build()?;
+    let original = agent.default_selection()?;
+    let pool = Arc::new(agent.provider_accounts());
+    *provider.revoke_on_binding.lock().unwrap() = Some(Arc::downgrade(&pool));
+
+    assert!(matches!(agent.set_model("new"), Err(Error::Denied(_))));
+    assert!(provider.revoke_on_binding.lock().unwrap().is_none());
+    assert_eq!(agent.options().model, "m1");
+    assert!(original.revalidate().is_err());
+    assert!(pool.visible_accounts(&person())?.is_empty());
+    Ok(())
 }
 #[test]
 fn revoked_delegation_is_not_recreated_by_model_change() {

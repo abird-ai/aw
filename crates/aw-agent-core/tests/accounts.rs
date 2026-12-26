@@ -76,6 +76,23 @@ fn shared_requires_explicit_grant() {
     assert!(pool.select(&p("eve"), "team", "m").is_err());
 }
 #[test]
+fn setting_a_default_model_cannot_grant_it_to_other_users() -> Result<()> {
+    let mut team = shared();
+    team.allowed_models.insert("second".into());
+    let mut agent = Agent::builder(fake("team").0, AgentOptions::new("team", "m"))
+        .account(team, p("alice"), "device")
+        .build()?;
+    let pool = agent.provider_accounts();
+    let bob = pool.select(&p("bob"), "team", "m")?;
+    agent.set_model("second")?;
+    bob.revalidate()?;
+    let change = agent.set_model("other");
+    assert!(pool.select(&p("bob"), "team", "other").is_err());
+    assert!(matches!(change, Err(Error::Denied(_))));
+    assert_eq!(agent.default_identity()?.model, "second");
+    bob.revalidate()
+}
+#[test]
 fn explicit_common_all_is_supported() {
     let pool = ProviderAccounts::new("device").unwrap();
     let mut a = shared();

@@ -8180,7 +8180,8 @@ impl Host {
         let same_connection = self.settings.profile_name == binding.profile_hint
             && sessions::destination_fingerprint(&self.settings.profile)?
                 == binding.destination_fingerprint;
-        let clear_method = !same_connection
+        let clear_method = self.account_selector.is_some()
+            || !same_connection
             || self.settings.profile.model.as_ref().is_some_and(|model| model != &binding.model_hint)
             || self.changes_compaction_target(&p)?;
         let mut profile = if same_connection {
@@ -10274,6 +10275,57 @@ mod phase54_cli_tests {
     }
 
     #[test]
+    fn runtime_model_change_cannot_replace_a_same_named_server_account() -> Result<()> {
+        let temp = SelectionRoot(crate::test_support::temp_dir("model-account-collision"));
+        let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, &[], false);
+        let actor = sessions::actor(&host.context, false)?;
+        let store = host.sqlite_store()?;
+        host.settings.profile.models.push("shared".into());
+        let profile = &host.settings.profile;
+        let server = store.create_server_provider_account(
+            &actor,
+            &aw_store::MemorySecretStore::default(),
+            &host.settings.profile_name,
+            profile.kind.account_kind(),
+            &profile.base_url,
+            "team",
+            "local",
+            profile.effective_models(),
+            b"fixture-only",
+        )?;
+        // The personal profile permits /model local-only; the server grant does not.
+        host.settings.profile.models.push("local-only".into());
+        host.account_selector = Some(server.id.clone());
+        host.ensure(false, "shared account")?;
+        let prior = host.current_provider_selection()?;
+        let identity = prior.identity();
+        assert_eq!(identity.account_owner, aw::AccountOwner::Server(server.account_owner));
+        assert_eq!(identity.payer, aw::BillingOwner::Shared(server.payer));
+        assert_eq!(identity.credential_version, server.secret_version);
+        assert_eq!(identity.model, "fixture");
+
+        host.settings.profile.resolve_model("local-only")?;
+        assert!(matches!(
+            host.select_runtime_model("local-only"),
+            Err(Error::Denied(_))
+        ));
+        prior.revalidate()?;
+        assert_eq!(host.account_selector.as_deref(), Some(server.id.as_str()));
+        assert!(prior.same_selection(&host.current_provider_selection()?));
+        let agent = host.agent.as_ref().unwrap();
+        assert!(matches!(
+            agent.provider_accounts().select(agent.actor(), &server.id, "local-only"),
+            Err(Error::Denied(_))
+        ));
+
+        host.select_runtime_model("shared")?;
+        let shared = host.current_provider_selection()?;
+        assert_eq!(shared.identity().model, "shared");
+        shared.validate_model_change_from(&prior)?;
+        Ok(())
+    }
+
+    #[test]
     fn sqlite_pending_compaction_clears_only_on_successful_session_switch() -> Result<()> {
         let temp = SelectionRoot(crate::test_support::temp_dir("sqlite-pending-compaction"));
         let mut host = model_selection_host(&temp.0, aw::ToolMode::Off, &[], false);
@@ -10313,6 +10365,19 @@ mod phase54_cli_tests {
         #[cfg(feature = "workspace")]
         {
             let saved = host.stored()?.clone();
+            host.account_selector = Some("fixture".into());
+            host.initial_compaction = Some("recent".into());
+            assert!(host.configure_compaction(compaction_cli::Command::Ensure).is_err());
+            host.pre_dispatch_retries = 3;
+            assert!(host.activate_saved_session(saved.clone()).is_err());
+            assert_eq!(host.account_selector.as_deref(), Some("fixture"));
+            assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
+
+            host.pre_dispatch_retries = 0;
+            host.activate_saved_session(saved.clone())?;
+            assert!(host.account_selector.is_none());
+            assert!(host.initial_compaction.is_none());
+
             host.select_runtime_model("changed")?;
             host.initial_compaction = Some("recent".into());
             host.activate_saved_session(saved)?;
