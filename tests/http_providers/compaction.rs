@@ -526,6 +526,47 @@ async fn standalone_refuses_stale_authority_and_never_retries_an_uncertain_reque
 }
 
 #[tokio::test]
+async fn responses_cannot_complete_a_message_as_a_tool_call() {
+    let added = json!({"type":"response.output_item.added","output_index":0,
+        "item":{"type":"message","role":"assistant","content":[]}});
+    let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
+    let mut reply = events("", vec![call]);
+    reply.2.splice(..0, format!("data: {added}\n\n").bytes());
+    for in_band in [true, false] {
+        let (base, requests) = script(vec![reply.clone(), answer("after-tool")]).await;
+        let owner = Arc::new(Owner::default());
+        let (mut agent, _http, reports) = native(base, &owner, true);
+        if in_band {
+            install(
+                &mut agent,
+                Mode::InBand {
+                    compact_threshold: 4096,
+                },
+            );
+        }
+        let turn = agent.prompt("source", pending(), |_| Ok(())).await.unwrap();
+        let (headers, body) = requests.into_iter().next().unwrap().await.unwrap();
+        assert!(headers.starts_with("POST /v1/responses "));
+        assert_eq!(body.get("context_management").is_some(), in_band);
+        assert_eq!(body["tools"][0]["name"], "echo");
+        assert_eq!(
+            (
+                turn.outcome,
+                turn.tool_records.len(),
+                owner.starts.load(SeqCst)
+            ),
+            (Outcome::Failed, 0, 1),
+            "in_band={in_band}"
+        );
+        assert_eq!(
+            reports.try_recv().unwrap().outcome,
+            aw::metering::Outcome::Unconfirmed
+        );
+        assert!(reports.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn conflicting_private_item_never_becomes_replayable() {
     let mut reply = events("visible", vec![compact_item(), message("visible")]);
     reply.2 = String::from_utf8(reply.2)

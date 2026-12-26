@@ -130,6 +130,9 @@ rebuilds the Agent, keep the pending name only on the same Session,
 branch, provider and model. Recheck the new menu and authority.
 Native menus can include Compactors and Responses methods; standalone
 needs an owner journal.
+Check Responses function indices against streamed non-function items,
+text, refusals and content parts before releasing calls. Ordinary
+streams can omit the final output list and text indices.
 Keep private windows with the live executor. Recheck live journal scope
 before replay and HTTP dispatch. A paid window incompatible with the
 model's tool settings stays pending, never pruned or resent.

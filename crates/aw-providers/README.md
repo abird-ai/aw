@@ -505,7 +505,12 @@ releases it; no carryover to another method or Session.
 - [Generation](src/provider/mod.rs) validates options and constructs the
   protocol body. [One decoder](src/provider/stream.rs) per invocation handles
   bounded streams. Incomplete calls and conflicting terminal results fail
-  closed. [Live continuations](src/provider/continuation.rs) for Ollama,
+  closed. A Responses function call cannot share its output index with
+  a non-function item, text, refusal or content part. Repeating the
+  function in the final output does not resolve a conflict. To confirm
+  calls, track up to `MAX_MESSAGES` distinct non-function indices.
+  Indices may be sparse; unindexed text does not claim a slot.
+- [Live continuations](src/provider/continuation.rs) for Ollama,
   Responses and reasoning Chat APIs stay bound to the destination, model,
   dialect, controls, available Turn identity, public prefix and tool calls.
   Messages and Gemini use this binding for generation overrides or input

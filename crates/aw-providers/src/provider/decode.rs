@@ -4,12 +4,13 @@ use super::continuation::MAX_REASONING;
 use crate::{config::Dialect, Error, Result};
 pub use aw_agent_core::completion::{CompletionMeta, Usage};
 use aw_agent_core::{
+    limits::MAX_MESSAGES,
     tool::{MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_ROUND},
     ModelReply, ToolCall,
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -297,6 +298,7 @@ pub struct ResponsesDecoder {
     refused: bool,
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
+    non_function_slots: BTreeSet<u64>,
     reasoning: String,
     missing_continuation: bool,
 }
@@ -308,7 +310,31 @@ fn message_refuses(item: &Value) -> bool {
 }
 
 impl ResponsesDecoder {
+    fn note_non_function(&mut self, event: &Value) {
+        // Indices can be sparse. One extra entry marks overflow;
+        // only a reply releasing calls needs a complete check.
+        if self.allow_tools && self.non_function_slots.len() <= MAX_MESSAGES {
+            if let Some(index) = event["output_index"].as_u64() {
+                self.non_function_slots.insert(index);
+            }
+        }
+    }
+
     fn confirm_calls(&mut self, response: &Value) -> Result<()> {
+        // Check only calls about to be released. Structured refusals and
+        // incomplete answers discard calls without confirming them.
+        if !self.calls.is_empty() && self.non_function_slots.len() > MAX_MESSAGES {
+            return Err(Error::Limit(
+                "too many Responses output items to confirm calls",
+            ));
+        }
+        if self
+            .calls
+            .keys()
+            .any(|index| self.non_function_slots.contains(index))
+        {
+            return Err(Error::Protocol("conflicting Responses output item types"));
+        }
         // Some compatible streams omit the aggregate. When present,
         // it must confirm every streamed tool, not replace it.
         if let Some(output) = response.get("output") {
@@ -441,30 +467,21 @@ impl ResponsesDecoder {
         };
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
+                self.note_non_function(&event);
                 self.refused |= kind == "response.refusal.delta";
                 Ok(Decoded {
                     text: text(event.get("delta"))?,
                     done: false,
                 })
             }
-            "response.content_part.added" | "response.content_part.done"
-                if self.structured_answer =>
-            {
-                self.refused |= event["part"]["type"] == "refusal";
+            "response.content_part.added" | "response.content_part.done" => {
+                self.note_non_function(&event);
+                self.refused |= self.structured_answer && event["part"]["type"] == "refusal";
                 Ok(Decoded::default())
             }
-            "response.refusal.done" => {
-                self.refused = true;
-                Ok(Decoded::default())
-            }
-            "response.output_item.added" => {
-                let Some(item) = event.get("item") else {
-                    return Err(Error::Protocol("Responses output item missing"));
-                };
-                self.refused |= self.structured_answer && message_refuses(item);
-                if item["type"] == "function_call" {
-                    self.function_item(output_index()?, item, false)?;
-                }
+            "response.output_text.done" | "response.refusal.done" => {
+                self.note_non_function(&event);
+                self.refused |= kind == "response.refusal.done";
                 Ok(Decoded::default())
             }
             "response.function_call_arguments.delta" => {
@@ -482,12 +499,20 @@ impl ResponsesDecoder {
                 )?;
                 Ok(Decoded::default())
             }
-            "response.output_item.done" => {
-                if let Some(item) = event.get("item") {
-                    self.refused |= self.structured_answer && message_refuses(item);
-                    if item["type"] == "function_call" {
-                        self.function_item(output_index()?, item, true)?;
-                    } else if capture_reasoning && item["type"] == "reasoning" {
+            "response.output_item.added" | "response.output_item.done" => {
+                let complete = kind == "response.output_item.done";
+                let Some(item) = event.get("item") else {
+                    if complete {
+                        return Ok(Decoded::default());
+                    }
+                    return Err(Error::Protocol("Responses output item missing"));
+                };
+                self.refused |= self.structured_answer && message_refuses(item);
+                if item["type"] == "function_call" {
+                    self.function_item(output_index()?, item, complete)?;
+                } else {
+                    self.note_non_function(&event);
+                    if complete && capture_reasoning && item["type"] == "reasoning" {
                         if item["encrypted_content"].as_str().is_none_or(str::is_empty) {
                             self.missing_continuation = true;
                             return Ok(Decoded::default());
@@ -856,6 +881,7 @@ mod tests {
             decoder.structured_answer = true;
             decoder.event(r#"{"type":"response.in_progress","response":{"usage":{"input_tokens":13,"output_tokens":2}}}"#).unwrap();
             decoder.event(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c0","name":"read","arguments":""}}"#).unwrap();
+            decoder.event(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}"#).unwrap();
             assert!(decoder.event(terminal).unwrap().done);
             let reply = decoder.finish().unwrap();
             assert!(reply.tool_calls.is_empty());
@@ -915,14 +941,76 @@ mod tests {
         assert!(dropped
             .event(r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#)
             .is_err());
-        let mut decoder = ResponsesDecoder::with_tools(true);
-        decoder.event(done).unwrap();
-        decoder
-            .event(r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}]}}"#)
-            .unwrap();
-        let reply = decoder.finish().unwrap();
-        assert_eq!(reply.tool_calls.len(), 1);
-        assert_eq!(reply.tool_calls[0].id, "c1");
+        let aggregate = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}]}}"#;
+        let complete = r#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        let decode = |items: &[&str], terminal: &str| -> Result<ModelReply> {
+            let mut decoder = ResponsesDecoder::with_tools(true);
+            for item in items {
+                assert!(!decoder.event(item)?.done);
+            }
+            assert!(decoder.event(terminal)?.done);
+            decoder.finish()
+        };
+        let added = done.replace(".done", ".added");
+        let message = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}"#;
+        let other = message.replace("\"output_index\":0", "\"output_index\":37");
+        let delta = r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#;
+        let content = r#"{"type":"response.content_part.done","output_index":0,"part":{"type":"output_text","text":"hi"}}"#;
+        let text_done = r#"{"type":"response.output_text.done","output_index":0,"text":"hi"}"#;
+        let refusal = r#"{"type":"response.refusal.done","output_index":0,"refusal":"declined"}"#;
+        for reply in [
+            decode(&[done], aggregate),
+            decode(&[&added, done], aggregate),
+            decode(&[&other, done], complete),
+        ] {
+            let reply = reply.unwrap();
+            assert_eq!(reply.tool_calls.len(), 1);
+            assert_eq!(reply.tool_calls[0].id, "c1");
+        }
+        // An optional aggregate cannot erase an indexed item conflict.
+        for (first, second, terminal) in [
+            (added.as_str(), message, aggregate),
+            (message, done, complete),
+            (done, message, complete),
+            (delta, done, complete),
+            (done, content, aggregate),
+            (done, text_done, complete),
+            (refusal, done, complete),
+        ] {
+            assert!(
+                matches!(decode(&[first, second], terminal), Err(Error::Protocol(_))),
+                "{first} then {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_bound_distinct_slots_only_when_confirming_calls() {
+        let terminal = r#"{"type":"response.completed","response":{}}"#;
+        for (slots, with_call) in [
+            (MAX_MESSAGES, true),
+            (MAX_MESSAGES + 1, false),
+            (MAX_MESSAGES + 1, true),
+        ] {
+            let mut decoder = ResponsesDecoder::with_tools(true);
+            for index in 1..=slots {
+                let item = serde_json::json!({"type":"response.output_item.done",
+                    "output_index":index,"item":{"type":"message"}});
+                decoder.event(&item.to_string()).unwrap();
+            }
+            // Repeated evidence at an existing slot costs no new entry.
+            decoder
+                .event(r#"{"type":"response.output_text.done","output_index":1,"text":"ok"}"#)
+                .unwrap();
+            if with_call {
+                decoder.event(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"read","arguments":"{}"}}"#).unwrap();
+            }
+            if with_call && slots > MAX_MESSAGES {
+                assert!(matches!(decoder.event(terminal), Err(Error::Limit(_))));
+            } else {
+                assert!(decoder.event(terminal).unwrap().done);
+            }
+        }
     }
 
     #[test]

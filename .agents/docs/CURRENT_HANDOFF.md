@@ -93,6 +93,9 @@
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or
   OpenRouter budget inactive. A lower output default is not a ceiling.
+- **Responses tool calls.** Reject an index shared with a non-function
+  output item before releasing calls, with or without a private window.
+  Structured refusals and incomplete replies still discard proposals.
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.

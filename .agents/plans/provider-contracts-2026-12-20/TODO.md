@@ -1118,6 +1118,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] A Responses stream announced a message, completed the same slot
+  as a function and repeated it in the final output. With and without
+  an in-band window, loopback ran Echo and made a second request.
+  Check indexed non-function items before confirming calls in either
+  order, even without a final aggregate. Sparse indices remain valid.
+  Both loopbacks now fail with one unconfirmed report, no tool record
+  and no follow-up. An item-only check still released a call sharing
+  an index with text, a refusal or a content part. Include those indices.
+  Structured refusals and incomplete answers still discard proposals.
+  At 1,024 distinct non-function indices a disjoint call succeeds;
+  one more blocks call confirmation, not an ordinary text reply.
+  Final provider media 151/151, HTTP 45/45 full and 37/37 stateless,
+  fmt, scoped strict Clippy, feature checks, CLI build, five schema
+  codecs and structured recovery passed. Two existing minimal warnings.
+  Tool loop 16/16, provider retry 6/6, attachment recovery, Chrome
+  and PTY 16/16 also passed before adding indexed content checks.
+
 - [x] Pending `recent` followed full SQLite and JSONL `/new`, a sibling
   branch and a saved model change. It was lost on first SQLite binding
   and minimal JSONL same-ID resume. Discard it only after a successful
