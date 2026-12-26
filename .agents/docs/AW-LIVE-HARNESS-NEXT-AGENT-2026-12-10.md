@@ -183,8 +183,11 @@ zero or instant. Test both omission and reset, not just the resolved flag.
 Prompt-band selection ignores conflicts below the highest match.
 Chat, Responses and Gemini reconcile split usage before publishing each
 report. A reported total bounds omitted parents without filling them
-in. Gemini totals can precede thoughts. Keep tool prompt work out of
-ordinary tokens and compare candidate details without thoughts.
+in. Gemini totals can precede thoughts or tool counts. On stream loss,
+check bounds without assuming omitted counts are zero. Reconcile known
+modalities at publication; unknown labels cannot be matched across frames.
+Keep tool prompt work out of ordinary tokens and compare candidate details
+without thoughts.
 A nonempty Chat reasoning delta can require a numeric split for
 Attempt::estimate(). Requested effort alone cannot establish usage.
 A partial cache breakdown is not a hit count. Check cached-audio prices

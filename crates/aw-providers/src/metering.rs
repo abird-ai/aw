@@ -261,7 +261,7 @@ impl Pending<'_> {
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         if let Some(mut report) = self.report.take() {
-            report.observation.check_totals();
+            report.observation.check_totals(report.outcome);
             // A failing observer must not replace an already paid answer.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (self.meter.notify)(*report)

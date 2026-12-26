@@ -175,7 +175,7 @@ fn partial_cache_evidence_prevents_a_plain_input_quote() {
     );
 
     let price = |obs: &mut Observation| {
-        obs.check_totals();
+        obs.check_totals(Outcome::Terminal);
         assert!(!obs.invalid_usage);
         tariff.estimate(&obs.usage, None)
     };
@@ -201,6 +201,21 @@ fn partial_cache_evidence_prevents_a_plain_input_quote() {
     assert_eq!(price(&mut chat).estimated_micro_usd(), Some(9));
 }
 
+fn micro_quote(units: &[crate::catalog::RateUnit]) -> Quote {
+    let mut tariff = ReportedTariff::default();
+    for &unit in units {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    Quote {
+        model: "m".into(),
+        origin: PriceOrigin::UserOverride,
+        observed_at: None,
+        tariff,
+    }
+}
+
 #[test]
 fn gemini_modality_counts_cannot_exceed_their_parent_total() {
     use aw_agent_core::completion::Usage;
@@ -217,18 +232,12 @@ fn gemini_modality_counts_cannot_exceed_their_parent_total() {
     };
     pending.terminal(&totals);
     let attempt = pending.report.as_mut().unwrap();
-    let mut tariff = ReportedTariff::default();
-    for unit in [InputToken, VideoInputToken, OutputToken, ReasoningToken] {
-        tariff
-            .per_unit
-            .insert(unit, ReportedRate::Usd("0.000001".into()));
-    }
-    attempt.quote = Some(Quote {
-        model: "m".into(),
-        origin: PriceOrigin::UserOverride,
-        observed_at: None,
-        tariff,
-    });
+    attempt.quote = Some(micro_quote(&[
+        InputToken,
+        VideoInputToken,
+        OutputToken,
+        ReasoningToken,
+    ]));
     let price = |text, candidates, cached| {
         let mut report = attempt.clone();
         let obs = &mut report.observation;
@@ -249,7 +258,7 @@ fn gemini_modality_counts_cannot_exceed_their_parent_total() {
             }}),
             &totals,
         );
-        obs.check_totals();
+        obs.check_totals(Outcome::Terminal);
         report.estimate()
     };
     assert_eq!(price(3, 2, 0).estimated_micro_usd(), Some(12));
@@ -286,7 +295,7 @@ fn gemini_cache_details_must_fit_the_matching_prompt_modality() {
                 &totals,
             );
         }
-        obs.check_totals();
+        obs.check_totals(Outcome::Terminal);
         obs.invalid_usage
     };
     for kind in ["TEXT", "AUDIO"] {
@@ -306,7 +315,7 @@ fn gemini_cache_details_must_fit_the_matching_prompt_modality() {
     ] {
         mixed.gemini(&json!({"usageMetadata":usage}), &totals);
     }
-    mixed.check_totals();
+    mixed.check_totals(Outcome::Terminal);
     assert!(mixed.invalid_usage);
 
     // A revised prompt can precede the corresponding cache correction.
@@ -319,7 +328,7 @@ fn gemini_cache_details_must_fit_the_matching_prompt_modality() {
     ] {
         split.gemini(&json!({"usageMetadata":usage}), &totals);
     }
-    split.check_totals();
+    split.check_totals(Outcome::Terminal);
     assert!(!split.invalid_usage);
 }
 
@@ -360,20 +369,20 @@ fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
         );
     }
     let mut partial = tool.clone();
-    partial.check_totals();
+    partial.check_totals(Outcome::Terminal);
     assert!(partial.additional_work && !partial.invalid_usage);
     let mut overrun = tool.clone();
     overrun.gemini(
         &json!({"usageMetadata":{"toolUsePromptTokenCount":2,"totalTokenCount":11}}),
         &totals,
     );
-    overrun.check_totals();
+    overrun.check_totals(Outcome::Terminal);
     assert!(overrun.invalid_usage);
     tool.gemini(
         &json!({"usageMetadata":{"toolUsePromptTokenCount":3}}),
         &totals,
     );
-    tool.check_totals();
+    tool.check_totals(Outcome::Terminal);
     assert!(tool.additional_work && !tool.invalid_usage);
     assert_eq!(tool.usage.totals.output_tokens, Some(2));
 
@@ -385,7 +394,7 @@ fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
         &json!({"usageMetadata":{"thoughtsTokenCount":3}}),
         &final_counts,
     );
-    obs.check_totals();
+    obs.check_totals(Outcome::Terminal);
     assert!(!obs.invalid_usage && !obs.additional_work);
 
     // Even without a candidate count, TEXT must fit the same frame's total.
@@ -401,7 +410,7 @@ fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
                 "totalTokenCount":9}}),
             &totals,
         );
-        split.check_totals();
+        split.check_totals(Outcome::Terminal);
         assert_eq!(split.invalid_usage, invalid, "initial total: {total}");
     }
 
@@ -416,8 +425,82 @@ fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
         "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":0}]}}),
         &final_counts,
     );
-    obs.check_totals();
+    obs.check_totals(Outcome::Terminal);
     assert!(obs.invalid_usage);
+}
+
+#[test]
+fn gemini_candidate_work_tracks_corrections_not_omissions() {
+    use serde_json::json;
+    let image = |n| json!({"modality":"IMAGE","tokenCount":n});
+    let text = |n| json!({"modality":"TEXT","tokenCount":n});
+    let totals = aw_agent_core::completion::Usage {
+        input_tokens: None,
+        output_tokens: Some(2),
+    };
+    let extra = |first, last| {
+        let mut obs = Observation::default();
+        for details in [first, last] {
+            obs.gemini(
+                &json!({"usageMetadata":{"candidatesTokenCount":2,
+                    "candidatesTokensDetails":details}}),
+                &totals,
+            );
+        }
+        obs.check_totals(Outcome::Terminal);
+        assert!(!obs.invalid_usage);
+        obs.additional_work
+    };
+    assert!(extra(vec![image(1)], vec![text(1)]));
+    assert!(extra(
+        vec![json!({"modality":"OTHER","tokenCount":1})],
+        vec![json!({"modality":"UNKNOWN","tokenCount":0})],
+    ));
+    assert!(!extra(vec![image(1)], vec![image(0), text(2)]));
+}
+
+#[test]
+fn gemini_unconfirmed_total_can_precede_thoughts_or_tools() {
+    use serde_json::json;
+    let profile = Profile::for_endpoint(
+        crate::config::ProviderKind::Gemini,
+        "https://example.invalid",
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let meter = Meter::new("work", move |attempt| tx.send(attempt).unwrap()).unwrap();
+    let totals = aw_agent_core::completion::Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(2),
+    };
+    let finish = |total, thoughts, tools, terminal| {
+        let mut pending = meter.begin(&profile, "m", None, None);
+        pending.report.as_mut().unwrap().quote = Some(micro_quote(&[InputToken, OutputToken]));
+        pending.observation().gemini(
+            &json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2,
+                "totalTokenCount":total,"toolUsePromptTokenCount":tools, "thoughtsTokenCount":thoughts}}),
+            &totals,
+        );
+        if terminal {
+            pending.terminal(&totals);
+        }
+        drop(pending);
+        rx.try_recv().unwrap().estimate()
+    };
+    for bad in [
+        finish(8, None, None, false),
+        finish(12, Some(0), Some(0), false),
+        finish(12, None, Some(0), true),
+    ] {
+        assert!(bad.gaps.contains(&Gap::InconsistentCounters));
+    }
+    for partial in [
+        finish(12, None, Some(0), false),
+        finish(12, Some(0), None, false),
+    ] {
+        assert_eq!(partial.gaps, [Gap::UnconfirmedStream].into());
+        assert_eq!(partial.subtotal_pico_usd, Some(9_000_000));
+        assert_eq!(partial.total_pico_usd(), None);
+    }
 }
 
 #[test]
@@ -438,7 +521,7 @@ fn gemini_unpriced_modalities_still_bound_partial_usage() {
             }}),
             &totals,
         );
-        obs.check_totals();
+        obs.check_totals(Outcome::Terminal);
         assert!(obs.additional_work);
         obs.invalid_usage
     };
@@ -451,7 +534,28 @@ fn gemini_unpriced_modalities_still_bound_partial_usage() {
     assert!(invalid(prompt, 9));
     assert!(invalid(cached, 9));
     assert!(invalid(candidates, 9));
-    assert!(!invalid(tools, 12));
+    assert!(!invalid(tools.clone(), 12));
+
+    // Without labels a zero cannot rule out the earlier unpriced tool
+    // work. An explicit tool parent still decides the exact split.
+    let mut obs = Observation::default();
+    obs.gemini(&json!({"usageMetadata":tools}), &Usage::default());
+    obs.gemini(
+        &json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2,
+        "totalTokenCount":12,"toolUsePromptTokensDetails":[
+            {"modality":"UNKNOWN","tokenCount":0}
+        ]}}),
+        &totals,
+    );
+    let mut partial = obs.clone();
+    partial.check_totals(Outcome::Terminal);
+    assert!(partial.additional_work && !partial.invalid_usage);
+    obs.gemini(
+        &json!({"usageMetadata":{"toolUsePromptTokenCount":0}}),
+        &totals,
+    );
+    obs.check_totals(Outcome::Terminal);
+    assert!(obs.invalid_usage);
 }
 
 #[test]
@@ -466,13 +570,13 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
     );
     frame(json!({"total_tokens":9, "output_tokens_details":{"reasoning_tokens":2}}));
     frame(json!({"output_tokens":2}));
-    obs.check_totals();
+    obs.check_totals(Outcome::Terminal);
     assert!(!obs.invalid_usage);
     assert_eq!(obs.usage.reasoning, Some(2));
 
     let mut bad = obs.clone();
     bad.openai(&json!({"usage":{"input_tokens":8}}), "", true);
-    bad.check_totals();
+    bad.check_totals(Outcome::Terminal);
     assert!(bad.invalid_usage);
 
     let mut chat = Observation::default();
@@ -482,7 +586,7 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
         "",
         false,
     );
-    chat.check_totals();
+    chat.check_totals(Outcome::Terminal);
     assert!(chat.invalid_usage);
 
     // No reported prompt count. Reads and even a partial write must fit
@@ -500,7 +604,7 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
         false,
     );
     assert!(!split.invalid_usage);
-    split.check_totals();
+    split.check_totals(Outcome::Terminal);
     assert!(split.invalid_usage);
     assert_eq!(split.usage.totals.input_tokens, None);
 
@@ -526,7 +630,7 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
         for usage in [first, last] {
             obs.openai(&json!({"usage":usage}), "", true);
         }
-        obs.check_totals();
+        obs.check_totals(Outcome::Terminal);
         obs.invalid_usage
     };
     let input = revised(
@@ -572,7 +676,7 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
         "",
         true,
     );
-    partial.check_totals();
+    partial.check_totals(Outcome::Terminal);
     assert!(!partial.invalid_usage);
     assert_eq!(partial.usage.reasoning, Some(2));
     assert_eq!(partial.usage.totals.output_tokens, None);
@@ -584,7 +688,7 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
     ] {
         messages.messages(&json!({"usage":usage}), &Default::default());
     }
-    messages.check_totals();
+    messages.check_totals(Outcome::Terminal);
     assert_eq!([input, output, writes, messages.invalid_usage], [true; 4]);
 }
 
@@ -607,7 +711,7 @@ fn router_execution_counts_follow_the_last_search_update() {
                 false,
             );
         }
-        obs.check_totals();
+        obs.check_totals(Outcome::Terminal);
         assert!(!obs.invalid_usage);
         obs.additional_work
     };
@@ -624,7 +728,7 @@ fn contradictory_totals_do_not_discard_the_independent_charge() {
         ..Default::default()
     };
     obs.openai(&serde_json::from_str(raw).unwrap(), raw, false);
-    obs.check_totals();
+    obs.check_totals(Outcome::Terminal);
     assert!(obs.invalid_usage && obs.additional_work);
     assert_eq!(obs.usage.web_searches, Some(2));
     assert_eq!(obs.byok, Some(true));

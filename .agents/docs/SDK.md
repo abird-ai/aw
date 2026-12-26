@@ -1757,8 +1757,11 @@ for attempt in reports.try_iter() {
   pricing during dispatch. Refresh explicitly for **future** attempts.
 - One report per HTTP dispatch attempt, including on drop. No report on
   preflight refusal. `Terminal` describes the wire, not successful attachment
-  or payment. `Unconfirmed` preserves partial observations. Identity-aware
-  calls carry the original `InvocationContext`; plain streams do not.
+  or payment. `Unconfirmed` preserves partial observations. An interrupted
+  Gemini stream can have a reported total but no final thought or tool
+  count. An unexplained remainder alone does not prove a contradiction.
+  Identity-aware calls carry the original `InvocationContext`; plain
+  streams do not.
   Keep account, payer and route metadata private. No prompt, answer,
   private reasoning, raw credential or credential verifier is exported.
 - [Usage and rates](../../crates/aw-providers/README.md#meter-one-http-attempt):

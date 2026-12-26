@@ -104,8 +104,9 @@
   counts at delivery. Totals bound missing parents without supplying
   billable quantities. Chat reasoning deltas, unlike requested effort,
   can leave the ordinary output split unknown. Gemini keeps candidate
-  detail separate from thoughts and tool work. OpenRouter compares final
-  executions and searches.
+  detail separate from thoughts and tool work. Corrections replace
+  known modalities. Stream loss does not establish zero thoughts or
+  tool work. OpenRouter compares final executions and searches.
   Cache details or fewer misses than prompt tokens can reveal a missing
   read count. A later update cannot erase an impossible breakdown or
   conflicting Ollama route. Keep answers and independent charges.

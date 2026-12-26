@@ -385,10 +385,12 @@ user's settings elsewhere.
   stream loss. A total bounds the missing prompt or output count after
   subtracting disjoint work, but never supplies it. A complete hit/miss
   split must also agree with an exact remainder.
-  A Gemini `totalTokenCount` can precede the final candidate or thought
-  count. Even unpriced modalities must fit. Tool prompt tokens can
-  explain part of that total but remain `AdditionalWork`, not ordinary
-  input or output. Neither totals nor cache misses are extra billable units.
+  A Gemini `totalTokenCount` can precede the final candidate, thought
+  or tool count. After stream loss, check bounds and complete splits;
+  omitted thoughts or tool work need not be zero. Even unpriced
+  modalities must fit. Tool prompt tokens can explain part of that
+  total but remain `AdditionalWork`, not ordinary input or output.
+  Neither totals nor cache misses are extra billable units.
 - A nonempty Chat `reasoning_content` delta is evidence of reasoning,
   not a token count. With positive output and no numeric split,
   `Attempt::estimate()` reports `MissingDetail(ReasoningToken)` and
@@ -396,6 +398,9 @@ user's settings elsewhere.
   Requested effort alone does not show usage. The meter retains only
   a nonserialized presence flag, not the content or its length.
 - Gemini tool prompt details can prove extra work without a scalar count.
+  A later zero can clear a known modality's `AdditionalWork`, not an
+  earlier contradiction. Unknown labels are not retained, so a zero
+  for one cannot cancel earlier unrecognized work.
   OpenRouter compares executed calls with reported web searches at
   delivery. Excess executions, deferred tools and separate server-tool
   costs prevent a full estimate. Requested calls are not executions.

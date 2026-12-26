@@ -543,6 +543,17 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Gemini kept `AdditionalWork` after a corrected candidate IMAGE
+  count of zero. Use final known counts; keep omitted siblings and
+  positive evidence from unknown labels. With 7 prompt, 2 candidate
+  and 12 total tokens, stream loss before the thought or tool count
+  caused a false contradiction. Keep the 9 µUSD two-rate subtotal and
+  `UnconfirmedStream`, never a complete estimate. An overrun or a
+  complete mismatched split still fails. An unknown zero cannot rule
+  out earlier tool work. Provider 145/145, HTTP full 39/39 and
+  stateless 31/31, fmt, strict scoped Clippy, builds, five codecs,
+  attachments and structured recovery passed.
+
 - [x] Chat priced all output as ordinary after a nonempty private
   reasoning delta without a token split (9 µUSD). The same loopback
   now retains only the 7 µUSD input subtotal. High effort alone, null

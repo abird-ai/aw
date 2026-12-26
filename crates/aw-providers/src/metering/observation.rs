@@ -1,6 +1,6 @@
 //! Cumulative provider counters. Details are subsets of the corresponding
 //! totals, not additional tokens. None never means a confirmed zero.
-use super::{Charge, Currency};
+use super::{Charge, Currency, Outcome};
 use aw_agent_core::completion::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -72,6 +72,9 @@ struct Modalities {
     image: Option<u64>,
     document: Option<u64>,
     other: Option<u64>,
+    // No stored labels to match against later zeros. Only the latest
+    // aggregate bounds the count, but the evidence of work survives.
+    saw_other_work: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,6 +177,7 @@ impl Modalities {
                     frame.other = frame.other.unwrap_or(0).checked_add(n);
                     *invalid |= frame.other.is_none();
                     self.other = frame.other;
+                    self.saw_other_work |= n != 0;
                     continue;
                 }
             };
@@ -185,6 +189,14 @@ impl Modalities {
 
     fn known(&self) -> [Option<u64>; 5] {
         [self.text, self.audio, self.video, self.image, self.document]
+    }
+
+    fn beyond_text_and_audio(&self) -> bool {
+        self.saw_other_work
+            || [self.video, self.image, self.document]
+                .into_iter()
+                .flatten()
+                .any(|n| n > 0)
     }
 
     fn minimum(&self) -> Option<u64> {
@@ -273,7 +285,7 @@ impl GeminiChecks {
         input: Option<u64>,
         reads: Option<u64>,
         thoughts: Option<u64>,
-        at_delivery: bool,
+        terminal: bool,
     ) -> bool {
         let (Some(candidates), Some(tools)) = (self.candidates.minimum(), self.tools.minimum())
         else {
@@ -284,11 +296,12 @@ impl GeminiChecks {
         {
             return true;
         }
-        // A later frame may supply thoughts or tool work. Positive tool
-        // detail without its parent remains only a lower bound at delivery.
+        // Only a terminal stream can rule out a later thought or tool
+        // count. Tool detail without its parent is still a lower bound.
         let complete = self.candidate_tokens.is_some()
-            && (at_delivery || thoughts.is_some())
-            && (self.tool_tokens.is_some() || (at_delivery && tools == 0));
+            && (terminal || thoughts.is_some())
+            && (self.tool_tokens.is_some()
+                || (terminal && tools == 0 && !self.tools.saw_other_work));
         let parts = [
             Some(self.candidate_tokens.unwrap_or(candidates)),
             thoughts,
@@ -319,7 +332,7 @@ impl Observation {
     }
 
     // Compare cumulative components at publication, not midway through a split update.
-    pub(super) fn check_totals(&mut self) {
+    pub(super) fn check_totals(&mut self, outcome: Outcome) {
         let b = &self.usage;
         let Some(g) = &self.gemini else {
             self.invalid_usage |= b.invalid_details(self.reported_total);
@@ -329,14 +342,19 @@ impl Observation {
             return;
         };
 
-        self.additional_work |=
-            g.tools.minimum() != Some(0) || g.tool_tokens.is_some_and(|n| n > 0);
+        self.additional_work |= g.prompt.saw_other_work
+            || g.prompt.document.is_some_and(|n| n > 0)
+            || g.cache.beyond_text_and_audio()
+            || g.candidates.beyond_text_and_audio()
+            || g.tools.saw_other_work
+            || g.tools.minimum() != Some(0)
+            || g.tool_tokens.is_some_and(|n| n > 0);
         self.invalid_usage |= g.invalid(
             self.reported_total,
             b.totals.input_tokens,
             b.cache_read,
             b.reasoning,
-            true,
+            outcome == Outcome::Terminal,
         );
     }
 
@@ -477,22 +495,6 @@ impl Observation {
             tools: g.tools.observe(&u["toolUsePromptTokensDetails"], invalid),
         };
         *invalid |= frame.invalid(total, prompt, cached, thoughts, false);
-        self.additional_work |= [
-            frame.prompt.document,
-            frame.prompt.other,
-            frame.cache.video,
-            frame.cache.image,
-            frame.cache.document,
-            frame.cache.other,
-            frame.candidates.video,
-            frame.candidates.image,
-            frame.candidates.document,
-            frame.candidates.other,
-            frame.tools.other,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|n| n != 0);
         b.audio_input = g.prompt.audio;
         b.video_input = g.prompt.video;
         b.image_tokens = g.prompt.image;
