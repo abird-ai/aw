@@ -228,6 +228,7 @@ impl Ui {
             "git" => {
                 self.show_view(WorkspaceView::Git);
                 let p = self.layout.focused;
+                self.clear_git_controls(p);
                 let result = match rest {
                     "changes" => self.git.set_mode(p, git::Mode::Changes),
                     "worktrees" => self.git.set_mode(p, git::Mode::Worktrees),
@@ -370,8 +371,13 @@ impl Ui {
                     })
                 ) {
                     let n = self.git.panes.entry(pane).or_default();
-                    n.filter = rest.into();
-                    n.selected = 0;
+                    if n.peek_pending() || n.peek_info().is_some_and(|info| info.text.is_some()) {
+                        self.notice = "Filter a loaded Git directory or inventory".into();
+                        accepted = false;
+                    } else {
+                        n.filter = rest.into();
+                        n.selected = 0;
+                    }
                 } else if let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned()
                 {
                     let n = self.nav.entry((pane, kind)).or_default();

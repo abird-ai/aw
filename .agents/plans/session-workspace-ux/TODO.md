@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `eaf4f5b9` — Local file Activity
+
+- Link observed direct calls and successful Batch nodes to their exact
+  parent in native Activity and standalone browser Files.
+
 ### `2c4863f6` — Native first send
 
 - [x] Linux first send (2026-12-27): bare `aw w` used invalid zero
@@ -140,9 +145,9 @@ surfaces before closing this plan.
 - [ ] Build Changed / Touched / All files and independent Git inventory.
   Handle overlapping roots, multiple repositories/worktrees, ordinary and
   temporary folders, held pins, authorized external leaves and revocation.
-- [ ] Extend `aw-git` with bounded, read-only commit tree/blob browsing through
-  the same Git boundary. Preserve exact working tree/index bases, compare and
-  immutable Review; no checkout as a side effect of branch navigation.
+- [x] Browse committed trees and text through bounded `aw-git` snapshots.
+  Keep comparison, immutable Review and live working tree/index separate.
+  Native inspection is transient, at the exact local launch checkout only.
 - [ ] Deliver Source / Changes / Activity with evidence-backed edit comparisons,
   retained-version policy and links back to tool calls. Distinguish attributable,
   pre-existing, mixed, external, reverted and unknown edits. No guessed diffs.
@@ -200,6 +205,19 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Native committed source · 2026-12-27**
+
+- `cargo test --offline --locked -p aw-cli --bin aw -- workspace::`:
+  244 passed, one ignored. `cargo test --offline --locked -p aw-git --tests`:
+  35 passed. Covered branch and detached HEAD pins, ref changes, unavailable
+  tip, cursor/filter restoration, sibling panes, cancellation, checkout
+  replacement and refusal above the launch directory.
+- Full CLI in an isolated Linux home: `python3 -B tests/native_tui_pty.py`
+  passed all 18 with Bash available. Verified committed vs live text and
+  scrolling, unchanged index and working file, no Session database.
+  Formatting, strict CLI Clippy and Workspace-only check passed (existing
+  reduced-build warnings). No remote snapshots, durable pins or attachment.
 
 **Local file Activity · 2026-12-27**
 

@@ -1246,7 +1246,14 @@ impl Ui {
             return;
         }
         let palette = crate::tui::theme::palette_for(&self.ui_config);
-        if kind != Navigator::Sessions
+        let peeking = kind == Navigator::Git
+            && self
+                .git
+                .panes
+                .get(&id)
+                .is_some_and(|nav| nav.peek_info().is_some());
+        if !peeking
+            && kind != Navigator::Sessions
             && rows.height >= 5
             && rows.width >= 14
             && self.snapshot.session.is_none()
@@ -1279,6 +1286,9 @@ impl Ui {
                 rows.y += 1;
                 rows.height = rows.height.saturating_sub(1);
             }
+            if peeking && self.draw_git_peek(frame, id, &mut rows) {
+                return;
+            }
             let (mode, display, info, items, selected) = {
                 let nav = self.git.panes.entry(id).or_default();
                 let items = nav.rows();
@@ -1292,8 +1302,10 @@ impl Ui {
                         Some(git::Item::Change(_)) => "Enter  View diff",
                         Some(git::Item::Worktree(_)) => "Enter  Open worktree",
                         Some(git::Item::Branch(_)) => "Enter  Compare",
+                        Some(git::Item::Snapshot(_)) => "Enter  Open",
                         Some(_) => "Enter  Toggle",
                         None if !nav.filter.is_empty() => "No matches",
+                        None if peeking => "Empty directory",
                         None if nav.mode == git::Mode::Changes => "No changes",
                         None => "No entries",
                     }
@@ -1311,7 +1323,7 @@ impl Ui {
                     selected,
                 )
             };
-            if rows.height > 0 {
+            if !peeking && rows.height > 0 {
                 let mode_area = rows;
                 let display_toggle =
                     (mode == git::Mode::Changes && mode_area.width >= 4).then(|| Rect {
@@ -1369,6 +1381,25 @@ impl Ui {
                 }
                 rows.y = rows.y.saturating_add(consumed);
                 rows.height = rows.height.saturating_sub(consumed);
+            }
+            if !peeking && mode == git::Mode::Branches && self.git.can_peek(id) && rows.height > 2 {
+                let mut actions = chrome::take_rows(&mut rows, 1);
+                if !items.is_empty() {
+                    self.link(
+                        frame,
+                        actions,
+                        "v View",
+                        Control::GitBrowse(id, git_views::Browse::Branch),
+                    );
+                    actions.x = actions.x.saturating_add(8);
+                    actions.width = actions.width.saturating_sub(8);
+                }
+                self.link(
+                    frame,
+                    actions,
+                    "H HEAD",
+                    Control::GitBrowse(id, git_views::Browse::Head),
+                );
             }
             if rows.height > 0 {
                 frame.render_widget(
@@ -1443,6 +1474,7 @@ impl Ui {
                                     Style::default().fg(color)
                                 }
                                 git::Item::Worktree(_) => Style::default().fg(palette.accent),
+                                git::Item::Snapshot(_) => Style::default().fg(palette.foreground),
                                 git::Item::Branch(branch) => {
                                     if branch.current {
                                         Style::default()

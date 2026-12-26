@@ -72,6 +72,22 @@ container/group without coupling their resource roots. Selecting an existing
 verified worktree changes only that Git navigator's context; branch Enter is
 read-only comparison. Files and the current Agent retain their bindings.
 
+**Committed source in native Branches.** With an active local Git
+binding at the exact launch root, `v` opens the listed branch object and
+`H` resolves HEAD once (also when detached). Enter descends one level;
+Esc cancels a pending read or goes back, restoring the previous cursor and
+filter. `refresh` rereads the same commit. If the ref moved, `V` explicitly
+opens the latest root. If the live tip is unavailable, the pinned tree
+remains readable while its objects and checkout binding are valid.
+Returning to an old Branches listing does not retarget its rows; refresh
+that listing before opening a changed ref.
+
+The navigator retains one transient page and its commit, not a Review,
+Files grant or saved tab. The same bounded `aw-git` reads described below
+run on the existing worker. A changed binding, layout restore or closure
+invalidates old replies. Discovery of an enclosing checkout, selecting
+another worktree and remote Git access do not enable this view.
+
 New terminals default to the Session directory. With **Terminal directory →
 Selected Git**, a host shell uses the focused local Git navigator or exact
 Diff repository. The launch worker revalidates that binding; an unavailable

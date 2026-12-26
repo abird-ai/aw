@@ -337,6 +337,40 @@ class NativeTerminal(unittest.TestCase):
         self.assertNotIn("PinnedOnly", json.dumps(body))
         self.assertTrue(list(self.home.rglob("sessions.sqlite3")))
 
+    def git_fixture(self, root, *paths):
+        env = {"AW_GIT": shutil.which("git"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        for args in (("init", "-qb", "ui/preview"), ("add", *paths),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")):
+            subprocess.run([env["AW_GIT"], *args], env={**env, "HOME": str(root)}, cwd=root, check=True)
+        return env
+
+    def test_committed_source_stays_in_the_git_navigator(self):
+        with tempfile.TemporaryDirectory() as project:
+            root = Path(project)
+            path = root / "pinned.txt"
+            path.write_text("FromCommit\n" + "line\n" * 45 + "EndOfBlob\n")
+            env = self.git_fixture(root, path.name)
+            path.write_text("LiveOnly\n")
+            index = root / ".git/index"
+            original = index.read_bytes()
+
+            self.launch("w", unconfigured=True, cwd=root, env=env)
+            self.expect(b"pinned.txt")
+            self.expect(b"* ui/preview", b"\x1bOP>git branches\r")
+            self.expect(b"pinned.txt", b"v")
+            self.expect(b"FromCommit", b"\r")
+            self.expect(b"EndOfBlob", b"\x1b[F")
+            self.expect(b"Open", b"\x1b")
+            self.expect(b"Compare", b"\x1b")
+            self.expect(b"pinned.txt", b"H")
+            self.expect(b"FromCommit", b"\r")
+            self.expect(LEAVE, b"\x1bOP/quit\r")
+            self.finished(0)
+            self.assertNotIn(b"LiveOnly", self.output)
+            self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
+            self.assertEqual(index.read_bytes(), original)
+            self.assertEqual(path.read_text(), "LiveOnly\n")
+
     def test_cold_subdirectory_keeps_files_local_while_reviewing_git(self):
         project = tempfile.TemporaryDirectory()
         self.addCleanup(project.cleanup)
@@ -346,10 +380,7 @@ class NativeTerminal(unittest.TestCase):
         path = folder / "one.txt"
         path.write_text("IndexOnly\n")
         (repo / "sibling.txt").write_text("OutsideFilesRoot\n")
-        env = {"AW_GIT": shutil.which("git"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
-        for args in (("init", "-qb", "ui/preview"), ("add", "src/one.txt", "sibling.txt"),
-                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")):
-            subprocess.run([env["AW_GIT"], *args], env={**env, "HOME": project.name}, cwd=repo, check=True)
+        env = self.git_fixture(repo, "src/one.txt", "sibling.txt")
         path.write_text("WorkingCopy\n")
         index = repo / ".git/index"
         original = index.read_bytes()

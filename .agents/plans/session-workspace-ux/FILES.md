@@ -235,6 +235,7 @@ disclosure and deletion rules.
 
 Implementation anchors: [Git contract](../../docs/GIT.md),
 [scoped views](../workspace-views/README.md), [tools](../../docs/TOOLS.md),
-[SDK](../../docs/SDK.md). Existing `aw-git` comparison is not a
-general branch-tree browser; add the missing bounded object reads there,
-not via renderer shell commands.
+[SDK](../../docs/SDK.md). Both native and browser views reuse
+`aw_git::Repository::snapshot` and its bounded directory and blob reads,
+not renderer shell commands. Native inspection is transient and restricted
+to the exact launch checkout; comparison and live Files remain separate.

@@ -226,6 +226,7 @@ impl Ui {
                     self.reveal_pane(Owner::Git(context))?
                 };
                 self.git.reveal(pane, &review)?;
+                self.clear_git_controls(pane);
                 pane
             }
             _ => return Err("Focus the corresponding file or Review first".into()),

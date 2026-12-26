@@ -335,6 +335,13 @@ In Worktrees and Branches, `*` marks the selected checkout or current
 branch. Local branches show their short names; `remote:` marks remote-tracking
 refs, not a change of machine. Filter by the short name or full Git ref.
 
+When the launch directory is the checkout root, **Git → Branches** offers
+`v` to browse the selected commit or `H` for HEAD. Enter still compares
+a branch. Inside the [read-only tree](GIT.md), Enter opens a directory
+or text file; arrows and Page Up/Down scroll source, Home resets and
+Esc goes back. `refresh` keeps the commit pinned. Use `V` for the latest
+tree when the ref moves. This changes neither the checkout nor your draft.
+
 Choose **Open Git repository…** (`git-open PATH`) to add a Git navigator and
 its document group. Preview stays with the originating container and preserves
 Explorer focus even if another pane becomes focused while Git is working.

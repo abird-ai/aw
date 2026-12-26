@@ -44,7 +44,16 @@ impl Ui {
         let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned() else {
             return false;
         };
-        let step = self.hit_regions.iter().filter(|region| matches!(region.hit, Hit::NavigatorRow { pane: id, kind: k, .. } if id == pane && k == kind)).count().saturating_sub(1).max(1);
+        let height = if kind == Navigator::Git && self.git_source_open(pane) {
+            self.hit_regions
+                .iter()
+                .rev()
+                .find(|r| matches!(r.hit, Hit::Pane(id) if id == pane))
+                .map_or(1, |r| usize::from(r.area.height))
+        } else {
+            self.hit_regions.iter().filter(|region| matches!(region.hit, Hit::NavigatorRow { pane: id, kind: k, .. } if id == pane && k == kind)).count()
+        };
+        let step = height.saturating_sub(1).max(1);
         if kind == Navigator::Git {
             let state = self.git.panes.entry(pane).or_default();
             state.selected = if down {
@@ -68,6 +77,19 @@ impl Ui {
         let (target, original) = match self.layout.panes.get(&pane).cloned() {
             Some(Pane::Navigator { kind }) => {
                 let current = if kind == Navigator::Git {
+                    if self
+                        .git
+                        .panes
+                        .get(&pane)
+                        .is_some_and(git::Nav::peek_pending)
+                    {
+                        self.notice = "Wait for Git before filtering".into();
+                        return;
+                    }
+                    if self.git_source_open(pane) {
+                        self.notice = "Esc to filter the committed directory".into();
+                        return;
+                    }
                     self.git.panes.entry(pane).or_default().filter.clone()
                 } else {
                     self.nav.entry((pane, kind)).or_default().filter.clone()
@@ -574,6 +596,11 @@ impl Ui {
         self.last_tab_click = None;
         match control {
             Control::Connect => self.settings_input(SettingsInput::ProviderSetup),
+            Control::GitBrowse(pane, action) => {
+                if self.browse_git(pane, action) && self.layout.focused != pane {
+                    self.apply(Action::Focus(pane));
+                }
+            }
             Control::StartHere(pane) => {
                 if !self.can_start_here(pane) {
                     self.notice =
@@ -1081,6 +1108,7 @@ impl Ui {
             }
             Hit::GitMode { pane, mode } => {
                 self.apply(Action::Focus(pane));
+                self.clear_git_controls(pane);
                 if let Err(error) = self.git.set_mode(pane, mode) {
                     self.notice = error;
                 }
@@ -1542,6 +1570,9 @@ impl Ui {
                 return;
             }
             KeyCode::Esc => {
+                if self.browse_git(pane, git_views::Browse::Back) {
+                    return;
+                }
                 if self.back_to_center_draft() {
                     return;
                 }
@@ -1617,7 +1648,33 @@ impl Ui {
             }
             if kind == Navigator::Git {
                 let n = self.git.panes.entry(pane).or_default();
+                let source = n.peek_info().is_some_and(|p| p.text.is_some());
                 match key.code {
+                    KeyCode::Char('v')
+                        if n.mode == git::Mode::Branches && key.modifiers.is_empty() =>
+                    {
+                        self.browse_git(pane, git_views::Browse::Branch);
+                    }
+                    KeyCode::Char('H')
+                        if n.mode == git::Mode::Branches
+                            && KeyModifiers::SHIFT.contains(key.modifiers) =>
+                    {
+                        self.browse_git(pane, git_views::Browse::Head);
+                    }
+                    KeyCode::Char('V')
+                        if KeyModifiers::SHIFT.contains(key.modifiers)
+                            && n.peek_info().is_some_and(|p| p.tip != git::Tip::Pinned) =>
+                    {
+                        self.browse_git(pane, git_views::Browse::Latest);
+                    }
+                    KeyCode::Left if source => n.source_column = n.source_column.saturating_sub(8),
+                    KeyCode::Right if source => n.source_column = n.source_column.saturating_add(8),
+                    KeyCode::Home if source => {
+                        n.selected = 0;
+                        n.source_column = 0;
+                    }
+                    KeyCode::End if source => n.selected = usize::MAX,
+                    KeyCode::Enter | KeyCode::Char('l') if source => {}
                     KeyCode::Up | KeyCode::Char('k') => n.selected = n.selected.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => n.selected = n.selected.saturating_add(1),
                     KeyCode::Char('t') if n.mode == git::Mode::Changes => {

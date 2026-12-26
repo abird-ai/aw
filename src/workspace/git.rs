@@ -1,5 +1,6 @@
 //! Human Git navigation: bounded worker, explicit scope, no agent context injection.
 use super::background::Executor;
+mod peek;
 #[cfg(all(feature = "net", feature = "surfaces"))]
 mod remote;
 #[cfg(all(feature = "net", feature = "surfaces"))]
@@ -36,6 +37,7 @@ pub enum Item {
     Change(Change),
     Worktree(Worktree),
     Branch(Branch),
+    Snapshot(usize),
     #[cfg(all(feature = "net", feature = "surfaces"))]
     Remote(remote::Selection),
 }
@@ -68,18 +70,68 @@ pub struct Nav {
     pub worktrees: Vec<Worktree>,
     pub branches: Vec<Branch>,
     pub selected: usize,
+    pub source_column: usize,
     pub filter: String,
     pub collapsed: BTreeSet<String>,
     pub remembered: BTreeMap<Mode, (usize, String)>,
     pub notice: String,
     pub(super) pending: Option<Pending>,
     pub loaded: bool,
+    peek: Option<peek::Peek>,
+    peek_cursor: Option<(usize, String)>,
     origin: Option<Origin>,
     context_id: Option<GitContextId>,
     access: Option<Access>,
     #[cfg(all(feature = "net", feature = "surfaces"))]
     remote_inventory: Option<(std::time::Instant, remote::Inventory)>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tip {
+    Pinned,
+    Moved,
+    Unavailable,
+}
+
+// Index the bounded blob once on the worker, not on every scroll or repaint.
+pub struct Source {
+    text: String,
+    rows: Vec<usize>,
+}
+
+impl Source {
+    fn new(text: String) -> Self {
+        let mut offset = 0;
+        let rows = text
+            .split_inclusive('\n')
+            .map(|line| {
+                let start = offset;
+                offset += line.len();
+                start
+            })
+            .collect();
+        Self { text, rows }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn lines_from(&self, row: usize) -> std::str::Lines<'_> {
+        let start = self.rows.get(row).copied().unwrap_or(self.text.len());
+        self.text[start..].lines()
+    }
+}
+
+pub struct PeekInfo<'a> {
+    pub reference: &'a str,
+    pub commit: &'a str,
+    pub path: &'a str,
+    pub tip: Tip,
+    pub incomplete: bool,
+    pub text: Option<&'a Source>,
+}
+
 const CHANGE_GROUPS: [ChangeGroup; 4] = [
     ChangeGroup::Conflicts,
     ChangeGroup::Staged,
@@ -230,6 +282,7 @@ impl Nav {
                 .map(|group| (group, aw_workspace::editor::display(&selection.item.label))),
             _ => return Err(missing.into()),
         };
+        self.discard_peek();
         self.filter.clear();
         if let Some((group, path)) = parents {
             self.collapsed.remove(&format!("group:{group:?}"));
@@ -268,7 +321,22 @@ impl Nav {
         self.filter = filter;
     }
 
+    fn clear_inventory(&mut self) {
+        self.discard_peek();
+        self.pending = None;
+        self.repo = None;
+        self.status = None;
+        self.worktrees.clear();
+        self.branches.clear();
+    }
+
     pub fn rows(&self) -> Vec<Row> {
+        if self.peek.is_some() {
+            return self
+                .live_peek()
+                .map(|p| p.rows(&self.filter))
+                .unwrap_or_default();
+        }
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if let Some((_, inventory)) = &self.remote_inventory {
             return inventory.rows(self);
@@ -606,8 +674,8 @@ impl IndexRequest {
     }
 }
 
-#[derive(Clone)]
 enum Job {
+    Peek(peek::Read),
     Refresh {
         reveal: Option<String>,
     },
@@ -642,6 +710,7 @@ enum ReplyKind {
 }
 enum ReadError {
     Other(String),
+    StalePeek,
     #[cfg(all(feature = "net", feature = "surfaces"))]
     Remote(remote_reader::ReadFailure),
 }
@@ -654,6 +723,9 @@ impl ReadError {
     fn message(self) -> String {
         match self {
             Self::Other(message) => message,
+            Self::StalePeek => {
+                "Launch checkout unavailable or changed; reconnect Git explicitly".into()
+            }
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Self::Remote(failure) => failure.into(),
         }
@@ -661,11 +733,12 @@ impl ReadError {
 }
 pub struct Reply {
     ticket: u64,
-    origin: Origin,
+    pub(super) origin: Origin,
     kind: ReplyKind,
     result: Result<Data, ReadError>,
 }
 enum Data {
+    Peek(peek::Page, peek::Step),
     Inventory {
         repo: Repository,
         status: Option<Status>,
@@ -729,11 +802,19 @@ pub(super) fn fixture_git() -> PathBuf {
 }
 
 fn execute(request: &Request) -> Result<Data, ReadError> {
-    let check_launch = || -> aw_git::Result<()> {
+    let peeking = matches!(request.job, Job::Peek(_));
+    let check_launch = || -> Result<(), ReadError> {
         if let Some(identity) = &request.launch_identity {
-            if !identity.is_current(&request.root)? {
-                return Err(aw_git::Error::Invalid("original launch directory changed"));
+            match identity.is_current(&request.root) {
+                Ok(true) => {}
+                _ if peeking => return Err(ReadError::StalePeek),
+                Ok(false) => {
+                    return Err(aw_git::Error::Invalid("original launch directory changed").into())
+                }
+                Err(error) => return Err(aw_git::Error::from(error).into()),
             }
+        } else if peeking {
+            return Err(ReadError::StalePeek);
         }
         Ok(())
     };
@@ -746,12 +827,21 @@ fn execute(request: &Request) -> Result<Data, ReadError> {
             ))?
             .clone(),
         Some(_) => return Err(aw_git::Error::Stale.into()),
+        None if peeking => return Err(ReadError::StalePeek),
         None => {
             let git = git_program(request.git.as_deref()).map_err(ReadError::Other)?;
             Repository::discover(git, &request.root)?
         }
     };
     let data: aw_git::Result<Data> = match &request.job {
+        Job::Peek(read) => match read.load(&repo) {
+            // A binary blob or stale ref must not evict a still-authorized pin.
+            Err(_) if repo.validate_binding().is_err() => return Err(ReadError::StalePeek),
+            Err(aw_git::Error::Stale) => Err(aw_git::Error::Invalid(
+                "branch changed or unavailable; refresh Branches",
+            )),
+            result => result,
+        },
         Job::Review(change) => Ok(Data::Review {
             review: repo.review(change)?,
             branch: None,
@@ -782,9 +872,8 @@ fn execute(request: &Request) -> Result<Data, ReadError> {
             })
         }
     };
-    let data = data?;
     check_launch()?;
-    Ok(data)
+    Ok(data?)
 }
 // The renderer only borrows immutable display data. The Local variant alone
 // owns the raw patch suitable for an explicit index effect; Access owns the repository.
@@ -916,6 +1005,17 @@ impl Views {
             revision: 0,
         }
     }
+    // A sibling pane change must still fence queued root/index actions, but
+    // isn't a layout restore. Navigation is checked against each pane below.
+    pub fn bindings_changed(&mut self) {
+        self.root_pending = None;
+        self.admissions.clear();
+        #[cfg(all(feature = "net", feature = "surfaces"))]
+        for pin in self.remote_pins.values_mut() {
+            pin.pending = None;
+        }
+    }
+
     /// Active navigators admit completions. Dormant serialized bindings retain
     /// grants, while displayed immutable Diff references retain their exact repo.
     pub fn sync(
@@ -968,14 +1068,13 @@ impl Views {
                     _ => true,
                 };
             if changed {
-                nav.pending = None;
+                nav.clear_inventory();
                 #[cfg(all(feature = "net", feature = "surfaces"))]
                 let suspend = nav.loaded
                     && nav.context_id.as_ref().is_some_and(|old| {
                         remote_id(&old.0) && next.is_none_or(|(_, id)| id == old)
                     });
                 nav.loaded = false;
-                nav.repo = None;
                 #[cfg(all(feature = "net", feature = "surfaces"))]
                 if suspend {
                     // Reconcile must not silently retry a suspended remote navigator.
@@ -991,9 +1090,6 @@ impl Views {
                     nav.clear_remote_projection();
                     nav.notice.clear();
                 }
-                nav.status = None;
-                nav.worktrees.clear();
-                nav.branches.clear();
                 nav.access = None;
             }
             nav.origin = next.map(|(origin, _)| *origin);
@@ -1232,6 +1328,15 @@ impl Views {
             .get(&pane)
             .ok_or("Git navigator is unavailable")?;
         let origin = nav.origin.ok_or("Git navigator is not active")?;
+        let peeking = matches!(job, Job::Peek(_));
+        if nav.peek_pending() || (peeking && nav.pending.is_some()) {
+            return Err("Git request still pending".into());
+        }
+        if peeking && !self.can_peek(pane) {
+            return Err(
+                "Committed source requires the original local checkout at the launch root".into(),
+            );
+        }
         let context_id = nav.context_id.clone().ok_or("Git context is unavailable")?;
         let access = self.contexts.access(&context_id);
         if access.is_none()
@@ -1248,7 +1353,7 @@ impl Views {
         }
         let request = Request {
             access: access.clone(),
-            launch_identity: if access.is_none() {
+            launch_identity: if peeking || access.is_none() {
                 self.contexts.launch_identity.clone()
             } else {
                 None
@@ -1271,10 +1376,14 @@ impl Views {
         })?;
         let nav = self.panes.get_mut(&pane).ok_or("Git navigator closed")?;
         nav.pending = Some(pending);
+        nav.peek_cursor = peeking.then(|| (nav.selected, nav.filter.clone()));
         nav.notice.clear();
         Ok(())
     }
     pub fn refresh(&mut self, pane: Id) -> std::result::Result<(), String> {
+        if let Some(peek) = self.panes.get(&pane).and_then(|nav| nav.peek.as_ref()) {
+            return self.request(pane, Job::Peek(peek.refresh()));
+        }
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if self.panes.get(&pane).is_some_and(|nav| {
             nav.pending.is_some() && nav.access.as_ref().and_then(Access::remote).is_some()
@@ -1285,7 +1394,7 @@ impl Views {
     }
     pub fn ensure(&mut self, pane: Id) {
         let nav = self.panes.entry(pane).or_default();
-        if !nav.loaded && nav.pending.is_none() {
+        if !nav.loaded && nav.peek.is_none() && nav.pending.is_none() {
             if let Err(error) = self.refresh(pane) {
                 let nav = self.panes.entry(pane).or_default();
                 nav.loaded = true;
@@ -1295,6 +1404,7 @@ impl Views {
     }
     pub fn set_mode(&mut self, pane: Id, mode: Mode) -> std::result::Result<(), String> {
         let nav = self.panes.entry(pane).or_default();
+        nav.discard_peek();
         if nav.mode != mode {
             nav.pending = None;
         }
@@ -1359,6 +1469,7 @@ impl Views {
         }
         // Only local modes may be reloaded. The normal origin, binding and
         // ticket checks fence this selection just like an explicit Refresh.
+        nav.discard_peek();
         nav.select_mode(mode);
         nav.selected = 0;
         nav.filter.clear();
@@ -1380,6 +1491,13 @@ impl Views {
             Some(Item::Change(change)) => self.request(pane, Job::Review(change)),
             Some(Item::Worktree(worktree)) => self.request(pane, Job::Select(worktree)),
             Some(Item::Branch(branch)) => self.request(pane, Job::Compare(branch)),
+            Some(Item::Snapshot(index)) => {
+                let read = nav
+                    .live_peek()
+                    .ok_or("Git snapshot unavailable")?
+                    .child(index)?;
+                self.request(pane, Job::Peek(read))
+            }
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Some(Item::Remote(selection)) => self.request(pane, Job::RemoteOpen(selection)),
             Some(Item::Folder(key)) | Some(Item::Heading(key)) => {
@@ -1433,6 +1551,25 @@ impl Views {
         else {
             return None;
         };
+        // Esc cancels navigation, not a confirmed loss of the exact Git
+        // binding. A result for a retired binding cannot evict a new one.
+        if let Err(ReadError::StalePeek) = result {
+            let requested = requested_access.as_ref()?;
+            if self.contexts.access(&context_id)?.same_binding(requested) {
+                self.revision = self.revision.wrapping_add(1);
+                let notice = ReadError::StalePeek.message();
+                for nav in self.panes.values_mut().filter(|nav| {
+                    nav.access
+                        .as_ref()
+                        .is_some_and(|a| a.same_binding(requested))
+                }) {
+                    nav.clear_inventory();
+                    nav.loaded = true;
+                    nav.notice.clone_from(&notice);
+                }
+            }
+            return None;
+        }
         let nav = self.panes.get(&origin.pane)?;
         let pending = nav.pending?;
         if pending.ticket != ticket
@@ -1448,6 +1585,9 @@ impl Views {
                 .access(&context_id)
                 .is_none_or(|current| !current.same_binding(requested))
             {
+                if nav.peek_pending() {
+                    self.panes.get_mut(&origin.pane)?.clear_inventory();
+                }
                 return None;
             }
         } else if context_id != GitContextId::launch()
@@ -1461,7 +1601,10 @@ impl Views {
         }
         let nav = self.panes.get_mut(&origin.pane)?;
         nav.pending = None;
-        nav.loaded = true;
+        let cursor = nav.peek_cursor.take();
+        if cursor.is_none() {
+            nav.loaded = true;
+        }
         self.revision = self.revision.wrapping_add(1);
         #[cfg(all(feature = "net", feature = "surfaces"))]
         let result = if let Some(reader) = requested_access.as_ref().and_then(Access::remote) {
@@ -1491,6 +1634,10 @@ impl Views {
             }
         };
         match data {
+            Data::Peek(page, step) => {
+                nav.show_page(page, step, cursor?);
+                None
+            }
             Data::Grant(grant) => Some(Event::Selected {
                 origin,
                 result: Ok(grant),
@@ -1924,11 +2071,16 @@ mod capability_tests {
             }
         }
     }
+    fn finish_read(views: &mut Views) {
+        let response = reply(views);
+        if let Err(error) = response.result {
+            panic!("Git read failed: {}", error.message());
+        }
+        assert!(views.response(response).is_none());
+    }
     fn load(views: &mut Views, pane: Id) {
         views.refresh(pane).unwrap();
-        let response = reply(views);
-        assert!(response.result.is_ok());
-        assert!(views.response(response).is_none());
+        finish_read(views);
         assert!(views.panes[&pane].status.is_some());
     }
     fn request_review(views: &mut Views, pane: Id) {
@@ -1950,6 +2102,191 @@ mod capability_tests {
             }
             _ => panic!("Expected an exact-origin immutable review"),
         }
+    }
+
+    #[test]
+    fn committed_source_stays_pinned_until_latest_and_restores_cursors() {
+        let f = Fixture::new();
+        let src = f.other.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.txt"), "other file").unwrap();
+        let tracking = "refs/remotes/origin/other";
+        let publish = |text: &str| {
+            fs::write(src.join("x[1].txt"), text).unwrap();
+            f.run(&f.other, &["add", "src"]);
+            f.run(&f.other, &["commit", "--no-gpg-sign", "-m", "source"]);
+            f.run(&f.other, &["update-ref", tracking, "HEAD"]);
+        };
+        publish("branch only\nsecond line\n");
+        let (mut views, other) = f.views();
+        sync(&mut views, &other, 1, &[]);
+        assert!(views.peek(11, true).is_err()); // No implicit launch discovery.
+        views.set_mode(11, Mode::Branches).unwrap();
+        finish_read(&mut views);
+        assert!(views.can_peek(11));
+        assert!(!views.can_peek(21));
+        let nav = views.panes.get_mut(&11).unwrap();
+        nav.filter = "other".into();
+        nav.selected = 1; // Tracking ref, not the local branch with the same short name.
+        views.peek(11, false).unwrap();
+        // Move the cursor during the read. Back returns to the invoking row.
+        views.panes.get_mut(&11).unwrap().selected = 0;
+        finish_read(&mut views);
+        let info = views.panes[&11].peek_info().unwrap();
+        assert_eq!(info.reference, tracking);
+        let commit = info.commit.to_owned();
+        assert_eq!(info.tip, Tip::Pinned);
+
+        publish("new tip\n");
+        views.refresh(11).unwrap();
+        finish_read(&mut views);
+        assert_eq!(views.panes[&11].peek_info().unwrap().tip, Tip::Moved);
+        views.panes.get_mut(&11).unwrap().filter = "src".into();
+        views.open(11).unwrap();
+        finish_read(&mut views);
+        let nav = views.panes.get_mut(&11).unwrap();
+        nav.filter = ".txt".into();
+        nav.selected = 1;
+        views.open(11).unwrap();
+        finish_read(&mut views);
+        let nav = views.panes.get_mut(&11).unwrap();
+        assert!(nav.rows().is_empty());
+        assert_eq!((nav.selected, nav.source_column), (0, 0));
+        nav.selected = 1;
+        nav.source_column = 3;
+        views.refresh(11).unwrap();
+        finish_read(&mut views);
+        let nav = &views.panes[&11];
+        let info = nav.peek_info().unwrap();
+        assert_eq!(info.commit, commit);
+        assert_eq!(info.path, "src/x[1].txt");
+        let text = info.text.unwrap();
+        assert_eq!(text.text, "branch only\nsecond line\n");
+        assert_eq!(text.lines_from(1).next(), Some("second line"));
+        assert_eq!(info.tip, Tip::Moved);
+        assert_eq!((nav.selected, nav.source_column), (1, 3));
+        assert!(views.back(11).unwrap());
+        finish_read(&mut views);
+        let nav = &views.panes[&11];
+        assert_eq!(
+            (nav.selected, nav.filter.as_str(), nav.source_column),
+            (1, ".txt", 0)
+        );
+        views.latest(11).unwrap();
+        finish_read(&mut views);
+        let latest = views.panes[&11].peek_info().unwrap();
+        assert_ne!(latest.commit, commit);
+        assert_eq!(latest.tip, Tip::Pinned);
+        assert_eq!(latest.path, "/");
+        assert!(views.back(11).unwrap());
+        assert!(!views.back(11).unwrap());
+        let nav = &views.panes[&11];
+        assert_eq!((nav.selected, nav.filter.as_str()), (1, "other"));
+        // The old listing must not silently resolve the new object.
+        views.peek(11, false).unwrap();
+        let stale = reply(&mut views);
+        assert!(stale.result.is_err());
+        assert!(views.response(stale).is_none());
+        assert!(views.panes[&11].peek_info().is_none());
+    }
+
+    #[test]
+    fn detached_head_peek_rejects_cancelled_rebound_and_closed_replies() {
+        let f = Fixture::new();
+        f.run(&f.root, &["update-ref", "--no-deref", "HEAD", "HEAD"]);
+        let (mut views, other) = f.views();
+        sync(&mut views, &other, 1, &[]);
+        load(&mut views, 11);
+        views.peek(11, true).unwrap();
+        let cancelled = reply(&mut views);
+        assert!(cancelled.result.is_ok());
+        assert!(views.back(11).unwrap());
+        views.peek(11, true).unwrap();
+        assert!(views.response(cancelled).is_none());
+        assert!(views.panes[&11].peek_info().is_none());
+        finish_read(&mut views);
+        assert_eq!(views.panes[&11].peek_info().unwrap().reference, "HEAD");
+        views.open(11).unwrap();
+        finish_read(&mut views);
+        f.run(&f.root, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+        assert!(views.back(11).unwrap());
+        finish_read(&mut views);
+        assert_eq!(views.panes[&11].peek_info().unwrap().tip, Tip::Unavailable);
+        f.run(&f.root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        views.open(11).unwrap();
+        let rebound = reply(&mut views);
+        assert!(rebound.result.is_ok());
+        views
+            .contexts
+            .rebind(&GitContextId::launch(), f.grant(&f.root))
+            .unwrap();
+        assert!(views.panes[&11].peek_info().is_none());
+        assert!(views.response(rebound).is_none());
+        assert!(views.panes[&11].pending.is_none());
+        sync(&mut views, &other, 1, &[]);
+        views.peek(11, true).unwrap();
+        let closed = reply(&mut views);
+        assert!(closed.result.is_ok());
+        views.sync(1, &[], &BTreeSet::new(), &BTreeSet::new());
+        sync(&mut views, &other, 1, &[]);
+        assert!(views.response(closed).is_none());
+        assert!(views.panes[&11].peek_info().is_none());
+    }
+
+    #[test]
+    fn launch_subdirectory_cannot_peek_an_enclosing_checkout() {
+        let f = Fixture::new();
+        let subdir = f.root.join("nested");
+        fs::create_dir(&subdir).unwrap();
+        let mut views = Views::new(subdir, Executor::new().unwrap());
+        views.sync(
+            1,
+            &[(10, 11, GitContextId::launch())],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        views.set_mode(11, Mode::Branches).unwrap();
+        finish_read(&mut views);
+        assert!(!views.can_peek(11));
+        assert!(views.peek(11, false).is_err());
+        assert!(views.peek(11, true).is_err());
+        assert!(views.panes[&11].pending.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_repository_binding_clears_committed_source() {
+        let f = Fixture::new();
+        let (mut views, other) = f.views();
+        sync(&mut views, &other, 1, &[]);
+        load(&mut views, 11);
+        views.peek(11, true).unwrap();
+        finish_read(&mut views);
+        fs::rename(f.root.join(".git"), f.parent.join("old-git")).unwrap();
+        views.refresh(11).unwrap();
+        let stale = reply(&mut views);
+        let retired = Reply {
+            ticket: stale.ticket,
+            origin: stale.origin,
+            kind: stale.kind.clone(),
+            result: Err(ReadError::StalePeek),
+        };
+        assert!(views.back(11).unwrap()); // Cancel before delivery.
+        assert!(views.response(stale).is_none());
+        let nav = &views.panes[&11];
+        assert!(nav.peek_info().is_none() && nav.rows().is_empty());
+        assert!(!views.can_peek(11));
+
+        fs::rename(f.parent.join("old-git"), f.root.join(".git")).unwrap();
+        views
+            .contexts
+            .rebind(&GitContextId::launch(), f.grant(&f.root))
+            .unwrap();
+        sync(&mut views, &other, 1, &[]);
+        views.peek(11, true).unwrap();
+        finish_read(&mut views);
+        assert!(views.response(retired).is_none());
+        assert!(views.panes[&11].peek_info().is_some());
     }
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
@@ -2039,6 +2376,7 @@ mod capability_tests {
         let mut views = Views::new(fixture.root.clone(), Executor::new().unwrap());
         let remote = views.contexts.install(Grant::Remote(reader)).unwrap();
         sync(&mut views, &remote, 1, &[]);
+        assert!(views.peek(21, true).is_err());
         load(&mut views, 11);
         let local = review(&mut views, 11);
         views.refresh(21).unwrap();

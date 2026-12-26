@@ -1,6 +1,179 @@
 //! Git view origins bind human navigation to exact repositories, never Agent roots.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Browse {
+    Branch,
+    Head,
+    Latest,
+    Back,
+}
+
+impl Ui {
+    pub(super) fn browse_git(&mut self, pane: Id, action: Browse) -> bool {
+        if !matches!(
+            self.layout.panes.get(&pane),
+            Some(Pane::Navigator {
+                kind: Navigator::Git
+            })
+        ) {
+            return false;
+        }
+        let result = match action {
+            Browse::Branch => self.git.peek(pane, false).map(|_| true),
+            Browse::Head => self.git.peek(pane, true).map(|_| true),
+            Browse::Latest => self.git.latest(pane).map(|_| true),
+            Browse::Back => self.git.back(pane),
+        };
+        match result {
+            Ok(false) => return false,
+            Ok(true) => {
+                self.notice.clear();
+                self.clear_git_controls(pane);
+            }
+            Err(error) => self.notice = error,
+        }
+        true
+    }
+
+    // Row indices and an active filter refer to the page that painted them.
+    pub(super) fn clear_git_controls(&mut self, pane: Id) {
+        if matches!(self.search.as_ref().map(|s| &s.target),
+            Some(SearchTarget::Navigator { pane: id, kind: Navigator::Git }) if *id == pane)
+        {
+            self.search = None;
+        }
+        self.hit_regions.retain(|r| {
+            !matches!(r.hit,
+            Hit::NavigatorRow { pane: id, kind: Navigator::Git, .. }
+                | Hit::Control(Control::GitBrowse(id, _))
+                | Hit::GitMode { pane: id, .. } if id == pane)
+        });
+    }
+
+    pub(super) fn git_source_open(&self, pane: Id) -> bool {
+        self.git
+            .panes
+            .get(&pane)
+            .and_then(git::Nav::peek_info)
+            .is_some_and(|peek| peek.text.is_some())
+    }
+
+    // Keep committed bytes entirely inside the navigator. No File target,
+    // editable Review, durable view or automatic prompt attachment.
+    pub(super) fn draw_git_peek(
+        &mut self,
+        frame: &mut Frame<'_>,
+        pane: Id,
+        area: &mut Rect,
+    ) -> bool {
+        let palette = crate::tui::theme::palette_for(&self.ui_config);
+        let Some(nav) = self.git.panes.get_mut(&pane) else {
+            return false;
+        };
+        let Some(info) = nav.peek_info() else {
+            return false;
+        };
+        let reference = info
+            .reference
+            .strip_prefix("refs/heads/")
+            .unwrap_or(info.reference);
+        let heading = format!(
+            "{:.12} · {}",
+            info.commit,
+            aw_git::escape_bytes(reference.as_bytes())
+        );
+        let width = area.width;
+        frame.render_widget(
+            Paragraph::new(chrome::caption(&heading, width))
+                .style(Style::default().fg(palette.accent)),
+            chrome::take_rows(area, 1),
+        );
+        frame.render_widget(
+            Paragraph::new(chrome::caption(info.path, width)),
+            chrome::take_rows(area, 1),
+        );
+        let latest = info.tip != git::Tip::Pinned;
+        let incomplete = info.incomplete;
+        let source = info.text.is_some();
+        let mut actions = chrome::take_rows(area, 1);
+        let extra = if latest && width < 18 {
+            chrome::take_rows(area, 1)
+        } else {
+            Rect::default()
+        };
+        if latest || incomplete {
+            let warning = match (info.tip, incomplete) {
+                (git::Tip::Moved, true) => "Moved · partial list",
+                (git::Tip::Moved, _) => "Ref moved · pinned",
+                (git::Tip::Unavailable, true) => "No tip · partial list",
+                (git::Tip::Unavailable, _) => "Tip unavailable",
+                (git::Tip::Pinned, _) => "Partial listing",
+            };
+            frame.render_widget(
+                Paragraph::new(warning).style(Style::default().fg(palette.warning)),
+                chrome::take_rows(area, 1),
+            );
+        }
+        if let Some(text) = info.text {
+            let status = chrome::take_rows(area, 1);
+            let total = text.len();
+            let mut view = Viewport::default();
+            view.configure(total, area.height.into(), false);
+            view.scroll(nav.selected.min(total) as isize);
+            let start = view.offset();
+            let offset = nav.source_column;
+            let hint = if nav.pending.is_some() {
+                "Working…".into()
+            } else if !nav.notice.is_empty() {
+                chrome::caption(&nav.notice, width)
+            } else if total == 0 {
+                "Empty file".into()
+            } else {
+                format!("{} / {}  ←→ +{}", start + 1, total, offset)
+            };
+            frame.render_widget(
+                Paragraph::new(hint).style(Style::default().fg(palette.muted)),
+                status,
+            );
+            let end = offset.saturating_add(width.into());
+            let visible = text
+                .lines_from(start)
+                .take(area.height.into())
+                .map(|line| {
+                    // Each projected character occupies at least one cell.
+                    let limit = line.char_indices().nth(end).map_or(line.len(), |(i, _)| i);
+                    let safe = aw_editor::display(&line[..limit]);
+                    Line::from(cell_slice(&safe, offset, end).1)
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(visible), *area);
+            nav.selected = start;
+            self.hit(*area, Hit::Pane(pane));
+        }
+        self.link(
+            frame,
+            actions,
+            "Esc Back",
+            Control::GitBrowse(pane, Browse::Back),
+        );
+        if latest {
+            actions.x = actions.x.saturating_add(10);
+            actions.width = actions.width.saturating_sub(10);
+            if actions.width < 8 {
+                actions = extra;
+            }
+            self.link(
+                frame,
+                actions,
+                "V Latest",
+                Control::GitBrowse(pane, Browse::Latest),
+            );
+        }
+        source
+    }
+}
+
 /// Captured on the UI thread, admitted on the executor immediately before spawn.
 pub(super) struct TerminalRoot {
     pub path: PathBuf,
@@ -256,7 +429,7 @@ impl Ui {
             })
             .collect::<Vec<_>>();
         if bindings != self.git_bindings {
-            self.git_epoch = self.git_epoch.saturating_add(1);
+            self.git.bindings_changed();
             self.git_bindings = bindings;
         }
         let reviews = self
@@ -547,7 +720,17 @@ impl Ui {
         // A refresh may arrive after its previous cache aged out between UI ticks.
         #[cfg(all(feature = "net", feature = "surfaces"))]
         self.expire_remote_documents();
+        let pane = reply.origin.pane;
+        let revision = self.git.revision;
+        let peeking = self
+            .git
+            .panes
+            .get(&pane)
+            .is_some_and(|nav| nav.peek_pending() || nav.peek_info().is_some());
         let Some(event) = self.git.response(reply) else {
+            if peeking && revision != self.git.revision {
+                self.clear_git_controls(pane);
+            }
             // Lazy launch discovery updates inventory without opening a document.
             self.reconcile_git_views();
             return;
@@ -1210,6 +1393,58 @@ mod tests {
             "{header}"
         );
         assert_eq!(ui.terminal_root(true).unwrap().path, repo.a);
+    }
+
+    #[test]
+    fn committed_source_does_not_replace_the_draft_or_live_bindings() {
+        let repo = Repo::new();
+        let mut ui = fixture(&repo);
+        let pane = ui.layout.focused;
+        ui.git.set_mode(pane, git::Mode::Branches).unwrap();
+        settle(&mut ui);
+        let layout = ui.layout.clone();
+        let draft = (ui.draft.text().to_owned(), ui.draft.cursor());
+        let files = ui.current_file_scope();
+        let root = ui.snapshot.agent_root.clone();
+        let head = repo.run(&repo.a, &["rev-parse", "HEAD"]);
+        assert!(draw(&mut ui).contains("v View"));
+        ui.activate_control(Control::GitBrowse(pane, Browse::Branch));
+        settle(&mut ui);
+        for label in ["src/", "lib.rs"] {
+            assert!(draw(&mut ui).contains(label));
+            ui.git.open(pane).unwrap();
+            settle(&mut ui);
+        }
+        let source = draw(&mut ui);
+        assert!(source.contains("// BASE 0"));
+        assert!(!source.contains("ALPHA雪"));
+        assert!(ui.git_source_open(pane));
+        assert!(ui.navigator_page(true));
+        assert!(!draw(&mut ui).contains("// BASE 0"));
+        assert_eq!(ui.layout, layout);
+        assert_eq!(ui.snapshot.agent_root, root);
+        assert_eq!(ui.current_file_scope(), files);
+        assert_eq!((ui.draft.text().to_owned(), ui.draft.cursor()), draft);
+        assert!(ui.git.reviews.is_empty());
+        assert_eq!(repo.run(&repo.a, &["rev-parse", "HEAD"]), head);
+
+        let row = ui.git.panes[&pane].selected;
+        open_other(&mut ui, &repo);
+        assert!(ui.git_source_open(pane));
+        assert_eq!(ui.git.panes[&pane].selected, row);
+        ui.apply(Action::Focus(pane));
+        for _ in 0..2 {
+            assert!(ui.browse_git(pane, Browse::Back));
+            settle(&mut ui);
+        }
+        assert!(draw(&mut ui).contains("src/"));
+        ui.start_search();
+        assert!(ui.search.is_some());
+        ui.activate_control(Control::GitBrowse(pane, Browse::Back));
+        assert!(ui.search.is_none());
+        assert!(ui.git.panes[&pane].peek_info().is_none());
+        assert!(!ui.hit_regions.iter().any(|r| matches!(r.hit,
+            Hit::NavigatorRow { pane: id, .. } if id == pane)));
     }
 
     #[test]

@@ -37,6 +37,7 @@ impl ReviewSlot {
 pub(super) enum Control {
     Connect,
     StartHere(Id),
+    GitBrowse(Id, git_views::Browse),
     Dashboard(Id),
     Review(Id),
     Slot(Id, ReviewSlot),

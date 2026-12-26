@@ -42,6 +42,7 @@ impl Ui {
             }) => {
                 self.git.panes.get(&pane).is_some_and(|nav| {
                     nav.mode == git::Mode::Changes
+                        && nav.peek_info().is_none()
                         && nav.repo.as_ref().map(|repo| repo.root()) == s.agent_root.as_deref()
                 }) && self
                     .layout
