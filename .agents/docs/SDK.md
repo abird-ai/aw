@@ -1772,6 +1772,10 @@ for attempt in reports.try_iter() {
   Dispatch checks the destination and actual credential against the pin;
   a mismatch leaves the attempt unquoted. No network or file lookup for
   pricing during dispatch. Refresh explicitly for **future** attempts.
+  A different reported model adds `Gap::DifferentModel`. The subtotal
+  still uses the requested model's card, even if both cards are pinned.
+  The reported charge remains available, but there is no total or
+  comparison.
 - One report per HTTP dispatch attempt, including on drop. No report on
   preflight refusal. `Terminal` describes the wire, not successful attachment
   or payment. `Unconfirmed` preserves partial observations. An interrupted

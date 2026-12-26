@@ -839,6 +839,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] OpenRouter Chat loopback: pin `alias` and `routed` at 1 and
+  2 µUSD/token, remove both prices, report `routed` only at stop.
+  Each 4/2 trailer retained 12,000,001 pico-credits. The alias kept
+  a 6 µUSD subtotal, only `DifferentModel`, no comparison. Direct
+  selection gave 12 µUSD and +1 picoUSD only at explicit parity.
+  Three focused HTTP tests passed. Kept the cheaper substituted
+  model case in the catalog fixture. `cargo test -p aw-providers
+  --features prompt-media --lib` 168/168, fmt and strict provider
+  Clippy passed. No production change.
+
 - [x] On `0da8b127`, Gemini reported one prompt token each for
   `OTHER` and `UNKNOWN`, but two cached `OTHER` tokens. A corrected
   trailer left a 4 µUSD subtotal on the live attempt. Now the reply

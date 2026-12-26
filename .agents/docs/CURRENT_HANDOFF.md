@@ -174,6 +174,8 @@
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
   The meter's name selects the rate card, not a name on the cache.
   Missing rates on a named card stay unknown even with shared prices.
+  A model substitution keeps the requested quote and any reported
+  charge, but rules out a total or comparison.
   Manual catalogs hide discovery prices, not saved overrides. Check
   quote freshness separately from the model's observation time.
   A picoUSD sum can overflow even when each line fits. Keep those

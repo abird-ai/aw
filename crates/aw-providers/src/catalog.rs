@@ -1364,7 +1364,7 @@ mod tests {
             .unwrap();
         let mut pending = meter.begin(&profile, "m", None, None);
         price.input_micro_usd_per_mtok = 0;
-        cache.set_price(&profile, "m", price).unwrap();
+        cache.set_price(&profile, "m", price.clone()).unwrap();
         let usage = Breakdown::from_disjoint_tokens(1, 1, 0, 0, 0, 0).unwrap();
         pending.terminal(&usage.totals);
         drop(pending);
@@ -1388,9 +1388,24 @@ mod tests {
             .record_charge(report.id, Charge::parse(Currency::Usd, "0").unwrap())
             .is_err());
         assert_eq!(report.observation.reported_charge, Some(late));
-        report.observation.reported_model = Some("other".into());
-        assert!(report.estimate().gaps.contains(&Gap::DifferentModel));
-        assert!(report.compare(CreditPolicy::UsdOnly).is_none());
+
+        // A reported substitution cannot select the cheaper card, even if pinned.
+        cache.set_price(&profile, "other", price).unwrap();
+        let meter = meter.with_rates(&cache, &profile, "other").unwrap();
+        let mut pending = meter.begin(&profile, "m", None, None);
+        pending
+            .observation()
+            .openai(&serde_json::json!({"model":"other"}), "", false);
+        pending.terminal(&usage.totals);
+        drop(pending);
+        let mut routed = rx.try_recv().unwrap();
+        routed.record_charge(routed.id, late).unwrap();
+        let estimate = routed.estimate();
+        assert_eq!(routed.quote.as_ref().unwrap().model, "m");
+        assert_eq!(estimate.gaps, [Gap::DifferentModel].into());
+        assert_eq!(estimate.subtotal_pico_usd, Some(3_000_000));
+        assert_eq!(estimate.total_pico_usd(), None);
+        assert!(routed.compare(CreditPolicy::UsdOnly).is_none());
 
         // A later detail must not erase reasoning that exceeded the completion total.
         let mut pending = meter.begin(&profile, "m", None, None);

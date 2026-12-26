@@ -251,7 +251,8 @@ or mandatory reasoning observation. Native refresh need not report it.
 With thinking denied and default-on selected, Flash-Lite needs explicit
 zero or instant. Test both omission and reset, not just the resolved flag.
 Pin the whole card for the meter's connection, not the cache handle's
-name. Removing an override cannot reprice an existing pin.
+name. Neither removing an override nor reporting another model
+replaces the requested model's pinned rates.
 Manual catalogs hide reported rates, not user prices. A fixed rate
 can remain visible after its discovery quote expires.
 Prompt-band selection ignores conflicts and unknown UTC conditions
