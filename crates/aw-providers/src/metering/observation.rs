@@ -371,6 +371,13 @@ impl Observation {
         );
     }
 
+    // Cached text and audio already have their own Breakdown fields.
+    pub(super) fn has_other_cache_reads(&self) -> bool {
+        self.gemini
+            .as_ref()
+            .is_some_and(|g| g.cache.beyond_text_and_audio())
+    }
+
     // Compare cumulative components at publication, not midway through a split update.
     pub(super) fn check_totals(&mut self, outcome: Outcome) {
         let b = &self.usage;
@@ -393,7 +400,7 @@ impl Observation {
 
         self.additional_work |= g.prompt.saw_other_work
             || g.prompt.document.is_some_and(|n| n > 0)
-            || g.cache.beyond_text_and_audio()
+            || self.has_other_cache_reads()
             || g.candidates.beyond_text_and_audio()
             || g.tools.saw_other_work
             || g.tools.minimum() != Some(0)

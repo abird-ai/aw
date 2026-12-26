@@ -125,10 +125,11 @@ fn signed_delta<S: serde::Serializer>(n: &i128, serializer: S) -> Result<S::Ok, 
 }
 
 #[derive(Default)]
-struct Reasoning {
-    observed: bool,
+struct Evidence {
+    saw_reasoning: bool,
     // Gemini adds reported thoughts to candidates. Chat splits inclusive output.
-    additive: bool,
+    additive_reasoning: bool,
+    other_cache_reads: bool,
 }
 
 impl Attempt {
@@ -142,9 +143,11 @@ impl Attempt {
                 self.quote.as_ref(),
                 &obs.usage,
                 self.started_at,
-                Reasoning {
-                    observed: obs.saw_reasoning,
-                    additive: self.protocol == crate::config::Protocol::Gemini,
+                Evidence {
+                    saw_reasoning: obs.saw_reasoning,
+                    additive_reasoning: self.protocol == crate::config::Protocol::Gemini,
+                    other_cache_reads: obs.usage.cache_read.is_none()
+                        && obs.has_other_cache_reads(),
                 },
             )
         };
@@ -211,7 +214,7 @@ impl ReportedTariff {
         price_units(
             self.rates(at, usage.totals.input_tokens),
             usage,
-            Reasoning::default(),
+            Evidence::default(),
         )
     }
 
@@ -266,20 +269,20 @@ impl ReportedTariff {
 
 /// Evaluate at the request instant, never at settlement time.
 pub fn estimate(quote: Option<&Quote>, usage: &Breakdown, at: Option<u64>) -> Estimate {
-    estimate_observed(quote, usage, at, Reasoning::default())
+    estimate_observed(quote, usage, at, Evidence::default())
 }
 
 fn estimate_observed(
     quote: Option<&Quote>,
     usage: &Breakdown,
     at: Option<u64>,
-    reasoning: Reasoning,
+    evidence: Evidence,
 ) -> Estimate {
     let Some(quote) = quote else {
-        return price_units(Err(Gap::NoQuote), usage, reasoning);
+        return price_units(Err(Gap::NoQuote), usage, evidence);
     };
     let rates = quote.tariff.rates(at, usage.totals.input_tokens);
-    let mut result = price_units(rates, usage, reasoning);
+    let mut result = price_units(rates, usage, evidence);
     if quote.observed_at.is_some() && at.and_then(|t| quote.fresh_at(t)) != Some(true) {
         result.gaps.insert(Gap::StaleQuote);
     }
@@ -289,14 +292,14 @@ fn estimate_observed(
 fn price_units(
     rates: Result<BTreeMap<RateUnit, ReportedRate>, Gap>,
     usage: &Breakdown,
-    reasoning: Reasoning,
+    evidence: Evidence,
 ) -> Estimate {
     let mut result = Estimate::default();
     let rates = rates.unwrap_or_else(|gap| {
         result.gaps.insert(gap);
         BTreeMap::new()
     });
-    let units = usage.disjoint(&rates, &mut result.gaps, reasoning);
+    let units = usage.disjoint(&rates, &mut result.gaps, evidence);
     let mut subtotal: Option<u64> = None;
     for (unit, quantity) in units {
         if quantity == 0 && !rates.contains_key(&unit) {
@@ -389,7 +392,7 @@ impl Breakdown {
         &self,
         rates: &BTreeMap<RateUnit, ReportedRate>,
         gaps: &mut BTreeSet<Gap>,
-        reasoning: Reasoning,
+        evidence: Evidence,
     ) -> BTreeMap<RateUnit, u64> {
         let mut units = BTreeMap::new();
         if rates.contains_key(&Request) {
@@ -424,6 +427,7 @@ impl Breakdown {
         // establishes a split, not the missing hit count or its price.
         let misses = self.cache_misses.zip(self.totals.input_tokens);
         let cached = self.cache_read.is_some_and(|n| n > 0)
+            || evidence.other_cache_reads
             || cached_audio
             || self.cached_text.is_some_and(|n| n > 0)
             || misses.is_some_and(|(n, input)| n < input);
@@ -486,12 +490,12 @@ impl Breakdown {
                 || (unit == VideoInputToken && self.sent_video)
                 || (unit == CacheReadToken && cached)
                 || (unit == ReasoningToken
-                    && reasoning.observed
-                    && (reasoning.additive || total.is_some_and(|n| n > 0)))
+                    && evidence.saw_reasoning
+                    && (evidence.additive_reasoning || total.is_some_and(|n| n > 0)))
             {
                 // A missing subset hides the remainder. Missing additive thoughts
                 // leave the independent candidate count intact.
-                if unit != ReasoningToken || !reasoning.additive {
+                if unit != ReasoningToken || !evidence.additive_reasoning {
                     *total = None;
                 }
                 gaps.insert(Gap::MissingDetail(unit));

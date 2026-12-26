@@ -483,10 +483,13 @@ user's settings elsewhere.
 - Ollama checks route labels on every accepted frame. Conflicting model
   names prevent a full estimate, even if the final frame reports only
   counts. The answer and measured quantities remain available.
-- If misses are fewer than prompt tokens or Gemini reports cached text
-  or audio tokens, a missing cache read count leaves the ordinary input
-  unknown. Even a text-only card reports `MissingDetail(CacheReadToken)`.
-  A later count can resolve the split, not supply the missing rate.
+- If misses are fewer than prompt tokens or Gemini reports any positive
+  cached modality, a missing read count leaves ordinary input unknown.
+  Even a text-only card reports `MissingDetail(CacheReadToken)`.
+  In a live attempt, cached image or video detail can also rule out
+  pricing the overlapping tokens. A later zero clears evidence for
+  that known modality, not its siblings. A detail does not supply the
+  total reads, nor does a later total supply a missing rate.
 - If a tariff prices cache reads or cached audio, a missing read
   count and missing cached-audio split leave the uncached audio
   quantity unknown. Zero reads or misses covering the whole prompt

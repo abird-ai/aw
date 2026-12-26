@@ -194,6 +194,8 @@
   token pricing, not an independent fee per dispatched image.
   If cached text and audio account for every read, image and video
   tokens cannot overlap those reads. Check writes separately.
+  Positive Gemini cache detail without total reads can still block
+  a token subtotal. Use the live attempt, not raw counters alone.
   Chat, Responses and Gemini check each frame and reconcile split
   counts at delivery. Responses keeps earlier numeric counts in the
   reply and meter when the terminal event omits them. Totals bound

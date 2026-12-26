@@ -300,6 +300,8 @@ cached-audio prices even without a generic cache rate. Conversely,
 a generic read rate alone does not make unsplit audio uncached.
 If every read was text, no audio or visual token was a read.
 Keep an omitted cached-audio count absent.
+Gemini cached image detail without total reads is evidence of a split.
+A later zero for another modality cannot restore the token prices.
 Do not sum overlapping subsets. Known uncached tokens are disjoint
 from reads and cannot exceed reported misses. Keep a known flat image fee
 when only the token overlap is ambiguous, not when the tariff

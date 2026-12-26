@@ -839,6 +839,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] On `e557bbd8`, a Gemini PNG reply with 7 prompt tokens, 2 image
+  tokens, 2 output and 1 cached image token gave a 4 µUSD subtotal
+  without the read total. A late total of 1 blocked those same lines.
+  Use private cached modality evidence in `Attempt::estimate()`; no
+  synthetic counts or new units. Now either case withholds token
+  lines. A late read total of 0 is inconsistent. Correcting IMAGE
+  to 0 restores 4 µUSD with missing reads; VIDEO:0 does not.
+  Without a cache rate the SDK subtotal went from 10 to 1 µUSD
+  (request fee only). Unrelated tool or candidate work is not a
+  cache split.
+  Eight provider and four HTTP tests passed with temporary controls.
+  Final `cargo test -p aw-providers --features prompt-media --lib`
+  170/170, HTTP full/stateless 61/61 and 49/49, core tool/retry
+  16/16 and 6/6, fmt, scoped strict Clippy, feature checks, full CLI,
+  five codecs, web recovery, Chrome and PTY 16/16 passed. Two existing
+  non-durable warnings.
+
 - [x] On `43a9a92d`, three reads entirely attributed to text still
   hid the token lines on a Gemini PNG request. With 7 input, 2 image
   tokens and 2 output, the pinned tariff priced only a 1 µUSD image

@@ -380,6 +380,59 @@ fn micro_quote(units: &[crate::catalog::RateUnit]) -> Quote {
 }
 
 #[test]
+fn gemini_cached_images_need_a_read_total_even_without_a_cache_rate() {
+    use serde_json::json;
+
+    let profile = Profile::for_endpoint(
+        crate::config::ProviderKind::Gemini,
+        "https://example.invalid",
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let meter = Meter::new("work", move |attempt| tx.send(attempt).unwrap()).unwrap();
+    let totals = aw_agent_core::completion::Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(2),
+    };
+    let part = |kind: &str, n| json!({"modality":kind,"tokenCount":n});
+    let price = |correction: &str| {
+        let mut pending = meter.begin(&profile, "m", None, None);
+        pending.report.as_mut().unwrap().quote =
+            Some(micro_quote(&[InputToken, ImageToken, OutputToken, Request]));
+        pending.observation().gemini(
+            &json!({"usageMetadata":{
+                "promptTokenCount":7, "candidatesTokenCount":2,
+                "promptTokensDetails":[part("IMAGE",2)], "cacheTokensDetails":[part("IMAGE",1)]
+            }}),
+            &totals,
+        );
+        pending.observation().gemini(
+            &json!({"usageMetadata":{"cacheTokensDetails":[part(correction,0)]}}),
+            &totals,
+        );
+        pending.terminal(&totals);
+        drop(pending);
+        let attempt = rx.try_recv().unwrap();
+        assert_eq!(attempt.observation.usage.cache_read, None);
+        attempt.estimate()
+    };
+    assert_eq!(price("IMAGE").estimated_micro_usd(), Some(10));
+    // Updating a sibling cannot resolve the overlap.
+    let partial = price("VIDEO");
+    assert_eq!(
+        partial.gaps,
+        [
+            Gap::AdditionalWork,
+            Gap::AmbiguousOverlap,
+            Gap::MissingDetail(CacheReadToken)
+        ]
+        .into()
+    );
+    assert_eq!(partial.lines.len(), 1);
+    assert_eq!(partial.lines[&Request].quantity, 1);
+    assert_eq!(partial.subtotal_pico_usd, Some(1_000_000));
+}
+
+#[test]
 fn gemini_modality_counts_cannot_exceed_their_parent_total() {
     use aw_agent_core::completion::Usage;
     use serde_json::json;
