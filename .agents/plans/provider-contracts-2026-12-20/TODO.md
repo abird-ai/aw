@@ -658,6 +658,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Messages loopback on `c6201b00` gave a complete 9 µUSD estimate
+  for a malformed `server_tool_use` array before or after a reported
+  zero. Both now preserve the terminal answer, 7 input, 2 output
+  and zero searches, with `InconsistentCounters` and no arithmetic.
+  Null kept three searches (12 µUSD); explicit zero corrected three
+  to none (9 µUSD). Rates: 1 µUSD per token and per search.
+  `cargo test -p aw-providers --features prompt-media --lib` 158/158;
+  `cargo test -p aw-cli --test http_providers` 52/52, stateless
+  43/43. Tool loop 16/16, provider retry 6/6, fmt, scoped strict
+  Clippy, feature checks, full CLI, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] On `499e0983`, two rejected tool rounds had incorrect reports.
   Ollama dropped 0 input and 3 output tokens on malformed calls.
   An ordinary Messages refusal left the initial 7/1 instead of 7/2.

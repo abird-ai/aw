@@ -429,6 +429,10 @@ user's settings elsewhere.
   A later zero can clear a known modality's `AdditionalWork`, not an
   earlier contradiction. Unknown labels are not retained, so a zero
   for one cannot cancel earlier unrecognized work.
+  Messages `server_tool_use` and OpenAI-compatible
+  `server_tool_use_details` must be objects when non-null. Malformed
+  containers invalidate estimates, not the answer. Missing or null
+  counts preserve earlier searches; explicit zero replaces them.
   OpenRouter compares executed calls with reported web searches at
   delivery. Requested calls are not executions. Excess executions or
   non-null `deferred_tools_details` or `cost_details.server_tool_cost`

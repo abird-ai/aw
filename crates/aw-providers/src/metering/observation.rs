@@ -229,6 +229,15 @@ impl Modalities {
 }
 
 impl Breakdown {
+    fn observe_searches(&mut self, tools: &Value, invalid: &mut bool) {
+        *invalid |= !tools.is_null() && !tools.is_object();
+        counter(
+            &mut self.web_searches,
+            &tools["web_search_requests"],
+            invalid,
+        );
+    }
+
     pub(super) fn invalid_details(&self, total: Option<u64>) -> bool {
         let details = [self.reasoning, self.audio_output];
         let output = self.totals.output_tokens;
@@ -414,8 +423,7 @@ impl Observation {
         };
         *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b) || frame.invalid_details(total);
         let tools = &u["server_tool_use_details"];
-        *invalid |= !tools.is_null() && !tools.is_object();
-        counter(&mut b.web_searches, &tools["web_search_requests"], invalid);
+        b.observe_searches(tools, invalid);
         if self.router {
             if let Some(byok) = u["is_byok"].as_bool() {
                 self.conflicting_route |= self.byok.is_some_and(|old| old != byok);
@@ -464,11 +472,7 @@ impl Observation {
         // Messages input_tokens excludes cache work, so only writes bound these.
         *invalid |= invalid_parts(writes, &[five, hour], false)
             || invalid_parts(None, &[ordinary, reads, five, hour], false);
-        counter(
-            &mut b.web_searches,
-            &u["server_tool_use"]["web_search_requests"],
-            invalid,
-        );
+        b.observe_searches(&u["server_tool_use"], invalid);
         label(
             &mut self.service_tier,
             &u["service_tier"],

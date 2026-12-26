@@ -110,16 +110,21 @@ async fn serve(
     let _ = socket.write_all(b"0\r\n\r\n").await;
 }
 fn messages_sse(block: Value, stop: &str) -> Vec<u8> {
-    messages_sse_with_usage(block, stop, serde_json::json!({"input_tokens":7}))
+    messages_sse_with_usage(
+        block,
+        stop,
+        serde_json::json!({"input_tokens":7}),
+        serde_json::json!({"output_tokens":2}),
+    )
 }
 
-fn messages_sse_with_usage(block: Value, stop: &str, usage: Value) -> Vec<u8> {
+fn messages_sse_with_usage(block: Value, stop: &str, usage: Value, final_usage: Value) -> Vec<u8> {
     use serde_json::json;
     [
         json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"writer","usage":usage}}),
         json!({"type":"content_block_start","index":0,"content_block":block}),
         json!({"type":"content_block_stop","index":0}),
-        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":2}}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":final_usage}),
         json!({"type":"message_stop"}),
     ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
 }
@@ -399,19 +404,19 @@ async fn gemini_overflow_trailer_blocks_stale_estimates() -> aw::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn messages_ttl_without_write_total_keeps_independent_lines() -> aw::Result<()> {
+async fn metered_messages(start: Value, delta: Value) -> aw::Result<aw::metering::Attempt> {
     use aw::{
-        catalog::RateUnit::*,
-        metering::{Gap, Meter, Outcome as Dispatch},
+        metering::{Meter, Outcome as Dispatch},
         provider::Provider,
     };
     use aw_agent_core::{Message, Role};
-    use serde_json::json;
 
-    let usage = json!({"input_tokens":1,"cache_read_input_tokens":3,
-        "cache_creation":{"ephemeral_1h_input_tokens":4}});
-    let body = messages_sse_with_usage(json!({"type":"text","text":"ok"}), "end_turn", usage);
+    let body = messages_sse_with_usage(
+        serde_json::json!({"type":"text","text":"ok"}),
+        "end_turn",
+        start,
+        delta,
+    );
     let (base, request) = fixture(200, "text/event-stream", body).await;
     let profile = config::Profile::for_endpoint(config::ProviderKind::Anthropic, base);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -428,11 +433,57 @@ async fn messages_ttl_without_write_total_keeps_independent_lines() -> aw::Resul
     assert!(meta.complete());
     assert_eq!(answer, "ok");
     assert!(request.await.unwrap().0.starts_with("POST /messages "));
-    let mut report = rx.try_recv().unwrap();
+    let report = rx.try_recv().unwrap();
     assert_eq!(report.outcome, Dispatch::Terminal);
-    assert!(!report.observation.invalid_usage);
     assert_eq!(report.observation.usage.totals, meta.usage);
-    assert_eq!(meta.usage.input_tokens, None);
+    Ok(report)
+}
+
+#[tokio::test]
+async fn messages_validate_search_counts_and_their_container() -> aw::Result<()> {
+    use aw::{catalog::RateUnit::*, metering::Gap};
+    use serde_json::json;
+
+    let three = json!({"web_search_requests":3});
+    let zero = json!({"web_search_requests":0});
+    let malformed = json!([three]);
+    for (first, last, searches, total) in [
+        (&three, &Value::Null, 3, Some(12_000_000)),
+        (&three, &zero, 0, Some(9_000_000)),
+        (&zero, &malformed, 0, None),
+        (&malformed, &zero, 0, None),
+    ] {
+        let mut report = metered_messages(
+            json!({"input_tokens":7,"server_tool_use":first}),
+            json!({"output_tokens":2,"server_tool_use":last}),
+        )
+        .await?;
+        let usage = &report.observation.usage;
+        assert_eq!(usage.totals.input_tokens, Some(7));
+        assert_eq!(usage.totals.output_tokens, Some(2));
+        assert_eq!(usage.web_searches, Some(searches));
+        report.quote = Some(micro_quote("writer", &[InputToken, OutputToken, WebSearch]));
+        let estimate = report.estimate();
+        assert_eq!(estimate.total_pico_usd(), total, "{first} then {last}");
+        if total.is_none() {
+            assert_eq!(estimate.gaps, [Gap::InconsistentCounters].into());
+            assert_eq!(estimate.subtotal_pico_usd, None);
+            assert!(estimate.lines.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_ttl_without_write_total_keeps_independent_lines() -> aw::Result<()> {
+    use aw::{catalog::RateUnit::*, metering::Gap};
+    use serde_json::json;
+
+    let usage = json!({"input_tokens":1,"cache_read_input_tokens":3,
+        "cache_creation":{"ephemeral_1h_input_tokens":4}});
+    let mut report = metered_messages(usage, json!({"output_tokens":2})).await?;
+    assert!(!report.observation.invalid_usage);
+    assert_eq!(report.observation.usage.totals.input_tokens, None);
     assert_eq!(report.observation.usage.cache_write, None);
 
     report.quote = Some(micro_quote(
@@ -2772,6 +2823,7 @@ async fn rejected_tool_rounds_keep_independently_reported_usage() -> aw::Result<
         json!({"type":"tool_use","id":"a","name":"echo","input":{}}),
         "refusal",
         json!({"input_tokens":7,"output_tokens":1}),
+        json!({"output_tokens":2}),
     );
     for (kind, reply, input, output) in [
         (
