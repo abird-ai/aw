@@ -624,6 +624,38 @@ mod tests {
     }
 
     #[test]
+    fn router_only_needs_time_for_a_band_that_can_win() {
+        use crate::metering::{Breakdown, Gap};
+        let entry = serde_json::json!({"data":[{"id":"demo/m","pricing":{
+            "prompt":"1e-6","completion":"1e-6",
+            "overrides":[
+                {"min_prompt_tokens":4,"utc_days":["thursday"],"completion":"9e-6"},
+                {"min_prompt_tokens":10,"prompt":"3e-6"}]
+        }}]});
+        let (mut models, _) = parse_page(ProviderKind::Openai, &entry, true).unwrap();
+        let mut tariff = models.pop().unwrap().facets.tariff.unwrap();
+        let usage = |n| Breakdown::from_disjoint_tokens(n, 1, 0, 0, 0, 0).unwrap();
+        assert!(tariff
+            .estimate(&usage(10), None)
+            .gaps
+            .contains(&Gap::UnresolvedRule));
+        for _ in 0..2 {
+            // The smaller band's output rate never stacks on the higher one.
+            let result = tariff.estimate(&usage(11), None);
+            assert_eq!(result.estimated_micro_usd(), Some(34), "{:?}", result.gaps);
+            tariff.rules.reverse();
+        }
+        // A possible tie or an independent time override still needs UTC.
+        for threshold in [Some(10), None] {
+            tariff.rules[0].min_prompt_tokens = threshold;
+            assert!(tariff
+                .estimate(&usage(11), None)
+                .gaps
+                .contains(&Gap::UnresolvedRule));
+        }
+    }
+
+    #[test]
     fn router_cached_audio_needs_an_observed_split() {
         use crate::{
             catalog::RateUnit::*,

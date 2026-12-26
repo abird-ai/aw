@@ -63,6 +63,46 @@ fn only_conflicting_winning_prompt_bands_block_a_quote() {
 }
 
 #[test]
+fn utc_is_only_needed_above_the_exclusive_prompt_threshold() {
+    let mut tariff = micro_quote(&[InputToken]).tariff;
+    tariff.conditional = true;
+    tariff.rules.push(crate::catalog::RateRule {
+        min_prompt_tokens: Some(10),
+        utc_start: Some(100),
+        utc_end: Some(200),
+        per_unit: [(InputToken, ReportedRate::Usd("0.000003".into()))].into(),
+        ..Default::default()
+    });
+    let price = |n, at| {
+        let usage = Breakdown::from_disjoint_tokens(n, 0, 0, 0, 0, 0).unwrap();
+        tariff.estimate(&usage, at)
+    };
+
+    assert_eq!(price(11, Some(3_600)).total_pico_usd(), Some(33_000_000));
+    assert_eq!(price(11, Some(7_200)).total_pico_usd(), Some(11_000_000));
+    let unknown = price(11, None);
+    assert_eq!(unknown.gaps, [Gap::UnresolvedRule].into());
+    assert_eq!(unknown.total_pico_usd(), None);
+
+    let mut missing = Breakdown::from_disjoint_tokens(0, 0, 0, 0, 0, 0).unwrap();
+    missing.totals.input_tokens = None;
+    assert_eq!(
+        tariff.estimate(&missing, Some(7_200)).gaps,
+        [Gap::MissingInput].into()
+    );
+    assert!(tariff
+        .estimate(&missing, Some(3_600))
+        .gaps
+        .contains(&Gap::UnresolvedRule));
+
+    // At equality the override cannot apply, even inside the UTC window.
+    assert_eq!(price(10, Some(3_600)).total_pico_usd(), Some(10_000_000));
+    let boundary = price(10, None);
+    assert!(boundary.gaps.is_empty(), "{:?}", boundary.gaps);
+    assert_eq!(boundary.total_pico_usd(), Some(10_000_000));
+}
+
+#[test]
 fn overlaps_and_unpriced_subsets_never_become_a_full_quote() {
     let mut quote = Quote {
         model: "m".into(),

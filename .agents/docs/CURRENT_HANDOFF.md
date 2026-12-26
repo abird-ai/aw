@@ -141,6 +141,8 @@
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
   At the winning prompt threshold compare exact picoUSD rates for
   the same units, not decimal spellings or rounded display amounts.
+  A missing time cannot change a band excluded by prompt size or
+  displaced by a higher match. Check quote freshness separately.
   A cached-audio price can require a split even without a generic read
   rate. Unknown overlap is not a counter overrun.
   Chat, Responses and Gemini check each frame and reconcile split

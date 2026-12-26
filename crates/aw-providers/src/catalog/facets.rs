@@ -135,6 +135,14 @@ const DAYS: [&str; 7] = [
 
 impl RateRule {
     pub(crate) fn applies(&self, at: Option<u64>, tokens: Option<u64>) -> Option<bool> {
+        // Either condition can rule out a band even when the other is unknown.
+        let prompt_matches = match self.min_prompt_tokens {
+            Some(limit) => tokens.map(|n| n > limit),
+            None => Some(true),
+        };
+        if prompt_matches == Some(false) {
+            return Some(false);
+        }
         if self.utc_days.is_some() || self.utc_start.is_some() {
             let seconds = at?;
             let day = DAYS[((seconds / 86400) % 7) as usize];
@@ -157,10 +165,7 @@ impl RateRule {
                 }
             }
         }
-        Some(match self.min_prompt_tokens {
-            Some(limit) => tokens? > limit,
-            None => true,
-        })
+        prompt_matches
     }
 }
 

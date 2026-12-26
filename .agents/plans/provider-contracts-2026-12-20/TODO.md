@@ -658,6 +658,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] At `4d708f7a`, `ReportedTariff::estimate` without a timestamp
+  returned `UnresolvedRule` even for a timed threshold not exceeded
+  or superseded by a higher match. Ten input tokens at the exclusive
+  boundary now cost 10 µUSD. Eleven need UTC (33 µUSD at 01:00,
+  11 µUSD at 02:00). On a parsed OpenRouter card, eleven input plus
+  one output cost 34 µUSD in either rule order despite an unknown
+  weekday on the lower band. A possible tie or independent time
+  override still needs a timestamp. No quote-freshness change.
+  `cargo test -p aw-providers --features prompt-media --lib` 160/160;
+  `cargo test -p aw-cli --test http_providers` 52/52, stateless
+  43/43. Tool loop 16/16, provider retry 6/6, fmt, scoped strict
+  Clippy, feature checks, full CLI, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] Messages loopback on `c6201b00` gave a complete 9 µUSD estimate
   for a malformed `server_tool_use` array before or after a reported
   zero. Both now preserve the terminal answer, 7 input, 2 output

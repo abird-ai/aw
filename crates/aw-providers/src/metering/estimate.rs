@@ -215,28 +215,32 @@ impl ReportedTariff {
         }
         let mut effective = card.per_unit.clone();
         let mut highest = None;
-        let mut conflict = false;
+        let mut unresolved = false;
         for rule in &card.rules {
-            if !rule.applies(at, prompt).ok_or(Gap::UnresolvedRule)? {
+            let applies = rule.applies(at, prompt);
+            if applies == Some(false) {
                 continue;
             }
             if let Some(limit) = rule.min_prompt_tokens {
                 match highest {
                     Some((old, _)) if limit < old => continue,
                     Some((old, rates)) if limit == old => {
-                        conflict |= !rates_agree(rates, &rule.per_unit)
+                        unresolved |= !rates_agree(rates, &rule.per_unit)
                     }
                     _ => {
-                        // A higher band replaces every lower band, including any tie.
+                        // Only the highest possible band needs a definite match.
                         highest = Some((limit, &rule.per_unit));
-                        conflict = false;
+                        unresolved = false;
                     }
                 }
+                unresolved |= applies.is_none();
+            } else if applies.is_none() {
+                return Err(Gap::UnresolvedRule);
             } else {
                 effective.extend(rule.per_unit.clone());
             }
         }
-        if conflict {
+        if unresolved {
             return Err(Gap::UnresolvedRule);
         }
         if let Some((_, rates)) = highest {

@@ -365,6 +365,9 @@ user's settings elsewhere.
   prompt threshold. Tied rates must cover the same units. Exact picoUSD
   amounts agree across decimal spellings (`3e-6` and `0.000003`); a
   one-picoUSD difference blocks the total. Lower bands do not stack.
+  A timed prompt band needs UTC only if it can win or tie. A known
+  time outside the window excludes the band even without a prompt
+  count. Quote freshness still requires the request time.
 - `aw model price set` and `remove` default to the named connection.
   Use `--model-price-scope endpoint` for the previous shared layer.
   One complete named card overrides a shared card, which overrides
