@@ -160,6 +160,9 @@ the provider TODO. Native Ollama accepts one optional caption then
 PNG/JPEG images (not Cloud). Check test_web_attachments.py for lost
 replies and cold downloads. A flat image fee does not identify how many
 input tokens were ordinary text.
+Keep model paths exact in setup, offline lists and slash completion.
+Use catalog::configured_ids for configured candidates without a cache.
+Never turn a filtered-empty replacement into the profile allowlist.
 test_responses_input.py covers two-page Gemini refresh. A bad cursor,
 malformed list or conflicting generation eligibility in either order
 cannot replace a usable snapshot. Check Gemini thinking defaults after

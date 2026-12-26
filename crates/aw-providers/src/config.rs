@@ -1231,7 +1231,7 @@ impl Profile {
 impl Profile {
     // Only URL construction uses the stripped name. Policy, grants and
     // request bindings keep the exact model selected by the caller.
-    fn inference_model<'m>(&self, model: &'m str) -> Result<&'m str> {
+    pub(crate) fn inference_model<'m>(&self, model: &'m str) -> Result<&'m str> {
         match self.kind {
             ProviderKind::Azure if !valid_model_segment(model, 64) => Err(Error::Config(
                 "Azure model must be a single deployment name".into(),

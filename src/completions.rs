@@ -41,14 +41,8 @@ pub(crate) fn models(connection: &str, profile: &Profile) -> Vec<Value> {
             }
         }
         Err(_) => {
-            if let Some(ids) = profile.catalog_override() {
-                for id in ids {
-                    add(id.clone(), ModelOrigin::Configured);
-                }
-            } else {
-                for id in &configured {
-                    add(id.clone(), ModelOrigin::Configured);
-                }
+            for id in aw::catalog::configured_ids(profile) {
+                add(id, ModelOrigin::Configured);
             }
         }
     }
@@ -59,6 +53,19 @@ pub(crate) fn models(connection: &str, profile: &Profile) -> Vec<Value> {
         )
     });
     rows
+}
+
+#[test]
+fn model_completions_filter_invalid_gemini_paths_on_cache_error() {
+    let mut profile = aw::config::builtins().remove("gemini").unwrap();
+    profile.api_key_env = None;
+    profile.model = Some("gemini-current".into());
+    profile.models = vec!["models/gemini-other".into(), "models/bad/path".into()];
+
+    // An empty connection forces the fallback before Cache::view.
+    let rows = models("", &profile);
+    let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["gemini-current", "models/gemini-other"]);
 }
 
 impl Host {

@@ -293,7 +293,9 @@ impl CatalogSnapshot {
     }
     // A fresh snapshot can have no matches. That is not a cache miss.
     fn scoped(mut self, profile: &Profile) -> Self {
-        self.models.retain(|info| profile.model_allowed(&info.id));
+        self.models.retain(|info| {
+            profile.model_allowed(&info.id) && profile.inference_model(&info.id).is_ok()
+        });
         self
     }
     fn validate(&self) -> Result<()> {
@@ -711,15 +713,19 @@ pub(crate) fn manual_models(profile: &Profile) -> Result<Vec<String>> {
     Ok(configured_ids(profile))
 }
 
-fn configured_ids(profile: &Profile) -> Vec<String> {
-    match profile.catalog_override() {
+/// Configured candidates for offline listings and completion fallback.
+/// Preserve exact IDs. This neither validates settings nor grants access.
+pub fn configured_ids(profile: &Profile) -> Vec<String> {
+    let mut ids: Vec<String> = match profile.catalog_override() {
         Some(ids) => ids
             .iter()
             .filter(|id| profile.model_allowed(id))
             .cloned()
             .collect(),
         None => profile.effective_models().into_iter().collect(),
-    }
+    };
+    ids.retain(|id| profile.inference_model(id).is_ok());
+    ids
 }
 
 /// Small dated reference snapshots for first-use/offline discovery. This is

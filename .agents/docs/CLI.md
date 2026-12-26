@@ -847,8 +847,10 @@ aw --provider-profile work --model-id writer --state-memory-only --output-print 
 
 In the local Agent:
 
-- `/models` lists in-scope candidates offline. `/models refresh` explicitly
-  requests this provider's catalog, if supported and allowed.
+- `/models` lists in-scope candidates offline. Setup, listings and
+  completion skip IDs that do not fit a Gemini model path or Azure
+  deployment name. `/models refresh` explicitly requests this provider's
+  catalog, if supported and allowed.
 - `/model-policy` and `aw model show` explain sources, limits, permitted
   writers and inactive personal preferences. Saved preferences are not
   deleted when unavailable; an explicit disallowed override fails.

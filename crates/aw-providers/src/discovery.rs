@@ -476,6 +476,33 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn manual_candidates_must_fit_the_native_path_without_rewriting_ids() -> Result<()> {
+        let bare = "gemini-test";
+        let prefixed = "models/gemini-test";
+        let nested = "models/models/gemini-test";
+        let mut gemini = profile(ProviderKind::Gemini, "https://gemini.invalid/v1beta");
+        gemini.policy.discovery = Some(DiscoveryMode::Manual);
+        gemini.models = vec![bare.into(), prefixed.into(), nested.into()];
+        assert_eq!(discover_models(&gemini).await?, [bare, prefixed]);
+        gemini.policy.catalog = Some(vec![prefixed.into(), nested.into(), bare.into()]);
+        assert_eq!(discover_models(&gemini).await?, [prefixed, bare]);
+
+        let slash = "author/model";
+        let mut azure = profile(ProviderKind::Azure, "https://azure.invalid");
+        azure.policy.catalog = Some(vec!["deploy-1".into(), slash.into()]);
+        assert_eq!(discover_models(&azure).await?, ["deploy-1"]);
+        let mut chat = profile(ProviderKind::Openai, "https://chat.invalid/v1");
+        chat.policy.catalog = Some(vec![slash.into()]);
+        assert_eq!(discover_models(&chat).await?, [slash]);
+
+        // A filtered-empty replacement does not restore configured IDs.
+        gemini.policy.catalog = Some(vec![nested.into()]);
+        assert!(discover_models(&gemini).await?.is_empty());
+        assert!(gemini.effective_models().contains(nested));
+        Ok(())
+    }
+
     #[test]
     fn local_model_limits_are_not_inferred_from_the_display_name() {
         let data = serde_json::json!({"data":[{"id":"local","name":"Example/ArbitraryText","context_length":512,"max_output_tokens":128,"reasoning":false}]});

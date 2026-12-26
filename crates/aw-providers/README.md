@@ -319,7 +319,8 @@ user's settings elsewhere.
   Gemini accepts one ID (up to 128 bytes) with an optional `models/`
   prefix. Azure requires one deployment name (up to 64 bytes). Policy
   and grants use the original ID, not the URL segment. These path rules
-  do not apply to OpenRouter's `author/model` IDs.
+  also filter configured and cached candidates without rewriting the
+  snapshot. They do not apply to OpenRouter's `author/model` IDs.
 - Gemini discovery accepts one ID after `models/`. If supplied,
   `supportedGenerationMethods` must be a string list. A list without
   `generateContent` excludes that ID. If another row would include the

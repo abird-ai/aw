@@ -1362,7 +1362,12 @@ async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
     let mut info = ModelInfo::configured(bare.into());
     info.origin = ModelOrigin::ProviderDiscovery;
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
-    cache.store(&profile, vec![info.clone()], now)?;
+    // A cached SDK observation may predate native discovery path checks.
+    let mut nested = info.clone();
+    nested.id = format!("models/{prefixed}");
+    cache.store(&profile, vec![info.clone(), nested], now)?;
+    assert_eq!(cache.for_setup(&profile).await?, [bare]);
+    assert_eq!(cache.view(&profile)?.models.len(), 1);
     assert!(matches!(
         cache.admit_request(&profile, prefixed, request.clone()),
         Err(aw::Error::Unavailable(

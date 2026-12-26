@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 59/59, provider media 146/146, CLI HTTP 40/40,
+  passed. Inference 59/59, provider media 147/147, CLI HTTP 40/40,
   five-codec CLI, Chrome, recovery, native PTY 16/16, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -32,7 +32,9 @@
   `aw model show` resolves the requested ID, not unrelated catalog rows.
   A personal capability correction cannot lift a selected snapshot denial.
   Gemini model paths and Azure deployment names are checked during
-  generation preflight, not just when constructing the URL.
+  generation preflight, not just when constructing the URL. Configured,
+  replacement and cached candidates use the same native path checks,
+  including when slash completion falls back to configured IDs.
   Local memory-only JSONL print reports saved and Session policy
   failures, missing model and incompatible Agent selection before
   the Turn, even with a valid request override.

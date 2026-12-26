@@ -516,6 +516,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Typed contracts and discovery
 
+- [x] Manual and cached setup suggested nested Gemini paths. Replacement
+  catalogs also suggested slash-bearing Azure deployments. Reuse native
+  path checks in scoped candidate lists, including the CLI fallback
+  when the cache is unavailable. Keep bare and prefixed Gemini IDs
+  distinct, compatible Chat slashes intact and empty replacements empty.
+  No changes to stored observations, model grants or generation policy.
+  Provider 147/147, completion 3/3, HTTP 40/40 full and 32/32
+  stateless, fmt, strict scoped Clippy, builds, codecs, cold recovery,
+  Chrome and PTY 16/16 passed.
+
 - [x] A malformed refresh replaced Chat `reasoning: false` or Messages
   `lifecycle: "retired"` and allowed a loopback POST. Reject invalid
   flags and lifecycle values before cache replacement. Missing and null
