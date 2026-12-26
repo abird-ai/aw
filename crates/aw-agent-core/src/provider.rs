@@ -252,6 +252,18 @@ pub trait Provider: Send + Sync {
         self.validate_turn_options(options)
     }
 
+    /// Validate generation-bearing options and optionally return this Turn's
+    /// effective model facts. Returned facts replace recorded_inference for
+    /// media and tool checks and must include all local and selected limits.
+    fn validate_model_request(
+        &self,
+        model: &str,
+        options: &TurnOptions,
+    ) -> Result<Option<target::ModelFacts>> {
+        self.validate_model_options(model, options)?;
+        Ok(None)
+    }
+
     /// Preflight without credentials, network or inference.
     fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
         if options.is_empty() {

@@ -164,6 +164,15 @@ impl Provider for SecretStoreHttpProvider {
     fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
         self.profile.validate_model_options(model, options)
     }
+    fn validate_model_request(
+        &self,
+        model: &str,
+        options: &TurnOptions,
+    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
+        self.profile
+            .validate_model_request(model, options)
+            .map(Some)
+    }
 
     fn invoke_with_options<'a>(
         &'a self,

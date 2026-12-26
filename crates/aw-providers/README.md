@@ -303,6 +303,9 @@ user's settings elsewhere.
   intersects the local contract with the exact cached model. A local
   correction in the display projection cannot erase a discovery refusal.
   Missing facts remain unknown. Refresh separately; no automatic fallback.
+  Media and visible tool checks use the effective request, including
+  snapshot refusals. An override does not change the profile's defaults
+  or the next Turn.
   A supplied effort list also constrains native DeepSeek effort, including
   a level selected by shorthand. DeepSeek off sends no effort.
 - OpenRouter `supported_parameters` is a list of normalized controls. If

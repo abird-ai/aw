@@ -585,27 +585,55 @@ impl ProviderSelection {
     /// Applications can use this before choosing a media conversion or another
     /// explicit selection. Unknown model facts still permit a provider refusal.
     pub fn validate_turn_options(&self, options: &crate::TurnOptions) -> Result<()> {
+        self.preflight_turn_options(options).map(|_| ())
+    }
+
+    /// Return the effective model's tool check, if supplied. Otherwise defer
+    /// the metadata read until the Agent knows which tools are visible.
+    pub(crate) fn preflight_turn_options(
+        &self,
+        options: &crate::TurnOptions,
+    ) -> Result<Option<bool>> {
         let mut reader = self.reader()?;
         reader.revalidate()?;
         options.validate_input_parts()?;
-        let result = self
-            .provider
-            .validate_model_options(&self.identity.model, options);
+        let model = &self.identity.model;
+        let result = if options.generation.is_some() {
+            self.provider.validate_model_request(model, options)
+        } else {
+            self.provider
+                .validate_model_options(model, options)
+                .map(|_| None)
+        };
         reader.revalidate()?;
-        result?;
+        let effective = result?;
+        // Unknown support in an effective contract is not a reason to
+        // re-resolve the generation settings it superseded.
+        let allows_tools = effective.as_ref().map(|f| f.supports_tools != Some(false));
         #[cfg(feature = "prompt-image")]
         if options.image.is_some() || options.media().next().is_some() {
-            if let Some(facts) = self.recorded_inference()? {
+            let facts = match effective {
+                Some(facts) => Some(facts),
+                None => self.recorded_inference()?,
+            };
+            if let Some(facts) = facts {
                 options.check_model_input(&facts)?;
             }
         }
-        Ok(())
+        Ok(allows_tools)
     }
 
     pub fn supports_tools(&self) -> Result<bool> {
+        self.supports_turn_tools(None)
+    }
+
+    pub(crate) fn supports_turn_tools(&self, model_allows: Option<bool>) -> Result<bool> {
         let mut reader = self.reader()?;
         reader.revalidate()?;
-        let result = self.provider.model_supports_tools(&self.identity.model);
+        let result = match model_allows {
+            Some(allowed) => Ok(allowed && self.provider.supports_tools()),
+            None => self.provider.model_supports_tools(&self.identity.model),
+        };
         reader.revalidate()?;
         result
     }

@@ -2001,6 +2001,7 @@ impl Agent {
     async fn prepare_provider_projection(
         &self,
         selected: &ProviderSelection,
+        model_allows_tools: Option<bool>,
         input: &str,
         current_turn: Option<(&[Message], &[ContextBlock])>,
         turn_id: u64,
@@ -2174,7 +2175,7 @@ impl Agent {
             })
             .collect::<Vec<_>>();
         let tool_declarations = ToolDeclarationEvidence::from_specs(&specs)?;
-        if !specs.is_empty() && !selected.supports_tools()? {
+        if !specs.is_empty() && !selected.supports_turn_tools(model_allows_tools)? {
             return Err(Error::Protocol(
                 "selected provider does not support configured tool protocol",
             ));
@@ -2255,9 +2256,11 @@ impl Agent {
         };
         #[cfg(feature = "prompt-image")]
         let options = normalized.as_ref();
-        if !options.is_empty() {
-            active_selection.validate_turn_options(options)?;
-        }
+        let model_allows_tools = if options.is_empty() {
+            None
+        } else {
+            active_selection.preflight_turn_options(options)?
+        };
         let mut identity = active_selection.identity().clone();
         let mut selection_reader = active_selection.reader()?;
         let mut sink_reader = active_selection.reader()?;
@@ -2275,8 +2278,14 @@ impl Agent {
             owner_cancel.as_mut().as_pin_mut(),
         );
         tokio::pin!(cancel);
-        let prepare =
-            self.prepare_provider_projection(&active_selection, &prompt, None, id, step_gate);
+        let prepare = self.prepare_provider_projection(
+            &active_selection,
+            model_allows_tools,
+            &prompt,
+            None,
+            id,
+            step_gate,
+        );
         let ProviderProjection {
             mut messages,
             mut specs,
@@ -2451,6 +2460,7 @@ impl Agent {
                                     let rebuilt = self
                                         .prepare_provider_projection(
                                             &active_selection,
+                                            None,
                                             &projection_input,
                                             Some((&turn.context_messages, &initial_context)),
                                             id,

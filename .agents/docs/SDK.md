@@ -1649,6 +1649,10 @@ let turn = agent.prompt_with_options("Review the diff", &options,
   generation also check the effective maximum against local context
   limits. An OpenRouter reasoning budget must leave room for an answer,
   even when no maximum was set. No prompt sizing or implicit cache read.
+- On an already selected account, HTTP media and visible tool checks use
+  the resolved request, including any snapshot restrictions. The adapter
+  must still implement tools and the Actor must still have permission.
+  Session activation and `selection.recorded_inference()` remain separate.
 - The original Turn retains these options across tool calls and explicitly
   allowed pre-dispatch retries. Later Turns and auxiliary calls do not.
   No durable Input, frozen harness, delegated transport or OAuth support.
@@ -1656,6 +1660,11 @@ let turn = agent.prompt_with_options("Review the diff", &options,
   `invoke_with_options`. Read `options.generation::<YourSettings>()?`;
   a type mismatch is an error. Never serialize arbitrary settings into
   provider payloads or the journal.
+- For generation-bearing Turns, `Provider::validate_model_request` defaults
+  to `validate_model_options` and the usual recorded facts when needed.
+  An adapter can instead validate and return `Some(ModelFacts)` for this
+  request. Include all applicable limits: these facts replace the record
+  for media and tool checks. They are not an authorization grant.
 
 ### Require a model snapshot
 

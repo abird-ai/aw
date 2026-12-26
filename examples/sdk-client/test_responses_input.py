@@ -332,7 +332,14 @@ def exercise(aw, root, server):
         return subprocess.run([aw, "model", "refresh", "--config-file", config, "--provider-profile", profile],
                               cwd=root, env={**env, "AW_FIXTURE_KEY": "loopback-only"}, capture_output=True, timeout=20)
 
-    refresh(model, model).check_returncode()
+    refresh(model, model, {**model, "id": "no-tools", "supported_parameters": []}).check_returncode()
+    # Visible tools contradict this row. Refuse before starting a Turn, not
+    # as a failed HTTP attempt. The Agent reports admission rejection.
+    proc = run(profile="work", model="no-tools", parts=snapshot, with_schema=False)
+    assert proc.returncode == 2 and server.calls == 0 and server.catalog_reads == 1, proc
+    frames = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [frame["type"] for frame in frames] == ["rejected", "error"], proc
+    assert frames[0]["data"]["code"] == "admission_denied", frames
     # Conflicting duplicates, malformed bounds and non-object top_provider cannot replace good evidence.
     conflict = refresh(model, {**model, "max_output_tokens": 32})
     malformed = refresh({**model, "max_output_tokens": "unknown"})

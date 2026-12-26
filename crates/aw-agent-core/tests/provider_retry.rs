@@ -3,10 +3,12 @@
 //! enable automatic hidden replay, and tool effects are never retried.
 use aw_agent_core::{
     journal::{JournalEntry, JournalFuture, TurnJournal, TurnStart},
-    provider::ModelFuture,
-    Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Error, InvocationContext,
-    Message, Outcome, Provider, ToolDeclarationEvidence, ToolSpec, TurnOptions, Usage,
+    provider::{target::ModelFacts, ModelFuture},
+    Agent, AgentEvent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Error,
+    InvocationContext, Message, Outcome, Provider, Result, Tool, ToolContext,
+    ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolSpec, TurnOptions, Usage,
 };
+use serde_json::Value;
 use std::{
     future::pending,
     sync::{
@@ -14,15 +16,24 @@ use std::{
         Arc, Mutex,
     },
 };
+#[derive(Default)]
 struct ProviderFixture {
     attempts: Arc<AtomicUsize>,
+    metadata_reads: AtomicUsize,
     predispatch: usize,
     partial: bool,
     ambiguous: bool,
     generation: Option<u32>,
 }
 impl Provider for ProviderFixture {
-    fn validate_model_options(&self, _: &str, options: &TurnOptions) -> aw_agent_core::Result<()> {
+    fn supports_tools(&self) -> bool {
+        true
+    }
+    fn recorded_inference(&self, _: &str) -> Result<Option<ModelFacts>> {
+        self.metadata_reads.fetch_add(1, Ordering::SeqCst);
+        Err(Error::Unavailable("missing model metadata"))
+    }
+    fn validate_model_options(&self, _: &str, options: &TurnOptions) -> Result<()> {
         options.generation::<u32>().map(|_| ())
     }
     fn invoke_with_options<'a>(
@@ -34,6 +45,7 @@ impl Provider for ProviderFixture {
         sink: &'a mut DeltaSink<'_>,
         options: &'a TurnOptions,
     ) -> ModelFuture<'a> {
+        assert!(tools.is_empty(), "tool preflight must precede dispatch");
         assert_eq!(
             options.generation::<u32>().unwrap().copied(),
             self.generation
@@ -134,7 +146,7 @@ fn agent(
         predispatch,
         partial,
         ambiguous,
-        generation: None,
+        ..Default::default()
     });
     let mut options = AgentOptions::new("p", "m");
     options.retry = aw_agent_core::PreDispatchRetryPolicy::new(retries).unwrap();
@@ -147,7 +159,7 @@ fn agent(
     (host, count, audit)
 }
 #[tokio::test]
-async fn generation_is_retained_for_safe_retries_but_not_accepted_by_a_journal() {
+async fn generation_override_is_not_accepted_by_a_journal() {
     let request = TurnOptions::default().with_generation(42u32);
     let (mut durable, count, audit) = agent(0, false, false, 0);
     assert!(durable
@@ -155,22 +167,59 @@ async fn generation_is_retained_for_safe_retries_but_not_accepted_by_a_journal()
         .await
         .is_err());
     assert!(audit.lock().unwrap().is_empty());
-    let provider = ProviderFixture {
-        attempts: count.clone(),
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+struct Status;
+impl Tool for Status {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "status".into(),
+            description: "Read current status".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            effect: ToolEffect::Read,
+        }
+    }
+    fn validate(&self, _: &Value) -> Result<()> {
+        unreachable!()
+    }
+    fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn generation_override_retries_without_metadata_until_tools_are_visible() -> Result<()> {
+    let request = TurnOptions::default().with_generation(42u32);
+    let provider = Arc::new(ProviderFixture {
         predispatch: 1,
-        partial: false,
-        ambiguous: false,
         generation: Some(42),
-    };
+        ..Default::default()
+    });
     let mut options = AgentOptions::new("p", "m");
-    options.retry = aw_agent_core::PreDispatchRetryPolicy::new(1).unwrap();
-    let mut live = Agent::builder(Arc::new(provider), options).build().unwrap();
+    options.retry = aw_agent_core::PreDispatchRetryPolicy::new(1)?;
+    let mut live = Agent::builder(provider.clone(), options).build()?;
     let turn = live
-        .prompt_with_options("yes", &request, pending(), |_| Ok(()))
-        .await
-        .unwrap();
+        .prompt_with_options("hello", &request, pending(), |_| Ok(()))
+        .await?;
     assert_eq!(turn.outcome, Outcome::Completed);
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.metadata_reads.load(Ordering::SeqCst), 0);
+
+    live.register_host_tool(Arc::new(Status))?;
+    assert_eq!(live.tool_specs().len(), 1);
+    let result = live
+        .prompt_with_options("status", &request, pending(), |event| {
+            assert!(!matches!(event, AgentEvent::Started { .. }));
+            Ok(())
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::Unavailable("missing model metadata"))
+    ));
+    assert_eq!(provider.attempts.load(Ordering::SeqCst), 2);
+    Ok(())
 }
 
 #[tokio::test]

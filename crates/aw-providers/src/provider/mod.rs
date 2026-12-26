@@ -562,6 +562,19 @@ impl Profile {
         self.turn_contract(model, Some(options)).map(|_| ())
     }
 
+    /// Effective model facts after applying this Turn's controls and any
+    /// selected snapshot. Does not change the model's default contract.
+    pub fn validate_model_request(
+        &self,
+        model: &str,
+        options: &TurnOptions,
+    ) -> Result<aw_agent_core::provider::target::ModelFacts> {
+        Ok(self
+            .turn_contract(model, Some(options))?
+            .capabilities
+            .model_facts())
+    }
+
     fn turn_contract(&self, model: &str, options: Option<&TurnOptions>) -> Result<ModelContract> {
         let request = match options {
             Some(options) => self.request_options(options)?,
@@ -659,6 +672,15 @@ impl Provider for HttpProvider {
     }
     fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
         self.profile.validate_model_options(model, options)
+    }
+    fn validate_model_request(
+        &self,
+        model: &str,
+        options: &TurnOptions,
+    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
+        self.profile
+            .validate_model_request(model, options)
+            .map(Some)
     }
     fn invoke<'a>(
         &'a self,
@@ -816,6 +838,15 @@ impl Provider for LazyHttpProvider {
     }
     fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
         self.profile.validate_model_options(model, options)
+    }
+    fn validate_model_request(
+        &self,
+        model: &str,
+        options: &TurnOptions,
+    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
+        self.profile
+            .validate_model_request(model, options)
+            .map(Some)
     }
     fn invoke<'a>(
         &'a self,

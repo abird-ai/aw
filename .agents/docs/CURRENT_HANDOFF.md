@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 56/56, provider media 130/130, CLI HTTP 27/27,
+  passed. Inference 56/56, provider media 130/130, CLI HTTP 29/29,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -29,6 +29,8 @@
   generation preflight, not just when constructing the URL.
   Local memory-only JSONL print reports profile and Session policy
   failures before the Turn, even with a valid request override.
+  In an already selected SDK Turn, use the effective generation contract
+  for media and visible tools, including any tighter snapshot limits.
   OpenRouter checks inherited controls and schemas attached later.
   An OpenRouter effort list must name `"none"` for explicit off. DeepSeek
   off sends a switch, not an effort. A selected list constrains explicit

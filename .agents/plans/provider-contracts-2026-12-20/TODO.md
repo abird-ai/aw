@@ -48,9 +48,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   unconfigured path and check local controls against the same policy.
 - [x] **One live Turn.** SDK and full CLI request overrides after Session
   defaults. Preserve writer restrictions and exact model limits. One
-  contract for tool follow-ups and safe pre-dispatch retries; no edits to
-  the next Turn. Messages manual budgets and Gemini 2.5 thinking budgets
-  with model-specific preflight. Check known Gemini thinking defaults
+  contract for media, visible tools, tool follow-ups and safe pre-dispatch
+  retries; no edits to the next Turn. Check Messages manual budgets and
+  Gemini 2.5 thinking budgets before dispatch. Check Gemini defaults
   against local and selected snapshot denials, including after a reset.
   No new durable or remote input format.
 - [x] **Executor-local metering.** Opt-in HTTP reports, pinned scoped
@@ -497,6 +497,28 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   and cold Session recovery passed.
 
 ### One live Turn
+
+- [x] At `8fbe8bf2`, SDK Flash-Lite overrides of 0 with a visible tool
+  and 512 with snapshot-backed PNG input both rechecked an inherited
+  128-token budget and failed. Reuse the validated request's model facts
+  for those checks. No change to Session activation, ordinary metadata
+  reads, protocol support, tool grants or dispatch revalidation.
+- [x] A CLI snapshot excluding tools previously yielded `started`, then a
+  failed attempt with no POST. The Agent now refuses after filtering
+  tool declarations, before starting the Turn. This is Agent admission
+  (`rejected`, then `error`), not the earlier CLI option check.
+- [x] HTTP 29/29, provider media 130/130. Flash-Lite loopback sent
+  `thinkingBudget` 0 with Echo and 512 with the original PNG after cache
+  removal. The next unmodified Turn still rejected 128. Agent core
+  150 passed (one ignored), accounts 18/18, hardening 14/14, journal
+  14/14, retry 5/5 and host optional components 4/4. A custom provider
+  can still reject a metadata read for visible tools. No metadata
+  lookup for the text-only retry.
+- [x] Fmt, scoped strict Clippy (including core lib and provider retry),
+  feature cuts (same two minimal warnings) and full build passed.
+  Corrected the CLI fixture to expect the Agent rejection event before
+  the error. Repeated five codecs, receipt recovery, Chrome coding and
+  Git Review, cold reopen and native PTY 15/15. All passed.
 
 - [x] Provider library with prompt media 109/109, Agent library 150 passed
   (one ignored), journal 14/14, retry 4/4. Managed writer lists, resets,

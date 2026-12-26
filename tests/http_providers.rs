@@ -121,6 +121,13 @@ fn messages_sse(block: Value, stop: &str) -> Vec<u8> {
     ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
 }
 
+fn gemini_sse(part: Value) -> Vec<u8> {
+    let event = serde_json::json!({
+        "candidates":[{"content":{"parts":[part]},"finishReason":"STOP"}]
+    });
+    format!("data: {event}\n\n").into_bytes()
+}
+
 fn sse(text: &str) -> Vec<u8> {
     format!("data: {}\r\n\r\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":text}}]})).into_bytes()
 }
@@ -901,9 +908,117 @@ async fn text_runtime_contract_survives_a_different_listener() {
     assert_eq!(body["stream_options"]["include_usage"], true);
 }
 
+const FLASH_LITE: &str = "gemini-2.5-flash-lite";
+
+async fn flash_lite_fixture(
+    thinking_budget: i32,
+) -> aw::Result<(config::Profile, config::RequestOptions, Request)> {
+    use aw::config::GenerationOptions::Gemini;
+
+    let answer = gemini_sse(serde_json::json!({"text":"ok"}));
+    let (base, wire) = fixture(200, "text/event-stream", answer).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Gemini, base);
+    let mut key = config::StoredKey::fresh()?;
+    key.bind("work", |_, _| Ok("fixture-only".to_owned().into()));
+    profile.api_key_id = Some(key);
+    profile.options = Some(Gemini {
+        thinking_budget: 128,
+    });
+    profile.validate()?;
+    assert!(profile.resolve_model(FLASH_LITE).is_err());
+    let request = config::RequestOptions {
+        options: Some(Gemini { thinking_budget }),
+        ..Default::default()
+    };
+    assert_eq!(
+        profile.resolve_request(FLASH_LITE, &request)?.options,
+        request.options
+    );
+    Ok((profile, request, wire))
+}
+
+#[tokio::test]
+async fn gemini_request_budget_applies_to_visible_tools() -> aw::Result<()> {
+    use aw_agent_core::{Agent, AgentOptions, PrincipalId, ToolEffect, ToolPolicy, TurnOptions};
+    use std::sync::Arc;
+
+    let (profile, request, wire) = flash_lite_fixture(0).await?;
+    let http = aw::provider::LazyHttpProvider::new(profile, Duration::from_secs(3))?;
+    let mut policy = ToolPolicy::default();
+    policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", FLASH_LITE))
+        .tool_policy(policy)
+        .tool(compaction::Echo)
+        .build()?;
+    let options = TurnOptions::default().with_generation(request);
+    let turn = agent
+        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+        .await
+        .expect("visible Echo must use the request budget of 0, not the default of 128");
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    let (_, body) = wire.await.unwrap();
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        0
+    );
+    assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "echo");
+    assert_eq!(
+        body["contents"][0]["parts"],
+        serde_json::json!([{"text":"go"}])
+    );
+    assert!(matches!(
+        agent.prompt("no override", pending(), |_| Ok(())).await,
+        Err(aw::Error::Config(_))
+    ));
+    Ok(())
+}
+
 #[cfg(feature = "prompt-image")]
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+
+#[cfg(feature = "prompt-image")]
+#[tokio::test]
+async fn gemini_snapshot_budget_applies_to_png_input() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+    use aw_agent_core::{Agent, AgentOptions, PromptMedia, PromptPart, TurnOptions};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::sync::Arc;
+
+    let (profile, request, wire) = flash_lite_fixture(512).await?;
+    let dir = test_support::temp_dir("gemini-snapshot");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured(FLASH_LITE.into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.facets.input_modalities = Some(vec!["text".into(), "image".into()]);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info], now)?;
+    let admitted = cache.admit_request(&profile, FLASH_LITE, request)?;
+    std::fs::remove_dir_all(dir)?;
+
+    let mut options = TurnOptions::default().with_generation(admitted);
+    options.parts.push(PromptPart::Media(
+        PromptMedia::from_bytes(STANDARD.decode(PNG).unwrap()).unwrap(),
+    ));
+    let http = HttpProvider::new(profile, Duration::from_secs(3))?;
+    let mut agent =
+        Agent::builder(Arc::new(http), AgentOptions::new("work", FLASH_LITE)).build()?;
+    let turn = agent
+        .prompt_with_options("look", &options, pending(), |_| Ok(()))
+        .await
+        .expect("PNG input must use the admitted budget of 512, not the default of 128");
+    assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+    let (_, body) = wire.await.unwrap();
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        512
+    );
+    assert_eq!(
+        body["contents"][0]["parts"][1]["inlineData"],
+        serde_json::json!({"mimeType":"image/png","data":PNG})
+    );
+    Ok(())
+}
 
 #[cfg(feature = "prompt-image")]
 #[tokio::test]
@@ -928,16 +1043,12 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
     let prompt = TurnOptions::project_input_parts(&original.parts);
     assert_eq!(prompt, TurnOptions::project_input_parts(&changed.parts));
 
-    let gemini = |part: Value| {
-        let event = json!({"candidates":[{"content":{"parts":[part]},"finishReason":"STOP"}]});
-        format!("data: {event}\n\n").into_bytes()
-    };
     let tools = [compaction::Echo.spec()];
     for (kind, call, answer) in [
         (
             config::ProviderKind::Gemini,
-            gemini(json!({"functionCall":{"id":"a","name":"echo","args":{}}})),
-            gemini(json!({"text":"seen"})),
+            gemini_sse(json!({"functionCall":{"id":"a","name":"echo","args":{}}})),
+            gemini_sse(json!({"text":"seen"})),
         ),
         (
             config::ProviderKind::Anthropic,
