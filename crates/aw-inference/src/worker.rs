@@ -59,12 +59,43 @@ impl DeviceWorker {
         receipts_path: &Path,
         profile_digest: &str,
     ) -> Result<Self> {
+        Self::open_checked(provider, grant_path, receipts_path, profile_digest, None)
+    }
+
+    /// Require the same consent used to configure the local provider. Pass the
+    /// digest returned by `Grant::load`; check it before opening the ledger.
+    pub fn open_pinned(
+        provider: Arc<dyn Provider>,
+        grant_path: &Path,
+        receipts_path: &Path,
+        profile_digest: &str,
+        expected_grant_digest: &str,
+    ) -> Result<Self> {
+        Self::open_checked(
+            provider,
+            grant_path,
+            receipts_path,
+            profile_digest,
+            Some(expected_grant_digest),
+        )
+    }
+
+    fn open_checked(
+        provider: Arc<dyn Provider>,
+        grant_path: &Path,
+        receipts_path: &Path,
+        profile_digest: &str,
+        expected_grant_digest: Option<&str>,
+    ) -> Result<Self> {
         if provider.delegated_binding().is_some() {
             return Err(Error::Denied(
                 "device cannot implicitly chain to another delegated provider",
             ));
         }
         let (grant, grant_digest) = Grant::load(grant_path)?;
+        if expected_grant_digest.is_some_and(|expected| expected != grant_digest) {
+            return Err(Error::Denied("local device grant changed or was revoked"));
+        }
         let receipts = ReceiptBook::open(receipts_path, &grant, profile_digest)?;
         Ok(Self {
             provider,

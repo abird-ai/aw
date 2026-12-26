@@ -3788,7 +3788,13 @@ worker.connect(socket, key, aw_agent_core::CancellationToken::new()).await
 # }
 ```
 
-The application injects a locally configured provider, including the requested output-token cap. A custom Provider is trusted code; DeviceWorker cannot prove it honored that cap or where it physically ran. The CLI performs local profile/grant consistency checks and never constructs a provider from incoming link JSON.
+The application injects a locally configured provider, including the requested
+output-token cap. When configuring it from `Grant::load`, pass that call's
+digest as the last argument to `DeviceWorker::open_pinned` (after the profile
+digest). This rejects changed consent before opening receipts. The CLI does
+this after checking the [effective model cap](DEVICE-INFERENCE.md#3-finite-local-consent).
+It never constructs a provider from incoming link JSON. A custom Provider
+is trusted code; the worker cannot prove it honored that cap or where it ran.
 
 A private ledger owns its lock for the worker lifetime. Receipt metadata can be inspected without executing anything. The optional ready observer runs after reciprocal handshake and supplies no prompt, secret or authority; it cannot serve as a policy gate or attest billing. `run_stream` is an advanced confidential-transport/test seam, not permission to put this protocol on unencrypted public TCP.
 

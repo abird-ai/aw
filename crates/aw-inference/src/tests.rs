@@ -300,6 +300,36 @@ async fn owner_disconnect_records_uncertainty_and_drops_future() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+#[test]
+fn worker_requires_the_grant_used_to_configure_the_provider() -> Result<()> {
+    let dir = private_dir();
+    let path = dir.join("grant.json");
+    let receipts = dir.join("receipts.json");
+    let mut consent = grant();
+    let configured = protocol::digest(&consent)?;
+    consent.max_output_tokens /= 2;
+    crate::private::create(&path, &serde_json::to_vec(&consent).unwrap())?;
+    let profile = "11".repeat(32);
+    let provider = Arc::new(Fake {
+        calls: Arc::default(),
+        kind: "text",
+    });
+    let open = |expected: &str| {
+        DeviceWorker::open_pinned(provider.clone(), &path, &receipts, &profile, expected)
+    };
+    assert!(matches!(open(&configured), Err(crate::Error::Denied(_))));
+    assert!(!receipts.exists() && !receipts.with_extension("device-lock").exists());
+
+    let (_, current) = crate::Grant::load(&path)?;
+    let worker = open(&current)?;
+    let ledger = worker.receipts().summary();
+    assert_eq!(ledger.grant_digest, current);
+    assert_eq!(ledger.profile_digest, profile);
+    drop(worker);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn deleting_grant_stops_future_processing() {
     let mut h = Harness::start("slow").await;

@@ -12,9 +12,10 @@
   Do not infer new model rules from an alias or from a listing.
 - **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
-  Provider media 128/128, CLI HTTP 25/25, five-codec CLI, Chrome,
-  recovery, native PTY 15/15, formatting, scoped strict Clippy and
-  builds passed. Two existing minimal warnings. No live provider,
+  [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
+  and inference 56/56, provider media 128/128, CLI HTTP 25/25, five-codec
+  CLI, Chrome, recovery, native PTY 15/15, formatting, scoped strict Clippy
+  and builds passed. Two existing minimal warnings. No live provider,
   invoice or owner UX acceptance.
 
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
@@ -29,6 +30,9 @@
   An OpenRouter effort list must name `"none"` for explicit off. DeepSeek
   off sends a switch, not an effort. A selected list constrains explicit
   DeepSeek levels too. Missing metadata remains unknown.
+- **[Device consent](DEVICE-INFERENCE.md#3-finite-local-consent).** The
+  resolved model must keep a cap within the grant. Worker startup checks
+  the same grant before opening receipts. No ledger or wire changes.
 - **Media follow-ups.** Messages and Gemini bind private tool context to
   attachment content and order, even without generation overrides.
 - **[Strict final answers](../../crates/aw-providers/README.md#select-a-strict-final-answer).**

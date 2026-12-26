@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import wave
@@ -289,9 +290,9 @@ def exercise(aw, root, server):
     model = {"id": "fixture", "max_output_tokens": 256,
              "top_provider": {"max_completion_tokens": 1024}, "supported_parameters": ["tools"]}
     config = root / "profile.toml"
-    config.write_text(f'[profiles.work]\nkind = "openai-responses"\nmodel = "fixture"\n'
-                      f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
-                      '[profiles.work.model_capabilities.fixture]\ncontext_tokens = 512\n')
+    work_profile = ('[profiles.work]\nkind = "openai-responses"\nmodel = "fixture"\n'
+                    f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n')
+    config.write_text(work_profile + '[profiles.work.model_capabilities.fixture]\ncontext_tokens = 512\n')
     snapshot = ["--config-file", config, "--model-require-snapshot"]
     proc = run(profile="work", parts=[*snapshot, *ordered])
     assert proc.returncode == 2 and server.calls == server.catalog_reads == 0, proc
@@ -495,6 +496,47 @@ def exercise(aw, root, server):
         assert proc.returncode == 2 and server.calls == before, proc
         frame = json.loads(proc.stdout.splitlines()[-1])
         assert frame["type"] == "error" and frame["data"]["code"] == "unavailable", frame
+
+    if sys.platform != "linux":  # device run is Linux-only.
+        return
+
+    # The exact-model reset clears the raw 64, so the ordinary request sends the managed 512.
+    reset_profile = (work_profile + 'max_tokens = 64\n'
+                     '[profiles.work.policy.models.fixture]\nreset = ["max_tokens"]\n')
+    config.write_text(reset_profile + 'constraints.max_tokens = 512\n')
+    server.mode = "image_only"
+    before, reads = server.calls, server.catalog_reads
+    result = settled(run(image, profile="work", with_schema=False, parts=["--config-file", config]), 0)
+    assert server.calls == before + 1 and result["answer"] == "Image received."
+
+    def device(*args):
+        return subprocess.run([aw, "device", *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=20)
+
+    grant, receipts = root / "grant.json", root / "receipts.json"
+    proc = device("grant", "--device-out", grant, "--identity-actor", "tester", "--account-id", "test-account",
+                  "--device-executor", "test-device", "--model-id", "fixture", "--device-grant-id", "test-grant",
+                  "--session-id", "test-session", "--session-branch", "test-branch", "--model-max-output-tokens", "128")
+    assert proc.returncode == 0, proc
+
+    # Only the within-grant control should reach this deliberately empty key.
+    key = root / "empty.key"
+    key.touch(mode=0o600)
+
+    def start_device():
+        proc = device("run", "--config-file", config, "--provider-profile", "work", "--device-grant", grant,
+                      "--auth-key-file", key, "--server-socket", root / "unused.sock", "--device-receipts", receipts)
+        assert proc.returncode == 2 and not receipts.exists(), proc
+        assert server.calls == before + 1 and server.catalog_reads == reads
+        return proc.stderr
+
+    above = start_device()
+    config.write_text(reset_profile)  # No output cap at all.
+    missing = start_device()
+    config.write_text(reset_profile + 'constraints.max_tokens = 96\n')
+    lower = start_device()
+    assert b"pairing capability must be exactly" in lower, lower
+    assert b"local profile token cap exceeds device grant" in above and b"token cap" in missing, (above, missing)
 
 
 if __name__ == "__main__":

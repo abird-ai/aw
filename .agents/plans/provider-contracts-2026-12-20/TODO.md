@@ -82,6 +82,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   Check the local context ceiling, including inherited generation maxima,
   even without a snapshot. No cache reads in the Agent loop or changes
   to grants.
+- [x] **Device token caps.** Check the exact model's effective cap after
+  resets against the [finite grant](../../docs/DEVICE-INFERENCE.md#3-finite-local-consent).
+  Bind worker startup to that same grant before opening receipts.
 - [x] **Native path preflight.** Use the endpoint's model segment rules
   for Gemini and Azure generation, keeping the exact ID for policy.
   Check local memory-only print requests even without overrides.
@@ -201,6 +204,20 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   usage after restart without new inference. Chrome coding, approval, Git
   Review, concurrent review, cold Session and file history passed.
   `tests/native_tui_pty.py` 15/15. Daily build unchanged.
+
+### Device admission
+
+- [x] At `696183cc`, resetting a 64-token connection cap restored 512
+  on the Responses loopback. Both 512 and no cap passed a 128-token
+  device grant check. With the fix only 96 reached the test pairing
+  key. Worker startup also accepted a changed grant before the fix;
+  pinned startup now refuses it before creating the ledger or lock.
+- [x] Isolated `cargo test -p aw-inference --lib` 56/56; strict
+  `cargo clippy -p aw-inference --all-targets -- -D warnings` passed.
+  Repeated provider media 128/128, HTTP 25/25, fmt, scoped Clippy,
+  feature cuts (same two warnings), full build, `test_responses_input.py`
+  with stock device flags, recovery, Chrome coding and review, cold
+  reopen and PTY 15/15. No external bridge or live account.
 
 ### Live snapshot admission
 

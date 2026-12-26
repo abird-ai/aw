@@ -14,7 +14,7 @@ A personal invocation's account owner and payer remain the initiating user. The 
 
 ## 2. Setup and transport
 
-Create a private0700 directory outside the source checkout on each participating Linux machine. Use `aw device key --out ABSOLUTE_PATH` to create a new private32-byte pairing capability. Copy only that capability to the other endpoint using a trusted private channel. It is not a model API key, cannot be used as one, and is never included in a browser snapshot or JSON credential field. Possession authenticates this link, so treat it as sensitive.
+Create a private 0700 directory outside the source checkout on each participating Linux machine. Use `aw device key --device-out ABSOLUTE_PATH` to create a new private 32-byte pairing capability. Copy only that capability to the other endpoint using a trusted private channel. It is not a model API key, cannot be used as one, and is never included in a browser snapshot or JSON credential field. Possession authenticates this link, so treat it as sensitive.
 
 The owner `--device-link` file is private JSON containing version1, socket, key_file, account_id, executor_id, model and grant_id. `serve` accepts at most four links, only with durable state. It binds a dedicated private socket per link, separate from its native-client socket. Normal `aw`, `aw web` and `aw attach` do not create an inference worker or load a personal profile implicitly.
 
@@ -29,9 +29,9 @@ ssh -a -N -o ExitOnForwardFailure=yes \
   USER@OWNER_HOST
 
 # A different local terminal runs the compiled aw worker; it does NOT open SQLite.
-aw device run --socket /LOCAL/PRIVATE/device-forward.sock \
-  --key-file /LOCAL/PRIVATE/pair.key --grant /LOCAL/PRIVATE/grant.json \
-  --receipts /LOCAL/PRIVATE/receipts.json --profile PERSONAL_PROFILE
+aw device run --server-socket /LOCAL/PRIVATE/device-forward.sock \
+  --auth-key-file /LOCAL/PRIVATE/pair.key --device-grant /LOCAL/PRIVATE/grant.json \
+  --device-receipts /LOCAL/PRIVATE/receipts.json --provider-profile PERSONAL_PROFILE
 ```
 
 SSH is a user-configured external prerequisite; aw neither launches it nor manages its keys. Do not disable host-key checking, agent-forwarding restrictions or existing socket inspection. A stale local/remote socket is not automatically deleted by aw. If a host's SSH configuration forbids stream-local forwarding, the operation is unavailable, not silently converted into an unauthenticated TCP endpoint.
@@ -55,7 +55,14 @@ Browser access to an owner on another host remains subject to the existing priva
 | Invocation deadline | 120 seconds | 600 seconds or remaining grant lifetime, whichever is smaller. |
 | Advertised schema names | None | At most32 explicit names. No local tool execution. |
 
-The fixed local profile's output-token cap may be lower; a higher configured cap is rejected. Profile fingerprinting includes endpoint/auth-reference/CA/options, not credential values. Secret rotation behind the same environment reference is not detected or claimed to be another identity.
+`aw device run` defaults the connection's output cap to the grant
+(`aw device grant --model-max-output-tokens`). A lower cap is allowed.
+Both the connection cap and the effective cap for the exact model must
+fit the grant. A policy reset that removes the cap or restores a higher
+one fails before pairing-key lookup. If the grant changes during setup,
+the worker refuses it before opening the receipt ledger.
+
+Profile fingerprinting includes endpoint/auth-reference/CA/options, not credential values. Secret rotation behind the same environment reference is not detected or claimed to be another identity.
 
 These are local traffic/admission/timeout controls. They do not guarantee provider billing is bounded to an exact currency amount or that cancellation stops vendor computation. A malicious paired owner can spend within the finite grant and submit content within its approved scopes; this is not independent per-prompt human confirmation. A stronger deployment needs additional trusted local interaction/policy, not the pretense that HMAC proves a human authored a request.
 
@@ -93,6 +100,6 @@ Host acceptance must execute real Rust tests and the removed phase8_smoke helper
 
 ## Phase 10: explicitly permitted summary invocation
 
-Use source0.11.0 on both owner and worker because the private wire is version2. Existing grant schema1 remains chat-only. A prepared context plan displays `input_sha256`; inspect its complete evidence/focus, then create a reviewed grant with repeated `--allow-summary DIGEST` (at most16) in addition to exact actor/account/model/session/branch and existing finite budgets. A summary consumes a normal paid/permitted invocation reservation and requires no local tools.
+Use source0.11.0 on both owner and worker because the private wire is version2. Existing grant schema1 remains chat-only. A prepared context plan displays `input_sha256`; inspect its complete evidence/focus, then create a reviewed grant with repeated `--device-allow-summary DIGEST` (at most16) in addition to exact actor/account/model/session/branch and existing finite budgets. A summary consumes a normal paid/permitted invocation reservation and requires no local tools.
 
 The worker rejects changed input, undeclared evidence, tools/private continuation or a missing digest grant. A permission for the target chat alone never authorizes arbitrary cross-source summarization. Provider keys remain resolved only in the local worker. Do not silently rotate an existing grant/ledger to hide uncertainty or reset its invocation history. [Wire amendment](DEVICE-PROTOCOL.md) · [Context implementation](CONTEXT-FLOW-IMPLEMENTATION.md).

@@ -164,7 +164,7 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
             profile,
             config: config_file,
         } => {
-            let (consent, _) = Grant::load(&grant)?;
+            let (consent, grant_digest) = Grant::load(&grant)?;
             let cfg = config::load(config_file.as_deref())?;
             let mut configured = cfg
                 .connection(&profile)
@@ -179,17 +179,26 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                 ));
             }
             configured.model = Some(consent.binding.model.clone());
-            if configured
-                .max_tokens
-                .is_some_and(|n| n > consent.max_output_tokens)
-            {
-                return Err(Error::Denied(
-                    "local profile token cap exceeds device grant",
-                ));
-            }
-            configured.max_tokens =
-                Some(configured.max_tokens.unwrap_or(consent.max_output_tokens));
+            let check_cap = |cap: u32| {
+                if cap > consent.max_output_tokens {
+                    return Err(Error::Denied(
+                        "local profile token cap exceeds device grant",
+                    ));
+                }
+                Ok(())
+            };
+            check_cap(
+                *configured
+                    .max_tokens
+                    .get_or_insert(consent.max_output_tokens),
+            )?;
             configured.validate()?;
+            // A policy reset can replace or remove the connection default.
+            let selected = configured.validate_generation(&consent.binding.model, &[], &[])?;
+            let effective_cap = selected.max_tokens.ok_or(Error::Denied(
+                "local profile must retain an output token cap for device inference",
+            ))?;
+            check_cap(effective_cap)?;
             // Hash configured destination/auth-reference, never credential value.
             // A changed config cannot silently reuse an old receipt namespace.
             let profile_digest = protocol::digest(&configured)?;
@@ -198,7 +207,13 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                 Duration::from_secs(consent.timeout_seconds),
             )?);
             let key = Arc::new(private::key(&key_file)?);
-            let mut worker = DeviceWorker::open(provider, &grant, &receipts, &profile_digest)?;
+            let mut worker = DeviceWorker::open_pinned(
+                provider,
+                &grant,
+                &receipts,
+                &profile_digest,
+                &grant_digest,
+            )?;
             eprintln!("Device executor {}: actor {}, account {}, model {}; {} call reservations used of {}. Provider credentials remain local; no local tools are executed.",
                 aw::terminal::safe_text(&consent.binding.executor_id), aw::terminal::safe_text(&consent.binding.actor),
                 aw::terminal::safe_text(&consent.binding.account_id), aw::terminal::safe_text(&consent.binding.model),

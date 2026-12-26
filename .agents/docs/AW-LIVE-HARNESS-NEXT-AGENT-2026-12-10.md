@@ -107,7 +107,9 @@ Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.
 Gemini and Azure check model paths in generation preflight. The full
 memory-only print path also checks inherited settings with no override.
-Keep metadata resolution separate from generation checks.
+Keep metadata resolution separate from generation checks. Device run
+checks the final token cap after model policy and pins the grant before
+opening receipts. Do not treat a connection default as the effective cap.
 Strict answers: schema alone means Responses. For a memory-only Turn,
 RequestOptions.schema_protocol can also select chat, messages, gemini or
 ollama. The latter two reject tools and tool history. Reuse the five-codec
