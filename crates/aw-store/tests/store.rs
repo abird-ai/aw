@@ -7575,9 +7575,20 @@ fn public_or_symlink_state_directory_is_refused() {
 #[cfg(unix)]
 #[tokio::test]
 async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
+    interrupted_delegation(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn autonomous_retry_waits_for_child_inspection_after_parent_acknowledgement() {
+    interrupted_delegation(true).await;
+}
+
+#[cfg(unix)]
+async fn interrupted_delegation(child_delegates: bool) {
     use aw_store_api::SessionBackend as _;
     let temp = Temp::new();
-    let (parent_id, child_id, root_id, actor, target, cursor, alarm) = {
+    let (parent_id, parent_branch, child_id, root_id, actor, target, cursor, alarm) = {
         let store = SessionStore::open(&temp.0).unwrap();
         let (agent, _, _) = agent();
         let actor = agent.actor().clone();
@@ -7592,7 +7603,19 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
             })
             .await
             .unwrap();
-        let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
+        let delegate = || ToolCall {
+            id: "delegate".into(),
+            name: "agent".into(),
+            arguments: serde_json::json!({"task":"task"}),
+        };
+        journal_tool_intent(&handle, delegate(), ToolEffect::Process).await;
+        let limits = DelegationLimits {
+            max_depth: 2,
+            ..delegation_limits()
+        };
+        let (root, allocation) = store
+            .reserve_delegation_child(&actor, &parent.id, &branch.id, 1, limits, None, 1)
+            .unwrap();
         let (relation, _, child_branch) = store
             .create_subagent_session(
                 &actor,
@@ -7629,13 +7652,20 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
             .activate(&actor, &relation.child_session_id, &child_branch.id)
             .unwrap();
         child
+            .configure_next_retry(autonomous_retry_policy())
+            .unwrap();
+        child
             .begin(TurnStart {
                 turn_id: 1,
                 prompt: "waiting".into(),
-                identity: identity.clone(),
+                identity,
             })
             .await
             .unwrap();
+        if child_delegates {
+            // Recursive delegation uses the child's synthetic Run root.
+            journal_tool_intent(&child, delegate(), ToolEffect::Process).await;
+        }
         let alarm = store
             .source_job_register(
                 &actor,
@@ -7650,6 +7680,7 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
         let cursor = lifecycle_page(&store, &actor, &target, EventReadAfter::Now).next;
         (
             parent.id,
+            branch.id,
             relation.child_session_id,
             relation.delegation_root_id.unwrap(),
             actor,
@@ -7668,6 +7699,7 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
         .as_deref()
         .is_some_and(|message| message.contains("inspect child Session before retry")));
     assert_eq!(relations[0].child_session_id, child_id);
+    let op = assert_autonomous_retry_blocked(&reopened, &actor, &child_id, child_delegates);
     let root = reopened.delegation_root(&actor, &root_id).unwrap();
     assert_eq!(root.active_children, 0);
     assert_eq!(root.model_attempts_started, 1);
@@ -7714,6 +7746,33 @@ async fn restart_marks_running_subagent_relation_interrupted_without_replay() {
     assert_eq!(event.data, Some(serde_json::json!({"aspect":"lifecycle"})));
     assert_eq!(event.actor, None);
     assert_eq!(event.turn, None);
+
+    let (_, parent) = reopened
+        .activate(&actor, &parent_id, &parent_branch)
+        .unwrap();
+    parent
+        .acknowledge("inspected parent delegation".into())
+        .await
+        .unwrap();
+    let (view, child) = reopened.activate(&actor, &child_id, &op.branch_id).unwrap();
+    assert_eq!(view.history.needs_reconciliation, child_delegates);
+    if child_delegates {
+        assert_autonomous_retry_blocked(&reopened, &actor, &child_id, true);
+        child
+            .acknowledge("inspected recursive delegation".into())
+            .await
+            .unwrap();
+        assert!(!reopened
+            .idle_agent_needs_reconciliation(&actor, &child_id, &op.branch_id)
+            .unwrap());
+    }
+    assert_eq!(
+        reopened
+            .durable_operation(&actor, &op.id)
+            .unwrap()
+            .next_retry_at,
+        None
+    );
 }
 
 #[cfg(unix)]
@@ -9704,6 +9763,140 @@ async fn restart_recovers_unknown_model_receipt_without_replay() {
     assert_eq!(op.unknown_attempts, 1);
     assert_eq!(op.attempts, 1);
 }
+
+#[cfg(unix)]
+async fn journal_write_intent(h: &SessionHandle, identity: InvocationIdentity) {
+    h.begin(TurnStart {
+        turn_id: 1,
+        prompt: "write".into(),
+        identity,
+    })
+    .await
+    .unwrap();
+    journal_tool_intent(
+        h,
+        ToolCall {
+            id: "call1".into(),
+            name: "write".into(),
+            arguments: serde_json::json!({"path":"file.txt","content":"x"}),
+        },
+        ToolEffect::Write,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+async fn journal_tool_intent(h: &SessionHandle, call: ToolCall, effect: ToolEffect) {
+    // The Agent records the original proposal before an external effect.
+    let mut proposal = Message::text(2, Role::Assistant, "");
+    proposal.tool_calls = vec![call.clone()];
+    h.append(1, JournalEntry::Assistant { message: proposal })
+        .await
+        .unwrap();
+    h.append(
+        1,
+        JournalEntry::ToolStarted {
+            record: ToolRecord {
+                authored: None,
+                call,
+                effect,
+                execution_site: "local".into(),
+                status: ToolStatus::Running,
+                output: None,
+            },
+            source: Some(ToolSourceEvidence::trusted_host()),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn autonomous_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        mode: RetryMode::Autonomous,
+        retry_unknown: true,
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+fn assert_autonomous_retry_blocked(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    sid: &str,
+    own_effect: bool,
+) -> DurableOperation {
+    let hints = store.recovery_hints(actor, Some(sid)).unwrap();
+    let [hint] = hints.as_slice() else {
+        panic!("expected one inspection hint, got {hints:?}");
+    };
+    assert_eq!(hint.actions["effects_unknown"], own_effect);
+    assert_eq!(hint.kind, "effects_unknown");
+    assert_eq!(hint.severity, "blocking");
+    assert_eq!(
+        hint.actions["actions"],
+        serde_json::json!(["inspect_effects", "leave_unresolved"])
+    );
+    let operation = &hint.operation_id;
+    assert_eq!(
+        store
+            .durable_operation(actor, operation)
+            .unwrap()
+            .next_retry_at,
+        None
+    );
+    let result = store.schedule_autonomous_retry(actor, operation, 0);
+    assert!(matches!(result, Err(Error::Denied(_))), "{result:?}");
+    assert!(store
+        .idle_agent_needs_reconciliation(actor, sid, &hint.branch_id)
+        .unwrap());
+    let blocked = store.durable_operation(actor, operation).unwrap();
+    assert_eq!(blocked.state, "interrupted");
+    assert_eq!((blocked.attempts, blocked.next_retry_at), (1, None));
+    blocked
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn autonomous_retry_waits_for_write_inspection() {
+    let temp = Temp::new();
+    let (sid, bid, actor) = {
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (a, _, _) = agent();
+        let actor = a.actor().clone();
+        let (s, b) = store.create(&actor, "autonomous write", binding()).unwrap();
+        let (_, h) = store.activate(&actor, &s.id, &b.id).unwrap();
+        h.configure_next_retry(autonomous_retry_policy()).unwrap();
+        journal_write_intent(&h, a.default_identity().unwrap()).await;
+        (s.id, b.id, actor)
+    };
+
+    let store = SessionStore::open(&temp.0).unwrap();
+    let (view, h) = store.activate(&actor, &sid, &bid).unwrap();
+    assert!(view.history.needs_reconciliation);
+    let operation = assert_autonomous_retry_blocked(&store, &actor, &sid, true).id;
+
+    h.acknowledge("inspected interrupted write".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .durable_operation(&actor, &operation)
+            .unwrap()
+            .next_retry_at,
+        None
+    );
+    let scheduled = store
+        .schedule_autonomous_retry(&actor, &operation, 0)
+        .unwrap();
+    assert_eq!(scheduled.state, "retry_scheduled");
+    assert_eq!(
+        (scheduled.attempts, scheduled.next_retry_at),
+        (1, Some(1_000_000))
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
@@ -9716,45 +9909,7 @@ async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
             .create(&actor, "interrupted write", binding())
             .unwrap();
         let (_, h) = store.activate(&actor, &s.id, &b.id).unwrap();
-        h.begin(TurnStart {
-            turn_id: 1,
-            prompt: "write".into(),
-            identity: a.default_identity().unwrap(),
-        })
-        .await
-        .unwrap();
-        // The real Agent journals the original Assistant proposal before
-        // entering an external write intent. Preserve that causal ordering
-        // even in a deliberately interrupted-owner recovery fixture.
-        let mut proposal = Message::text(2, Role::Assistant, "");
-        proposal.tool_calls = vec![ToolCall {
-            id: "call1".into(),
-            name: "write".into(),
-            arguments: serde_json::json!({"path":"file.txt","content":"x"}),
-        }];
-        h.append(1, JournalEntry::Assistant { message: proposal })
-            .await
-            .unwrap();
-        h.append(
-            1,
-            JournalEntry::ToolStarted {
-                record: ToolRecord {
-                    authored: None,
-                    call: ToolCall {
-                        id: "call1".into(),
-                        name: "write".into(),
-                        arguments: serde_json::json!({"path":"file.txt","content":"x"}),
-                    },
-                    effect: ToolEffect::Write,
-                    execution_site: "local".into(),
-                    status: ToolStatus::Running,
-                    output: None,
-                },
-                source: Some(ToolSourceEvidence::trusted_host()),
-            },
-        )
-        .await
-        .unwrap();
+        journal_write_intent(&h, a.default_identity().unwrap()).await;
         let (other, branch) = store.create(&actor, "waiting sibling", binding()).unwrap();
         let (view, sibling) = store.activate(&actor, &other.id, &branch.id).unwrap();
         assert!(!view.history.needs_reconciliation);

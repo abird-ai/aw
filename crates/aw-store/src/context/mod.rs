@@ -560,12 +560,19 @@ pub(crate) fn history_from_projected_nodes(
 }
 
 pub(crate) fn needs_reconciliation_in(c: &Connection, s: &SessionInfo) -> Result<bool> {
-    let imported: i64 = db(c.query_row(
-        "SELECT import_review_needed FROM sessions WHERE id=?1",
-        [&s.id],
+    let physical_root = key(&s.binding)?;
+    // A child's recursive delegation can require inspection on its own Run
+    // root even after its parent settles or the relation is interrupted.
+    let review: bool = db(c.query_row(
+        "SELECT import_review_needed OR EXISTS(
+            SELECT 1 FROM hazards WHERE root_key=?2 AND state='needs_inspection'
+         ) FROM sessions WHERE id=?1",
+        params![
+            s.id,
+            crate::subagents::model_only_child_root(&s.id, &physical_root)
+        ],
         |r| r.get(0),
     ))?;
-    let physical_root = key(&s.binding)?;
     let hazard: bool = if crate::subagents::model_only_child_can_ignore_parent_hazard(
         c,
         &s.id,
@@ -591,7 +598,7 @@ pub(crate) fn needs_reconciliation_in(c: &Connection, s: &SessionInfo) -> Result
                 |r| r.get(0),
             ))?
     };
-    Ok(hazard || imported != 0)
+    Ok(hazard || review)
 }
 
 pub(crate) fn projected_history(

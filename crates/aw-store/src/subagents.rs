@@ -1002,6 +1002,10 @@ pub(crate) fn require_active_parent_turn(
     Ok((parent, branch))
 }
 
+pub(crate) fn model_only_child_root(child_session: &str, root_key: &str) -> String {
+    format!("subagent:{root_key}:{child_session}")
+}
+
 pub(crate) fn model_only_child_run_key(
     c: &rusqlite::Connection,
     child_session: &str,
@@ -1010,7 +1014,7 @@ pub(crate) fn model_only_child_run_key(
 ) -> Result<Option<String>> {
     Ok(
         model_only_parent_run(c, child_session, root_key, Some(identity))?
-            .map(|_| format!("subagent:{root_key}:{child_session}")),
+            .map(|_| model_only_child_root(child_session, root_key)),
     )
 }
 

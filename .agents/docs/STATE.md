@@ -178,6 +178,18 @@ Autonomous retry state must itself be durable (`due_at`, attempt count, backoff/
 
 Schema3 adds a semantic `commit_log`, branch-ref events, durable logical LLM operations, immutable attempt lineage, retry schedules/claims and UI recovery hints. A provider dispatch that may have happened survives process death as an unknown attempt; a retry is a new attempt, never replay or erasure of the old receipt. Interactive sessions require explicit retry. Autonomous policy may schedule a bounded retry only when no external-effect hazard blocks it. Completed results are persisted before branch attachment, so a stale branch CAS preserves the result with `attach_status=conflict` instead of discarding paid work.
 
+Recovery and `SessionStore::schedule_autonomous_retry` check for unresolved
+effects in the scheduling transaction. An interrupted write or delegation
+requires inspection, not a schedule. A child can be blocked by its parent's
+physical root even when the child's own Run has no uncertain effect.
+Acknowledging the parent cannot settle a recursive delegation on the
+child's synthetic root. Inspect and acknowledge each affected Session.
+
+Acknowledgement alone does not schedule a retry or remove the old
+`effects_unknown` hint. After scheduling, both hints can remain visible
+until admission. Read `DurableOperation::next_retry_at` for a scheduled
+due time. A claim is not Run admission or provider dispatch.
+
 `owner.lock` remains authoritative in this phase. The new records are prerequisites for later direct local multi-process mode; recovery still runs only after exclusive owner acquisition. Raw WAL is not used as an application event feed. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 ## Phase 38 / schema 21 — shared prompt draft state

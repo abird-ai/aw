@@ -79,6 +79,9 @@
   fork and again before authorization. A failed switch can leave a fork
   without consuming an attempt. Routed retries reuse the consumed
   decision with the live Agent's settings. Prior unknowns stay unknown.
+  Recovery and explicit autonomous scheduling both wait for inspection.
+  Check the physical root and the child's own delegation effects.
+  Parent acknowledgement does not clear a child's hazard or schedule a retry.
   OAuth Responses omits advisory token and temperature preferences after
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or

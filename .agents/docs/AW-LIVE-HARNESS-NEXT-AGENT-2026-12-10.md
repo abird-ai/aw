@@ -113,6 +113,9 @@ Check the known target or all classifier candidates before admission.
 For a bound native SQLite retry hint, check the live identity and any
 consumed route before forking, then reselect after switching branches.
 Use current Session controls. Do not reclassify or replay an unknown attempt.
+For autonomous retries, check the shared root and the child's synthetic
+Run root. Acknowledgement settles only the affected Session. A historical
+hint is not a schedule, and a claim is not dispatch.
 Restore history before publishing a new Agent or Job runtime on a
 profile edit. A Job-bound memory Agent cannot transfer history.
 Profile defaults and /compaction select live methods. After /model-policy

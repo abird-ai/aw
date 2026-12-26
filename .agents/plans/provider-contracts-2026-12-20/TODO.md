@@ -829,6 +829,23 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   Formatting, strict CLI Clippy, durable and routing checks, RPC,
   five codecs, recovery, Chrome and PTY (16/16) passed.
 
+- [x] An interrupted write reported `retry_scheduled` without a due
+  time. The Store then allowed explicit autonomous scheduling before
+  inspection. Recovery also scheduled a child with no effects of its
+  own while its parent's delegation required inspection.
+  Both paths now check reconciliation. A parent's acknowledgement
+  does not clear a recursive child's own hazard. Recovery reports
+  `effects_unknown` without attributing the parent's effect to the
+  child. Acknowledgement alone does not schedule; explicitly scheduling
+  the inspected write retained one attempt and the policy backoff.
+  Isolated `aw-store --features routing` retry, recovery, delegation,
+  Queue, hazard and routing checks passed (17 integration, 27 unit),
+  as did harness admission (6/6), owner and recursive delegation (16/16),
+  Actor and participant checks and all 13 isolated interactive retry
+  cases. Fmt, strict Store and CLI Clippy, feature checks, full build,
+  five codecs, cold recovery, Chrome and PTY 16/16 passed. Three existing
+  durable-only warnings.
+
 - [x] Native SQLite `/retry` reinstalled the saved provider, losing the
   Session cap and sending to the old endpoint after a transfer. A changed
   model could fail only after a fork, authorization and Actor Input.

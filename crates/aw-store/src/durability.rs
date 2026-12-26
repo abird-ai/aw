@@ -1248,6 +1248,11 @@ impl SessionStore {
             ))?;
             return Err(Error::Conflict("autonomous retry policy exhausted"));
         }
+        if context::needs_reconciliation_in(&tx, &session_in(&tx, &session)?)? {
+            return Err(Error::Denied(
+                "inspect unresolved effects before scheduling an autonomous retry",
+            ));
+        }
         let shift = attempts.saturating_sub(1).min(20);
         let factor = 1u64 << shift;
         let delay = p

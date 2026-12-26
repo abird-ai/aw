@@ -3391,36 +3391,38 @@ fn persist_finish_in(c: &Connection, run: &str, mut turn: Turn, recovered: bool)
         ))?;
         let policy: crate::RetryPolicy = decode(&policy_json)?;
         let has_turn_options = prompt.payload["has_input_media"].as_bool() == Some(true);
-        let can_retry = possible == 0 && !has_turn_options;
-        let kind = if has_turn_options {
-            if possible != 0 {
-                "effects_unknown"
-            } else {
-                "llm_unknown"
-            }
-        } else if matches!(policy.mode, crate::RetryMode::Autonomous)
-            && policy.retry_unknown
-            && attempt_no < policy.max_attempts
-        {
+        let autonomous = matches!(policy.mode, crate::RetryMode::Autonomous);
+        let auto_retry = autonomous && policy.retry_unknown && attempt_no < policy.max_attempts;
+        // A clean child Run can still share an interrupted parent's physical root.
+        let inspect = possible != 0
+            || (auto_retry
+                && !has_turn_options
+                && context::needs_reconciliation_in(c, &session_in(c, &session)?)?);
+        let can_retry = !inspect && !has_turn_options;
+        let schedule = auto_retry && can_retry;
+        let kind = if inspect && (autonomous || has_turn_options) {
+            "effects_unknown"
+        } else if has_turn_options {
+            "llm_unknown"
+        } else if schedule {
             "retry_scheduled"
         } else {
+            // Interactive text retries find this hint again after inspection.
             "retry_available"
         };
-        let severity = if possible != 0 { "blocking" } else { "warning" };
+        let severity = if inspect { "blocking" } else { "warning" };
         let message = if possible != 0 {
             "The process stopped after an external effect may have begun. Reconcile tool effects before retrying."
+        } else if inspect {
+            "The execution root requires inspection before retrying this operation."
         } else if has_turn_options {
             "The request was interrupted. Inspect the original receipt. A new attempt requires a new submission with the original Input options."
         } else {
             "The process stopped after an LLM call may have been dispatched. Usage may have occurred; retry creates a new paid attempt."
         };
         let hint = id("hint")?;
-        db(c.execute("INSERT INTO recovery_hints(id,operation_id,session_id,branch_id,kind,severity,message,action_json,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'open',?9)",params![hint,operation,session,branch,kind,severity,message,json(&serde_json::json!({"operation_id":operation,"run_id":run,"attempt_no":attempt_no,"provider_dispatch_unknown":unknown>0,"effects_unknown":possible!=0,"origin_head":source_head,"origin_revision":source_revision,"prompt":turn.prompt,"actions":if possible!=0{serde_json::json!(["inspect_effects","leave_unresolved"])}else if has_turn_options{serde_json::json!(["leave_unresolved"])}else{serde_json::json!(["retry_same_context","retry_from_current_branch","leave_unresolved"])}}))?,now()]))?;
-        if matches!(policy.mode, crate::RetryMode::Autonomous)
-            && policy.retry_unknown
-            && can_retry
-            && attempt_no < policy.max_attempts
-        {
+        db(c.execute("INSERT INTO recovery_hints(id,operation_id,session_id,branch_id,kind,severity,message,action_json,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'open',?9)",params![hint,operation,session,branch,kind,severity,message,json(&serde_json::json!({"operation_id":operation,"run_id":run,"attempt_no":attempt_no,"provider_dispatch_unknown":unknown>0,"effects_unknown":possible!=0,"origin_head":source_head,"origin_revision":source_revision,"prompt":turn.prompt,"actions":if inspect{serde_json::json!(["inspect_effects","leave_unresolved"])}else if has_turn_options{serde_json::json!(["leave_unresolved"])}else{serde_json::json!(["retry_same_context","retry_from_current_branch","leave_unresolved"])}}))?,now()]))?;
+        if schedule {
             let shift = attempt_no.saturating_sub(1).min(20);
             let delay = policy
                 .initial_backoff_ms
