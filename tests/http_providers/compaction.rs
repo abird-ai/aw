@@ -353,7 +353,16 @@ async fn in_band_replays_from_latest_compaction_through_a_tool_and_accepted_turn
 
 #[tokio::test]
 async fn standalone_preserves_paid_result_across_receipt_loss_and_stale_application() {
-    let canonical = json!([{"type":"message","role":"user","content":"retained"},compact_item(),message("kept")]);
+    let canonical = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"opaque-retained"}]},
+        {"type":"reasoning","id":"r","encrypted_content":"opaque-thinking","summary":[]},
+        {"type":"function_call","id":"fc","call_id":"opaque-history","name":"echo",
+            "arguments":"{}","status":"completed"},
+        {"type":"function_call_output","call_id":"opaque-history","output":"opaque-result"},
+        compact_item(),
+        {"type":"message","role":"user","content":"opaque-retained-string"},
+        message("opaque-kept")
+    ]);
     let paid = json!({"id":"result","object":"response.compaction","output":canonical,
         "usage":{"input_tokens":10,"output_tokens":3,"input_tokens_details":{"cached_tokens":4}}});
     let (base, requests) = script(vec![
@@ -363,7 +372,7 @@ async fn standalone_preserves_paid_result_across_receipt_loss_and_stale_applicat
     ])
     .await;
     let owner = Arc::new(Owner::default());
-    let (mut agent, _http, reports) = native(base, &owner, false);
+    let (mut agent, _http, reports) = native(base, &owner, true);
     install(
         &mut agent,
         Mode::Standalone {
@@ -432,7 +441,15 @@ async fn standalone_preserves_paid_result_across_receipt_loss_and_stale_applicat
         .as_array_mut()
         .unwrap()
         .push(json!({"role":"user","content":"continue"}));
+    assert_eq!(third["tools"][0]["name"], "echo");
     assert_eq!(third["input"], expected);
+    assert!(agent
+        .turns()
+        .iter()
+        .all(|turn| turn.tool_records.is_empty()));
+    assert!(!serde_json::to_string(&(&report, agent.history_state()))
+        .unwrap()
+        .contains("opaque"));
     assert_eq!(owner.starts.load(SeqCst), 2);
     switch_off(&mut agent).unwrap();
     assert!(ResponsesSession::current(&agent).is_err());

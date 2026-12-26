@@ -1605,6 +1605,18 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] Standalone settlement recovery with Echo granted: replayed all
+  seven items in order plus the new prompt, including a retained
+  call/result and encrypted reasoning before the cut. No tool record
+  or extra round. Neither the receipt, meter report nor public history
+  exposed the private markers.
+  A temporary five-POST comparison also checked the actual Echo call
+  ID. Only a fresh proposal executed, adding just its own result to
+  the follow-up. Three focused tests passed. Retained the mixed window
+  in the existing stale-application test. `cargo test -p aw-cli --test
+  http_providers` 60/60, stateless 49/49, fmt and strict HTTP Clippy
+  passed. Two existing stateless warnings. No production change.
+
 - [x] On `54ff2f8c`, eight more in-band streams released the read
   result on a second POST. With an omitted or null `content_index`,
   both kinds of completed text could point to a compaction or absent

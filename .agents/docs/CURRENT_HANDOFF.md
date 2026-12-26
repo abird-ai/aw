@@ -127,6 +127,8 @@
   A journal branch change stops replay and standalone dispatch, even
   if the owner's check succeeded. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.
+  Standalone replay keeps items on both sides of the cut. Retained
+  calls stay inert even when a matching tool is available.
   An unsupported standalone output item can leave observed usage
   but no confirmed receipt. Do not redispatch.
   A pending compaction method stays with the same Session, branch and

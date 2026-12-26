@@ -1897,6 +1897,9 @@ session.apply_compaction(&agent, &receipt)?;
   confirmed result, inspect the intent; do not assume cancellation was free.
   If a parsed response contains an unsupported item, its usage can
   appear on the unconfirmed report without a receipt to settle.
+- Application retains the whole returned array, including items before
+  the compaction item. A retained call and its result are history.
+  Even with a matching live tool, only a new proposal can invoke it.
 - No built-in durable compact journal or restart continuation. Losing the
   live Agent loses private items. The meter identifies standalone work by
   `attempt.compaction`, not a synthetic chat ordinal or generation price.

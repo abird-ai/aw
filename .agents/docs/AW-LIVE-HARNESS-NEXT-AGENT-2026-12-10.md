@@ -128,8 +128,9 @@ profile edit. A Job-bound memory Agent cannot transfer history.
 Profile defaults and /compaction select live methods. After /model-policy
 rebuilds the Agent, keep the pending name only on the same Session,
 branch, provider and model. Recheck the new menu and authority.
-Native menus can include Compactors and Responses methods; standalone
-needs an owner journal.
+Native menus can include Compactors and Responses methods. Standalone
+needs an owner journal and retains the entire returned window. Never
+dispatch a retained call as a new proposal.
 Chat and Gemini accept only candidate zero. Keep omitted indices
 distinct from malformed values. Reject incompatible call types on
 Chat and native Ollama, and invalid Gemini roles or function IDs.
