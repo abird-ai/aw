@@ -306,10 +306,11 @@ user's settings elsewhere.
   serving variants. One public read, no key, probing or route selection.
 - On refresh, identical observations for an ID collapse across pages.
   Conflicting rows, malformed token limits or invalid parameter lists
-  fail before replacing the cache. When present and non-null,
-  `top_provider` and OpenRouter `architecture` must be objects. The same
-  rule applies to `capabilities` and its nested `supports` (compatible
-  Chat and Responses) or `thinking` (Messages).
+  fail before replacing the cache, even for IDs hidden by local filters.
+  When present and non-null, `top_provider` and OpenRouter `architecture`
+  must be objects. The same rule applies to `capabilities` and its
+  nested `supports` (compatible Chat and Responses) or `thinking`
+  (Messages).
   Native compatible `reasoning` accepts booleans or opaque objects;
   only OpenRouter interprets a reasoning descriptor. Messages
   `lifecycle` accepts `active`, `deprecated` or `retired`. Missing and

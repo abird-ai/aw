@@ -459,7 +459,7 @@ def exercise(aw, root, server):
     embedding = {"name": "models/embed-only", "supportedGenerationMethods": ["embedContent"]}
     other = {"name": "models/other"}
     server.pages = {first: {"models": [other, embedding], "nextPageToken": "second"},
-                    second: {"models": [model]}}
+                    second: {"models": [model, other]}}
     before = server.catalog_reads
     good = refresh(profile="gemini")
     good.check_returncode()
@@ -478,6 +478,13 @@ def exercise(aw, root, server):
         server.pages[second] = {"models": [b]}
         conflict = refresh(profile="gemini")
         assert conflict.returncode != 0, conflict
+    # A conflict hidden by the local filter must not publish the lower Flash limit.
+    server.pages[first]["models"] = [narrower, other]
+    server.pages[second] = {"models": [{**other, "thinking": False}]}
+    conflict = model_command("refresh", "--config-file", config, "--provider-profile", "gemini",
+                             "--model-policy", json.dumps({"include": [flash]}))
+    assert conflict.returncode == 2 and b"conflicting observations for one model ID" in conflict.stderr, conflict
+
     # Removing the exact-model off switch restores dynamic thinking, not "off".
     def flash_request(**controls):
         request = json.dumps({"max_tokens": 128, **controls})
@@ -489,7 +496,7 @@ def exercise(aw, root, server):
     assert json.loads(proc.stdout)["data"] == refusal, proc
     result = settled(flash_request(temperature=0), 0)
     assert server.generation == {"maxOutputTokens": 128, "temperature": 0, "thinkingConfig": {"thinkingBudget": 0}}
-    assert server.catalog_reads == before + 10 and server.calls == 7 and result["answer"] == "Received."
+    assert server.catalog_reads == before + 12 and server.calls == 7 and result["answer"] == "Received."
 
     def native(profile, protocol, *inputs, tools=False, with_schema=True):
         request = json.dumps({"schema_protocol": protocol, "max_tokens": 128})

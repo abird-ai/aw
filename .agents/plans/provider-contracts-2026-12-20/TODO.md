@@ -722,6 +722,20 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Typed contracts and discovery
 
+- [x] `include` cannot hide a duplicate conflict during refresh.
+  Temporary full CLI Messages loopback: both orders of active/retired
+  for a filtered ID rejected the entire update. The visible model
+  kept its 64,000 output limit and admitted 4,096 twice. Widening
+  offline showed one original active row at the original timestamp.
+  Matching retired rows published the new 1,024 limit: refused 4,096,
+  sent 1,024. Eight GETs, three POSTs. Corrected the fixture to expect
+  Bearer on a custom Messages root, not the preset header.
+  Retained the two-page Gemini comparison in `test_responses_input.py`:
+  identical rows passed, a hidden thinking conflict could not replace
+  128 with eight. Full build, five codecs, fmt and `cargo test -p
+  aw-providers --features prompt-media --lib` 167/167 passed.
+  No production change.
+
 - [x] On `20929af3`, `aw model refresh` saved a lower Gemini
   Pro output limit (1,024 → 512), then returned the same budget
   error as offline `model list` because Flash-Lite rejected 128.

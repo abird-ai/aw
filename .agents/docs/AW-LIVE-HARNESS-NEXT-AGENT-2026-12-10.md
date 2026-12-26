@@ -213,9 +213,10 @@ Keep model paths exact in setup, offline lists and slash completion.
 Use catalog::configured_ids for configured candidates without a cache.
 Never turn a filtered-empty replacement into the profile allowlist.
 test_responses_input.py covers two-page Gemini refresh. A bad cursor,
-malformed list or conflicting generation eligibility in either order
-cannot replace a usable snapshot. Check Gemini thinking defaults after
-a reset, including a snapshot denial and temperature zero.
+malformed list, conflicting generation eligibility or a duplicate
+conflict outside `include` cannot replace a usable snapshot. Check
+Gemini thinking defaults after a reset, including a snapshot denial
+and temperature zero.
 Malformed top_provider, OpenRouter architecture, tool and thinking
 flags or Messages lifecycle values cannot erase previous observations.
 Only OpenRouter interprets object-shaped reasoning descriptors.

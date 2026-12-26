@@ -25,7 +25,8 @@
   generation exclusions), malformed limits, method lists or pagination
   fields fail refresh without replacing the prior snapshot. This includes
   malformed tool and thinking containers, native reasoning flags and
-  Messages lifecycle values. A valid refresh saves new observations
+  Messages lifecycle values. Local filters do not hide duplicate
+  conflicts during refresh. A valid refresh saves new observations
   before resolving the local list, even if a model's settings then fail.
   No migration or grant. Local context limits apply to generation
   even without a snapshot.
