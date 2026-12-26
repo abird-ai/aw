@@ -155,8 +155,8 @@ impl Decoder {
                 }
                 return d.finish();
             }
-            // Gemini has no [DONE]. Require finishReason and successful EOF.
-            Self::Gemini(d) if trailing.is_none() => return d.finish(),
+            // Gemini has no [DONE]. Require finishReason and EOF between events.
+            Self::Gemini(d) if trailing.is_none() && !sse.has_pending_data() => return d.finish(),
             _ => {}
         }
         Err(Error::Protocol("stream ended without its completion marker; partial output was not committed to context"))

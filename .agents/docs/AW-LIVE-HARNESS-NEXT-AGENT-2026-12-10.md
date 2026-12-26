@@ -135,6 +135,8 @@ distinct from malformed values. Reject incompatible call types on
 Chat and native Ollama, and invalid Gemini roles or function IDs.
 Messages can supply tool input as an initial object or complete
 streamed JSON. Missing input is not an empty object.
+Gemini must finish between SSE events. Do not release calls with
+pending data or treat HTTP EOF as the missing blank separator.
 Wait for the native Ollama HTTP body to finish before releasing tools.
 Reject records after done:true. A malformed non-null finish reason is
 not an implicit stop on Chat or Ollama. Preserve SSE marker handling.

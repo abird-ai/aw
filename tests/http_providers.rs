@@ -2583,10 +2583,20 @@ async fn check_echo_release(
     use std::sync::Arc;
 
     let (base, mut requests) = script(replies).await;
+    let gemini = kind == config::ProviderKind::Gemini;
     let profile = config::Profile::for_endpoint(kind, base);
     let (tx, rx) = std::sync::mpsc::channel();
-    let http = HttpProvider::new(profile, Duration::from_secs(3))?
-        .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let timeout = Duration::from_secs(3);
+    let http = if gemini {
+        HttpProvider::new_with_credential(
+            profile,
+            zeroize::Zeroizing::new("fixture".into()),
+            timeout,
+        )?
+    } else {
+        HttpProvider::new(profile, timeout)?
+    };
+    let http = http.with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture"))
@@ -2595,7 +2605,12 @@ async fn check_echo_release(
         .build()?;
     let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
     let (_, body) = requests[0].try_recv().unwrap();
-    assert_eq!(body["tools"][0]["function"]["name"], "echo");
+    let tool = &body["tools"][0];
+    if gemini {
+        assert_eq!(tool["functionDeclarations"][0]["name"], "echo");
+    } else {
+        assert_eq!(tool["function"]["name"], "echo");
+    }
     let report = rx.try_recv().unwrap();
     assert_eq!(report.observation.usage.totals.output_tokens, Some(2));
     if accept {
@@ -2604,9 +2619,16 @@ async fn check_echo_release(
         assert_eq!(turn.invocations.len(), 2);
         assert_eq!(report.outcome, Dispatch::Terminal);
         let (_, body) = requests[1].try_recv().unwrap();
-        let result = body["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!(result["role"], "tool");
-        assert_eq!(result["content"], "from-tool");
+        if gemini {
+            let result = body["contents"].as_array().unwrap().last().unwrap();
+            let call = &result["parts"][0]["functionResponse"];
+            assert_eq!(call["name"], "echo");
+            assert_eq!(call["response"]["result"], "from-tool");
+        } else {
+            let result = body["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(result["role"], "tool");
+            assert_eq!(result["content"], "from-tool");
+        }
         assert_eq!(rx.try_recv().unwrap().outcome, Dispatch::Terminal);
     } else {
         assert_eq!(turn.outcome, Outcome::Failed);
@@ -2617,6 +2639,41 @@ async fn check_echo_release(
         assert!(requests[1].try_recv().is_err());
     }
     assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gemini_requires_complete_sse_events_before_releasing_calls() -> aw::Result<()> {
+    use serde_json::json;
+
+    let call = json!({
+        "candidates":[{"content":{"parts":[
+            {"text":"ok"}, {"functionCall":{"id":"a","name":"echo","args":{}}}
+        ]},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}
+    });
+    let usage = json!({"usageMetadata":{"totalTokenCount":9}});
+    for (tail, accept) in [
+        (format!("data: {usage}\r\n\r\n: ping\n"), true),
+        (format!("data: {usage}\n"), false),
+        ("data:\n".into(), false),
+        ("data: {\r\n".into(), false),
+    ] {
+        let stream = format!("data: {call}\n\n{tail}");
+        check_echo_release(
+            config::ProviderKind::Gemini,
+            vec![
+                (200, "text/event-stream", stream.into_bytes()),
+                (
+                    200,
+                    "text/event-stream",
+                    gemini_sse(json!({"text":"after"})),
+                ),
+            ],
+            accept,
+        )
+        .await?;
+    }
     Ok(())
 }
 

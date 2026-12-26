@@ -530,6 +530,10 @@ releases it; no carryover to another method or Session.
   `tool_use` block. An explicit `input: {}` is valid. If `input` is
   missing, the JSON deltas must supply a complete object. Nonempty
   initial input must agree with any streamed replacement.
+- Gemini requires a settled finish reason and a complete SSE stream.
+  A trailing `data:` line without its blank separator leaves the
+  attempt unconfirmed, even after `STOP`. Do not treat HTTP EOF as
+  a separator. Complete usage events and comments are allowed.
 - Native Ollama requires one `done:true` record and a complete HTTP
   body before releasing tool calls. Blank lines and a missing final
   newline are fine. Later records, transport loss or an idle timeout

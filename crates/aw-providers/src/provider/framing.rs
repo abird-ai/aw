@@ -57,6 +57,10 @@ pub struct Sse {
     data: String,
 }
 impl Sse {
+    pub(super) fn has_pending_data(&self) -> bool {
+        !self.data.is_empty()
+    }
+
     pub fn line(&mut self, line: &str) -> Result<Option<String>> {
         if line.is_empty() {
             if self.data.is_empty() {

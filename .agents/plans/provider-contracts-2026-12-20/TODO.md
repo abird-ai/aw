@@ -166,6 +166,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Stream completion
 
+- [x] `5934f5e0`, isolated `aw --state-memory-only --output-print
+  --output-format jsonl --provider-profile gemini --tools-mode
+  read-only --tools-allow read`: after a complete STOP event, a late
+  candidate with one LF, CR or CRLF still let the fixture read run.
+  No newline and a blank separator both failed. A single line ending
+  also hid partial JSON and an unfinished usage event. All five now
+  fail after one POST. Clean, metadata-only and complete usage tails
+  still work (10/10). The Echo fixture checks earlier usage, one
+  unconfirmed attempt and no tool record or follow-up on failure.
+  `cargo test -p aw-providers --features prompt-media --lib` 156/156;
+  `cargo test -p aw-cli --test http_providers` 50/50, stateless
+  41/41. Tool loop 16/16, provider retry 6/6, fmt, scoped strict
+  Clippy, feature checks, full CLI, five codecs, attachment and
+  structured recovery, both Chrome workflows and PTY 16/16 passed.
+  Two existing minimal warnings.
+
 - [x] On `eeee649a`, isolated `aw --state-memory-only --output-print
   --output-format jsonl --provider-profile anthropic --tools-mode
   read-only --tools-allow ls` returned a fixture listing on a second
