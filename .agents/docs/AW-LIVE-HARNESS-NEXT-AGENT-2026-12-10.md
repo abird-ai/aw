@@ -206,6 +206,9 @@ or mandatory reasoning observation. Native refresh need not report it.
 With thinking denied and default-on selected, Flash-Lite needs explicit
 zero or instant. Test both omission and reset, not just the resolved flag.
 Prompt-band selection ignores conflicts below the highest match.
+At a tie compare the same units and exact picoUSD, not display strings.
+OpenRouter server-tool details are not a second charge. Keep reported
+credits separate from known lines and incomplete estimates.
 Chat, Responses and Gemini reconcile split usage before publishing each
 report. Responses returns the latest input and output counts even
 without a meter. Totals bound omitted parents without filling them in.

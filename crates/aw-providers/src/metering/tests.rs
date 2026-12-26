@@ -28,9 +28,37 @@ fn only_conflicting_winning_prompt_bands_block_a_quote() {
     assert_eq!(price(&tariff, 11).estimated_micro_usd(), Some(33));
     tariff.rules.reverse();
     assert_eq!(price(&tariff, 11).estimated_micro_usd(), Some(33));
+    for rate in ["0.000003", "3e-6"] {
+        let mut tied = tariff.clone();
+        tied.rules.push(band(10, rate));
+        let agreed = price(&tied, 11);
+        assert_eq!(
+            agreed.total_pico_usd(),
+            Some(33_000_000),
+            "{rate}: {:?}",
+            agreed.gaps
+        );
+        tied.rules.reverse();
+        assert_eq!(price(&tied, 11).estimated_micro_usd(), Some(33));
+    }
+
+    // An explicit zero is not an absent unit.
+    let mut peer = band(10, "3e-6");
+    peer.per_unit
+        .insert(OutputToken, ReportedRate::Usd("0".into()));
+    tariff.rules.push(peer);
+    assert!(price(&tariff, 11).gaps.contains(&Gap::UnresolvedRule));
+    tariff.rules.pop();
+
+    // Even one picoUSD matters. A later matching rule cannot erase a conflict.
+    tariff.rules.push(band(10, "0.000003000001"));
     tariff.rules.push(band(10, "0.000003"));
-    assert_eq!(price(&tariff, 11).estimated_micro_usd(), Some(33));
-    tariff.rules.push(band(10, "0.000004"));
+    let conflict = price(&tariff, 11);
+    assert!(conflict.gaps.contains(&Gap::UnresolvedRule));
+    assert_eq!(conflict.total_pico_usd(), None);
+
+    // Distinct unrepresentable prices do not agree just because neither parses.
+    tariff.rules = vec![band(10, "1e-14"), band(10, "2e-14")];
     assert!(price(&tariff, 11).gaps.contains(&Gap::UnresolvedRule));
 }
 
@@ -824,6 +852,77 @@ fn router_execution_counts_follow_the_last_search_update() {
         obs.additional_work
     };
     assert_eq!((extra(None, 2), extra(Some(2), 1)), (false, true));
+}
+
+#[test]
+fn router_hosted_work_and_reported_credits_are_independent() {
+    use serde_json::json;
+    let profile = crate::config::Preset::named("openrouter-responses")
+        .unwrap()
+        .profile();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let meter = Meter::new("work", move |report| tx.send(report).unwrap()).unwrap();
+    let observe = |details, cost| {
+        let mut pending = meter.begin(&profile, "m", None, None);
+        pending.report.as_mut().unwrap().quote = Some(micro_quote(&[InputToken, OutputToken]));
+        // The final pico-credit would be lost through an f64 round-trip.
+        let counts = r#"{"type":"response.in_progress","response":{"usage":{
+            "input_tokens":4,"output_tokens":2,"cost":16384.000000000001,
+            "cost_details":{"upstream_inference_cost":0.003}}}}"#;
+        let end = json!({"type":"response.completed","response":{"usage":{"cost":cost,
+            "deferred_tools_details":null,"cost_details":{"server_tool_cost":null}}}});
+        for raw in [
+            json!({"type":"response.created","response":{"usage":details}}).to_string(),
+            counts.into(),
+            end.to_string(),
+        ] {
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            pending.observation().openai(&event["response"], &raw, true);
+        }
+        let totals = pending.observation().usage.totals.clone();
+        pending.terminal(&totals);
+        drop(pending);
+        let report = rx.try_recv().unwrap();
+        assert!(!report.observation.invalid_usage);
+        assert_eq!(
+            report.observation.reported_charge,
+            Some(Charge {
+                currency: Currency::OpenRouterCredits,
+                pico: 16_384_000_000_000_001,
+            })
+        );
+        assert!(report.compare(CreditPolicy::UsdOnly).is_none());
+        report
+    };
+    let repeat = json!("16384.0000000000010");
+    // Later nulls cannot rule out earlier unpriced work, even with a zero fee.
+    for details in [
+        json!({"deferred_tools_details":{"opaque":true}}),
+        json!({"deferred_tools_details":{}}),
+        json!({"cost_details":{"server_tool_cost":0.003}}),
+        json!({"cost_details":{"server_tool_cost":0}}),
+    ] {
+        let report = observe(details, repeat.clone());
+        assert!(!report.observation.invalid_charge);
+        let partial = report.estimate();
+        assert_eq!(partial.gaps, [Gap::AdditionalWork].into());
+        assert_eq!(partial.subtotal_pico_usd, Some(6_000_000));
+        assert_eq!(partial.total_pico_usd(), None);
+        assert!(report.compare(CreditPolicy::AtUsdParity).is_none());
+    }
+    // A conflicting charge blocks comparison, not the independent quote.
+    for (cost, conflict) in [(repeat, false), (json!("16384"), true)] {
+        let report = observe(json!({}), cost);
+        assert_eq!(report.observation.invalid_charge, conflict);
+        assert_eq!(report.estimate().total_pico_usd(), Some(6_000_000));
+        assert_eq!(
+            report.compare(CreditPolicy::AtUsdParity),
+            (!conflict).then_some(Comparison {
+                nominal_credit_parity: true,
+                reported_minus_estimated_pico_usd: 16_383_999_994_000_001,
+            })
+        );
+    }
 }
 
 #[test]

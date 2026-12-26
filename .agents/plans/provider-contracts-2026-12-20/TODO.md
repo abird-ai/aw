@@ -585,6 +585,22 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Tied winning rates `0.000003` and `3e-6` gave `UnresolvedRule`.
+  Compare exact picoUSD for the same units. Eleven tokens now cost
+  33 µUSD in either order. A one-picoUSD difference, distinct prices
+  below supported precision or an extra zero-priced unit still conflict.
+  OpenRouter Responses observations: non-null deferred or server-tool
+  details kept a 6 µUSD subtotal and the reported credits, no total.
+  With only upstream components, a one-pico-credit contradiction
+  blocked comparison but preserved the original charge and full quote.
+  Provider media 150/150, HTTP full 44/44 and stateless 36/36, fmt,
+  scoped strict Clippy, feature checks, full CLI, five codecs, attachment
+  and structured recovery passed. Two existing minimal warnings. Chrome
+  timed out opening command output (`remote_workspace_browser.mjs:416`).
+  Both workflows and PTY 16/16 passed on the unchanged executable.
+  Cause undetermined. No UX or fixture changes. Repeated provider media,
+  fmt and strict provider Clippy after refining the credit assertions.
+
 - [x] A cache-write lifetime without an aggregate write count produced
   `InconsistentCounters`. With 7 input and 2 output tokens, including
   two input tokens written for five minutes, Responses now retains a

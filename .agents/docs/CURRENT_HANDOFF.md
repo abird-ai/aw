@@ -124,7 +124,8 @@
   and admitted model denials apply even when no switch goes on the wire.
   Flash-Lite's inferred off cannot override a selected default-on observation.
 - **[Metering](../../crates/aw-providers/README.md#meter-one-http-attempt).**
-  Only conflicting rates at the winning prompt threshold block a band.
+  At the winning prompt threshold compare exact picoUSD rates for
+  the same units, not decimal spellings or rounded display amounts.
   A cached-audio price can require a split even without a generic read
   rate. Unknown overlap is not a counter overrun.
   Chat, Responses and Gemini check each frame and reconcile split
@@ -139,6 +140,8 @@
   detail separate from thoughts and tool work. Corrections replace
   known modalities. Stream loss does not establish zero thoughts or
   tool work. OpenRouter compares final executions and searches.
+  Unpriced hosted work blocks a total, not reported credits. A
+  conflicting credit report blocks comparison, not the estimate.
   Cache details or fewer misses than prompt tokens can reveal a missing
   read count. A later update cannot erase an impossible breakdown or
   conflicting Ollama route. Keep answers and independent charges.

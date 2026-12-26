@@ -362,8 +362,9 @@ user's settings elsewhere.
   pricing. The simple token projection omits conditional prices, discounts
   and nonzero request fees. Use `Cache::quote` for the whole selected card.
   Apply matching time windows in order, then only the highest exceeded
-  prompt threshold. Identical rates at that threshold agree; conflicting
-  rates leave the estimate incomplete. Lower bands do not stack.
+  prompt threshold. Tied rates must cover the same units. Exact picoUSD
+  amounts agree across decimal spellings (`3e-6` and `0.000003`); a
+  one-picoUSD difference blocks the total. Lower bands do not stack.
 - `aw model price set` and `remove` default to the named connection.
   Use `--model-price-scope endpoint` for the previous shared layer.
   One complete named card overrides a shared card, which overrides
@@ -418,8 +419,10 @@ user's settings elsewhere.
   earlier contradiction. Unknown labels are not retained, so a zero
   for one cannot cancel earlier unrecognized work.
   OpenRouter compares executed calls with reported web searches at
-  delivery. Excess executions, deferred tools and separate server-tool
-  costs prevent a full estimate. Requested calls are not executions.
+  delivery. Requested calls are not executions. Excess executions or
+  non-null `deferred_tools_details` or `cost_details.server_tool_cost`
+  prevent a full estimate. Even empty details or a zero fee do not
+  establish the quantity. Only `usage.cost` reports credits.
 - Ollama checks route labels on every accepted frame. Conflicting model
   names prevent a full estimate, even if the final frame reports only
   counts. The answer and measured quantities remain available.

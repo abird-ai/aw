@@ -179,6 +179,23 @@ impl Quote {
     }
 }
 
+// Compare the same sparse units, not the spelling of exact USD amounts.
+// Keep structural equality for dynamic or unrepresentable observations.
+fn rates_agree(
+    left: &BTreeMap<RateUnit, ReportedRate>,
+    right: &BTreeMap<RateUnit, ReportedRate>,
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .all(|(unit, rate)| match (rate, right.get(unit)) {
+                (ReportedRate::Usd(a), Some(ReportedRate::Usd(b))) if a != b => {
+                    parse_pico(a).is_some_and(|p| parse_pico(b) == Some(p))
+                }
+                (_, peer) => peer == Some(rate),
+            })
+}
+
 impl ReportedTariff {
     pub fn estimate(&self, usage: &Breakdown, at: Option<u64>) -> Estimate {
         price_units(self.rates(at, usage.totals.input_tokens), usage, false)
@@ -206,7 +223,9 @@ impl ReportedTariff {
             if let Some(limit) = rule.min_prompt_tokens {
                 match highest {
                     Some((old, _)) if limit < old => continue,
-                    Some((old, rates)) if limit == old => conflict |= rates != &rule.per_unit,
+                    Some((old, rates)) if limit == old => {
+                        conflict |= !rates_agree(rates, &rule.per_unit)
+                    }
                     _ => {
                         // A higher band replaces every lower band, including any tie.
                         highest = Some((limit, &rule.per_unit));
