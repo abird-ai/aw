@@ -218,6 +218,8 @@ a reset, including a snapshot denial and temperature zero.
 Malformed top_provider, OpenRouter architecture, tool and thinking
 flags or Messages lifecycle values cannot erase previous observations.
 Only OpenRouter interprets object-shaped reasoning descriptors.
+A Gemini tool refusal applies to the exact snapshot ID, including
+retained history. The URL alone is not the ID.
 A selected effort list constrains resolved DeepSeek levels, not switches
 or deterministic text. Use ModelContract::wire_effort for admission and
 encoding. Request resets of Responses verbosity or Ollama thinking last

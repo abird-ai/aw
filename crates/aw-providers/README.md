@@ -334,9 +334,10 @@ user's settings elsewhere.
   intersects the local contract with the exact cached model. A local
   correction in the display projection cannot erase a discovery refusal.
   Missing facts remain unknown. Refresh separately; no automatic fallback.
-  Media and visible tool checks use the effective request, including
-  snapshot refusals. An override does not change the profile's defaults
-  or the next Turn.
+  An explicit tool refusal excludes both declarations and prior
+  calls or results, even without live tools. Media checks also use
+  the effective request. An override does not change the profile's
+  defaults or the next Turn.
   A supplied effort list constrains only transmitted levels, including
   DeepSeek shorthand. Messages and DeepSeek off send a switch. Native
   Ollama sends a boolean. Deterministic Chat sends temperature zero

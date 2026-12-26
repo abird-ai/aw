@@ -2065,6 +2065,7 @@ async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
     use aw::config::{GenerationOptions::Gemini, OptionSource, Reset};
 
     let (mut profile, wires) = gemini_script(2).await?;
+    profile.policy.defaults.capabilities.tools = Some(true);
     let bare = "gemini-2.5-flash";
     let prefixed = "models/gemini-2.5-flash";
     for (id, limit) in [(bare, 128), (prefixed, 256)] {
@@ -2107,9 +2108,11 @@ async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
 
     // Synthetic SDK observations for two exact IDs, not native discovery aliases.
     info.supports_thinking = Some(true);
+    info.supports_tools = Some(false);
     let mut alias = info.clone();
     alias.id = prefixed.into();
     alias.supports_thinking = Some(false);
+    alias.supports_tools = None;
     cache.store(&profile, vec![info, alias], now)?;
 
     let reset = config::RequestOptions {
@@ -2125,6 +2128,10 @@ async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
         ))
     ));
 
+    // A local correction changes the display, not the snapshot refusal.
+    let detail = cache.detail(&profile, bare)?.unwrap();
+    assert_eq!(detail.model.projected.tools, Some(true));
+    assert_eq!(detail.model.info.supports_tools, Some(false));
     let inherited = cache.admit_request(&profile, bare, Default::default())?;
     let exact = cache.admit_request(&profile, prefixed, request)?;
     assert_eq!(exact.contract().capabilities.context_tokens, Some(256));
@@ -2137,7 +2144,10 @@ async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
     .into_iter()
     .zip(wires)
     {
-        for contract in [profile.resolve_model(id)?, admitted.contract()] {
+        let local = profile.resolve_model(id)?;
+        assert_eq!(local.capabilities.tools, Some(true));
+        assert_eq!(admitted.contract().capabilities.tools, Some(id == prefixed));
+        for contract in [local, admitted.contract()] {
             assert_eq!(contract.option_source, source);
             assert_eq!(contract.options, Some(budget(tokens)));
             assert_eq!(contract.thinking, Some(tokens != 0));

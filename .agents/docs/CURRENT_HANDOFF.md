@@ -50,8 +50,9 @@
   On Responses, resetting verbosity preserves a permitted strict schema.
   The CLI keeps Low verbosity and the schema through a tool follow-up.
   Verified next-Turn restoration of verbosity, Ollama thinking and
-  Messages manual budgets. Bare and prefixed Gemini IDs share a
-  URL, not model policy.
+  Messages manual budgets. Bare and prefixed Gemini IDs share a URL,
+  not model policy or tool evidence. A selected refusal also excludes
+  retained call history, even when the display projects support.
   Check only transmitted efforts against a supplied list. This includes
   OpenRouter `"none"` and DeepSeek levels, not deterministic Chat,
   native Ollama or the Messages and DeepSeek off switches.

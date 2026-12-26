@@ -439,6 +439,18 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live snapshot admission
 
+- [x] Two exact Gemini snapshot IDs, one URL. Local `tools=true`
+  projected support even on the bare ID with an observed refusal.
+  Selecting that row rejected both an Echo declaration and a matched
+  prior call/result without declarations before HTTP. The prefixed
+  SDK row omitted the tool fact; both POSTs succeeded, with no
+  declarations in the history-only body. Plain text worked on both.
+  Four focused HTTP tests passed with the temporary wire comparison.
+  Retained the projection and exact admission checks.
+  `cargo test -p aw-cli --test http_providers` 60/60, stateless
+  49/49, workspace fmt and strict HTTP Clippy passed. Two existing
+  stateless warnings. No production change.
+
 - [x] On `8bc42762`, a temporary Ollama case in the isolated
   `cargo test --no-run -p aw-cli --test http_providers` binary
   sent `think: false` without options after reset. SDK parameters
