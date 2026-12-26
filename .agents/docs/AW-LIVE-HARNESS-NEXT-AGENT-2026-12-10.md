@@ -120,6 +120,8 @@ Revalidate the selection between protocol and metadata callbacks.
 Keep metadata resolution separate from generation checks. Device run
 checks the final token cap after model policy and pins the grant before
 opening receipts. Do not treat a connection default as the effective cap.
+Check tool history against explicit model exclusions before reservation,
+even if the active schema list is empty.
 Strict answers: schema alone means Responses. Check request permission
 for Options even without schema_protocol and after snapshot admission.
 For a memory-only Turn, RequestOptions.schema_protocol can also select

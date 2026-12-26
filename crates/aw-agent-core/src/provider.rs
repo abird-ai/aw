@@ -398,6 +398,12 @@ impl dyn Provider + '_ {
             return Ok(false);
         }
         before_metadata()?;
+        self.model_allows_tool_history(model)
+    }
+
+    /// Recorded exclusion only. Retaining past calls does not require
+    /// protocol support for new declarations or guarantee replay.
+    pub fn model_allows_tool_history(&self, model: &str) -> Result<bool> {
         Ok(!self
             .recorded_inference(model)?
             .is_some_and(|facts| facts.supports_tools == Some(false)))

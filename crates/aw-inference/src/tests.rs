@@ -11,8 +11,8 @@ use crate::{
     Result,
 };
 use aw_agent_core::{
-    CancellationToken, CompletionFuture, CompletionMeta, DeltaSink, Message, ModelFuture,
-    ModelReply, Provider, Role, ToolCall, ToolSpec,
+    provider::target::ModelFacts, CancellationToken, CompletionFuture, CompletionMeta, DeltaSink,
+    Message, ModelFuture, ModelReply, Provider, Role, ToolCall, ToolSpec,
 };
 use std::{
     path::PathBuf,
@@ -29,17 +29,30 @@ struct Fake {
 }
 impl Provider for Fake {
     fn supports_tools(&self) -> bool {
-        self.kind == "tools"
+        matches!(self.kind, "tools" | "model-denied")
+    }
+    fn recorded_inference(&self, model: &str) -> Result<Option<ModelFacts>> {
+        assert_eq!(model, "fixture");
+        if self.kind == "metadata-conflict" {
+            return Err(crate::Error::Conflict("model configuration changed"));
+        }
+        Ok((self.kind == "model-denied").then_some(ModelFacts {
+            supports_tools: Some(false),
+            ..Default::default()
+        }))
     }
     fn stream<'a>(
         &'a self,
-        _: &'a [Message],
+        messages: &'a [Message],
         _: &'a str,
         sink: &'a mut DeltaSink<'_>,
     ) -> CompletionFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.kind {
+                "model-denied" if messages.iter().any(|m| m.role == Role::Tool) => {
+                    Err(crate::Error::Unavailable("model rejects tool history"))
+                }
                 "slow" => std::future::pending::<Result<CompletionMeta>>().await,
                 "large" => {
                     sink(&"x".repeat(9000))?;
@@ -82,11 +95,7 @@ impl Provider for Fake {
                         finish_reason: "tool_calls".into(),
                         ..Default::default()
                     },
-                    tool_calls: vec![ToolCall {
-                        id: "tool-one".into(),
-                        name: "read".into(),
-                        arguments: serde_json::json!({"path":"x"}),
-                    }],
+                    tool_calls: vec![read_call()],
                     provider_context: Some("PRIVATE_CONTINUATION_ONLY_ON_DEVICE".into()),
                 })
             } else {
@@ -353,6 +362,113 @@ async fn deleting_grant_stops_future_processing() {
     drop(rx);
     std::fs::remove_dir_all(dir).unwrap();
 }
+fn read_call() -> ToolCall {
+    ToolCall {
+        id: "tool-one".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path":"x"}),
+    }
+}
+
+fn append_read_result(r: &mut Request, calls: Vec<ToolCall>, continuation: Option<String>) {
+    r.messages.push(WireMessage {
+        id: 2,
+        role: Role::Assistant,
+        content: "inspect".into(),
+        tool_calls: calls,
+        tool_call_id: None,
+        name: None,
+        continuation,
+    });
+    r.messages.push(WireMessage {
+        id: 3,
+        role: Role::Tool,
+        content: "fixture result from OWNER tool".into(),
+        tool_calls: vec![],
+        tool_call_id: Some("tool-one".into()),
+        name: Some("read".into()),
+        continuation: None,
+    });
+}
+
+#[tokio::test]
+async fn model_tool_refusal_blocks_history_before_reservation() {
+    let mut h = Harness::start("model-denied").await;
+    append_read_result(&mut h.request, vec![read_call()], None);
+    h.tx.send(&h.request).await.unwrap();
+    let events = h.events().await;
+    let ledger = ReceiptBook::inspect(&h.dir.join("receipts.json")).unwrap();
+    assert_eq!(
+        (h.calls.load(Ordering::SeqCst), ledger.receipts.len()),
+        (0, 0),
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(Event::Failed {
+            code: Failure::Denied,
+            ..
+        })
+    ));
+
+    // No reservation: the same invocation ID still works for plain input.
+    let history = h.request.messages.split_off(1);
+    h.tx.send(&h.request).await.unwrap();
+    assert!(matches!(
+        h.events().await.last(),
+        Some(Event::Finished { .. })
+    ));
+    h.request.messages.extend(history);
+    h.tx.send(&h.request).await.unwrap();
+    let events = h.events().await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Failed {
+                code: Failure::AlreadyAttempted,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    assert_eq!(h.calls.load(Ordering::SeqCst), 1);
+    h.close().await;
+
+    // History is approved context, not a new schema or a tool grant.
+    let mut h = Harness::start("text").await;
+    append_read_result(&mut h.request, vec![read_call()], None);
+    h.tx.send(&h.request).await.unwrap();
+    assert!(matches!(
+        h.events().await.last(),
+        Some(Event::Finished { .. })
+    ));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn model_tool_metadata_conflict_is_not_an_attempt() {
+    let mut h = Harness::start("metadata-conflict").await;
+    append_read_result(&mut h.request, vec![read_call()], None);
+    h.tx.send(&h.request).await.unwrap();
+    let events = h.events().await;
+    assert!(ReceiptBook::inspect(&h.dir.join("receipts.json"))
+        .unwrap()
+        .receipts
+        .is_empty());
+    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Failed {
+                code: Failure::Provider,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    h.close().await;
+}
+
 #[tokio::test]
 async fn private_continuation_stays_local_across_tool_rounds() {
     let mut h = Harness::start("tools").await;
@@ -378,24 +494,7 @@ async fn private_continuation_stays_local_across_tool_rounds() {
     assert_eq!(calls[0].name, "read");
     h.request.context.ordinal = 2;
     h.request.id = Request::identity(&h.request.context).unwrap();
-    h.request.messages.push(WireMessage {
-        id: 2,
-        role: Role::Assistant,
-        content: "inspect".into(),
-        tool_calls: calls,
-        tool_call_id: None,
-        name: None,
-        continuation,
-    });
-    h.request.messages.push(WireMessage {
-        id: 3,
-        role: Role::Tool,
-        content: "fixture result from OWNER tool".into(),
-        tool_calls: vec![],
-        tool_call_id: Some("tool-one".into()),
-        name: Some("read".into()),
-        continuation: None,
-    });
+    append_read_result(&mut h.request, calls, continuation);
     h.tx.send(&h.request).await.unwrap();
     assert!(matches!(
         h.events().await.last(),

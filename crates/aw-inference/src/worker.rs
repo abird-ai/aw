@@ -7,7 +7,7 @@ use crate::{
     receipts::{ReceiptBook, State},
     Error, Result,
 };
-use aw_agent_core::{CancellationToken, Message, ModelReply, Provider};
+use aw_agent_core::{provider::ToolInputLimit, CancellationToken, Message, ModelReply, Provider};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -298,13 +298,23 @@ impl DeviceWorker {
             Err(error) => return Self::fail(tx, &request.id, sequence, classify(&error)).await,
         };
         let tools: Vec<_> = request.tools.iter().map(|t| t.spec()).collect();
-        if !tools.is_empty() {
-            match self
-                .provider
-                .model_supports_tools(&self.grant.binding.model)
-            {
+        // Let begin classify existing IDs without consulting new model facts.
+        if !ToolInputLimit::NoTools.accepts(&messages, &tools)
+            && self.receipts.lookup(&request.id).is_none()
+        {
+            let model = &self.grant.binding.model;
+            let allowed = if tools.is_empty() {
+                self.provider.model_allows_tool_history(model)
+            } else {
+                self.provider.model_supports_tools(model)
+            };
+            match allowed {
                 Ok(true) => {}
                 Ok(false) => return Self::fail(tx, &request.id, sequence, Failure::Denied).await,
+                // A metadata conflict is not evidence of a prior invocation.
+                Err(Error::Conflict(_)) => {
+                    return Self::fail(tx, &request.id, sequence, Failure::Provider).await
+                }
                 Err(error) => return Self::fail(tx, &request.id, sequence, classify(&error)).await,
             }
         }

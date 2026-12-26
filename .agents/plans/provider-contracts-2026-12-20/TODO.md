@@ -256,6 +256,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Device admission
 
+- [x] At `0174a98f`, a duplex Chat request with a valid historical
+  call/result and no schemas reached a model reporting `tools=false`.
+  One provider poll and one reserved receipt ended in `Unknown`.
+  The same request now gets `Denied` without either. Plain text still
+  succeeds with that ID. History with unknown facts and no declaration
+  protocol remains valid context. No grant or wire change.
+- [x] Reproduced two classification errors during review. Keep
+  `AlreadyAttempted` for an admitted duplicate ID even with different
+  tool history. A metadata conflict on a fresh ID is a provider failure,
+  not a prior attempt. Inference 58/58. Retry 6/6, accounts 18/18,
+  tool loop 16/16, provider media 133/133, HTTP 30/30, feature cuts,
+  CLI, Chrome recovery and PTY 15/15 passed before the classification fix.
+  Repeated inference, fmt, strict inference Clippy, full build and
+  `test_responses_input.py` including the stock device flags afterward.
+
 - [x] At `696183cc`, resetting a 64-token connection cap restored 512
   on the Responses loopback. Both 512 and no cap passed a 128-token
   device grant check. With the fix only 96 reached the test pairing
