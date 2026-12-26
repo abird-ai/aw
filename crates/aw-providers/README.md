@@ -388,6 +388,12 @@ user's settings elsewhere.
   Cache hits and misses must fit the prompt. A later correction cannot
   erase a same-frame overrun, including Messages cache writes. Cache and
   media can overlap; do not sum them as disjoint subsets.
+- If Messages input or Gemini output overflows, decoding still fails.
+  The unconfirmed report keeps independent counts, clears the failed
+  sum and marks `invalid_usage`. `Attempt::estimate()` returns no
+  subtotal. When a Messages delta omits output, a rejected delta
+  preserves the last observation. An accepted delta leaves the final
+  output count unknown.
 - A cache-write lifetime does not establish the total writes. Without
   that count, keep independently priced lifetimes and output, not a
   guessed ordinary input line. Check `MissingDetail(CacheWriteToken)`.

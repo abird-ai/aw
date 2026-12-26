@@ -14,10 +14,9 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 59/59, provider media 149/149, HTTP 44/44 full and
-  36/36 stateless, five-codec CLI, Chrome, recovery, PTY 16/16, fmt, scoped
-  strict Clippy and builds passed. Two existing minimal warnings. No live
-  provider, invoice or owner UX acceptance.
+  passed. See the provider TODO for the exact test counts and which
+  revisions ran the CLI, recovery, Chrome and PTY checks. Two existing
+  minimal warnings. No live provider, invoice or owner UX acceptance.
   Chrome's open command output check was intermittent after steer/queue;
   the unchanged binary passed on rerun.
 
@@ -134,7 +133,9 @@
   Chat, Responses and Gemini check each frame and reconcile split
   counts at delivery. Responses keeps earlier numeric counts in the
   reply and meter when the terminal event omits them. Totals bound
-  missing parents without supplying billable quantities.
+  missing parents without supplying billable quantities. Overflow in
+  Messages input or Gemini output clears that sum, not independent
+  observations. The unconfirmed attempt has no priced subtotal.
   Cache writes with a known lifetime can be priced without a write
   total. Messages adds writes to ordinary input. If the write count is
   missing but a lifetime shows work, inclusive input stays unknown.

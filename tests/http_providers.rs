@@ -238,7 +238,7 @@ data: {trailer}
 #[tokio::test]
 async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     use aw::{
-        catalog::{RateUnit::*, ReportedRate, ReportedTariff},
+        catalog::RateUnit::*,
         metering::{Charge, Currency, Gap, Meter},
     };
     use aw_agent_core::{Agent, AgentOptions, PromptMedia, PromptPart, TurnOptions};
@@ -299,13 +299,9 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     assert_eq!(usage.reasoning, Some(3));
     assert_eq!(usage.video_input, None);
 
-    let mut tariff = ReportedTariff::default();
-    for unit in [InputToken, OutputToken] {
-        tariff
-            .per_unit
-            .insert(unit, ReportedRate::Usd("0.000001".into()));
-    }
-    let estimate = tariff.estimate(&usage, None);
+    let estimate = micro_quote("fixture", &[InputToken, OutputToken])
+        .tariff
+        .estimate(&usage, None);
     assert_eq!(estimate.total_pico_usd(), None);
     assert!(estimate.gaps.contains(&Gap::MissingDetail(VideoInputToken)));
     assert!(estimate.gaps.contains(&Gap::MissingRate(ReasoningToken)));
@@ -322,11 +318,92 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     Ok(())
 }
 
+fn micro_quote(model: &str, units: &[aw::catalog::RateUnit]) -> aw::metering::Quote {
+    use aw::catalog::{PriceOrigin, ReportedRate, ReportedTariff};
+    let mut tariff = ReportedTariff::default();
+    for &unit in units {
+        tariff
+            .per_unit
+            .insert(unit, ReportedRate::Usd("0.000001".into()));
+    }
+    aw::metering::Quote {
+        model: model.into(),
+        origin: PriceOrigin::UserOverride,
+        observed_at: None,
+        tariff,
+    }
+}
+
+#[tokio::test]
+async fn gemini_overflow_trailer_blocks_stale_estimates() -> aw::Result<()> {
+    use aw::{
+        catalog::RateUnit::*,
+        metering::{Gap, Meter, Outcome as Dispatch},
+        provider::Provider,
+    };
+    use aw_agent_core::{Message, Role};
+    use serde_json::json;
+
+    let event = json!({
+        "candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}
+    });
+    // The trailer fits alone; adding the two earlier candidate tokens overflows.
+    let thoughts = u64::MAX - 1;
+    let trailer = json!({"usageMetadata":{"promptTokenCount":1,"cachedContentTokenCount":1,
+        "thoughtsTokenCount":thoughts}});
+    let body = format!("data: {event}\n\ndata: {trailer}\n\n");
+    let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let http = HttpProvider::new_with_credential(
+        config::Profile::for_endpoint(config::ProviderKind::Gemini, base),
+        zeroize::Zeroizing::new("fixture".into()),
+        Duration::from_secs(3),
+    )?
+    .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+    let messages = [Message::text(1, Role::User, "hello")];
+    let mut answer = String::new();
+    let result = http
+        .stream(&messages, "fixture", &mut |part| {
+            answer.push_str(part);
+            Ok(())
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(aw::Error::Limit("reported token usage overflow"))
+    ));
+    assert_eq!(answer, "ok");
+    request.await.unwrap();
+
+    let mut report = rx.try_recv().unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(report.outcome, Dispatch::Unconfirmed);
+    report.quote = Some(micro_quote(
+        "fixture",
+        &[InputToken, OutputToken, CacheReadToken],
+    ));
+    let estimate = report.estimate();
+    assert_eq!(estimate.subtotal_pico_usd, None, "{:?}", estimate.gaps);
+    assert_eq!(
+        estimate.gaps,
+        [Gap::UnconfirmedStream, Gap::InconsistentCounters].into()
+    );
+    assert!(estimate.lines.is_empty());
+    assert!(report.observation.invalid_usage);
+    let usage = &report.observation.usage;
+    assert_eq!(usage.totals.input_tokens, Some(1));
+    assert_eq!(usage.totals.output_tokens, None);
+    assert_eq!(usage.cache_read, Some(1));
+    assert_eq!(usage.reasoning, Some(thoughts));
+    Ok(())
+}
+
 #[tokio::test]
 async fn messages_ttl_without_write_total_keeps_independent_lines() -> aw::Result<()> {
     use aw::{
-        catalog::{PriceOrigin, RateUnit::*, ReportedRate, ReportedTariff},
-        metering::{Gap, Meter, Outcome as Dispatch, Quote},
+        catalog::RateUnit::*,
+        metering::{Gap, Meter, Outcome as Dispatch},
         provider::Provider,
     };
     use aw_agent_core::{Message, Role};
@@ -358,18 +435,10 @@ async fn messages_ttl_without_write_total_keeps_independent_lines() -> aw::Resul
     assert_eq!(meta.usage.input_tokens, None);
     assert_eq!(report.observation.usage.cache_write, None);
 
-    let mut tariff = ReportedTariff::default();
-    for unit in [InputToken, OutputToken, CacheReadToken, CacheWriteToken1h] {
-        tariff
-            .per_unit
-            .insert(unit, ReportedRate::Usd("0.000001".into()));
-    }
-    report.quote = Some(Quote {
-        model: "writer".into(),
-        origin: PriceOrigin::UserOverride,
-        observed_at: None,
-        tariff,
-    });
+    report.quote = Some(micro_quote(
+        "writer",
+        &[InputToken, OutputToken, CacheReadToken, CacheWriteToken1h],
+    ));
     let estimate = report.estimate();
     assert_eq!(
         estimate.gaps,
@@ -443,8 +512,8 @@ async fn responses_preserve_split_usage_at_completion() -> aw::Result<()> {
 #[tokio::test]
 async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> {
     use aw::{
-        catalog::{PriceOrigin, RateUnit::*, ReportedRate, ReportedTariff},
-        metering::{Gap, Meter, Quote},
+        catalog::RateUnit::*,
+        metering::{Gap, Meter},
         provider::Provider,
     };
     use aw_agent_core::{Message, Role};
@@ -484,12 +553,7 @@ async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> 
     let http = HttpProvider::new(profile, Duration::from_secs(3))?
         .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
     let messages = [Message::text(1, Role::User, "hello")];
-    let mut tariff = ReportedTariff::default();
-    for unit in [InputToken, OutputToken] {
-        tariff
-            .per_unit
-            .insert(unit, ReportedRate::Usd("0.000001".into()));
-    }
+    let quote = micro_quote("m", &[InputToken, OutputToken]);
     for ((reasoning, updates), request) in cases.into_iter().zip(requests) {
         let mut visible = String::new();
         let reply = http
@@ -505,12 +569,7 @@ async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> 
         let mut report = rx.try_recv().unwrap();
         let encoded = serde_json::to_string(&report).unwrap();
         assert!(!encoded.contains("private-chain") && !encoded.contains("saw_chat_reasoning"));
-        report.quote = Some(Quote {
-            model: "m".into(),
-            origin: PriceOrigin::UserOverride,
-            observed_at: None,
-            tariff: tariff.clone(),
-        });
+        report.quote = Some(quote.clone());
         let estimate = report.estimate();
         let Some(updates) = updates else {
             assert_eq!(

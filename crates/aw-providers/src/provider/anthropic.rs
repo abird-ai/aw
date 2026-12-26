@@ -361,6 +361,27 @@ impl Decoder {
         }
     }
 
+    fn observe_usage(
+        &mut self,
+        message: &Value,
+        observation: Option<&mut crate::metering::Observation>,
+    ) -> Result<()> {
+        let usage = &message["usage"];
+        let input = self.input.observe(usage);
+        // A failed sum invalidates the old input total, not the other counters.
+        self.meta.usage.input_tokens = input.as_ref().copied().unwrap_or(None);
+        // Only an accepted delta can replace partial output with an unknown final count.
+        let output = usage["output_tokens"].as_u64();
+        if input.is_ok() || output.is_some() {
+            self.meta.usage.output_tokens = output;
+        }
+        if let Some(obs) = observation {
+            obs.invalid_usage |= input.is_err();
+            obs.messages(message, &self.meta.usage);
+        }
+        input.map(|_| ())
+    }
+
     #[cfg(test)]
     pub(super) fn event(&mut self, data: &str) -> Result<Decoded> {
         self.event_observed(data, None)
@@ -393,13 +414,7 @@ impl Decoder {
                         "Anthropic response model differs from request",
                     ));
                 }
-                self.meta.usage.input_tokens = self.input.observe(&value["message"]["usage"])?;
-                if let Some(output) = value["message"]["usage"]["output_tokens"].as_u64() {
-                    self.meta.usage.output_tokens = Some(output);
-                }
-                if let Some(obs) = observation {
-                    obs.messages(&value["message"], &self.meta.usage);
-                }
+                self.observe_usage(&value["message"], observation)?;
                 self.started = true;
                 Ok(Decoded::default())
             }
@@ -577,13 +592,7 @@ impl Decoder {
                     _ => return Err(Error::Protocol("unsupported Anthropic stop reason")),
                 }
                 .into();
-                // message_delta is the authoritative final output-token count.
-                // Missing means unknown, never infer zero from message_start.
-                self.meta.usage.output_tokens = value["usage"]["output_tokens"].as_u64();
-                self.meta.usage.input_tokens = self.input.observe(&value["usage"])?;
-                if let Some(obs) = observation {
-                    obs.messages(&value, &self.meta.usage);
-                }
+                self.observe_usage(&value, observation)?;
                 self.delta_received = true;
                 Ok(Decoded::default())
             }
@@ -725,11 +734,13 @@ mod tests {
     fn event(value: Value) -> String {
         value.to_string()
     }
-    fn begin() -> String {
+    fn begin_with_usage(usage: Value) -> String {
         event(json!({"type":"message_start","message":{
-            "type":"message","role":"assistant","model":"claude-test",
-            "usage":{"input_tokens":12,"output_tokens":0}
+            "type":"message","role":"assistant","model":"claude-test","usage":usage
         }}))
+    }
+    fn begin() -> String {
+        begin_with_usage(json!({"input_tokens":12,"output_tokens":0}))
     }
     fn end(reason: &str) -> [String; 2] {
         [
@@ -801,6 +812,69 @@ mod tests {
     }
 
     #[test]
+    fn input_overflow_invalidates_usage_but_preserves_reported_counts() {
+        let start = begin_with_usage(json!({"input_tokens":12,"output_tokens":3}));
+        let reads = u64::MAX - 11;
+        for (usage, output) in [
+            (
+                json!({"cache_read_input_tokens":reads,"output_tokens":7}),
+                Some(7),
+            ),
+            (json!({"cache_read_input_tokens":reads}), Some(3)),
+        ] {
+            let mut decoder = Decoder::new(false, "claude-test", &profile());
+            let mut obs = crate::metering::Observation::default();
+            decoder.event_observed(&start, Some(&mut obs)).unwrap();
+            assert!(!obs.invalid_usage);
+            assert_eq!(obs.usage.totals.input_tokens, Some(12));
+            let delta = event(
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                "usage":usage}),
+            );
+            assert!(matches!(
+                decoder.event_observed(&delta, Some(&mut obs)),
+                Err(Error::Limit("reported token usage overflow"))
+            ));
+            assert!(obs.invalid_usage);
+            assert_eq!(obs.usage.totals.input_tokens, None);
+            assert_eq!(obs.usage.totals.output_tokens, output);
+            assert_eq!(obs.usage.cache_read, Some(reads));
+        }
+    }
+
+    #[test]
+    fn accepted_delta_without_output_does_not_confirm_the_start_count() {
+        let mut decoder = Decoder::new(false, "claude-test", &profile());
+        let mut obs = crate::metering::Observation::default();
+        decoder.event_observed(&begin(), Some(&mut obs)).unwrap();
+        let delta = event(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}));
+        decoder.event_observed(&delta, Some(&mut obs)).unwrap();
+        assert_eq!(obs.usage.totals.output_tokens, None);
+        assert!(!obs.invalid_usage);
+    }
+
+    #[test]
+    fn rejected_start_usage_preserves_only_independent_counts() {
+        for writes in [json!(u64::MAX), json!("unknown")] {
+            let count = writes.as_u64();
+            let start = begin_with_usage(json!({"input_tokens":12,"output_tokens":0,
+                "cache_creation_input_tokens":writes}));
+            let mut decoder = Decoder::new(false, "claude-test", &profile());
+            let mut obs = crate::metering::Observation::default();
+            let error = decoder.event_observed(&start, Some(&mut obs)).unwrap_err();
+            assert!(matches!(
+                (count, error),
+                (Some(_), Error::Limit("reported token usage overflow"))
+                    | (None, Error::Protocol("invalid Anthropic cache token usage"))
+            ));
+            assert!(obs.invalid_usage);
+            assert_eq!(obs.usage.totals.input_tokens, None);
+            assert_eq!(obs.usage.totals.output_tokens, Some(0));
+            assert_eq!(obs.usage.cache_write, count);
+        }
+    }
+
+    #[test]
     fn cache_and_ordinary_input_counters_update_independently() {
         let first = json!({"type":"message_start","message":{"type":"message","role":"assistant","model":"claude-test",
             "usage":{"input_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":9,
@@ -827,10 +901,8 @@ mod tests {
 
     #[test]
     fn write_ttl_needs_a_parent_for_inclusive_message_usage() {
-        let start = event(json!({"type":"message_start","message":{
-            "type":"message","role":"assistant","model":"claude-test",
-            "usage":{"input_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":2}}
-        }}));
+        let start = begin_with_usage(json!({"input_tokens":1,
+            "cache_creation":{"ephemeral_5m_input_tokens":2}}));
         let ordinary = begin();
         let [_, stop] = end("end_turn");
         for (first, usage, expected) in [

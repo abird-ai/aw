@@ -585,6 +585,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] An overflowing Gemini usage trailer left a stale 9 µUSD subtotal
+  (7 input, 2 output). The decoder still reports the original limit.
+  One unconfirmed attempt keeps the updated prompt, cache and thought
+  counts, not the failed sum or any priced lines. Messages also kept
+  stale input on overflow and lost independent counts on malformed
+  cache writes. Rejected deltas retain the last reported output;
+  accepted deltas without a count leave final output unknown.
+  `cargo test -p aw-providers --features prompt-media --lib` 154/154;
+  `cargo test -p aw-cli --test http_providers` 46/46 and 38/38 with
+  `--no-default-features`. Fmt, scoped strict Clippy, feature checks,
+  full CLI, five codecs and structured recovery passed. Two existing
+  minimal warnings. Before refining omitted output, the broader pass
+  (153 provider tests) also covered attachment recovery, both Chrome
+  workflows and PTY 16/16.
+
 - [x] Tied winning rates `0.000003` and `3e-6` gave `UnresolvedRule`.
   Compare exact picoUSD for the same units. Eleven tokens now cost
   33 µUSD in either order. A one-picoUSD difference, distinct prices

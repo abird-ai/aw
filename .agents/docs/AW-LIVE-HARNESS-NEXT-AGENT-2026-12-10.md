@@ -215,6 +215,8 @@ credits separate from known lines and incomplete estimates.
 Chat, Responses and Gemini reconcile split usage before publishing each
 report. Responses returns the latest input and output counts even
 without a meter. Totals bound omitted parents without filling them in.
+On Messages input or Gemini output overflow, keep independent counts
+for inspection but never estimate from a prior total.
 Gemini totals can precede thoughts or tool counts. On stream loss,
 check bounds without assuming omitted counts are zero. Reconcile known
 modalities at publication; unknown labels cannot be matched across frames.

@@ -367,21 +367,27 @@ impl Decoder {
         if chunk.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("Gemini stream error (details withheld)"));
         }
-        if let Some(usage) = chunk.get("usageMetadata") {
+        let output = if let Some(usage) = chunk.get("usageMetadata") {
             if let Some(count) = usage.get("promptTokenCount").and_then(Value::as_u64) {
                 self.meta.usage.input_tokens = Some(count);
             }
-            self.meta.usage.output_tokens = super::decode::cumulative_tokens(
+            super::decode::cumulative_tokens(
                 &mut self.output_tokens,
                 [
                     usage["candidatesTokenCount"].as_u64(),
                     usage["thoughtsTokenCount"].as_u64(),
                 ],
-            )?;
-        }
+            )
+        } else {
+            Ok(self.meta.usage.output_tokens)
+        };
+        // Observe the failed frame before propagating an overflowing sum.
+        self.meta.usage.output_tokens = output.as_ref().copied().unwrap_or(None);
         if let Some(obs) = observation {
+            obs.invalid_usage |= output.is_err();
             obs.gemini(&chunk, &self.meta.usage);
         }
+        output?;
         if chunk["promptFeedback"]
             .get("blockReason")
             .and_then(Value::as_str)
