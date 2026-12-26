@@ -22,15 +22,22 @@ use std::sync::{
 #[derive(Default)]
 struct Owner {
     starts: AtomicUsize,
+    other_branch: AtomicBool,
+    scope_fault: AtomicBool,
+    move_on_check: AtomicBool,
     paid: AtomicBool,
     stale: AtomicBool,
     fail_finish: AtomicBool,
 }
 impl TurnJournal for Owner {
     fn invocation_scope(&self) -> Result<Option<InvocationScope>> {
+        if self.scope_fault.load(SeqCst) {
+            return Err(Error::Storage("journal scope unavailable"));
+        }
+        let moved = self.other_branch.load(SeqCst);
         Ok(Some(InvocationScope {
             session_id: "session".into(),
-            branch_id: "main".into(),
+            branch_id: if moved { "other" } else { "main" }.into(),
         }))
     }
     fn begin(&self, _: TurnStart) -> JournalFuture<'_, ()> {
@@ -62,6 +69,9 @@ impl CompactJournal for Owner {
     }
     fn check(&self, _: &CompactIntent) -> Result<()> {
         assert!(self.paid.load(SeqCst));
+        if self.move_on_check.swap(false, SeqCst) {
+            self.other_branch.store(true, SeqCst);
+        }
         if self.stale.load(SeqCst) {
             return Err(Error::Conflict("writer changed"));
         }
@@ -101,9 +111,25 @@ fn native(
     owner: &Arc<Owner>,
     tools: bool,
 ) -> (Agent, Arc<HttpProvider>, mpsc::Receiver<Attempt>) {
+    native_with_model_tools(base, owner, tools, None)
+}
+
+fn native_with_model_tools(
+    base: String,
+    owner: &Arc<Owner>,
+    host_tools: bool,
+    model_tools: Option<bool>,
+) -> (Agent, Arc<HttpProvider>, mpsc::Receiver<Attempt>) {
     let mut profile =
         config::Profile::for_endpoint(config::ProviderKind::OpenaiResponses, format!("{base}/v1"));
     profile.dialect = Some(config::Dialect::EncryptedResponses);
+    if model_tools.is_some() {
+        profile
+            .model_capabilities
+            .entry("demo".into())
+            .or_default()
+            .tools = model_tools;
+    }
     let (send, reports) = mpsc::channel();
     let http = Arc::new(
         HttpProvider::new(profile, Duration::from_secs(5))
@@ -113,7 +139,7 @@ fn native(
     let mut options = AgentOptions::new("work", "demo");
     options.system_prompt = "stay local".into();
     let mut builder = Agent::builder(http.clone(), options);
-    if tools {
+    if host_tools {
         let mut policy = ToolPolicy::default();
         policy
             .permit_host(
@@ -188,6 +214,50 @@ async fn ask(agent: &mut Agent, prompt: &str, expect: &str) {
     let turn = agent.prompt(prompt, pending(), |_| Ok(())).await.unwrap();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.answer, expect);
+}
+
+#[tokio::test]
+async fn private_window_rechecks_the_live_scope_after_invocation_start() -> Result<()> {
+    for fault in [false, true] {
+        let (base, mut requests) = script(vec![
+            events("done", vec![compact_item(), message("done")]),
+            answer("unexpected"),
+        ])
+        .await;
+        let owner = Arc::new(Owner::default());
+        let (mut agent, _http, reports) = native(base, &owner, false);
+        let journal = owner.clone();
+        let menu = Menu::new("private", move |access| {
+            // Even a permissive menu can't transfer a window to a new branch.
+            if access.action == Action::Use && journal.starts.load(SeqCst) == 2 {
+                journal.scope_fault.store(fault, SeqCst);
+                journal.other_branch.store(!fault, SeqCst);
+            }
+            Ok(())
+        })
+        .with(
+            "private",
+            Mode::InBand {
+                compact_threshold: 4096,
+            }
+            .method(),
+        )?;
+        agent.install_compaction(&agent.default_selection()?, menu)?;
+        ask(&mut agent, "source", "done").await;
+        let source = agent.accepted_context_digest()?;
+        let turn = agent.prompt("follow", pending(), |_| Ok(())).await?;
+        assert_eq!(owner.starts.load(SeqCst), 2);
+        assert!(requests[1].try_recv().is_err(), "sent after scope change");
+        assert_eq!(reports.try_iter().count(), 1);
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert_eq!(turn.invocations.len(), 1);
+        assert_eq!(turn.invocations[0].outcome, "failed_or_cancelled");
+        assert_eq!(agent.needs_reconciliation(), fault, "{:?}", turn.error);
+        if !fault {
+            assert_eq!(agent.accepted_context_digest()?, source);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -326,6 +396,13 @@ async fn standalone_preserves_paid_result_across_receipt_loss_and_stale_applicat
     assert!(switch_off(&mut agent).is_err());
     assert!(session(&agent).apply_compaction(&agent, &receipt).is_err());
     agent.load_history(history, Some(owner.clone())).unwrap();
+    owner.move_on_check.store(true, SeqCst);
+    assert!(session(&agent).apply_compaction(&agent, &receipt).is_err());
+    owner.other_branch.store(false, SeqCst);
+    assert_eq!(
+        session(&agent).pending_receipt().unwrap().as_ref(),
+        Some(&receipt)
+    );
     session(&agent).apply_compaction(&agent, &receipt).unwrap();
     assert_eq!(agent.accepted_context_digest().unwrap(), source);
     assert!(session(&agent).apply_compaction(&agent, &receipt).is_err());
@@ -355,6 +432,57 @@ async fn standalone_preserves_paid_result_across_receipt_loss_and_stale_applicat
     assert_eq!(owner.starts.load(SeqCst), 2);
     switch_off(&mut agent).unwrap();
     assert!(ResponsesSession::current(&agent).is_err());
+}
+
+#[tokio::test]
+async fn standalone_checks_model_tools_when_applying_a_paid_window() {
+    let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"echo","arguments":"{}","status":"completed"});
+    let output = json!({"type":"function_call_output","call_id":"call","output":"retained"});
+    let paid = json!({"id":"result","object":"response.compaction",
+        "output":[compact_item(),call,output],"usage":{"input_tokens":10,"output_tokens":3}});
+    for model_tools in [None, Some(false)] {
+        let (base, mut requests) = script(vec![
+            answer("done"),
+            (200, "application/json", paid.to_string().into_bytes()),
+            answer("next"),
+        ])
+        .await;
+        let owner = Arc::new(Owner::default());
+        let (mut agent, _http, reports) = native_with_model_tools(base, &owner, false, model_tools);
+        install(
+            &mut agent,
+            Mode::Standalone {
+                journal: owner.clone(),
+            },
+        );
+        ask(&mut agent, "original", "done").await;
+        let session = session(&agent);
+        let receipt = session.compact(&agent, "paid").await.unwrap();
+        let report = reports.try_iter().nth(1).unwrap();
+        assert_eq!(report.outcome, aw::metering::Outcome::Terminal);
+        assert_eq!(report.compaction.as_deref(), Some(&receipt.intent));
+
+        let mut next = requests.pop().unwrap();
+        let applied = session.apply_compaction(&agent, &receipt);
+        if model_tools == Some(false) {
+            assert!(matches!(applied, Err(Error::Unavailable(_))));
+            assert_eq!(session.retry_settlement().await.unwrap(), receipt);
+            assert!(session.compact(&agent, "again").await.is_err());
+            assert_eq!(session.pending_receipt().unwrap(), Some(receipt));
+            assert!(switch_off(&mut agent).is_err());
+            assert!(reports.try_recv().is_err());
+            assert!(next.try_recv().is_err());
+        } else {
+            applied.unwrap();
+            ask(&mut agent, "continue", "next").await;
+            let (_, body) = next.await.unwrap();
+            assert!(body.get("tools").is_none());
+            assert_eq!(
+                body["input"],
+                json!([compact_item(), call, output, {"role":"user","content":"continue"}])
+            );
+        }
+    }
 }
 
 #[tokio::test]

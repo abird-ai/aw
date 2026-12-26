@@ -170,6 +170,13 @@ impl<'a> AdmittedInvocation<'a> {
     pub fn revalidate(&self) -> Result<()> {
         self.selected.revalidate()?;
         self.agent.compaction_window(self.selected)?;
+        // A menu grant does not transfer a window if the same journal
+        // changes branches during intent recording or transport setup.
+        if self.window.is_some()
+            && (self.context.scope.is_none() || self.agent.journal_scope()? != self.context.scope)
+        {
+            return Err(Error::Denied("private window journal scope changed"));
+        }
         Ok(())
     }
 

@@ -98,10 +98,13 @@ Model policies flow from organization, user and connection to workspace,
 project and Session. /models and /model-policy share the local HTTP contract.
 Profile defaults and /compaction select live methods. Native menus can
 include Compactors and Responses methods; standalone needs an owner journal.
-Keep private windows with the live executor. Per-request overrides and
-model-specific thinking budgets apply to memory-only Turns. Cache::admit_request
-and full CLI --model-require-snapshot select fresh evidence for one request;
-dispatch never opens the cache. Conflicting refreshes preserve prior data.
+Keep private windows with the live executor. Recheck live journal scope
+before replay and HTTP dispatch. A paid window incompatible with the
+model's tool settings stays pending, never pruned or resent.
+Per-request overrides (including thinking budgets) require memory-only
+Turns. Cache::admit_request and full CLI --model-require-snapshot select
+fresh evidence for one request; dispatch never opens the cache.
+Conflicting refreshes preserve prior data.
 OpenRouter parameter checks include inherited settings and strict schemas.
 Generation checks local context with or without discovery. A cached limit
 does not constrain a request unless the host selects the snapshot.

@@ -385,8 +385,9 @@ on the live Agent, not the shared HTTP provider. A profile can set
 `compaction = { method = "recent", keep_recent = 8 }` independently of the
 wire protocol. [Private Responses methods](../../.agents/docs/SDK.md#compact-a-live-responses-session)
 are selected through the same menu, one at a time. Each window belongs to
-the exact Session, provider selection and journal. Switching away from a
-settled window releases it; no carryover to another method or Session.
+the exact Session, branch, provider selection and journal. Recheck live
+scope before replay and dispatch. Switching away from an idle window
+releases it; no carryover to another method or Session.
 
 - In-band: send `context_management` with a positive `compact_threshold`
   on ordinary streamed `/responses` requests with `store:false`. Check
@@ -396,7 +397,9 @@ settled window releases it; no carryover to another method or Session.
   `/responses/compact` at the **same** destination. Send the current
   input array and instructions, not a new prompt or executable tools.
   Use the **entire** returned window, including retained items on either
-  side of compaction. Apply explicitly. Never prune this result.
+  side of compaction. Apply explicitly. If the model excludes tools,
+  a retained function call or result prevents application. Keep the
+  paid result and receipt; never prune or redispatch it.
 - Supported: scoped Chat Turns on non-OAuth encrypted Responses, a stable
   initial instruction prefix, text and native function calls/results.
   The compacted array stays in memory (2 MiB bound); unsupported items,

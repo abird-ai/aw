@@ -13,10 +13,11 @@
 - **Verified offline:** [split usage and route conflicts](../plans/provider-contracts-2026-12-20/TODO.md#metering-and-rate-coverage)
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
-  and inference 56/56, provider media 128/128, CLI HTTP 25/25, five-codec
-  CLI, Chrome, recovery, native PTY 15/15, formatting, scoped strict Clippy
-  and builds passed. Two existing minimal warnings. No live provider,
-  invoice or owner UX acceptance.
+  and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
+  passed. Inference 56/56, provider media 128/128, CLI HTTP 27/27,
+  five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
+  strict Clippy and builds passed. Two existing minimal warnings. No live
+  provider, invoice or owner UX acceptance.
 
 - **Provider checkpoint.** [Snapshot selection](SDK.md#require-a-model-snapshot)
   is available in the SDK and CLI. Conflicting rows (including Gemini
@@ -30,6 +31,9 @@
   An OpenRouter effort list must name `"none"` for explicit off. DeepSeek
   off sends a switch, not an effort. A selected list constrains explicit
   DeepSeek levels too. Missing metadata remains unknown.
+- **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
+  A journal branch change stops replay. A model tool exclusion blocks
+  application of retained calls or results, not settlement or custody.
 - **[Device consent](DEVICE-INFERENCE.md#3-finite-local-consent).** The
   resolved model must keep a cap within the grant. Worker startup checks
   the same grant before opening receipts. No ledger or wire changes.

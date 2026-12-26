@@ -68,7 +68,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] **Remote compaction, native SDK.** Opt-in stateless Responses
   in-band windows and independently journaled standalone requests.
   Text and native tool rounds, accepted Turn confirmation and explicit
-  standalone application. No durable format change or implicit request.
+  standalone application. Recheck the live journal scope at private
+  replay and dispatch. Enforce model tool exclusions on paid window
+  application without discarding the result. No durable format change
+  or implicit request.
 - [x] **Live method selection.** Host-installed menus, scoped grants,
   revision checks, profile defaults and local Session overrides. Full
   context, recent Turns, registered public projectors, JSONL summary and
@@ -502,6 +505,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   one error message, scoped diff and provider documentation links passed.
 
 ### Live and remote compaction
+
+- [x] On `19fbf12b`, loopback replayed the prior encrypted item after
+  a branch change. A model excluding tools also received both a call
+  and result from standalone output. Now a scope change stops the POST,
+  an unreadable journal requires recovery, and tool exclusions block
+  application without consuming the paid result. Rechecked a branch
+  change during the owner's final check and exact replay with unknown
+  model support and no host tools.
+- [x] Isolated `cargo test -p aw-agent-core --lib` 150 passed (one
+  ignored), `--test journal` 14/14 and `--test provider_retry` 4/4.
+  Provider media 128/128, CLI HTTP 27/27, including the seven
+  [compaction cases](../../../tests/http_providers/compaction.rs).
+  Fmt, scoped strict Clippy (also `-p aw-agent-core --lib`), feature
+  cuts (same two minimal warnings), full build, five-codec CLI, recovery,
+  Chrome coding, Git Review, cold reopen and PTY 15/15 passed.
 
 - [x] `cargo test -p aw-cli --test http_providers`: 17/17. Independent
   registrations sharing a client, Session isolation, stale/unauthorized

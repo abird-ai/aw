@@ -166,6 +166,18 @@ impl ResponsesSession {
             .map_err(|_| Error::Conflict("Responses Session is busy"))
     }
 
+    fn check_journal(&self, agent: &Agent) -> Result<()> {
+        if !agent
+            .journal_binding()
+            .is_some_and(|b| self.binding.same_journal(&b))
+            || agent.journal_scope()?.as_ref() != Some(&self.scope)
+            || agent.journal_owner_incarnation() != self.owner.as_deref()
+        {
+            return Err(Error::Conflict("Responses journal binding changed"));
+        }
+        Ok(())
+    }
+
     fn check_agent(&self, agent: &Agent, state: &State) -> Result<()> {
         let window = state
             .window
@@ -173,11 +185,6 @@ impl ResponsesSession {
             .ok_or(Error::Unavailable("no Responses window"))?;
         let ctx = &window.context;
         if !std::ptr::eq(self, Self::for_selection(agent, &self.selection)?)
-            || !agent
-                .journal_binding()
-                .is_some_and(|b| self.binding.same_journal(&b))
-            || agent.journal_scope()?.as_ref() != Some(&self.scope)
-            || agent.journal_owner_incarnation() != self.owner.as_deref()
             || !agent.turns().last().is_some_and(|turn| {
                 turn.outcome == Outcome::Completed
                     && turn.id == ctx.turn_id
@@ -194,7 +201,7 @@ impl ResponsesSession {
                 "Responses source no longer matches accepted history",
             ));
         }
-        Ok(())
+        self.check_journal(agent)
     }
 
     /// Borrow only the currently selected window. An idle switch needs
@@ -224,9 +231,10 @@ impl ResponsesSession {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<(Box<Round<'a>>, Value)> {
-        let (ctx, options) = turn.ok_or(Error::Denied("unscoped Responses request"))?;
-        if !admitted
-            .is_some_and(|a| a.matches(&self.selection, &self.binding, self.owner.as_deref()))
+        let (Some(admitted), Some((ctx, options))) = (admitted, turn) else {
+            return Err(Error::Denied("unscoped Responses request"));
+        };
+        if !admitted.matches(&self.selection, &self.binding, self.owner.as_deref())
             || !matches!(ctx.purpose, InvocationPurpose::Chat)
             || ctx.scope.as_ref() != Some(&self.scope)
             || &ctx.identity != self.selection.identity()
@@ -244,7 +252,7 @@ impl ResponsesSession {
                 "compaction requires plain text and native function history",
             ));
         }
-        self.selection.revalidate()?;
+        admitted.revalidate()?;
         let state = self.state()?;
         let window = state.window.as_ref();
         let through = window.map_or(0, |w| w.through);

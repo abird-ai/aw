@@ -1802,6 +1802,8 @@ Select `remote` like any other method. The Agent confirms the window after
 a completed, accepted Turn. Tool rounds keep the ordered items private.
 Other Sessions can share the same HTTP provider. A copied invocation,
 matching Session labels or a different journal object cannot read a window.
+The captured Session and branch must still match the live journal before
+preparing private input and after asynchronous request setup.
 Switching away from an idle window drops it; switching back starts from
 accepted public context, not an earlier private chain.
 
@@ -1820,12 +1822,15 @@ session.apply_compaction(&agent, &receipt)?;
   a chat grant alone is insufficient. Reject outstanding work and duplicates.
 - `check`: revalidate the held source and writer fence before sending
   and before applying. Keep the reservation through the local swap.
+  AW rechecks the active journal, owner and branch after this callback.
   `finish`: idempotently record the exact receipt, even on authority loss.
   Release the reservation under the owner's protocol after application.
 - A failed receipt write leaves the paid window at this executor. Use
   `pending_receipt()` and `retry_settlement().await`, **not** a second
-  `compact`. A stale apply does not consume it. With no confirmed result,
-  inspect the original intent. Do not treat cancellation as free or retry.
+  `compact`. A stale apply does not consume it. Neither does a model
+  tool exclusion: retained calls or results block the entire swap, not
+  settlement. Pending work still prevents switching methods. With no
+  confirmed result, inspect the intent; do not assume cancellation was free.
 - No built-in durable compact journal or restart continuation. Losing the
   live Agent loses private items. The meter identifies standalone work by
   `attempt.compaction`, not a synthetic chat ordinal or generation price.

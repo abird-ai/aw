@@ -207,7 +207,21 @@ impl ResponsesSession {
             return Err(Error::Conflict("compact receipt or source mismatch"));
         }
         self.check_agent(agent, &state)?;
+        // Retained calls are history, not proposals. Reject the whole swap,
+        // keeping the settled result in custody rather than pruning it.
+        if paid.items.iter().any(|item| {
+            matches!(
+                item["type"].as_str(),
+                Some("function_call" | "function_call_output")
+            )
+        }) && !self.selection.supports_tools()?
+        {
+            return Err(Error::Unavailable(
+                "this endpoint or model cannot accept tools or tool history",
+            ));
+        }
         self.journal()?.check(&receipt.intent)?;
+        self.check_journal(agent)?;
         self.selection.try_while_authorized(|| {
             let State { phase, window, .. } = &mut *state;
             let Phase::Paid(paid) = phase else {
