@@ -109,7 +109,6 @@ async fn serve(
     }
     let _ = socket.write_all(b"0\r\n\r\n").await;
 }
-#[cfg(any(feature = "structured-output", feature = "prompt-image"))]
 fn messages_sse(block: Value, stop: &str) -> Vec<u8> {
     use serde_json::json;
     [
@@ -812,6 +811,62 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
 }
 
 #[tokio::test]
+async fn messages_manual_budget_must_fit_the_maximum_after_reset() -> aw::Result<()> {
+    use aw::config::{
+        GenerationOptions::Anthropic, ModelField, OverrideScope, RequestOptions, Reset,
+    };
+    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let reply = messages_sse(json!({"type":"text","text":"ok"}), "end_turn");
+    let (base, wire) = fixture(200, "text/event-stream", reply).await;
+    let mut profile = config::Profile::for_endpoint(config::ProviderKind::Anthropic, base);
+    let writer = profile.policy.models.entry("writer".into()).or_default();
+    writer.max_tokens = Some(2048);
+    writer
+        .overrides
+        .insert(ModelField::MaxTokens, [OverrideScope::Request].into());
+    assert_eq!(profile.resolve_model("writer")?.max_tokens, Some(2048));
+
+    let budget = |budget_tokens| RequestOptions {
+        options: Some(Anthropic { budget_tokens }),
+        ..Default::default()
+    };
+    let reset = |tokens| RequestOptions {
+        reset: [Reset::MaxTokens].into(),
+        ..budget(tokens)
+    };
+    for invalid in [budget(4095), reset(4096)] {
+        assert!(matches!(
+            profile.resolve_request("writer", &invalid),
+            Err(aw::Error::Config(_))
+        ));
+    }
+
+    let accepted = reset(4095);
+    assert_eq!(
+        profile.resolve_request("writer", &accepted)?.max_tokens,
+        Some(4096)
+    );
+    let http = HttpProvider::new(profile, Duration::from_secs(2))?;
+    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+    let options = TurnOptions::default().with_generation(accepted);
+    let turn = agent
+        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+        .await?;
+    assert_eq!(turn.answer, "ok");
+    let (_, body) = wire.await.unwrap();
+    assert_eq!(body["model"], "writer");
+    assert_eq!(body["max_tokens"], 4096);
+    assert_eq!(
+        body["thinking"],
+        json!({"type":"enabled","budget_tokens":4095})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn portable_chat_dialects_select_native_options_without_carrying_trust() {
     use aw::provider::Provider;
     use aw_agent_core::{Message, Role};
@@ -940,6 +995,72 @@ async fn deepseek_switches_respect_explicitly_empty_snapshot_controls() -> aw::R
 }
 
 #[tokio::test]
+async fn chat_listener_moves_select_kind_specific_model_caps_and_wire_controls() -> aw::Result<()> {
+    use aw::config::ProviderKind;
+    use aw::provider::Provider;
+    use aw_agent_core::{Message, Role};
+
+    let file = config::parse(
+        r#"
+        [profiles.work]
+        kind = "openai"
+        base_url = "http://127.0.0.1:1/v1"
+        dialect = "deepseek"
+        token_field = "max_completion_tokens"
+        include_usage = false
+        reasoning_effort = "instant"
+        policy.models.writer.constraints.max_tokens = 32
+        [model_policy.organization.kinds]
+        openai.models.writer.constraints.max_tokens = 128
+        openai-text.models.writer.constraints.max_tokens = 256
+        "#,
+        None,
+    )?;
+    let original = file.connection("work").unwrap();
+    assert_eq!(original.resolve_model("writer")?.max_tokens, Some(32));
+    let messages = [Message::text(1, Role::User, "hello")];
+
+    for (kind, cap) in [(ProviderKind::Openai, 128), (ProviderKind::OpenaiText, 256)] {
+        let (base, wire) = fixture(200, "text/event-stream", sse("ok")).await;
+        let mut moved = original.clone();
+        moved.apply_api_overrides(Some(kind), Some(&base), None)?;
+        assert_eq!(moved.resolve_model("writer-2")?.max_tokens, None);
+        let contract = moved.validate_generation("writer", &messages, &[])?;
+        assert_eq!(contract.max_tokens, Some(cap));
+        assert_eq!(contract.thinking, Some(false));
+        assert_eq!(contract.reasoning_effort, None);
+        let over = config::RequestOptions {
+            max_tokens: Some(cap + 1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            moved.resolve_request("writer", &over),
+            Err(aw::Error::Config(_))
+        ));
+
+        let http = HttpProvider::new(moved, Duration::from_secs(2))?;
+        http.stream(&messages, "writer", &mut |_| Ok(())).await?;
+        let (_, body) = wire.await.unwrap();
+        assert_eq!(body["model"], "writer");
+        assert!(body.get("reasoning_effort").is_none());
+        if kind == ProviderKind::Openai {
+            assert_eq!(body["max_completion_tokens"], cap);
+            assert!(body.get("max_tokens").is_none());
+            assert!(body.get("stream_options").is_none());
+            assert!(body.get("temperature").is_none());
+            assert_eq!(body["thinking"]["type"], "disabled");
+        } else {
+            assert_eq!(body["max_tokens"], cap);
+            assert!(body.get("max_completion_tokens").is_none());
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert_eq!(body["temperature"], 0);
+            assert!(body.get("thinking").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn text_runtime_contract_survives_a_different_listener() -> aw::Result<()> {
     use aw::catalog::{Cache, ModelInfo, ModelOrigin};
     use aw_agent_core::{Agent, AgentOptions, TurnOptions};
@@ -1018,8 +1139,105 @@ async fn gemini_snapshot_config(
         .prompt_with_options("question", &options, pending(), |_| Ok(()))
         .await?;
     assert_eq!(turn.answer, "ok");
-    let (_, body) = wire.await.unwrap();
+    let (headers, body) = wire.await.unwrap();
+    let id = model.strip_prefix("models/").unwrap_or(model);
+    assert!(headers.starts_with(&format!("POST /models/{id}:streamGenerateContent?alt=sse ")));
     Ok(body["generationConfig"].clone())
+}
+
+#[tokio::test]
+async fn gemini_strips_models_prefix_only_on_the_wire() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+
+    let (mut profile, wire) = gemini_fixture().await?;
+    let bare = "gemini-2.5-flash";
+    let prefixed = "models/gemini-2.5-flash";
+    for (id, limit) in [(bare, 128), (prefixed, 256)] {
+        let caps = profile.model_capabilities.entry(id.into()).or_default();
+        caps.context_tokens = Some(limit);
+    }
+    let request = config::RequestOptions {
+        max_tokens: Some(192),
+        ..Default::default()
+    };
+    assert!(matches!(
+        profile.resolve_request(bare, &request),
+        Err(aw::Error::Unavailable(
+            "max_tokens exceeds selected model capacity"
+        ))
+    ));
+
+    let dir = test_support::temp_dir("gemini-prefix");
+    let cache = Cache::at(&dir);
+    // Native discovery returns the bare ID. It cannot admit a prefixed alias.
+    let mut info = ModelInfo::configured(bare.into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info.clone()], now)?;
+    assert!(matches!(
+        cache.admit_request(&profile, prefixed, request.clone()),
+        Err(aw::Error::Unavailable(
+            "selected model missing from discovery snapshot"
+        ))
+    ));
+    info.id = prefixed.into();
+    cache.store(&profile, vec![info], now)?;
+    let admitted = cache.admit_request(&profile, prefixed, request)?;
+    assert_eq!(admitted.contract().capabilities.context_tokens, Some(256));
+    std::fs::remove_dir_all(dir)?;
+
+    let config = gemini_snapshot_config(profile, prefixed, admitted, wire).await?;
+    assert_eq!(config["maxOutputTokens"], 192);
+    Ok(())
+}
+
+#[tokio::test]
+async fn flash_lite_dynamic_budget_requires_thinking() -> aw::Result<()> {
+    use aw::catalog::{Cache, ModelInfo, ModelOrigin};
+    use aw::config::{GenerationOptions::Gemini, RequestOptions};
+
+    let (profile, wire) = gemini_fixture().await?;
+    let dir = test_support::temp_dir("flash-lite-dynamic");
+    let cache = Cache::at(&dir);
+    let mut info = ModelInfo::configured(FLASH_LITE.into());
+    info.origin = ModelOrigin::ProviderDiscovery;
+    info.supports_thinking = Some(false);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    cache.store(&profile, vec![info.clone()], now)?;
+    let admit = |options| {
+        cache.admit_request(
+            &profile,
+            FLASH_LITE,
+            RequestOptions {
+                options,
+                ..Default::default()
+            },
+        )
+    };
+    for options in [None, Some(Gemini { thinking_budget: 0 })] {
+        let off = admit(options)?.contract();
+        assert_eq!((off.thinking, off.options), (Some(false), options));
+    }
+    let dynamic = Some(Gemini {
+        thinking_budget: -1,
+    });
+    assert!(matches!(
+        admit(dynamic),
+        Err(aw::Error::Unavailable(
+            "active thinking unavailable on selected model"
+        ))
+    ));
+
+    info.supports_thinking = Some(true);
+    cache.store(&profile, vec![info], now)?;
+    let admitted = admit(dynamic)?;
+    assert_eq!(admitted.contract().thinking, Some(true));
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(
+        gemini_snapshot_config(profile, FLASH_LITE, admitted, wire).await?["thinkingConfig"],
+        serde_json::json!({"thinkingBudget":-1})
+    );
+    Ok(())
 }
 
 #[tokio::test]

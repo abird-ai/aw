@@ -14,7 +14,7 @@
   and [model preflight, snapshots and media replay](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
-  passed. Inference 58/58, provider media 139/139, CLI HTTP 34/34,
+  passed. Inference 58/58, provider media 139/139, CLI HTTP 38/38,
   five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
@@ -48,7 +48,8 @@
   resolves to zero, subject to the same bounds and write permission.
   Missing metadata remains unknown.
   A same-API URL change retains unmanaged generation defaults and resets,
-  not endpoint trust, model-specific settings or credentials.
+  not endpoint trust, model-specific settings or credentials. Bound
+  exact-model rules still follow the selected API kind.
   Validate executable SDK profiles before replacing OAuth or persisted
   server accounts. Server authorization remains first; secrets stay lazy.
   OAuth Responses omits advisory token and temperature preferences after

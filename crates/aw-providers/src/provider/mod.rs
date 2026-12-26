@@ -1220,6 +1220,19 @@ overrides.max_tokens = []
             );
             assert_eq!((admitted.max_tokens, admitted.temperature), (None, None));
         }
+        let mut limited = plan.clone();
+        limited.capabilities.context_tokens = Some(64);
+        assert_eq!(limited.resolve_model("tuned")?.max_tokens, Some(96));
+        assert!(matches!(
+            limited.validate_generation("tuned", &[], &[]),
+            Err(Error::Unavailable(
+                "max_tokens exceeds selected model capacity"
+            ))
+        ));
+        assert_eq!(limited.resolve_model("plain")?.max_tokens, Some(64));
+        let admitted = limited.validate_generation("plain", &[], &[])?;
+        assert_eq!((admitted.max_tokens, admitted.temperature), (None, None));
+
         let mut api = plan;
         api.oauth_connector = None;
         api.oauth_host_id = None;

@@ -119,7 +119,8 @@ A valid request does not repair an invalid Session during startup.
 In an already selected SDK Turn, check media and visible tools against
 the effective request, not the generation settings it replaced.
 Deterministic Chat resets temperature to zero. Check the bound and
-writer even if the resulting value is unchanged.
+writer even if the resulting value is unchanged. After a listener move,
+resolve exact-model rules for the new API kind and check its wire fields.
 Personal Messages and OpenRouter budgets must leave room under a
 shared output ceiling. Keep inherited options for an inactive preference.
 Validate executable OAuth and persisted server profiles before replacing

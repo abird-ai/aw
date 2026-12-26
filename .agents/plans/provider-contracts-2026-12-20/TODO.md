@@ -675,6 +675,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Layered model policy
 
+- [x] Exact-model wire coverage: moving a DeepSeek listener drops the
+  connection's 32-token rule, applies the bound Chat ceiling 128 and
+  retains `max_completion_tokens`, disabled thinking and no usage option.
+  Changing to deterministic Chat selects 256, `max_tokens`, usage and
+  zero temperature. Both reject cap + 1. A Messages output reset allows
+  budget 4,095 under restored 4,096, not under the saved 2,048. OAuth
+  advisory 96 still fails context 64 before omission; 64 fits.
+  Gemini bare and prefixed IDs have separate limits and snapshot identity
+  but one URL segment. Flash-Lite dynamic budget -1 needs thinking and
+  reaches the wire unchanged after cache removal. HTTP 38/38 full,
+  30/30 stateless. Fmt, scoped strict Clippy, full CLI, codecs,
+  recovery, Chrome and PTY 15/15 passed.
+
 - [x] At `8be964cd`, both SDK server-account selection and replacement
   accepted a Chat profile with incompatible Responses options on a sibling
   model. Validate the original profile after persisted account checks,
