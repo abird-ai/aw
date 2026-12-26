@@ -586,7 +586,9 @@ Canonical options, full and JSONL-minimal unless noted:
   choices. Use `/compaction recent`, `/compaction off` or `/compaction default`
   between Turns. `--context-compact-method METHOD` starts with a Session
   override. These controls are local to the running Agent and its selected
-  provider/model. They neither rewrite the profile nor invoke a model.
+  provider/model. A pending choice survives a same-model policy edit
+  but does not follow a switch to another model. These controls neither
+  rewrite the profile nor invoke a model.
 - To set a profile default, add `compaction = { method = "recent", keep_recent = 8 }`
   under `[profiles.NAME]`. Recent keeps whole completed Turns **in the request**;
   off uses the full active history. Neither erases Turns nor undoes a saved

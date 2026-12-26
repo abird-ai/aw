@@ -1093,7 +1093,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             if let Some(a) = &mut host.agent {
                 a.set_model(&model)?;
             }
-            host.settings.profile.model = Some(model);
+            host.record_model_selection(model);
         }
         Command::Think(effort) => {
             host.set_reasoning_effort(effort)?;

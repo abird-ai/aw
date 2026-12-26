@@ -9389,7 +9389,7 @@ impl aw::headless::Driver for Host {
             .as_mut()
             .ok_or(Error::Denied("no configured Agent"))?
             .set_model(model)?;
-        self.settings.profile.model = Some(model.into());
+        self.record_model_selection(model.into());
         Ok(())
     }
     fn set_effort(&mut self, effort: &str) -> Result<()> {
@@ -9904,7 +9904,7 @@ fn interactive(
                     if let Some(a) = &mut host.agent {
                         a.set_model(model)?;
                     }
-                    host.settings.profile.model = Some(model.into());
+                    host.record_model_selection(model.into());
                     Ok(())
                 });
                 if let Err(e) = res {

@@ -466,6 +466,29 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual(self.output.count(ENTER), 1)
         self.assertEqual(self.output.count(LEAVE), 1)
 
+    def test_compaction_override_stays_with_the_selected_model(self):
+        prompt = "› ".encode()
+
+        def command(line, expected):
+            start = len(self.output)
+            self.expect(prompt, line + b"\r")
+            reply = self.output[start:]
+            self.assertNotIn(b"aw: ", reply)
+            self.assertIn(expected, reply)
+
+        self.launch("--tui-mode", "compat")
+        self.expect(prompt)
+        command(b"/compaction recent", b"compaction: recent (Session override")
+        command(b'/model-policy {"max_tokens":1024}', b'"effective":')
+        command(b"/model fixture", b"fixture ")
+        command(b"/compaction", b"compaction: recent (Session override")
+        # Switch before the rebuilt Agent consumes its pending method.
+        command(b"/model-policy default", b'"model":"fixture"')
+        command(b"/model sibling", b"sibling ")
+        command(b"/compaction", b"compaction: off (inherited")
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+
     def test_compat_interrupt_while_waiting_for_input(self):
         self.launch("--tui-mode", "compat")
         self.expect("› ".encode())

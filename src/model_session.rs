@@ -52,6 +52,19 @@ impl Host {
         self.install_runtime_profile(profile.with_session_policy(Some(policy))?)
     }
 
+    #[cfg(feature = "durable")]
+    pub(super) fn record_model_selection(&mut self, model: String) {
+        let previous = self.settings.profile.model.replace(model);
+        self.clear_stale_compaction(previous.as_deref());
+    }
+
+    fn clear_stale_compaction(&mut self, previous: Option<&str>) {
+        // A startup override may precede the first model selection.
+        if previous.is_some() && previous != self.settings.profile.model.as_deref() {
+            self.initial_compaction = None;
+        }
+    }
+
     pub(super) fn install_runtime_profile(&mut self, next: Profile) -> Result<()> {
         #[cfg(feature = "durable")]
         if self.actor_owner.is_some() || self.account_selector.is_some() {
@@ -82,6 +95,8 @@ impl Host {
         }
         if method.is_some() {
             self.initial_compaction = method;
+        } else {
+            self.clear_stale_compaction(previous.model.as_deref());
         }
         Ok(())
     }

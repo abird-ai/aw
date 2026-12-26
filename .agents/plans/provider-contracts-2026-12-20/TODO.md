@@ -848,6 +848,15 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Live and remote compaction
 
+- [x] In both full and minimal memory-only CLIs, `/model-policy`
+  rebuilt the Agent and left a pending `recent` override that a
+  model switch then applied to an unrelated model.
+  Both PTYs keep it on the same model and show inherited `off` after
+  a switch. Clear the pending name only on a successful model change.
+  No transfer of private windows.
+  Both CLI builds, stateless check, compaction HTTP 7/7, fmt, strict
+  CLI Clippy, codecs, cold recovery, Chrome and full PTY 16/16 passed.
+
 - [x] On `19fbf12b`, loopback replayed the prior encrypted item after
   a branch change. A model excluding tools also received both a call
   and result from standalone output. Now a scope change stops the POST,

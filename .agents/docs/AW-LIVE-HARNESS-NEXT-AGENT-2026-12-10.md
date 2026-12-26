@@ -99,8 +99,10 @@ values and resets, not destination claims, keys or the old profile's
 exact model rules. Separate bound policy and Session layers still apply.
 Model policies flow from organization, user and connection to workspace,
 project and Session. /models and /model-policy share the local HTTP contract.
-Profile defaults and /compaction select live methods. Native menus can
-include Compactors and Responses methods; standalone needs an owner journal.
+Profile defaults and /compaction select live methods. After /model-policy
+rebuilds the Agent, keep pending choices only on the same model.
+Native menus can include Compactors and Responses methods; standalone
+needs an owner journal.
 Keep private windows with the live executor. Recheck live journal scope
 before replay and HTTP dispatch. A paid window incompatible with the
 model's tool settings stays pending, never pruned or resent.

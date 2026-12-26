@@ -15,7 +15,7 @@
   [Device admission](../plans/provider-contracts-2026-12-20/TODO.md#device-admission)
   and [private window checks](../plans/provider-contracts-2026-12-20/TODO.md#live-and-remote-compaction)
   passed. Inference 59/59, provider media 142/142, CLI HTTP 38/38,
-  five-codec CLI, Chrome, recovery, native PTY 15/15, formatting, scoped
+  five-codec CLI, Chrome, recovery, native PTY 16/16, formatting, scoped
   strict Clippy and builds passed. Two existing minimal warnings. No live
   provider, invoice or owner UX acceptance.
   Chrome's open command output check was intermittent after steer/queue;
@@ -64,6 +64,8 @@
 - **[Private Responses windows](SDK.md#compact-a-live-responses-session).**
   A journal branch change stops replay. A model tool exclusion blocks
   application of retained calls or results, not settlement or custody.
+  A Session compaction choice pending after a policy rebuild stays with
+  that model. Switching models discards the pending choice.
 - **[Device consent](DEVICE-INFERENCE.md#3-finite-local-consent).** The
   resolved model must keep a cap within the grant. Worker startup checks
   the same grant before opening receipts. An explicit model tool refusal
