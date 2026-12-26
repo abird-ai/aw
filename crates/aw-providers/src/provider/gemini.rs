@@ -754,28 +754,38 @@ mod tests {
         let mut output = Message::text(6, Role::Tool, "ok");
         output.name = Some("read".into());
         output.tool_call_id = Some("function-call-id".into());
-        let rebuilt = body(
-            &p,
-            &[assistant.clone(), output],
-            "gemini-3.8-flash",
-            &[read_tool()],
-        )
-        .unwrap();
+        let replay = |profile: &Profile, model: &str, message| {
+            body(profile, &[message, output.clone()], model, &[read_tool()])
+        };
+        let rebuilt = replay(&p, "gemini-3.8-flash", assistant.clone()).unwrap();
         let parts = rebuilt["contents"][0]["parts"].as_array().unwrap();
         assert_eq!(parts[0]["text"], "Checking ");
         assert_eq!(parts[1]["thoughtSignature"], "private-thought");
         assert_eq!(parts[2]["thoughtSignature"], "signed-call");
         assert_eq!(parts[2]["functionCall"]["id"], "function-call-id");
-        let mut forged = assistant.clone();
-        forged.content = "tampered".into();
-        assert!(body(&p, &[forged], "gemini-3.8-flash", &[]).is_err());
-        let mut forged = assistant.clone();
-        forged.tool_calls[0].arguments = json!({"path":"other"});
-        assert!(body(&p, &[forged], "gemini-3.8-flash", &[]).is_err());
-        assert!(body(&p, &[assistant.clone()], "gemini-2.5-flash", &[]).is_err());
+        // Keep the tool result: an unfinished batch would fail on its own.
+        let mut changed_text = assistant.clone();
+        changed_text.content = "tampered".into();
+        let mut changed_args = assistant.clone();
+        changed_args.tool_calls[0].arguments = json!({"path":"other"});
+        for changed in [changed_text, changed_args] {
+            assert!(matches!(
+                replay(&p, "gemini-3.8-flash", changed),
+                Err(Error::Protocol(_))
+            ));
+        }
         let mut other = p.clone();
         other.base_url = "https://another.googleapis.com/v1beta".into();
-        assert!(body(&other, &[assistant], "gemini-3.8-flash", &[]).is_err());
+        for (profile, model) in [
+            (&p, "gemini-2.5-flash"),
+            (&p, "models/gemini-3.8-flash"),
+            (&other, "gemini-3.8-flash"),
+        ] {
+            assert!(matches!(
+                replay(profile, model, assistant.clone()),
+                Err(Error::Denied(_))
+            ));
+        }
     }
     #[test]
     fn parallel_calls_keep_first_only_signature_and_sequential_steps_keep_both() {

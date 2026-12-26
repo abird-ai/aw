@@ -1247,6 +1247,19 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### One live Turn
 
+- [x] Gemini signed tool follow-ups: the bare and `models/` forms
+  of `gemini-3.8-flash` had the same endpoint and validated contract.
+  A temporary WebM probe granted both IDs on one registration. In
+  both directions a switch failed before POST; the original ID
+  replayed the exact video, signature and result. No signature in
+  serialized history. Three provider and three HTTP checks passed.
+  Kept the native replay comparison with a matching tool result so an
+  incomplete batch cannot mask a model, destination or payload mismatch.
+  `cargo test -p aw-providers --features prompt-media --lib` 166/166;
+  `aw-cli --test http_providers` standalone media 53/53 and full
+  60/60. Fmt, strict provider Clippy and full CLI build passed. Two
+  existing standalone warnings. No production change.
+
 - [x] At `7b9a32ee`, revoking the grant inside `supports_tools` still
   allowed a subsequent metadata read before selection failed. Check the
   same grant between callbacks, not just around the pair. No registry

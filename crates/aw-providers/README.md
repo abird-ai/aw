@@ -608,7 +608,9 @@ releases it; no carryover to another method or Session.
   dialect, controls, available Turn identity, public prefix and tool calls.
   Messages and Gemini use this binding for generation overrides or input
   parts. A follow-up must keep the original attachments in order, not
-  just the same MIME labels. No transcript or diagnostic export.
+  just the same MIME labels. Gemini signatures stay with the exact
+  model ID even when the bare and `models/` forms use the same URL.
+  No transcript or diagnostic export.
 - A genuinely different backend can implement the SDK's
   [Provider trait](../../.agents/docs/SDK.md#identity-aware-provider-invocation)
   without the HTTP crate. See [CLI](../../.agents/docs/CLI.md#choose-a-provider)

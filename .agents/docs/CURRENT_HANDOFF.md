@@ -143,6 +143,8 @@
   callback, before reservation. No ledger or wire changes.
 - **Media follow-ups.** Messages and Gemini bind private tool context to
   attachment content and order, even without generation overrides.
+  Gemini signatures cannot cross the bare and `models/` IDs, even
+  when both are granted and resolve to the same URL.
   Two PNGs separated by text stay on the original message on both
   requests. Swapping them blocks replay before dispatch. Chat and
   Responses also distinguish identical user text across Turns:
