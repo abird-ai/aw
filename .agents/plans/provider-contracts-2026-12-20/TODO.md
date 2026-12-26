@@ -164,6 +164,28 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   loopback Chrome coding, approval, lost reply and reopen passed.
   Retained daily executable untouched.
 
+### Stream completion
+
+- [x] On `c750e169`, Ollama released Echo and made a second POST in
+  two cases: a contradictory second terminal record and a lone
+  `done_reason:false`. Chat and Ollama mapped that value to `stop`.
+  Now it gives `other`; omission and null retain ordinary compatibility.
+  A native tool round waits for HTTP body completion. An extra record
+  with or without a final newline leaves one unconfirmed attempt,
+  the first visible text and count, no tool record and no follow-up.
+  Whitespace after the sole stop still allows Echo and its follow-up.
+- [x] Isolated loopback CLI: `aw --state-memory-only --output-print
+  --output-format jsonl --provider-profile ollama`. Seven cases,
+  one POST each. A complete Content-Length body on an open connection,
+  omitted reason and null succeeded. False gave `incomplete`. An extra
+  terminal record, junk and a missing HTTP chunk terminator all gave
+  `failed` with partial text instead of `completed`.
+  Provider media 154/154, HTTP full 47/47 and stateless 39/39, core
+  `tool_loop` 16/16, `provider_retry` 6/6, fmt, strict scoped Clippy,
+  feature checks, full CLI, five codecs, attachment and structured
+  recovery, both Chrome workflows and PTY 16/16 passed. Two existing
+  minimal warnings.
+
 ### Native Ollama images
 
 - [x] Isolated `cargo test -p aw-providers --features prompt-media --lib`

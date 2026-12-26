@@ -2574,6 +2574,74 @@ async fn ollama_snapshot_checks_the_wire_switch_not_the_effort_preference() -> a
 }
 
 #[tokio::test]
+async fn ollama_requires_consistent_completion_before_releasing_calls() -> aw::Result<()> {
+    use aw::metering::{Meter, Outcome as Dispatch};
+    use aw_agent_core::{Agent, AgentOptions, PrincipalId, ToolEffect, ToolPolicy};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let call = |reason: Value| {
+        json!({"message":{"content":"ok","tool_calls":[{"function":{
+        "name":"echo","arguments":{}}}]},"done":true,"done_reason":reason,"eval_count":2})
+    };
+    let conflict =
+        json!({"message":{"content":"extra"},"done":true,"done_reason":"length","eval_count":9});
+    let followup = json!({"message":{"content":"after"},"done":true,"done_reason":"stop"});
+    let reply = |body: String| (200, "application/x-ndjson", body.into_bytes());
+
+    for (reason, tail, accept) in [
+        (json!("stop"), " \r\n\t".into(), true),
+        (json!(false), String::new(), false),
+        (json!("stop"), conflict.to_string(), false),
+        (json!("stop"), format!("{conflict}\n"), false),
+    ] {
+        let (base, requests) = script(vec![
+            reply(format!("{}\r\n{tail}", call(reason))),
+            reply(followup.to_string()),
+        ])
+        .await;
+        let profile = config::Profile::for_endpoint(config::ProviderKind::Ollama, base);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let http = HttpProvider::new(profile, Duration::from_secs(3))?
+            .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
+        let mut policy = ToolPolicy::default();
+        policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
+        let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture"))
+            .tool_policy(policy)
+            .tool(compaction::Echo)
+            .build()?;
+        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        let (_, body) = requests.into_iter().next().unwrap().await.unwrap();
+        assert_eq!(body["tools"][0]["function"]["name"], "echo");
+        let report = rx.try_recv().unwrap();
+        assert_eq!(report.observation.usage.totals.output_tokens, Some(2));
+        let observed = (
+            turn.outcome,
+            turn.tool_records.len(),
+            turn.invocations.len(),
+            report.outcome,
+        );
+        if accept {
+            assert_eq!(
+                observed,
+                (Outcome::Completed, 1, 2, Dispatch::Terminal),
+                "{:?}",
+                turn.error
+            );
+        } else {
+            assert_eq!(
+                observed,
+                (Outcome::Failed, 0, 1, Dispatch::Unconfirmed),
+                "{tail:?}"
+            );
+            assert_eq!(turn.answer, "ok");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn ollama_stream_and_usage() {
     let body="{\"message\":{\"content\":\"hello\"},\"done\":false}\n{\"message\":{\"content\":\" world\"},\"done\":true,\"done_reason\":\"stop\",\"eval_count\":2}";
     let (base, request) = fixture(200, "application/x-ndjson", body.as_bytes().to_vec()).await;

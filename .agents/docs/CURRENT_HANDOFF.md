@@ -92,6 +92,10 @@
   policy resolution and refuses required tuning before refresh.
   An explicit output ceiling can make a saved personal Messages or
   OpenRouter budget inactive. A lower output default is not a ceiling.
+- **Stream completion.** Native Ollama waits for the complete HTTP body
+  after `done:true`. Extra records or body loss block tool execution.
+  Chat and Ollama distinguish omitted or null reasons from malformed
+  values. Only the former can allow an implicit stop.
 - **Responses tool calls.** Reject an index shared with a non-function
   output item before releasing calls, with or without a private window.
   Structured refusals and incomplete replies still discard proposals.

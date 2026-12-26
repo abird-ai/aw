@@ -130,6 +130,9 @@ rebuilds the Agent, keep the pending name only on the same Session,
 branch, provider and model. Recheck the new menu and authority.
 Native menus can include Compactors and Responses methods; standalone
 needs an owner journal.
+Wait for the native Ollama HTTP body to finish before releasing tools.
+Reject records after done:true. A malformed non-null finish reason is
+not an implicit stop on Chat or Ollama. Preserve SSE marker handling.
 Check Responses function indices against streamed non-function items,
 text, refusals and content parts before releasing calls. Ordinary
 streams can omit the final output list and text indices.

@@ -516,6 +516,12 @@ releases it; no carryover to another method or Session.
   function in the final output does not resolve a conflict. To confirm
   calls, track up to `MAX_MESSAGES` distinct non-function indices.
   Indices may be sparse; unindexed text does not claim a slot.
+- Native Ollama requires one `done:true` record and a complete HTTP
+  body before releasing tool calls. Blank lines and a missing final
+  newline are fine. Later records, transport loss or an idle timeout
+  leave the attempt unconfirmed. HTTP keep-alive does not need to end.
+  Chat and Ollama treat a malformed non-null finish reason as `other`,
+  never as an implicit stop. SSE completion markers are unchanged.
 - [Live continuations](src/provider/continuation.rs) for Ollama,
   Responses and reasoning Chat APIs stay bound to the destination, model,
   dialect, controls, available Turn identity, public prefix and tool calls.

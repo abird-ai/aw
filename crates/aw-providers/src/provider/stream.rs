@@ -110,7 +110,8 @@ impl Decoder {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if matches!(self, Self::Ollama(_)) {
+        let ndjson = matches!(self, Self::Ollama(_));
+        if ndjson {
             if !matches!(
                 content_type.as_str(),
                 "application/x-ndjson" | "application/json" | "application/jsonl"
@@ -134,15 +135,14 @@ impl Decoder {
                 return Err(Error::Limit("provider stream exceeds 32 MiB"));
             }
             for line in lines.push(&chunk)? {
-                if emit(
-                    self.line(
-                        &mut sse,
-                        &line,
-                        observation.as_deref_mut(),
-                        capture.as_deref_mut(),
-                    )?,
-                    sink,
-                )? {
+                let item = self.line(
+                    &mut sse,
+                    &line,
+                    observation.as_deref_mut(),
+                    capture.as_deref_mut(),
+                )?;
+                // An Ollama done record must be the last record in the HTTP body.
+                if emit(item, sink)? && !ndjson {
                     return self.finish();
                 }
             }
@@ -151,10 +151,9 @@ impl Decoder {
         match self {
             Self::Ollama(mut d) => {
                 if let Some(line) = trailing {
-                    if emit(d.line_observed(&line, observation)?, sink)? {
-                        return d.finish();
-                    }
+                    emit(d.line_observed(&line, observation)?, sink)?;
                 }
+                return d.finish();
             }
             // Gemini has no [DONE]. Require finishReason and successful EOF.
             Self::Gemini(d) if trailing.is_none() => return d.finish(),

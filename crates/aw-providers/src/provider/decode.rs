@@ -49,6 +49,15 @@ fn update_totals(totals: &mut Usage, input: &Value, output: &Value) {
     totals.output_tokens = output.as_u64().or(totals.output_tokens);
 }
 
+// Only missing or null reasons can use an adapter's implicit stop.
+fn reported_reason(value: &Value) -> Option<&str> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        _ => Some("other"),
+    }
+}
+
 fn reason(s: &str) -> &'static str {
     match s {
         "stop" => "stop",
@@ -236,7 +245,7 @@ impl OpenAiDecoder {
                 }
             }
         }
-        if let Some(r) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(r) = reported_reason(&choice["finish_reason"]) {
             if r == "tool_calls" && !self.allow_tools {
                 return Err(Error::Protocol("tools not enabled"));
             }
@@ -718,11 +727,11 @@ impl OllamaDecoder {
         line: &str,
         observation: Option<&mut crate::metering::Observation>,
     ) -> Result<Decoded> {
-        if self.ended {
-            return Err(Error::Protocol("data after Ollama completion"));
-        }
         if line.trim().is_empty() {
             return Ok(Decoded::default());
+        }
+        if self.ended {
+            return Err(Error::Protocol("data after Ollama completion"));
         }
         let o: Value =
             serde_json::from_str(line).map_err(|_| Error::Protocol("invalid Ollama JSON"))?;
@@ -787,7 +796,7 @@ impl OllamaDecoder {
         }
         if done {
             self.ended = true;
-            self.meta.finish_reason = match o.get("done_reason").and_then(Value::as_str) {
+            self.meta.finish_reason = match reported_reason(&o["done_reason"]) {
                 Some("content_filter" | "refusal") if self.structured_answer => "refusal",
                 Some(r) => reason(r),
                 None if self.structured_answer => "other",
@@ -1114,11 +1123,29 @@ mod tests {
     }
     #[test]
     fn unknown_finish_reason_is_bounded_and_incomplete() {
-        let mut d = OllamaDecoder::default();
-        d.line(r#"{"message":{"content":"x"},"done":true,"done_reason":"unknown-server-value"}"#)
+        use serde_json::json;
+        for (reason, expected) in [
+            (json!("unknown-server-value"), "other"),
+            (json!(false), "other"),
+            (Value::Null, "stop"),
+        ] {
+            let mut ollama = OllamaDecoder::default();
+            ollama
+                .line(
+                    &json!({"message":{"content":"x"},"done":true,"done_reason":reason})
+                        .to_string(),
+                )
+                .unwrap();
+            let mut chat = OpenAiDecoder::default();
+            chat.event(
+                &json!({"choices":[{"delta":{"content":"x"},"finish_reason":reason}]}).to_string(),
+            )
             .unwrap();
-        assert_eq!(d.meta.finish_reason, "other");
-        assert!(!d.meta.complete());
+            chat.event("[DONE]").unwrap();
+            let finishes = [ollama.finish().unwrap(), chat.finish().unwrap()]
+                .map(|reply| reply.meta.finish_reason);
+            assert_eq!(finishes, [expected, expected], "{reason}");
+        }
     }
     #[test]
     fn non_text_rejected() {
