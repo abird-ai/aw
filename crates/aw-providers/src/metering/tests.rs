@@ -388,6 +388,23 @@ fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
     obs.check_totals();
     assert!(!obs.invalid_usage && !obs.additional_work);
 
+    // Even without a candidate count, TEXT must fit the same frame's total.
+    for (total, invalid) in [(2, false), (1, true)] {
+        let mut split = Observation::default();
+        split.gemini(
+            &json!({"usageMetadata":{"totalTokenCount":total,
+                "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":2}]}}),
+            &Usage::default(),
+        );
+        split.gemini(
+            &json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2,
+                "totalTokenCount":9}}),
+            &totals,
+        );
+        split.check_totals();
+        assert_eq!(split.invalid_usage, invalid, "initial total: {total}");
+    }
+
     // A same-frame overrun isn't a split update, even if replaced later.
     obs.gemini(
         &json!({"usageMetadata":{"candidatesTokenCount":2,
@@ -401,6 +418,40 @@ fn gemini_split_updates_can_converge_without_counting_tool_work_as_output() {
     );
     obs.check_totals();
     assert!(obs.invalid_usage);
+}
+
+#[test]
+fn gemini_unpriced_modalities_still_bound_partial_usage() {
+    use aw_agent_core::completion::Usage;
+    use serde_json::json;
+
+    let totals = Usage {
+        input_tokens: Some(7),
+        output_tokens: Some(2),
+    };
+    let invalid = |details, total| {
+        let mut obs = Observation::default();
+        obs.gemini(&json!({"usageMetadata":details}), &Usage::default());
+        obs.gemini(
+            &json!({"usageMetadata":{
+                "promptTokenCount":7,"candidatesTokenCount":2,"totalTokenCount":total
+            }}),
+            &totals,
+        );
+        obs.check_totals();
+        assert!(obs.additional_work);
+        obs.invalid_usage
+    };
+    let prompt = json!({"totalTokenCount":5, "candidatesTokenCount":2,
+        "promptTokensDetails":[{"modality":"DOCUMENT","tokenCount":4}]});
+    let cached = json!({"promptTokenCount":3,
+        "cacheTokensDetails":[{"modality":"IMAGE","tokenCount":4}]});
+    let candidates = json!({"candidatesTokensDetails":[{"modality":"IMAGE","tokenCount":3}]});
+    let tools = json!({"toolUsePromptTokensDetails":[{"modality":"OTHER","tokenCount":3}]});
+    assert!(invalid(prompt, 9));
+    assert!(invalid(cached, 9));
+    assert!(invalid(candidates, 9));
+    assert!(!invalid(tools, 12));
 }
 
 #[test]
@@ -433,6 +484,38 @@ fn split_usage_checks_the_latest_components_not_an_intermediate_sum() {
     );
     chat.check_totals();
     assert!(chat.invalid_usage);
+
+    // No reported prompt count. Reads and even a partial write must fit
+    // alongside the completion once all frames have arrived.
+    let mut split = Observation::default();
+    split.openai(
+        &json!({"usage":{"completion_tokens":2,"total_tokens":7}}),
+        "",
+        false,
+    );
+    split.openai(
+        &json!({"usage":{"prompt_tokens_details":{"cached_tokens":4,
+        "cache_write_tokens_details":{"ttl_5m_tokens":2}}}}),
+        "",
+        false,
+    );
+    assert!(!split.invalid_usage);
+    split.check_totals();
+    assert!(split.invalid_usage);
+    assert_eq!(split.usage.totals.input_tokens, None);
+
+    // A complete split must agree with the total even without a prompt counter.
+    for (hits, invalid) in [(2, true), (3, false)] {
+        let mut split = Observation::default();
+        split.openai(
+            &json!({"usage":{"completion_tokens":2, "total_tokens":7,
+            "prompt_cache_hit_tokens":hits, "prompt_cache_miss_tokens":2}}),
+            "",
+            false,
+        );
+        assert_eq!(split.invalid_usage, invalid);
+        assert_eq!(split.usage.totals.input_tokens, None);
+    }
 }
 
 #[test]
@@ -466,6 +549,34 @@ fn later_updates_cannot_erase_co_reported_subset_overruns() {
             "cache_write_tokens_details":{"ttl_5m_tokens":2}}}),
     );
     assert!(split_writes);
+
+    // Only one token remains for the omitted side, but its details require two.
+    let missing_output = revised(
+        json!({"input_tokens":2,"total_tokens":3,
+            "output_tokens_details":{"reasoning_tokens":2}}),
+        json!({"output_tokens":2,"total_tokens":4}),
+    );
+    let missing_input = revised(
+        json!({"output_tokens":2,"total_tokens":3,
+            "input_tokens_details":{"audio_tokens":1,"video_tokens":1}}),
+        json!({"input_tokens":2,"total_tokens":4}),
+    );
+    assert!(missing_input);
+    assert!(missing_output);
+
+    // Even an exact fit doesn't supply the missing counter.
+    let mut partial = Observation::default();
+    partial.openai(
+        &json!({"usage":{"input_tokens":2,"total_tokens":4,
+            "output_tokens_details":{"reasoning_tokens":2}}}),
+        "",
+        true,
+    );
+    partial.check_totals();
+    assert!(!partial.invalid_usage);
+    assert_eq!(partial.usage.reasoning, Some(2));
+    assert_eq!(partial.usage.totals.output_tokens, None);
+
     let mut messages = Observation::default();
     for usage in [
         json!({"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4}}),

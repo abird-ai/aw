@@ -382,10 +382,13 @@ user's settings elsewhere.
   can overlap; do not sum them as disjoint subsets.
 - Chat, Responses and Gemini check each frame for contradictions, then
   reconcile the latest counts when delivering the attempt, even after
-  stream loss. A Gemini `totalTokenCount` can precede the final candidate
-  or thought count. Tool prompt tokens can explain part of that total,
-  but remain `AdditionalWork`, not ordinary input or output. Never add a
-  reported total or cache misses to billable units.
+  stream loss. A total bounds the missing prompt or output count after
+  subtracting disjoint work, but never supplies it. A complete hit/miss
+  split must also agree with an exact remainder.
+  A Gemini `totalTokenCount` can precede the final candidate or thought
+  count. Even unpriced modalities must fit. Tool prompt tokens can
+  explain part of that total but remain `AdditionalWork`, not ordinary
+  input or output. Neither totals nor cache misses are extra billable units.
 - Gemini tool prompt details can prove extra work without a scalar count.
   OpenRouter compares executed calls with reported web searches at
   delivery. Excess executions, deferred tools and separate server-tool

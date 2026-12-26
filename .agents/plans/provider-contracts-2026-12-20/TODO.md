@@ -543,6 +543,16 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Metering and rate coverage
 
+- [x] Chat and Responses accepted subset counts that could not fit
+  beside the other parent within the reported total. Gemini accepted
+  two candidate text tokens in a frame totaling one, then lost the
+  contradiction on correction. Check the frame and the final counters,
+  not intermediate merges. Even unpriced modalities constrain Gemini
+  totals; partial tool details need not exhaust the remainder.
+  Exact fits still leave omitted counts unknown. Provider media 143/143,
+  HTTP 38/38, fmt, scoped strict Clippy, feature cuts, full CLI,
+  five codecs, attachments and structured recovery passed.
+
 - [x] At `be381d19`, an OpenRouter prompt band pricing cached audio
   but not generic reads returned 18 µUSD for an unknown split. Now
   only the 6 µUSD request/output subtotal remains. Verified the

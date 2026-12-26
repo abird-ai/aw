@@ -56,21 +56,30 @@ pub struct Observation {
     #[serde(skip)]
     pub(super) executed_tools: Option<u64>,
     #[serde(skip)]
-    pub(super) gemini: Option<GeminiChecks>,
+    pub(super) gemini: Option<Box<GeminiChecks>>,
 }
 
-// Only the counters not already retained in Breakdown. Text details are
-// partial, not a substitute for the ordinary remainder used for pricing.
+// Numeric lower bounds only. A partial list replaces the modalities it
+// reports, not its siblings. Never retain provider-supplied labels.
+#[derive(Clone, Debug, Default)]
+struct Modalities {
+    text: Option<u64>,
+    audio: Option<u64>,
+    video: Option<u64>,
+    image: Option<u64>,
+    document: Option<u64>,
+    other: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct GeminiChecks {
-    prompt_text: Option<u64>,
-    candidate_text: Option<u64>,
+    prompt: Modalities,
+    cache: Modalities,
+    candidates: Modalities,
+    tools: Modalities,
+    candidate_tokens: Option<u64>,
     tool_tokens: Option<u64>,
-    // Lower bounds only. No provider-supplied labels or tool payloads.
-    tool_details: [u64; TOOL_MODALITIES.len()],
 }
-
-const TOOL_MODALITIES: [&str; 5] = ["TEXT", "AUDIO", "VIDEO", "IMAGE", "DOCUMENT"];
 
 fn label(field: &mut Option<String>, value: &Value, conflict: &mut bool) {
     if value.is_null() {
@@ -107,74 +116,183 @@ fn invalid_counts(usage: &Value, input: &str, output: &str) -> bool {
             .any(|n| !n.is_null() && !n.is_u64())
 }
 
-fn invalid_parts(total: Option<u64>, parts: &[Option<u64>], complete: bool) -> bool {
-    let remaining = parts
+fn remainder(total: Option<u64>, parts: &[Option<u64>]) -> Option<u64> {
+    parts
         .iter()
         .flatten()
         .copied()
-        .try_fold(total.unwrap_or(u64::MAX), u64::checked_sub);
+        .try_fold(total.unwrap_or(u64::MAX), u64::checked_sub)
+}
+
+fn invalid_parts(total: Option<u64>, parts: &[Option<u64>], complete: bool) -> bool {
+    let remaining = remainder(total, parts);
     remaining.is_none() || (complete && total.is_some() && remaining != Some(0))
 }
 
-fn invalid_sum(total: Option<u64>, a: Option<u64>, b: Option<u64>) -> bool {
-    invalid_parts(total, &[a, b], a.is_some() && b.is_some())
+// A missing parent can still be bounded by the total minus disjoint
+// work. The remainder is never a reported or billable quantity.
+fn prompt_bound(
+    total: Option<u64>,
+    input: Option<u64>,
+    non_prompt: &[Option<u64>],
+    complete: bool,
+) -> Option<u64> {
+    let room = remainder(total, non_prompt)?;
+    match input {
+        Some(n) if n > room || (complete && total.is_some() && n != room) => None,
+        _ => Some(input.unwrap_or(room)),
+    }
+}
+
+impl Modalities {
+    // Return this frame while updating the latest counts for publication.
+    fn observe(&mut self, details: &Value, invalid: &mut bool) -> Self {
+        let mut frame = Self::default();
+        let Some(list) = details.as_array() else {
+            *invalid |= !details.is_null();
+            return frame;
+        };
+        let mut unknown = std::collections::BTreeSet::new();
+        for detail in list {
+            let (Some(kind), Some(n)) =
+                (detail["modality"].as_str(), detail["tokenCount"].as_u64())
+            else {
+                *invalid = true;
+                continue;
+            };
+            let (now, latest) = match kind {
+                "TEXT" => (&mut frame.text, &mut self.text),
+                "AUDIO" => (&mut frame.audio, &mut self.audio),
+                "VIDEO" => (&mut frame.video, &mut self.video),
+                "IMAGE" => (&mut frame.image, &mut self.image),
+                "DOCUMENT" => (&mut frame.document, &mut self.document),
+                _ => {
+                    *invalid |= !unknown.insert(kind);
+                    frame.other = frame.other.unwrap_or(0).checked_add(n);
+                    *invalid |= frame.other.is_none();
+                    self.other = frame.other;
+                    continue;
+                }
+            };
+            *invalid |= now.replace(n).is_some();
+            *latest = Some(n);
+        }
+        frame
+    }
+
+    fn known(&self) -> [Option<u64>; 5] {
+        [self.text, self.audio, self.video, self.image, self.document]
+    }
+
+    fn minimum(&self) -> Option<u64> {
+        self.known()
+            .into_iter()
+            .flatten()
+            .try_fold(self.other.unwrap_or(0), u64::checked_add)
+    }
+
+    fn invalid_prompt(&self, input: u64, reads: Option<u64>, cache: &Self) -> bool {
+        // Cached details share prompt tokens. Count only established
+        // uncached portions alongside the inclusive read count.
+        let Some(hits) = cache.minimum() else {
+            return true;
+        };
+        let mut prompt = input;
+        let mut uncached = 0u64;
+        for (sent, cached) in self.known().into_iter().zip(cache.known()) {
+            let Some(room) = prompt.checked_sub(sent.or(cached).unwrap_or(0)) else {
+                return true;
+            };
+            prompt = room;
+            if let Some((sent, cached)) = sent.zip(cached) {
+                let Some(n) = sent.checked_sub(cached) else {
+                    return true;
+                };
+                uncached += n;
+            }
+        }
+        // Unknown labels cannot be paired across lists.
+        self.other.max(cache.other).unwrap_or(0) > prompt
+            || hits > reads.unwrap_or(input)
+            || reads.unwrap_or(hits) > input - uncached
+    }
 }
 
 impl Breakdown {
-    fn invalid_prompt(&self, text: Option<u64>) -> bool {
+    pub(super) fn invalid_details(&self, total: Option<u64>) -> bool {
+        let details = [self.reasoning, self.audio_output];
+        let output = self.totals.output_tokens;
         let input = self.totals.input_tokens;
-        // A cached count is a lower bound if its prompt modality is absent.
-        // Only the known uncached portion is disjoint from the read total.
-        let uncached = |total: Option<u64>, cached| {
-            total.zip(cached).and_then(|(n, hits)| n.checked_sub(hits))
+        let parts = if output.is_some() {
+            [output, None]
+        } else {
+            details
         };
-        invalid_parts(
-            input,
-            &[
-                text.or(self.cached_text),
-                self.audio_input.or(self.cached_audio),
-                self.video_input,
-                self.image_tokens,
-            ],
-            false,
-        ) || invalid_parts(
-            self.cache_read.or(input),
-            &[self.cached_text, self.cached_audio],
-            false,
-        ) || invalid_parts(text, &[self.cached_text], false)
-            || invalid_parts(self.audio_input, &[self.cached_audio], false)
-            || invalid_parts(
-                input,
-                &[
-                    self.cache_read,
-                    uncached(text, self.cached_text),
-                    uncached(self.audio_input, self.cached_audio),
-                ],
-                false,
-            )
-    }
-
-    pub(super) fn invalid_details(&self, prompt_text: Option<u64>) -> bool {
-        let input = self.totals.input_tokens;
+        let Some(bound) = prompt_bound(total, input, &parts, output.is_some()) else {
+            return true;
+        };
+        let prompt = Modalities {
+            audio: self.audio_input,
+            video: self.video_input,
+            image: self.image_tokens,
+            ..Default::default()
+        };
+        let cache = Modalities {
+            text: self.cached_text,
+            audio: self.cached_audio,
+            ..Default::default()
+        };
         // Reads and writes are disjoint even before the write total arrives.
-        let write_bound = self.cache_write.unwrap_or_else(|| {
-            input
-                .unwrap_or(u64::MAX)
-                .saturating_sub(self.cache_read.unwrap_or(0))
-        });
-        self.invalid_prompt(prompt_text)
-            || invalid_parts(
-                self.totals.output_tokens,
-                &[self.reasoning, self.audio_output],
-                false,
-            )
-            || invalid_parts(input, &[self.cache_read, self.cache_write], false)
+        let write_bound = self
+            .cache_write
+            .unwrap_or_else(|| bound.saturating_sub(self.cache_read.unwrap_or(0)));
+        let exact = input.is_some() || (total.is_some() && output.is_some());
+        invalid_parts(output, &details, false)
+            || prompt.invalid_prompt(bound, self.cache_read, &cache)
+            || invalid_parts(Some(bound), &[self.cache_read, self.cache_write], false)
             || invalid_parts(
                 Some(write_bound),
                 &[self.write_5m, self.write_30m, self.write_1h, self.write_12h],
                 false,
             )
-            || invalid_sum(input, self.cache_read, self.cache_misses)
+            || invalid_parts(
+                Some(bound),
+                &[self.cache_read, self.cache_misses],
+                exact && self.cache_read.is_some() && self.cache_misses.is_some(),
+            )
+    }
+}
+
+impl GeminiChecks {
+    fn invalid(
+        &self,
+        total: Option<u64>,
+        input: Option<u64>,
+        reads: Option<u64>,
+        thoughts: Option<u64>,
+        at_delivery: bool,
+    ) -> bool {
+        let (Some(candidates), Some(tools)) = (self.candidates.minimum(), self.tools.minimum())
+        else {
+            return true;
+        };
+        if self.candidate_tokens.is_some_and(|n| n < candidates)
+            || self.tool_tokens.is_some_and(|n| n < tools)
+        {
+            return true;
+        }
+        // A later frame may supply thoughts or tool work. Positive tool
+        // detail without its parent remains only a lower bound at delivery.
+        let complete = self.candidate_tokens.is_some()
+            && (at_delivery || thoughts.is_some())
+            && (self.tool_tokens.is_some() || (at_delivery && tools == 0));
+        let parts = [
+            Some(self.candidate_tokens.unwrap_or(candidates)),
+            thoughts,
+            Some(self.tool_tokens.unwrap_or(tools)),
+        ];
+        prompt_bound(total, input, &parts, complete)
+            .is_none_or(|bound| self.prompt.invalid_prompt(bound, reads, &self.cache))
     }
 }
 
@@ -200,35 +318,22 @@ impl Observation {
     // Compare cumulative components at publication, not midway through a split update.
     pub(super) fn check_totals(&mut self) {
         let b = &self.usage;
-        let input = b.totals.input_tokens;
-        let output = b.totals.output_tokens;
-        self.invalid_usage |= b.invalid_details(self.gemini.as_ref().and_then(|g| g.prompt_text));
         let Some(g) = &self.gemini else {
-            self.invalid_usage |= invalid_sum(self.reported_total, input, output);
+            self.invalid_usage |= b.invalid_details(self.reported_total);
             self.additional_work |= self
                 .executed_tools
                 .is_some_and(|n| n > b.web_searches.unwrap_or(0));
             return;
         };
 
-        // Tool details without a tool count, like thoughts without
-        // candidates, establish a lower bound rather than an exact sum.
-        let Some(minimum) = g.tool_details.into_iter().try_fold(0, u64::checked_add) else {
-            self.invalid_usage = true;
-            return;
-        };
-        self.additional_work |= minimum > 0 || g.tool_tokens.is_some_and(|n| n > 0);
-        let partial_tools = minimum > 0 && g.tool_tokens.is_none();
-        let tools = g.tool_tokens.or(partial_tools.then_some(minimum));
-        self.invalid_usage |= g.tool_tokens.is_some_and(|n| n < minimum);
-        self.invalid_usage |= invalid_parts(
+        self.additional_work |=
+            g.tools.minimum() != Some(0) || g.tool_tokens.is_some_and(|n| n > 0);
+        self.invalid_usage |= g.invalid(
             self.reported_total,
-            &[input, output.or(b.reasoning), tools],
-            input.is_some() && output.is_some() && !partial_tools,
-        ) || invalid_parts(
-            output,
-            &[g.candidate_text, b.audio_output, b.reasoning],
-            false,
+            b.totals.input_tokens,
+            b.cache_read,
+            b.reasoning,
+            true,
         );
     }
 
@@ -281,9 +386,7 @@ impl Observation {
             image_tokens: counter(&mut b.image_tokens, &i["image_tokens"], invalid),
             ..Default::default()
         };
-        *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b)
-            || invalid_sum(total, prompt, completion)
-            || frame.invalid_details(None);
+        *invalid |= cached.zip(hits).is_some_and(|(a, b)| a != b) || frame.invalid_details(total);
         let tools = &u["server_tool_use_details"];
         *invalid |= !tools.is_null() && !tools.is_object();
         counter(&mut b.web_searches, &tools["web_search_requests"], invalid);
@@ -357,75 +460,42 @@ impl Observation {
         }
         let g = self.gemini.get_or_insert_default();
         let invalid = &mut self.invalid_usage;
-        *invalid |= invalid_counts(u, "promptTokenCount", "candidatesTokenCount");
         let prompt = u["promptTokenCount"].as_u64();
-        let candidates = u["candidatesTokenCount"].as_u64();
+        *invalid |= !u.is_object() || (!u["promptTokenCount"].is_null() && prompt.is_none());
         let cached = counter(&mut b.cache_read, &u["cachedContentTokenCount"], invalid);
         let thoughts = counter(&mut b.reasoning, &u["thoughtsTokenCount"], invalid);
-        let tools = counter(&mut g.tool_tokens, &u["toolUsePromptTokenCount"], invalid);
         let total = counter(&mut self.reported_total, &u["totalTokenCount"], invalid);
-        // Compare only co-reported values here. A later frame may supply
-        // thoughts or tool work, but cannot excuse a same-frame overrun.
-        let parts = [prompt, candidates, thoughts, tools];
-        *invalid |= invalid_parts(total, &parts, parts.iter().all(Option::is_some));
-        let mut text = None;
-        let mut frame = Breakdown {
-            totals: Usage {
-                input_tokens: prompt,
-                ..Default::default()
-            },
-            cache_read: cached,
-            ..Default::default()
+        let frame = GeminiChecks {
+            candidate_tokens: counter(&mut g.candidate_tokens, &u["candidatesTokenCount"], invalid),
+            tool_tokens: counter(&mut g.tool_tokens, &u["toolUsePromptTokenCount"], invalid),
+            prompt: g.prompt.observe(&u["promptTokensDetails"], invalid),
+            cache: g.cache.observe(&u["cacheTokensDetails"], invalid),
+            candidates: g.candidates.observe(&u["candidatesTokensDetails"], invalid),
+            tools: g.tools.observe(&u["toolUsePromptTokensDetails"], invalid),
         };
-        for (key, limit) in [
-            ("promptTokensDetails", prompt),
-            ("cacheTokensDetails", cached),
-            ("candidatesTokensDetails", candidates),
-            ("toolUsePromptTokensDetails", tools),
-        ] {
-            let Some(list) = u[key].as_array() else {
-                self.invalid_usage |= !u[key].is_null();
-                continue;
-            };
-            // A partial breakdown need not exhaust its parent.
-            let mut remaining = limit.unwrap_or(u64::MAX);
-            let mut seen = std::collections::BTreeSet::new();
-            for detail in list {
-                let (Some(kind), Some(n)) =
-                    (detail["modality"].as_str(), detail["tokenCount"].as_u64())
-                else {
-                    self.invalid_usage = true;
-                    continue;
-                };
-                self.invalid_usage |= !seen.insert(kind) || n > remaining;
-                remaining = remaining.saturating_sub(n);
-                match (key, kind) {
-                    ("promptTokensDetails", "TEXT") => text = Some(n),
-                    ("promptTokensDetails", "AUDIO") => frame.audio_input = Some(n),
-                    ("promptTokensDetails", "VIDEO") => frame.video_input = Some(n),
-                    ("promptTokensDetails", "IMAGE") => frame.image_tokens = Some(n),
-                    ("cacheTokensDetails", "TEXT") => frame.cached_text = Some(n),
-                    ("cacheTokensDetails", "AUDIO") => frame.cached_audio = Some(n),
-                    ("candidatesTokensDetails", "TEXT") => g.candidate_text = Some(n),
-                    ("candidatesTokensDetails", "AUDIO") => b.audio_output = Some(n),
-                    ("toolUsePromptTokensDetails", _) => {
-                        if let Some(i) = TOOL_MODALITIES.iter().position(|&m| m == kind) {
-                            g.tool_details[i] = n;
-                        } else {
-                            self.additional_work |= n != 0;
-                        }
-                    }
-                    _ => self.additional_work |= n != 0,
-                }
-            }
-        }
-        self.invalid_usage |= frame.invalid_prompt(text);
-        g.prompt_text = text.or(g.prompt_text);
-        b.audio_input = frame.audio_input.or(b.audio_input);
-        b.video_input = frame.video_input.or(b.video_input);
-        b.image_tokens = frame.image_tokens.or(b.image_tokens);
-        b.cached_text = frame.cached_text.or(b.cached_text);
-        b.cached_audio = frame.cached_audio.or(b.cached_audio);
+        *invalid |= frame.invalid(total, prompt, cached, thoughts, false);
+        self.additional_work |= [
+            frame.prompt.document,
+            frame.prompt.other,
+            frame.cache.video,
+            frame.cache.image,
+            frame.cache.document,
+            frame.cache.other,
+            frame.candidates.video,
+            frame.candidates.image,
+            frame.candidates.document,
+            frame.candidates.other,
+            frame.tools.other,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| n != 0);
+        b.audio_input = g.prompt.audio;
+        b.video_input = g.prompt.video;
+        b.image_tokens = g.prompt.image;
+        b.cached_text = g.cache.text;
+        b.cached_audio = g.cache.audio;
+        b.audio_output = g.candidates.audio;
     }
 
     pub(crate) fn ollama(&mut self, root: &Value, totals: &Usage) {
