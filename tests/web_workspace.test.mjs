@@ -1136,6 +1136,10 @@ test('explicitly pinned breakout survives follower source replacement on its exa
     result: { context: 'launch-scope', path: 'src/lib.rs', text: 'still local', read_only: true } });
   assert.equal(await refresh, true);
   assert.equal(f.state.getDocument(id).data.text, 'still local');
+  const missing = f.state.refreshDocument(id);
+  pinnedCalls.at(-1).reject(Object.assign(new Error('missing'), { status: 404 }));
+  assert.equal(await missing, false);
+  assert.equal(f.state.getDocument(id).data.text, 'still local', 'ordinary pin has no delegated ticket');
   assert.equal(f.state.unpinDocument(id), false, 'cannot silently rebind a pin after its follower container is gone');
   const replacement = f.state.openContainer('files');
   assert.throws(() => f.state.moveDocument(id, replacement), /independently pinned/);
@@ -1187,6 +1191,51 @@ test('delegated grant denial scrubs only that authority lifetime for the same ex
   assert.equal(f.state.getDocument(b).data.text, 'grant B bytes');
   assert.equal(f.state.getDocument(ordinary).data.text, 'owner bytes');
   assert.equal(f.state.getDocument(b).unavailable, false);
+});
+
+test('ticket expiry scrubs a delegated File or Review without dropping an independent copy', async () => {
+  const f = wsFixture(), owner = f.state.openContainer('files');
+  const ordinary = f.state.openFile(owner, 'src/lib.rs');
+  await wsSettleFile(f, ordinary, 'owner bytes');
+  for (const kind of ['file', 'review']) {
+    const target = { source_id: 'surface-owner', scope_id: 'launch-scope',
+      ...(kind === 'file' ? { path: 'src/lib.rs' } : { review_id: 'review-original' }) };
+    const calls = [];
+    const reader = body => {
+      const deferred = Promise.withResolvers();
+      calls.push({ ...deferred, body });
+      return deferred.promise;
+    };
+    const doc = f.state.openDelegatedDocument(kind, target, reader, 'delegated-surface:' + kind);
+    const initial = f.state.refreshDocument(doc);
+    const response = wsReply(calls[0], kind === 'file' ? wsFile(calls[0]) : wsReview());
+    calls[0].resolve(response);
+    assert(await initial);
+    const data = f.state.getDocument(doc).data;
+    if (kind === 'review') assert(f.state.toggleReviewed(doc, data));
+    const other = f.state.openDelegatedDocument(kind, target, async () => response, 'other-grant:' + kind);
+    assert(await f.state.refreshDocument(other));
+    const copy = f.state.getDocument(other).data;
+
+    const failed = f.state.refreshDocument(doc);
+    calls.at(-1).reject(Object.assign(new Error('unavailable'), { status: 503 }));
+    assert.equal(await failed, false);
+    assert.equal(f.state.getDocument(doc).data, data, 'a temporary failure is not a denial');
+
+    const late = f.state.refreshDocument(doc), held = calls.at(-1);
+    const expired = f.state.refreshDocument(doc);
+    calls.at(-1).reject(Object.assign(new Error('delegated handoff unavailable'), { status: 404 }));
+    assert.equal(await expired, false);
+    held.resolve(response);
+    assert.equal(await late, false);
+    const view = f.state.getDocument(doc);
+    assert.equal(view.data, null);
+    assert.equal(view.unavailable, true);
+    assert.equal(view.reviewed, false);
+    assert.equal(view.pending, false);
+    assert.equal(f.state.getDocument(other).data, copy);
+    assert.equal(f.state.getDocument(ordinary).data.text, 'owner bytes');
+  }
 });
 
 test('delegated authentication expiry scrubs every ordinary and delegated browser cache', async () => {

@@ -390,10 +390,18 @@ File/Review runs passed, including cancelled-invite denial, separate
 cookies, global logout, unchanged Git HEAD/index and zero execution
 runs/receipts.
 
-These are **read-only presentation actions only**: *different-user
-Actor delegation*, individually narrow/revocable profile grants,
-immediate post-ACK crash/partition recovery and native PTY docking
-remain separate. No SQLite, JSONL or
+Pairing is a **same-owner presentation action**. A separately configured
+[Team delegation](../plans/workspace-views/DELEGATED-BROWSER-AUTHORITY.md)
+uses a different ticket and an exact recipient grant. Refreshing a delegated
+File or Review after revocation (403) or ticket loss/expiry (404) removes
+that reader’s cached content, including its Reviewed state. Other grants and
+ordinary pins stay independent. A temporary transport failure is not a
+denial. This check happens on read, not on an idle browser timer.
+
+A recent ACK cannot guarantee continued liveness. See the
+[crash and partition checks](../plans/workspace-views/TODO.md#handoff-checks--2026-12-27)
+for same-owner behavior. Native PTY custody and individually revocable
+paired profiles are separate concerns. No SQLite, JSONL or
 native-layout migration, original Agent retargeting, Git write, provider
 credential or model/tool admission is introduced.
 See [Workspace views](../plans/workspace-views/README.md) for the

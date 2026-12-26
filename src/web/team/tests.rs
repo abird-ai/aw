@@ -1818,7 +1818,7 @@ async fn delegated_file_lifecycle_keeps_team_workspace_disabled_and_exact() {
             &router,
             "POST",
             "/api/dock/surface/read",
-            receiver_envelope,
+            receiver_envelope.clone(),
             Some(&bob_cookie),
         )
         .await
@@ -1837,6 +1837,20 @@ async fn delegated_file_lifecycle_keeps_team_workspace_disabled_and_exact() {
         .await
         .status(),
         StatusCode::CONFLICT
+    );
+
+    lock(&team.0.delegated).expire_ticket_for_test(&ticket);
+    assert_eq!(
+        send(
+            &router,
+            "POST",
+            "/api/dock/surface/read",
+            receiver_envelope,
+            Some(&bob_cookie),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
     );
 
     assert_eq!(saved(&team, 0).session_id, alice_before.session_id);

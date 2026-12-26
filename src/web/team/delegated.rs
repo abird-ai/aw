@@ -56,6 +56,10 @@ impl Registry {
         hold
     }
 
+    pub(super) fn expire_ticket_for_test(&mut self, ticket: &str) {
+        self.tickets.get_mut(ticket).unwrap().deadline = Instant::now();
+    }
+
     pub(super) fn stale_ack_for_test(&mut self, ticket: &str) {
         if let Some(Ticket {
             phase: Phase::Accepted(confirmation),

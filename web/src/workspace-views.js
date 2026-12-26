@@ -533,9 +533,9 @@ export function createWorkspaceViews({ request, onChange = () => {}, externalDoc
       } else if (entry.remote) {
         expire();
         if (current()) remoteFailure(entry, target, error, received);
-      } else if (entry.reader && error?.status === 403) {
-        // Independent readers (delegated grants or explicit target pins) own
-        // their exact authority lifetime. Never scrub a follower on another source.
+      } else if (entry.reader && (error?.status === 403 || (entry.value.delegated && error?.status === 404))) {
+        // Expired tickets are pruned before lookup (404). Scrub only this
+        // reader, never another grant or a pin on the same resource.
         removeCache(entry, slot); publish(entry, { error: message, unavailable: true }); refreshValue(entry); emit("independent-denied");
       } else if (error?.status === 403 && error.code === "source_changed"
         && error.source_id === target.source_id && error.scope_id === target.scope_id) clearSource();

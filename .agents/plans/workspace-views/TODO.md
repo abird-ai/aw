@@ -21,6 +21,8 @@ integration Clippy, scoped format, Node syntax and diff checks passed.
 
 ### Handoff checks · 2026-12-27
 
+`dfbf24d4` — separate renderer failures, final ticket and broker deadline:
+
 - Linux `tests/native_live_migration.py`: parser, vim (Neovim), less,
   source-crash and partition passed with explicit Bash. Wait for Files,
   the actual shell prompt and pager body; assert the exact adopted marker
@@ -35,6 +37,18 @@ integration Clippy, scoped format, Node syntax and diff checks passed.
   File after another successful heartbeat: the delayed release returned
   409, original File and draft survived. Crash the next renderer holding
   input: same PTY and PID after explicit claim, no queued input replay.
+- Complementary `--terminal-partition` passed: original File ticket
+  released after ACK, original PTY survived and a new input claim was
+  required. No inferred release or input replay on reconnection.
+
+**Delegated File/Review expiry.** The Team registry prunes the ticket
+before lookup. Reproduced cached plaintext surviving that 404. Scrub
+only the affected reader on refresh. The public HTTP test reads after
+Release, expires the ticket and gets 404; browser tests cover stale
+success, Reviewed state, a separate grant, ordinary pins and temporary
+errors. `cargo test --locked -p aw-cli --lib -- web::`: 188 passed, two
+ignored. Seven Node suites passed (215) and the Vite build matched the
+shipped assets. No idle timer or new protocol field.
 
 ## Owner-priority checkpoint — 2026-12-10
 
