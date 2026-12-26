@@ -154,8 +154,10 @@ or deterministic text. Use ModelContract::wire_effort for admission and
 encoding. Messages and Gemini bind private tool follow-ups to attachments
 even without generation overrides. Check tests/http_providers.rs.
 OpenRouter: Chat and Responses explicit off send the effort "none".
-With the DeepSeek dialect, an empty parameter list excludes a standalone
-switch. Do not infer an effort or invent a normalized switch name.
+OpenAI-compatible Chat/Responses discovery retains an empty parameter
+list. Reject standalone DeepSeek switches, native Ollama booleans and
+Gemini budgets against an empty list, not inferred Gemini defaults.
+Do not infer a normalized name from a native control.
 Test both the list value and conflicts with inherited temperature.
 Gemini temperature remains independent with an SDK-supplied default-on
 or mandatory reasoning observation. Native refresh need not report it.

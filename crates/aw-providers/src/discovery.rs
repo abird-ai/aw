@@ -133,8 +133,8 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
     let client = discovery_client(profile)?;
     let base = discovery_endpoint(profile)?;
     let adapter = profile.adapter();
-    let public = matches!(adapter.endpoint.catalog, CatalogRoute::Public(_));
-    let format = if public {
+    let route = adapter.endpoint.catalog;
+    let format = if matches!(route, CatalogRoute::Public(_)) {
         ProviderKind::Openai
     } else {
         profile.kind
@@ -149,7 +149,6 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
             "discovery API key lacks an explicit credential reference",
         ));
     }
-    let openrouter = adapter.endpoint.catalog == CatalogRoute::OpenRouter;
     let mut rows = CatalogRows::default();
     if profile.api_key_id.is_some() && !secret.is_empty() {
         rows.key = Some(std::str::from_utf8(secret).map_err(|_| Error::Denied("invalid API key"))?);
@@ -172,7 +171,7 @@ pub(crate) async fn fetch_catalog_raw(profile: &Profile, secret: &[u8]) -> Resul
         }
         let request = adapter.catalog_request(client.get(endpoint), secret)?;
         let value = get_json(request, &mut bytes_total).await?;
-        let next = collect_page(format, &value, openrouter, &mut rows)?;
+        let next = collect_page(format, &value, route, &mut rows)?;
         let Some(next) = next else {
             let models = rows.into_models();
             if models.is_empty() {
@@ -292,7 +291,7 @@ impl CatalogRows<'_> {
 fn collect_page(
     kind: ProviderKind,
     value: &Value,
-    openrouter: bool,
+    route: CatalogRoute,
     rows: &mut CatalogRows<'_>,
 ) -> Result<Option<String>> {
     let (field, primary) = match kind {
@@ -370,11 +369,17 @@ fn collect_page(
                     .chain(token_limit(&top_provider["max_completion_tokens"])?)
                     .min();
                 info.supports_thinking = entry.get("reasoning").and_then(Value::as_bool);
-                let listed = listed(&entry["supported_parameters"], "tools")?;
+                let parameters = &entry["supported_parameters"];
+                let listed = listed(parameters, "tools")?;
                 let calls = capability_flag(entry, "supports", "tool_calls")?;
                 info.supports_tools = listed.into_iter().chain(calls).min();
-                if openrouter {
+                if route == CatalogRoute::OpenRouter {
                     openrouter::enrich(&mut info, entry)?;
+                } else if route == CatalogRoute::Models
+                    && parameters.as_array().is_some_and(Vec::is_empty)
+                {
+                    // Native names aren't normalized, but [] excludes every control.
+                    info.facets.supported_parameters = Some(Vec::new());
                 }
             }
             ProviderKind::Ollama => {
@@ -419,8 +424,13 @@ mod tests {
         value: &Value,
         openrouter: bool,
     ) -> Result<(Vec<ModelInfo>, Option<String>)> {
+        let route = if openrouter {
+            CatalogRoute::OpenRouter
+        } else {
+            CatalogRoute::Models
+        };
         let mut rows = CatalogRows::default();
-        let next = collect_page(kind, value, openrouter, &mut rows)?;
+        let next = collect_page(kind, value, route, &mut rows)?;
         Ok((rows.into_models(), next))
     }
 
@@ -479,6 +489,54 @@ mod tests {
         assert_eq!(models[0].output_tokens, Some(128));
         assert_eq!(models[1].output_tokens, Some(64));
         assert!(models.iter().all(|m| m.supports_tools == Some(false)));
+    }
+
+    #[test]
+    fn native_empty_parameters_reject_deepseek_instant_but_not_omission() -> Result<()> {
+        use crate::config::{Dialect, ReasoningEffort};
+        use serde_json::json;
+
+        let mut p = profile(ProviderKind::Openai, "https://deepseek.invalid");
+        p.dialect = Some(Dialect::Deepseek);
+        let omitted = p.resolve_model("writer")?;
+        p.reasoning_effort = Some(ReasoningEffort::Instant);
+        let instant = p.resolve_model("writer")?;
+
+        let parse = |kind, route, entry: &Value| -> Result<ModelInfo> {
+            let mut rows = CatalogRows::default();
+            collect_page(kind, &json!({"data":[entry]}), route, &mut rows)?;
+            Ok(rows.into_models().pop().unwrap())
+        };
+        for (entry, tools) in [
+            (json!({"id":"writer"}), None),
+            (json!({"id":"writer","supported_parameters":null}), None),
+            (
+                json!({"id":"writer","supported_parameters":["tools"]}),
+                Some(true),
+            ),
+        ] {
+            let model = parse(ProviderKind::Openai, CatalogRoute::Models, &entry)?;
+            assert_eq!(model.supports_tools, tools);
+            assert_eq!(model.facets.supported_parameters, None);
+            model.admit(instant)?;
+        }
+
+        let empty = json!({"id":"writer","supported_parameters":[]});
+        let model = parse(ProviderKind::Openai, CatalogRoute::Models, &empty)?;
+        model.admit(omitted)?;
+        assert!(matches!(
+            model.admit(instant),
+            Err(Error::Unavailable(
+                "selected model rejects reasoning control"
+            ))
+        ));
+        let responses = parse(ProviderKind::OpenaiResponses, CatalogRoute::Models, &empty)?;
+        assert_eq!(responses.facets.supported_parameters, Some(vec![]));
+        let public = CatalogRoute::Public("/inference/v1/models");
+        let model = parse(ProviderKind::Openai, public, &empty)?;
+        assert_eq!(model.facets.supported_parameters, None);
+        assert_eq!(model.supports_tools, Some(false));
+        Ok(())
     }
 
     #[test]
@@ -702,6 +760,46 @@ mod tests {
         model.admit(high)?;
         model.supports_thinking = Some(false);
         assert!(model.admit(high).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_parameters_exclude_native_switches_but_not_inferred_defaults() -> Result<()> {
+        use crate::config::{GenerationOptions, ReasoningEffort};
+
+        let mut ollama = profile(ProviderKind::Ollama, "http://localhost:11434");
+        let off = ollama.resolve_model("writer")?; // Always sends a boolean.
+        ollama.reasoning_effort = Some(ReasoningEffort::High);
+
+        let mut gemini = profile(ProviderKind::Gemini, "https://gemini.invalid");
+        let flash = "gemini-2.5-flash-lite";
+        let inferred = gemini.resolve_model(flash)?;
+        gemini.reasoning_effort = Some(ReasoningEffort::Instant);
+        let disabled = gemini.resolve_model(flash)?;
+        gemini.reasoning_effort = None;
+        gemini.options = Some(GenerationOptions::Gemini {
+            thinking_budget: -1,
+        });
+
+        for (id, contract) in [
+            ("writer", off),
+            ("writer", ollama.resolve_model("writer")?),
+            (flash, disabled),
+            (flash, gemini.resolve_model(flash)?),
+        ] {
+            let mut model = ModelInfo::configured(id.into());
+            model.admit(contract)?;
+            model.facets.supported_parameters = Some(vec![]);
+            if id == flash {
+                model.admit(inferred)?;
+            }
+            assert!(matches!(
+                model.admit(contract),
+                Err(Error::Unavailable(
+                    "selected model rejects reasoning control"
+                ))
+            ));
+        }
         Ok(())
     }
 

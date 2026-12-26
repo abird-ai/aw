@@ -3,7 +3,7 @@ use super::{fresh_at, now, Cache, CredentialCheck, ModelInfo};
 use crate::{
     config::{
         destination_fingerprint, Capabilities, CatalogRoute, Dialect, DiscoveryMode,
-        GenerationOptions::{Deepseek, Openrouter, Responses},
+        GenerationOptions::{Deepseek, Gemini, Openrouter, Responses},
         ModelContract, Profile, Protocol, ReasoningEffort, RequestOptions, RouterReasoning,
         TokenField,
     },
@@ -144,12 +144,14 @@ impl super::ModelFacets {
             Some(Openrouter {
                 reasoning: RouterReasoning::Enabled,
             }) => false,
-            // A DeepSeek switch is not an effort, but an explicitly empty
-            // list excludes all controls regardless of their normalized name.
-            Some(Deepseek { effort: None, .. })
-                if matches!(self.supported_parameters.as_deref(), Some([])) =>
+            // An explicitly empty list excludes native switches, not inferred defaults.
+            _ if contract.protocol == Protocol::Ollama
+                || matches!(
+                    contract.options,
+                    Some(Deepseek { effort: None, .. } | Gemini { .. })
+                ) =>
             {
-                false
+                !matches!(self.supported_parameters.as_deref(), Some([]))
             }
             _ if effort.is_some() => {
                 self.parameter("reasoning_effort") == Some(true)

@@ -1714,6 +1714,8 @@ let options = TurnOptions::default().with_generation(admitted);
   admission checks the resolved settings, including inherited values and
   explicit zero. Turn preflight checks a strict schema against the same
   selection, even if attached later. It never drops an unsupported setting.
+  OpenAI-compatible Chat/Responses catalogs retain explicit empty lists.
+  Nonempty native names are not assumed to be OpenRouter parameters.
 - Keep this process-local. The selection and key verifier are not request
   JSON, history or durable configuration. A cache edit cannot change the
   selected evidence. For a new selection call `admit_request` again.

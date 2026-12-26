@@ -355,6 +355,10 @@ def exercise(aw, root, server):
     bad_supports = refresh(model, {**model, "id": "no-tools",
                                    "capabilities": {"supports": [{"tool_calls": False}]}})
     assert bad_supports.returncode != 0, bad_supports
+    # The saved empty parameter list excludes even a cap within the model's limit.
+    proc = run(profile="work", model="no-tools", tools=False, with_schema=False,
+               parts=[*snapshot, "--model-request", '{"max_tokens":128}'])
+    assert proc.returncode == 2 and json.loads(proc.stdout)["data"] == refusal, proc
     # Visible tools contradict this row. Refuse before starting a Turn, not
     # as a failed HTTP attempt. The Agent reports admission rejection.
     proc = run(profile="work", model="no-tools", parts=snapshot, with_schema=False)

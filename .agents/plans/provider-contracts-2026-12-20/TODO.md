@@ -299,6 +299,21 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
   redacted diagnostics, three positive model selections, five codecs,
   cold recovery, Chrome and PTY 15/15 passed.
 
+- [x] At `42cb5735`, native compatible discovery kept the tool denial
+  from `supported_parameters: []` but lost the empty list. DeepSeek
+  `instant` reached loopback. Retain the literal empty list on native
+  Chat/Responses model routes. Keep public catalogs and nonempty
+  names tool-only outside OpenRouter. After refresh, an empty list
+  blocks `instant` before POST. Without a list it sends disabled.
+  Omission sends no switch. A saved Responses snapshot rejects even
+  an in-range cap when no controls are allowed.
+- [x] SDK observations with an empty list also admitted both native
+  Ollama booleans and Gemini budgets 0 and -1. Reject the transmitted
+  controls, not inferred Gemini defaults. No new alias or change to
+  effort descriptors. Provider media 141/141, HTTP 38/38, fmt, scoped
+  strict Clippy, feature checks, full CLI, codecs, cold recovery,
+  Chrome and native PTY 15/15 passed.
+
 - [x] At `1ca51351`, Flash-Lite omission and a reset of an inherited
   zero budget both passed a local thinking denial despite a selected
   SDK default-on observation. Reject that conflict: neither sends off.

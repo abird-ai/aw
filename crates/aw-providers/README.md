@@ -339,10 +339,16 @@ user's settings elsewhere.
   list must contain that string, not just JSON null. Mandatory reasoning
   still forbids switching off. Strict answer schemas require
   `structured_outputs`, not just `response_format`.
-  An absent list imposes no additional restriction. An empty list also
-  excludes standalone DeepSeek on/off switches, including `instant`;
-  omitting the switch leaves the model default alone. An advertised
-  effort can still authorize its accompanying switch.
+- For OpenAI-compatible Chat and Responses, native `/models` discovery
+  retains an explicitly empty parameter list. Outside OpenRouter, use
+  nonempty lists and shared public catalogs for tool evidence only.
+  Refresh explicitly to update earlier observations.
+- An absent list imposes no additional restriction. An empty list excludes
+  standalone DeepSeek switches, including `instant`, not omission.
+  An advertised effort can still authorize its accompanying switch.
+  If supplied through the SDK, an empty list excludes Gemini thinking
+  budgets (not inferred defaults) and **all** native Ollama requests:
+  even its default sends `think: false`.
 - [Tariffs](src/catalog/facets.rs) retain per-unit decimal USD or dynamic
   pricing. The simple token projection omits conditional prices, discounts
   and nonzero request fees. Use `Cache::quote` for the whole selected card.
