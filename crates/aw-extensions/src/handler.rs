@@ -313,8 +313,18 @@ async fn select_offer<'a>(
             return Err(Error::Denied("invalid or duplicate selected Agent Hook"));
         }
     }
-    for pin in pins {
-        model_name(pin)?;
+    if let Some((epoch, pins)) = tools {
+        let catalog = registry.snapshot()?;
+        if catalog.revision() != expected_revision {
+            return Err(Error::Conflict("stale callback installation revision"));
+        }
+        for pin in pins {
+            catalog.check_withdrawn_tool_epoch(
+                pin.owner.as_str(),
+                &model_name(pin)?,
+                epoch.get(),
+            )?;
+        }
     }
     let owner = &wanted
         .values()

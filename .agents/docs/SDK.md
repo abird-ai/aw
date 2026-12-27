@@ -2725,9 +2725,11 @@ let revision = guarded.withdraw(&mut registry, expected)?;
   [review example](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
   explicitly reinstalls the same compatible package, rebinds State and
   reattaches delivery before acknowledging the original receipt.
-- On reinstall supply a newer Tool source epoch. One registry remembers up
-  to 256 distinct extension/Tool name pairs, including withdrawn pairs;
-  registration refuses overflow rather than forgetting a grant identity.
+- On reinstall supply a newer Tool source epoch. ABI 3 checks the selected
+  Tool names against withdrawn epochs before launching the candidate.
+  Registration checks again: preflight reserves nothing. One registry
+  remembers up to 256 distinct extension/Tool name pairs, including withdrawn
+  pairs; registration refuses overflow rather than forgetting a grant identity.
   The host still owns epoch continuity across registry or host replacement.
 - Native host only. No remote operation, automatic multi-Actor discovery
   or physical data retirement.

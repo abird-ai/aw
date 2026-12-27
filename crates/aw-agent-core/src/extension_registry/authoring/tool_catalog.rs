@@ -79,6 +79,26 @@ impl<T> Clone for ExtensionToolKey<T> {
     }
 }
 
+// Only a new live registration can take over a withdrawn identity.
+fn check_withdrawal(
+    retired: &RetiredTools,
+    extension: &str,
+    name: &str,
+    epoch: u64,
+) -> Result<Option<(String, String)>> {
+    if retired.is_empty() {
+        return Ok(None);
+    }
+    let identity = (extension.to_owned(), name.to_owned());
+    match retired.get(&identity) {
+        Some(floor) if epoch <= *floor => Err(Error::Denied(
+            "withdrawn Tool requires a newer source epoch",
+        )),
+        Some(_) => Ok(Some(identity)),
+        None => Ok(None),
+    }
+}
+
 impl ExtensionRegistration<'_> {
     pub fn tool<T: Tool + 'static>(
         &mut self,
@@ -91,20 +111,16 @@ impl ExtensionRegistration<'_> {
                 return Err(Error::Denied("Tool source belongs to another extension"));
             }
             let retired = &mut catalog.retired_tools;
-            if !retired.is_empty() {
-                let identity = (next.source.id.clone(), next.spec.name.clone());
-                if let Some(epoch) = retired.get(&identity) {
-                    if next.source.epoch <= *epoch {
-                        return Err(Error::Denied(
-                            "withdrawn Tool requires a newer source epoch",
-                        ));
-                    }
-                    // The live registration now enforces the higher floor.
-                    Arc::make_mut(retired).remove(&identity);
-                } else if retired.len() + catalog.tools.tools.len() >= MAX_TOOL_IDENTITIES {
-                    // Reserve space on admission, never strand a live Tool.
-                    return Err(Error::Limit("extension Tool identities exhausted"));
-                }
+            if let Some(identity) =
+                check_withdrawal(retired, &next.source.id, &next.spec.name, next.source.epoch)?
+            {
+                // The live registration now enforces the higher floor.
+                Arc::make_mut(retired).remove(&identity);
+            } else if !retired.is_empty()
+                && retired.len() + catalog.tools.tools.len() >= MAX_TOOL_IDENTITIES
+            {
+                // Reserve space on admission, never strand a live Tool.
+                return Err(Error::Limit("extension Tool identities exhausted"));
             }
             Arc::make_mut(&mut catalog.tools)
                 .insert_captured(next)
@@ -129,6 +145,23 @@ impl ExtensionRegistrySnapshot {
     }
     pub fn tool_spec<T>(&self, key: &ExtensionToolKey<T>) -> Result<&ToolSpec> {
         Ok(&key.entry(&self.version.value.authoring.tools)?.spec)
+    }
+
+    /// Check only the withdrawal floor for this exact source and registered
+    /// Tool name. Not a reservation or grant; publication checks again.
+    pub fn check_withdrawn_tool_epoch(
+        &self,
+        extension: &str,
+        name: &str,
+        epoch: u64,
+    ) -> Result<()> {
+        check_withdrawal(
+            &self.version.value.authoring.retired_tools,
+            extension,
+            name,
+            epoch,
+        )?;
+        Ok(())
     }
 
     /// Reject a known pin beyond this catalog before preparing a replacement.

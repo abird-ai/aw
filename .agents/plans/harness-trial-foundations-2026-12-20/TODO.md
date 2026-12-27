@@ -106,6 +106,12 @@ shared execution, Store or disclosure contracts for these trials.
 
 ## Tests and verification
 
+- [x] **Withdrawn Tool epoch.** An unavailable executable exposed late
+  rejection on reinstall. Reject epoch 8 before discovery, keep revision 4
+  intact, then install epoch 9 without reviving old keys. Node 24
+  `aw-extensions --test agent_members -- --include-ignored`: four passed
+  each with default and all features. Core `capability_sources`: 11 passed,
+  including publication-time rejection in a single update.
 - [x] **Guard continuity.** Root dev shell, `-j 2 --offline --locked`.
   `cargo test … -p aw-cli --lib --test jobs_list -- actor_owner::tests::process_maintenance
   process_reload::` 3 passed. Dropped external Service and inventory handles.

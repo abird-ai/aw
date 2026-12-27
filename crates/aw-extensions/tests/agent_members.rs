@@ -162,15 +162,18 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
     let epoch = |n: u64| std::num::NonZeroU64::new(n);
     let mut root = ExtensionRegistry::new();
     let tools = [pin(Member::Tool, "count")];
-    let selection = SelectedProcessMembers {
-        tools: Some((epoch(7).unwrap(), &tools)),
-        hooks: &[pin(Member::PromptHook, "prompt")],
-        actions: &[pin(Member::Action, "count")],
-        agent_views: &[pin(Member::View, "count")],
+    let hooks = [pin(Member::PromptHook, "prompt")];
+    let actions = [pin(Member::Action, "count")];
+    let views = [pin(Member::View, "count")];
+    let selection = |n| SelectedProcessMembers {
+        tools: Some((epoch(n).unwrap(), &tools)),
+        hooks: &hooks,
+        actions: &actions,
+        agent_views: &views,
         ..Default::default()
     };
     #[cfg(not(feature = "native-ui"))]
-    let original = ProcessInstallation::install(&root, 0, &opts, selection).await?;
+    let original = ProcessInstallation::install(&root, 0, &opts, selection(7)).await?;
     #[cfg(feature = "native-ui")]
     use aw_agent_core::extension_registry::authoring::ui::Slot;
     #[cfg(feature = "native-ui")]
@@ -186,7 +189,7 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
             &root,
             0,
             &opts,
-            selection,
+            selection(7),
             &status,
             Slot::RightStatus,
         )
@@ -366,6 +369,24 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
     assert!(current.action(&members.callbacks.actions[0]).is_err());
     #[cfg(feature = "native-ui")]
     assert!(current.require_ui(fresh.status().unwrap().key()).is_err());
+    drop(current);
+
+    // The retired epoch must fail before even trying this executable.
+    assert!(matches!(
+        ProcessInstallation::install(&root, 4, &unlaunchable, selection(8)).await,
+        Err(Error::Denied(
+            "withdrawn Tool requires a newer source epoch"
+        ))
+    ));
+    assert_eq!(root.revision()?, 4);
+    let mut reinstall = opts;
+    reinstall.child_args.retain(|a| a != "scribe=--status");
+    let installed = ProcessInstallation::install(&root, 4, &reinstall, selection(9)).await?;
+    let current = root.snapshot()?;
+    assert_eq!(current.revision(), 5);
+    current.event_type(&neighbor)?;
+    current.tool_spec(&installed.members().tools[0])?;
+    assert!(current.tool_spec(&members.tools[0]).is_err());
     Ok(())
 }
 
