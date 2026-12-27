@@ -188,6 +188,7 @@ impl Ui {
                 self.file_token(&scope_id, None)
                     .map_err(|e| e.to_string())?;
                 let pane = self.reveal_pane(Owner::Files(&scope_id))?;
+                self.set_touched(pane, false);
                 self.search_file_filter(browser, pane, "");
                 let state = self.nav.entry((pane, Navigator::Files)).or_default();
                 state.filter.clear();

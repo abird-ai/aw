@@ -203,6 +203,13 @@ impl Ui {
     }
 
     pub(super) fn search_file_filter(&mut self, browser: &Browser, pane: Id, query: &str) {
+        if self
+            .nav
+            .get(&(pane, Navigator::Files))
+            .is_some_and(|n| n.touched.active)
+        {
+            return;
+        }
         let query = query.trim();
         if query.is_empty() {
             self.cancel_file_searches(Some(pane));
@@ -995,7 +1002,8 @@ impl Ui {
             )
         }) {
             let n = self.nav.entry((pane, Navigator::Files)).or_default();
-            if !n.loaded
+            if !n.touched.active
+                && !n.loaded
                 && n.pending.is_none()
                 && self
                     .layout

@@ -36,6 +36,7 @@ struct Selection {
 pub(super) struct Rows {
     pub lines: Vec<String>,
     pub links: Vec<(usize, Anchor)>,
+    pub file_links: Vec<(usize, Anchor)>,
 }
 
 fn problem(tool: &ToolRecord) -> bool {
@@ -141,23 +142,22 @@ impl Rows {
             if problems && !problem(record) {
                 continue;
             }
-            if let Some((turn, source)) = origin {
-                self.links.push((
-                    self.lines.len(),
-                    Anchor {
-                        turn,
-                        tool: Some(source.tool_records.len() - tools.len() + index),
-                    },
-                ));
-            }
+            let parent = self.lines.len();
             self.lines.push(format!(
                 "  {:<13}{}  ·  {}",
                 crate::tui::agent_chrome::factual_tool_status(record),
                 chrome::caption(&aw::presentation::tool_label(record), 64),
                 chrome::caption(&record.execution_site, 64),
             ));
-            if let Some((_, turn)) = origin {
-                files.append(&mut self.lines, turn, record);
+            if let Some((turn, source)) = origin {
+                let anchor = Anchor {
+                    turn,
+                    tool: Some(source.tool_records.len() - tools.len() + index),
+                };
+                self.links.push((parent, anchor));
+                files.append(&mut self.lines, source, record);
+                self.file_links
+                    .extend((parent + 1..self.lines.len()).map(|row| (row, anchor)));
             }
         }
     }
@@ -216,10 +216,8 @@ impl Ui {
         }
         let problems = self.activity.filter == Filter::Problems;
         #[cfg(target_os = "linux")]
-        let mut files = s
-            .file_activity
-            .as_ref()
-            .and_then(|history| history.visible(s, &self.file_scopes.access(&ScopeId::launch())?))
+        let mut files = self
+            .launch_activity()
             .map(|activity| FileRows::from_activity(activity, &s.actor))
             .unwrap_or_default();
         #[cfg(not(target_os = "linux"))]
@@ -644,6 +642,12 @@ fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() 
     assert!(result.lines[1].contains("resolved · node 1 · Job graph"));
     assert!(result.lines[2].contains("resolved · node 3 · Job graph"));
     assert!(result.lines[4].contains("read · second"));
+    assert_eq!(result.links.len(), 2);
+    let batch_link = result.links[0].1;
+    assert_eq!(
+        result.file_links,
+        [(1, batch_link), (2, batch_link), (4, result.links[1].1)]
+    );
     assert_eq!(
         result.links[1],
         (

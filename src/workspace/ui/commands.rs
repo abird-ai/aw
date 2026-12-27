@@ -381,8 +381,7 @@ impl Ui {
                 } else if let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned()
                 {
                     let n = self.nav.entry((pane, kind)).or_default();
-                    n.filter = rest.into();
-                    n.selected = 0;
+                    n.set_query(rest.into());
                     if kind == Navigator::Sessions {
                         n.selected_sessions.clear();
                     }

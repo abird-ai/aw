@@ -45,10 +45,16 @@
   Inspection never changes the writer or draft or acknowledges an effect.
 - On Linux, Activity shows resolved paths below matching local `ls`, `read`,
   `edit` and `write` calls after a Workspace prompt. Successful Batch nodes
-  include the Job and node number, even when another node failed. This
-  in-memory view needs the same Agent, branch and launch Files reader.
-  It shows up to 128 observations, not file contents, a current diff,
-  shell effects, late background work or reconstructed history.
+  include the Job and node number, even when another node failed. Click
+  a path to follow its parent tool in Conversation. Keyboard navigation
+  stops once per tool. Activity shows up to 128 file observations.
+- In the Linux launch folder, **f** switches Files between **All files**
+  and **Touched**. **/** filters the observed paths without searching
+  the disk. **Enter** previews a file or lists the selected directory
+  in All files. Listing a directory doesn't count as reading its children.
+  Touched shows the latest operation, age and Actor per path, not a diff.
+  Both views of file activity need the same Agent, branch and launch Files
+  reader. No shell effects, late background work or restored history.
 - In a focused Git diff, **[** and **]** go to the previous and next hunk.
   The counter wraps and tracks the selected hunk even if several fit on
   screen. The buttons and F1 commands use the same selection. **+ / −**

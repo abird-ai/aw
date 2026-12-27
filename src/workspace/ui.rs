@@ -69,6 +69,7 @@ mod render;
 mod reveal;
 mod tab_labels;
 mod terminal_launch;
+mod touched;
 
 use chrome::{Chrome, Control, Dashboard, ReviewSlot, Split};
 use tab_labels::TabLabels;
@@ -79,11 +80,14 @@ const TREE_VIEW_ICON: &str = "┬";
 const TAB_DIRTY_ICON: &str = "●";
 
 fn relative_age(updated_at_micros: i64) -> String {
+    age_seconds(u64::try_from(updated_at_micros.max(0)).unwrap_or_default() / 1_000_000)
+}
+
+fn age_seconds(updated: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let updated = u64::try_from(updated_at_micros.max(0)).unwrap_or_default() / 1_000_000;
     let age = now.saturating_sub(updated);
     match age {
         0..=59 => "now".into(),
@@ -99,6 +103,7 @@ Ctrl+K then R toggles the Code review dashboard. Ctrl+K then A, D or T focuses A
 F1 → Dashboard · Code review also works from a terminal. Drag a divider or use F1 → Resize.
 Command Center: /center · /automations · /machines. Esc returns to the workspace.
 Dashboard: /dashboard shows the latest Agent report. In Activity press p for the full summary and checklist.
+Files: f Touched / All files (Linux launch folder) · / filter · t list/tree. Touched covers local prompts only.
 Sessions: / search · t list/tree · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
@@ -148,6 +153,7 @@ struct FindState {
 
 #[derive(Default)]
 struct NavState {
+    touched: touched::Cursor,
     directory: String,
     entries: Vec<Entry>,
     selected: usize,
@@ -565,6 +571,7 @@ struct Rendered {
     width: u16,
     revision: u64,
     activity_links: Vec<(usize, Anchor)>,
+    activity_files: Vec<(usize, Anchor)>,
     lines: Arc<Vec<String>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2308,6 +2315,7 @@ impl Ui {
     }
 
     fn set_snapshot(&mut self, snapshot: Snapshot) {
+        self.update_touched(&snapshot);
         if !Arc::ptr_eq(&self.snapshot.turns, &snapshot.turns) {
             self.report.take();
         }

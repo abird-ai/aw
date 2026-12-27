@@ -294,9 +294,7 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse((self.home / ".local/state/abird/aw/connections").exists())
 
-    def test_browse_before_setup_and_send_first_draft_with_pinned_file(self):
-        requests = []
-
+    def serve_ollama(self, requests, first_call=None):
         class Ollama(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -307,21 +305,59 @@ class NativeTerminal(unittest.TestCase):
                 self.end_headers()
                 reply = dict(model="fixture", created_at="2025-01-01T00:00:00Z",
                              message=dict(role="assistant", content="OfflineAnswer"), done=False)
+                if first_call and len(requests) == 1:
+                    reply["message"].update(content="", tool_calls=[{"function": first_call}])
                 if stream:
                     self.wfile.write(json.dumps(reply).encode() + b"\n")
-                    reply["message"]["content"] = ""
+                    reply["message"] = dict(role="assistant", content="")
                 reply.update(done=True, done_reason="stop", prompt_eval_count=2, eval_count=1)
                 self.wfile.write(json.dumps(reply).encode() + b"\n")
 
             def log_message(self, *args):
                 pass
 
-        url = self.serve_fixture(Ollama)
+        return self.serve_fixture(Ollama)
+
+    def test_touched_files_open_only_observed_paths_and_keep_the_draft(self):
+        requests = []
+        url = self.serve_ollama(requests, dict(name="read", arguments=dict(path="note.txt")))
+        with tempfile.TemporaryDirectory() as project:
+            folder = Path(project)
+            (folder / "note.txt").write_text("ObservedPage")
+            (folder / "other.txt").write_text("UnrelatedPage")
+            self.launch("--ui-mode", "workspace", "--tools-mode", "read-only",
+                        "--tools-allow", "read", cwd=folder, config=(
+                            'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                            f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                        ))
+            self.expect(b"other.txt")
+            self.expect(b"Nothing", b"s")
+            # Finished status; the outcome can be a differential repaint.
+            self.expect(b"Turn 1:", b"inspect\r")
+            self.assertEqual(len(requests), 2)
+            self.assertIn("ObservedPage", json.dumps(requests[1][1]))
+            self.assertNotIn("UnrelatedPage", json.dumps(requests))
+            self.expect(b"KeepDraft", b"KeepDraft")
+            self.expect(b"Local prompts", b"\x1bef")
+            self.expect(b"No matches", b"/other\r")
+            self.expect(b"note.txt", b"/\x15note\r")
+            self.expect(b"ObservedPage", b"\r")
+            self.expect(b"other.txt", b"\x1bef")
+            self.expect(b"KeepDraft", b"\x1bOP!Conversation\r")
+            self.expect(b"quit-discard", b"\x1bOP/quit\r")
+            self.expect(LEAVE, b"\x1bOP/quit-discard\r")
+            self.finished(0)
+            self.assertEqual(len(requests), 2)
+
+    def test_browse_before_setup_and_send_first_draft_with_pinned_file(self):
+        requests = []
+        url = self.serve_ollama(requests)
         project = tempfile.TemporaryDirectory()
         self.addCleanup(project.cleanup)
         folder = Path(project.name)
         (folder / "alpha.txt").write_text("PinnedOnly")
-        (folder / "beta.txt").write_text("OtherPreview")
+        # Avoid repaint holes where the folded explorer had matching cells.
+        (folder / "beta.txt").write_text("BETA_PAGE")
         self.launch("w", unconfigured=True, cwd=folder, config=(
             '[model_policy.workspaces."another".all.defaults]\nmax_tokens=1200\n'
         ))
@@ -346,7 +382,7 @@ class NativeTerminal(unittest.TestCase):
 
         # A new preview would replace alpha if setup or first send lost its pin.
         self.expect(b"beta.txt", b"\x1be")
-        self.expect(b"OtherPreview", b"\x1b[B\r")
+        self.expect(b"BETA_PAGE", b"\x1b[B\r")
         self.expect(b"PinnedOnly", b"\x1bOP!alpha.txt\r")
         self.expect(LEAVE, b"\x1bOP/quit\r")
         self.finished(0)

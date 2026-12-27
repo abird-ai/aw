@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `20f42f2d` — Browse before setup
+
+- Keep empty Resume and browsing independent of State creation. Check the
+  launch folder at Start here and first use, and apply creation policy.
+
 ### `f7b65f22` — Native committed source
 
 - Browse a pinned branch or HEAD in the launch checkout without changing
@@ -147,7 +152,9 @@ surfaces before closing this plan.
 - [ ] Add **Working in…** for existing and proposed named Agent sources.
   Distinguish additional execution bindings from human places and context
   attachments. Follow the active owner contract; no common-ancestor grants.
-- [ ] Build Changed / Touched / All files and independent Git inventory.
+- [x] Linux launch reader: switch between Touched and All files. Filter
+  observed paths locally and link Activity details to the parent tool.
+- [ ] Complete Changed / Touched / All files and independent Git inventory.
   Handle overlapping roots, multiple repositories/worktrees, ordinary and
   temporary folders, held pins, authorized external leaves and revocation.
 - [x] Browse committed trees and text through bounded `aw-git` snapshots.
@@ -210,6 +217,17 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Native Touched · 2026-12-27**
+
+- Linux, locked/offline `aw-cli --bin aw -- workspace::`: 248 passed,
+  one ignored. Latest operation per path, root listing, cursor stability
+  and mixed Batch links covered. No durable or remote projection.
+- Loopback Ollama read: filter without listing unobserved files, preview,
+  return to All files, preserve the draft and refuse ordinary quit.
+  Adjusted PTY markers for differential repaint. Both first-send paths
+  passed three consecutive runs, then all 20 native PTYs passed.
+  Strict CLI Clippy passed. Changed attribution remains separate.
 
 **Native browse entry and first use · 2026-12-27**
 

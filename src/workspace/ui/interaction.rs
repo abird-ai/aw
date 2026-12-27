@@ -62,11 +62,11 @@ impl Ui {
                 state.selected.saturating_sub(step)
             };
         } else {
-            let state = self.nav.entry((pane, kind)).or_default();
-            state.selected = if down {
-                state.selected.saturating_add(step)
+            let selected = self.nav.entry((pane, kind)).or_default().selection();
+            *selected = if down {
+                selected.saturating_add(step)
             } else {
-                state.selected.saturating_sub(step)
+                selected.saturating_sub(step)
             };
         }
         true
@@ -92,7 +92,7 @@ impl Ui {
                     }
                     self.git.panes.entry(pane).or_default().filter.clone()
                 } else {
-                    self.nav.entry((pane, kind)).or_default().filter.clone()
+                    self.nav.entry((pane, kind)).or_default().query().to_owned()
                 };
                 (SearchTarget::Navigator { pane, kind }, current)
             }
@@ -408,8 +408,7 @@ impl Ui {
                     state.selected = 0;
                 } else {
                     let state = self.nav.entry((pane, kind)).or_default();
-                    state.filter = query;
-                    state.selected = 0;
+                    state.set_query(query);
                     if kind == Navigator::Sessions {
                         state.selected_sessions.clear();
                     }
@@ -431,7 +430,7 @@ impl Ui {
                             self.git.panes.entry(pane).or_default().filter = search.original;
                         } else {
                             let state = self.nav.entry((pane, kind)).or_default();
-                            state.filter = search.original;
+                            state.set_query(search.original);
                             if kind == Navigator::Sessions {
                                 state.selected_sessions.clear();
                             }
@@ -602,6 +601,7 @@ impl Ui {
                 }
             }
             Control::StartHere(pane) => self.start_here(pane),
+            Control::Touched(pane) => self.toggle_touched(pane),
             Control::Center(page) => self.show_center(page),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Control::MachineLocation => self.show_focused_machine(),
@@ -807,7 +807,7 @@ impl Ui {
         let selected = if kind == Navigator::Git {
             &mut self.git.panes.entry(pane).or_default().selected
         } else {
-            &mut self.nav.entry((pane, kind)).or_default().selected
+            self.nav.entry((pane, kind)).or_default().selection()
         };
         *selected = if down {
             selected.saturating_add(WHEEL_ROWS)
@@ -1109,7 +1109,7 @@ impl Ui {
                     if kind == Navigator::Git {
                         self.git.panes.entry(pane).or_default().selected = row;
                     } else {
-                        self.nav.entry((pane, kind)).or_default().selected = row;
+                        *self.nav.entry((pane, kind)).or_default().selection() = row;
                     }
                     if kind == Navigator::Sessions
                         && self
@@ -1677,12 +1677,12 @@ impl Ui {
             }
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    let n = self.nav.entry((pane, kind)).or_default();
-                    n.selected = n.selected.saturating_sub(1);
+                    let selected = self.nav.entry((pane, kind)).or_default().selection();
+                    *selected = selected.saturating_sub(1);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    let n = self.nav.entry((pane, kind)).or_default();
-                    n.selected = n.selected.saturating_add(1);
+                    let selected = self.nav.entry((pane, kind)).or_default().selection();
+                    *selected = selected.saturating_add(1);
                 }
                 KeyCode::Char('r') if kind == Navigator::Sessions => {
                     self.activate_control(Control::Recents(pane))
@@ -1718,6 +1718,22 @@ impl Ui {
                             .is_some_and(|state| state.multi_select) =>
                 {
                     self.toggle_selected_session(pane);
+                }
+                KeyCode::Char('f')
+                    if kind == Navigator::Files
+                        && key.modifiers.is_empty()
+                        && key.kind == KeyEventKind::Press =>
+                {
+                    self.toggle_touched(pane);
+                }
+                KeyCode::Char('t' | 'h') | KeyCode::Backspace
+                    if kind == Navigator::Files
+                        && self
+                            .nav
+                            .get(&(pane, kind))
+                            .is_some_and(|n| n.touched.active) =>
+                {
+                    self.toggle_touched(pane);
                 }
                 KeyCode::Char('t') => {
                     let display = self
@@ -2167,6 +2183,23 @@ impl Ui {
         self.configure_active_viewport(tab.id, &tab.target).end();
     }
 
+    pub(super) fn preview_file(&mut self, browser: &Browser, pane: Id, path: String) {
+        // Explicit open on a folded rail must reveal the result.
+        // Wide previews keep the explorer ready for the next row.
+        let group = self.group();
+        let folded = self.pane_visible(pane) && !self.pane_visible(group);
+        let key = FileKey::new(self.current_file_scope(), path);
+        self.read_file_key(browser, key.clone());
+        if folded
+            && self
+                .layout
+                .active(group)
+                .is_some_and(|tab| tab.target == key.target())
+        {
+            self.focus_main();
+        }
+    }
+
     pub(super) fn navigator_open(&mut self, worker: &Worker, browser: &Browser) {
         let pane = self.layout.focused;
         let Some(Pane::Navigator { kind }) = self.layout.panes.get(&pane).cloned() else {
@@ -2186,6 +2219,9 @@ impl Ui {
                     .nav
                     .get(&(pane, Navigator::Files))
                     .expect("files navigator state exists");
+                if n.touched.active {
+                    return self.open_touched(browser, pane);
+                }
                 Self::file_rows(n).get(n.selected).cloned()
             }
             Navigator::Sessions => {
@@ -2244,20 +2280,7 @@ impl Ui {
                     }
                 }
                 EntryKind::File => {
-                    // Explicit open on a folded rail must reveal the result.
-                    // Wide previews keep the explorer ready for the next row.
-                    let group = self.group();
-                    let folded = self.pane_visible(pane) && !self.pane_visible(group);
-                    let key = FileKey::new(self.current_file_scope(), entry.path);
-                    self.read_file_key(browser, key.clone());
-                    if folded
-                        && self
-                            .layout
-                            .active(group)
-                            .is_some_and(|tab| tab.target == key.target())
-                    {
-                        self.focus_main();
-                    }
+                    self.preview_file(browser, pane, entry.path);
                 }
                 EntryKind::Unsupported => {
                     self.notice = "Unsupported/symlink/hardlinked entry was not followed.".into()

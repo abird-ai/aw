@@ -520,13 +520,17 @@ impl Ui {
                 return c.lines.clone();
             }
         }
-        let (mut lines, activity_links) = if let Some(transcript) = conversation {
-            (crate::tui::markdown::plain_lines(transcript), Vec::new())
+        let (mut lines, activity_links, activity_files) = if let Some(transcript) = conversation {
+            (
+                crate::tui::markdown::plain_lines(transcript),
+                Vec::new(),
+                Vec::new(),
+            )
         } else if matches!(target, Target::Activity) {
             let rows = self.activity_rows(width);
-            (rows.lines, rows.links)
+            (rows.lines, rows.links, rows.file_links)
         } else {
-            (self.content_lines(target, width), Vec::new())
+            (self.content_lines(target, width), Vec::new(), Vec::new())
         };
         if lines.len() > 8192 && *target != Target::Conversation {
             lines.truncate(8192);
@@ -558,6 +562,7 @@ impl Ui {
                 width,
                 revision,
                 activity_links,
+                activity_files,
                 lines: lines.clone(),
             },
         );
@@ -1528,6 +1533,21 @@ impl Ui {
         self.nav.entry((id, kind)).or_default();
 
         if kind == Navigator::Files && rows.height > 0 {
+            if self.nav[&(id, kind)].touched.active {
+                return self.draw_touched(frame, id, rows);
+            }
+            if cfg!(target_os = "linux")
+                && self.layout.files_scope_for(id) == Some(&ScopeId::launch())
+                && (self.launch_activity().is_some() || !self.snapshot.turns.is_empty())
+                && rows.height >= 3
+            {
+                self.link(
+                    frame,
+                    chrome::take_rows(&mut rows, 1),
+                    "f Touched",
+                    Control::Touched(id),
+                );
+            }
             let (display, directory, filter) = {
                 let state = self.nav.entry((id, Navigator::Files)).or_default();
                 (state.display, state.directory.clone(), state.filter.clone())
@@ -2218,14 +2238,21 @@ impl Ui {
         if tab.target == Target::Activity {
             let selected = self.selected_activity_link(tab.id);
             if let Some(view) = self.rendered.get(&tab.id) {
-                for &(row, anchor) in &view.activity_links {
+                // File detail rows share their Tool's destination, not its
+                // keyboard stop or selection highlight.
+                for (&(row, anchor), file) in view
+                    .activity_links
+                    .iter()
+                    .map(|link| (link, false))
+                    .chain(view.activity_files.iter().map(|link| (link, true)))
+                {
                     let Some(offset) = row.checked_sub(start) else {
                         continue;
                     };
                     let Some(line) = visible.get_mut(offset) else {
                         continue;
                     };
-                    if selected == Some(anchor) {
+                    if !file && selected == Some(anchor) {
                         *line = Line::styled(
                             format!("› {}", line_plain_text(line).trim_start()),
                             palette.selected_style(),
@@ -2236,7 +2263,11 @@ impl Ui {
                             area: Rect {
                                 y: text_area.y + offset as u16,
                                 height: 1,
-                                width: text_area.width.min(18),
+                                width: if file {
+                                    text_area.width
+                                } else {
+                                    text_area.width.min(18)
+                                },
                                 ..text_area
                             },
                             hit: Hit::Activity {
