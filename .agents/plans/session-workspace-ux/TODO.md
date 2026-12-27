@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `384e796a` — Filtered Activity
+
+- [x] Check published Jobs for a selected File or Problems row's Turn.
+  Restore the filter, tool selection and scroll position on Back.
+
 ### `715e44cb` — Same-path review
 
 - [x] Check launch edits and the next draft across independent
@@ -281,7 +286,26 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Filtered Activity → Turn Jobs · Linux**
+**Launch Files navigation · Linux**
+
+- On `384e796a`, switching to Sessions and back lost Changed and selected
+  the first row of All files. The same launch pane and container now keep
+  completed navigation state, not pending work. Rebinding that reader or
+  restoring a layout discards it. No change to remote or added root access.
+- `cargo test --locked --offline -j 2 -p aw-cli --bin aw -- workspace::`:
+  252 passed, one ignored. Checked completed and cancelled searches, old
+  replies, history loss and retired comparison requests. Formatting,
+  strict CLI Clippy and Workspace-only compilation passed (two existing
+  warnings).
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`:
+  26/26 plus three repeats of both switches. Sessions → Files opened
+  the selected mixed edit. Git → Files restored the Touched filter
+  and its file's Activity after viewing staged and unstaged changes.
+- `python3 -B examples/sdk-client/test_remote_workspace.py --aw "$AW_BIN" --native`:
+  two loopback owners passed replacement, reconnect, revocation and
+  unavailable Review checks. Original Local File, draft and shell survived.
+
+**Filtered Activity → Turn Jobs · `384e796a` · Linux**
 
 - On `715e44cb`, a selected Batch in File Activity had no Turn Jobs
   action. **b** now checks only an explicit File or Problems selection.

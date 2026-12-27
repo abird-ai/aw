@@ -65,6 +65,11 @@
   the disk. **Enter** previews a file or lists the selected directory
   in All files. Listing a directory doesn't count as reading its children.
   Touched shows the latest operation, age and Actor per path, not a diff.
+- With Explorer focused, **Alt+1** opens Sessions, **Alt+2** Files and
+  **Alt+3** Git. Returning to the same launch Files pane keeps completed
+  filters and selections. Switching away discards pending Files results.
+  Press **c** to retry an interrupted comparison. Reconnecting the reader
+  or restoring a layout resets its navigation state.
 - In that same Files pane, **c** opens or rechecks **Changed**. The
   background reader checks up to 32 observed edits against the file bytes
   at inspection time, not against Git or a cached preview. **Changed**

@@ -151,6 +151,13 @@ struct FindState {
     committed: bool,
 }
 
+#[derive(PartialEq, Eq)]
+enum FileView {
+    Navigator,
+    Parked,
+    Document(String),
+}
+
 #[derive(Default)]
 struct NavState {
     touched: touched::Cursor,
@@ -807,7 +814,7 @@ pub struct Ui {
     #[cfg(all(feature = "net", feature = "surfaces"))]
     pub(super) remote_catalog: Option<super::remote::Catalog>,
     file_epoch: u64,
-    file_bindings: BTreeMap<Id, (ScopeId, Option<Id>, Option<String>)>,
+    file_bindings: BTreeMap<Id, (ScopeId, Option<Id>, FileView)>,
     palette_file_scope: ScopeId,
     palette_file_container: Option<Id>,
     file_find_dirty: BTreeSet<Id>,
@@ -2278,15 +2285,6 @@ impl Ui {
             })
         };
         if let Some(pane) = pane {
-            let leaving_files = matches!(
-                self.layout.panes.get(&pane),
-                Some(Pane::Navigator {
-                    kind: Navigator::Files
-                })
-            ) && kind != Navigator::Files;
-            if leaving_files {
-                self.cancel_file_searches(Some(pane));
-            }
             self.apply(Action::SetNavigator { pane, kind });
             self.apply(Action::Focus(pane));
         } else {

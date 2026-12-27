@@ -200,20 +200,30 @@ impl Ui {
 
     pub(super) fn reconcile_file_views(&mut self) {
         let mut bindings = BTreeMap::new();
-        for (pane, kind) in &self.layout.panes {
-            if matches!(
-                kind,
-                Pane::Navigator {
-                    kind: Navigator::Files
-                }
-            ) {
-                if let Some(scope) = self.layout.files_scope_for(*pane) {
-                    bindings.insert(
-                        *pane,
-                        (scope.clone(), self.layout.files_container_for(*pane), None),
-                    );
-                }
-            }
+        for (&pane, descriptor) in &self.layout.panes {
+            let Pane::Navigator { kind } = descriptor else {
+                continue;
+            };
+            let Some(container) = self.layout.container_for(pane) else {
+                continue;
+            };
+            let Some(scope) = self
+                .layout
+                .files_container(container)
+                .and_then(|c| c.files_scope.as_ref())
+            else {
+                continue;
+            };
+            let view = if *kind == Navigator::Files {
+                FileView::Navigator
+            } else if *scope == ScopeId::launch() && self.file_bindings.contains_key(&pane) {
+                // The same launch container remembers Files under Git and Sessions.
+                // Visibility changes still fence work; parked panes cannot read.
+                FileView::Parked
+            } else {
+                continue;
+            };
+            bindings.insert(pane, (scope.clone(), Some(container), view));
         }
         for (tab, descriptor) in &self.layout.tabs {
             if let Target::File { scope_id, path } = &descriptor.target {
@@ -221,19 +231,41 @@ impl Ui {
                     .layout
                     .group_for(*tab)
                     .and_then(|group| self.layout.container_for(group));
-                bindings.insert(*tab, (scope_id.clone(), container, Some(path.clone())));
+                bindings.insert(
+                    *tab,
+                    (
+                        scope_id.clone(),
+                        container,
+                        FileView::Document(path.clone()),
+                    ),
+                );
             }
         }
         if self.file_bindings != bindings {
-            for (pane, binding) in &self.file_bindings {
-                if binding.2.is_none() && bindings.get(pane) != Some(binding) {
-                    self.nav.remove(&(*pane, Navigator::Files));
+            for (&pane, (scope, container, view)) in &self.file_bindings {
+                if matches!(view, FileView::Document(_)) {
+                    continue;
+                }
+                let key = (pane, Navigator::Files);
+                match bindings.get(&pane) {
+                    Some((next, owner, target)) if scope == next && container == owner => {
+                        if *view == FileView::Navigator && *target == FileView::Parked {
+                            if let Some(state) = self.nav.get_mut(&key) {
+                                state.park_files();
+                            }
+                        }
+                    }
+                    _ => {
+                        self.nav.remove(&key);
+                    }
                 }
             }
             let changed = bindings
                 .iter()
                 .filter_map(|(tab, binding)| {
-                    binding.2.as_ref()?;
+                    let FileView::Document(_) = &binding.2 else {
+                        return None;
+                    };
                     let old = self.file_bindings.get(tab);
                     (old.is_some_and(|old| old.0 != binding.0 || old.2 != binding.2))
                         .then_some(*tab)
@@ -362,8 +394,18 @@ impl Ui {
         self.discard_selection(tab);
     }
 
-    pub(super) fn reset_file_lifetime(&mut self) {
+    pub(super) fn reset_file_lifetime(&mut self, rebound: Option<&ScopeId>) {
         self.document_return = None;
+        // A restored layout can reuse pane IDs. A reconnect can reuse a path.
+        // Retire both visible and parked state from the old binding.
+        self.nav.retain(|(pane, kind), _| {
+            *kind != Navigator::Files
+                || rebound.is_some_and(|scope| {
+                    self.file_bindings
+                        .get(pane)
+                        .is_some_and(|(current, _, _)| current != scope)
+                })
+        });
         self.invalidate_file_work();
         let tabs = self
             .layout
@@ -1497,6 +1539,15 @@ mod tests {
         ui.apply(Action::Focus(nav));
         ui.nav.entry((nav, Navigator::Files)).or_default().filter = "lib".into();
         ui.search_file_filter(&browser, nav, "lib");
+        let search = next_reply(ui.ticket, &mut ui, &mut browser);
+        ui.response(search);
+        ui.set_navigator(Navigator::Git);
+        ui.set_navigator(Navigator::Files);
+        let parked = &ui.nav[&(nav, Navigator::Files)];
+        assert_eq!(parked.filter, "lib");
+        assert!(parked.search_results.iter().any(|e| e.path == "src/lib.rs"));
+        ui.nav.get_mut(&(nav, Navigator::Files)).unwrap().filter = "src".into();
+        ui.search_file_filter(&browser, nav, "src");
         let old_search = next_reply(ui.ticket, &mut ui, &mut browser);
         let saved = ui.layout.clone();
         ui.apply(Action::SetNavigator {
@@ -1512,7 +1563,7 @@ mod tests {
         assert!(ui
             .nav
             .get(&(nav, Navigator::Files))
-            .is_none_or(|nav| nav.search_results.is_empty()));
+            .is_none_or(|nav| nav.search_results.is_empty() && nav.filter.is_empty()));
         let key = FileKey::new(ScopeId::launch(), "src/lib.rs".into());
         pump(&mut ui, &mut browser, |ui| {
             ui.files

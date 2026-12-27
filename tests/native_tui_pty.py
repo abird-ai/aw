@@ -533,6 +533,8 @@ class NativeTerminal(unittest.TestCase):
             (folder / "first.txt").write_text("initial")
             (folder / "note.txt").write_text("SelectedChange")
             self.expect(b"Mixed", b"c")
+            self.expect(b"Regular", b"\x1b1")  # Sessions
+            self.expect(b"Recheck", b"\x1b2")  # Files
             self.expect(b"SelectedChange", b"\r")
             # Touched keeps its own cursor. Reinserting the first row
             # there must not shift the Changed selection on return.
@@ -658,6 +660,10 @@ class NativeTerminal(unittest.TestCase):
         start = len(self.output)
         self.expect(b"initial", b"\x1b[B\x1b[B\r")  # index → working tree
         self.assertIn(b"INDEX_V1", self.output[start:])
+        start = len(self.output)
+        self.expect(b"edit  note.txt", b"\x1b2")  # return to the filtered Touched pane
+        self.assertIn(b": note", self.output[start:])
+        self.expect(b"node", b"\r\x1bwa")  # open the same file and its Activity
         self.expect(LEAVE, b"\x1bOP/quit\r")
         self.finished(0)
         self.assertEqual(index.read_bytes(), original)

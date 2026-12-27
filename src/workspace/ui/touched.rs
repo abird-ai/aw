@@ -34,6 +34,23 @@ pub(super) struct Reply {
 }
 
 impl NavState {
+    pub(super) fn park_files(&mut self) {
+        // An interrupted list or search isn't a completed (possibly empty)
+        // result. Do not resubmit recursive searches on return.
+        if self.pending.is_some() || self.search_pending.is_some() {
+            *self = Self {
+                touched: std::mem::take(&mut self.touched),
+                display: self.display,
+                ..Default::default()
+            };
+        }
+        // An in-flight check needs an explicit retry. Completed checks
+        // remain labelled as snapshots until new history invalidates them.
+        if let Some(check) = &mut self.touched.check {
+            check.pending = None;
+        }
+    }
+
     pub(super) fn selection(&mut self) -> &mut usize {
         if self.touched.active {
             &mut self.touched.position_mut().selected
@@ -110,6 +127,10 @@ impl Cursor {
     }
 
     fn reconcile(&mut self, before: Option<&Activity>, after: Option<&Activity>) {
+        if after.is_none() {
+            self.latest = Position::default();
+            self.changed = Position::default();
+        }
         // Remap while both histories are visible. Never retain a path name
         // or a checked version across a reader change.
         self.changed_path = self.changed_path.and_then(|ordinal| {
@@ -188,10 +209,14 @@ impl Ui {
         }
         for (&(pane, kind), state) in &mut self.nav {
             if kind != Navigator::Files
-                || self.layout.files_scope_for(pane) != Some(&ScopeId::launch())
+                || !self
+                    .file_bindings
+                    .get(&pane)
+                    .is_some_and(|(scope, _, _)| *scope == ScopeId::launch())
             {
                 continue;
             }
+            // Parked panes must not revive an earlier Actor's checked rows.
             state.touched.reconcile(before, after);
             if state.touched.active {
                 self.hit_regions.retain(|region| {
@@ -587,7 +612,9 @@ fn changed_uses_the_edit_not_the_latest_touch_and_retires_old_checks() {
     next.record(3, "first".into(), None, FileFact::Read("another".into()));
     cursor.reconcile(Some(&activity), Some(&next));
     assert_eq!(cursor.changed_path, Some(2));
+    cursor.changed.filter = "other".into();
     cursor.reconcile(Some(&next), None);
+    assert!(cursor.changed.filter.is_empty());
     assert_eq!(cursor.changed_path, None);
     assert!(cursor.rows(&activity).next().is_none());
     cursor.check = None;
@@ -630,6 +657,17 @@ fn touched_tracks_the_latest_observation_and_preserves_both_cursors() {
     assert_eq!((path, latest.call.as_str()), ("notes", "again"));
     state.set_query("NOT".into());
     assert_eq!(state.touched.rows(&next).count(), 1);
+    let request = Arc::new(());
+    let retired = Arc::downgrade(&request);
+    state.touched.check = Some(Check {
+        pending: Some(request),
+        inspected: None,
+    });
+    state.park_files();
+    assert!(retired.upgrade().is_none());
+    assert!(state.touched.check.as_ref().unwrap().pending.is_none());
+    state.touched.check = None;
+    assert_eq!(state.query(), "NOT");
     state.touched.active = false;
     assert_eq!(state.query(), "work");
     assert_eq!(*state.selection(), 4);

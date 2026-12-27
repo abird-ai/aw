@@ -498,19 +498,9 @@ impl Ui {
                 }
                 match self.file_scopes.rebind(&scope, grant) {
                     Ok(()) => {
-                        self.reset_file_lifetime();
+                        self.reset_file_lifetime(Some(&scope));
                         self.files.retain(|key, _| key.scope_id != scope);
                         self.file_lines.retain(|key, _| key.scope_id != scope);
-                        let navigators = self
-                            .layout
-                            .panes
-                            .keys()
-                            .filter(|pane| self.layout.files_scope_for(**pane) == Some(&scope))
-                            .copied()
-                            .collect::<Vec<_>>();
-                        for pane in navigators {
-                            self.nav.remove(&(pane, Navigator::Files));
-                        }
                         self.reconcile_layout_state();
                         self.notice = "Files folder reconnected; Agent unchanged.".into();
                     }
@@ -770,7 +760,7 @@ impl Ui {
                 match result {
                     Ok(Some(layout)) => {
                         self.center.forget_return();
-                        self.reset_file_lifetime();
+                        self.reset_file_lifetime(None);
                         self.reset_git_lifetime();
                         self.container_last_group.clear();
                         self.layout = layout;
@@ -807,7 +797,7 @@ impl Ui {
                             return;
                         }
                         self.center.forget_return();
-                        self.reset_file_lifetime();
+                        self.reset_file_lifetime(None);
                         self.reset_git_lifetime();
                         self.container_last_group.clear();
                         self.layout = layout;
