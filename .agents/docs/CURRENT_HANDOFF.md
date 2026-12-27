@@ -264,10 +264,14 @@
   [browser](BROWSER-WORKSPACE.md#workspace-navigation) behavior.
 - **Verified local workflows.** Native Git can inspect a pinned branch or
   HEAD at the launch checkout. In Linux Files, **f** opens Touched;
-  **c** checks observed edits independently of staged and unstaged Git
-  changes. Focus an observed file and press **a** for its calls. In
-  Activity → All, **b** checks the selected turn's published local roots.
-  Esc restores the source tool and scroll position. In Subagents, use
+  **c** checks observed edits independently of Git. For a partial check,
+  select an unchecked edit and press **c** to prioritize it within 32 reads.
+  Returning from Git or Sessions keeps completed launch Files selections.
+  Focus an observed file and press **a** for its calls. Select a row in
+  File Activity, Problems or All and press **b** when the owner is idle.
+  This checks the whole turn's published local roots, not its output.
+  **n** requests the next page; **Esc** restores the filter, tool and
+  scroll position. In Subagents, use
   **Inspect Main** for a read-only view, not **Resume Main**.
   Browser restart distinguishes a saved write from current file evidence,
   even with identical bytes. Changed → Changes → Back retained focus at

@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `b59f50b3` — Idle-only Job inspection
+
+- [x] Keep Activity readable without offering or queuing Job checks while
+  the owner is pending, busy or failed. Require explicit inspection on return.
+
 ### `767d1104` — Bounded edit checks
 
 - [x] Prioritize the selected mutation on native Recheck. Report partial
@@ -296,7 +301,7 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Job checks during a Turn · Linux**
+**Job checks during a Turn · `b59f50b3` · Linux**
 
 - On `767d1104`, Activity offered Jobs while the second Turn held the
   owner. The failed shortcut left a busy warning even after completion.
@@ -749,14 +754,24 @@ existing fixtures and record commands, results and revision here.
   readable focus, no-colour states, no jumping under updates, pinned split
   and terminal resize. Confirm slow peer or large tree doesn't block local
   input. Review visual quality with the owner on both surfaces.
-- [x] **Rust and native follow-up · `f99cbb37`.** Isolated Linux root dev
+- [x] **Rust and native follow-up · `f99cbb37`, `b59f50b3`.** Linux root dev
   shell, `cargo fmt --all -- --check` and `cargo test --workspace --locked
   --offline -j 2 --no-fail-fast`: `--lib --bins --tests --example recent_pinned`
   (`--test-threads=8`, 3,493 passed, 24 ignored across 123 targets) and
   `--doc` (12 passed across 41 targets, no outer runner).
   `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v` passed
-  24/24 on the workspace-built CLI. [Opt-in tests](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)
-  counted separately. No new frontend, release or visual acceptance run.
+  24/24 then 28/28 on the respective workspace-built CLIs, with isolated
+  HOME, XDG, temporary files, Git repositories and loopback networking.
+- [x] **Additional Linux checks · `b59f50b3`.** Of the 24 ignored tests,
+  19 passed separately: [Node and SQLite](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)
+  (13), [SDK copy, dotlink and Bubblewrap](../dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
+  (5) and the Store helper in the distinct-member command above (1).
+  Native and Chrome dropped the withdrawn pin without retargeting the
+  local draft. Not run: four publication/contention measurements and the
+  separate two-UID namespace test.
+  `python3 -B examples/sdk-client/test_web_approval.py --aw "$AW_BIN"
+  --chrome "$CHROME"` passed repair, recovery, first send, mixed Batch
+  Activity and cold file history. No release or owner acceptance implied.
 - [x] **Combined product gate · `1b2eb4f4`.** Linux root dev shell, isolated
   HOME/XDG and loopback. `bash scripts/bootstrap.sh` (108 locked packages),
   `cargo fmt --all -- --check`, `python3 -B tests/release_output.test.py`

@@ -109,7 +109,7 @@ shared execution, Store or disclosure contracts for these trials.
 
 ## Tests and verification
 
-- [x] **Opt-in owner checks · `f99cbb37`.** Isolated Linux test binaries
+- [x] **Opt-in owner checks · `f99cbb37`, `b59f50b3`.** Isolated Linux binaries
   from the [workspace run](../session-workspace-ux/TODO.md#tests-and-verification),
   `--ignored --test-threads=1`. Node 24.20: `extension_settings` (1),
   `actions` (5), `agent_members` (4), `jobs_list` filters `action_read::`

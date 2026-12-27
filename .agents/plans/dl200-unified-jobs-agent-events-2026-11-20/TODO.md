@@ -44,8 +44,8 @@ through settlement without a stream read, ACK or recovery action.
 At `71e2aab3`, nine Graphs paged 8 → 1 → 8 through the original Turn
 continuation and fresh checks. At `384e796a`, File Activity returned an
 empty page for a failed synchronous Batch with an observed successful
-edit. A node observation is not a publication grant. Holding the second
-Turn's loopback response kept the feed readable but disabled Job checks.
+edit. A node observation is not a publication grant. At `b59f50b3`, holding
+the second Turn's response kept the feed readable but disabled Job checks.
 Only an explicit selection after release opened the first Turn's Graph.
 [Linux checks](../session-workspace-ux/TODO.md#tests-and-verification).
 
@@ -58,6 +58,18 @@ Separately, `cargo build --locked --offline -j 2 -p aw-owner-client-example
 A lost ACK reply and a later unsent ACK needed different recovery;
 the SDK exported the original 32,775 bytes after reopening. Neither
 operation grants Activity control or delivery credit.
+
+**Linux consumer rerun · `b59f50b3`.** Both Actions and the SDK copy
+passed again. The `aw-mcp` tests `--ignored live_dotlink_stdio` passed
+with `AW_DOTLINK_STDIO_TEST_BIN` pointing to the local working-tree build.
+Typed media survived transport. Reading the tail and a later range did
+not authorize ACK across an unread prefix. Not a clean dotlink build.
+
+Both `sandbox_repository --ignored` and `sandbox_bash --ignored` passed
+with `AW_TEST_BWRAP` and `AW_TEST_BASH` set and `AW_TEST_RUNTIME_DIRS`
+limited to Bash and its loader/libraries. Verified read-only input,
+writable output, loopback isolation and the same profile for direct and
+Graph Bash. Not strong containment or approval to release a physical claim.
 
 **Consumer rule:** trace admission, effect and recovery.
 Change the shared owner only if the consumer would duplicate policy or
