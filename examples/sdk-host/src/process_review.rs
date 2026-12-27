@@ -300,12 +300,21 @@ async fn reload_review(
     agent: Agent,
     binding: ProcessHandlerBinding,
     authority: &EventHandlerAuthority,
-) -> Result<ProcessInstallation> {
+    after_restart: bool,
+) -> Result<(ProcessInstallation, u64)> {
     let next = LOCATIONS.launch(node);
     let changes = [LOCATIONS.tool_pin()];
-    let epoch = NonZeroU64::new(2);
+    // Restart advances the registration but never reruns the first Tool.
+    let (revision, next_epoch, calls) = if after_restart {
+        (2, 3, "0/0")
+    } else {
+        (1, 2, "1/1")
+    };
+    let epoch = NonZeroU64::new(next_epoch);
     assert!(matches!(
-        original.reload(registry, 1, &next, epoch, &changes).await,
+        original
+            .reload(registry, revision, &next, epoch, &changes)
+            .await,
         Err(Error::Conflict("Tool registration still has live bindings"))
     ));
 
@@ -321,12 +330,16 @@ async fn reload_review(
         COUNTS.tool
     );
     assert!(matches!(
-        original.reload(registry, 1, &next, epoch, &changes).await,
+        original
+            .reload(registry, revision, &next, epoch, &changes)
+            .await,
         Err(Error::Conflict("Tool registration still has live bindings"))
     ));
     drop(retained);
     assert!(matches!(
-        original.reload(registry, 1, &next, epoch, &changes).await,
+        original
+            .reload(registry, revision, &next, epoch, &changes)
+            .await,
         Err(Error::Conflict("native definition still has live users"))
     ));
     assert_eq!(
@@ -341,13 +354,13 @@ async fn reload_review(
         .push("scribe=--incompatible-state".into());
     assert!(matches!(
         original
-            .reload(registry, 1, &incompatible, epoch, &changes)
+            .reload(registry, revision, &incompatible, epoch, &changes)
             .await,
         Err(Error::Denied(
             "Process declaration differs from host contract"
         ))
     ));
-    assert_eq!(registry.revision()?, 1);
+    assert_eq!(registry.revision()?, revision);
     let old = original.members();
     let status = old
         .callbacks
@@ -361,11 +374,13 @@ async fn reload_review(
         .invoke(call(&CancellationToken::new(), 0), Body::new(json!(""))?)
         .await?
         .unwrap();
-    assert_eq!(answer.get(), "1/1");
+    assert_eq!(answer.get(), calls);
 
-    let fresh = original.reload(registry, 1, &next, epoch, &changes).await?;
+    let fresh = original
+        .reload(registry, revision, &next, epoch, &changes)
+        .await?;
     let published = registry.snapshot()?;
-    assert_eq!(published.revision(), 2);
+    assert_eq!(published.revision(), revision + 1);
     assert!(published.tool_spec(&old.tools[0]).is_err());
     assert!(published.hook(&old.hooks[0]).is_err());
     assert!(published.view(&old.agent_views[0]).is_err());
@@ -376,27 +391,28 @@ async fn reload_review(
         original.package_revision(),
         fresh.package_revision()
     );
-    Ok(fresh)
+    Ok((fresh, next_epoch))
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let node = std::env::var("AW_NODE")?;
     let mut stdin = false;
-    let mut mode = None;
+    let (mut lose_reply, mut reload, mut withdraw) = (false, false, false);
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--stdin" => stdin = true,
-            "--lose-reply" | "--reload" | "--withdraw" if mode.is_none() => mode = Some(arg),
+            "--lose-reply" if !withdraw && !lose_reply => lose_reply = true,
+            "--reload" if !withdraw && !reload => reload = true,
+            "--withdraw" if !lose_reply && !reload && !withdraw => withdraw = true,
             _ => {
                 return Err(
-                    "usage: process_review [--stdin] [--lose-reply | --reload | --withdraw]".into(),
+                    "usage: process_review [--stdin] [[--lose-reply] [--reload] | --withdraw]"
+                        .into(),
                 )
             }
         }
     }
-    let lose_reply = mode.as_deref() == Some("--lose-reply");
-    let reload = mode.as_deref() == Some("--reload");
     let source = if stdin {
         let mut text = String::new();
         std::io::stdin().take(8193).read_to_string(&mut text)?;
@@ -435,8 +451,7 @@ async fn main() -> Result<()> {
     if lose_reply {
         opts.child_args.push("scribe=--withhold-reply".into());
     }
-    let (installed, key) = install(&registry, 0, NonZeroU64::MIN, &opts, &selector).await?;
-    let members = installed.members();
+    let (mut installed, key) = install(&registry, 0, NonZeroU64::MIN, &opts, &selector).await?;
     assert_eq!(registry.revision()?, 1);
 
     // Registration is not a disclosure decision, Tool grant or subscription.
@@ -501,8 +516,9 @@ async fn main() -> Result<()> {
         .await?
         .unwrap();
     assert_eq!(reviewed.get(), &format!("Trailing whitespace: {lines}"));
+    let original_grant = agent.permitted_tool_binding(&actor, TOOL)?;
     record(&registry, &installed, &state, lines, lose_reply, &cancel).await?;
-    if lose_reply {
+    let agent = if lose_reply {
         assert_eq!(
             binding.suspend_if_retired(&authority)?.unwrap().state,
             EventHandlerState::Suspended
@@ -529,18 +545,55 @@ async fn main() -> Result<()> {
         assert_eq!(registry.revision()?, 2);
         assert!(registry
             .snapshot()?
-            .action(&members.callbacks.actions[0])
+            .action(&installed.members().callbacks.actions[0])
             .is_err());
-        (_, binding) = attach(&registry, &fresh)?;
+        installed = fresh;
+        (_, binding) = attach(&registry, &installed)?;
+        assert_eq!(
+            binding.poll(&authority)?,
+            EventHandlerPoll::Delivery(pending.clone())
+        );
         println!("Lost reply: inspected commit, drained old Agent and reattached; no replay.");
-    } else if reload {
-        let old_grant = agent.permitted_tool_binding(&actor, TOOL)?;
-        let fresh =
-            reload_review(&node, &mut registry, &installed, agent, binding, &authority).await?;
+        None
+    } else {
+        Some(agent)
+    };
+    if reload {
+        let active = match agent {
+            Some(agent) => agent,
+            None => {
+                let mut restarted = activate(&registry, &installed)?;
+                assert!(grant(&mut restarted, 1).is_err());
+                grant(&mut restarted, 2)?;
+                assert!(restarted
+                    .revalidate_tool_binding(&actor, &original_grant)
+                    .is_err());
+                restarted
+            }
+        };
+        let old_grant = active.permitted_tool_binding(&actor, TOOL)?;
+        let (fresh, epoch) = reload_review(
+            &node,
+            &mut registry,
+            &installed,
+            active,
+            binding,
+            &authority,
+            lose_reply,
+        )
+        .await?;
         (_, binding) = attach(&registry, &fresh)?;
         let mut next = activate(&registry, &fresh)?;
         assert!(grant(&mut next, 1).is_err());
-        grant(&mut next, 2)?;
+        if lose_reply {
+            assert!(grant(&mut next, 2).is_err());
+        }
+        grant(&mut next, epoch)?;
+        if lose_reply {
+            assert!(next
+                .revalidate_tool_binding(&actor, &original_grant)
+                .is_err());
+        }
         assert!(next.revalidate_tool_binding(&actor, &old_grant).is_err());
         let first = source.lines().position(|line| line.ends_with([' ', '\t']));
         let expected = match first {
@@ -548,7 +601,7 @@ async fn main() -> Result<()> {
             None => "0 (clean)".into(),
         };
         assert_eq!(review(&mut next, &source).await?, expected);
-    } else if mode.as_deref() == Some("--withdraw") {
+    } else if withdraw {
         drop(agent);
         // A live Handler still owns its executor. Refusal changes nothing.
         assert!(matches!(
@@ -561,6 +614,7 @@ async fn main() -> Result<()> {
         );
         assert_eq!(installed.withdraw(&mut registry, 1)?, 2);
         let empty = registry.snapshot()?;
+        let members = installed.members();
         assert!(empty.tool_spec(&members.tools[0]).is_err());
         assert!(empty.event_handler(&members.callbacks.handlers[0]).is_err());
         assert!(empty.durable_state_descriptor(&key).is_err());

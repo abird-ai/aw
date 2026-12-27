@@ -94,6 +94,7 @@ cargo run --offline --locked -p aw-host \
   --example process_review
 printf 'fn main() {  \n}\n' | target/debug/examples/process_review --stdin
 target/debug/examples/process_review --lose-reply
+target/debug/examples/process_review --lose-reply --reload
 target/debug/examples/process_review --withdraw
 printf 'fn main() {\n    run();  \n}\n' | target/debug/examples/process_review --stdin --reload
 ```
@@ -112,7 +113,7 @@ printf 'fn main() {\n    run();  \n}\n' | target/debug/examples/process_review -
   pinned Agent, restarts the same offer and acknowledges the original
   receipt without repeating the callback. SQLite is in memory: this tests
   **child** loss, not host crash recovery.
-- `--reload` instead selects `scribe@review.2` with `whitespace.2` for the
+- `--reload` selects `scribe@review.2` with `whitespace.2` for the
   same Tool. The host first tries with a bound Agent, a retained Tool
   selection and a live Handler; each blocks replacement. After suspension,
   a candidate that reinterprets the count as bytes fails and the original
@@ -120,7 +121,11 @@ printf 'fn main() {\n    run();  \n}\n' | target/debug/examples/process_review -
   publishes all callbacks together. A fresh Agent and grant on the same
   branch produce `1 (first: line 2)` for the input above. The original
   record, State sequence and pending delivery are preserved. No second write.
-- `--withdraw` shows why the Handler must be suspended first. After
+- `--lose-reply --reload` combines both steps. The exact restart must
+  recover the same delivery with zero Tool calls before the host tries
+  a changed implementation. Neither earlier grant works after reload.
+  Only the explicit second review runs the new Tool.
+- `--withdraw` separately requires Handler suspension. After
   [withdrawal](../../.agents/docs/SDK.md#withdraw-a-configured-live-abi-3-package),
   the original State binding fails. The host explicitly reinstalls
   `review.1` with a newer Tool epoch, binds the same findings contract

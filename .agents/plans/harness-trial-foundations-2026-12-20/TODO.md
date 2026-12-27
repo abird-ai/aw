@@ -6,6 +6,7 @@ Base: `3dd3498545e8c5cc023d49237060d5f9625f7815`
 
 ## Committed
 
+- `1f309871` — reject withdrawn Tool epochs before starting a candidate.
 - Existing baseline, not completion of this plan: [local coding features](PARITY.md#codex-strong-local-pieces-not-complete-daily-delivery),
   native candidate preparation, exact admission, paired membership and
   provisional scoring.
@@ -106,6 +107,14 @@ shared execution, Store or disclosure contracts for these trials.
 
 ## Tests and verification
 
+- [x] **Combined loss and reload.** Ran the `aw-host` example
+  `process_review --lose-reply --reload` with Node 24, built offline
+  with `process-handler-events,process-views,aw-extensions/store-state`.
+  Fixture and clean stdin passed. The exact restart saw zero Tool calls,
+  the incompatible reload failed, and the approved Tool required epoch 3.
+  Two Turns retained the original Tool result, State sequence 1 and
+  one delivery through final ACK. Default, individual modes and nine
+  `process_handler` tests passed. Child loss only; no host restart.
 - [x] **Withdrawn Tool epoch.** An unavailable executable exposed late
   rejection on reinstall. Reject epoch 8 before discovery, keep revision 4
   intact, then install epoch 9 without reviving old keys. Node 24
