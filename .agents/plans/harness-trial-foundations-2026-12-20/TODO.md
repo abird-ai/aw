@@ -109,6 +109,14 @@ shared execution, Store or disclosure contracts for these trials.
 
 ## Tests and verification
 
+- [x] **Opt-in owner checks · `f99cbb37`.** Isolated Linux test binaries
+  from the [workspace run](../session-workspace-ux/TODO.md#tests-and-verification),
+  `--ignored --test-threads=1`. Node 24.20: `extension_settings` (1),
+  `actions` (5), `agent_members` (4), `jobs_list` filters `action_read::`
+  and `cancel::` (2) passed. The original Process stop receipt survived
+  reply loss and reopen. SQLite 3.53.3: `native_source_rpc` filter
+  `empty_baseline::` passed. A publication fault preserved task custody
+  for explicit recovery or abandonment. No provider request.
 - [x] **Offline recovery · 2026-12-27.** Linux, locked/offline, isolated
   fixtures. `test_web_approval.py` over HTTP and `--native` each recovered
   three decisions after restart (repair, decline, stale write). The three

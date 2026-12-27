@@ -263,17 +263,20 @@
   before extending [native](WORKSPACE.md#native-surfaces) or
   [browser](BROWSER-WORKSPACE.md#workspace-navigation) behavior.
 - **Verified local workflows.** Native Git can inspect a pinned branch or
-  HEAD at the launch checkout. In Linux Files, **f** opens Touched.
-  Focus an observed file and press **a** for its calls; follow a tool into
-  Conversation and return with Esc twice. No new reader or attachment.
+  HEAD at the launch checkout. In Linux Files, **f** opens Touched;
+  **c** checks observed edits independently of staged and unstaged Git
+  changes. Focus an observed file and press **a** for its calls. In
+  Activity → All, **b** checks the selected turn's published local roots.
+  Esc restores the source tool and scroll position. In Subagents, use
+  **Inspect Main** for a read-only view, not **Resume Main**.
   Browser restart distinguishes a saved write from current file evidence,
   even with identical bytes. Changed → Changes → Back retained focus at
   390 px. Native PTY and narrow no-colour checks passed.
 - **Open UX gates.** [Owner review](../plans/session-workspace-ux/TODO.md#owner-review),
   [remaining checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
-  and missing owner contracts remain open. Keep live Job/wait, Fleet fan-out
-  and cross-host effects disabled. The owner directed work to continue
-  after `af5ced43`; this was not final UX acceptance.
+  and missing owner contracts remain open. Keep Workspace Job controls,
+  waits, Fleet fan-out and cross-host effects disabled. The owner directed
+  work to continue after `af5ced43`; this was not final UX acceptance.
 
 ## Main plans
 

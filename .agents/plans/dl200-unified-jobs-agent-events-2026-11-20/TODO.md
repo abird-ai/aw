@@ -41,6 +41,16 @@ hidden synchronous success. A separate Bash run followed one Process
 through settlement without a stream read, ACK or recovery action.
 [Linux checks](../session-workspace-ux/TODO.md#tests-and-verification).
 
+**Process Action consumer · `f99cbb37`.** The [opt-in Node checks](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)
+read a selected Turn through its original Actor and journal. A separate
+stop Action could not substitute a Graph or node for the Process root.
+Separately, `cargo build --locked --offline -j 2 -p aw-owner-client-example
+--example copy_finite` and the workspace `jobs_list` binary with
+`AW_COPY_FINITE_EXAMPLE` set and `--ignored copy_finite::` passed.
+A lost ACK reply and a later unsent ACK needed different recovery;
+the SDK exported the original 32,775 bytes after reopening. Neither
+operation grants Activity control or delivery credit.
+
 **Consumer rule:** trace admission, effect and recovery.
 Change the shared owner only if the consumer would duplicate policy or
 custody, bypass a lifetime or replay check, or inherit unbounded work.
@@ -954,8 +964,9 @@ records an operator decision, never a Process result.
   and exact live Follow accept it; a replaced instance only reads status.
   Further downstream work and repins need separate approval.
 
-Keep the wider harness paused and 017 mount/config-v13 frozen. Reuse the
-existing owners, grants and receipts; no new runtime or implied authority.
+Keep the wider harness paused. The separate [Linux mounts and dotlink v13](../017-sandbox-mount-convergence-2026-11-18/TODO.md)
+work was later promoted and published. Reuse the existing owners,
+grants and receipts; no new runtime or implied authority.
 
 Historical Phase 3 checkpoint: manifest-preserving private manual context transfer (local parent `ff12f14cbd429b6fc3c5713df3e3eaf7ec0c1c10`). See [CURRENT_HANDOFF](../../docs/CURRENT_HANDOFF.md) for the latest delta and validation. Store v62 (authority-compatibility epoch), Git recovery v4. Independently verified published AW remote main `0f9807f4` before this local slice. The signed chronology through `38c4775`, current owner map and historical design lineage are in the [November 27 late comprehensive handoff](../../archive/2026-q4/notes/AW-DL200-PHASE3-FULL-COMPREHENSIVE-HANDOFF-2026-11-27-LATE.md), with the [copy-ready next-agent prompt](../../archive/2026-q4/notes/AW-DL200-PHASE3-NEXT-AGENT-2026-11-27-LATE.md); CURRENT_HANDOFF supersedes historical next steps.
 
@@ -5552,7 +5563,7 @@ the grouped phase gates in `IMPLEMENTATION.md` instead.
 - [x] dotlink shared-Process consumer/projection source cut is published at `16475e4`; all AW
       Git deps pin exactly `7c16708`; old `shell_process`/ManagedProcessGuard owner is gone.
 - [x] No AW `.agents/plans/ux/**` content inspected or modified.
-- [x] Sandbox/mount/config-v13 implementation remains frozen.
+- [x] The original DL-200 work did not change sandbox mounts or config v13.
 - [x] DL-200 R5 amendment/reseal recorded; R1–R4 retained as historical provenance.
 - [x] R6 design written across README/SPEC/IMPLEMENTATION/TODO and explicitly sealed;
       Phase 0 + 0B are published and Phase 1 is underway.

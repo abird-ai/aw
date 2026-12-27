@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `f99cbb37` — Dirty launch repository
+
+- [x] Separate an observed edit's restoration from staged and unstaged Git
+  changes. Preserve the failed Batch parent and successful node link.
+
 ### `69d59e98` — Native family rail
 
 - [x] Separate Main inspection and Resume for visible direct relatives.
@@ -266,7 +271,7 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Dirty launch repository · `69d59e98` · Linux**
+**Dirty launch repository · `f99cbb37` · Linux**
 
 - One mixed Batch, three distinct pre-existing versions. Restoring the
   working preimage removed the file from Changed, not Touched. Neither
@@ -276,8 +281,8 @@ surfaces before closing this plan.
   Index bytes unchanged; no staged, committed or concurrent contents
   in either loopback request.
 - `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 24/24
-  plus three focused repeats. Distinct marker bytes avoided a terminal
-  repaint skipping an unchanged letter. Multi-root review remains open.
+  plus three focused repeats on the `69d59e98` CLI. Distinct marker bytes
+  avoided a repaint skipping an unchanged letter. Multi-root review remains open.
 
 **Native family rail · `69d59e98` · Linux**
 
@@ -621,6 +626,14 @@ existing fixtures and record commands, results and revision here.
   readable focus, no-colour states, no jumping under updates, pinned split
   and terminal resize. Confirm slow peer or large tree doesn't block local
   input. Review visual quality with the owner on both surfaces.
+- [x] **Rust and native follow-up · `f99cbb37`.** Isolated Linux root dev
+  shell, `cargo fmt --all -- --check` and `cargo test --workspace --locked
+  --offline -j 2 --no-fail-fast`: `--lib --bins --tests --example recent_pinned`
+  (`--test-threads=8`, 3,493 passed, 24 ignored across 123 targets) and
+  `--doc` (12 passed across 41 targets, no outer runner).
+  `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v` passed
+  24/24 on the workspace-built CLI. [Opt-in tests](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)
+  counted separately. No new frontend, release or visual acceptance run.
 - [x] **Combined product gate · `1b2eb4f4`.** Linux root dev shell, isolated
   HOME/XDG and loopback. `bash scripts/bootstrap.sh` (108 locked packages),
   `cargo fmt --all -- --check`, `python3 -B tests/release_output.test.py`
