@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `8e3c75b0` — Launch Files navigation
+
+- [x] Keep completed Files filters and selections across Git and Sessions
+  in the same launch pane. Discard interrupted work and obsolete replies.
+
 ### `384e796a` — Filtered Activity
 
 - [x] Check published Jobs for a selected File or Problems row's Turn.
@@ -286,7 +291,24 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Launch Files navigation · Linux**
+**Selected edit beyond the read limit · Linux**
+
+- On `8e3c75b0`, all 33 Batch edits succeeded, but Recheck left the last
+  file unverified even though Enter could preview the external edit.
+  The shared reader now marks skipped checks partial. Native Recheck
+  prioritizes the selected mutation within 32 reads. An observed read
+  alone remains ineligible.
+- Locked, offline `cargo test -j 2`: `-p aw-tools-adapter -p aw-surfaces
+  --lib` (355 + 35 passed), `-p aw-cli --lib -- web::` (188 passed, two
+  ignored) and `-p aw-cli --bin aw -- workspace::` (252 passed, one ignored).
+  Formatting, strict affected Clippy and Workspace-only compilation passed
+  (two existing warnings).
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 27/27
+  plus three repeats after correcting split terminal repaint markers.
+  File 33 showed the external edit, file 32 became unchecked, restoration
+  cleared file 33 and the two provider requests contained no external bytes.
+
+**Launch Files navigation · `8e3c75b0` · Linux**
 
 - On `384e796a`, switching to Sessions and back lost Changed and selected
   the first row of All files. The same launch pane and container now keep

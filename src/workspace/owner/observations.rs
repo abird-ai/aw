@@ -58,6 +58,7 @@ impl History {
     pub(in crate::workspace) fn inspect_edits(
         &self,
         access: &Access,
+        selected: Option<usize>,
         active: impl Fn() -> bool,
     ) -> Option<aw_tools_adapter::browse::InspectedPaths> {
         let (root, files) = access.local_files()?;
@@ -66,8 +67,18 @@ impl History {
         if !current() {
             return None;
         }
-        let checked =
-            files.inspect_paths(self.activity.edited_paths().map(|path| (path, true)), valid);
+        // Give the selected edit the first slot in the same read budget.
+        // The ordinal belongs to this history, including read-only paths.
+        let first = selected
+            .and_then(|index| self.activity.paths().nth(index))
+            .map(|(path, _)| path)
+            .filter(|path| self.activity.edit(path).is_some());
+        let remaining = self
+            .activity
+            .edited_paths()
+            .filter(|&path| Some(path) != first);
+        let paths = first.into_iter().chain(remaining);
+        let checked = files.inspect_paths(paths.map(|path| (path, true)), valid);
         current().then_some(checked)
     }
 }

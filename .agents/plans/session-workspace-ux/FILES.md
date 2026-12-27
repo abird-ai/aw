@@ -228,8 +228,11 @@ a fact with uncertain net effect. Never silently keep a copy of every file read.
 The Linux launch reader and standalone browser share `WorkspaceFiles::inspect_paths`
 and `Edit::compare`. The native **c** check covers only observed local edits,
 not arbitrary dirt. Up to 32 version reads per check; inaccessible, missing
-or over-budget endpoints cannot establish a net change. A new observation
-invalidates the prior check. No file contents enter the observation history.
+or over-budget endpoints cannot establish a net change. When the read cap
+leaves edits unchecked, mark the result partial. Native Recheck gives the
+selected edit the first slot, then checks the remaining paths in order.
+Don't combine versions from successive checks. A new observation invalidates
+the prior check. No file contents enter the observation history.
 
 Start with bounded owner-memory review data and existing durable references.
 Coalesce changed-path refresh, page long histories, fetch contents on demand

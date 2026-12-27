@@ -103,6 +103,8 @@ impl WorkspaceFiles {
                     .ok()
                     .map(|text| Sha256::digest(text.as_bytes()).into())
             } else {
+                // Keep visible but unchecked edits distinct from a complete check.
+                result.incomplete |= verify;
                 None
             };
             result.paths.insert(path.to_owned(), version);
@@ -233,12 +235,14 @@ mod tests {
             (".aw-stage-42-0123456789abcdef.tmp", true),
         ];
         let checked = browser.inspect_paths(observed.into_iter(), || true);
+        assert!(!checked.incomplete);
         assert_eq!(checked.paths["ordinary.txt"], None);
         assert_eq!(
             checked.paths[observed[1].0],
             Some(Sha256::digest(b"secret").into())
         );
         let denied = browser.inspect_paths(observed.into_iter(), || false);
+        assert!(denied.incomplete);
         assert!(denied.paths.values().all(Option::is_none));
         fs::remove_dir_all(root).unwrap();
     }

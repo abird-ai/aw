@@ -1431,11 +1431,11 @@ mod branch_reader_tests {
             .access(&ScopeId::launch())
             .unwrap();
         assert!(history.visible(&s, &other).is_none());
-        assert!(history.inspect_edits(&other, || true).is_none());
-        assert!(history.inspect_edits(reader, || false).is_none());
+        assert!(history.inspect_edits(&other, Some(0), || true).is_none());
+        assert!(history.inspect_edits(reader, Some(0), || false).is_none());
         // A successful Batch read is Touched, not a candidate for a version read.
         assert!(history
-            .inspect_edits(reader, || true)
+            .inspect_edits(reader, Some(0), || true)
             .unwrap()
             .paths
             .is_empty());
@@ -1454,7 +1454,7 @@ mod branch_reader_tests {
         std::fs::create_dir(&root)?;
         refresh(&mut host, &view, false);
         assert!(history.visible(&view.snapshot(), reader).is_none());
-        assert!(history.inspect_edits(reader, || true).is_none());
+        assert!(history.inspect_edits(reader, Some(0), || true).is_none());
         assert!(observations::Capture::new(&host, &view, reader.clone()).is_none());
         Ok(())
     }

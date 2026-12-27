@@ -515,6 +515,36 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"Nothing", b"s")
         self.expect(b"\x1b[32;1HTurn 1:" if saved else b"Turn 1:", b"revise\r")
 
+    def test_changed_recheck_reaches_the_selected_edit_past_the_read_limit(self):
+        requests = []
+        names = ["note.txt", *(f"p{i:02}.txt" for i in range(32))]
+        url = self.serve_ollama(requests, dict(name="batch", arguments=dict(ops=[
+            ["edit", {"path": name, "edits": [["initial", "updated"]]}] for name in names
+        ])))
+        with tempfile.TemporaryDirectory() as project:
+            folder = Path(project)
+            for name in names:
+                (folder / name).write_text("initial")
+            self.start_edit_batch(folder, url)
+            self.assertTrue(all((folder / name).read_text() == "updated" for name in names))
+            start = len(self.output)
+            self.expect(b"Changed  note.txt", b"\x1bec")
+            self.assertIn(b"partial", self.output[start:])
+            self.expect(b"unavailable", b"/p31\r")
+            last = folder / "p31.txt"
+            last.write_text("EXTERNAL_ZZ")
+            self.expect(b"Other", b"c")
+            self.expect(b"EXTERNAL_ZZ", b"\r")
+            # The selected file uses one of the 32 reads, not a 33rd read.
+            self.expect(b"Edited", b"/\x15p30\r")
+            self.expect(b"Other", b"/\x15p31\r")
+            last.write_text("initial")
+            self.expect(b"No matches", b"c")
+            self.expect(LEAVE, b"\x1bOP/quit\r")
+            self.finished(0)
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("EXTERNAL_ZZ", json.dumps(requests))
+
     def test_changed_recheck_follows_the_file_not_its_row(self):
         requests = []
         names = ["first.txt", "note.txt", "third.txt"]

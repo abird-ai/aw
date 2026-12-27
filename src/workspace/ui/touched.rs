@@ -262,24 +262,29 @@ impl Ui {
         let Some(access) = self.file_scopes.access(&ScopeId::launch()) else {
             return;
         };
-        let Some(history) = self
-            .snapshot
-            .file_activity
-            .as_ref()
-            .filter(|h| h.visible(&self.snapshot, &access).is_some())
-            .map(Arc::downgrade)
-        else {
+        let Some((history, activity)) = self.snapshot.file_activity.as_ref().and_then(|h| {
+            h.visible(&self.snapshot, &access)
+                .map(|a| (Arc::downgrade(h), a))
+        }) else {
             self.notice = "File history unavailable".into();
             return;
         };
-        if self
+        let cursor = &mut self
             .nav
-            .get(&(pane, Navigator::Files))
-            .and_then(|n| n.touched.check.as_ref())
-            .is_some_and(|c| c.pending.is_some())
-        {
-            return;
+            .entry((pane, Navigator::Files))
+            .or_default()
+            .touched;
+        if let Some(check) = &cursor.check {
+            if check.pending.is_some() {
+                return;
+            }
+            if check.inspected.is_some() {
+                // Navigation and Recheck can arrive before the next paint.
+                let row = cursor.rows(activity).nth(cursor.changed.selected);
+                cursor.changed_path = row.map(|row| row.ordinal);
+            }
         }
+        let selected = cursor.changed_path;
         self.apply(Action::Focus(pane));
         self.input = false;
         self.set_touched(pane, true);
@@ -306,9 +311,9 @@ impl Ui {
         match self.background.try_submit_with_panic(
             "check edits",
             move || {
-                let inspected = history
-                    .upgrade()
-                    .and_then(|h| h.inspect_edits(&access, || request.strong_count() != 0));
+                let inspected = history.upgrade().and_then(|h| {
+                    h.inspect_edits(&access, selected, || request.strong_count() != 0)
+                });
                 reply(request, inspected);
             },
             move || failed(retry, None),
