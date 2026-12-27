@@ -181,10 +181,12 @@ reviews the diff, declines a revert and stops a later Turn. From Minimal,
 it opens Command Center, checks the watched branch's read-only report,
 switches between two private drafts, checks the backward text selection
 and verifies history after an owner restart. On Linux it also opens a fresh
-standalone owner in a dirty subdirectory. Files stays there; Git requires
-an explicit checkout root. Starting at that root, it reviews a linked
-worktree without moving Files, cancels setup, then checks first send, a
-pinned preview, individual reads in a mixed Batch, both Git comparisons and
+standalone owner in a plain folder and a dirty subdirectory. Files stays
+within the launch folder; Git requires an explicit checkout root. At that
+root it reviews a linked worktree without moving Files. Browsing leaves
+the owner Store empty of conversations. With a file pinned, it cancels
+Settings, saves a loopback profile and sends the original draft. It checks
+the saved roots, individual reads in a mixed Batch, Git comparisons and
 file history across external edits, restoration, rename, replacement and
 deletion. After that owner exits, native Activity opens the saved write
 with tools off. Restarting the

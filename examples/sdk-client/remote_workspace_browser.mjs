@@ -533,6 +533,14 @@ const phases = {
     await click(".tool-approval button", "Decline");
     await waitText("File write declined.");
   },
+  async coding_plain(root) {
+    await tab("Files");
+    await click('.file-row[data-item="one.txt"]');
+    await waitText("PlainSource");
+    await click("button.start-here");
+    await until(() => visible("#draft-folder", root), "plain folder draft");
+    assert(!(await requests()).some(r => r.body?.op === "terminal_start"));
+  },
   async coding_subdir() {
     await tab("Files");
     await click('.file-row[data-item="one.txt"]');
@@ -568,18 +576,49 @@ const phases = {
     await click(".draft-place button");
     await waitText("a - b");
   },
-  async coding_launch(root) {
+  async coding_setup([root, url]) {
     await tab("Files");
     await click('.file-row[data-item="calc.py"]');
     await waitText("a - b");
-    const pin = await pinFile();
+    fileTab = await pinFile();
     await click("button.start-here");
     await until(() => visible("#draft-folder", root), "first draft bound to owner");
-    await compose("Repair the arithmetic.", "Send ↑");
+    const prompt = "Repair the arithmetic.";
+    await compose(prompt);
+    const close = async () => {
+      await click('.modal[aria-label="Settings"] button', "Close");
+      assert.equal(await evaluate(form => document.querySelector(form + " textarea").value, composer), prompt);
+      assert(await visible("#draft-folder", root));
+      assert(await visible("#" + CSSescape(fileTab)));
+    };
+    await click(".welcome-actions button", "Set up provider");
+    await close();
+    await click(".welcome-actions button", "Set up provider");
+    await click(".connection-editor summary");
+    await click(".provider-card strong", "Chat Completions compatible");
+    // Let each change settle: editing the endpoint clears the model.
+    for (const [selector, value, event] of [
+      ['input[type="url"]', url, "input"],
+      ['select:has(option[value="none"])', "none", "change"],
+      ['input[placeholder="Explicit model ID"]', "fixture", "input"],
+    ]) {
+      await evaluate((selector, value, event) => {
+        const field = document.querySelector('form[aria-label="Provider connection"] ' + selector);
+        field.value = value;
+        field.dispatchEvent(new Event(event, { bubbles: true }));
+      }, selector, value, event);
+    }
+    await click(".connection-editor button", "Save profile");
+    await waitText("saved as default.");
+    await close();
+    assert(!(await requests()).some(r => r.body?.op === "terminal_start"));
+  },
+  async coding_launch() {
+    await click(composer + " button", "Send ↑");
     await until(() => visible(".approval-diff .cm-content", "a + b"), "first repair proposal");
     await click(".tool-approval button", "Approve once");
     await waitText("Direct repair completed.");
-    assert(await visible("#" + CSSescape(pin)), "file pin survives first send");
+    assert(await visible("#" + CSSescape(fileTab)), "file pin survives first send");
   },
   async coding_files() {
     await tab("Files");

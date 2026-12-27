@@ -461,12 +461,19 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
 revision, not the unchecked journeys or owner acceptance. Reuse the
 existing fixtures and record commands, results and revision here.
 
-- [ ] **Cold open → first message.** Real native PTY and rendered browser,
-  clean profile, no provider and no previous conversation. Browse a plain
-  folder and a dirty Git subdirectory, open source, worktrees and a comparison.
-  Quit once: no Agent/turn rows, provider calls, shell or checkout mutation.
-  Repeat, cancel setup, then send via a fixture provider: one admitted
-  conversation, intended binding, no implicit attachments, pins intact.
+- [x] **Cold open → first message · Linux, product `17ef436e`.** Isolated
+  plain folder and dirty subdirectory, preview, Git comparisons and
+  worktrees. Browser Git required an explicit checkout root. No inference
+  or terminal request on browse, no checkout edits. After exit, no native
+  database; standalone web retained its Store with zero Sessions, Agent
+  rows or history nodes. Cancelled and completed setup in the same draft
+  on both surfaces. Explicit Send created one Session and Turn with the
+  intended working directory and tool root, pin intact, no file context.
+  - `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 21/21.
+  - `python3 -B examples/sdk-client/test_web_approval.py --aw "$AW_BIN"
+    --chrome "$CHROME"`: passed including cold recovery. Filling all fields
+    in one browser task left a required field empty; separate actions passed.
+    Loopback profiles only, not live onboarding or owner acceptance.
 - [ ] **Review under concurrent edits.** Two repositories, linked worktree,
   plain tree and temporary file. Exercise staged + unstaged, existing dirt,
   attributable write, concurrent external edit, rename/revert/delete and

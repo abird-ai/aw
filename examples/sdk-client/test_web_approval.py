@@ -1,5 +1,6 @@
 """Review a real test repair, a declined revert, and a write racing a local editor."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ from http.server import HTTPServer
 from pathlib import Path
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -186,22 +188,32 @@ def rendered_first_send(root, aw, provider, chrome):
     original = file_version(path)
     index = (repo / ".git" / "index").read_bytes()
     options = dict(single_user=True, extra_args=("--web-workspace",))
-    for folder, journey in ((nested, "coding_subdir"), (repo, "coding_browse")):
+    plain = root / "plain"
+    plain.mkdir()
+    (plain / "one.txt").write_text("PlainSource\n")
+    for folder, journey in ((plain, "coding_plain"), (nested, "coding_subdir"), (repo, "coding_browse")):
         with BrowserOwner(root, aw, provider, env, workspace=folder, **options) as web:
             with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
                 phase(journey, str(folder))
             view = web.api("session")
             assert view["saved"] is None and not view["turns"] and provider.calls == 12
+    # A standalone web owner retains SQLite even before the first Session.
+    database = (root / "state" / "sessions.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(database, uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM agent_state_current").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM nodes").fetchone() == (0,)
+    assert (plain / "one.txt").read_text() == "PlainSource\n"
     options["workspace"] = repo
     assert file_version(path) == original and (repo / ".git" / "index").read_bytes() == index
     options["extra_args"] += ("--web-allow-tools", "--tools-mode", "full", "--tools-allow", "read,write,batch",
                               "--web-approve-write")
     with BrowserOwner(root, aw, provider, env, **options) as web:
-        web.api("settings/profile", {"name": "llama", "kind": "openai",
-                "base_url": f"http://127.0.0.1:{provider.server_port}/v1",
-                "default_model": "fixture", "models": ["fixture"], "make_default": True})
         with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
-            phase("coding_launch", str(repo))
+            phase("coding_setup", [str(repo), f"http://127.0.0.1:{provider.server_port}/v1"])
+            view = web.api("session")
+            assert view["saved"] is None and not view["turns"] and provider.calls == 12
+            phase("coding_launch")
             fixed = provider.proposals[0]["content"]
             assert path.read_text() == fixed
             phase("coding_files")
@@ -223,6 +235,11 @@ def rendered_first_send(root, aw, provider, chrome):
             assert (linked / "calc.py").read_text() == "# OtherCheckout\n"
         view = web.api("session")
         assert view["saved"] and len(view["turns"]) == 1 and provider.calls == 15
+    with closing(sqlite3.connect(database, uri=True)) as db:
+        (saved, value), = db.execute("SELECT id, binding_json FROM sessions")
+        assert saved == view["saved"]["session_id"]
+        binding = json.loads(value)
+        assert Path(binding["working_directory"]) == Path(binding["tool_root"]) == repo.resolve()
     # The browser owner has exited. Inspect its recorded write, not the new filesystem state.
     from remote_workspace_native import native_workspace
 

@@ -3,6 +3,7 @@
 No live providers, user profiles, credentials or terminal emulator required.
 """
 
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import termios
@@ -418,7 +420,9 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"Start here", b"\x1bOP>pin\r\x1be")
         self.expect(b"Nothing", b"s")
         self.expect(b"endpoint.", b"FirstDraft\r")
+        self.expect(b"FirstDraft", b"\x1b")
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
+        self.expect(b"endpoint.", b"\r")
         self.expect(b"choices", b"a")
         self.expect(b"Paste or type", b"ollama local\r\x15desk\r\x15" + url + b"\r")
         self.expect(b"Saved", b"\rfixture\r\r")
@@ -441,7 +445,13 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual([m["content"] for m in body["messages"] if m["role"] == "user"],
                          ["FirstDraftReviewed"])
         self.assertNotIn("PinnedOnly", json.dumps(body))
-        self.assertTrue(list(self.home.rglob("sessions.sqlite3")))
+        database, = self.home.rglob("sessions.sqlite3")
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            (value,), = db.execute("SELECT binding_json FROM sessions")
+            binding = json.loads(value)
+            self.assertEqual(Path(binding["working_directory"]), folder.resolve())
+            self.assertEqual(Path(binding["tool_root"]), folder.resolve())
+            self.assertEqual(db.execute("SELECT count(*) FROM nodes WHERE kind='turn'").fetchone(), (1,))
 
     def git_fixture(self, root, *paths):
         env = {"AW_GIT": shutil.which("git"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
