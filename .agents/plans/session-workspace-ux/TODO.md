@@ -7,6 +7,12 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `17ef436e` — Native Changed
+
+- [x] Check observed Linux launch edits on request in **Changed**. Keep
+  mixed and unavailable comparisons distinct from proven changes; restored
+  paths remain in Touched. No worktree-wide attribution or stored copies.
+
 ### `1b2eb4f4` — Native File → Activity
 
 - [x] Linux launch reader: open a file's observed calls, jump to the parent
@@ -162,9 +168,6 @@ surfaces before closing this plan.
 - [ ] Add **Working in…** for existing and proposed named Agent sources.
   Distinguish additional execution bindings from human places and context
   attachments. Follow the active owner contract; no common-ancestor grants.
-- [x] Check observed Linux launch edits on request in **Changed**. Keep
-  mixed and unavailable comparisons distinct from proven changes; restored
-  paths remain in Touched. No worktree-wide attribution or stored copies.
 - [ ] Complete Changed / Touched / All files and independent Git inventory.
   Handle overlapping roots, multiple repositories/worktrees, ordinary and
   temporary folders, held pins, authorized external leaves and revocation.
@@ -229,7 +232,7 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Native Changed · 2026-12-27**
+**Native Changed · `17ef436e`**
 
 - Linux, isolated, `-j 2 --locked --offline`: `cargo test -p aw-tools-adapter
   -p aw-surfaces --lib` passed 355 + 35. `cargo test -p aw-cli --lib --bin aw
@@ -242,6 +245,10 @@ surfaces before closing this plan.
   A real local edit, external overwrite, deletion and restoration required
   no additional provider request. The Chrome approval journey below passed
   with the shared inspection path. No stored content or remote attribution.
+- Switched the PTY from a direct edit to a mixed Batch. All 21 passed
+  again on the same binary. The failed edit stayed out of Touched.
+  Restoring the successful edit removed it from Changed, not Activity:
+  node 2 still linked to the failed Batch. Two fixture requests total.
 - `test_remote_workspace.py --aw "$AW_BIN" --native --native-expiry`
   passed on two loopback nodes. A real grant deadline cleared the remote
   File and Reviews without Local fallback. Local file and original shell

@@ -353,24 +353,30 @@ class NativeTerminal(unittest.TestCase):
             self.finished(0)
             self.assertEqual(len(requests), 2)
 
-    def test_changed_rechecks_only_observed_edits_without_resending(self):
+    def test_changed_tracks_only_the_successful_edit_in_a_mixed_batch(self):
         requests = []
-        url = self.serve_ollama(requests, dict(name="edit", arguments=dict(
-            path="note.txt", edits=[["initial", "revised"]])))
+        url = self.serve_ollama(requests, dict(name="batch", arguments=dict(ops=[
+            ["edit", {"path": "miss.txt", "edits": [["absent", "wrong"]]}],
+            ["edit", {"path": "note.txt", "edits": [["initial", "revised"]]}, "1.fail"],
+        ])))
         project = tempfile.TemporaryDirectory()
         self.addCleanup(project.cleanup)
         folder = Path(project.name)
         note = folder / "note.txt"
         note.write_text("initial")
+        miss = folder / "miss.txt"
+        miss.write_text("untouched")
         self.launch("--ui-mode", "workspace", "--tools-mode", "rw",
-                    "--tools-allow", "edit", cwd=folder, config=(
+                    "--tools-allow", "edit,batch", cwd=folder, config=(
                         'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
                         f'base_url="{url.decode()}"\nmodel="fixture"\n'
                     ))
         self.expect(b"note.txt")
         self.expect(b"Nothing", b"s")
         self.expect(b"Turn 1:", b"revise\r")
+        self.assertEqual(miss.read_text(), "untouched")
         self.assertEqual(note.read_text(), "revised")
+        self.assertIn("mixed ok=1 fail=1", json.dumps(requests[1][1]))
         self.expect(b"Changed  note.txt", b"\x1bec")
         note.write_text("concurrent")
         self.expect(b"Mixed", b"c")
@@ -379,7 +385,14 @@ class NativeTerminal(unittest.TestCase):
         note.write_text("initial")
         self.expect(b"outstanding", b"c")
         self.expect(b"edit  note.txt", b"f")  # still in Touched after restoration
+        self.expect(b"No matches", b"/miss\r")
+        self.expect(b"note.txt", b"/\x15note\r")
         self.expect(b"initial", b"\r")
+        start = len(self.output)
+        self.expect(b"Job", b"\x1bwa")
+        self.assertIn(b"failed", self.output[start:])
+        # Differential repaint can move the cursor instead of printing the space.
+        self.assertRegex(self.output[start:], rb"node(?: +|\x1b\[\d+;\d+H)2\b")
         self.expect(LEAVE, b"\x1bOP/quit\r")
         self.finished(0)
         self.assertEqual(len(requests), 2)

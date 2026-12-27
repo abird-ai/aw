@@ -24,7 +24,14 @@ feature on the [existing owners](README.md#concrete-crate-ownership):
   admission; Queue projects the accepted fact. Host Views and extension
   State recheck access after callbacks. No second queue or recovery ledger.
 
-**Next:** trace one real consumer through admission, effect and recovery.
+**Consumer check · `17ef436e`.** In Linux Workspace, a local `rw` grant
+limited to `batch,edit` admitted two nodes. A failed match enabled the
+second edit via `1.fail`. Only that settled edit entered Changed. After
+external restoration, Activity still showed node 2 under the failed
+parent. `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`
+passed 21/21. Inspection adds no ACK path or recovery owner.
+
+**Consumer rule:** trace admission, effect and recovery.
 Change the shared owner only if the consumer would duplicate policy or
 custody, bypass a lifetime or replay check, or inherit unbounded work.
 Cover that boundary with an existing integration test where possible,
