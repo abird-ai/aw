@@ -545,6 +545,59 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertNotIn("SelectedChange", json.dumps(requests))
 
+    def test_git_reviews_do_not_retarget_the_observed_launch_file(self):
+        requests = []
+        url = self.serve_ollama(requests, dict(name="batch", arguments=dict(ops=[
+            ["edit", {"path": "note.txt", "edits": [["initial", "LaunchEdit"]]}],
+        ])))
+        with tempfile.TemporaryDirectory() as project:
+            root = Path(project)
+            launch, linked, other = root / "launch", root / "side", root / "other"
+            for repo in (launch, other):
+                repo.mkdir()
+                (repo / "note.txt").write_text("initial\n")
+                env = self.git_fixture(repo, "note.txt")
+            subprocess.run([env["AW_GIT"], "worktree", "add", "-qb", "linkedB", linked],
+                           env={**env, "HOME": project}, cwd=launch, check=True)
+            (linked / "note.txt").write_text("SIDE_BETA\n")
+            (other / "note.txt").write_text("THIRD_DOC\n")
+            plain = root / "plain"
+            plain.mkdir()
+            (plain / "note.txt").write_text("TemporaryCopy\n")
+            indexes = (launch / ".git/index", launch / ".git/worktrees/side/index",
+                       other / ".git/index")
+            before = [path.read_bytes() for path in indexes]
+
+            self.start_edit_batch(launch, url, env)
+            self.expect(b"KeepDraft", b"KeepDraft")
+            self.expect(b"linkedB", b"\x1bOP>git worktrees\r")
+            self.expect(b"* linkedB", b"j\r")
+            self.expect(b"Unstaged", b"\x1bOP>git changes\r")
+            self.expect(b"SIDE_BETA", b"j\r")
+            self.expect(b"Unstaged (1)", b"\x1bOP>git-open " + os.fsencode(other) + b"\r")
+            self.expect(b"THIRD_DOC", b"j\r")
+            self.expect(b"Touched", b"\x1b[101;6u")  # Ctrl+Shift+E: Files
+            start = len(self.output)
+            self.expect(b"note.txt", b"c")
+            self.assertRegex(self.output[start:], rb"Changed(?: +|\x1b\[\d+;\d+H)note\.txt")
+            self.expect(b"LaunchEdit", b"\r")
+            self.expect(b"note.txt", b"\x1bOP>files-open " + os.fsencode(plain) + b"\r")
+            self.expect(b"TemporaryCopy", b"\r")
+            self.expect(b"KeepDraft", b"\x1bOP!Conversation\r")
+            self.assertEqual(len(requests), 2)
+            self.expect(b"Turn 2:", b"\r")
+            self.expect(LEAVE, b"\x1bOP/quit\r")
+            self.finished(0)
+            self.assertEqual([path.read_bytes() for path in indexes], before)
+            self.assertEqual([(repo / "note.txt").read_text() for repo in (launch, linked, other)],
+                             ["LaunchEdit\n", "SIDE_BETA\n", "THIRD_DOC\n"])
+            self.assertEqual((plain / "note.txt").read_text(), "TemporaryCopy\n")
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[2][1]["messages"][-1]["content"], "KeepDraft")
+        sent = json.dumps(requests)
+        for private in ("SIDE_BETA", "THIRD_DOC", "TemporaryCopy", str(linked), str(other), str(plain)):
+            self.assertNotIn(private, sent)
+
     def test_changed_tracks_only_the_successful_edit_in_a_mixed_batch(self):
         requests = []
         url = self.serve_ollama(requests, dict(name="batch", arguments=dict(ops=[

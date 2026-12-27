@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `71e2aab3` — Local Job pages
+
+- [x] Page published roots through the same owner, scroll the metadata
+  and restart at the first page without accumulating earlier results.
+
 ### `f99cbb37` — Dirty launch repository
 
 - [x] Separate an observed edit's restoration from staged and unstaged Git
@@ -271,7 +276,18 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Local Job pages · Linux**
+**Same-path review · Linux on `71e2aab3`**
+
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`:
+  26/26 plus three repeats of the cross-repository check.
+- Reviewed a linked checkout and a second repository. Changed still
+  opened the launch Batch edit. A separate plain folder showed its own
+  temporary copy. All four `note.txt` versions and three Git indexes
+  matched expectations. Browsing made no request; sending the returned
+  draft included none of the other paths or content in the loopback
+  requests. No additional Agent root or multi-root attribution tested.
+
+**Local Job pages · `71e2aab3` · Linux**
 
 - At `f99cbb37`, a Turn published nine distinct Graphs; only eight
   were reachable. **Next page** continues the same Turn through the
@@ -610,6 +626,8 @@ existing fixtures and record commands, results and revision here.
   attributable write, concurrent external edit, rename/revert/delete and
   missing history. Compare exact versions and Git inventory; confirm no
   sibling access, attribution by shell text or automatic context inclusion.
+  Native launch restoration and same-path human review passed above.
+  Cross-root attribution, external leaves and history gaps remain open.
 - [ ] **Follow the cause.** Parent, child, grandchild, independent drafts,
   busy/read-only and controllable cases. From Now inspect process output,
   originating turn and changed file; return, steer or interrupt the intended
