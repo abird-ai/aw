@@ -1,7 +1,7 @@
 """Execute one exact release asset on its native OS/architecture.
 
 Private HOME/XDG/cwd, one synthetic loopback response, memory-only, tools off.
-No emulator, real provider, existing State, installer or PTY qualification.
+Install the admitted bytes via loopback. No emulator, live provider or PTY.
 """
 import argparse
 import ctypes
@@ -16,6 +16,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import tomllib
 
 
@@ -85,13 +86,71 @@ def admitted_image(bundle, asset, revision, version):
     return data, digest
 
 
+def loader_env():
+    return {k: v for k, v in os.environ.items()
+            if k.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT'}}
+
+
+def install(asset, data, digest, version, root):
+    repo = Path(__file__).resolve().parents[1]
+    windows = asset.endswith('.exe')
+    binary = root / 'private install with spaces' / ('aw.exe' if windows else 'aw')
+    command = (['pwsh', '-NoProfile', '-NonInteractive', '-File', repo / 'install.ps1']
+               if windows else ['sh', repo / 'install.sh'])
+    files = {'/' + asset: data, '/VERSION': (version + '\n').encode(),
+             '/' + asset + '.sha256': f'{digest}  {asset}\n'.encode()}
+
+    class Release(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            content = files.get(self.path)
+            if content is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+    with HTTPServer(('127.0.0.1', 0), Release) as server:
+        env = loader_env()
+        env.update({k: str(root) for k in ('HOME', 'USERPROFILE', 'TEMP', 'TMP', 'TMPDIR')})
+        env.update(AW_INSTALL_DIR=str(binary.parent), AW_VERSION='v' + version,
+                   AW_RELEASE_BASE_URL=f'http://127.0.0.1:{server.server_port}', NO_PROXY='127.0.0.1')
+
+        def run(refusal=None):
+            result = subprocess.run(command, env=env, cwd=root, timeout=60, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            check((result.returncode != 0) == bool(refusal), result.stdout)
+            if refusal:
+                check(refusal in result.stdout, result.stdout)
+            return result.stdout
+
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            run()
+            check(binary.read_bytes() == data, 'Installer did not install the admitted bytes')
+            original = binary.stat()
+            check('already up to date' in run(), 'Reinstall did not recognize the binary')
+            files['/' + asset + '.sha256'] = f'{"0" * 64}  {asset}\n'.encode()
+            run('SHA-256 verification failed')
+            check(os.path.samestat(original, binary.stat()) and binary.read_bytes() == data,
+                  'Installed bytes changed on reinstall or rejected update')
+        finally:
+            server.shutdown()
+            worker.join()
+    return binary
+
+
 def exercise(binary, feature_cut, version, root):
     home, work, tmp = (root / name for name in ("home", "work", "tmp"))
     for directory in (home, work, tmp):
         directory.mkdir()
     # Preserve OS loader inputs only; no inherited AW/provider/proxy credentials.
-    env = {key: value for key, value in os.environ.items()
-           if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"}}
+    env = loader_env()
     env.update(HOME=str(home), USERPROFILE=str(home),
                APPDATA=str(home / "roaming"), LOCALAPPDATA=str(home / "local"),
                XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"),
@@ -107,7 +166,9 @@ def exercise(binary, feature_cut, version, root):
               f"{args}: exit {result.returncode}: {result.stderr[-2000:]}")
         return result.stdout
 
+    start = time.perf_counter()
     check(run(["--version"]).strip() == "aw " + version, "Wrong executable version")
+    version_ms = round((time.perf_counter() - start) * 1000, 2)
     check("Usage:" in run(["--help"]), "Missing native root help")
     schema = json.loads(run(["cli", "schema"]))
     check(schema["schema"] == 2 and schema["feature_cut"] == feature_cut,
@@ -181,7 +242,8 @@ def exercise(binary, feature_cut, version, root):
         check(not worker.is_alive(), "Fixture did not stop")
     check(not errors and len(requests) == 1, f"Fixture failed: {errors}; requests={len(requests)}")
     check(not list(home.rglob("*")), "Memory-only probe created HOME/XDG files")
-    return {"feature_cut": feature_cut, "synthetic_requests": len(requests), "unicode_stream": True}
+    return {"feature_cut": feature_cut, "synthetic_requests": len(requests), "unicode_stream": True,
+            "version_process_ms": version_ms, "size_bytes": binary.stat().st_size}
 
 
 def main():
@@ -195,11 +257,7 @@ def main():
     data, digest = admitted_image(args.bundle.resolve(), args.asset, args.revision, version)
     with tempfile.TemporaryDirectory(prefix="aw-native-asset-") as temp:
         root = Path(temp)
-        install = root / "private install with spaces"
-        install.mkdir()
-        binary = install / ("aw.exe" if args.asset.endswith(".exe") else "aw")
-        binary.write_bytes(data)  # Execute the checked bytes, without reopening the download.
-        binary.chmod(0o700)
+        binary = install(args.asset, data, digest, version, root)
         result = exercise(binary, TARGETS[args.asset][2], version, root)
     print(json.dumps({"asset": args.asset, "sha256": digest, "revision": args.revision,
                       "native_host": native_host(), "version": version, **result}))

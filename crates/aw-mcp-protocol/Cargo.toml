@@ -1,6 +1,6 @@
 [package]
 name = "aw-mcp-protocol"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -8,7 +8,7 @@ license = "MIT"
 description = "Transport-neutral MCP result, receipt and progress projection helpers for aw"
 
 [dependencies]
-aw-tools = { version = "=0.15.0", path = "../aw-tools", default-features = false }
+aw-tools = { version = "=0.16.0", path = "../aw-tools", default-features = false }
 rmcp = { version = "=3.5.0", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["time", "macros"] }

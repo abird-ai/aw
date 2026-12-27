@@ -201,7 +201,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aw-account-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "serde_json",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "aw-agent-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-kernel",
  "aw-embedded-example",
@@ -229,11 +229,11 @@ dependencies = [
 
 [[package]]
 name = "aw-agent-kernel"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "aw-cli"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-agent-kernel",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "aw-client"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-control",
  "aw-platform",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "aw-collab"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "aw-context-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-store",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "aw-control"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-kernel",
  "base64 0.22.1",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "aw-editor"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "thiserror 2.0.17",
  "unicode-segmentation",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "aw-embedded"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-kernel",
  "serde_json",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "aw-embedded-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-kernel",
  "aw-embedded",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "aw-embedded-ffi"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-kernel",
  "aw-embedded",
@@ -376,21 +376,21 @@ dependencies = [
 
 [[package]]
 name = "aw-embedded-ffi-staticlib-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-embedded-ffi",
 ]
 
 [[package]]
 name = "aw-example-extension"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
 ]
 
 [[package]]
 name = "aw-extensions"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-agent-kernel",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "aw-git"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-platform",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "aw-host"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-control",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "aw-identity"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -454,14 +454,14 @@ dependencies = [
 
 [[package]]
 name = "aw-identity-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-identity",
 ]
 
 [[package]]
 name = "aw-inference"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-client",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "aw-inference-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-inference",
@@ -488,14 +488,14 @@ dependencies = [
 
 [[package]]
 name = "aw-kernel-embed-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-kernel",
 ]
 
 [[package]]
 name = "aw-layout-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-workspace",
  "serde_json",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "aw-mcp"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-agent-kernel",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "aw-mcp-protocol"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-tools",
  "rmcp",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "aw-mcp-tasks-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-control",
  "clap",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "aw-owner-client-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-client",
  "rusqlite",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "aw-pipeline"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "aw-platform"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-platform-unix",
  "aw-platform-win",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "aw-platform-unix"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-tools-fs-unix",
  "libc",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "aw-platform-win"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-tools-fs-win",
  "sha2 0.10.9",
@@ -598,11 +598,11 @@ dependencies = [
 
 [[package]]
 name = "aw-policy"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "aw-process"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-platform",
  "aw-tools",
@@ -613,14 +613,14 @@ dependencies = [
 
 [[package]]
 name = "aw-process-extension-rust-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "aw-providers"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-platform",
@@ -639,14 +639,14 @@ dependencies = [
 
 [[package]]
 name = "aw-review-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-git",
 ]
 
 [[package]]
 name = "aw-routing"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "aw-rpc-client-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "aw-sdk-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-example-extension",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "aw-session"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-agent-kernel",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "aw-session-format"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-store-api",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "aw-state-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-store",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "aw-store"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-agent-kernel",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "aw-store-api"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "serde",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "aw-store-jsonl"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-platform",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "aw-surfaces"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-git",
  "aw-platform",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "aw-surfaces-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-surfaces",
  "serde_json",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "aw-terminal"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-platform",
  "portable-pty",
@@ -790,14 +790,14 @@ dependencies = [
 
 [[package]]
 name = "aw-terminal-example"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-terminal",
 ]
 
 [[package]]
 name = "aw-tools"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "aw-control",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "aw-tools-adapter"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-agent-core",
  "aw-agent-kernel",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "aw-tools-fs-unix"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-tools",
  "getrandom 0.3.4",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "aw-tools-fs-win"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-tools",
  "getrandom 0.3.4",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "aw-ui-extension"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "thiserror 2.0.17",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "aw-workspace"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aw-editor",
  "serde",

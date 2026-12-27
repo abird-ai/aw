@@ -78,8 +78,10 @@ jobs:
         run: |
           set -euo pipefail
           out=$(nix build .#dist-linux-x86_64 --no-link --print-out-paths --no-update-lock-file)
-          (cd "$out" && sha256sum --check aw-linux-x86_64.sha256)
-          "$out/aw-linux-x86_64" --version
+          mkdir native-input
+          cp "$out"/{aw-linux-x86_64,aw-linux-x86_64.sha256,VERSION} native-input/
+          printf '%s\n' "$GITHUB_SHA" > native-input/source-revision
+          python3 tests/native_release_asset.py native-input aw-linux-x86_64 --revision "$GITHUB_SHA"
 
       - name: Upload the binary
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

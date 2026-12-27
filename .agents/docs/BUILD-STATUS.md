@@ -102,14 +102,17 @@ that run's asset/checksum/VERSION/source revision to its matching native runner.
 Actions are pinned; sparse checkouts and explicit immutable build exports
 exclude `.agents`. The
 [native asset probe](../../tests/native_release_asset.py) refuses wrong hosts,
-revisions, versions, hashes or image architectures before executing a private
-copy. It checks CLI metadata and one Unicode streaming answer from a synthetic
-loopback fixture, with tools off, memory-only State and isolated HOME/XDG/cwd.
-Minimal also refuses Workspace mode without another fixture request.
+revisions, versions, hashes or image architectures. It serves only the
+admitted bytes, checksum and VERSION on loopback for the stock installer.
+It checks the installed bytes, no-op reinstall, checksum refusal, CLI metadata
+and one synthetic Unicode stream with tools off, memory-only State and isolated
+HOME/XDG/cwd. Minimal refuses Workspace without another request. Ordinary CI
+also runs this probe on its Linux x86_64 musl output. Size and the elapsed
+time of one `--version` subprocess are diagnostic, not a startup benchmark.
 
 The workflow is dispatch-only. Its definition and local Linux execution do not
 establish an executed hosted job. This bounded probe does not qualify native
-interactive UI/PTY behavior, platform filesystem contracts, installers, real TLS
+interactive UI/PTY behavior, platform filesystem contracts, public downloads, TLS
 or providers, billing, identity signing, notarization or publication. Those
 outcomes retain their own unchecked gates. Runner labels follow the
 [GitHub runner matrix](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).

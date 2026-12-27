@@ -1,6 +1,6 @@
 [package]
 name = "aw-tools-fs-win"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -8,7 +8,7 @@ license = "MIT"
 description = "Reusable handle-pinned Windows filesystem backend for aw-tools"
 
 [dependencies]
-aw-tools = { path = "../aw-tools", version = "=0.15.0", default-features = false, features = ["rw"] }
+aw-tools = { path = "../aw-tools", version = "=0.16.0", default-features = false, features = ["rw"] }
 sha2 = "0.10.9"
 getrandom = "0.3.4"
 windows-sys = { version = "0.61.2", features = [

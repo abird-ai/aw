@@ -75,14 +75,17 @@ curl -fsSL "${BASE_URL%/}/${ASSET}" -o "$WORKDIR/$ASSET"
 curl -fsSL "${BASE_URL%/}/${ASSET}.sha256" -o "$WORKDIR/$ASSET.sha256"
 curl -fsSL "${BASE_URL%/}/VERSION" -o "$WORKDIR/VERSION"
 
-[ "$(wc -l < "$WORKDIR/$ASSET.sha256" | tr -d ' ')" -eq 1 ] || die "invalid SHA-256 sidecar"
-[ "$(awk 'NR == 1 { print NF; exit }' "$WORKDIR/$ASSET.sha256")" -eq 2 ] || die "invalid SHA-256 sidecar"
-expected="$(awk 'NR == 1 { print $1; exit }' "$WORKDIR/$ASSET.sha256" | tr 'A-F' 'a-f')"
-named="$(awk 'NR == 1 { print $2; exit }' "$WORKDIR/$ASSET.sha256")"
-named="${named#\*}"
+expected="$(awk -v asset="$ASSET" '
+  NR != 1 || NF != 2 { exit 1 }
+  $2 != asset && $2 != "*" asset { exit 2 }
+  { print tolower($1) }
+  END { if (!NR) exit 1 }
+' "$WORKDIR/$ASSET.sha256")" || {
+  if [ "$?" = 2 ]; then die "checksum sidecar names an unexpected asset"; fi
+  die "invalid SHA-256 sidecar"
+}
 [ "${#expected}" -eq 64 ] || die "invalid SHA-256 sidecar"
 case "$expected" in *[!0-9a-f]*) die "invalid SHA-256 sidecar" ;; esac
-[ "$named" = "$ASSET" ] || die "checksum sidecar names an unexpected asset"
 
 actual="$(sha256_file "$WORKDIR/$ASSET" | tr 'A-F' 'a-f')"
 [ "$expected" = "$actual" ] || die "SHA-256 verification failed"
@@ -101,6 +104,9 @@ DESTINATION="$INSTALL_DIR/$BINARY"
 had_existing=false
 installed_hash=""
 
+if [ -L "$DESTINATION" ] || { [ -e "$DESTINATION" ] && [ ! -f "$DESTINATION" ]; }; then
+  die "refusing to replace a symlink or non-file at $DESTINATION"
+fi
 if [ -f "$DESTINATION" ]; then
   had_existing=true
   installed_hash="$(sha256_file "$DESTINATION" | tr 'A-F' 'a-f')"
@@ -109,7 +115,7 @@ fi
 if [ "$installed_hash" = "$expected" ]; then
   say "aw $new_version is already up to date at $DESTINATION"
 else
-  DEST_TMP="$INSTALL_DIR/.$BINARY.tmp.$$"
+  DEST_TMP="$(mktemp "$INSTALL_DIR/.$BINARY.tmp.XXXXXX")"
   trap 'rm -rf "$WORKDIR"; [ -z "${DEST_TMP:-}" ] || rm -f "$DEST_TMP"' EXIT HUP INT TERM
   cp "$WORKDIR/$ASSET" "$DEST_TMP"
   chmod 0755 "$DEST_TMP"

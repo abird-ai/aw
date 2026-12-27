@@ -14,7 +14,22 @@ One native runtime, from a personal coding workspace to an autonomous stack.
 
 ## Quick start
 
-Start in the terminal, open the workspace, or use the browser:
+**0.16.0 source candidate.** From a checkout with the pinned toolchain,
+build the Full CLI and put its directory on your path:
+
+```sh
+cargo build --locked --release -p aw-cli --bin aw
+export PATH="$PWD/target/release:$PATH"
+aw --version
+```
+
+The planned Linux x86_64/ARM64 and Apple Silicon downloads use Full.
+Linux-only authorities remain unavailable on macOS. Windows x86_64/ARM64
+downloads use Minimal: inline chat and stateless execution, without
+SQLite, the browser, fullscreen Workspace or distributed roles.
+See [upgrade precautions](#upgrading-a-source-build) before using existing State.
+
+On a Full build, start in the terminal, open the workspace, or use the browser:
 
 ```sh
 aw
@@ -370,7 +385,11 @@ alone doesn't identify the database, Workspace layout or protocol in use.
 Before opening existing State with a newer build, stop other owners and
 keep a private, consistent backup of the database and your saved layouts.
 Don't copy an active SQLite file by itself or point an older binary at
-migrated State. See [storage and migration](.agents/docs/STATE.md) and
+migrated State. The candidate uses SQLite schema 80. To roll back, stop
+the new owner and restore the pre-upgrade backup and layouts with the old
+build. Reconcile later work separately; a restore cannot undo external
+effects. Refresh peers together: older capability records can lack the
+source and scope required by newer clients. See [storage and migration](.agents/docs/STATE.md) and
 [release readiness](.agents/plans/release-readiness/TODO.md).
 
 ## Engineering

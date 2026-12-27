@@ -23,7 +23,7 @@ thiserror = "=2.0.17"
 
 [package]
 name = "aw-cli"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -93,32 +93,32 @@ full = [
 ]
 
 [dependencies]
-aw-identity = { version = "=0.15.0", path = "crates/aw-identity", optional = true }
+aw-identity = { version = "=0.16.0", path = "crates/aw-identity", optional = true }
 tower = { version = "=0.5.2", features = ["util"], optional = true }
-aw-inference = { version = "=0.15.0", path = "crates/aw-inference", optional = true }
-aw-client = { version = "=0.15.0", path = "crates/aw-client", optional = true }
-aw-surfaces = { version = "=0.15.0", path = "crates/aw-surfaces", optional = true }
-aw-agent-core = { version = "=0.15.0", path = "crates/aw-agent-core" }
-aw-host = { version = "=0.15.0", path = "crates/aw-host" }
-aw-control = { version = "=0.15.0", path = "crates/aw-control", features = ["wire"] }
-aw-policy = { version = "=0.15.0", path = "crates/aw-policy" }
-aw-agent-kernel = { version = "=0.15.0", path = "crates/aw-agent-kernel" }
-aw-mcp = { version = "=0.15.0", path = "crates/aw-mcp" }
-aw-extensions = { version = "=0.15.0", path = "crates/aw-extensions" }
-aw-editor = { version = "=0.15.0", path = "crates/aw-editor" }
-aw-ui-extension = { version = "=0.15.0", path = "crates/aw-ui-extension" }
-aw-collab = { version = "=0.15.0", path = "crates/aw-collab", optional = true }
-aw-pipeline = { version = "=0.15.0", path = "crates/aw-pipeline", optional = true }
-aw-routing = { version = "=0.15.0", path = "crates/aw-routing", optional = true }
-aw-platform = { version = "=0.15.0", path = "crates/aw-platform" }
-aw-store-api = { version = "=0.15.0", path = "crates/aw-store-api", optional = true }
-aw-store-jsonl = { version = "=0.15.0", path = "crates/aw-store-jsonl", optional = true }
-aw-session-format = { version = "=0.15.0", path = "crates/aw-session-format", optional = true }
-aw-providers = { version = "=0.15.0", path = "crates/aw-providers" }
-aw-tools = { version = "=0.15.0", path = "crates/aw-tools" }
-aw-tools-adapter = { version = "=0.15.0", path = "crates/aw-tools-adapter" }
-aw-store = { version = "=0.15.0", path = "crates/aw-store", optional = true }
-aw-workspace = { version = "=0.15.0", path = "crates/aw-workspace", optional = true }
+aw-inference = { version = "=0.16.0", path = "crates/aw-inference", optional = true }
+aw-client = { version = "=0.16.0", path = "crates/aw-client", optional = true }
+aw-surfaces = { version = "=0.16.0", path = "crates/aw-surfaces", optional = true }
+aw-agent-core = { version = "=0.16.0", path = "crates/aw-agent-core" }
+aw-host = { version = "=0.16.0", path = "crates/aw-host" }
+aw-control = { version = "=0.16.0", path = "crates/aw-control", features = ["wire"] }
+aw-policy = { version = "=0.16.0", path = "crates/aw-policy" }
+aw-agent-kernel = { version = "=0.16.0", path = "crates/aw-agent-kernel" }
+aw-mcp = { version = "=0.16.0", path = "crates/aw-mcp" }
+aw-extensions = { version = "=0.16.0", path = "crates/aw-extensions" }
+aw-editor = { version = "=0.16.0", path = "crates/aw-editor" }
+aw-ui-extension = { version = "=0.16.0", path = "crates/aw-ui-extension" }
+aw-collab = { version = "=0.16.0", path = "crates/aw-collab", optional = true }
+aw-pipeline = { version = "=0.16.0", path = "crates/aw-pipeline", optional = true }
+aw-routing = { version = "=0.16.0", path = "crates/aw-routing", optional = true }
+aw-platform = { version = "=0.16.0", path = "crates/aw-platform" }
+aw-store-api = { version = "=0.16.0", path = "crates/aw-store-api", optional = true }
+aw-store-jsonl = { version = "=0.16.0", path = "crates/aw-store-jsonl", optional = true }
+aw-session-format = { version = "=0.16.0", path = "crates/aw-session-format", optional = true }
+aw-providers = { version = "=0.16.0", path = "crates/aw-providers" }
+aw-tools = { version = "=0.16.0", path = "crates/aw-tools" }
+aw-tools-adapter = { version = "=0.16.0", path = "crates/aw-tools-adapter" }
+aw-store = { version = "=0.16.0", path = "crates/aw-store", optional = true }
+aw-workspace = { version = "=0.16.0", path = "crates/aw-workspace", optional = true }
 ratatui = { version = "=0.30.0", default-features = false, features = ["crossterm_0_28"] }
 crossterm = { version = "=0.28.1", features = ["event-stream"] }
 
@@ -147,15 +147,15 @@ quinn = { version = "=0.11.12", default-features = false, features = ["runtime-t
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"], optional = true }
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std"], optional = true }
 
-aw-git = { path = "crates/aw-git", version = "=0.15.0", optional = true }
-aw-terminal = { path = "crates/aw-terminal", version = "=0.15.0", optional = true }
+aw-git = { path = "crates/aw-git", version = "=0.16.0", optional = true }
+aw-terminal = { path = "crates/aw-terminal", version = "=0.16.0", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "=0.3.18"
 
 [dev-dependencies]
 base64 = "=0.22.1"
-aw-host = { version = "=0.15.0", path = "crates/aw-host", features = ["harness"] }
+aw-host = { version = "=0.16.0", path = "crates/aw-host", features = ["harness"] }
 rmcp = { version = "=3.5.0", default-features = false, features = ["client", "transport-async-rw"] }
 tower = { version = "=0.5.2", features = ["util"] }
 

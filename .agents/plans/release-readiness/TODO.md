@@ -5,18 +5,19 @@ Provenance: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 Accepted checkpoint: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 
 This plan carries unfinished validation/distribution work, not release
-permission. Source 0.15.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
+permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 ## Current candidate
 
-- **Unreleased.** Linux Workspace can browse before provider setup, check
+- **Unreleased 0.16.0.** Linux Workspace can browse before provider setup, check
   observed edits separately from Git and inspect an idle local turn's
   published Jobs without reading output. Process extensions reject a
   withdrawn Tool epoch before starting the package.
 - **Upgrade:** pin SDK consumers and peers to a compatible source revision.
   Preserve a private WAL-aware backup and the old layout before migration.
   Use the exclusive owner to upgrade; direct peers require the current schema.
-  Do not infer downgrade support from an unchanged package version.
+  The minor change signals source and peer incompatibilities, not a
+  change to JSONL or a promise that old clients can downgrade State.
 - The [earlier CLI comparison](CLI-COMPATIBILITY.md) and five-target builds
   below apply to their recorded revisions, not the current source. Recheck
   compatibility and rebuild the chosen cut before signing or distribution.
@@ -98,13 +99,16 @@ permission. Source 0.15.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 ## Uncommitted
 
-- [ ] Decide whether current first-party Full release size and startup latency
-  need comparable measurements across supported targets. The
+- [x] Use size and one `--version` process duration as native probe diagnostics.
+  Look for gross regressions; do not use this as a cross-host
+  latency comparison or pass threshold. Full debug figures in the
   [R13 record](AGENTC-PARITY-R13-CERTIFICATION-2026-10-10.md#measured-footprint-and-performance)
-  has Full debug results, not Full release qualification. Do not revive the
-  old comparison runners or infer a release threshold.
+  are not release measurements.
 - [ ] Build and assemble the final cut, check every sidecar and run those exact assets on Linux x86_64/ARM64, macOS ARM64 and Windows x86_64/ARM64. The [manual native workflow](../../../.github/workflows/native-release.yml) is available; cross-builds and emulation do not certify native execution.
-- [ ] Agree the version/release decision after the [completed compatibility review](CLI-COMPATIBILITY.md), including source SDK revision pinning, one-way native layout upgrade and mixed-version capabilities policy; obtain explicit release authorization before distribution. 0.16.0 remains a proposal; source stays 0.15.0.
+- [ ] Approve the 0.16.0 cut after final [compatibility](CLI-COMPATIBILITY.md)
+  and native checks. Obtain separate authorization for distribution. Include
+  `VERSION` alongside the five binaries and their checksums: both installers
+  require it. Publish the matching manifest, platform notes and installers.
 - [ ] Decide/configure Developer ID/Authenticode signing and notarization requirements; ad-hoc signatures and checksums do not supply those identities.
 - [ ] Run live-provider/billing compatibility checks only when separately authorized and configured.
 - [ ] Obtain an independent security review; product tests do not supply independent certification.

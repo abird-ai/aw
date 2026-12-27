@@ -1,6 +1,6 @@
 [package]
 name = "aw-git"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -12,8 +12,8 @@ default = []
 source-driver = ["dep:aw-agent-core"]
 
 [dependencies]
-aw-agent-core = { version = "=0.15.0", path = "../aw-agent-core", optional = true }
-aw-platform = { version = "=0.15.0", path = "../aw-platform" }
+aw-agent-core = { version = "=0.16.0", path = "../aw-agent-core", optional = true }
+aw-platform = { version = "=0.16.0", path = "../aw-platform" }
 serde = { workspace = true }
 thiserror = { workspace = true }
 sha2 = "=0.10.9"

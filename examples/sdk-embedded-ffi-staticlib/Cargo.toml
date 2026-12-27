@@ -1,6 +1,6 @@
 [package]
 name = "aw-embedded-ffi-staticlib-example"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -13,4 +13,4 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-aw-embedded-ffi = { version = "=0.15.0", path = "../../crates/aw-embedded-ffi", default-features = false, features = ["alloc"] }
+aw-embedded-ffi = { version = "=0.16.0", path = "../../crates/aw-embedded-ffi", default-features = false, features = ["alloc"] }

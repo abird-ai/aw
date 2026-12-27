@@ -3765,7 +3765,7 @@ mod render_tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(!text.contains("[Context]"));
-        assert!(!text.contains("aw v0.15.0"));
+        assert!(!text.contains(concat!("aw v", env!("CARGO_PKG_VERSION"))));
         assert!(!text.contains("/ commands"));
         ui.open(Target::Help);
         terminal.draw(|f| ui.draw(f)).unwrap();
