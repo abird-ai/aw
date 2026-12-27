@@ -18,9 +18,10 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   Use the exclusive owner to upgrade; direct peers require the current schema.
   The minor change signals source and peer incompatibilities, not a
   change to JSONL or a promise that old clients can downgrade State.
-- The [earlier CLI comparison](CLI-COMPATIBILITY.md) and five-target builds
-  below apply to their recorded revisions, not the current source. Recheck
-  compatibility and rebuild the chosen cut before signing or distribution.
+- **Local candidate `30f29221`:** all five packages built; Linux x86_64
+  installation and [same-schema upgrade](CLI-COMPATIBILITY.md#0160-linux-full)
+  passed. Run the other four natively and verify the final approved source
+  before distribution. The earlier 0.15.0 checks below are historical.
 
 ## Committed
 
@@ -85,7 +86,7 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 - [x] Compare actual Full/Minimal/Stateless offline CLI schemas and root help with accepted `47ee8a0`: no changed/removed existing flag rows or removed command paths; seven additive Linux Full command paths. Six binaries and sixteen parser/metadata controls pass with private empty HOME/XDG/cwd and no generated State/config/root files.
 - [x] Compile independent consumers against both source revisions and execute synthetic layout/capabilities readers: terminal exhaustive matches and Workspace literals require source updates; v1 layout migrates to v4 with an explicit scope, while the old reader refuses v4; capabilities remains schema 1 but current parsing requires source/scope fields absent from old output. Preserve those custody/binding checks. Record scope, commands and owner decisions in [CLI compatibility](CLI-COMPATIBILITY.md).
 
-### Source `1502a0e6428e6994f83f2ecfd6fc03701c4a5f0c` — current five-target assembly
+### Source `1502a0e6428e6994f83f2ecfd6fc03701c4a5f0c` — 0.15.0 five-target assembly
 
 - [x] Realize the complete current `release-all` graph on Linux x86_64: Linux ARM64, macOS ARM64 and both Windows targets compile/link successfully; Linux x86_64 reuses the byte-identical previously qualified musl asset. Linux/macOS use Full and Windows uses Minimal. No product/source change was needed.
 - [x] Execute the canonical release helper into a private output directory: exactly 15 flat regular files, five correct target/profile manifest entries, matching SHA-256/size/sidecars, VERSION 0.15.0 and byte-identical installers. Both Linux ELF files have the expected architecture with no interpreter or DT_NEEDED; both Windows PE32+ files have the expected machine and import none of `libunwind.dll`, `libwinpthread-1.dll`, `libgcc_s_seh-1.dll`, `libstdc++-6.dll`, `libmcfgthread-2.dll`; Mach-O ARM64 loads only system-path dylibs.
@@ -97,14 +98,24 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 - [x] Refuse wrong native OS/architecture, source revision, VERSION, checksum or image machine before launching a private copy of the checked bytes. Windows checks the OS machine independently of Python's WOW64 process architecture. Preserve the existing Full/Minimal boundary, memory-only State, disabled tools and isolated HOME/XDG/cwd; one synthetic loopback SSE request exercises Unicode input/output without retries or real provider credentials.
 - [x] Execute the signed workflow's Linux build body from its explicit export, then run its committed probe on that exact musl output: passed and byte-identical to the qualified asset. Five real admission refusal controls pass; Minimal helper coverage on a source-equivalent Linux Minimal binary passes, including Workspace refusal with no second fixture request. Workflow/Python lint pass. This is local Linux proof plus prepared hosted jobs, not execution of the Windows/macOS/ARM runners or qualification of their UI/PTY/filesystem/installer/TLS behavior.
 
-## Uncommitted
+### `51c8e3ad`, `30f29221` — 0.16.0 release and Darwin portability
 
+- [x] Check the installed binary, unchanged reinstall and rejection of a
+  bad checksum in the native workflow and Linux product CI. Preserve
+  descriptor-bound file modes across Unix targets without a Linux-width
+  assumption. Dotlink needs this shared fix for Apple Silicon.
 - [x] Use size and one `--version` process duration as native probe diagnostics.
   Look for gross regressions; do not use this as a cross-host
   latency comparison or pass threshold. Full debug figures in the
   [R13 record](AGENTC-PARITY-R13-CERTIFICATION-2026-10-10.md#measured-footprint-and-performance)
   are not release measurements.
-- [ ] Build and assemble the final cut, check every sidecar and run those exact assets on Linux x86_64/ARM64, macOS ARM64 and Windows x86_64/ARM64. The [manual native workflow](../../../.github/workflows/native-release.yml) is available; cross-builds and emulation do not certify native execution.
+
+## Uncommitted
+
+- [ ] Qualify the final revision and its exact assets via the
+  [manual native workflow](../../../.github/workflows/native-release.yml).
+  Linux ARM64, macOS ARM64 and Windows x86_64/ARM64 are still unexecuted.
+  Verify the assembled files and sidecars again if the cut changes.
 - [ ] Approve the 0.16.0 cut after final [compatibility](CLI-COMPATIBILITY.md)
   and native checks. Obtain separate authorization for distribution. Include
   `VERSION` alongside the five binaries and their checksums: both installers
@@ -115,6 +126,21 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 ## Tests and verification
 
+- [x] `30f29221`, scoped source, pinned Rust 1.98.1: `nix build` of
+  `release-all` passed. Manifest, profiles, sizes, architectures, VERSION
+  and all five SHA-256 sidecars matched. Linux Full: static musl, neither
+  interpreter nor shared dependencies. Windows Minimal: system DLLs only.
+  Apple Silicon Full: macOS 11.0 target, system libraries, all 14,215
+  ad-hoc code pages matched. Not a publisher signature.
+- [x] Same bundle, isolated Linux x86_64: supplied its output path to
+  `scripts/build-release-artifacts.sh` instead of rebuilding. All 15
+  assembled files matched the bundle and source installers. The native
+  probe installed the 80,725,232-byte binary, checked reinstall and checksum
+  refusal, then passed CLI and Unicode streaming with one loopback request.
+  One `--version` process took 13.05 ms. Session continuity passed separately.
+- [x] Affected Unix adapter: 47 tests and strict Clippy passed. Installer
+  shell checks, PowerShell parsing, workflow lint and eight assembly tests
+  passed. These are not Windows or macOS runtime results.
 - [x] Linux `6b6ec428` (only documentation since the [signed Rust run](../session-workspace-ux/TODO.md#tests-and-verification)
   at `b59f50b3`): the workspace-built Full debug CLI reported `aw 0.15.0`;
   `aw cli schema` v2 listed 307 command paths and 2,043 flags. Reused the
@@ -127,11 +153,8 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   `diff -qr` matched all committed `web/dist` files. Vite warned about large chunks.
 - [x] `nix flake check --offline --no-build` on that export passed on
   x86_64 Linux. The two app definitions lack optional `meta` attributes.
-- [!] `nix build --offline --no-link --dry-run` for `aw`, `dist-linux-x86_64`
-  and `release-all` resolved the graph, not the binaries.
-  All five dist outputs were absent. Rust 1.98.1 target standard library
-  archives were still needed for both musl targets, both Windows targets
-  and Apple Silicon. No release asset or native asset run on this revision.
+- The missing Rust target archives at `6b6ec428` were subsequently
+  available for the 0.16.0 build above.
 
 - [x] `47e5d19`: execute the verbatim Linux builder `run` body extracted from its signed workflow, with `PACKAGE=dist-linux-x86_64` and `GITHUB_SHA=47e5d19818a9ed2076eb1bc3473e42332341385d` in a private job directory — passed. Explicit `git archive` export excludes `.agents`; real pinned `nix build path:EXPORT#dist-linux-x86_64 --no-link --print-out-paths --no-update-lock-file --max-jobs 1 --cores 2` compiles/links and creates the four-file CI input. New output SHA-256 remains `30d6f21218b07e16fd55d1f262d6eb0a132c3c1635b8526602a0b17819ee2b74`; no broader runtime rerun is inferred.
 - [x] `47e5d19`: committed `python3 tests/native_release_asset.py PRIVATE_BUNDLE aw-linux-x86_64 --revision 47e5d19818a9ed2076eb1bc3473e42332341385d` — Python 3.13.15 native Linux execution passed: version/schema/help, parser refusal, Full boundary, exact Unicode answer, one synthetic request and no HOME/XDG writes. Wrong host/revision/VERSION/checksum and a forged image machine with an updated matching checksum each refuse before launch. Private diagnostics: `/tmp/aw-native-gate-kc4in80u`.

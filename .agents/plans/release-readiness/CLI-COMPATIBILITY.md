@@ -13,9 +13,23 @@ the reviewed revision used AW 0.15.0, SQLite v33 and JSONL v1. These
 counts and compatibility results are historical. See the [current candidate](TODO.md#current-candidate)
 before upgrading; the same package version does not imply the same schema.
 
+## 0.16.0 Linux Full
+
+- Compared the qualified `b59f50b3` debug CLI (0.15.0) with the
+  `30f29221` musl release (0.16.0). Root help and parsed `cli schema`
+  were identical: v2, 307 command paths, 2,043 flags, 17 categories.
+- Created a Session with the older binary using the first-send PTY
+  fixture. After clean exit, the release binary resumed it with
+  `--session-resume --output-print`. One Session, two turns, exactly two
+  loopback requests. The follow-up included the previous prompt but
+  not the pinned preview. Working directory and tool root were unchanged.
+  SQLite v80 and `quick_check` passed before and after.
+- This tests a same-schema upgrade from that build, not migration from
+  every 0.15.0 database, mixed-version writers or downgrade support.
+
 ## CLI results
 
-Actual Linux x86_64 binaries, before → after:
+Historical Linux x86_64 binaries, before → after:
 
 | Feature cut | Command paths | Flag entries | Schema | Root help |
 | --- | --- | --- | --- | --- |

@@ -6,7 +6,7 @@
 - [!] P1 session-workspace-ux — @pvl — supported workflows checked; owner review, remaining journeys and owner contracts open — [TODO](session-workspace-ux/TODO.md)
 - [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1 local build ready; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)
-- [~] P1 release-readiness — @pvl — [details](release-readiness/TODO.md)
+- [~] P1 release-readiness — @pvl — 0.16.0 built for five targets; Linux x86_64 upgrade passed. [Other native checks and distribution](release-readiness/TODO.md) remain separate
 - [!] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — host scope landed; owner-deferred Windows and macOS checks — [TODO](017-shared-runtime-convergence-2026-11-18/TODO.md)
 - [~] P1 dl200-unified-jobs-agent-events-2026-11-20 — @pvl — R6 approved local scope qualified (43/43); reuse existing owners. Strong launcher, production and release gates separate — [TODO](dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
 - [~] P2 workspace-views — @pvl — [details](workspace-views/TODO.md)
