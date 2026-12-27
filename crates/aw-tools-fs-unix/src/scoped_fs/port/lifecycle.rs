@@ -257,10 +257,7 @@ fn copy_file(
         if !source_stable(&stat, &input.metadata()?) {
             return Err(ScopedError::Denied("copy source changed during transfer"));
         }
-        // SAFETY: private regular output fd, source mode is non-privileged.
-        if unsafe { libc::fchmod(output.as_raw_fd(), stat.mode() & 0o777) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+        output.set_permissions(Permissions::from_mode(stat.mode() & 0o777))?;
         output.sync_all()?;
         Ok(())
     })();

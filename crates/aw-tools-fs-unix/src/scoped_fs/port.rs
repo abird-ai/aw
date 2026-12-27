@@ -8,9 +8,12 @@ use aw_tools::filesystem::private_artifact::{
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::File,
+    fs::{File, Permissions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
     sync::MutexGuard,
     time::{Duration, Instant},
 };
@@ -171,9 +174,7 @@ fn preserve_metadata(old: &File, staged: &File, cancelled: &dyn Fn() -> bool) ->
     }
     // Mode is applied after all bytes have been written, avoiding broader
     // temporary permissions while the file is incomplete.
-    if unsafe { libc::fchmod(staged.as_raw_fd(), metadata.mode() & 0o7777) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    staged.set_permissions(Permissions::from_mode(metadata.mode() & 0o7777))?;
     #[cfg(target_os = "linux")]
     preserve_linux_xattrs(old, staged, cancelled)?;
     #[cfg(target_os = "macos")]
@@ -1335,10 +1336,7 @@ impl Root {
                 // Keep an in-flight stage no broader than old mode.
                 // File descriptor opened O_WRONLY remains writable after
                 // narrowing its mode, until publication restores old mode.
-                let mode = metadata.mode() & 0o600;
-                if unsafe { libc::fchmod(out.as_raw_fd(), mode) } != 0 {
-                    return Err(io::Error::last_os_error().into());
-                }
+                out.set_permissions(Permissions::from_mode(metadata.mode() & 0o600))?;
             }
             writer(&mut out)?;
             if out.metadata()?.len() > MAX_BATCH_FILE as u64 {
