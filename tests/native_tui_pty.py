@@ -349,11 +349,63 @@ class NativeTerminal(unittest.TestCase):
             self.expect(b"succeeded", b"\x1b")
             self.expect(b"ObservedPage", b"\x1b")
             self.expect(b"All files", b"\x1bef")
+            # Memory-only history has no SQLite publication owner.
+            self.expect(b"published", b"\x1bOP!Activity\r")
+            self.expect(b"unavailable", b"b")
             self.expect(b"KeepDraft", b"\x1bOP!Conversation\r")
             self.expect(b"quit-discard", b"\x1bOP/quit\r")
             self.expect(LEAVE, b"\x1bOP/quit-discard\r")
             self.finished(0)
             self.assertEqual(len(requests), 2)
+
+    def test_activity_rechecks_the_original_running_process_without_reading_output(self):
+        bash = self.system_bash()
+        requests = []
+        url = self.serve_ollama(requests, dict(name="bash", arguments=dict(
+            command='read -r line < note.txt && echo "$line" && read -r -t 15 < gate',
+            background=True,
+        )))
+        with tempfile.TemporaryDirectory() as project:
+            folder = Path(project)
+            (folder / "note.txt").write_text("PrivateProcessBytes\n")
+            os.mkfifo(folder / "gate")
+            # Neither end waits for a peer to open. The shell read has its own deadline.
+            fd = os.open(folder / "gate", os.O_RDWR | os.O_NONBLOCK)
+            with os.fdopen(fd, "wb", buffering=0) as gate:
+                self.launch("--ui-mode", "workspace", "--tools-mode", "full",
+                            "--tools-allow", "bash", "--tools-bash", bash,
+                            cwd=folder, unconfigured=True, config=(
+                                'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                                f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                            ))
+                self.expect(b"note.txt")
+                self.expect(b"Nothing", b"s")
+                self.expect(b"f Touched", b"launch\r")
+                self.expect(b"published", b"\x1bOP!Activity\r")
+                receipt = next(m["content"] for m in requests[1][1]["messages"] if m["role"] == "tool")
+                job = receipt.split()[0].rsplit("/", 1)[-1]
+                self.assertTrue(job.startswith("j:"), receipt)
+                suffix = f"/t:1/{job}".encode()
+                start = len(self.output)
+                self.expect(suffix, b"b")
+                self.assertIn(b"Process", self.output[start:])
+                self.assertIn(b"0/1", self.output[start:])
+                gate.write(b"finish\n")
+                self.expect(b"launch", b"\r")
+                self.expect(suffix, b"\x1b")
+                self.expect(b"ok", b"b")
+                # Reopen the checked page to see the full row, not a differential paint.
+                self.expect(b"launch", b"\r")
+                start = len(self.output)
+                self.expect(suffix, b"\x1b")
+                self.assertIn(b"settled", self.output[start:])
+                self.assertNotIn(b"unsettled", self.output[start:])
+                self.assertIn(b"1/1", self.output[start:])
+                self.expect(LEAVE, b"\x1bOP/quit\r")
+                self.finished(0)
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("PrivateProcessBytes", json.dumps(requests))
+        self.assertNotIn(b"PrivateProcessBytes", self.output)
 
     def test_activity_checks_only_jobs_published_by_the_selected_turn(self):
         requests = []
@@ -621,11 +673,14 @@ class NativeTerminal(unittest.TestCase):
         self.expect(LEAVE, b"/quit\r")
         self.finished(0)
 
+    def system_bash(self):
+        for path in ("/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash"):
+            if os.access(path, os.X_OK):
+                return path
+        self.skipTest("no system Bash")
+
     def test_user_and_clean_terminals_are_independent_of_agent_bash(self):
-        bash = next((p for p in ("/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash")
-                     if os.access(p, os.X_OK)), None)
-        if not bash:
-            self.skipTest("no system Bash")
+        bash = self.system_bash()
         self.launch("--tools-bash", "/missing/agent/bash",
                     env={"SHELL": bash, "AW_TEST_SECRET": "must-not-inherit"})
         (self.home / ".bashrc").write_text('echo "USER_RC:$AW_TEST_SECRET:ready"\n')

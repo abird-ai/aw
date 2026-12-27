@@ -54,8 +54,9 @@ Connections against a loopback catalog, one reviewed first send with a
 pinned file and a synthetic Ollama reply, committed source versus live
 files, Touched → File → Activity → Conversation and back with an unsent
 draft, Changed selection across restoration and re-entry, published
-Graph status by originating turn, a saved shell override on explicit
-terminal launch, and terminal restoration on a signal in compat mode.
+Graph status by originating turn, Process recheck through settlement,
+a saved shell override on explicit terminal launch, and terminal
+restoration on a signal in compat mode.
 
 ## Validate the current candidate
 

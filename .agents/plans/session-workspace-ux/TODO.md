@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `fda85f97` — Local Jobs by Turn
+
+- [x] Inspect the selected Turn's published finite roots in native Activity.
+  Keep unavailable, empty, partial and unknown status distinct.
+
 ### `c4242733` — Changed selection
 
 - [x] Keep the selected edit when another row leaves or returns on recheck.
@@ -251,8 +256,13 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Local finite Jobs by Turn · Linux**
+**Local finite Jobs by Turn · `fda85f97` · Linux**
 
+- Extended the PTY run below: 24/24 plus two Process repeats. Bash emitted
+  a private marker and waited on a fixture FIFO. Before and after release,
+  Activity showed the same Turn and Process handle, 0/1 then settled OK
+  1/1 on explicit recheck. No marker in the PTY or either loopback request.
+  Memory-only inspection reported unavailable, not an empty page.
 - Activity → All → **b** uses the bound SQLite owner's `jobs.list` and
   immediate `jobs.get` for the displayed Turn. Up to eight published roots
   on one page, five-second request budget. This is not a process scan,

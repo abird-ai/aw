@@ -31,11 +31,12 @@ external restoration, Activity still showed node 2 under the failed
 parent. `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`
 passed 21/21. Inspection adds no ACK path or recovery owner.
 
-**Native Activity consumer.** The local SQLite owner admitted a background
+**Native Activity consumer · `fda85f97`.** The SQLite owner admitted a background
 read Graph with only `batch,read` selected. After another Turn, Activity
 checked the original publication via Control `jobs.list` + `jobs.get`, not
 the tool handoff text. It rejected a replaced history and did not expose
-hidden synchronous success. No stream read, ACK or recovery action.
+hidden synchronous success. A separate Bash run followed one Process
+through settlement without a stream read, ACK or recovery action.
 [Linux checks](../session-workspace-ux/TODO.md#tests-and-verification).
 
 **Consumer rule:** trace admission, effect and recovery.
