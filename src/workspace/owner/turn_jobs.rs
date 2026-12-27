@@ -1,5 +1,6 @@
 //! A single bounded metadata check, serialized with the native owner.
-//! No output, delivery credit, control handle or cursor enters the view.
+//! Only the owner passes opaque Turn continuations back to Control.
+//! No output, delivery credit or control handle enters the view.
 use super::{Host, Projection, Snapshot, Turn};
 use aw_control::{
     Call, FiniteJobView, JobListPage, JobSnapshot, JobSnapshotValue, ListChildrenRequest, Outcome,
@@ -11,18 +12,23 @@ use std::{
 };
 use tokio::time::Instant;
 
-#[derive(Debug)]
 pub struct Check {
     history: Weak<Vec<Turn>>,
     pub index: usize,
+    after: Option<String>,
     deadline: Instant,
     pub page: OnceLock<Option<Page>>,
 }
 
-#[derive(Debug)]
 pub struct Page {
     pub jobs: Vec<FiniteJobView>,
-    pub more: bool,
+    next: Option<String>,
+}
+
+impl Page {
+    pub fn new(jobs: Vec<FiniteJobView>, next: Option<String>) -> Self {
+        Self { jobs, next }
+    }
 }
 
 impl Check {
@@ -30,6 +36,7 @@ impl Check {
         Self {
             history: Arc::downgrade(&snapshot.turns),
             index,
+            after: None,
             deadline: Instant::now() + Duration::from_secs(5),
             page: OnceLock::new(),
         }
@@ -37,6 +44,29 @@ impl Check {
 
     pub fn current(&self, snapshot: &Snapshot) -> bool {
         self.history.ptr_eq(&Arc::downgrade(&snapshot.turns))
+    }
+
+    pub fn continued(&self) -> bool {
+        self.after.is_some()
+    }
+
+    fn continuation(&self) -> Option<&str> {
+        self.page.get()?.as_ref()?.next.as_deref()
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.continuation().is_some()
+    }
+
+    pub fn next(&self, snapshot: &Snapshot) -> Option<Self> {
+        if !self.current(snapshot) {
+            return None;
+        }
+        // One explicit request, not an accumulating chain of previous pages.
+        Some(Self {
+            after: Some(self.continuation()?.to_owned()),
+            ..Self::new(snapshot, self.index)
+        })
     }
 
     pub(super) fn run(&self, host: &Host, view: &Projection) {
@@ -90,7 +120,7 @@ impl Check {
         let ResultValue::JobsList(JobListPage::Children(page)) =
             read(Call::JobsList(ListChildrenRequest {
                 turn,
-                cursor: None,
+                cursor: self.after.clone(),
                 limit: 8,
             }))?
         else {
@@ -107,9 +137,6 @@ impl Check {
             };
             jobs.push(job);
         }
-        Some(Page {
-            jobs,
-            more: page.next_cursor.is_some(),
-        })
+        Some(Page::new(jobs, page.next_cursor))
     }
 }

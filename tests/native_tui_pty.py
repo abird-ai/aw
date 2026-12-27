@@ -296,7 +296,7 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse((self.home / ".local/state/abird/aw/connections").exists())
 
-    def serve_ollama(self, requests, first_call=None):
+    def serve_ollama(self, requests, first_call=None, *, copies=1):
         class Ollama(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -308,7 +308,7 @@ class NativeTerminal(unittest.TestCase):
                 reply = dict(model="fixture", created_at="2025-01-01T00:00:00Z",
                              message=dict(role="assistant", content="OfflineAnswer"), done=False)
                 if first_call and len(requests) == 1:
-                    reply["message"].update(content="", tool_calls=[{"function": first_call}])
+                    reply["message"].update(content="", tool_calls=[{"function": first_call}] * copies)
                 if stream:
                     self.wfile.write(json.dumps(reply).encode() + b"\n")
                     reply["message"] = dict(role="assistant", content="")
@@ -407,24 +407,75 @@ class NativeTerminal(unittest.TestCase):
         self.assertNotIn("PrivateProcessBytes", json.dumps(requests))
         self.assertNotIn(b"PrivateProcessBytes", self.output)
 
-    def test_activity_checks_only_jobs_published_by_the_selected_turn(self):
+    def start_read_graphs(self, folder, copies=1):
         requests = []
         url = self.serve_ollama(requests, dict(name="batch", arguments=dict(
             background=True, ops=[["read", {"path": "note.txt"}]],
-        )))
+        )), copies=copies)
+        (folder / "note.txt").write_text("NotStatusMetadata")
+        self.launch("--ui-mode", "workspace", "--tools-mode", "read-only",
+                    "--tools-allow", "read,batch", cwd=folder, unconfigured=True,
+                    env={"NO_COLOR": "1"}, config=(
+                        'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                        f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                    ))
+        self.expect(b"note.txt")
+        self.expect(b"Nothing", b"s")
+        # History and Touched may publish while the owner is still busy.
+        # Only the idle footer loses the “Now” prefix and starts at column 1.
+        start = len(self.output)
+        self.expect(b"\x1b[32;1HTurn 1:", b"inspect\r")
+        self.assertIn(b"f Touched", self.output[start:])
+        return requests
+
+    def test_activity_pages_published_jobs_without_reading_their_output(self):
         with tempfile.TemporaryDirectory() as project:
-            folder = Path(project)
-            (folder / "note.txt").write_text("NotStatusMetadata")
-            self.launch("--ui-mode", "workspace", "--tools-mode", "read-only",
-                        "--tools-allow", "read,batch", cwd=folder, unconfigured=True,
-                        env={"NO_COLOR": "1"}, config=(
-                            'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
-                            f'base_url="{url.decode()}"\nmodel="fixture"\n'
-                        ))
-            self.expect(b"note.txt")
-            self.expect(b"Nothing", b"s")
-            # Touched appears after the first saved history is published.
-            self.expect(b"f Touched", b"inspect\r")
+            requests = self.start_read_graphs(Path(project), copies=9)
+            receipts = [m["content"] for m in requests[1][1]["messages"] if m["role"] == "tool"]
+            suffixes = {f"/t:1/{r.split()[0].rsplit('/', 1)[-1]}".encode() for r in receipts}
+            self.assertEqual(len(suffixes), 9)
+            self.expect(b"KeepDraft", b"KeepDraft")
+            # Fit the complete references and both ends of the page in one paint.
+            termios.tcsetwinsize(self.slave, (54, 252))
+            self.child.send_signal(signal.SIGWINCH)
+            self.expect(b"KeepDraft")
+            self.expect(b"published", b"\x1bOP!Activity\r")
+            start = len(self.output)
+            self.expect(b"More", b"b")
+            first = {s for s in suffixes if s in self.output[start:]}
+            self.assertEqual(len(first), 8)
+            last, = suffixes - first
+            self.expect(b"First", b"n")  # The b action changed to First page.
+            # The first Job shares a prefix with the old row. Reopen from
+            # Conversation to see the full reference, not a partial repaint.
+            self.expect(b"KeepDraft", b"\r")
+            start = len(self.output)
+            self.expect(last, b"\x1b")
+            self.assertFalse(any(s in self.output[start:] for s in first))
+            self.assertNotIn(b"Next", self.output[start:])
+            self.expect(b"More", b"b")  # restart at the first page
+            # A resize repaints all identifiers, including any unchanged prefix.
+            start = len(self.output)
+            termios.tcsetwinsize(self.slave, (52, 252))
+            self.child.send_signal(signal.SIGWINCH)
+            self.expect(b"More")
+            self.assertEqual({s for s in suffixes if s in self.output[start:]}, first)
+            # Down scrolls the list, not its sole Turn link.
+            start = len(self.output)
+            termios.tcsetwinsize(self.slave, (18, 252))
+            self.child.send_signal(signal.SIGWINCH)
+            self.expect(b"Graph")
+            self.assertNotIn(b"More", self.output[start:])
+            self.expect(b"More", b"\x1b[B" * 18)
+            self.expect(LEAVE, b"\x1bOP/quit-discard\r")
+            self.finished(0)
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("NotStatusMetadata", json.dumps(requests))
+        self.assertNotIn(b"NotStatusMetadata", self.output)
+
+    def test_activity_checks_only_jobs_published_by_the_selected_turn(self):
+        with tempfile.TemporaryDirectory() as project:
+            requests = self.start_read_graphs(Path(project))
             self.expect(b"Turn 2:", b"continue\r")
             self.expect(b"KeepDraft", b"KeepDraft")
             termios.tcsetwinsize(self.slave, (24, 80))

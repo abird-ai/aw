@@ -31,6 +31,7 @@ pub(super) enum Link {
     Progress,
     Back,
     Jobs(usize),
+    NextJobs,
     Open(Anchor),
 }
 
@@ -189,8 +190,8 @@ impl Rows {
                     ));
                     lines.extend(wrap(job.job_ref.as_str(), width));
                 }
-                if page.more {
-                    lines.push("More Jobs may be available · first page only".into());
+                if check.has_next() {
+                    lines.extend(wrap("More Jobs may be available · n Next page", width));
                 }
             }
         }
@@ -470,7 +471,15 @@ impl Ui {
         }
         let bar = chrome::take_rows(area, 1);
         let (filter, action, link) = match &self.activity.filter {
-            Filter::Jobs(check, _) => ("Esc Back", "b Recheck", Link::Jobs(check.index)),
+            Filter::Jobs(check, _) => (
+                "Esc Back",
+                if check.continued() {
+                    "b First page"
+                } else {
+                    "b Recheck"
+                },
+                Link::Jobs(check.index),
+            ),
             Filter::Problems => ("Problems · f All", "p Progress", Link::Progress),
             Filter::File { .. } => ("File · f All", "Esc Back", Link::Back),
             Filter::All => ("All · f Problems", "p Progress", Link::Progress),
@@ -490,10 +499,24 @@ impl Ui {
         );
         if area.height >= 6 && !self.showing_progress() {
             let line = chrome::take_rows(area, 1);
-            let label = if checking {
-                "No output, controls or waits in this view".into()
-            } else if let Some(index) = self.jobs_target(tab) {
-                let label = format!("b Jobs for Turn {}", self.snapshot.turns[index].id);
+            let action = if checking {
+                self.jobs_view(tab).filter(|c| c.has_next()).map(|_| {
+                    (
+                        "n Next page".to_owned(),
+                        Link::NextJobs,
+                        "status only · no output or waits",
+                    )
+                })
+            } else {
+                self.jobs_target(tab).map(|index| {
+                    (
+                        format!("b Jobs for Turn {}", self.snapshot.turns[index].id),
+                        Link::Jobs(index),
+                        "published roots only · no waits",
+                    )
+                })
+            };
+            let label = if let Some((label, link, hint)) = action {
                 self.hit(
                     Rect {
                         width: line.width.min(label.width() as u16),
@@ -501,11 +524,13 @@ impl Ui {
                     },
                     Hit::Activity {
                         tab,
-                        link: Link::Jobs(index),
+                        link,
                         generation: self.snapshot.generation,
                     },
                 );
-                format!("{label} · published roots only · no waits")
+                format!("{label} · {hint}")
+            } else if checking {
+                "No output, controls or waits in this view".into()
             } else {
                 "Turn activity · background Job status and waits not shown".into()
             };
@@ -533,9 +558,21 @@ impl Ui {
         }
     }
 
-    pub(super) fn jobs_target(&self, tab: Id) -> Option<usize> {
+    fn jobs_view(&self, tab: Id) -> Option<&turn_jobs::Check> {
         match &self.activity.filter {
-            Filter::Jobs(check, _) if check.page.get().is_some() => Some(check.index),
+            Filter::Jobs(check, origin) if origin.tab == tab && check.current(&self.snapshot) => {
+                Some(check)
+            }
+            _ => None,
+        }
+    }
+
+    fn jobs_target(&self, tab: Id) -> Option<usize> {
+        match &self.activity.filter {
+            Filter::Jobs(..) => self
+                .jobs_view(tab)
+                .filter(|c| c.page.get().is_some())
+                .map(|c| c.index),
             Filter::All => self
                 .selected_activity_link(tab)
                 .map(|a| a.turn)
@@ -544,11 +581,21 @@ impl Ui {
         }
     }
 
-    pub(super) fn check_turn_jobs(&mut self, worker: &Worker, tab: Id, index: usize) {
-        if self.jobs_target(tab) != Some(index) {
-            return;
+    pub(super) fn jobs_key(&self, key: KeyEvent) -> Option<(Id, turn_jobs::Check)> {
+        let tab = self.layout.active(self.layout.focused)?;
+        if !key.modifiers.is_empty() || tab.target != Target::Activity {
+            return None;
         }
-        let check = Arc::new(turn_jobs::Check::new(&self.snapshot, index));
+        let check = match key.code {
+            KeyCode::Char('b') => turn_jobs::Check::new(&self.snapshot, self.jobs_target(tab.id)?),
+            KeyCode::Char('n') => self.jobs_view(tab.id)?.next(&self.snapshot)?,
+            _ => return None,
+        };
+        Some((tab.id, check))
+    }
+
+    pub(super) fn check_turn_jobs(&mut self, worker: &Worker, tab: Id, check: turn_jobs::Check) {
+        let check = Arc::new(check);
         if self.owner(worker, Command::TurnJobs(Arc::downgrade(&check)), false)
             && check.current(&self.snapshot)
         {
@@ -643,7 +690,12 @@ impl Ui {
         }
     }
 
-    pub(super) fn activity_click(&mut self, tab: Id, link: Link, generation: u64) -> Option<usize> {
+    pub(super) fn activity_click(
+        &mut self,
+        tab: Id,
+        link: Link,
+        generation: u64,
+    ) -> Option<turn_jobs::Check> {
         let group = self.layout.group_for(tab)?;
         if self.snapshot.generation != generation
             || !self
@@ -655,7 +707,11 @@ impl Ui {
         }
         self.apply(Action::Focus(group));
         match link {
-            Link::Jobs(index) => return Some(index),
+            Link::Jobs(index) => {
+                return (self.jobs_target(tab) == Some(index))
+                    .then(|| turn_jobs::Check::new(&self.snapshot, index))
+            }
+            Link::NextJobs => return self.jobs_view(tab)?.next(&self.snapshot),
             Link::Open(anchor) => {
                 self.select_activity(tab, anchor);
                 self.open_activity_link(tab);
@@ -689,7 +745,8 @@ impl Ui {
             KeyCode::Char('f') => self.toggle_problems(),
             KeyCode::Char('p') => self.toggle_progress(),
             KeyCode::Enter => self.open_activity_link(tab),
-            KeyCode::Up | KeyCode::Down => {
+            // Jobs has one link at the top. Let the text viewport scroll.
+            KeyCode::Up | KeyCode::Down if !matches!(self.activity.filter, Filter::Jobs(..)) => {
                 let Some(view) = self
                     .rendered
                     .get(&tab)
@@ -954,17 +1011,20 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
         finished: u32::from(settled),
         total: 1,
     };
-    check
+    let next = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(ui.jobs_key(next).is_none(), "still pending");
+    assert!(check
         .page
-        .set(Some(turn_jobs::Page {
-            jobs: vec![job("one", false), job("two", true)],
-            more: true,
-        }))
-        .unwrap();
+        .set(Some(turn_jobs::Page::new(
+            vec![job("one", false), job("two", true)],
+            Some("private-continuation".into()),
+        )))
+        .is_ok());
     let rows = ui.activity_rows(100).lines.join("\n");
     assert!(rows.contains("unknown · unsettled · 0/1"));
     assert!(rows.contains("unknown · settled · 1/1"));
-    assert!(rows.contains("first page only"));
+    assert!(rows.contains("n Next page"));
+    assert!(!rows.contains("private-continuation"));
     // The displayed reference must survive padding and wrapping intact.
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     terminal.draw(|frame| ui.draw(frame)).unwrap();
@@ -977,9 +1037,32 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
         .filter(|s| *s != " ")
         .collect();
     assert!(screen.contains(job("one", false).job_ref.as_str()));
-    let mut next = ui.snapshot.clone();
-    next.turns = Arc::new(next.turns.as_ref().clone());
-    ui.set_snapshot(next);
+    let generation = ui.snapshot.generation;
+    let link = ui
+        .hit_regions
+        .iter()
+        .find_map(|region| match region.hit {
+            Hit::Activity {
+                tab: id,
+                link: Link::NextJobs,
+                ..
+            } if id == tab => Some(Link::NextJobs),
+            _ => None,
+        })
+        .expect("clickable continuation");
+    let page = ui.activity_click(tab, link, generation).unwrap();
+    assert!(page.continued());
+    assert_eq!(page.index, check.index);
+    ui.show_turn_jobs(tab, Arc::new(page));
+    assert!(
+        ui.jobs_key(next).is_none(),
+        "never queue the next page twice"
+    );
+    let mut changed = ui.snapshot.clone();
+    changed.turns = Arc::new(changed.turns.as_ref().clone());
+    assert!(check.next(&changed).is_none());
+    ui.set_snapshot(changed);
+    assert!(ui.activity_click(tab, link, generation).is_none());
     assert!(!ui.activity_rows(100).lines.join("\n").contains("/j:"));
     assert!(matches!(ui.activity.filter, Filter::All));
 }

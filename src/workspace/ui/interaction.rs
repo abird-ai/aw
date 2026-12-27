@@ -1015,8 +1015,8 @@ impl Ui {
                 link,
                 generation,
             } => {
-                if let Some(index) = self.activity_click(tab, link, generation) {
-                    self.check_turn_jobs(worker, tab, index);
+                if let Some(check) = self.activity_click(tab, link, generation) {
+                    self.check_turn_jobs(worker, tab, check);
                 }
             }
             Hit::Review {
@@ -1783,17 +1783,9 @@ impl Ui {
             self.layout.active(self.layout.focused).map(|t| &t.target),
             Some(Target::Conversation)
         );
-        if key.code == KeyCode::Char('b') && key.modifiers.is_empty() {
-            if let Some(tab) = self
-                .layout
-                .active(self.layout.focused)
-                .filter(|t| t.target == Target::Activity)
-            {
-                if let Some(index) = self.jobs_target(tab.id) {
-                    self.check_turn_jobs(worker, tab.id, index);
-                    return;
-                }
-            }
+        if let Some((tab, check)) = self.jobs_key(key) {
+            self.check_turn_jobs(worker, tab, check);
+            return;
         }
         if self.activity_key(key) {
             return;

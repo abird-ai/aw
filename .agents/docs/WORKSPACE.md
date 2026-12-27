@@ -46,8 +46,10 @@
 - In **Activity → All**, select a turn or tool and press **b**, or click
   **Jobs for Turn …**. With no selection it uses the last turn. The idle
   local SQLite owner checks up to eight published Process or Graph roots
-  for that turn. Read state and settlement separately: an unknown outcome
-  can be settled or outstanding. **b** rechecks, **Enter** opens the turn.
+  per page. **↑/↓** scroll within the page. **n** or **Next page** asks
+  the same owner for the next page when available. **b** checks the first
+  page again; **Enter** opens the turn. An unknown outcome can be settled
+  or outstanding.
   **Esc** from Jobs restores the selected turn or tool and scroll position
   in the same history. No log read, ACK, cancellation or model call.
   Unavailable means the check failed, not that the turn had no Jobs.

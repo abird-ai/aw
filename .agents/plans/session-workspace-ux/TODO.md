@@ -271,6 +271,23 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
+**Local Job pages · Linux**
+
+- At `f99cbb37`, a Turn published nine distinct Graphs; only eight
+  were reachable. **Next page** continues the same Turn through the
+  owner's opaque cursor. **b** starts a fresh first page. No page
+  accumulation, output, ACK or fallback on failed continuation.
+- `cargo test --locked --offline -j 2 -p aw-cli --bin aw -- workspace::`:
+  252 passed, one ignored. Checked the pointer target, pending and stale
+  selection, settlement and reference rendering. Formatting, strict CLI
+  Clippy and the Workspace-only check passed (two existing warnings).
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`:
+  25/25 and four repeats of both Job navigation tests. Matched all nine
+  references over 8 → 1 → 8, scrolled an 18-row view and retained the
+  draft. Two loopback requests, no output content. After early fixture
+  failures, wait for the idle footer (not Touched) and compare full
+  repaints, not differential runs of adjacent IDs.
+
 **Dirty launch repository · `f99cbb37` · Linux**
 
 - One mixed Batch, three distinct pre-existing versions. Restoring the
@@ -322,7 +339,7 @@ surfaces before closing this plan.
   Memory-only inspection reported unavailable, not an empty page.
 - Activity → All → **b** uses the bound SQLite owner's `jobs.list` and
   immediate `jobs.get` for the displayed Turn. Up to eight published roots
-  on one page, five-second request budget. This is not a process scan,
+  per page, five-second request budget. This is not a process scan,
   output reader, wait inventory, ACK path or remote control.
 - `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 23/23
   plus three repeats of the new two-Turn check. Wait for saved history,

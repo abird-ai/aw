@@ -1418,7 +1418,7 @@ mod branch_reader_tests {
             .as_ref()
             .expect("bound finite owner");
         assert!(page.jobs.is_empty(), "synchronous success stays hidden");
-        assert!(!page.more);
+        assert!(!check.has_next());
         let stale = Arc::new(turn_jobs::Check::new(&s, 0));
         refresh(&mut host, &view, false);
         execute(&mut host, &view, Command::TurnJobs(Arc::downgrade(&stale)))?;
