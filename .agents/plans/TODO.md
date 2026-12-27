@@ -10,7 +10,6 @@
 - [!] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — host scope landed; owner-deferred Windows and macOS checks — [TODO](017-shared-runtime-convergence-2026-11-18/TODO.md)
 - [~] P1 dl200-unified-jobs-agent-events-2026-11-20 — @pvl — R6 approved local scope qualified (43/43); reuse existing owners. Strong launcher, production and release gates separate — [TODO](dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
 - [~] P2 workspace-views — @pvl — [details](workspace-views/TODO.md)
-- [!] P2 dotlink-tool-port — @pvl — Linux port landed; consumer checks for later grep changes await an authorized AW repin — [TODO](dotlink-tool-port/TODO.md)
 
 ## Icebox
 
@@ -19,6 +18,7 @@
 
 ## Closed
 
+- [x] dotlink-tool-port — `0aa9f7c0`, dotlink `18851f9` — 2026-12-27 — Linux port and downstream grep qualification — [record](dotlink-tool-port/TODO.md)
 - [x] pre-017-shared-convergence-2026-11-18 — `792f0b38`, dotlink `4f60bc3` — 2026-12-27 — scoped receipts and page defaults reconciled — [record](pre-017-shared-convergence-2026-11-18/TODO.md)
 - [x] ai-native-toolset-builder-2026-11-15 — `7e6fe20`, dotlink `5381729` — 2026-12-27 — builder and B6 adoption reconciled — [record](ai-native-toolset-builder-2026-11-15/TODO.md)
 - [x] ai-native-tool-output-grep-2026-11-15 — `beef1bc`, dotlink `4f343c3` — 2026-12-27 — delivery, grep and D1–D4 reconciled — [record](ai-native-tool-output-grep-2026-11-15/TODO.md)

@@ -21,9 +21,8 @@ Design/decisions: [README.md](README.md).
   Typed `bread` media and signed `jobs_read` passed: an eight-byte tail
   returns absolute offsets, cannot ACK a gap and permits ACK after delivery
   of the prefix. Strict MCP Clippy passed. MCP media is not Agent disclosure.
-- [x] A8 landed in dotlink `b31683c`; the current published mount consumer
-  uses AW `f711e95c`, **not** this later filesystem follow-up. The historical
-  vocabulary is superseded by the shared Toolset, direct-only `bread`,
+- [x] A8 landed in dotlink `b31683c`. The historical vocabulary is
+  superseded by the shared Toolset, direct-only `bread`,
   `batch` and six `jobs_*` controls. Do not reinstate `job_start` or
   `job_restart`. The original Job and journal owners remain authoritative.
 - [x] Repeated the ignored `jobs_list` binary-copy recovery with the built
@@ -36,9 +35,13 @@ Design/decisions: [README.md](README.md).
   and [DL-200](../dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
   for scheduling, retention, recovery and later qualification. The older
   dated boxes below are historical, not new implementation obligations.
-- [!] At the next authorized published AW repin, check omitted, zero and
-  null grep sides and excluded-parent versus named-directory behavior
-  through dotlink stdio. Do not pin unpublished source.
+- [x] Dotlink `18851f9` pins published AW `20f42f2d`. With unrelated
+  Rust edits excluded, Linux stdio verified omitted, zero and null grep
+  sides, excluded ancestors, explicitly named directories and absolute
+  roots. All 20 focused consumer checks passed, including both
+  differential checks and the pinned-mount swap. The two unrelated Job
+  failures reproduced on both pins. Both complete 761-test runs include
+  the existing local Job changes; those remain with their owner.
 - Native Windows/macOS, provider-visible tool-result media, strong
   containment and additional recovery contracts remain separate.
 
