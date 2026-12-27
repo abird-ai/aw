@@ -525,6 +525,17 @@ impl Ui {
                 Some(Hit::Reveal(self.layout_generation)),
             );
         }
+        if row.width >= 36 + reserve && self.focused_observation().is_some() {
+            self.right_label(
+                frame,
+                &mut row,
+                "Activity  a",
+                Some(Hit::FileActivity {
+                    layout: self.layout_generation,
+                    snapshot: self.snapshot.generation,
+                }),
+            );
+        }
         if row.width >= 46 + reserve {
             self.right_label(
                 frame,

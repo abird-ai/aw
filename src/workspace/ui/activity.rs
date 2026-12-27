@@ -3,18 +3,23 @@ use super::*;
 use aw::conversation::{Outcome, Turn};
 use aw_agent_core::{ToolRecord, ToolStatus};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 enum Filter {
     #[default]
     All,
     Problems,
     Progress,
+    File {
+        source: Id,
+        path: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Link {
     Problems,
     Progress,
+    BackToFile,
     Open(Anchor),
 }
 
@@ -54,17 +59,25 @@ struct FileRows<'a> {
     calls: BTreeMap<(u64, &'a str), FileEvents<'a>>,
     incomplete: bool,
     shown: usize,
+    single: bool,
 }
 
 impl<'a> FileRows<'a> {
-    #[cfg(target_os = "linux")]
-    fn from_activity(activity: &'a aw::file_activity::Activity, actor: &'a str) -> Self {
+    fn from_activity(
+        activity: &'a aw::file_activity::Activity,
+        actor: &'a str,
+        only: Option<&str>,
+    ) -> Self {
         let mut result = Self {
             actor,
             incomplete: activity.incomplete,
+            single: only.is_some(),
             ..Self::default()
         };
         for (path, timeline) in activity.paths() {
+            if only.is_some_and(|file| path != file) {
+                continue;
+            }
             result.incomplete |= timeline.omitted;
             for event in &timeline.events {
                 let touch = &event.touch;
@@ -143,19 +156,38 @@ impl Rows {
                 continue;
             }
             let parent = self.lines.len();
-            self.lines.push(format!(
-                "  {:<13}{}  ·  {}",
-                crate::tui::agent_chrome::factual_tool_status(record),
-                chrome::caption(&aw::presentation::tool_label(record), 64),
-                chrome::caption(&record.execution_site, 64),
-            ));
+            let status = crate::tui::agent_chrome::factual_tool_status(record);
+            if let Some((_, source)) = origin.filter(|_| files.single) {
+                if !files
+                    .calls
+                    .contains_key(&(source.id, record.call.id.as_str()))
+                {
+                    continue;
+                }
+                // A Batch summary may mention other files. Show just the
+                // parent status and independently matched nodes here.
+                self.lines.push(format!(
+                    "  Turn {} · {} · {status}",
+                    source.id, record.call.name
+                ));
+            } else {
+                self.lines.push(format!(
+                    "  {status:<13}{}  ·  {}",
+                    chrome::caption(&aw::presentation::tool_label(record), 64),
+                    chrome::caption(&record.execution_site, 64),
+                ));
+            }
             if let Some((turn, source)) = origin {
                 let anchor = Anchor {
                     turn,
                     tool: Some(source.tool_records.len() - tools.len() + index),
                 };
-                self.links.push((parent, anchor));
                 files.append(&mut self.lines, source, record);
+                if files.single && self.lines.len() == parent + 1 {
+                    self.lines.pop();
+                    continue;
+                }
+                self.links.push((parent, anchor));
                 self.file_links
                     .extend((parent + 1..self.lines.len()).map(|row| (row, anchor)));
             }
@@ -215,13 +247,22 @@ impl Ui {
             return result;
         }
         let problems = self.activity.filter == Filter::Problems;
-        #[cfg(target_os = "linux")]
-        let mut files = self
-            .launch_activity()
-            .map(|activity| FileRows::from_activity(activity, &s.actor))
+        let activity = self.launch_activity();
+        let only = match &self.activity.filter {
+            Filter::File { source, path } => {
+                if activity.is_none() || self.observed_file(*source) != Some(path.as_str()) {
+                    result
+                        .lines
+                        .push("File activity unavailable · f All".into());
+                    return result;
+                }
+                Some(path.as_str())
+            }
+            _ => None,
+        };
+        let mut files = activity
+            .map(|activity| FileRows::from_activity(activity, &s.actor, only))
             .unwrap_or_default();
-        #[cfg(not(target_os = "linux"))]
-        let mut files = FileRows::default();
         let mut remaining = 128;
         let mut history = Vec::new();
         for (index, turn) in s.turns.iter().enumerate().rev().take(64) {
@@ -243,6 +284,10 @@ impl Ui {
                 .push("Earlier history omitted · see Conversation".into());
         }
         for (index, turn, tools) in history.into_iter().rev() {
+            if files.single {
+                result.tools(tools, false, Some((index, turn)), &mut files);
+                continue;
+            }
             if problems
                 && turn.outcome == Outcome::Completed
                 && !turn.needs_reconciliation
@@ -287,6 +332,9 @@ impl Ui {
                     }
                     .into(),
                 );
+            }
+            if files.single {
+                return result;
             }
             if !s.activity.is_empty() {
                 result.lines.push("Recent events".into());
@@ -360,18 +408,19 @@ impl Ui {
         let bar = chrome::take_rows(area, 1);
         let filter = match self.activity.filter {
             Filter::Problems => "Problems · f All",
+            Filter::File { .. } => "File · f All",
             Filter::All => "All · f Problems",
             Filter::Progress => "Progress · f Problems",
         };
-        let progress = if self.activity.filter == Filter::Progress {
-            "p All"
-        } else {
-            "p Progress"
+        let (action, link) = match self.activity.filter {
+            Filter::Progress => ("p All", Link::Progress),
+            Filter::File { .. } => ("Esc Back", Link::BackToFile),
+            _ => ("p Progress", Link::Progress),
         };
         let palette = crate::tui::theme::palette_for(&self.ui_config);
         frame.render_widget(
             Paragraph::new(format!(
-                "{filter}   {progress}   ↑↓ Select   Enter Open turn/tool"
+                "{filter}   {action}   ↑↓ Select   Enter Open turn/tool"
             ))
             .style(Style::default().fg(palette.muted)),
             bar,
@@ -384,7 +433,7 @@ impl Ui {
             );
         }
         let mut x = bar.x;
-        for (label, link) in [(filter, Link::Problems), (progress, Link::Progress)] {
+        for (label, link) in [(filter, Link::Problems), (action, link)] {
             if x >= bar.right() {
                 break;
             }
@@ -418,37 +467,39 @@ impl Ui {
     pub(super) fn show_activity(&mut self, progress: bool) {
         if progress {
             self.set_activity_filter(Filter::Progress);
-        } else if self.activity.filter == Filter::Progress {
+        } else if matches!(self.activity.filter, Filter::Progress | Filter::File { .. }) {
             self.set_activity_filter(Filter::All);
         }
         self.open(Target::Activity);
     }
 
     fn toggle_problems(&mut self) {
-        self.set_activity_filter(if self.activity.filter == Filter::Problems {
-            Filter::All
-        } else {
-            Filter::Problems
-        });
+        self.set_activity_filter(
+            if matches!(self.activity.filter, Filter::Problems | Filter::File { .. }) {
+                Filter::All
+            } else {
+                Filter::Problems
+            },
+        );
     }
 
     fn set_activity_filter(&mut self, filter: Filter) {
         if self.activity.filter == filter {
             return;
         }
+        self.hit_regions
+            .retain(|r| !matches!(r.hit, Hit::Activity { .. }));
         self.activity.filter = filter;
         self.activity.selected = None;
-        self.rendered
-            .retain(|_, view| view.target != Target::Activity);
-        for tab in self
+        let tabs: Vec<_> = self
             .layout
             .tabs
             .values()
             .filter(|tab| tab.target == Target::Activity)
-        {
-            self.scroll.remove(&tab.id);
-            self.reading.remove(&tab.id);
-            self.find.remove(&tab.id);
+            .map(|tab| tab.id)
+            .collect();
+        for tab in tabs {
+            self.forget_projection(tab);
         }
     }
 
@@ -471,6 +522,9 @@ impl Ui {
                 self.open_activity_link(tab);
             }
             Link::Progress => self.toggle_progress(),
+            Link::BackToFile => {
+                self.back_to_activity();
+            }
             Link::Problems => self.toggle_problems(),
         }
     }
@@ -576,7 +630,61 @@ impl Ui {
             .then_some((link.tab, self.snapshot.turns.get(link.anchor.turn)?.id))
     }
 
+    fn observed_file(&self, tab: Id) -> Option<&str> {
+        let Target::File { scope_id, path } = &self.layout.tabs.get(&tab)?.target else {
+            return None;
+        };
+        if *scope_id != ScopeId::launch() {
+            return None;
+        }
+        self.launch_activity()?
+            .paths()
+            .find(|(p, _)| *p == path)
+            .map(|(p, _)| p)
+    }
+
+    pub(super) fn focused_observation(&self) -> Option<(Id, &str)> {
+        let tab = self.layout.active(self.layout.focused)?;
+        Some((tab.id, self.observed_file(tab.id)?))
+    }
+
+    pub(super) fn show_file_activity(&mut self) {
+        let Some((source, path)) = self.focused_observation() else {
+            return;
+        };
+        let filter = Filter::File {
+            source,
+            path: path.into(),
+        };
+        self.open(Target::Activity);
+        if self
+            .layout
+            .active(self.layout.focused)
+            .is_some_and(|t| t.target == Target::Activity)
+        {
+            self.set_activity_filter(filter);
+        }
+    }
+
+    pub(super) fn clear_file_activity(&mut self) {
+        if matches!(self.activity.filter, Filter::File { .. }) {
+            self.set_activity_filter(Filter::All);
+        }
+    }
+
     pub(super) fn reconcile_activity_link(&mut self) {
+        if let Filter::File { source, path } = &self.activity.filter {
+            // A preview can change its target without changing its tab ID.
+            if self.observed_file(*source) != Some(path.as_str())
+                || !self
+                    .layout
+                    .tabs
+                    .values()
+                    .any(|tab| tab.target == Target::Activity)
+            {
+                self.clear_file_activity();
+            }
+        }
         if self.activity_return().is_none() {
             if let Some(link) = &mut self.activity.selected {
                 link.destination = None;
@@ -586,6 +694,22 @@ impl Ui {
     }
 
     pub(super) fn back_to_activity(&mut self) -> bool {
+        if let Filter::File { source, path } = &self.activity.filter {
+            if self
+                .layout
+                .active(self.layout.focused)
+                .is_some_and(|t| t.target == Target::Activity)
+                && self.observed_file(*source) == Some(path.as_str())
+            {
+                let tab = *source;
+                let Some(group) = self.layout.group_for(tab) else {
+                    return false;
+                };
+                self.clear_file_activity();
+                self.apply(Action::Select { group, tab });
+                return true;
+            }
+        }
         let Some((tab, _)) = self.activity_return() else {
             return false;
         };
@@ -614,7 +738,7 @@ fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() 
     turn.tool_records = vec![batch.clone(), read];
 
     let mut activity = aw::file_activity::Activity::default();
-    for coordinate in [1, 3] {
+    for (coordinate, path) in [(1, "resolved"), (3, "resolved"), (4, "second")] {
         activity.record(
             turn.id,
             batch.call.id.clone(),
@@ -622,7 +746,7 @@ fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() 
                 job: "graph".into(),
                 coordinate,
             }),
-            FileFact::Read("resolved".into()),
+            FileFact::Read(path.into()),
         );
     }
     activity.record(
@@ -631,27 +755,39 @@ fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() 
         None,
         FileFact::Read("second".into()),
     );
-    let rows = |turn: &Turn| {
-        let mut files = FileRows::from_activity(&activity, "owner");
+    let rows = |turn: &Turn, only: Option<&str>| {
+        let mut files = FileRows::from_activity(&activity, "owner", only);
         let mut rows = Rows::default();
         rows.tools(&turn.tool_records, false, Some((7, turn)), &mut files);
         rows
     };
-    let result = rows(&turn);
+    let result = rows(&turn, None);
+    let filtered = rows(&turn, Some("resolved"));
+    assert_eq!(filtered.lines.len(), 3);
+    assert!(filtered.lines[0].contains("failed"));
+    assert!(!filtered.lines.join(" ").contains("second"));
+    assert_eq!(filtered.links, result.links[..1]);
+    assert_eq!(filtered.file_links, result.file_links[..2]);
     assert!(result.lines[0].contains("failed"));
     assert!(result.lines[1].contains("resolved · node 1 · Job graph"));
     assert!(result.lines[2].contains("resolved · node 3 · Job graph"));
-    assert!(result.lines[4].contains("read · second"));
+    assert!(result.lines[3].contains("second · node 4 · Job graph"));
+    assert!(result.lines[5].contains("read · second"));
     assert_eq!(result.links.len(), 2);
     let batch_link = result.links[0].1;
     assert_eq!(
         result.file_links,
-        [(1, batch_link), (2, batch_link), (4, result.links[1].1)]
+        [
+            (1, batch_link),
+            (2, batch_link),
+            (3, batch_link),
+            (5, result.links[1].1)
+        ]
     );
     assert_eq!(
         result.links[1],
         (
-            3,
+            4,
             Anchor {
                 turn: 7,
                 tool: Some(1)
@@ -659,7 +795,8 @@ fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() 
         )
     );
     turn.tool_records.push(batch);
-    assert!(!rows(&turn).lines.join(" ").contains("resolved"));
+    assert!(rows(&turn, Some("resolved")).lines.is_empty());
+    assert!(!rows(&turn, None).lines.join(" ").contains("resolved"));
     turn.actor = None;
-    assert!(!rows(&turn).lines.join(" ").contains("↳"));
+    assert!(!rows(&turn, None).lines.join(" ").contains("↳"));
 }

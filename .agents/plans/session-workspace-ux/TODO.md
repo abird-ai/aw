@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `5e4d8855` — Native Touched
+
+- [x] Linux launch reader: switch between Touched and All files. Filter
+  observed paths locally and link Activity details to the parent tool.
+
 ### `20f42f2d` — Browse before setup
 
 - Keep empty Resume and browsing independent of State creation. Check the
@@ -152,8 +157,8 @@ surfaces before closing this plan.
 - [ ] Add **Working in…** for existing and proposed named Agent sources.
   Distinguish additional execution bindings from human places and context
   attachments. Follow the active owner contract; no common-ancestor grants.
-- [x] Linux launch reader: switch between Touched and All files. Filter
-  observed paths locally and link Activity details to the parent tool.
+- [x] Linux launch reader: open a file's observed calls, jump to the parent
+  tool in Conversation and return to the source tab without sending input.
 - [ ] Complete Changed / Touched / All files and independent Git inventory.
   Handle overlapping roots, multiple repositories/worktrees, ordinary and
   temporary folders, held pins, authorized external leaves and revocation.
@@ -217,6 +222,19 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Native File → Activity · 2026-12-27**
+
+- Linux launch reader: `cargo test --locked --offline -p aw-cli --bin aw
+  -- workspace::` passed 248, one ignored. The filtered view hides other
+  paths even in the same Batch, keeps its failed status, and omits
+  ambiguous parents. The source tab and path must still match on Back.
+- `python3 -B tests/native_tui_pty.py -v` passed all 20 after adjusting
+  markers for differential repaint. A local read opened its tool in
+  Conversation. Two Esc presses returned via Activity to the file. The
+  draft and request count stayed unchanged. Strict CLI Clippy, format and
+  Workspace-only check passed (two existing reduced-build warnings).
+  This covers observed calls, not edit comparisons or external attribution.
 
 **Native Touched · 2026-12-27**
 

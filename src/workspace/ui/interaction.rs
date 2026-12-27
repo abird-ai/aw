@@ -1032,6 +1032,11 @@ impl Ui {
                     }
                 }
             }
+            Hit::FileActivity { layout, snapshot } => {
+                if layout == self.layout_generation && snapshot == self.snapshot.generation {
+                    self.show_file_activity();
+                }
+            }
             Hit::Reveal(generation) => {
                 if generation == self.layout_generation {
                     let verb = if self.review_id().is_some() {
@@ -1817,6 +1822,7 @@ impl Ui {
                     };
                     self.command(verb, worker, browser);
                 }
+                KeyCode::Char('a') if key.modifiers.is_empty() => self.show_file_activity(),
                 KeyCode::Char('i') if conversation => {
                     self.input = true;
                     self.reconcile_activity_link();

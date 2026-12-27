@@ -53,8 +53,12 @@
   the disk. **Enter** previews a file or lists the selected directory
   in All files. Listing a directory doesn't count as reading its children.
   Touched shows the latest operation, age and Actor per path, not a diff.
-  Both views of file activity need the same Agent, branch and launch Files
-  reader. No shell effects, late background work or restored history.
+- With an observed file focused, press **a** or click **Activity** to see
+  just its calls. Select a tool with **↑** or **↓** and press **Enter** to
+  see it in Conversation. **Esc** returns to Activity, then to the same
+  file. **f** leaves the file filter and shows all recent Activity.
+  File observations need the same Agent, branch and launch Files reader.
+  No shell effects, late background work or restored history.
 - In a focused Git diff, **[** and **]** go to the previous and next hunk.
   The counter wraps and tracks the selected hunk even if several fit on
   screen. The buttons and F1 commands use the same selection. **+ / −**

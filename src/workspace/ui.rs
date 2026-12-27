@@ -103,7 +103,7 @@ Ctrl+K then R toggles the Code review dashboard. Ctrl+K then A, D or T focuses A
 F1 → Dashboard · Code review also works from a terminal. Drag a divider or use F1 → Resize.
 Command Center: /center · /automations · /machines. Esc returns to the workspace.
 Dashboard: /dashboard shows the latest Agent report. In Activity press p for the full summary and checklist.
-Files: f Touched / All files (Linux launch folder) · / filter · t list/tree. Touched covers local prompts only.
+Files: f Touched / All files (Linux launch folder) · / filter · t list/tree. Touched covers local prompts only. In an observed File: a Activity · Esc Back.
 Sessions: / search · t list/tree · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
@@ -179,6 +179,10 @@ struct NavState {
 #[derive(Clone, Debug)]
 enum Hit {
     Reveal(u64),
+    FileActivity {
+        layout: u64,
+        snapshot: u64,
+    },
     Review {
         tab: Id,
         verb: &'static str,
@@ -2314,6 +2318,15 @@ impl Ui {
         }
     }
 
+    fn forget_projection(&mut self, id: Id) {
+        self.forget_find(id);
+        self.rendered.remove(&id);
+        self.reading.remove(&id);
+        self.scroll.remove(&id);
+        self.horizontal.remove(&id);
+        self.discard_selection(id);
+    }
+
     fn set_snapshot(&mut self, snapshot: Snapshot) {
         self.update_touched(&snapshot);
         if !Arc::ptr_eq(&self.snapshot.turns, &snapshot.turns) {
@@ -2325,6 +2338,7 @@ impl Ui {
             || self.snapshot.branch_id != snapshot.branch_id
         {
             self.center.forget_return();
+            self.clear_file_activity();
             if self.switching {
                 self.exchange_branch_drafts(&snapshot);
             }
@@ -2338,16 +2352,12 @@ impl Ui {
                 .map(|tab| tab.id)
                 .collect();
             for id in tabs {
-                self.forget_find(id);
-                self.rendered.remove(&id);
-                self.reading.remove(&id);
-                self.scroll.remove(&id);
-                self.horizontal.remove(&id);
-                self.discard_selection(id);
+                self.forget_projection(id);
             }
         }
         self.switching &= snapshot.state_pending;
         self.snapshot = snapshot;
+        self.reconcile_activity_link();
     }
 
     fn owner(&mut self, worker: &Worker, command: Command, changes_target: bool) -> bool {
