@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `69d59e98` — Native family rail
+
+- [x] Separate Main inspection and Resume for visible direct relatives.
+  Keep the active draft in place during inspection.
+
 ### `e4894a27` — Activity return
 
 - [x] Restore the original tool or Turn and viewport after Jobs. Keep
@@ -261,7 +266,20 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Native family rail · Linux**
+**Dirty launch repository · `69d59e98` · Linux**
+
+- One mixed Batch, three distinct pre-existing versions. Restoring the
+  working preimage removed the file from Changed, not Touched. Neither
+  the failed path nor an external rename destination became a touch.
+  Activity retained node 2 and its failed parent. Git showed the renamed
+  file as untracked and both HEAD → index and index → working diffs.
+  Index bytes unchanged; no staged, committed or concurrent contents
+  in either loopback request.
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 24/24
+  plus three focused repeats. Distinct marker bytes avoided a terminal
+  repaint skipping an unchanged letter. Multi-root review remains open.
+
+**Native family rail · `69d59e98` · Linux**
 
 - Separate **Inspect Main** from **Resume Main** for a direct parent or
   child Session. Use the saved branch ID. A missing Main never selects

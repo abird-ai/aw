@@ -29,7 +29,9 @@ limited to `batch,edit` admitted two nodes. A failed match enabled the
 second edit via `1.fail`. Only that settled edit entered Changed. After
 external restoration, Activity still showed node 2 under the failed
 parent. `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`
-passed 21/21. Inspection adds no ACK path or recovery owner.
+passed 21/21. At `69d59e98`, the same check separated a restored edit
+from pre-existing staged and unstaged Git changes (24/24 plus three
+repeats). Inspection adds no ACK path or recovery owner.
 
 **Native Activity consumer · `fda85f97`.** The SQLite owner admitted a background
 read Graph with only `batch,read` selected. After another Turn, Activity

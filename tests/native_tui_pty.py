@@ -454,9 +454,9 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual(len(requests), 3)
         self.assertNotIn("NotStatusMetadata", json.dumps(requests))
 
-    def start_edit_batch(self, folder, url):
+    def start_edit_batch(self, folder, url, env=None):
         self.launch("--ui-mode", "workspace", "--tools-mode", "rw",
-                    "--tools-allow", "edit,batch", cwd=folder, config=(
+                    "--tools-allow", "edit,batch", cwd=folder, env=env, config=(
                         'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
                         f'base_url="{url.decode()}"\nmodel="fixture"\n'
                     ))
@@ -504,22 +504,30 @@ class NativeTerminal(unittest.TestCase):
         self.addCleanup(project.cleanup)
         folder = Path(project.name)
         note = folder / "note.txt"
-        note.write_text("initial")
+        note.write_text("HeadVersion")
         miss = folder / "miss.txt"
         miss.write_text("untouched")
-        self.start_edit_batch(folder, url)
+        env = self.git_fixture(folder, note.name, miss.name)
+        note.write_text("INDEX_V1")
+        subprocess.run([env["AW_GIT"], "add", note.name], env={**env, "HOME": str(folder)},
+                       cwd=folder, check=True)
+        index = folder / ".git/index"
+        original = index.read_bytes()
+        note.write_text("initial")  # Already dirty before the observed edit.
+        self.start_edit_batch(folder, url, env)
         self.assertEqual(miss.read_text(), "untouched")
         self.assertEqual(note.read_text(), "revised")
         self.assertIn("mixed ok=1 fail=1", json.dumps(requests[1][1]))
         self.expect(b"Changed  note.txt", b"\x1bec")
         note.write_text("concurrent")
         self.expect(b"Mixed", b"c")
-        note.unlink()
+        moved = folder / "moved.txt"
+        note.rename(moved)
         self.expect(b"Edited", b"c")
         note.write_text("initial")
         self.expect(b"outstanding", b"c")
         self.expect(b"edit  note.txt", b"f")  # still in Touched after restoration
-        self.expect(b"No matches", b"/miss\r")
+        self.expect(b"No matches", b"/m\r")  # neither miss.txt nor moved.txt
         self.expect(b"note.txt", b"/\x15note\r")
         self.expect(b"initial", b"\r")
         start = len(self.output)
@@ -527,10 +535,24 @@ class NativeTerminal(unittest.TestCase):
         self.assertIn(b"failed", self.output[start:])
         # Differential repaint can move the cursor instead of printing the space.
         self.assertRegex(self.output[start:], rb"node(?: +|\x1b\[\d+;\d+H)2\b")
+
+        # A restored edit still has two independent Git diffs.
+        self.expect(b"moved.txt", b"\x1bOP>git changes\r")
+        start = len(self.output)
+        self.expect(b"INDEX_V1", b"\x1b[B\r")  # HEAD → index
+        self.assertIn(b"HeadVersion", self.output[start:])
+        start = len(self.output)
+        self.expect(b"initial", b"\x1b[B\x1b[B\r")  # index → working tree
+        self.assertIn(b"INDEX_V1", self.output[start:])
         self.expect(LEAVE, b"\x1bOP/quit\r")
         self.finished(0)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(note.read_text(), "initial")
+        self.assertEqual(moved.read_text(), "concurrent")
         self.assertEqual(len(requests), 2)
-        self.assertNotIn("concurrent", json.dumps(requests))
+        sent = json.dumps(requests)
+        for private in ("HeadVersion", "INDEX_V1", "concurrent", "moved.txt"):
+            self.assertNotIn(private, sent)
 
     def test_browse_before_setup_and_send_first_draft_with_pinned_file(self):
         requests = []
