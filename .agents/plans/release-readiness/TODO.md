@@ -5,7 +5,21 @@ Provenance: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 Accepted checkpoint: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 
 This plan carries unfinished validation/distribution work, not release
-permission. Source 0.15.0, SQLite v33 and JSONL v1 remain unchanged.
+permission. Source 0.15.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
+
+## Current candidate
+
+- **Unreleased.** Linux Workspace can browse before provider setup, check
+  observed edits separately from Git and inspect an idle local turn's
+  published Jobs without reading output. Process extensions reject a
+  withdrawn Tool epoch before starting the package.
+- **Upgrade:** pin SDK consumers and peers to a compatible source revision.
+  Preserve a private WAL-aware backup and the old layout before migration.
+  Use the exclusive owner to upgrade; direct peers require the current schema.
+  Do not infer downgrade support from an unchanged package version.
+- The [earlier CLI comparison](CLI-COMPATIBILITY.md) and five-target builds
+  below apply to their recorded revisions, not the current source. Recheck
+  compatibility and rebuild the chosen cut before signing or distribution.
 
 ## Committed
 
@@ -89,13 +103,31 @@ permission. Source 0.15.0, SQLite v33 and JSONL v1 remain unchanged.
   [R13 record](AGENTC-PARITY-R13-CERTIFICATION-2026-10-10.md#measured-footprint-and-performance)
   has Full debug results, not Full release qualification. Do not revive the
   old comparison runners or infer a release threshold.
-- [ ] Complete remaining release-asset native-host execution: Linux ARM64, macOS ARM64 and Windows x86_64/ARM64, locally or with hosted jobs when available. Current five-target compilation/assembly, Linux x86_64 fixtures and the prepared [manual native workflow](../../../.github/workflows/native-release.yml) are recorded above; hosted jobs remain unexecuted and cross-builds or emulation cannot certify missing hosts.
+- [ ] Build and assemble the final cut, check every sidecar and run those exact assets on Linux x86_64/ARM64, macOS ARM64 and Windows x86_64/ARM64. The [manual native workflow](../../../.github/workflows/native-release.yml) is available; cross-builds and emulation do not certify native execution.
 - [ ] Agree the version/release decision after the [completed compatibility review](CLI-COMPATIBILITY.md), including source SDK revision pinning, one-way native layout upgrade and mixed-version capabilities policy; obtain explicit release authorization before distribution. 0.16.0 remains a proposal; source stays 0.15.0.
 - [ ] Decide/configure Developer ID/Authenticode signing and notarization requirements; ad-hoc signatures and checksums do not supply those identities.
 - [ ] Run live-provider/billing compatibility checks only when separately authorized and configured.
 - [ ] Obtain an independent security review; product tests do not supply independent certification.
 
 ## Tests and verification
+
+- [x] Linux `6b6ec428` (only documentation since the [signed Rust run](../session-workspace-ux/TODO.md#tests-and-verification)
+  at `b59f50b3`): the workspace-built Full debug CLI reported `aw 0.15.0`;
+  `aw cli schema` v2 listed 307 command paths and 2,043 flags. Reused the
+  first-send PTY with a disposable Store. After owner exit, read-only
+  `PRAGMA user_version` returned 80 and `PRAGMA quick_check` returned `ok`.
+  New Store only, not a supported downgrade or mixed-version test.
+- [x] Same scoped Git export, private Linux dev-shell fixtures:
+  `python3 -B tests/release_output.test.py` (8), `node --test tests/web*.test.mjs`
+  (238) and `npm run --prefix web build` passed. Reused installed dependencies;
+  `diff -qr` matched all committed `web/dist` files. Vite warned about large chunks.
+- [x] `nix flake check --offline --no-build` on that export passed on
+  x86_64 Linux. The two app definitions lack optional `meta` attributes.
+- [!] `nix build --offline --no-link --dry-run` for `aw`, `dist-linux-x86_64`
+  and `release-all` resolved the graph, not the binaries.
+  All five dist outputs were absent. Rust 1.98.1 target standard library
+  archives were still needed for both musl targets, both Windows targets
+  and Apple Silicon. No release asset or native asset run on this revision.
 
 - [x] `47e5d19`: execute the verbatim Linux builder `run` body extracted from its signed workflow, with `PACKAGE=dist-linux-x86_64` and `GITHUB_SHA=47e5d19818a9ed2076eb1bc3473e42332341385d` in a private job directory — passed. Explicit `git archive` export excludes `.agents`; real pinned `nix build path:EXPORT#dist-linux-x86_64 --no-link --print-out-paths --no-update-lock-file --max-jobs 1 --cores 2` compiles/links and creates the four-file CI input. New output SHA-256 remains `30d6f21218b07e16fd55d1f262d6eb0a132c3c1635b8526602a0b17819ee2b74`; no broader runtime rerun is inferred.
 - [x] `47e5d19`: committed `python3 tests/native_release_asset.py PRIVATE_BUNDLE aw-linux-x86_64 --revision 47e5d19818a9ed2076eb1bc3473e42332341385d` — Python 3.13.15 native Linux execution passed: version/schema/help, parser refusal, Full boundary, exact Unicode answer, one synthetic request and no HOME/XDG writes. Wrong host/revision/VERSION/checksum and a forged image machine with an updated matching checksum each refuse before launch. Private diagnostics: `/tmp/aw-native-gate-kc4in80u`.

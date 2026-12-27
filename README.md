@@ -40,8 +40,16 @@ for the first code. `aw web service enable` starts AW with your user manager,
 normally at login. For startup before login, `aw web service enable-boot`
 also enables lingering for **all services under your account**.
 
-On first launch, choose a provider and model. Work with local inference, hosted
-APIs or a configured ZeroGravity endpoint. In Agent or Workspace, open
+To browse before setup, run `aw w` in a project. Open a file, then use
+**Start here** to draft a message. Setup can wait until you send it.
+On Linux, **f** in Files shows paths observed during local Agent work;
+**c** checks observed edits against current bytes, independently of Git.
+In Activity, **b** checks the selected turn’s published Jobs when the
+local owner is idle. It doesn't read or acknowledge output.
+[Workspace controls](.agents/docs/WORKSPACE.md#native-surfaces)
+
+For a conversation, choose a provider and model. Work with local inference,
+hosted APIs or a configured ZeroGravity endpoint. In Agent or Workspace, open
 `/connections` to add, edit or test a connection. **Make default** applies to
 future launches. **Use connection** starts a fresh conversation.
 Run `aw --provider-list-profiles` to see [provider presets](crates/aw-providers/README.md#choose-a-provider)
@@ -354,6 +362,16 @@ same programming interface.
 AW selects an inference target; ZeroGravity executes inference. Each has its own
 revisions and lifecycle. Use them together as a programmable autonomous stack,
 or use either with other compatible providers.
+
+## Upgrading a source build
+
+Pin AW and its Rust libraries to the same revision. The package version
+alone doesn't identify the database, Workspace layout or protocol in use.
+Before opening existing State with a newer build, stop other owners and
+keep a private, consistent backup of the database and your saved layouts.
+Don't copy an active SQLite file by itself or point an older binary at
+migrated State. See [storage and migration](.agents/docs/STATE.md) and
+[release readiness](.agents/plans/release-readiness/TODO.md).
 
 ## Engineering
 

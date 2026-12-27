@@ -9,7 +9,9 @@ Reviewed source: `769e9ef27f5edc88f24ae3fe6be1f8ddfe388596`.
 Existing exported CLI flag entries are unchanged. Linux Full adds seven
 command paths. Rust source consumers, native layouts and typed capabilities
 consumers have upgrade boundaries below. Version/release approval remains open;
-AW stays 0.15.0, SQLite v33 and JSONL v1.
+the reviewed revision used AW 0.15.0, SQLite v33 and JSONL v1. These
+counts and compatibility results are historical. See the [current candidate](TODO.md#current-candidate)
+before upgrading; the same package version does not imply the same schema.
 
 ## CLI results
 

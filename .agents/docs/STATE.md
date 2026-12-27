@@ -1,6 +1,18 @@
 # Phase 13 / schema 4 amendment — Domains, Workspaces, Machines and Fleets
 
-> **Current storage:** [SQLite v78](../../crates/aw-store/migrations/078_agent_extension_state.sql) adds the empty, local Agent extension State log. It does not rewrite history or populate State from native publishers. See the [native SDK contract](SDK.md#keep-durable-state-for-one-agent-in-a-native-host). The numbered phase sections below are historical. Owner/service uses exclusive `owner.lock`; explicit trusted-local direct peers require the exact current schema on a supported local filesystem, use shared `owner.lock` and heartbeat/Store-generation fencing, and never migrate or restore. See [database architecture](DATABASE-ARCHITECTURE.md).
+> **Current storage: SQLite v80.** The [Store](../../crates/aw-store/src/lib.rs)
+> owns the schema version. [v78](../../crates/aw-store/migrations/078_agent_extension_state.sql)
+> introduced the empty, local [Agent extension State log](SDK.md#keep-durable-state-for-one-agent-in-a-native-host).
+> [v79](../../crates/aw-store/migrations/079_event_handler_metadata_placement.sql)
+> and [v80](../../crates/aw-store/migrations/080_event_subscription_metadata_placement.sql)
+> extend metadata placement for Handlers and subscriptions respectively.
+> The numbered phase sections below are historical.
+>
+> Back up before migrating. Only the exclusive `owner.lock` holder migrates
+> the database. Explicit trusted-local direct peers require the exact current
+> schema on a supported local filesystem, share `owner.lock`, and use heartbeat
+> and Store-generation fencing. They never migrate or restore. See
+> [database architecture](DATABASE-ARCHITECTURE.md).
 
 Schema4 adds durable Domain/Workspace/Machine/Fleet/AwNet-peer metadata while retaining the Phase12 owner lock and local SQLite ownership model. Every Session now has one `workspace_id`; existing Sessions are backfilled into the reserved `local` Workspace of their legacy-realm Domain and local Machine target. New FleetWorkspaces are virtual control-plane objects and new Sessions created in one pin its Fleet membership revision. No remote transport executes from these records yet.
 
