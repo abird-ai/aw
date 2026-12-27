@@ -43,6 +43,13 @@
   is missing or ambiguous, it opens the turn instead. Hidden output stays
   hidden. **Esc** returns to the selected row; **i** returns to the composer.
   Inspection never changes the writer or draft or acknowledges an effect.
+- In **Activity → All**, select a turn or tool and press **b**, or click
+  **Jobs for Turn …**. With no selection it uses the last turn. The idle
+  local SQLite owner checks up to eight published Process or Graph roots
+  for that turn. Read state and settlement separately: an unknown outcome
+  can be settled or outstanding. **b** rechecks, **Enter** opens the turn
+  and **Esc** goes back. No log read, ACK, cancellation or model call.
+  Unavailable means the check failed, not that the turn had no Jobs.
 - On Linux, Activity shows resolved paths below matching local `ls`, `read`,
   `edit` and `write` calls after a Workspace prompt. Successful Batch nodes
   include the Job and node number, even when another node failed. Click

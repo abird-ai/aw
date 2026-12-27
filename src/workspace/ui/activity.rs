@@ -1,14 +1,16 @@
 //! Activity links are local to the displayed transcript, not writer switches.
 use super::*;
+use crate::workspace::owner::turn_jobs;
 use aw::conversation::{Outcome, Turn};
 use aw_agent_core::{ToolRecord, ToolStatus};
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default)]
 enum Filter {
     #[default]
     All,
     Problems,
     Progress,
+    Jobs(Arc<turn_jobs::Check>),
     File {
         source: Id,
         path: String,
@@ -19,7 +21,8 @@ enum Filter {
 pub(super) enum Link {
     Problems,
     Progress,
-    BackToFile,
+    Back,
+    Jobs(usize),
     Open(Anchor),
 }
 
@@ -144,6 +147,48 @@ impl<'a> FileRows<'a> {
 }
 
 impl Rows {
+    fn turn_jobs(check: &turn_jobs::Check, turn: &Turn, width: u16) -> Self {
+        let anchor = Anchor {
+            turn: check.index,
+            tool: None,
+        };
+        let mut rows = Self::default();
+        rows.links.push((0, anchor));
+        rows.lines.push(format!("  Turn {} · Local Jobs", turn.id));
+        let lines = &mut rows.lines;
+        match check.page.get() {
+            None => lines.push("Checking published Jobs…".into()),
+            Some(None) => lines.extend(wrap(
+                "Jobs unavailable · requires the original local owner and current access",
+                width,
+            )),
+            Some(Some(page)) => {
+                lines.extend(wrap("Published roots at last check · status only", width));
+                if page.jobs.is_empty() {
+                    lines.push("No published Jobs on this page".into());
+                }
+                for job in &page.jobs {
+                    let settlement = if job.settled { "settled" } else { "unsettled" };
+                    lines.extend(wrap(
+                        &format!(
+                            "{:?} · {} · {settlement} · {}/{} finished",
+                            job.kind,
+                            job.state.as_str(),
+                            job.finished,
+                            job.total
+                        ),
+                        width,
+                    ));
+                    lines.extend(wrap(job.job_ref.as_str(), width));
+                }
+                if page.more {
+                    lines.push("More Jobs may be available · first page only".into());
+                }
+            }
+        }
+        rows
+    }
+
     fn tools(
         &mut self,
         tools: &[ToolRecord],
@@ -216,7 +261,14 @@ impl Ui {
     pub(super) fn activity_rows(&self, width: u16) -> Rows {
         let s = &self.snapshot;
         let mut result = Rows::default();
-        if self.activity.filter == Filter::Progress {
+        if let Filter::Jobs(check) = &self.activity.filter {
+            if let Some(turn) = s.turns.get(check.index).filter(|_| check.current(s)) {
+                return Rows::turn_jobs(check, turn, width);
+            }
+            result.lines.push("Turn history changed · Esc Back".into());
+            return result;
+        }
+        if self.showing_progress() {
             if let Some(report) = self.session_report() {
                 result.links.push((
                     0,
@@ -246,7 +298,7 @@ impl Ui {
             }
             return result;
         }
-        let problems = self.activity.filter == Filter::Problems;
+        let problems = matches!(self.activity.filter, Filter::Problems);
         let activity = self.launch_activity();
         let only = match &self.activity.filter {
             Filter::File { source, path } => {
@@ -406,34 +458,54 @@ impl Ui {
             return;
         }
         let bar = chrome::take_rows(area, 1);
-        let filter = match self.activity.filter {
-            Filter::Problems => "Problems · f All",
-            Filter::File { .. } => "File · f All",
-            Filter::All => "All · f Problems",
-            Filter::Progress => "Progress · f Problems",
+        let (filter, action, link) = match &self.activity.filter {
+            Filter::Jobs(check) => ("Esc Back", "b Recheck", Link::Jobs(check.index)),
+            Filter::Problems => ("Problems · f All", "p Progress", Link::Progress),
+            Filter::File { .. } => ("File · f All", "Esc Back", Link::Back),
+            Filter::All => ("All · f Problems", "p Progress", Link::Progress),
+            Filter::Progress => ("Progress · f Problems", "p All", Link::Progress),
         };
-        let (action, link) = match self.activity.filter {
-            Filter::Progress => ("p All", Link::Progress),
-            Filter::File { .. } => ("Esc Back", Link::BackToFile),
-            _ => ("p Progress", Link::Progress),
+        let checking = matches!(self.activity.filter, Filter::Jobs(_));
+        let keys = if checking {
+            "Enter Open turn"
+        } else {
+            "↑↓ Select   Enter Open turn/tool"
         };
         let palette = crate::tui::theme::palette_for(&self.ui_config);
         frame.render_widget(
-            Paragraph::new(format!(
-                "{filter}   {action}   ↑↓ Select   Enter Open turn/tool"
-            ))
-            .style(Style::default().fg(palette.muted)),
+            Paragraph::new(format!("{filter}   {action}   {keys}"))
+                .style(Style::default().fg(palette.muted)),
             bar,
         );
         if area.height >= 6 && !self.showing_progress() {
+            let line = chrome::take_rows(area, 1);
+            let label = if checking {
+                "No output, controls or waits in this view".into()
+            } else if let Some(index) = self.jobs_target(tab) {
+                let label = format!("b Jobs for Turn {}", self.snapshot.turns[index].id);
+                self.hit(
+                    Rect {
+                        width: line.width.min(label.width() as u16),
+                        ..line
+                    },
+                    Hit::Activity {
+                        tab,
+                        link: Link::Jobs(index),
+                        generation: self.snapshot.generation,
+                    },
+                );
+                format!("{label} · published roots only · no waits")
+            } else {
+                "Turn activity · background Job status and waits not shown".into()
+            };
             frame.render_widget(
-                Paragraph::new("Turn activity · background Job status and waits not shown")
-                    .style(Style::default().fg(palette.muted)),
-                chrome::take_rows(area, 1),
+                Paragraph::new(label).style(Style::default().fg(palette.muted)),
+                line,
             );
         }
         let mut x = bar.x;
-        for (label, link) in [(filter, Link::Problems), (action, link)] {
+        let first = if checking { Link::Back } else { Link::Problems };
+        for (label, link) in [(filter, first), (action, link)] {
             if x >= bar.right() {
                 break;
             }
@@ -450,6 +522,37 @@ impl Ui {
         }
     }
 
+    pub(super) fn jobs_target(&self, tab: Id) -> Option<usize> {
+        match &self.activity.filter {
+            Filter::Jobs(check) if check.page.get().is_some() => Some(check.index),
+            Filter::All => self
+                .selected_activity_link(tab)
+                .map(|a| a.turn)
+                .or_else(|| self.snapshot.turns.len().checked_sub(1)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn check_turn_jobs(&mut self, worker: &Worker, tab: Id, index: usize) {
+        if self.jobs_target(tab) != Some(index) {
+            return;
+        }
+        let check = Arc::new(turn_jobs::Check::new(&self.snapshot, index));
+        if self.owner(worker, Command::TurnJobs(Arc::downgrade(&check)), false)
+            && check.current(&self.snapshot)
+        {
+            self.set_activity_filter(Filter::Jobs(check));
+            self.select_activity(
+                tab,
+                Anchor {
+                    turn: index,
+                    tool: None,
+                },
+            );
+            self.scroll.entry(tab).or_default().home();
+        }
+    }
+
     fn select_activity(&mut self, tab: Id, anchor: Anchor) {
         self.activity.selected = Some(Selection {
             tab,
@@ -461,13 +564,16 @@ impl Ui {
     }
 
     pub(super) fn showing_progress(&self) -> bool {
-        self.activity.filter == Filter::Progress
+        matches!(self.activity.filter, Filter::Progress)
     }
 
     pub(super) fn show_activity(&mut self, progress: bool) {
         if progress {
             self.set_activity_filter(Filter::Progress);
-        } else if matches!(self.activity.filter, Filter::Progress | Filter::File { .. }) {
+        } else if matches!(
+            self.activity.filter,
+            Filter::Jobs(_) | Filter::Progress | Filter::File { .. }
+        ) {
             self.set_activity_filter(Filter::All);
         }
         self.open(Target::Activity);
@@ -484,8 +590,16 @@ impl Ui {
     }
 
     fn set_activity_filter(&mut self, filter: Filter) {
-        if self.activity.filter == filter {
-            return;
+        match (&self.activity.filter, &filter) {
+            (Filter::All, Filter::All) | (Filter::Progress, Filter::Progress) => return,
+            (
+                Filter::File { source, path },
+                Filter::File {
+                    source: next,
+                    path: target,
+                },
+            ) if source == next && path == target => return,
+            _ => {}
         }
         self.hit_regions
             .retain(|r| !matches!(r.hit, Hit::Activity { .. }));
@@ -503,30 +617,30 @@ impl Ui {
         }
     }
 
-    pub(super) fn activity_click(&mut self, tab: Id, link: Link, generation: u64) {
-        let Some(group) = self.layout.group_for(tab) else {
-            return;
-        };
+    pub(super) fn activity_click(&mut self, tab: Id, link: Link, generation: u64) -> Option<usize> {
+        let group = self.layout.group_for(tab)?;
         if self.snapshot.generation != generation
             || !self
                 .layout
                 .active(group)
                 .is_some_and(|active| active.id == tab && active.target == Target::Activity)
         {
-            return;
+            return None;
         }
         self.apply(Action::Focus(group));
         match link {
+            Link::Jobs(index) => return Some(index),
             Link::Open(anchor) => {
                 self.select_activity(tab, anchor);
                 self.open_activity_link(tab);
             }
             Link::Progress => self.toggle_progress(),
-            Link::BackToFile => {
+            Link::Back => {
                 self.back_to_activity();
             }
             Link::Problems => self.toggle_problems(),
         }
+        None
     }
 
     fn toggle_progress(&mut self) {
@@ -673,6 +787,11 @@ impl Ui {
     }
 
     pub(super) fn reconcile_activity_link(&mut self) {
+        if matches!(self.activity.filter, Filter::Jobs(_))
+            && (self.selection().is_none() || self.snapshot.state_pending || self.snapshot.fatal)
+        {
+            self.set_activity_filter(Filter::All);
+        }
         if let Filter::File { source, path } = &self.activity.filter {
             // A preview can change its target without changing its tab ID.
             if self.observed_file(*source) != Some(path.as_str())
@@ -694,6 +813,17 @@ impl Ui {
     }
 
     pub(super) fn back_to_activity(&mut self) -> bool {
+        if matches!(self.activity.filter, Filter::Jobs(_))
+            && self
+                .layout
+                .active(self.layout.focused)
+                .is_some_and(|t| t.target == Target::Activity)
+        {
+            let turn = self.activity.selected.take();
+            self.set_activity_filter(Filter::All);
+            self.activity.selected = turn;
+            return true;
+        }
         if let Filter::File { source, path } = &self.activity.filter {
             if self
                 .layout
@@ -719,6 +849,58 @@ impl Ui {
         self.apply(Action::Select { group, tab });
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
+    use super::render_tests::{model, turn_with_trace};
+    use aw_control::{FiniteJobKind, FiniteJobState, FiniteJobView};
+    let mut ui = model();
+    ui.snapshot.turns = Arc::new(vec![turn_with_trace(
+        "inspect",
+        "done",
+        Outcome::Completed,
+        None,
+        None,
+    )]);
+    ui.open(Target::Activity);
+    let tab = ui.layout.active(ui.layout.focused).unwrap().id;
+    let check = Arc::new(turn_jobs::Check::new(&ui.snapshot, 0));
+    ui.set_activity_filter(Filter::Jobs(check.clone()));
+    ui.select_activity(
+        tab,
+        Anchor {
+            turn: 0,
+            tool: None,
+        },
+    );
+    let job = |id, settled: bool| FiniteJobView {
+        job_ref: format!("/d:local/i:owner/p:app/a:main/t:1/j:{id}")
+            .try_into()
+            .unwrap(),
+        kind: FiniteJobKind::Graph,
+        state: FiniteJobState::Unknown,
+        settled,
+        finished: u32::from(settled),
+        total: 1,
+    };
+    check
+        .page
+        .set(Some(turn_jobs::Page {
+            jobs: vec![job("one", false), job("two", true)],
+            more: true,
+        }))
+        .unwrap();
+    let rows = ui.activity_rows(100).lines.join("\n");
+    assert!(rows.contains("unknown · unsettled · 0/1"));
+    assert!(rows.contains("unknown · settled · 1/1"));
+    assert!(rows.contains("first page only"));
+    let mut next = ui.snapshot.clone();
+    next.turns = Arc::new(next.turns.as_ref().clone());
+    ui.set_snapshot(next);
+    assert!(!ui.activity_rows(100).lines.join("\n").contains("/j:"));
+    assert!(matches!(ui.activity.filter, Filter::All));
 }
 
 #[cfg(all(test, target_os = "linux"))]

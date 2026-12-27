@@ -13,6 +13,7 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
 mod observations;
+pub(super) mod turn_jobs;
 
 #[derive(Clone, Debug)]
 pub struct SavedBranch {
@@ -274,6 +275,7 @@ pub enum Command {
     Think(aw::config::ReasoningEffort),
     Side(String),
     PersistUiWake,
+    TurnJobs(std::sync::Weak<turn_jobs::Check>),
     Acknowledge(String),
     GitIndex(super::git::IndexRequest),
     Stop,
@@ -343,6 +345,7 @@ impl Worker {
                     apply_pending_ui(&mut host, &view, &owner_pending_ui);
                     continue;
                 }
+                let inspection = matches!(command, Command::TurnJobs(_));
                 let outcome=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||execute(&mut host,&view,command)));
                 match outcome {
                     Ok(Ok(()))=>{},
@@ -350,6 +353,12 @@ impl Worker {
                     Err(_)=>{view.change(|s|{s.status="Native owner panicked; restart/recover and inspect effects before continuing.".into();s.needs_inspection=true;s.fatal=true;});
                         // Do not continue using a partially unwound Agent.
                         view.change(|s|{s.busy=false;s.state_pending=false;});break;}
+                }
+                if inspection {
+                    // Repaint the check without replacing the transcript or
+                    // clearing a later command's cancellation or pending flag.
+                    view.change(|_| {});
+                    continue;
                 }
                 apply_pending_ui(&mut host, &view, &owner_pending_ui);
                 view.set_cancel(None);refresh(&mut host,&view,false);view.change(|s|{s.busy=false;s.state_pending=false;s.turn_started=None;});
@@ -407,6 +416,12 @@ impl Worker {
             return Err(Error::Conflict(
                 "workspace owner busy; your draft is preserved",
             ));
+        }
+        if matches!(command, Command::TurnJobs(_)) {
+            return self
+                .tx
+                .try_send(command)
+                .map_err(|_| Error::Conflict("workspace command queue unavailable"));
         }
         if matches!(&command, Command::Prompt(..) | Command::Context(_)) {
             self.projection.set_cancel(Some(CancellationToken::new()));
@@ -958,6 +973,11 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             });
         }
         Command::Refresh => refresh(host, view, true),
+        Command::TurnJobs(request) => {
+            if let Some(check) = request.upgrade() {
+                check.run(host, view);
+            }
+        }
         #[cfg(feature = "pipelines")]
         Command::SetSchedulePaused { expected, paused } => {
             let result = workspace_source(host).and_then(|source| {
@@ -1389,6 +1409,23 @@ mod branch_reader_tests {
             ("actual", s.turns[0].id, "parent")
         );
         assert_eq!(touch.node.as_ref().unwrap().coordinate, 1);
+        let check = Arc::new(turn_jobs::Check::new(&s, 0));
+        execute(&mut host, &view, Command::TurnJobs(Arc::downgrade(&check)))?;
+        let page = check
+            .page
+            .get()
+            .unwrap()
+            .as_ref()
+            .expect("bound finite owner");
+        assert!(page.jobs.is_empty(), "synchronous success stays hidden");
+        assert!(!page.more);
+        let stale = Arc::new(turn_jobs::Check::new(&s, 0));
+        refresh(&mut host, &view, false);
+        execute(&mut host, &view, Command::TurnJobs(Arc::downgrade(&stale)))?;
+        assert!(
+            matches!(stale.page.get(), Some(None)),
+            "same Turn number, replaced history"
+        );
         assert!(!format!("{history:?}").contains("not retained"));
         let other = Scopes::new(root.clone())?
             .access(&ScopeId::launch())

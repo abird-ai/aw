@@ -7,6 +7,10 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `c4242733` — Changed selection
+
+- [x] Keep the selected edit when another row leaves or returns on recheck.
+
 ### `d3b06556` — Remote Agent reads on two loopback nodes
 
 - [x] Check distinct-member View withdrawal and grant expiry on native
@@ -121,8 +125,8 @@ The checklist describes whole journeys. An open item can have working parts;
 check the live tree before implementing. Keep the product usable at each step.
 
 **Still open:** file attribution outside the launch reader and active drive,
-authorized Job/wait and family evidence, cross-host membership and the
-end-to-end checks below. The browser
+Job coverage beyond direct local finite roots, waits, family evidence,
+cross-host membership and the end-to-end checks below. The browser
 foreground snapshot is not a Job reader. Local file Activity needs the
 standalone owner, not a paired Agent browser. Review missing owner contracts
 before enabling any F action. Obtain visual and workflow acceptance on both
@@ -247,7 +251,23 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Changed selection · Linux**
+**Local finite Jobs by Turn · Linux**
+
+- Activity → All → **b** uses the bound SQLite owner's `jobs.list` and
+  immediate `jobs.get` for the displayed Turn. Up to eight published roots
+  on one page, five-second request budget. This is not a process scan,
+  output reader, wait inventory, ACK path or remote control.
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 23/23
+  plus three repeats of the new two-Turn check. Wait for saved history,
+  not the earlier completion event. Turn 2 had no published Jobs. Turn 1
+  showed its Graph, canonical reference and 1/1 finished. Enter returned
+  to Conversation with the draft intact. No output bytes or extra request.
+- `cargo test --locked --offline -j 2 -p aw-cli --bin aw -- workspace::`:
+  250 passed, one ignored. Checked hidden synchronous success, stale
+  history and unknown before/after settlement. Formatting, strict CLI
+  Clippy and Workspace-only check passed (two existing warnings).
+
+**Changed selection · `c4242733` · Linux**
 
 - Reproduced on `d3b06556`: after restoring the preceding edit, Enter
   opened `third.txt` instead of the selected `note.txt`. Track the path

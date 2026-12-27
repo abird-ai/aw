@@ -355,6 +355,42 @@ class NativeTerminal(unittest.TestCase):
             self.finished(0)
             self.assertEqual(len(requests), 2)
 
+    def test_activity_checks_only_jobs_published_by_the_selected_turn(self):
+        requests = []
+        url = self.serve_ollama(requests, dict(name="batch", arguments=dict(
+            background=True, ops=[["read", {"path": "note.txt"}]],
+        )))
+        with tempfile.TemporaryDirectory() as project:
+            folder = Path(project)
+            (folder / "note.txt").write_text("NotStatusMetadata")
+            self.launch("--ui-mode", "workspace", "--tools-mode", "read-only",
+                        "--tools-allow", "read,batch", cwd=folder, unconfigured=True, config=(
+                            'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                            f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                        ))
+            self.expect(b"note.txt")
+            self.expect(b"Nothing", b"s")
+            # Touched appears after the first saved history is published.
+            self.expect(b"f Touched", b"inspect\r")
+            self.expect(b"Turn 2:", b"continue\r")
+            self.expect(b"KeepDraft", b"KeepDraft")
+            self.expect(b"published", b"\x1bOP!Activity\r")
+            start = len(self.output)
+            self.expect(b"page", b"b")  # Turn 2 has no published Jobs.
+            self.assertNotIn(b"/t:1/j:", self.output[start:])
+            self.expect(b"batch", b"\x1b")
+            # The preceding tool belongs to Turn 1, not the latest Turn.
+            start = len(self.output)
+            self.expect(b"/t:1/j:", b"\x1b[Ab")
+            self.assertIn(b"Graph", self.output[start:])
+            self.assertIn(b"1/1", self.output[start:])
+            self.assertNotIn(b"NotStatusMetadata", self.output)
+            self.expect(b"KeepDraft", b"\r")
+            self.expect(LEAVE, b"\x1bOP/quit-discard\r")
+            self.finished(0)
+        self.assertEqual(len(requests), 3)
+        self.assertNotIn("NotStatusMetadata", json.dumps(requests))
+
     def start_edit_batch(self, folder, url):
         self.launch("--ui-mode", "workspace", "--tools-mode", "rw",
                     "--tools-allow", "edit,batch", cwd=folder, config=(
