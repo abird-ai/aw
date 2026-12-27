@@ -1,20 +1,20 @@
 # Current handoff — AW programmable harness
 
-## Shared sandbox mounts — published Linux checkpoint
+## Local work after publication
 
-[Mounts and dotlink v13](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md)
-landed in AW `aa145910` + `f711e95c` and dotlink `a1c4fe8`. GitHub
-`main` verified at AW `9e4d0610`, then dotlink `696ec0d`. Both hosts passed
-real Bubblewrap checks. Nix evaluation resolved the published AW pin.
-Two Job tests also fail on the original dotlink base without unrelated
-local edits. No deployment.
+- Last verified GitHub `main`: AW `20f42f2d`, dotlink `bac8df5`. Subsequent
+  commits are local. Do not reuse the earlier push approval. Preserve
+  both checkouts and the daily executable.
+- [Linux mounts and dotlink v13](../plans/017-sandbox-mount-convergence-2026-11-18/TODO.md)
+  are in the published histories. Local dotlink `18851f9` adopts the AW
+  [grep and ignore fixes](../plans/dotlink-tool-port/TODO.md#current-scope--2026-12-27).
+  The two Job failures reproduce on both pins without the existing local
+  Job patch. Its owner decides whether to land it. No deployment.
 
 ## Provider contracts — offline work
 
 **[Copy-ready prompt](AW-LIVE-HARNESS-NEXT-AGENT-2026-12-10.md)** · [Active queue](../plans/TODO.md) · [UX work and checks](../plans/session-workspace-ux/TODO.md)
 
-- **Start from local `main`.** Last pushed: `9e4d0610`. Preserve all local
-  commits. Do not reset or reuse the earlier push approval.
 - **[Remaining provider work](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work).**
   [Named connections and OpenRouter inputs](../plans/provider-contracts-2026-12-20/TODO.md#named-profiles-and-openrouter-inputs)
   passed offline (`e7c87144`, `e61f0f88`). For another media operation,
@@ -262,8 +262,10 @@ local edits. No deployment.
   distinct. See the [executed checks](../plans/session-workspace-ux/TODO.md#tests-and-verification)
   before extending [native](WORKSPACE.md#native-surfaces) or
   [browser](BROWSER-WORKSPACE.md#workspace-navigation) behavior.
-- **Verified local workflows.** Rebuilt `target/debug/aw`. Native Git shows
-  short refs; Activity opens a recorded tool and returns to the selected row.
+- **Verified local workflows.** Native Git can inspect a pinned branch or
+  HEAD at the launch checkout. In Linux Files, **f** opens Touched.
+  Focus an observed file and press **a** for its calls; follow a tool into
+  Conversation and return with Esc twice. No new reader or attachment.
   Browser restart distinguishes a saved write from current file evidence,
   even with identical bytes. Changed → Changes → Back retained focus at
   390 px. Native PTY and narrow no-colour checks passed.
@@ -305,7 +307,10 @@ These checkpoints preserve context for [Codex / Pi work](../plans/harness-trial-
    modality counts prevent a total. No durable private state.
 - **[Pi and the wider plans](../plans/harness-trial-foundations-2026-12-20/PARITY.md#delivery-order).**
    The [installed TypeScript review package](../../examples/process-extension-ts/README.md#run-one-installed-review-package)
-   passed on the real host, including reply loss after State commit.
+   passed on the real host, including reply loss after State commit,
+   exact child restart and explicit reload together. A withdrawn Tool epoch
+   is refused before launch and rechecked at publication. This covers
+   child loss, not host-crash recovery.
    [Native live reload](SDK.md#reload-a-configured-live-abi-3-package)
    added locations under fresh authority. [Single-Actor drain](SDK.md#fence-a-package-used-by-one-durable-actor)
    checked a parked native Hook, detached Process, late Job reservation

@@ -6,6 +6,8 @@ Base: `3dd3498545e8c5cc023d49237060d5f9625f7815`
 
 ## Committed
 
+- `bd9f681f` — recover a lost State reply, restart the exact child and
+  explicitly reload a changed package without replay.
 - `1f309871` — reject withdrawn Tool epochs before starting a candidate.
 - Existing baseline, not completion of this plan: [local coding features](PARITY.md#codex-strong-local-pieces-not-complete-daily-delivery),
   native candidate preparation, exact admission, paired membership and
@@ -107,6 +109,13 @@ shared execution, Store or disclosure contracts for these trials.
 
 ## Tests and verification
 
+- [x] **Offline recovery · 2026-12-27.** Linux, locked/offline, isolated
+  fixtures. `test_web_approval.py` over HTTP and `--native` each recovered
+  three decisions after restart (repair, decline, stale write). The three
+  shared-package maintenance and reload checks passed. `harness_trials`
+  scored 2/2 without replay. Both `aw-host --features pipeline-strategy
+  --example plan_work_review` tests passed; the executable emitted only
+  on two approvals. A second-step refusal reported `approval_denied`.
 - [x] **Combined loss and reload.** Ran the `aw-host` example
   `process_review --lose-reply --reload` with Node 24, built offline
   with `process-handler-events,process-views,aw-extensions/store-state`.

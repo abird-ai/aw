@@ -6,12 +6,9 @@ Base: `3dd3498545e8c5cc023d49237060d5f9625f7815`
 
 ## Committed
 
-- Baseline AW provides execution and comparison primitives, not a
-  Harness² implementation. No parity milestone is claimed.
+### `ca858f5c` — Batch B, offline H1–H5
 
-## Uncommitted
-
-**Batch B — offline H1–H5 passed** on `760a1aaa` plus local work.
+Installed native components only. No general parity claim.
 [Run and limits](../../docs/SDK.md#run-offline-invoice-trials) ·
 [Controller](../../../examples/harness_trials/harness2.rs) ·
 [Installed catalog](../../../examples/harness_trials/invoice.rs).
@@ -42,6 +39,8 @@ still runs without an editor.
   attempts. `--resume` retains the controller in process, not a restartable
   service. No user adoption, generalization or Codex comparison claim.
 
+## Uncommitted
+
 **Next:** [Pi and wider product work](../harness-trial-foundations-2026-12-20/PARITY.md#delivery-order).
 Preserve the A1 build. Do not wait for or infer approval of H6.
 
@@ -60,7 +59,10 @@ Preserve the A1 build. Do not wait for or infer approval of H6.
 
 ## Tests and verification
 
-Root dev shell, plain Cargo `-j 2 --offline --locked -p aw-cli`:
+Root dev shell, plain Cargo `-j 2 --offline --locked -p aw-cli`.
+Originally run on `760a1aaa` plus local work. At `1b2eb4f4`, reran the
+example tests, host control and seed 1 resume in isolation. Same counts
+and outcomes below; the controller stayed in process.
 
 - [x] `cargo test … --example harness_trials` **3/3**: lost reflection
   reply without another reservation, future/withdrawn/changed evidence,

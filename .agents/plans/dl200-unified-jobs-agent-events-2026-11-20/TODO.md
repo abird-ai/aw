@@ -4694,7 +4694,16 @@ Historical Phase 3 checkpoint: manifest-preserving private manual context transf
     v1 recovery locators and signed peer grants are not DL-200 addresses.
     Keep original Queue and pause recovery; no automatic conversion, storage
     contraction or 017 mount/config-v13 change.
-  - <a id="dotlink-candidate-check"></a>**19 December, offline dotlink qualification passed.**
+  - <a id="dotlink-candidate-check"></a>**27 December, signed tail reads.**
+    AW `1b2eb4f4`, dotlink working tree at `e067370` with the original
+    local Job edits and published AW pin `20f42f2d`. Built with
+    `cargo test --no-run -p aw-mcp --lib`; ran `--ignored live_dotlink_stdio`
+    on the test binary. Typed media and Graph node output passed. The
+    shared manager reads without credit; dotlink credits only the raw
+    bytes fitted into the reply.
+    A tail followed by another nonzero offset could not ACK the gap.
+    Reading the prefix permitted explicit ACK. No new delivery owner.
+  - **19 December, offline dotlink qualification passed.**
     Dotlink 0.14.3 with approved local fixes over `c054bccf`; no repin.
     Tested its original AW `20a63a4` lock and the same source in a disposable
     workspace with a Cargo patch for this AW candidate. Linux `cargo tree`

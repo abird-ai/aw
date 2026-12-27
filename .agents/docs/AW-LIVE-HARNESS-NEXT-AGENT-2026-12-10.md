@@ -13,7 +13,7 @@ No live calls, spend, pushes, deployments or policy changes without approval.
 
 ## Provider scope
 
-Start from local `main`, not the last push (`9e4d0610`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
+Start from local `main`, not the last push (`20f42f2d`). See the [provider TODO](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work)
 and [admission checks](../plans/provider-contracts-2026-12-20/TODO.md#live-snapshot-admission).
 The exact-model, owner and split usage checks passed. For a new media
 operation, confirm the codec, executor, custody and billing requirements.

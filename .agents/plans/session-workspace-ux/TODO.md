@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `1b2eb4f4` — Native File → Activity
+
+- [x] Linux launch reader: open a file's observed calls, jump to the parent
+  tool in Conversation and return to the source tab without sending input.
+
 ### `5e4d8855` — Native Touched
 
 - [x] Linux launch reader: switch between Touched and All files. Filter
@@ -157,8 +162,6 @@ surfaces before closing this plan.
 - [ ] Add **Working in…** for existing and proposed named Agent sources.
   Distinguish additional execution bindings from human places and context
   attachments. Follow the active owner contract; no common-ancestor grants.
-- [x] Linux launch reader: open a file's observed calls, jump to the parent
-  tool in Conversation and return to the source tab without sending input.
 - [ ] Complete Changed / Touched / All files and independent Git inventory.
   Handle overlapping roots, multiple repositories/worktrees, ordinary and
   temporary folders, held pins, authorized external leaves and revocation.
@@ -222,6 +225,19 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Local journeys · `1b2eb4f4`**
+
+- `python3 -B examples/sdk-client/test_web_approval.py --aw "$AW_BIN"
+  --chrome "$CHROME"` passed in Xvfb: repair, concurrent review, decline,
+  Stop, cold recovery, mixed Batch, native Activity and cold file history.
+- `python3 -B examples/sdk-client/test_remote_workspace.py --aw "$AW_BIN"
+  --native` passed with two loopback nodes. Verified remote branch and
+  worktree selection, retained Review, replacement and revocation without
+  Local fallback. The original local Session, draft and shell survived.
+  With `--chrome "$CHROME"` instead, the same fixture passed disconnect,
+  reconnect, source replacement, revocation and the new grant's expiry.
+  This is not cross-host execution or remote terminal custody.
 
 **Native File → Activity · 2026-12-27**
 
@@ -359,8 +375,9 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
   the moved file.
 - Passed `node --test tests/web*.test.mjs` (237), frontend and full CLI
   rebuilds, native PTY (14) and the Chrome approval command above.
-  Still open: native attribution, batches and lost history, unrelated
-  temporary files, follow-the-cause and owner review on both surfaces.
+  Later checks above cover bounded Linux direct and Batch observations.
+  Full edit attribution, unrelated temporary files, child navigation and
+  owner review on both surfaces remain open.
 
 **Narrow native Git · after `2e784f12`**
 
@@ -412,9 +429,9 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
   foreground/background; both tree instructions visible. Redirected stdout
   alone does not exercise the native terminal fallback.
 
-The full journeys below remain open. Reuse existing fixtures for combined
-changes, not a new test framework or a gate per helper. Record executed
-commands, results and revision here.
+**End-to-end qualification.** A passing product gate covers the tested
+revision, not the unchecked journeys or owner acceptance. Reuse the
+existing fixtures and record commands, results and revision here.
 
 - [ ] **Cold open → first message.** Real native PTY and rendered browser,
   clean profile, no provider and no previous conversation. Browse a plain
@@ -448,10 +465,15 @@ commands, results and revision here.
   readable focus, no-colour states, no jumping under updates, pinned split
   and terminal resize. Confirm slow peer or large tree doesn't block local
   input. Review visual quality with the owner on both surfaces.
-- [ ] **Combined product gate.** Follow [Build status](../../docs/BUILD-STATUS.md)
-  in the root dev shell: `bash scripts/bootstrap.sh`, `cargo fmt --all -- --check`,
-  `python3 tests/release_output.test.py`, `cargo test --workspace --locked`
-  and the documented Node suite plus affected Workspace/docking tests.
-  Reuse `tests/native_tui_pty.py` with the actual full binary. Verify affected
-  feature cuts separately. Builds, real execution and visual acceptance
-  are distinct; no live provider, release or deployment implied.
+- [x] **Combined product gate · `1b2eb4f4`.** Linux root dev shell, isolated
+  HOME/XDG and loopback. `bash scripts/bootstrap.sh` (108 locked packages),
+  `cargo fmt --all -- --check`, `python3 -B tests/release_output.test.py`
+  (8) and `node --test tests/web*.test.mjs` (238) passed.
+  `npm run --prefix web build` matched the embedded distribution.
+  [Build instructions](../../docs/BUILD-STATUS.md#validate-the-current-candidate).
+  `cargo test -j 2 --offline --locked --workspace --no-fail-fast` split
+  between `--lib --bins --tests --example recent_pinned` (3,489 passed,
+  24 ignored across 123 targets) and `--doc` (12 passed across 41 targets).
+  Rustdoc ran in its own sandbox, without the outer test runner. All 20
+  native PTYs, strict CLI Clippy and the Workspace-only check passed.
+  No visual acceptance, live provider, release or deployment implied.
