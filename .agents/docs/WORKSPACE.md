@@ -43,15 +43,17 @@
   is missing or ambiguous, it opens the turn instead. Hidden output stays
   hidden. **Esc** returns to the selected row; **i** returns to the composer.
   Inspection never changes the writer or draft or acknowledges an effect.
-- In **Activity → All**, select a turn or tool and press **b**, or click
-  **Jobs for Turn …**. With no selection it uses the last turn. The idle
-  local SQLite owner checks up to eight published Process or Graph roots
-  per page. **↑/↓** scroll within the page. **n** or **Next page** asks
+- In **All**, **Problems** or a file's Activity, select a turn or tool
+  and press **b**, or click **Jobs for Turn …**. Only **All** defaults to
+  the last turn. The idle local SQLite owner checks published Process or
+  Graph roots for the **whole turn**, not just that file or tool. A Batch
+  node can appear in file history without a published root.
+  **↑/↓** scroll the eight-root page. **n** or **Next page** asks
   the same owner for the next page when available. **b** checks the first
   page again; **Enter** opens the turn. An unknown outcome can be settled
   or outstanding.
-  **Esc** from Jobs restores the selected turn or tool and scroll position
-  in the same history. No log read, ACK, cancellation or model call.
+  **Esc** from Jobs restores the filter, selected turn or tool and scroll
+  position in the same history. No log read, ACK, cancellation or model call.
   Unavailable means the check failed, not that the turn had no Jobs.
 - On Linux, Activity shows resolved paths below matching local `ls`, `read`,
   `edit` and `write` calls after a Workspace prompt. Successful Batch nodes

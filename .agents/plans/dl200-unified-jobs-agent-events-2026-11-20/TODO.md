@@ -39,8 +39,10 @@ checked the original publication via Control `jobs.list` + `jobs.get`, not
 the tool handoff text. It rejected a replaced history and did not expose
 hidden synchronous success. A separate Bash run followed one Process
 through settlement without a stream read, ACK or recovery action.
-Later pages use the original Turn continuation and fresh owner checks,
-never a process scan or a cursor inferred from a tool handoff.
+At `71e2aab3`, nine Graphs paged 8 → 1 → 8 through the original Turn
+continuation and fresh checks. A later File Activity check returned an
+empty page for a failed synchronous Batch with an observed successful
+edit. A node observation is not a publication grant.
 [Linux checks](../session-workspace-ux/TODO.md#tests-and-verification).
 
 **Process Action consumer · `f99cbb37`.** The [opt-in Node checks](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)

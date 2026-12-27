@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `715e44cb` — Same-path review
+
+- [x] Check launch edits and the next draft across independent
+  worktree, repository and temporary folder previews on Linux.
+
 ### `71e2aab3` — Local Job pages
 
 - [x] Page published roots through the same owner, scroll the metadata
@@ -275,6 +280,22 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Filtered Activity → Turn Jobs · Linux**
+
+- On `715e44cb`, a selected Batch in File Activity had no Turn Jobs
+  action. **b** now checks only an explicit File or Problems selection.
+  **Esc** restores the filter, original row and scroll in current history.
+  Losing the source file retires the inspection.
+- `cargo test --locked --offline -j 2 -p aw-cli --bin aw -- workspace::`:
+  252 passed, one ignored. Problems skipped a later unrelated Turn and
+  survived a recheck. Formatting, strict CLI Clippy and the Workspace-only
+  check passed (two existing warnings).
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`:
+  26/26 plus three mixed Batch repeats after synchronizing on the idle
+  owner and the Jobs action. The failed synchronous Batch had an observed
+  node but no published root. Returned to its tool in Conversation and
+  back to the restored file. No extra request or Git index change.
 
 **Same-path review · Linux on `71e2aab3`**
 

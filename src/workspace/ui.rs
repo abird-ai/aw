@@ -2348,7 +2348,7 @@ impl Ui {
             || self.snapshot.branch_id != snapshot.branch_id
         {
             self.center.forget_return();
-            self.clear_file_activity();
+            self.clear_activity_context();
             if self.switching {
                 self.exchange_branch_drafts(&snapshot);
             }

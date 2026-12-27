@@ -505,15 +505,15 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual(len(requests), 3)
         self.assertNotIn("NotStatusMetadata", json.dumps(requests))
 
-    def start_edit_batch(self, folder, url, env=None):
+    def start_edit_batch(self, folder, url, env=None, *, saved=False):
         self.launch("--ui-mode", "workspace", "--tools-mode", "rw",
-                    "--tools-allow", "edit,batch", cwd=folder, env=env, config=(
+                    "--tools-allow", "edit,batch", unconfigured=saved, cwd=folder, env=env, config=(
                         'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
                         f'base_url="{url.decode()}"\nmodel="fixture"\n'
                     ))
         self.expect(b"note.txt")
         self.expect(b"Nothing", b"s")
-        self.expect(b"Turn 1:", b"revise\r")
+        self.expect(b"\x1b[32;1HTurn 1:" if saved else b"Turn 1:", b"revise\r")
 
     def test_changed_recheck_follows_the_file_not_its_row(self):
         requests = []
@@ -618,7 +618,7 @@ class NativeTerminal(unittest.TestCase):
         index = folder / ".git/index"
         original = index.read_bytes()
         note.write_text("initial")  # Already dirty before the observed edit.
-        self.start_edit_batch(folder, url, env)
+        self.start_edit_batch(folder, url, env, saved=True)
         self.assertEqual(miss.read_text(), "untouched")
         self.assertEqual(note.read_text(), "revised")
         self.assertIn("mixed ok=1 fail=1", json.dumps(requests[1][1]))
@@ -639,6 +639,16 @@ class NativeTerminal(unittest.TestCase):
         self.assertIn(b"failed", self.output[start:])
         # Differential repaint can move the cursor instead of printing the space.
         self.assertRegex(self.output[start:], rb"node(?: +|\x1b\[\d+;\d+H)2\b")
+
+        # A node observation does not imply the synchronous Graph was published.
+        self.expect(b"b Jobs", b"\x1b[A")
+        start = len(self.output)
+        self.expect(b"page", b"b")
+        self.assertNotIn(b"/t:1/j:", self.output[start:])
+        self.expect(b"failed", b"\x1b")
+        self.expect(b"mixed", b"\r")  # the same Batch is still selected
+        self.expect(b"failed", b"\x1b")
+        self.expect(b"initial", b"\x1b")
 
         # A restored edit still has two independent Git diffs.
         self.expect(b"moved.txt", b"\x1bOP>git changes\r")

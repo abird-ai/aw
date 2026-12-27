@@ -4,21 +4,39 @@ use crate::workspace::owner::turn_jobs;
 use aw::conversation::{Outcome, Turn};
 use aw_agent_core::{ToolRecord, ToolStatus};
 
-#[derive(Default)]
-enum Filter {
-    #[default]
+#[derive(Clone, PartialEq, Eq)]
+enum Feed {
     All,
     Problems,
-    Progress,
-    Jobs(Arc<turn_jobs::Check>, JobOrigin),
-    File {
-        source: Id,
-        path: String,
-    },
+    File { source: Id, path: Arc<str> },
 }
 
-#[derive(Clone, Copy)]
+enum Filter {
+    Feed(Feed),
+    Progress,
+    Jobs(Arc<turn_jobs::Check>, JobOrigin),
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self::Feed(Feed::All)
+    }
+}
+
+impl Filter {
+    // Validate the source even while the inspector covers its feed.
+    fn feed(&self) -> Option<&Feed> {
+        match self {
+            Self::Feed(feed) => Some(feed),
+            Self::Jobs(_, origin) => Some(&origin.feed),
+            Self::Progress => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct JobOrigin {
+    feed: Feed,
     tab: Id,
     anchor: Anchor,
     scroll: Viewport,
@@ -310,17 +328,17 @@ impl Ui {
             }
             return result;
         }
-        let problems = matches!(self.activity.filter, Filter::Problems);
+        let problems = matches!(self.activity.filter, Filter::Feed(Feed::Problems));
         let activity = self.launch_activity();
-        let only = match &self.activity.filter {
-            Filter::File { source, path } => {
-                if activity.is_none() || self.observed_file(*source) != Some(path.as_str()) {
+        let only = match self.activity.filter.feed() {
+            Some(Feed::File { source, path }) => {
+                if activity.is_none() || self.observed_file(*source) != Some(path.as_ref()) {
                     result
                         .lines
                         .push("File activity unavailable · f All".into());
                     return result;
                 }
-                Some(path.as_str())
+                Some(path.as_ref())
             }
             _ => None,
         };
@@ -480,9 +498,9 @@ impl Ui {
                 },
                 Link::Jobs(check.index),
             ),
-            Filter::Problems => ("Problems · f All", "p Progress", Link::Progress),
-            Filter::File { .. } => ("File · f All", "Esc Back", Link::Back),
-            Filter::All => ("All · f Problems", "p Progress", Link::Progress),
+            Filter::Feed(Feed::Problems) => ("Problems · f All", "p Progress", Link::Progress),
+            Filter::Feed(Feed::File { .. }) => ("File · f All", "Esc Back", Link::Back),
+            Filter::Feed(Feed::All) => ("All · f Problems", "p Progress", Link::Progress),
             Filter::Progress => ("Progress · f Problems", "p All", Link::Progress),
         };
         let checking = matches!(self.activity.filter, Filter::Jobs(..));
@@ -532,7 +550,7 @@ impl Ui {
             } else if checking {
                 "No output, controls or waits in this view".into()
             } else {
-                "Turn activity · background Job status and waits not shown".into()
+                "Select a row to check Jobs for its Turn".into()
             };
             frame.render_widget(
                 Paragraph::new(label).style(Style::default().fg(palette.muted)),
@@ -573,11 +591,13 @@ impl Ui {
                 .jobs_view(tab)
                 .filter(|c| c.page.get().is_some())
                 .map(|c| c.index),
-            Filter::All => self
+            Filter::Feed(Feed::All) => self
                 .selected_activity_link(tab)
                 .map(|a| a.turn)
                 .or_else(|| self.snapshot.turns.len().checked_sub(1)),
-            _ => None,
+            // A filtered feed may not contain the latest Turn.
+            Filter::Feed(_) => self.selected_activity_link(tab).map(|a| a.turn),
+            Filter::Progress => None,
         }
     }
 
@@ -608,9 +628,11 @@ impl Ui {
             turn: check.index,
             tool: None,
         };
-        let origin = match self.activity.filter {
-            Filter::Jobs(_, origin) => origin,
-            _ => JobOrigin {
+        let origin = match &self.activity.filter {
+            Filter::Progress => return,
+            Filter::Jobs(_, origin) => origin.clone(),
+            Filter::Feed(feed) => JobOrigin {
+                feed: feed.clone(),
                 tab,
                 anchor: self.selected_activity_link(tab).unwrap_or(turn),
                 scroll: self
@@ -645,33 +667,30 @@ impl Ui {
             self.set_activity_filter(Filter::Progress);
         } else if matches!(
             self.activity.filter,
-            Filter::Jobs(..) | Filter::Progress | Filter::File { .. }
+            Filter::Jobs(..) | Filter::Progress | Filter::Feed(Feed::File { .. })
         ) {
-            self.set_activity_filter(Filter::All);
+            self.set_activity_filter(Filter::default());
         }
         self.open(Target::Activity);
     }
 
     fn toggle_problems(&mut self) {
         self.set_activity_filter(
-            if matches!(self.activity.filter, Filter::Problems | Filter::File { .. }) {
-                Filter::All
+            if matches!(
+                self.activity.filter,
+                Filter::Feed(Feed::Problems | Feed::File { .. })
+            ) {
+                Filter::default()
             } else {
-                Filter::Problems
+                Filter::Feed(Feed::Problems)
             },
         );
     }
 
     fn set_activity_filter(&mut self, filter: Filter) {
         match (&self.activity.filter, &filter) {
-            (Filter::All, Filter::All) | (Filter::Progress, Filter::Progress) => return,
-            (
-                Filter::File { source, path },
-                Filter::File {
-                    source: next,
-                    path: target,
-                },
-            ) if source == next && path == target => return,
+            (Filter::Progress, Filter::Progress) => return,
+            (Filter::Feed(a), Filter::Feed(b)) if a == b => return,
             _ => {}
         }
         self.hit_regions
@@ -727,7 +746,7 @@ impl Ui {
 
     fn toggle_progress(&mut self) {
         self.set_activity_filter(if self.showing_progress() {
-            Filter::All
+            Filter::default()
         } else {
             Filter::Progress
         });
@@ -849,10 +868,10 @@ impl Ui {
         let Some((source, path)) = self.focused_observation() else {
             return;
         };
-        let filter = Filter::File {
+        let filter = Filter::Feed(Feed::File {
             source,
             path: path.into(),
-        };
+        });
         self.open(Target::Activity);
         if self
             .layout
@@ -863,9 +882,12 @@ impl Ui {
         }
     }
 
-    pub(super) fn clear_file_activity(&mut self) {
-        if matches!(self.activity.filter, Filter::File { .. }) {
-            self.set_activity_filter(Filter::All);
+    pub(super) fn clear_activity_context(&mut self) {
+        if matches!(
+            self.activity.filter,
+            Filter::Jobs(..) | Filter::Feed(Feed::File { .. })
+        ) {
+            self.set_activity_filter(Filter::default());
         }
     }
 
@@ -873,18 +895,18 @@ impl Ui {
         if matches!(self.activity.filter, Filter::Jobs(..))
             && (self.selection().is_none() || self.snapshot.state_pending || self.snapshot.fatal)
         {
-            self.set_activity_filter(Filter::All);
+            self.set_activity_filter(Filter::default());
         }
-        if let Filter::File { source, path } = &self.activity.filter {
+        if let Some(Feed::File { source, path }) = self.activity.filter.feed() {
             // A preview can change its target without changing its tab ID.
-            if self.observed_file(*source) != Some(path.as_str())
+            if self.observed_file(*source) != Some(path.as_ref())
                 || !self
                     .layout
                     .tabs
                     .values()
                     .any(|tab| tab.target == Target::Activity)
             {
-                self.clear_file_activity();
+                self.clear_activity_context();
             }
         }
         if self.activity_return().is_none() {
@@ -896,34 +918,36 @@ impl Ui {
     }
 
     pub(super) fn back_to_activity(&mut self) -> bool {
-        if let Filter::Jobs(ref check, origin) = self.activity.filter {
+        if let Filter::Jobs(check, origin) = &self.activity.filter {
             if let Some(tab) = self
                 .layout
                 .active(self.layout.focused)
                 .filter(|t| t.target == Target::Activity)
             {
-                let restore = tab.id == origin.tab && check.current(&self.snapshot);
-                self.set_activity_filter(Filter::All);
-                if restore {
+                if tab.id == origin.tab && check.current(&self.snapshot) {
+                    let origin = origin.clone();
+                    self.set_activity_filter(Filter::Feed(origin.feed));
                     self.select_activity(origin.tab, origin.anchor);
                     self.scroll.insert(origin.tab, origin.scroll);
                     self.horizontal.insert(origin.tab, origin.horizontal);
+                } else {
+                    self.set_activity_filter(Filter::default());
                 }
                 return true;
             }
         }
-        if let Filter::File { source, path } = &self.activity.filter {
+        if let Filter::Feed(Feed::File { source, path }) = &self.activity.filter {
             if self
                 .layout
                 .active(self.layout.focused)
                 .is_some_and(|t| t.target == Target::Activity)
-                && self.observed_file(*source) == Some(path.as_str())
+                && self.observed_file(*source) == Some(path.as_ref())
             {
                 let tab = *source;
                 let Some(group) = self.layout.group_for(tab) else {
                     return false;
                 };
-                self.clear_file_activity();
+                self.clear_activity_context();
                 self.apply(Action::Select { group, tab });
                 return true;
             }
@@ -950,12 +974,20 @@ fn rechecking_jobs_preserves_the_original_activity_viewport() {
             .map(|id| {
                 let mut turn = turn_with_trace("inspect", "done", Outcome::Completed, None, None);
                 turn.id = id;
+                turn.needs_reconciliation = id != 40;
                 turn
             })
             .collect(),
     );
     ui.open(Target::Activity);
     let tab = ui.layout.active(ui.layout.focused).unwrap().id;
+    assert_eq!(ui.jobs_target(tab), Some(39));
+    ui.toggle_problems();
+    assert_eq!(
+        ui.jobs_target(tab),
+        None,
+        "never default to the unrelated last Turn"
+    );
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     terminal.draw(|frame| ui.draw(frame)).unwrap();
     ui.scroll.get_mut(&tab).unwrap().scroll(-8);
@@ -966,6 +998,7 @@ fn rechecking_jobs_preserves_the_original_activity_viewport() {
         tool: None,
     };
     ui.select_activity(tab, anchor);
+    assert_eq!(ui.jobs_target(tab), Some(anchor.turn));
     for _ in 0..2 {
         ui.show_turn_jobs(
             tab,
@@ -978,6 +1011,8 @@ fn rechecking_jobs_preserves_the_original_activity_viewport() {
     terminal.draw(|frame| ui.draw(frame)).unwrap();
     assert_eq!(ui.scroll[&tab], before);
     assert_eq!(ui.selected_activity_link(tab), Some(anchor));
+    assert!(matches!(ui.activity.filter, Filter::Feed(Feed::Problems)));
+    assert_eq!(ui.rendered[&tab].activity_links.len(), 39);
 }
 
 #[cfg(test)]
@@ -1064,7 +1099,7 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
     ui.set_snapshot(changed);
     assert!(ui.activity_click(tab, link, generation).is_none());
     assert!(!ui.activity_rows(100).lines.join("\n").contains("/j:"));
-    assert!(matches!(ui.activity.filter, Filter::All));
+    assert!(matches!(ui.activity.filter, Filter::Feed(Feed::All)));
 }
 
 #[cfg(all(test, target_os = "linux"))]
