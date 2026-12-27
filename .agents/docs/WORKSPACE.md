@@ -47,8 +47,9 @@
   **Jobs for Turn …**. With no selection it uses the last turn. The idle
   local SQLite owner checks up to eight published Process or Graph roots
   for that turn. Read state and settlement separately: an unknown outcome
-  can be settled or outstanding. **b** rechecks, **Enter** opens the turn
-  and **Esc** goes back. No log read, ACK, cancellation or model call.
+  can be settled or outstanding. **b** rechecks, **Enter** opens the turn.
+  **Esc** from Jobs restores the selected turn or tool and scroll position
+  in the same history. No log read, ACK, cancellation or model call.
   Unavailable means the check failed, not that the turn had no Jobs.
 - On Linux, Activity shows resolved paths below matching local `ls`, `read`,
   `edit` and `write` calls after a Workspace prompt. Successful Batch nodes

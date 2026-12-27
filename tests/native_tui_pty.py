@@ -416,7 +416,8 @@ class NativeTerminal(unittest.TestCase):
             folder = Path(project)
             (folder / "note.txt").write_text("NotStatusMetadata")
             self.launch("--ui-mode", "workspace", "--tools-mode", "read-only",
-                        "--tools-allow", "read,batch", cwd=folder, unconfigured=True, config=(
+                        "--tools-allow", "read,batch", cwd=folder, unconfigured=True,
+                        env={"NO_COLOR": "1"}, config=(
                             'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
                             f'base_url="{url.decode()}"\nmodel="fixture"\n'
                         ))
@@ -426,6 +427,9 @@ class NativeTerminal(unittest.TestCase):
             self.expect(b"f Touched", b"inspect\r")
             self.expect(b"Turn 2:", b"continue\r")
             self.expect(b"KeepDraft", b"KeepDraft")
+            termios.tcsetwinsize(self.slave, (24, 80))
+            self.child.send_signal(signal.SIGWINCH)
+            self.expect(b"KeepDraft")  # Wait for the resized composer before F1.
             self.expect(b"published", b"\x1bOP!Activity\r")
             start = len(self.output)
             self.expect(b"page", b"b")  # Turn 2 has no published Jobs.
@@ -436,8 +440,15 @@ class NativeTerminal(unittest.TestCase):
             self.expect(b"/t:1/j:", b"\x1b[Ab")
             self.assertIn(b"Graph", self.output[start:])
             self.assertIn(b"1/1", self.output[start:])
-            self.assertNotIn(b"NotStatusMetadata", self.output)
             self.expect(b"KeepDraft", b"\r")
+            self.expect(b"/t:1/j:", b"\x1b")
+            self.expect(b"batch", b"\x1b")
+            # Back restores the tool row. Down must reach Turn 2, not the
+            # tool we just left (which would show the Graph again).
+            start = len(self.output)
+            self.expect(b"page", b"\x1b[Bb")
+            self.assertNotIn(b"/t:1/j:", self.output[start:])
+            self.assertNotIn(b"NotStatusMetadata", self.output)
             self.expect(LEAVE, b"\x1bOP/quit-discard\r")
             self.finished(0)
         self.assertEqual(len(requests), 3)

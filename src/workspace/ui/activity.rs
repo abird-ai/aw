@@ -10,11 +10,19 @@ enum Filter {
     All,
     Problems,
     Progress,
-    Jobs(Arc<turn_jobs::Check>),
+    Jobs(Arc<turn_jobs::Check>, JobOrigin),
     File {
         source: Id,
         path: String,
     },
+}
+
+#[derive(Clone, Copy)]
+struct JobOrigin {
+    tab: Id,
+    anchor: Anchor,
+    scroll: Viewport,
+    horizontal: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,9 +269,12 @@ impl Ui {
     pub(super) fn activity_rows(&self, width: u16) -> Rows {
         let s = &self.snapshot;
         let mut result = Rows::default();
-        if let Filter::Jobs(check) = &self.activity.filter {
+        if let Filter::Jobs(check, _) = &self.activity.filter {
             if let Some(turn) = s.turns.get(check.index).filter(|_| check.current(s)) {
-                return Rows::turn_jobs(check, turn, width);
+                // Leave room for the output inset and the scrollbar. Never
+                // clip a character from a wrapped canonical reference.
+                let inset = u16::from(self.ui_config.workspace_output_padding) + 1;
+                return Rows::turn_jobs(check, turn, width.saturating_sub(inset).max(1));
             }
             result.lines.push("Turn history changed · Esc Back".into());
             return result;
@@ -459,13 +470,13 @@ impl Ui {
         }
         let bar = chrome::take_rows(area, 1);
         let (filter, action, link) = match &self.activity.filter {
-            Filter::Jobs(check) => ("Esc Back", "b Recheck", Link::Jobs(check.index)),
+            Filter::Jobs(check, _) => ("Esc Back", "b Recheck", Link::Jobs(check.index)),
             Filter::Problems => ("Problems · f All", "p Progress", Link::Progress),
             Filter::File { .. } => ("File · f All", "Esc Back", Link::Back),
             Filter::All => ("All · f Problems", "p Progress", Link::Progress),
             Filter::Progress => ("Progress · f Problems", "p All", Link::Progress),
         };
-        let checking = matches!(self.activity.filter, Filter::Jobs(_));
+        let checking = matches!(self.activity.filter, Filter::Jobs(..));
         let keys = if checking {
             "Enter Open turn"
         } else {
@@ -524,7 +535,7 @@ impl Ui {
 
     pub(super) fn jobs_target(&self, tab: Id) -> Option<usize> {
         match &self.activity.filter {
-            Filter::Jobs(check) if check.page.get().is_some() => Some(check.index),
+            Filter::Jobs(check, _) if check.page.get().is_some() => Some(check.index),
             Filter::All => self
                 .selected_activity_link(tab)
                 .map(|a| a.turn)
@@ -541,16 +552,31 @@ impl Ui {
         if self.owner(worker, Command::TurnJobs(Arc::downgrade(&check)), false)
             && check.current(&self.snapshot)
         {
-            self.set_activity_filter(Filter::Jobs(check));
-            self.select_activity(
-                tab,
-                Anchor {
-                    turn: index,
-                    tool: None,
-                },
-            );
-            self.scroll.entry(tab).or_default().home();
+            self.show_turn_jobs(tab, check);
         }
+    }
+
+    fn show_turn_jobs(&mut self, tab: Id, check: Arc<turn_jobs::Check>) {
+        let turn = Anchor {
+            turn: check.index,
+            tool: None,
+        };
+        let origin = match self.activity.filter {
+            Filter::Jobs(_, origin) => origin,
+            _ => JobOrigin {
+                tab,
+                anchor: self.selected_activity_link(tab).unwrap_or(turn),
+                scroll: self
+                    .scroll
+                    .get(&tab)
+                    .copied()
+                    .unwrap_or_else(Viewport::following_end),
+                horizontal: self.horizontal.get(&tab).copied().unwrap_or_default(),
+            },
+        };
+        self.set_activity_filter(Filter::Jobs(check, origin));
+        self.select_activity(tab, turn);
+        self.scroll.entry(tab).or_default().home();
     }
 
     fn select_activity(&mut self, tab: Id, anchor: Anchor) {
@@ -572,7 +598,7 @@ impl Ui {
             self.set_activity_filter(Filter::Progress);
         } else if matches!(
             self.activity.filter,
-            Filter::Jobs(_) | Filter::Progress | Filter::File { .. }
+            Filter::Jobs(..) | Filter::Progress | Filter::File { .. }
         ) {
             self.set_activity_filter(Filter::All);
         }
@@ -787,7 +813,7 @@ impl Ui {
     }
 
     pub(super) fn reconcile_activity_link(&mut self) {
-        if matches!(self.activity.filter, Filter::Jobs(_))
+        if matches!(self.activity.filter, Filter::Jobs(..))
             && (self.selection().is_none() || self.snapshot.state_pending || self.snapshot.fatal)
         {
             self.set_activity_filter(Filter::All);
@@ -813,16 +839,21 @@ impl Ui {
     }
 
     pub(super) fn back_to_activity(&mut self) -> bool {
-        if matches!(self.activity.filter, Filter::Jobs(_))
-            && self
+        if let Filter::Jobs(ref check, origin) = self.activity.filter {
+            if let Some(tab) = self
                 .layout
                 .active(self.layout.focused)
-                .is_some_and(|t| t.target == Target::Activity)
-        {
-            let turn = self.activity.selected.take();
-            self.set_activity_filter(Filter::All);
-            self.activity.selected = turn;
-            return true;
+                .filter(|t| t.target == Target::Activity)
+            {
+                let restore = tab.id == origin.tab && check.current(&self.snapshot);
+                self.set_activity_filter(Filter::All);
+                if restore {
+                    self.select_activity(origin.tab, origin.anchor);
+                    self.scroll.insert(origin.tab, origin.scroll);
+                    self.horizontal.insert(origin.tab, origin.horizontal);
+                }
+                return true;
+            }
         }
         if let Filter::File { source, path } = &self.activity.filter {
             if self
@@ -853,6 +884,47 @@ impl Ui {
 
 #[cfg(test)]
 #[test]
+fn rechecking_jobs_preserves_the_original_activity_viewport() {
+    use super::render_tests::{model, turn_with_trace};
+
+    let mut ui = model();
+    ui.snapshot.turns = Arc::new(
+        (1..=40)
+            .map(|id| {
+                let mut turn = turn_with_trace("inspect", "done", Outcome::Completed, None, None);
+                turn.id = id;
+                turn
+            })
+            .collect(),
+    );
+    ui.open(Target::Activity);
+    let tab = ui.layout.active(ui.layout.focused).unwrap().id;
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ui.draw(frame)).unwrap();
+    ui.scroll.get_mut(&tab).unwrap().scroll(-8);
+    let before = ui.scroll[&tab];
+    assert!(before.offset() > 0 && !before.is_following_end());
+    let anchor = Anchor {
+        turn: before.offset() + 2,
+        tool: None,
+    };
+    ui.select_activity(tab, anchor);
+    for _ in 0..2 {
+        ui.show_turn_jobs(
+            tab,
+            Arc::new(turn_jobs::Check::new(&ui.snapshot, anchor.turn)),
+        );
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        assert_eq!(ui.scroll[&tab].offset(), 0);
+    }
+    assert!(ui.back_to_activity());
+    terminal.draw(|frame| ui.draw(frame)).unwrap();
+    assert_eq!(ui.scroll[&tab], before);
+    assert_eq!(ui.selected_activity_link(tab), Some(anchor));
+}
+
+#[cfg(test)]
+#[test]
 fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
     use super::render_tests::{model, turn_with_trace};
     use aw_control::{FiniteJobKind, FiniteJobState, FiniteJobView};
@@ -867,18 +939,15 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
     ui.open(Target::Activity);
     let tab = ui.layout.active(ui.layout.focused).unwrap().id;
     let check = Arc::new(turn_jobs::Check::new(&ui.snapshot, 0));
-    ui.set_activity_filter(Filter::Jobs(check.clone()));
-    ui.select_activity(
-        tab,
-        Anchor {
-            turn: 0,
-            tool: None,
-        },
-    );
+    ui.show_turn_jobs(tab, check.clone());
     let job = |id, settled: bool| FiniteJobView {
-        job_ref: format!("/d:local/i:owner/p:app/a:main/t:1/j:{id}")
-            .try_into()
-            .unwrap(),
+        job_ref: format!(
+            "/d:local/i:{}/p:{}/a:main/t:1/j:{id}",
+            "o".repeat(32),
+            "p".repeat(32)
+        )
+        .try_into()
+        .unwrap(),
         kind: FiniteJobKind::Graph,
         state: FiniteJobState::Unknown,
         settled,
@@ -896,6 +965,18 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
     assert!(rows.contains("unknown · unsettled · 0/1"));
     assert!(rows.contains("unknown · settled · 1/1"));
     assert!(rows.contains("first page only"));
+    // The displayed reference must survive padding and wrapping intact.
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ui.draw(frame)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .filter(|s| *s != " ")
+        .collect();
+    assert!(screen.contains(job("one", false).job_ref.as_str()));
     let mut next = ui.snapshot.clone();
     next.turns = Arc::new(next.turns.as_ref().clone());
     ui.set_snapshot(next);

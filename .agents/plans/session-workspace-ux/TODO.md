@@ -256,9 +256,23 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
+**Activity return and Job references · Linux**
+
+- Reproduced on `17e60dda`: Back selected the Turn instead of its Batch
+  tool. Down then checked the same Graph instead of the next Turn. An
+  80-column render also dropped a character from a wrapped Job reference.
+- Preserve the original row and viewport across checks in one history;
+  wrap references inside the output inset and scrollbar. The Workspace
+  test command below passed 251, one ignored. Formatting, strict CLI
+  Clippy and Workspace-only check passed (two existing warnings).
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 24/24
+  plus four repeats of the two-Turn check. One earlier repeat sent F1
+  during resize; wait for the draft at 80×24 with `NO_COLOR=1` first.
+  Back through Jobs selected the original Batch; Down reached Turn 2.
+
 **Local finite Jobs by Turn · `fda85f97` · Linux**
 
-- Extended the PTY run below: 24/24 plus two Process repeats. Bash emitted
+- `17e60dda` extended the PTY run: 24/24 plus two Process repeats. Bash emitted
   a private marker and waited on a fixture FIFO. Before and after release,
   Activity showed the same Turn and Process handle, 0/1 then settled OK
   1/1 on explicit recheck. No marker in the PTY or either loopback request.
