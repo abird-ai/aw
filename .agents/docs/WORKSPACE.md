@@ -48,6 +48,8 @@
   the last turn. The idle local SQLite owner checks published Process or
   Graph roots for the **whole turn**, not just that file or tool. A Batch
   node can appear in file history without a published root.
+  While the owner is busy, Activity stays readable but no Job check is
+  queued. Select the intended turn and press **b** once the owner is idle.
   **↑/↓** scroll the eight-root page. **n** or **Next page** asks
   the same owner for the next page when available. **b** checks the first
   page again; **Enter** opens the turn. An unknown outcome can be settled

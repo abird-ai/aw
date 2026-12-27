@@ -31,7 +31,9 @@ external restoration, Activity still showed node 2 under the failed
 parent. `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`
 passed 21/21. At `69d59e98`, the same check separated a restored edit
 from pre-existing staged and unstaged Git changes (24/24 plus three
-repeats). Inspection adds no ACK path or recovery owner.
+repeats). At `767d1104`, a Batch of 33 edits verified that Recheck
+prioritizes the selected file within 32 reads and reports partial
+coverage. Inspection adds no ACK path or recovery owner.
 
 **Native Activity consumer · `fda85f97`.** The SQLite owner admitted a background
 read Graph with only `batch,read` selected. After another Turn, Activity
@@ -40,9 +42,11 @@ the tool handoff text. It rejected a replaced history and did not expose
 hidden synchronous success. A separate Bash run followed one Process
 through settlement without a stream read, ACK or recovery action.
 At `71e2aab3`, nine Graphs paged 8 → 1 → 8 through the original Turn
-continuation and fresh checks. A later File Activity check returned an
+continuation and fresh checks. At `384e796a`, File Activity returned an
 empty page for a failed synchronous Batch with an observed successful
-edit. A node observation is not a publication grant.
+edit. A node observation is not a publication grant. Holding the second
+Turn's loopback response kept the feed readable but disabled Job checks.
+Only an explicit selection after release opened the first Turn's Graph.
 [Linux checks](../session-workspace-ux/TODO.md#tests-and-verification).
 
 **Process Action consumer · `f99cbb37`.** The [opt-in Node checks](../harness-trial-foundations-2026-12-20/TODO.md#tests-and-verification)

@@ -547,6 +547,10 @@ impl Ui {
                     },
                 );
                 format!("{label} · {hint}")
+            } else if self.snapshot.fatal {
+                "Jobs unavailable · owner failed".into()
+            } else if self.snapshot.check_owner_idle().is_err() {
+                "Jobs: owner busy · check when idle".into()
             } else if checking {
                 "No output, controls or waits in this view".into()
             } else {
@@ -586,6 +590,7 @@ impl Ui {
     }
 
     fn jobs_target(&self, tab: Id) -> Option<usize> {
+        self.snapshot.check_owner_idle().ok()?;
         match &self.activity.filter {
             Filter::Jobs(..) => self
                 .jobs_view(tab)
@@ -893,7 +898,7 @@ impl Ui {
 
     pub(super) fn reconcile_activity_link(&mut self) {
         if matches!(self.activity.filter, Filter::Jobs(..))
-            && (self.selection().is_none() || self.snapshot.state_pending || self.snapshot.fatal)
+            && (self.selection().is_none() || self.snapshot.check_owner_idle().is_err())
         {
             self.set_activity_filter(Filter::default());
         }
@@ -982,6 +987,15 @@ fn rechecking_jobs_preserves_the_original_activity_viewport() {
     ui.open(Target::Activity);
     let tab = ui.layout.active(ui.layout.focused).unwrap().id;
     assert_eq!(ui.jobs_target(tab), Some(39));
+    // Pending admission can precede the busy Turn. Even a previously
+    // rendered action must not enqueue an inspection in that window.
+    ui.snapshot.state_pending = true;
+    let key = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+    assert!(ui.jobs_key(key).is_none());
+    assert!(ui
+        .activity_click(tab, Link::Jobs(39), ui.snapshot.generation)
+        .is_none());
+    ui.snapshot.state_pending = false;
     ui.toggle_problems();
     assert_eq!(
         ui.jobs_target(tab),

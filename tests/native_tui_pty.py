@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import tempfile
 import termios
-from threading import Thread
+from threading import Event, Thread
 import time
 import tomllib
 import unittest
@@ -296,11 +296,13 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse((self.home / ".local/state/abird/aw/connections").exists())
 
-    def serve_ollama(self, requests, first_call=None, *, copies=1):
+    def serve_ollama(self, requests, first_call=None, *, copies=1, before_reply=None):
         class Ollama(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, body))
+                if before_reply:
+                    before_reply(len(requests))
                 stream = body.get("stream", True)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-ndjson" if stream else "application/json")
@@ -380,7 +382,7 @@ class NativeTerminal(unittest.TestCase):
                             ))
                 self.expect(b"note.txt")
                 self.expect(b"Nothing", b"s")
-                self.expect(b"f Touched", b"launch\r")
+                self.expect(b"\x1b[32;1HTurn 1:", b"launch\r")  # idle, not just history publication
                 self.expect(b"published", b"\x1bOP!Activity\r")
                 receipt = next(m["content"] for m in requests[1][1]["messages"] if m["role"] == "tool")
                 job = receipt.split()[0].rsplit("/", 1)[-1]
@@ -407,11 +409,11 @@ class NativeTerminal(unittest.TestCase):
         self.assertNotIn("PrivateProcessBytes", json.dumps(requests))
         self.assertNotIn(b"PrivateProcessBytes", self.output)
 
-    def start_read_graphs(self, folder, copies=1):
+    def start_read_graphs(self, folder, copies=1, *, before_reply=None):
         requests = []
         url = self.serve_ollama(requests, dict(name="batch", arguments=dict(
             background=True, ops=[["read", {"path": "note.txt"}]],
-        )), copies=copies)
+        )), copies=copies, before_reply=before_reply)
         (folder / "note.txt").write_text("NotStatusMetadata")
         self.launch("--ui-mode", "workspace", "--tools-mode", "read-only",
                     "--tools-allow", "read,batch", cwd=folder, unconfigured=True,
@@ -427,6 +429,42 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"\x1b[32;1HTurn 1:", b"inspect\r")
         self.assertIn(b"f Touched", self.output[start:])
         return requests
+
+    def test_activity_keeps_job_checks_idle_only(self):
+        held, release = Event(), Event()
+
+        def before_reply(request):
+            if request == 3:
+                held.set()
+                release.wait(20)
+
+        with tempfile.TemporaryDirectory() as project:
+            requests = self.start_read_graphs(Path(project), before_reply=before_reply)
+            receipt = next(m["content"] for m in requests[1][1]["messages"] if m["role"] == "tool")
+            suffix = f"/t:1/{receipt.split()[0].rsplit('/', 1)[-1]}".encode()
+            os.write(self.master, b"continue\r")
+            try:
+                self.assertTrue(held.wait(6))
+                self.expect(b"KeepDraft", b"KeepDraft")
+                start = len(self.output)
+                self.expect(b"idle", b"\x1bOP!Activity\r")
+                self.assertIn(b"busy", self.output[start:])
+                # Switching filters confirms b was processed before release.
+                self.expect(b"Problems", b"bf")
+                self.expect(b"batch", b"f")
+                self.assertNotIn(b"b Jobs", self.output[start:])
+            finally:
+                release.set()
+            self.expect(b"b Jobs for Turn 2")
+            self.assertNotIn(b"conflict", self.output[start:])
+            self.assertNotIn(suffix, self.output[start:])
+            self.expect(suffix, b"\x1b[A\x1b[Ab")
+            self.expect(b"KeepDraft", b"\r")
+            self.expect(LEAVE, b"\x1bOP/quit-discard\r")
+            self.finished(0)
+        self.assertEqual(len(requests), 3)
+        self.assertNotIn("NotStatusMetadata", json.dumps(requests))
+        self.assertNotIn(b"NotStatusMetadata", self.output)
 
     def test_activity_pages_published_jobs_without_reading_their_output(self):
         with tempfile.TemporaryDirectory() as project:

@@ -112,6 +112,18 @@ pub struct Snapshot {
     pub session_tps: Option<f64>,
 }
 impl Snapshot {
+    pub(super) fn check_owner_idle(&self) -> Result<()> {
+        if self.fatal {
+            return Err(Error::Storage("workspace owner failed; exit and recover"));
+        }
+        if self.busy || self.state_pending {
+            return Err(Error::Conflict(
+                "workspace owner busy; your draft is preserved",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn before_first_turn(&self) -> bool {
         self.session.is_none()
             && self.turns.is_empty()
@@ -408,15 +420,7 @@ impl Worker {
     }
 
     pub fn send(&self, command: Command) -> Result<()> {
-        let s = self.projection.snapshot();
-        if s.fatal {
-            return Err(Error::Storage("workspace owner failed; exit and recover"));
-        }
-        if s.busy || s.state_pending {
-            return Err(Error::Conflict(
-                "workspace owner busy; your draft is preserved",
-            ));
-        }
+        self.projection.snapshot().check_owner_idle()?;
         if matches!(command, Command::TurnJobs(_)) {
             return self
                 .tx

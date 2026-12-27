@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `767d1104` — Bounded edit checks
+
+- [x] Prioritize the selected mutation on native Recheck. Report partial
+  coverage when the shared reader skips verification at the read limit.
+
 ### `8e3c75b0` — Launch Files navigation
 
 - [x] Keep completed Files filters and selections across Git and Sessions
@@ -291,7 +296,23 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Selected edit beyond the read limit · Linux**
+**Job checks during a Turn · Linux**
+
+- On `767d1104`, Activity offered Jobs while the second Turn held the
+  owner. The failed shortcut left a busy warning even after completion.
+  Use the owner's current idle check for both presentation and admission.
+  No deferred request. The feed and its filters stay usable.
+- `cargo test --locked --offline -j 2 -p aw-cli --bin aw -- workspace::`:
+  252 passed, one ignored, including pending keyboard and pointer refusal.
+  Formatting, strict CLI Clippy and Workspace-only compilation passed
+  (two existing warnings).
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 28/28
+  plus three paired repeats of the held reply and Process settlement.
+  Corrected split busy-label markers. After release the action named
+  Turn 2; selecting Turn 1 returned its exact Graph. Draft intact, three
+  loopback requests and no Job output in either UI or provider input.
+
+**Selected edit beyond the read limit · `767d1104` · Linux**
 
 - On `8e3c75b0`, all 33 Batch edits succeeded, but Recheck left the last
   file unverified even though Enter could preview the external edit.
