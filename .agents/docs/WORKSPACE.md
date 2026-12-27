@@ -59,8 +59,9 @@
   matches a continuous edit chain and differs from its first preimage.
   **Other** means mixed or different bytes. **Edited ?** means the
   difference is unavailable, not that a file was created or deleted.
-  Restored files stay in Touched. **f** returns there; **t** returns to
-  All files. Use **Refresh** in a File tab to reload its preview.
+  Rechecks keep the selected file if it still appears, even when another
+  edit is restored. Restored files stay in Touched. **f** returns there;
+  **t** returns to All files. **Refresh** in a File tab reloads its preview.
 - With an observed file focused, press **a** or click **Activity** to see
   just its calls. Select a tool with **↑** or **↓** and press **Enter** to
   see it in Conversation. **Esc** returns to Activity, then to the same

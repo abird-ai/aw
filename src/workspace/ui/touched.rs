@@ -15,6 +15,8 @@ pub(super) struct Cursor {
     pub active: bool,
     latest: Position,
     changed: Position,
+    // Ordinal in the unfiltered history, not the last check's visible rows.
+    changed_path: Option<usize>,
     check: Option<Check>,
 }
 
@@ -50,6 +52,9 @@ impl NavState {
 
     pub(super) fn set_query(&mut self, query: String) {
         if self.touched.active {
+            if self.touched.checking_edits() {
+                self.touched.changed_path = None;
+            }
             self.touched.position_mut().filter = query;
         } else {
             self.filter = query;
@@ -77,6 +82,7 @@ fn label(path: &str) -> &str {
 }
 
 struct Row<'a> {
+    ordinal: usize,
     path: &'a str,
     touch: &'a Touch,
     change: Option<Change>,
@@ -104,6 +110,12 @@ impl Cursor {
     }
 
     fn reconcile(&mut self, before: Option<&Activity>, after: Option<&Activity>) {
+        // Remap while both histories are visible. Never retain a path name
+        // or a checked version across a reader change.
+        self.changed_path = self.changed_path.and_then(|ordinal| {
+            let (selected, _) = before?.paths().nth(ordinal)?;
+            after?.paths().position(|(path, _)| path == selected)
+        });
         // Drop both checked versions and any in-flight request on publication.
         if let Some(check) = &mut self.check {
             *check = Check::default();
@@ -131,7 +143,8 @@ impl Position {
         check: Option<&'a Check>,
     ) -> impl Iterator<Item = Row<'a>> {
         let query = self.filter.trim().to_lowercase();
-        activity.paths().filter_map(move |(path, timeline)| {
+        let paths = activity.paths().enumerate();
+        paths.filter_map(move |(ordinal, (path, timeline))| {
             if !query.is_empty() && !label(path).to_lowercase().contains(&query) {
                 return None;
             }
@@ -143,6 +156,7 @@ impl Position {
                 (&timeline.events.back()?.touch, None)
             };
             Some(Row {
+                ordinal,
                 path,
                 touch,
                 change,
@@ -289,14 +303,20 @@ impl Ui {
 
     #[cfg(target_os = "linux")]
     pub(super) fn apply_checked_edits(&mut self, reply: Reply) {
-        if !self.launch_files_pane(reply.pane) || self.launch_activity().is_none() {
+        if !self.launch_files_pane(reply.pane) {
             return;
         }
-        let Some(check) = self
-            .nav
-            .get_mut(&(reply.pane, Navigator::Files))
-            .and_then(|n| n.touched.check.as_mut())
-        else {
+        let Some(access) = self.file_scopes.access(&ScopeId::launch()) else {
+            return;
+        };
+        let Some(activity) = visible(&self.snapshot, &access) else {
+            return;
+        };
+        let Some(state) = self.nav.get_mut(&(reply.pane, Navigator::Files)) else {
+            return;
+        };
+        let cursor = &mut state.touched;
+        let Some(check) = &mut cursor.check else {
             return;
         };
         if check
@@ -306,6 +326,12 @@ impl Ui {
         {
             check.pending = None;
             check.inspected = reply.inspected;
+            if let Some(ordinal) = cursor.changed_path {
+                let selected = cursor.rows(activity).position(|r| r.ordinal == ordinal);
+                if let Some(selected) = selected {
+                    cursor.changed.selected = selected;
+                }
+            }
         }
     }
 
@@ -443,6 +469,7 @@ impl Ui {
             return;
         }
         let selected = position.selected.min(rows.len() - 1);
+        let ordinal = rows[selected].ordinal;
         let count = rows.len();
         let mut list = ListState::default().with_selected(Some(selected));
         let height = if area.height >= 4 { 2 } else { 1 };
@@ -481,12 +508,11 @@ impl Ui {
         };
         frame.render_stateful_widget(List::new(items).highlight_style(style), area, &mut list);
         let first = list.offset();
-        self.nav
-            .get_mut(&(pane, Navigator::Files))
-            .unwrap()
-            .touched
-            .position_mut()
-            .selected = selected;
+        let cursor = &mut self.nav.get_mut(&(pane, Navigator::Files)).unwrap().touched;
+        cursor.position_mut().selected = selected;
+        if cursor.checking_edits() {
+            cursor.changed_path = Some(ordinal);
+        }
         for row in first..count {
             if area.is_empty() {
                 break;
@@ -556,7 +582,13 @@ fn changed_uses_the_edit_not_the_latest_touch_and_retires_old_checks() {
             ("unreadable", Change::Unverified),
         ]
     );
-    cursor.reconcile(Some(&activity), None);
+    cursor.changed_path = Some(1); // other
+    let mut next = activity.clone();
+    next.record(3, "first".into(), None, FileFact::Read("another".into()));
+    cursor.reconcile(Some(&activity), Some(&next));
+    assert_eq!(cursor.changed_path, Some(2));
+    cursor.reconcile(Some(&next), None);
+    assert_eq!(cursor.changed_path, None);
     assert!(cursor.rows(&activity).next().is_none());
     cursor.check = None;
     assert_eq!(cursor.rows(&activity).count(), 5);

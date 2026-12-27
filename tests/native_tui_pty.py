@@ -355,6 +355,46 @@ class NativeTerminal(unittest.TestCase):
             self.finished(0)
             self.assertEqual(len(requests), 2)
 
+    def start_edit_batch(self, folder, url):
+        self.launch("--ui-mode", "workspace", "--tools-mode", "rw",
+                    "--tools-allow", "edit,batch", cwd=folder, config=(
+                        'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                        f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                    ))
+        self.expect(b"note.txt")
+        self.expect(b"Nothing", b"s")
+        self.expect(b"Turn 1:", b"revise\r")
+
+    def test_changed_recheck_follows_the_file_not_its_row(self):
+        requests = []
+        names = ["first.txt", "note.txt", "third.txt"]
+        url = self.serve_ollama(requests, dict(name="batch", arguments=dict(ops=[
+            ["edit", {"path": name, "edits": [["initial", "updated"]]}] for name in names
+        ])))
+        with tempfile.TemporaryDirectory() as project:
+            folder = Path(project)
+            for name in names:
+                (folder / name).write_text("initial")
+            self.start_edit_batch(folder, url)
+            self.expect(b"third.txt", b"\x1bec")
+            self.expect(b"note.txt", b"j")
+            # Restore the row before the selection. A numeric index would
+            # now open third.txt, not the independently edited note.
+            (folder / "first.txt").write_text("initial")
+            (folder / "note.txt").write_text("SelectedChange")
+            self.expect(b"Mixed", b"c")
+            self.expect(b"SelectedChange", b"\r")
+            # Touched keeps its own cursor. Reinserting the first row
+            # there must not shift the Changed selection on return.
+            self.expect(b"initial", b"f\r")
+            (folder / "first.txt").write_text("updated")
+            self.expect(b"Mixed", b"c")
+            self.expect(b"SelectedChange", b"\r")
+            self.expect(LEAVE, b"\x1bOP/quit\r")
+            self.finished(0)
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("SelectedChange", json.dumps(requests))
+
     def test_changed_tracks_only_the_successful_edit_in_a_mixed_batch(self):
         requests = []
         url = self.serve_ollama(requests, dict(name="batch", arguments=dict(ops=[
@@ -368,14 +408,7 @@ class NativeTerminal(unittest.TestCase):
         note.write_text("initial")
         miss = folder / "miss.txt"
         miss.write_text("untouched")
-        self.launch("--ui-mode", "workspace", "--tools-mode", "rw",
-                    "--tools-allow", "edit,batch", cwd=folder, config=(
-                        'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
-                        f'base_url="{url.decode()}"\nmodel="fixture"\n'
-                    ))
-        self.expect(b"note.txt")
-        self.expect(b"Nothing", b"s")
-        self.expect(b"Turn 1:", b"revise\r")
+        self.start_edit_batch(folder, url)
         self.assertEqual(miss.read_text(), "untouched")
         self.assertEqual(note.read_text(), "revised")
         self.assertIn("mixed ok=1 fail=1", json.dumps(requests[1][1]))

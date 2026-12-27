@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `d3b06556` — Remote Agent reads on two loopback nodes
+
+- [x] Check distinct-member View withdrawal and grant expiry on native
+  and Chrome. Keep Local draft, File and PTY independent of the reader.
+
 ### `fbd0fe10` — Cold open and first message
 
 - [x] Confirm the unsent draft and pin survive cancelled setup and a
@@ -241,6 +246,18 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Changed selection · Linux**
+
+- Reproduced on `d3b06556`: after restoring the preceding edit, Enter
+  opened `third.txt` instead of the selected `note.txt`. Track the path
+  within the visible history, not the row in one check. Re-entry through
+  Touched also preserved selection when the preceding edit reappeared.
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 22/22
+  after matching the opened preview rather than differential label paint.
+  `cargo test --locked --offline -p aw-cli --bin aw -- workspace::`: 249
+  passed, one ignored. Formatting, strict CLI Clippy and the Workspace-only
+  check passed (two existing dead-code warnings).
 
 **Native Changed · `17ef436e`**
 
