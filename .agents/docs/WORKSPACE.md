@@ -99,6 +99,10 @@
   own row. Child agents nest under their parents. Search reveals matches
   without discarding folds. Use **+ New**, `/` to filter, `t` to switch
   Tree/List or `r` for recent tabs.
+- Above Conversation, **Subagents** lists the direct parent and children
+  of the active Session. **Inspect Main** opens a read-only branch; **Esc**
+  returns to the original draft. Only **Resume Main** requests a writer
+  switch. Narrow panes drop Resume first. Use Sessions for other branches.
 - **Command Center** (`/center`, Workspace `Ctrl+K C`) is global, not a
   per-conversation Dashboard. **Tab** switches Sessions, Automations and
   Machines; **←/→** changes views; **Esc** returns to the same workspace.
@@ -552,24 +556,34 @@ The UI-neutral `aw-collab`/store contract is deliberately reusable by a later na
 
 ## Phase 41 Agent families / subagents
 
-The product-facing interactive thread is **Agent** while Session remains the durable object. `--subagents` explicitly registers the native `subagent` Tool only for a durable SQLite single-user owner; `--tools` alone never grants child inference. Phase-41 children are model-only and inherit no Files/Git/PTY view state, parent transcript, local tools or recursive subagent capability.
+The native `agent` tool requires explicit `--subagents` and a durable
+single-user SQLite owner. Looking at an existing Session does not enable
+that tool, delegate work or send a draft.
 
-Sessions Tree mode nests direct child Sessions under their parent with durable lifecycle glyphs and foreground/background mode. When the current Agent is either the parent or a child in such a family, a compact floating **Subagents** sidecar is projected at the top-right of the Agent content region. It lists direct children and, from a child, a parent switch row; clicking a row resumes that Session's `main` branch through the existing owner command path. The sidecar is transient presentation state and is not persisted layout geometry or model context.
+The Sessions tree and the rail above Conversation show recorded Session
+relationships. Rail actions use the exact saved ID of a visible User
+Session's Main branch, never a fallback fork. This is not necessarily the
+branch that delegated the child. Missing targets and stale controls cannot
+activate a Session. The branch reader checks View independently of Resume.
 
 
 ## Phase 42 isolated child markers
 
-Phase-42 tool-enabled children remain ordinary nested Sessions. Sessions Tree and the floating Agent-family sidecar project their durable child tool mode as `read-only · isolated` or `workspace · isolated`; Phase-41 `off` children keep their foreground/background label. The managed filesystem path is secondary host metadata and is never injected into model context by the UI. Git Worktrees naturally lists the real managed checkout for human inspection; selecting it does not rebind an Agent automatically.
+Tool-enabled children remain ordinary nested Sessions. The tree and rail
+show recorded tool mode and isolation, not a new file grant. Inspecting
+a managed checkout in Git Worktrees doesn't rebind an Agent.
 
 
 ## Phase 43 delegation budget projection
 
-The floating Agent-family sidecar consumes the same durable delegation root as the child runtime. When a current parent/child belongs to a Phase-43 root, its title includes a compact summary such as `Subagents active 2/32 · active 1/4 · calls 3/64`. These are host/accounting counters only and are not injected into model context. `aw subagent budget SESSION_OR_CHILD_SESSION` exposes the fuller root object. Depth remains fixed at 1 and no recursive Session tree is created by Phase 43.
+The Subagents rail consumes the same durable delegation root as the child runtime. When a current parent/child belongs to a Phase-43 root, its title includes a compact summary such as `Subagents active 2/32 · active 1/4 · calls 3/64`. These are host/accounting counters only and are not injected into model context. `aw subagent budget SESSION_OR_CHILD_SESSION` exposes the fuller root object. Depth remains fixed at 1 and no recursive Session tree is created by Phase 43.
 
 
 ## Phase 44 recursive Agent families
 
-Sessions Tree recursively nests descendants by durable `parent_session` relation instead of stopping after one child level. Each child retains its state/tool-isolation marker and durable recursive depth. The floating Agent-family sidecar is intentionally **local** around the current Agent: when viewing a descendant it offers one direct-parent row plus the current Agent's direct children, while retaining the shared root-budget header. This provides stepwise up/down navigation without flattening an arbitrary recursive tree into the sidecar.
+Sessions Tree nests descendants by durable `parent_session` relation.
+The rail shows only the current Session's direct relatives and the shared
+root budget, not a flattened family tree or a live Job count.
 
 Default max depth 1 preserves the previous Phase-43 UI shape. Recursive lineage and managed paths remain host/UI metadata and are not injected into model context.
 

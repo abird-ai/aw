@@ -1148,17 +1148,12 @@ impl Ui {
                     }
                 }
             }
-            Hit::AgentSession { session } => {
-                if self.owner(
-                    worker,
-                    Command::Resume {
-                        session,
-                        branch: "main".into(),
-                    },
-                    true,
-                ) {
-                    self.open(Target::Conversation);
-                    self.input = false;
+            Hit::AgentSession(link) => {
+                if let Some(command) = self.family_action(link) {
+                    if self.owner(worker, command, true) {
+                        self.open(Target::Conversation);
+                        self.input = false;
+                    }
                 }
             }
             Hit::TextView { group, tab } => {

@@ -490,17 +490,47 @@ impl Ui {
         self.center.switch(Mode::choices(page)[0].0);
     }
 
-    fn inspect_center_branch(&mut self, open: impl FnOnce(&mut Ui) -> bool) {
+    pub(super) fn family_action(&mut self, link: FamilyLink) -> Option<Command> {
+        if self.switching
+            || self.layout_generation != link.layout
+            || self.snapshot.generation != link.snapshot
+        {
+            return None;
+        }
+        let group = self.layout.group_for(link.tab)?;
+        if !self
+            .layout
+            .active(group)
+            .is_some_and(|tab| tab.id == link.tab && tab.target == Target::Conversation)
+        {
+            return None;
+        }
+        self.apply(Action::Focus(group));
+        let FamilyLink {
+            session, branch, ..
+        } = link;
+        if link.resume {
+            return Some(Command::Resume { session, branch });
+        }
+        self.inspect_branch(|ui| ui.open_local_agent_view(session, branch));
+        None
+    }
+
+    fn inspect_branch(&mut self, open: impl FnOnce(&mut Ui) -> bool) {
         let origin = self
             .layout
             .active(self.layout.focused)
             .filter(|tab| matches!(tab.target, Target::Conversation))
             .map(|tab| tab.id);
         if !open(self) {
-            self.center.notice = Some(self.notice.clone());
+            if self.center.is_open() {
+                self.center.notice = Some(self.notice.clone());
+            }
             return;
         }
-        self.center.close();
+        if self.center.is_open() {
+            self.center.close();
+        }
         self.center.draft_return =
             origin
                 .zip(self.layout.active(self.layout.focused))
@@ -565,7 +595,7 @@ impl Ui {
             },
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Destination::RemoteBranch { generation, index } => {
-                self.inspect_center_branch(|ui| ui.inspect_remote_agent(generation, index))
+                self.inspect_branch(|ui| ui.inspect_remote_agent(generation, index))
             }
             Destination::Session(target) => {
                 let scope = if self.center.mode == Mode::History {
@@ -589,7 +619,7 @@ impl Ui {
                         self.center.notice = Some(self.notice.clone());
                     }
                 } else {
-                    self.inspect_center_branch(|ui| ui.open_local_agent_view(session, branch));
+                    self.inspect_branch(|ui| ui.open_local_agent_view(session, branch));
                 }
             }
             Destination::Draft => {
@@ -1205,9 +1235,7 @@ mod tests {
         assert!(cards
             .iter()
             .any(|card| card.detail.starts_with("Draft · feature")));
-        ui.inspect_center_branch(|ui| {
-            ui.open_local_agent_view("user-session".into(), "feature".into())
-        });
+        ui.inspect_branch(|ui| ui.open_local_agent_view("user-session".into(), "feature".into()));
         assert!(!ui.input && !ui.center.is_open());
         assert!(ui.back_to_center_draft());
         assert!(ui.input && ui.snapshot.branch_id.as_deref() == Some("main"));

@@ -7,6 +7,11 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `e4894a27` — Activity return
+
+- [x] Restore the original tool or Turn and viewport after Jobs. Keep
+  wrapped Job references intact on narrow terminals.
+
 ### `fda85f97` — Local Jobs by Turn
 
 - [x] Inspect the selected Turn's published finite roots in native Activity.
@@ -256,7 +261,22 @@ surfaces before closing this plan.
 
 ## Tests and verification
 
-**Activity return and Job references · Linux**
+**Native family rail · Linux**
+
+- Separate **Inspect Main** from **Resume Main** for a direct parent or
+  child Session. Use the saved branch ID. A missing Main never selects
+  another fork. No claim that Main is the originating delegation branch.
+- Projected parent, child and grandchild: checked direct links, stale
+  Resume refusal and exact command target. A real SQLite View-only reader
+  opened the projected child during a busy owner snapshot. Esc returned
+  to the same editor and caret without parking it or requesting activation.
+  Not a live child run, writer transfer or remote inspection.
+- `cargo test --offline --locked -j 2 -p aw-cli --bin aw -- workspace::`:
+  252 passed, one ignored. `cargo test --offline --locked -j 2 -p aw-workspace
+  --tests`: 76 passed. Formatting, strict CLI Clippy, Workspace-only check
+  (two existing warnings) and all 24 native PTYs passed.
+
+**Activity return and Job references · `e4894a27` · Linux**
 
 - Reproduced on `17e60dda`: Back selected the Turn instead of its Batch
   tool. Down then checked the same Graph instead of the next Turn. An

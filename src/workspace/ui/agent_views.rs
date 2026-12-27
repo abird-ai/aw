@@ -1432,6 +1432,69 @@ mod tests {
     }
 
     #[test]
+    fn family_inspection_returns_to_the_busy_writer_without_activation() {
+        use crate::workspace::owner::{SavedBranch, SavedSession, SavedSubagent};
+        let (mut ui, _store, _owner, member, a, _) = fixture();
+        ui.snapshot.actor = member.as_str().into();
+        let child = resource(&a).unwrap();
+        let parent = ui.snapshot.session.clone().unwrap();
+        // A projected family edge selects a real view-only branch, not the first fork.
+        ui.snapshot.sessions.push(SavedSession {
+            id: child.session_id.clone(),
+            title: "Same title".into(),
+            directory: "/fixture".into(),
+            archived: false,
+            autonomous: false,
+            updated_at: 0,
+            turn_count: 1,
+            branches: vec![
+                SavedBranch {
+                    id: "another".into(),
+                    name: "fork".into(),
+                    parent: Some("main".into()),
+                },
+                SavedBranch {
+                    id: child.branch_id,
+                    name: "main".into(),
+                    parent: None,
+                },
+            ],
+        });
+        ui.snapshot.subagents.push(SavedSubagent {
+            parent_session: parent.clone(),
+            child_session: child.session_id,
+            state: "completed".into(),
+            mode: "foreground".into(),
+            tool_mode: "off".into(),
+            depth: 1,
+        });
+        ui.open(Target::Conversation);
+        let draft = ui.draft.clone();
+        draw(&mut ui);
+        let inspect = ui
+            .hit_regions
+            .iter()
+            .find_map(|r| match &r.hit {
+                Hit::AgentSession(link) if !link.resume => Some(link.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(ui.family_action(inspect).is_none());
+        let tab = ui.layout.active(ui.layout.focused).unwrap();
+        assert_eq!(tab.target, a);
+        let id = tab.id;
+        draw(&mut ui);
+        ui.schedule_agent_views();
+        replies(&mut ui, 1);
+        draw(&mut ui);
+        assert!(ui.agent_view_plain(id).join("\n").contains("ALPHA"));
+        assert!(!ui.input && ui.back_to_center_draft());
+        assert!(ui.input && ui.snapshot.busy && !ui.switching && ui.parked.is_empty());
+        assert_eq!(ui.snapshot.session.as_ref(), Some(&parent));
+        assert_eq!(ui.draft, draft);
+    }
+
+    #[test]
     fn readonly_agent_views_two_real_targets_keep_owner_draft_and_independent_state() {
         let (mut ui, store, owner, _, a, b) = fixture();
         let draft = (ui.draft.text().to_owned(), ui.draft.cursor());

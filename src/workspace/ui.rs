@@ -240,14 +240,22 @@ enum Hit {
         group: Id,
         tab: Id,
     },
-    AgentSession {
-        session: String,
-    },
+    AgentSession(FamilyLink),
     Divider {
         split: Split,
         axis: Axis,
         span: u16,
     },
+}
+
+#[derive(Clone, Debug)]
+struct FamilyLink {
+    tab: Id,
+    layout: u64,
+    snapshot: u64,
+    session: String,
+    branch: String,
+    resume: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -5665,6 +5673,7 @@ mod render_tests {
     #[test]
     fn subagents_nest_under_parent_session_and_render_agent_sidecar() {
         let mut ui = model();
+        ui.snapshot.store_id = Some("fixture".into());
         ui.snapshot.session = Some("parent".into());
         ui.snapshot.session_title = Some("Parent agent".into());
         ui.snapshot.sessions = vec![
@@ -5783,50 +5792,48 @@ mod render_tests {
         assert!(text.contains("calls 3/64"));
         assert!(text.contains("Research child"));
         assert!(text.contains("workspace · isolated"));
-        assert!(ui.hit_regions.iter().any(|region| {
-            matches!(
-                &region.hit,
-                Hit::AgentSession { session } if session == "child"
-            )
-        }));
-        assert!(!ui.hit_regions.iter().any(|region| {
-            matches!(
-                &region.hit,
-                Hit::AgentSession { session } if session == "grandchild"
-            )
-        }));
+        assert!(text.contains("Inspect Main") && text.contains("Resume Main"));
+        let links = |ui: &Ui| {
+            ui.hit_regions
+                .iter()
+                .filter_map(|region| match &region.hit {
+                    Hit::AgentSession(link) => Some(link.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let child = links(&ui);
+        assert_eq!(child.len(), 2);
+        assert!(child.iter().all(|link| link.session == "child"));
+        let resume = child.into_iter().find(|link| link.resume).unwrap();
+        ui.snapshot.generation += 1;
+        assert!(ui.family_action(resume).is_none());
 
         ui.snapshot.session = Some("child".into());
         ui.snapshot.session_title = Some("Research child".into());
+        ui.snapshot.sessions[0].branches[0].id = "parent-main-id".into();
         terminal.draw(|frame| ui.draw(frame)).unwrap();
-        assert!(ui.hit_regions.iter().any(|region| {
-            matches!(
-                &region.hit,
-                Hit::AgentSession { session } if session == "parent"
-            )
-        }));
-        assert!(ui.hit_regions.iter().any(|region| {
-            matches!(
-                &region.hit,
-                Hit::AgentSession { session } if session == "grandchild"
-            )
-        }));
+        let relatives = links(&ui);
+        assert!(relatives
+            .iter()
+            .any(|l| l.session == "grandchild" && !l.resume));
+        let parent = relatives
+            .into_iter()
+            .find(|l| l.session == "parent" && l.resume)
+            .unwrap();
+        assert!(matches!(ui.family_action(parent),
+            Some(Command::Resume {session, branch}) if session == "parent" && branch == "parent-main-id"
+        ));
 
         ui.snapshot.session = Some("grandchild".into());
         ui.snapshot.session_title = Some("Leaf child".into());
         terminal.draw(|frame| ui.draw(frame)).unwrap();
-        assert!(ui.hit_regions.iter().any(|region| {
-            matches!(
-                &region.hit,
-                Hit::AgentSession { session } if session == "child"
-            )
-        }));
-        assert!(!ui.hit_regions.iter().any(|region| {
-            matches!(
-                &region.hit,
-                Hit::AgentSession { session } if session == "parent"
-            )
-        }));
+        let parent = links(&ui);
+        assert_eq!(parent.len(), 2);
+        assert!(parent.iter().all(|link| link.session == "child"));
+        ui.snapshot.sessions[1].branches[0].name = "different".into();
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        assert!(links(&ui).is_empty(), "never substitute a different branch");
     }
 
     #[test]

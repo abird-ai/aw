@@ -609,27 +609,50 @@ impl Ui {
             .unwrap_or_else(|| session.to_owned())
     }
 
-    // Owned rows in Activity, or a compact rail above the transcript when
-    // Activity folds. Never draw a floating box across selectable text.
-    pub(super) fn draw_agent_sidecar(&mut self, frame: &mut Frame<'_>, mut area: Rect) -> u16 {
+    // Session relatives, not evidence that the selected branch owns a run.
+    fn family_main(&self, session: &str) -> Option<&str> {
+        self.snapshot.store_id.as_ref()?;
+        let saved = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == session && SessionScope::User.includes(s))?;
+        let mut main = saved.branches.iter().filter(|b| b.name == "main");
+        let branch = main.next()?;
+        main.next().is_none().then_some(branch.id.as_str())
+    }
+
+    fn draw_agent_sidecar(&mut self, frame: &mut Frame<'_>, tab: Id, mut area: Rect) -> u16 {
         if area.width < 14 || area.height < 2 {
             return 0;
         }
         let Some((parent, children)) = self.agent_family() else {
             return 0;
         };
-        let current = self.snapshot.session.as_deref();
         let palette = crate::tui::theme::palette_for(&self.ui_config);
-        let mut rows = Vec::<(String, Line<'static>)>::new();
+        let mut rows = Vec::<(Option<String>, Line<'static>)>::new();
+        const INSPECT: &str = "Inspect Main";
+        const RESUME: &str = "Resume Main";
+        // Reserve whole labels plus right_label's gaps; drop Resume first.
+        let mut content = usize::from(area.width);
+        let mut reserve = |label: &str| {
+            if content < 14 + label.width() + 2 {
+                return false;
+            }
+            content -= label.width() + 2;
+            true
+        };
+        let inspect = reserve(INSPECT);
+        let resume = inspect && reserve(RESUME);
 
         if let Some(parent) = parent {
             let title = self.session_title(&parent);
             rows.push((
-                parent.clone(),
+                Some(parent),
                 Line::from(vec![
                     Span::styled("↑ ", Style::default().fg(palette.muted)),
                     Span::styled(
-                        truncate_cells(&title, 28),
+                        truncate_cells(&title, content - 2),
                         Style::default().fg(palette.foreground),
                     ),
                 ]),
@@ -645,32 +668,24 @@ impl Ui {
                 "cancelled" => ("×", palette.muted),
                 _ => ("○", palette.muted),
             };
-            let current_mark = if current == Some(child.child_session.as_str()) {
-                "› "
-            } else {
-                "  "
-            };
             let mode =
                 (child.tool_mode != "off").then(|| format!("{} · isolated", child.tool_mode));
             let mut line = Line::from(vec![
-                Span::styled(format!("{current_mark}{icon} "), Style::default().fg(color)),
-                Span::styled(
-                    truncate_cells(&title, usize::from(area.width.saturating_sub(4))),
-                    palette.text_style(),
-                ),
+                Span::styled(format!("  {icon} "), Style::default().fg(color)),
+                Span::styled(truncate_cells(&title, content - 4), palette.text_style()),
             ]);
             let mut detail = None;
             if let Some(mode) = mode {
                 let quiet = Style::default().fg(palette.muted);
-                if line.width() + 3 + mode.width() <= usize::from(area.width) {
+                if line.width() + 3 + mode.width() <= content {
                     line.spans.push(Span::styled(format!(" · {mode}"), quiet));
                 } else {
                     detail = Some(Line::styled(format!("    {mode}"), quiet));
                 }
             }
-            rows.push((child.child_session.clone(), line));
+            rows.push((Some(child.child_session.clone()), line));
             if let Some(detail) = detail {
-                rows.push((child.child_session.clone(), detail));
+                rows.push((None, detail));
             }
         }
 
@@ -706,9 +721,34 @@ impl Ui {
             );
         }
         for (session, line) in rows.into_iter().take(usize::from(area.height)) {
-            let row = chrome::take_rows(&mut area, 1);
+            let mut row = chrome::take_rows(&mut area, 1);
+            if let Some(session) = session.filter(|_| inspect) {
+                if let Some(branch) = self.family_main(&session).map(str::to_owned) {
+                    let link = FamilyLink {
+                        tab,
+                        layout: self.layout_generation,
+                        snapshot: self.snapshot.generation,
+                        session,
+                        branch,
+                        resume: false,
+                    };
+                    if resume {
+                        self.right_label(
+                            frame,
+                            &mut row,
+                            RESUME,
+                            Some(Hit::AgentSession(FamilyLink {
+                                resume: true,
+                                ..link.clone()
+                            })),
+                        );
+                    }
+                    self.right_label(frame, &mut row, INSPECT, Some(Hit::AgentSession(link)));
+                } else {
+                    self.right_label(frame, &mut row, "Unavailable", None);
+                }
+            }
             frame.render_widget(line, row);
-            self.hit(row, Hit::AgentSession { session });
         }
         height - area.height
     }
@@ -2081,7 +2121,7 @@ impl Ui {
                 height: text_area.height / 3,
                 ..text_area
             };
-            let used = self.draw_agent_sidecar(frame, rail);
+            let used = self.draw_agent_sidecar(frame, tab.id, rail);
             chrome::take_rows(&mut text_area, used);
         }
         let hunk_row = match tab.target {
