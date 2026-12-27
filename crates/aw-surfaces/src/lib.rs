@@ -299,24 +299,15 @@ impl SurfaceHost {
             return Err(Error::SourceChanged);
         }
         self.validate_root()?;
-        let mut result = FileInspection::default();
-        let mut budget = 32;
-        for (path, verify) in paths.take(MAX_OBSERVED_PATHS) {
-            if !self.files.public_path(path) {
-                result.incomplete = true;
-                continue;
-            }
-            let version = if changes && verify && budget > 0 && authorize() {
-                budget -= 1;
-                self.files
-                    .read(path)
-                    .ok()
-                    .map(|text| Sha256::digest(text.as_bytes()).into())
-            } else {
-                None
-            };
-            result.paths.insert(path.to_owned(), version);
-        }
+        let inspected = self.files.inspect_paths(
+            paths.map(|(path, edited)| (path, changes && edited)),
+            &authorize,
+        );
+        let mut result = FileInspection {
+            paths: inspected.paths,
+            incomplete: inspected.incomplete,
+            git: None,
+        };
         if changes && authorize() {
             if let Some(status) = self
                 .repo(&mut inner, &self.root_scope)

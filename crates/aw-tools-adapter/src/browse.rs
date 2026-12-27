@@ -1,9 +1,20 @@
 //! Explicit human-initiated, read-only workspace browsing. This is NOT an
 //! advertised model tool or a permission grant. Nothing is added to context.
 use aw_agent_core::{Error, Result};
-use std::{collections::VecDeque, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+};
 
 pub const MAX_OBSERVED_PATHS: usize = 128;
+
+#[derive(Default)]
+pub struct InspectedPaths {
+    /// Visible paths only. A missing version never proves absence or deletion.
+    pub paths: BTreeMap<String, Option<[u8; 32]>>,
+    pub incomplete: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -70,6 +81,33 @@ impl WorkspaceFiles {
         crate::platform_fs(aw_platform::scoped_fs::validate_path(path))?;
         let _guard = crate::platform_fs(self.root.lock())?;
         crate::platform_fs(self.root.read(path))
+    }
+
+    /// Inspect a bounded set of observed paths, reading only those marked
+    /// for verification. Callers fence the complete result at publication.
+    pub fn inspect_paths<'a>(
+        &self,
+        paths: impl Iterator<Item = (&'a str, bool)>,
+        authorize: impl Fn() -> bool,
+    ) -> InspectedPaths {
+        let mut result = InspectedPaths::default();
+        let mut budget = 32;
+        for (path, verify) in paths.take(MAX_OBSERVED_PATHS) {
+            if !self.public_path(path) {
+                result.incomplete = true;
+                continue;
+            }
+            let version = if verify && budget > 0 && authorize() {
+                budget -= 1;
+                self.read(path)
+                    .ok()
+                    .map(|text| Sha256::digest(text.as_bytes()).into())
+            } else {
+                None
+            };
+            result.paths.insert(path.to_owned(), version);
+        }
+        result
     }
 
     pub fn list(&self, path: &str) -> Result<Listing> {
@@ -190,6 +228,18 @@ mod tests {
             browser.read(".aw-stage-42-0123456789abcdef.tmp").unwrap(),
             "secret"
         );
+        let observed = [
+            ("ordinary.txt", false),
+            (".aw-stage-42-0123456789abcdef.tmp", true),
+        ];
+        let checked = browser.inspect_paths(observed.into_iter(), || true);
+        assert_eq!(checked.paths["ordinary.txt"], None);
+        assert_eq!(
+            checked.paths[observed[1].0],
+            Some(Sha256::digest(b"secret").into())
+        );
+        let denied = browser.inspect_paths(observed.into_iter(), || false);
+        assert!(denied.paths.values().all(Option::is_none));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

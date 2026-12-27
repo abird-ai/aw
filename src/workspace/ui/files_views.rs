@@ -611,6 +611,14 @@ impl Ui {
     }
 
     pub(super) fn refresh_files_navigator(&mut self, browser: &Browser, pane: Id, path: String) {
+        #[cfg(target_os = "linux")]
+        if self
+            .nav
+            .get(&(pane, Navigator::Files))
+            .is_some_and(|n| n.touched.checking_edits())
+        {
+            return self.check_edits(pane);
+        }
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if let Some(scope) = self.layout.files_scope_for(pane) {
             if let Err(error) = self.file_scopes.retry_remote(scope) {

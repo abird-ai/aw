@@ -1,18 +1,40 @@
-//! Touched is a transient filter over one launch reader, not a filesystem scan.
+//! Transient filters over one launch reader. Only an explicit Changed
+//! check reads files; never scan a tree or infer edits from Git.
 use super::*;
-use aw::file_activity::{Activity, Touch};
+use aw::file_activity::{Activity, Change, Touch};
+use aw_tools_adapter::browse::InspectedPaths;
+
+#[derive(Default)]
+struct Position {
+    selected: usize,
+    filter: String,
+}
 
 #[derive(Default)]
 pub(super) struct Cursor {
     pub active: bool,
-    selected: usize,
-    filter: String,
+    latest: Position,
+    changed: Position,
+    check: Option<Check>,
+}
+
+#[derive(Default)]
+struct Check {
+    pending: Option<Arc<()>>,
+    inspected: Option<InspectedPaths>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct Reply {
+    pane: Id,
+    request: std::sync::Weak<()>,
+    inspected: Option<InspectedPaths>,
 }
 
 impl NavState {
     pub(super) fn selection(&mut self) -> &mut usize {
         if self.touched.active {
-            &mut self.touched.selected
+            &mut self.touched.position_mut().selected
         } else {
             &mut self.selected
         }
@@ -20,7 +42,7 @@ impl NavState {
 
     pub(super) fn query(&self) -> &str {
         if self.touched.active {
-            &self.touched.filter
+            &self.touched.position().filter
         } else {
             &self.filter
         }
@@ -28,7 +50,7 @@ impl NavState {
 
     pub(super) fn set_query(&mut self, query: String) {
         if self.touched.active {
-            self.touched.filter = query;
+            self.touched.position_mut().filter = query;
         } else {
             self.filter = query;
         }
@@ -54,21 +76,77 @@ fn label(path: &str) -> &str {
     }
 }
 
+struct Row<'a> {
+    path: &'a str,
+    touch: &'a Touch,
+    change: Option<Change>,
+}
+
 impl Cursor {
+    pub(super) fn checking_edits(&self) -> bool {
+        self.check.is_some()
+    }
+
+    fn position(&self) -> &Position {
+        if self.checking_edits() {
+            &self.changed
+        } else {
+            &self.latest
+        }
+    }
+
+    fn position_mut(&mut self) -> &mut Position {
+        if self.checking_edits() {
+            &mut self.changed
+        } else {
+            &mut self.latest
+        }
+    }
+
     fn reconcile(&mut self, before: Option<&Activity>, after: Option<&Activity>) {
-        let selected = before.and_then(|a| self.rows(a).nth(self.selected));
-        self.selected = selected
-            .and_then(|(path, _)| self.rows(after?).position(|(p, _)| p == path))
+        // Drop both checked versions and any in-flight request on publication.
+        if let Some(check) = &mut self.check {
+            *check = Check::default();
+            self.changed.selected = 0;
+        }
+        let selected = before.and_then(|a| self.latest.rows(a, None).nth(self.latest.selected));
+        self.latest.selected = selected
+            .and_then(|row| {
+                self.latest
+                    .rows(after?, None)
+                    .position(|r| r.path == row.path)
+            })
             .unwrap_or_default();
     }
 
-    fn rows<'a>(&self, activity: &'a Activity) -> impl Iterator<Item = (&'a str, &'a Touch)> {
+    fn rows<'a>(&'a self, activity: &'a Activity) -> impl Iterator<Item = Row<'a>> {
+        self.position().rows(activity, self.check.as_ref())
+    }
+}
+
+impl Position {
+    fn rows<'a>(
+        &self,
+        activity: &'a Activity,
+        check: Option<&'a Check>,
+    ) -> impl Iterator<Item = Row<'a>> {
         let query = self.filter.trim().to_lowercase();
         activity.paths().filter_map(move |(path, timeline)| {
             if !query.is_empty() && !label(path).to_lowercase().contains(&query) {
                 return None;
             }
-            Some((path, &timeline.events.back()?.touch))
+            let (touch, change) = if let Some(check) = check {
+                let current = check.inspected.as_ref()?.paths.get(path)?;
+                let edit = activity.edit(path)?;
+                (&edit.touch, Some(edit.compare(*current)?))
+            } else {
+                (&timeline.events.back()?.touch, None)
+            };
+            Some(Row {
+                path,
+                touch,
+                change,
+            })
         })
     }
 }
@@ -111,29 +189,124 @@ impl Ui {
         }
     }
 
+    fn launch_files_pane(&self, pane: Id) -> bool {
+        cfg!(target_os = "linux")
+            && self.layout.files_scope_for(pane) == Some(&ScopeId::launch())
+            && matches!(
+                self.layout.panes.get(&pane),
+                Some(Pane::Navigator {
+                    kind: Navigator::Files
+                })
+            )
+    }
+
     pub(super) fn toggle_touched(&mut self, pane: Id) {
-        if !cfg!(target_os = "linux")
-            || self.layout.files_scope_for(pane) != Some(&ScopeId::launch())
-        {
-            return;
-        }
-        if !matches!(
-            self.layout.panes.get(&pane),
-            Some(Pane::Navigator {
-                kind: Navigator::Files
-            })
-        ) {
+        if !self.launch_files_pane(pane) {
             return;
         }
         self.apply(Action::Focus(pane));
         self.input = false;
-        let active = self
+        let cursor = &self
             .nav
             .entry((pane, Navigator::Files))
             .or_default()
+            .touched;
+        let show = !cursor.active || cursor.checking_edits();
+        self.set_touched(pane, show);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_edits(&mut self, pane: Id) {
+        if !self.launch_files_pane(pane) {
+            return;
+        }
+        let Some(access) = self.file_scopes.access(&ScopeId::launch()) else {
+            return;
+        };
+        let Some(history) = self
+            .snapshot
+            .file_activity
+            .as_ref()
+            .filter(|h| h.visible(&self.snapshot, &access).is_some())
+            .map(Arc::downgrade)
+        else {
+            self.notice = "File history unavailable".into();
+            return;
+        };
+        if self
+            .nav
+            .get(&(pane, Navigator::Files))
+            .and_then(|n| n.touched.check.as_ref())
+            .is_some_and(|c| c.pending.is_some())
+        {
+            return;
+        }
+        self.apply(Action::Focus(pane));
+        self.input = false;
+        self.set_touched(pane, true);
+        // Only this view owns the token. A new observation, pane removal
+        // or filter switch retires the pending check and any late reply.
+        let pending = Arc::new(());
+        let request = Arc::downgrade(&pending);
+        let out = self.background_tx.clone();
+        let reply = move |request, inspected| {
+            let _ = out.blocking_send(UiBackgroundResult::CheckedEdits(Reply {
+                pane,
+                request,
+                inspected,
+            }));
+        };
+        let failed = reply.clone();
+        let retry = request.clone();
+        let check = &mut self
+            .nav
+            .get_mut(&(pane, Navigator::Files))
+            .unwrap()
             .touched
-            .active;
-        self.set_touched(pane, !active);
+            .check;
+        match self.background.try_submit_with_panic(
+            "check edits",
+            move || {
+                let inspected = history
+                    .upgrade()
+                    .and_then(|h| h.inspect_edits(&access, || request.strong_count() != 0));
+                reply(request, inspected);
+            },
+            move || failed(retry, None),
+        ) {
+            Ok(()) => {
+                *check = Some(Check {
+                    pending: Some(pending),
+                    inspected: None,
+                })
+            }
+            Err(error) => {
+                *check = Some(Check::default());
+                self.notice = error.to_string();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn apply_checked_edits(&mut self, reply: Reply) {
+        if !self.launch_files_pane(reply.pane) || self.launch_activity().is_none() {
+            return;
+        }
+        let Some(check) = self
+            .nav
+            .get_mut(&(reply.pane, Navigator::Files))
+            .and_then(|n| n.touched.check.as_mut())
+        else {
+            return;
+        };
+        if check
+            .pending
+            .as_ref()
+            .is_some_and(|pending| reply.request.ptr_eq(&Arc::downgrade(pending)))
+        {
+            check.pending = None;
+            check.inspected = reply.inspected;
+        }
     }
 
     pub(super) fn set_touched(&mut self, pane: Id, active: bool) {
@@ -143,12 +316,18 @@ impl Ui {
         {
             self.search = None;
         }
-        self.nav
+        let cursor = &mut self
+            .nav
             .entry((pane, Navigator::Files))
             .or_default()
-            .touched
-            .active = active;
+            .touched;
+        cursor.active = active;
+        cursor.check = None;
         self.hit_regions.retain(|region| {
+            #[cfg(target_os = "linux")]
+            if matches!(region.hit, Hit::Control(Control::Changed(id, _)) if id == pane) {
+                return false;
+            }
             !matches!(region.hit,
             Hit::NavigatorRow { pane: id, kind: Navigator::Files, .. }
             | Hit::NavigatorDisplay { pane: id, kind: Navigator::Files, .. }
@@ -161,9 +340,9 @@ impl Ui {
             return;
         }
         let cursor = &self.nav[&(pane, Navigator::Files)].touched;
-        let Some((path, touch)) = self
+        let Some(Row { path, touch, .. }) = self
             .launch_activity()
-            .and_then(|a| cursor.rows(a).nth(cursor.selected))
+            .and_then(|a| cursor.rows(a).nth(cursor.position().selected))
         else {
             return;
         };
@@ -181,15 +360,35 @@ impl Ui {
         }
     }
 
+    pub(super) fn file_filters(&mut self, frame: &mut Frame<'_>, pane: Id, area: Rect) {
+        let cursor = &self.nav[&(pane, Navigator::Files)].touched;
+        let changed = cursor.checking_edits();
+        let label = if cursor.active && !changed {
+            "f All files"
+        } else {
+            "f Touched"
+        };
+        self.link(frame, area, label, Control::Touched(pane));
+        #[cfg(target_os = "linux")]
+        if self.launch_activity().is_some() {
+            let offset = area.width.min(label.len() as u16 + 2);
+            self.link(
+                frame,
+                Rect {
+                    x: area.x + offset,
+                    width: area.width - offset,
+                    ..area
+                },
+                if changed { "c Recheck" } else { "c Changed" },
+                Control::Changed(pane, self.snapshot.generation),
+            );
+        }
+    }
+
     pub(super) fn draw_touched(&mut self, frame: &mut Frame<'_>, pane: Id, mut area: Rect) {
         let palette = crate::tui::theme::palette_for(&self.ui_config);
         let muted = Style::default().fg(palette.muted);
-        self.link(
-            frame,
-            chrome::take_rows(&mut area, 1),
-            "Touched · f All files",
-            Control::Touched(pane),
-        );
+        self.file_filters(frame, pane, chrome::take_rows(&mut area, 1));
         let cursor = &self.nav[&(pane, Navigator::Files)].touched;
         let Some(activity) = self
             .launch_activity()
@@ -198,48 +397,76 @@ impl Ui {
             frame.render_widget(Paragraph::new("History unavailable").style(muted), area);
             return;
         };
-        let incomplete = activity.incomplete || activity.paths().any(|(_, t)| t.omitted);
-        let note = if incomplete {
-            "Partial · some omitted"
-        } else {
-            "Local prompts · no shell"
+        let mut incomplete = activity.incomplete || activity.paths().any(|(_, t)| t.omitted);
+        if let Some(check) = &cursor.check {
+            let Some(inspected) = &check.inspected else {
+                let status = if check.pending.is_some() {
+                    "Checking edits…"
+                } else {
+                    "Unavailable · c retry"
+                };
+                frame.render_widget(Paragraph::new(status).style(muted), area);
+                return;
+            };
+            incomplete |= inspected.incomplete;
+        }
+        let note = match (cursor.checking_edits(), incomplete) {
+            (true, true) => "At check · partial",
+            (true, false) => "Edits at last check",
+            (false, true) => "Partial · some omitted",
+            (false, false) => "Local prompts · no shell",
         };
         frame.render_widget(
             Paragraph::new(note).style(muted),
             chrome::take_rows(&mut area, 1),
         );
-        if !cursor.filter.is_empty() {
+        let position = cursor.position();
+        if !position.filter.is_empty() {
             frame.render_widget(
-                Paragraph::new(format!("filter: {}", aw_editor::display(&cursor.filter)))
+                Paragraph::new(format!("filter: {}", aw_editor::display(&position.filter)))
                     .style(muted),
                 chrome::take_rows(&mut area, 1),
             );
         }
         let rows: Vec<_> = cursor.rows(activity).collect();
         if rows.is_empty() {
-            let msg = if !cursor.filter.is_empty() {
+            let msg = if !position.filter.is_empty() {
                 "No matches"
+            } else if incomplete {
+                "No visible results"
+            } else if cursor.checking_edits() {
+                "No outstanding edits"
             } else {
                 "No observed paths"
             };
             frame.render_widget(Paragraph::new(msg).style(muted), area);
             return;
         }
-        let selected = cursor.selected.min(rows.len() - 1);
+        let selected = position.selected.min(rows.len() - 1);
         let count = rows.len();
         let mut list = ListState::default().with_selected(Some(selected));
         let height = if area.height >= 4 { 2 } else { 1 };
         area.height -= area.height % height;
-        let items = rows.into_iter().map(|(path, touch)| {
-            let path = aw_editor::display(label(path));
-            let title = truncate_cells(&format!("{}  {path}", touch.operation), area.width.into());
+        let items = rows.into_iter().map(|row| {
+            let path = aw_editor::display(label(row.path));
+            let kind = match row.change {
+                Some(Change::Changed) => "Changed",
+                Some(Change::Other) => "Other",
+                Some(Change::Unverified) => "Edited ?",
+                None => row.touch.operation,
+            };
+            let title = truncate_cells(&format!("{kind}  {path}"), area.width.into());
             let mut lines = vec![Line::raw(title)];
             if height == 2 {
-                let meta = format!(
-                    "  {} · {}",
-                    age_seconds(touch.at),
-                    aw_editor::display(&self.snapshot.actor)
-                );
+                let meta = match row.change {
+                    Some(Change::Other) => "Mixed or different".into(),
+                    Some(Change::Unverified) => "Diff unavailable".into(),
+                    _ => format!(
+                        "  {} · {}",
+                        age_seconds(row.touch.at),
+                        aw_editor::display(&self.snapshot.actor)
+                    ),
+                };
                 lines.push(Line::styled(
                     truncate_cells(&meta, area.width.into()),
                     muted,
@@ -258,6 +485,7 @@ impl Ui {
             .get_mut(&(pane, Navigator::Files))
             .unwrap()
             .touched
+            .position_mut()
             .selected = selected;
         for row in first..count {
             if area.is_empty() {
@@ -277,6 +505,65 @@ impl Ui {
 
 #[cfg(test)]
 #[test]
+fn changed_uses_the_edit_not_the_latest_touch_and_retires_old_checks() {
+    use aw_tools::filesystem::{direct::FileFact, schema::Tool};
+    let mut activity = Activity::default();
+    let mut inspected = InspectedPaths::default();
+    for (path, before, current) in [
+        ("changed", Some(1), Some(2)),
+        ("restored", Some(1), Some(1)),
+        ("other", Some(1), Some(3)),
+        ("unknown", None, Some(2)),
+        ("unreadable", Some(1), None),
+    ] {
+        activity.record(
+            1,
+            "publish".into(),
+            None,
+            FileFact::Published {
+                path: path.into(),
+                tool: Tool::Write,
+                before: before.map(|v| [v; 32]),
+                after: [2; 32],
+            },
+        );
+        activity.record(2, "later".into(), None, FileFact::Read(path.into()));
+        inspected
+            .paths
+            .insert(path.into(), current.map(|v| [v; 32]));
+    }
+    let mut cursor = Cursor {
+        active: true,
+        check: Some(Check {
+            pending: None,
+            inspected: Some(inspected),
+        }),
+        ..Default::default()
+    };
+    let rows: Vec<_> = cursor
+        .rows(&activity)
+        .map(|r| {
+            assert_eq!(r.touch.call, "publish");
+            (r.path, r.change.unwrap())
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("changed", Change::Changed),
+            ("other", Change::Other),
+            ("unknown", Change::Unverified),
+            ("unreadable", Change::Unverified),
+        ]
+    );
+    cursor.reconcile(Some(&activity), None);
+    assert!(cursor.rows(&activity).next().is_none());
+    cursor.check = None;
+    assert_eq!(cursor.rows(&activity).count(), 5);
+}
+
+#[cfg(test)]
+#[test]
 fn touched_tracks_the_latest_observation_and_preserves_both_cursors() {
     use aw_tools::filesystem::direct::FileFact;
     let mut activity = Activity::default();
@@ -291,7 +578,7 @@ fn touched_tracks_the_latest_observation_and_preserves_both_cursors() {
     let rows: Vec<_> = state
         .touched
         .rows(&activity)
-        .map(|(p, t)| (label(p), t.operation))
+        .map(|row| (label(row.path), row.touch.operation))
         .collect();
     assert_eq!(rows, [(".", "ls"), ("notes", "read")]);
     *state.selection() = 1;
@@ -299,10 +586,14 @@ fn touched_tracks_the_latest_observation_and_preserves_both_cursors() {
     next.record(2, "extra".into(), None, FileFact::Read("extra".into()));
     next.record(2, "again".into(), None, FileFact::Read("notes".into()));
     state.touched.reconcile(Some(&activity), Some(&next));
-    let (path, latest) = state
+    let Row {
+        path,
+        touch: latest,
+        ..
+    } = state
         .touched
         .rows(&next)
-        .nth(state.touched.selected)
+        .nth(state.touched.position().selected)
         .unwrap();
     assert_eq!((path, latest.call.as_str()), ("notes", "again"));
     state.set_query("NOT".into());

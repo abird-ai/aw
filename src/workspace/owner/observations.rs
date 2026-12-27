@@ -52,6 +52,24 @@ impl History {
     pub(in crate::workspace) fn visible(&self, s: &Snapshot, access: &Access) -> Option<&Activity> {
         (self.binding.matches(access) && self.selection.matches(s)).then_some(&self.activity)
     }
+
+    /// Explicit human check, off the UI thread. Never reopen a root by name
+    /// to read it, or read paths known only from listings or tool arguments.
+    pub(in crate::workspace) fn inspect_edits(
+        &self,
+        access: &Access,
+        active: impl Fn() -> bool,
+    ) -> Option<aw_tools_adapter::browse::InspectedPaths> {
+        let (root, files) = access.local_files()?;
+        let valid = || active() && self.binding.matches(access);
+        let current = || valid() && root_id(root) == Some(self.selection.root_id);
+        if !current() {
+            return None;
+        }
+        let checked =
+            files.inspect_paths(self.activity.edited_paths().map(|path| (path, true)), valid);
+        current().then_some(checked)
+    }
 }
 
 pub(super) struct Capture {

@@ -162,6 +162,9 @@ surfaces before closing this plan.
 - [ ] Add **Working in…** for existing and proposed named Agent sources.
   Distinguish additional execution bindings from human places and context
   attachments. Follow the active owner contract; no common-ancestor grants.
+- [x] Check observed Linux launch edits on request in **Changed**. Keep
+  mixed and unavailable comparisons distinct from proven changes; restored
+  paths remain in Touched. No worktree-wide attribution or stored copies.
 - [ ] Complete Changed / Touched / All files and independent Git inventory.
   Handle overlapping roots, multiple repositories/worktrees, ordinary and
   temporary folders, held pins, authorized external leaves and revocation.
@@ -225,6 +228,24 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Native Changed · 2026-12-27**
+
+- Linux, isolated, `-j 2 --locked --offline`: `cargo test -p aw-tools-adapter
+  -p aw-surfaces --lib` passed 355 + 35. `cargo test -p aw-cli --lib --bin aw
+  -- workspace:: web::` passed 249 + 188, three ignored. Covered other
+  readers, replaced roots, missing versions, blind writes and restoration.
+  Strict Clippy on those packages' libraries and binaries, formatting and
+  Workspace-only check passed (two existing reduced-build warnings).
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`: 21/21
+  after matching file rows instead of a heading split by terminal repaint.
+  A real local edit, external overwrite, deletion and restoration required
+  no additional provider request. The Chrome approval journey below passed
+  with the shared inspection path. No stored content or remote attribution.
+- `test_remote_workspace.py --aw "$AW_BIN" --native --native-expiry`
+  passed on two loopback nodes. A real grant deadline cleared the remote
+  File and Reviews without Local fallback. Local file and original shell
+  PID survived. No remote execution or Workspace lens claim.
 
 **Local journeys · `1b2eb4f4`**
 

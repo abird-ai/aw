@@ -53,7 +53,8 @@ draft recovery without a Session database, empty exit,
 Connections against a loopback catalog, one reviewed first send with a
 pinned file and a synthetic Ollama reply, committed source versus live
 files, Touched → File → Activity → Conversation and back with an unsent
-draft, a saved shell override on explicit terminal launch, and terminal
+draft, Changed after an external edit, deletion and restoration, a saved
+shell override on explicit terminal launch, and terminal
 restoration on a signal in compat mode.
 
 ## Validate the current candidate

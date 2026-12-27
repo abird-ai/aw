@@ -353,6 +353,38 @@ class NativeTerminal(unittest.TestCase):
             self.finished(0)
             self.assertEqual(len(requests), 2)
 
+    def test_changed_rechecks_only_observed_edits_without_resending(self):
+        requests = []
+        url = self.serve_ollama(requests, dict(name="edit", arguments=dict(
+            path="note.txt", edits=[["initial", "revised"]])))
+        project = tempfile.TemporaryDirectory()
+        self.addCleanup(project.cleanup)
+        folder = Path(project.name)
+        note = folder / "note.txt"
+        note.write_text("initial")
+        self.launch("--ui-mode", "workspace", "--tools-mode", "rw",
+                    "--tools-allow", "edit", cwd=folder, config=(
+                        'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                        f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                    ))
+        self.expect(b"note.txt")
+        self.expect(b"Nothing", b"s")
+        self.expect(b"Turn 1:", b"revise\r")
+        self.assertEqual(note.read_text(), "revised")
+        self.expect(b"Changed  note.txt", b"\x1bec")
+        note.write_text("concurrent")
+        self.expect(b"Mixed", b"c")
+        note.unlink()
+        self.expect(b"Edited", b"c")
+        note.write_text("initial")
+        self.expect(b"outstanding", b"c")
+        self.expect(b"edit  note.txt", b"f")  # still in Touched after restoration
+        self.expect(b"initial", b"\r")
+        self.expect(LEAVE, b"\x1bOP/quit\r")
+        self.finished(0)
+        self.assertEqual(len(requests), 2)
+        self.assertNotIn("concurrent", json.dumps(requests))
+
     def test_browse_before_setup_and_send_first_draft_with_pinned_file(self):
         requests = []
         url = self.serve_ollama(requests)

@@ -103,7 +103,7 @@ Ctrl+K then R toggles the Code review dashboard. Ctrl+K then A, D or T focuses A
 F1 → Dashboard · Code review also works from a terminal. Drag a divider or use F1 → Resize.
 Command Center: /center · /automations · /machines. Esc returns to the workspace.
 Dashboard: /dashboard shows the latest Agent report. In Activity press p for the full summary and checklist.
-Files: f Touched / All files (Linux launch folder) · / filter · t list/tree. Touched covers local prompts only. In an observed File: a Activity · Esc Back.
+Files: f Touched / All files · c check edits (Linux launch folder) · / filter · t list/tree. Local prompts only. In an observed File: a Activity · Esc Back.
 Sessions: / search · t list/tree · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
@@ -702,6 +702,8 @@ struct ConversationPending {
 }
 
 enum UiBackgroundResult {
+    #[cfg(target_os = "linux")]
+    CheckedEdits(touched::Reply),
     StartHere {
         pane: Id,
         generation: u64,

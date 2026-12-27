@@ -602,6 +602,12 @@ impl Ui {
             }
             Control::StartHere(pane) => self.start_here(pane),
             Control::Touched(pane) => self.toggle_touched(pane),
+            #[cfg(target_os = "linux")]
+            Control::Changed(pane, generation) => {
+                if generation == self.snapshot.generation {
+                    self.check_edits(pane);
+                }
+            }
             Control::Center(page) => self.show_center(page),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Control::MachineLocation => self.show_focused_machine(),
@@ -1724,6 +1730,14 @@ impl Ui {
                 {
                     self.toggle_selected_session(pane);
                 }
+                #[cfg(target_os = "linux")]
+                KeyCode::Char('c')
+                    if kind == Navigator::Files
+                        && key.modifiers.is_empty()
+                        && key.kind == KeyEventKind::Press =>
+                {
+                    self.check_edits(pane);
+                }
                 KeyCode::Char('f')
                     if kind == Navigator::Files
                         && key.modifiers.is_empty()
@@ -1738,7 +1752,7 @@ impl Ui {
                             .get(&(pane, kind))
                             .is_some_and(|n| n.touched.active) =>
                 {
-                    self.toggle_touched(pane);
+                    self.set_touched(pane, false);
                 }
                 KeyCode::Char('t') => {
                     let display = self

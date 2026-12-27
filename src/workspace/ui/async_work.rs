@@ -696,6 +696,8 @@ impl Ui {
     }
     pub(super) fn apply_background_result(&mut self, result: UiBackgroundResult) {
         match result {
+            #[cfg(target_os = "linux")]
+            UiBackgroundResult::CheckedEdits(reply) => self.apply_checked_edits(reply),
             UiBackgroundResult::StartHere {
                 pane,
                 generation,

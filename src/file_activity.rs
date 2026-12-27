@@ -31,14 +31,30 @@ pub struct Edit {
     pub changed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Change {
+    Changed,
+    Other,
+    Unverified,
+}
+
 impl Edit {
-    pub fn status(&self, current: Option<Version>) -> Option<&'static str> {
+    /// None means the checked bytes match the first observed preimage.
+    pub fn compare(&self, current: Option<Version>) -> Option<Change> {
         match current {
             Some(version) if Some(version) == self.before => None,
-            Some(version) if self.mixed || version != self.after => Some("other"),
-            Some(_) if self.before.is_some() => Some("changed"),
-            _ => Some("unverified"),
+            Some(version) if self.mixed || version != self.after => Some(Change::Other),
+            Some(_) if self.before.is_some() => Some(Change::Changed),
+            _ => Some(Change::Unverified),
         }
+    }
+
+    pub fn status(&self, current: Option<Version>) -> Option<&'static str> {
+        self.compare(current).map(|change| match change {
+            Change::Changed => "changed",
+            Change::Other => "other",
+            Change::Unverified => "unverified",
+        })
     }
 }
 
@@ -138,6 +154,14 @@ impl Activity {
             timeline.omitted = true;
         }
         timeline.events.push_back(Observation { touch, versions });
+    }
+
+    pub fn edited_paths(&self) -> impl Iterator<Item = &str> {
+        self.edits.keys().map(String::as_str)
+    }
+
+    pub fn edit(&self, path: &str) -> Option<&Edit> {
+        self.edits.get(path)
     }
 
     pub fn paths(&self) -> impl Iterator<Item = (&str, &Timeline)> {

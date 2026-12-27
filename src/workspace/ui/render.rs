@@ -1541,12 +1541,7 @@ impl Ui {
                 && (self.launch_activity().is_some() || !self.snapshot.turns.is_empty())
                 && rows.height >= 3
             {
-                self.link(
-                    frame,
-                    chrome::take_rows(&mut rows, 1),
-                    "f Touched",
-                    Control::Touched(id),
-                );
+                self.file_filters(frame, id, chrome::take_rows(&mut rows, 1));
             }
             let (display, directory, filter) = {
                 let state = self.nav.entry((id, Navigator::Files)).or_default();

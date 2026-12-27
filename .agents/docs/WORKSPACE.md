@@ -53,6 +53,14 @@
   the disk. **Enter** previews a file or lists the selected directory
   in All files. Listing a directory doesn't count as reading its children.
   Touched shows the latest operation, age and Actor per path, not a diff.
+- In that same Files pane, **c** opens or rechecks **Changed**. The
+  background reader checks up to 32 observed edits against the file bytes
+  at inspection time, not against Git or a cached preview. **Changed**
+  matches a continuous edit chain and differs from its first preimage.
+  **Other** means mixed or different bytes. **Edited ?** means the
+  difference is unavailable, not that a file was created or deleted.
+  Restored files stay in Touched. **f** returns there; **t** returns to
+  All files. Use **Refresh** in a File tab to reload its preview.
 - With an observed file focused, press **a** or click **Activity** to see
   just its calls. Select a tool with **↑** or **↓** and press **Enter** to
   see it in Conversation. **Esc** returns to Activity, then to the same

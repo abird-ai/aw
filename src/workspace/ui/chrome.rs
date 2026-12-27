@@ -38,6 +38,8 @@ pub(super) enum Control {
     Connect,
     StartHere(Id),
     Touched(Id),
+    #[cfg(target_os = "linux")]
+    Changed(Id, u64),
     GitBrowse(Id, git_views::Browse),
     Dashboard(Id),
     Review(Id),
