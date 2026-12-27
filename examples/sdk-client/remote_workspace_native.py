@@ -163,7 +163,7 @@ class NativeWorkspace:
         self.focus(remote_group)
         return remote_group, local_group, remote_scope, terminal, pid
 
-    def open_remote_agent(self, exact, center=False):
+    def open_remote_agent(self, exact, *, center=False, member=False):
         if center:
             os.write(self.master, b"\x0bc")
             self.contains("Command Center")
@@ -179,8 +179,10 @@ class NativeWorkspace:
             self.contains("Filter: fixture remote")
         else:
             self.action(">remote agents")
-            self.contains("authorized remote Agents")
-        self.contains("Fixture remote Agent")
+            self.contains(f"{2 if member else 1} authorized remote Agents")
+            if member:
+                self.type(" fixture member")
+        self.contains("Fixture member Agent" if member else "Fixture remote Agent")
         if center:
             for size in [(105, 32), (80, 24)]:
                 self.redraw(*size)
@@ -189,7 +191,9 @@ class NativeWorkspace:
                 assert "Resume" not in self.plain() and "New session" not in self.plain()
         os.write(self.master, b"\r")
         self.drain(.3)
-        self.contains("Committed remote answer.")
+        if member:
+            self.contains("Member-only prompt.")
+        self.contains("fixture reply" if member else "Committed remote answer.")
         layout = self.save()
         group = layout["focused"]
         tab_id = layout["panes"][str(group)]["active"]
@@ -268,13 +272,16 @@ class NativeWorkspace:
         self.action("!Agent")
         self.contains("draft-LEFT-CHECKRIGHT")
 
-    def agent_replacement(self, identities, exact):
+    def agent_replacement(self, identities, exact, member_pin=None):
         group, old, _, _, _ = identities
-        self.select_pin(group, old)
+        # One refusal retires all pins on this source. Fresh discovery must
+        # find only the original author, even when Session membership remains.
+        self.select_pin(*(member_pin or (group, old)))
         self.action(">refresh")
         self.contains("source changed")
         self.redraw()
-        assert "Committed remote answer." not in self.plain()
+        for text in ("Member-only prompt.", "fixture reply", "Committed remote answer."):
+            assert text not in self.plain()
         fresh_group, fresh = self.open_remote_agent(exact)
         assert fresh["id"] != old["id"]
         assert fresh["target"]["remote"]["source_id"] != old["target"]["remote"]["source_id"]

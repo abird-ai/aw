@@ -7,6 +7,16 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `fbd0fe10` — Cold open and first message
+
+- [x] Confirm the unsent draft and pin survive cancelled setup and a
+  loopback profile save. Check both saved roots after the first Turn.
+
+### `26b3390e` — Mixed Batch edit
+
+- [x] Check Changed, Touched and the original Job node through restoration
+  without converting the parent failure into a success.
+
 ### `17ef436e` — Native Changed
 
 - [x] Check observed Linux launch edits on request in **Changed**. Keep
@@ -245,7 +255,7 @@ surfaces before closing this plan.
   A real local edit, external overwrite, deletion and restoration required
   no additional provider request. The Chrome approval journey below passed
   with the shared inspection path. No stored content or remote attribution.
-- Switched the PTY from a direct edit to a mixed Batch. All 21 passed
+- `26b3390e` switched the PTY to a mixed Batch. All 21 passed
   again on the same binary. The failed edit stayed out of Touched.
   Restoring the successful edit removed it from Changed, not Activity:
   node 2 still linked to the failed Batch. Two fixture requests total.
@@ -461,7 +471,7 @@ synthetic HOME/XDG, isolated Git and loopback fixtures):
 revision, not the unchecked journeys or owner acceptance. Reuse the
 existing fixtures and record commands, results and revision here.
 
-- [x] **Cold open → first message · Linux, product `17ef436e`.** Isolated
+- [x] **Cold open → first message · Linux, `fbd0fe10`.** Isolated
   plain folder and dirty subdirectory, preview, Git comparisons and
   worktrees. Browser Git required an explicit checkout root. No inference
   or terminal request on browse, no checkout edits. After exit, no native
@@ -484,11 +494,23 @@ existing fixtures and record commands, results and revision here.
   originating turn and changed file; return, steer or interrupt the intended
   turn. Verify no stdin/Agent confusion, accidental ACK or parent retarget.
   Include alarm without wake, delivered wake, held input and unknown result.
-- [ ] **Across hosts.** Extend the existing two-AwNode
-  `examples/sdk-client/test_remote_workspace.py` native and Chrome journeys.
-  Exercise authorized listing and same-path pins, exact refresh, stale reply,
-  denial and expiry while local draft, file and PTY survive. Check filter vs
-  lens vs destination. A read test is not remote control qualification.
+- [x] **Distinct member · two Linux loopback nodes.** Built the Store
+  helper with `cargo test --locked --offline -p aw-store --test store
+  --no-run`. `python3 -B examples/sdk-client/test_remote_workspace.py --aw
+  "$AW_BIN" --agents --agent-chrome "$CHROME" --agent-native --member-store
+  "$STORE_TEST"` passed. Both renderers lost the withdrawn View after
+  source replacement. Fresh discovery showed only the original author;
+  Session membership, head and device grant survived. Device revoke then
+  denied that author. [Scope](../workspace-views/REMOTE-DEVICE-TRUST.md#21-distinct-member-withdrawal).
+- [x] **Across hosts · protected reads on two loopback nodes.** Same
+  command with `--agent-expiry` instead of `--member-store "$STORE_TEST"`.
+  Both dormant snapshots went stale, refreshed on the exact branch and
+  cleared at grant expiry. A held successful Chrome reply did not revive
+  the pin. The Session machine filter did not retarget Files, the draft or
+  shell. Chrome re-read the exact Local pin after denial; native retained
+  that pin, two fork drafts and its shell PID. See the same-path Files/Git
+  checks at `1b2eb4f4` and `17ef436e` above for independent view selection.
+  No physical cross-host, general **On** lens or remote control claim.
 - [ ] **Cross-host Workspace.** With multiple actual admitted endpoints, test
   one Agent using a remote tool vs a linked remote child, different roots,
   unbound/changed membership,

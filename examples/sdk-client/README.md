@@ -842,16 +842,22 @@ The optional shipping renderers are also qualified:
 PYTHONDONTWRITEBYTECODE=1 python3 examples/sdk-client/test_remote_workspace.py --aw "$target_dir/debug/aw" --agents --agent-chrome "$(command -v google-chrome)" --agent-native
 ```
 
-Use the existing private Chrome/Xvfb font configuration on L5. Native
-and browser pin the exact authorized remote Agent, refuse the replaced
-source, open a fresh explicit source, and scrub denied reads after
-revoke while preserving Local draft/caret and live shell custody.
-See [§19](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10).
-For a distinct member, add `--member-store PATH` to the `--agents
---agent-chrome PATH` command. Use the `store` executable printed by
-`cargo test --locked --offline -p aw-store --test store --no-run`.
-The fixture uses the public Rust Store API between exclusive owners to
-seed a second author's journal and grant/withdraw only that branch's View.
-The paired CLI user keeps Session read membership and the same remote
-grant. Target maintenance rotates the source: test old-pin erasure and
-fresh-scope discovery/denial separately. No live administrative listener.
+Use the private Chrome/Xvfb font configuration on L5. Each renderer
+opens a Local File, starts a Local terminal and inspects a remote Agent
+through the Session machine filter. Replacing the remote source requires
+a new pin. Denial must clear its transcript without moving the Local
+file, draft, caret or shell. See [§19](../../.agents/plans/workspace-views/REMOTE-DEVICE-TRUST.md#19-nativebrowser-pinned-remote-agent-documents--2026-12-10).
+
+Two optional variants of the combined renderer command, run separately:
+
+- `--agent-expiry` uses real 80-second test grants instead of explicit
+  revoke. A dormant snapshot must go stale first. Refresh near the
+  deadline; a successful Chrome reply held past expiry cannot revive it.
+- `--member-store PATH` takes the `store` executable printed by
+  `cargo test --locked --offline -p aw-store --test store --no-run`.
+  Chrome is required. With `--agent-native`, repeat the grant and withdrawal
+  on a separate native reader. The SDK helper uses the public Store API
+  between exclusive owners to seed a second author's journal and change
+  only that branch's View. Session read membership and the device grant
+  remain intact. Check old-pin erasure separately from fresh discovery
+  after the target source rotates. No live administrative listener.

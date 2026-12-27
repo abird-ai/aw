@@ -463,8 +463,10 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             # Independent Agent-only permission; no Files/Git root disclosure.
             agent_config = root / "a" / "agents.json"
             agent_config.touch(mode=0o600)
+            # Leave a full 15 s freshness window after the PTY workflow,
+            # before the explicit near-deadline refresh.
             agent_config.write_text(json.dumps({**json.loads(config.read_text()), "permissions": ["agents"],
-                                                "view_ttl_secs": 60 if agent_expiry else 240}))
+                                                "view_ttl_secs": 80 if agent_expiry else 240}))
             agent_auth = ("net", "identity-auth-serve", a, domain,
                           "--net-remote-view-max-ttl", "240", "--net-remote-view-grant", "agents", *args)
             # Test the view deadline, not rollover of a 12 s idle peer registration.
@@ -590,6 +592,8 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
             if agent_native:
                 from remote_workspace_native import native_workspace
                 original_sessions = nodes.run("a", "session", "list")
+                if member_store:
+                    member_owner(action="grant", **member)
                 old_grants = {row["grant_id"] for row in nodes.run("b", "identity", "remote-view-grants", workspace)}
                 with nodes.serve("b", *agent_auth) as (_, finish, _):
                     with native_workspace(root / "a", aw, env, agent_config, provider, browse_first=True) as tui:
@@ -601,9 +605,18 @@ def exercise(root, aw, chrome=None, provider=None, native=False, agents=False,
                             with pause_peer(check_native):
                                 tui.agent_unavailable(identities)
                             tui.agent_recovered()
+                            member_pin = None
+                            if member_store:
+                                assert native_grant["user_id"] == member["member"]
+                                member_pin = tui.open_remote_agent(member_exact, member=True)
                             check_native(True)
+                        if member_store:
+                            member_owner(action="withdraw", **member)
+                            assert nodes.run("b", "identity", "remote-view-show", native_grant["grant_id"]) == native_grant
                         with nodes.serve("b", *agent_service) as (_, _, check_replacement):
-                            fresh = tui.agent_replacement(identities, exact)
+                            fresh = tui.agent_replacement(identities, exact, member_pin)
+                            if member_store:
+                                print("Native: withdrawn member pin scrubbed; only original author rediscovered.", flush=True)
                             if agent_expiry:
                                 tui.agent_before_expiry(fresh, native_grant["expires_at"])
                                 tui.wait(lambda: time.time_ns() // 1000 >= native_grant["expires_at"], "real Agent grant expiry", 70)
@@ -769,7 +782,7 @@ def main():
     client.add_argument("--agents", action="store_true", help="also exercise protected remote Agent API using a real handed-off transcript")
     p.add_argument("--agent-chrome", type=Path, help="with --agents, exercise the shipping remote Agent renderer")
     p.add_argument("--agent-native", action="store_true", help="with --agents, exercise native remote Agent documents")
-    p.add_argument("--member-store", type=Path, help="Store integration test binary for the distinct-member Chrome fixture")
+    p.add_argument("--member-store", type=Path, help="Store integration test binary for distinct-member View withdrawal")
     p.add_argument("--native-expiry", action="store_true", help="with --native, exercise a real grant deadline instead of explicit revoke")
     p.add_argument("--agent-expiry", action="store_true", help="with an Agent renderer, qualify known grant expiry instead of revoke")
     fault = p.add_mutually_exclusive_group()

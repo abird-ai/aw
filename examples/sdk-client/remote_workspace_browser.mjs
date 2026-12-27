@@ -231,14 +231,25 @@ async function checkAgentTerminal() {
   await click("#" + CSSescape(agentOldTab));
   assert(await visible(agentPanel, "source changed"));
   assert.equal(await evaluate(s => document.querySelector(s).disabled, agentRefresh), true);
-    assert(!(await evaluate(() => [...document.querySelectorAll(".pinned-agent-panel")].some(e => e.textContent.includes("Committed remote answer.")))));
-    assert(!(await requests()).some(r => r.path === "/api/workspace/action" && r.body?.request?.op === "agent"));
-    await checkTerminal("AWPTYAGENTDENIED");
-    await click(terminalPane + "button", "Stop");
-    await click(terminalPane + "button", "Confirm stop");
-    const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "Agent fixture terminal stop");
-    assert.equal(stopped.body.terminal_id, terminalId);
-    assert.equal(stopped.status, 200);
+  assert(!(await evaluate(() => [...document.querySelectorAll(".pinned-agent-panel")].some(e => e.textContent.includes("Committed remote answer.")))));
+  assert(!(await requests()).some(r => r.path === "/api/workspace/action" && r.body?.request?.op === "agent"));
+  // The Session machine filter and a lost Agent grant cannot retarget
+  // the Local pin, even with the same file name on the serving peer.
+  const localFile = r => r.path === "/api/workspace/action" && r.body?.request?.op === "file" && r.status === 200;
+  const before = await requests();
+  const original = before.find(localFile);
+  assert.equal(original.body.request.path, "remote.txt");
+  await click("#" + CSSescape(fileTab));
+  await click('button[aria-label="Refresh document"]');
+  const refreshed = await until(async () => (await requests()).slice(before.length).find(localFile), "Local pin refresh");
+  assert.deepEqual(refreshed.body, original.body);
+  await waitText("different local source");
+  await checkTerminal("AWPTYAGENTDENIED");
+  await click(terminalPane + "button", "Stop");
+  await click(terminalPane + "button", "Confirm stop");
+  const stopped = await until(async () => (await requests()).find(r => r.body?.op === "terminal_stop" && r.status), "Agent fixture terminal stop");
+  assert.equal(stopped.body.terminal_id, terminalId);
+  assert.equal(stopped.status, 200);
 }
 
 // The original HTTP owner retains the PTY. A File handoff ACK is only a
@@ -896,6 +907,8 @@ const phases = {
   },
   async agent_initial(expected) {
     agentOldScope = expected;
+    await openFile("different local source");
+    fileTab = await pinFile();
     await codeReview();
     assert(!(await requests()).some(r => r.path.startsWith("/api/workspace/target/")));
     await click(terminalPane + "button", "Start terminal");

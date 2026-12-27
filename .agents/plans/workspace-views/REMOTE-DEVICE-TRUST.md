@@ -1169,7 +1169,7 @@ No concurrent target administration or reserved UX access.
   restored the exact branch. Replacing the owner required a new pin; revoking
   the new grant denied it. The original Local Session/Turn, draft/caret and
   shell PID survived; Chrome also checked the original input lease.
-- Same command with `--agent-expiry`: separate real 60 s grants. Both dormant
+- Original `--agent-expiry` run: separate real 60 s grants. Both dormant
   pins aged out before grant expiry and recovered on explicit refresh. At the
   known deadline both clients hid the transcript. Releasing a successful
   response held in Chrome did not restore it or re-enable refresh. One native
@@ -1184,6 +1184,12 @@ No concurrent target administration or reserved UX access.
 - **Scope:** committed Agent branch reads, not remote execution, a running
   transcript or a separate remote member-withdrawal renderer. See the
   [Workspace checklist](TODO.md) for §10.2.2 partition and PTY custody.
+
+The longer native browse-and-filter journey missed the stale snapshot
+before the 60 s deadline on a later run. With 80 s fixture grants, native
+and Chrome both demonstrated stale → explicit refresh → expired. The held
+Chrome reply did not restore access. Production freshness, grant checks
+and transport timeouts are unchanged.
 
 ## 21. Distinct member withdrawal
 
@@ -1201,4 +1207,13 @@ rotation retired both old pins on one refusal, not a second refresh of an
 already disabled tab. Chrome scrubbed the member prompt and answer, then
 explicitly reopened the surviving author. Local Session, draft/selection,
 shell PID and lease survived. Separate device-grant revoke still denied
-the author. No uninterrupted target administration or native member run.
+the author. No uninterrupted target administration.
+
+**Linux follow-up:** adding `--agent-native` to the Chrome member check
+passed on the same two loopback nodes. With a separate native device
+grant, the member opened the second author's exact branch. Withdrawing
+only its View between owners left that grant and Session membership
+intact. Refresh cleared the old pin on source change; fresh discovery
+returned just the original author. Explicit device revocation then
+denied that author. Local draft, File pin and shell PID survived. Chrome
+also refreshed the same Local file request after the remote denial.
