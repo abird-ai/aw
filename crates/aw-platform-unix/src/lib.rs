@@ -26,12 +26,26 @@ mod process_observation;
 mod process_projection;
 #[cfg(target_os = "linux")]
 pub use process_projection::{
-    install_child_read_capability, install_child_request_socket, ReadCapabilityKind,
+    executable_memfd, install_child_read_capability, install_child_request_socket, seal_memfd,
+    ReadCapabilityKind,
 };
+#[cfg(all(target_os = "linux", feature = "bubblewrap"))]
+pub use process_projection::{install_command_observer, observer_binding};
 pub mod pty_poll;
 pub use aw_tools_fs_unix::scoped_fs;
 
 pub const FAMILY: &str = "unix";
+
+/// Restore waitable children after exec from a parent ignoring SIGCHLD.
+/// Executable startup only, before threads, child probes or signal handlers.
+/// Never change process-wide dispositions implicitly on a library spawn.
+pub fn reset_child_signal() -> io::Result<()> {
+    // SAFETY: SIG_DFL is a valid disposition; no Rust callback is installed.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Signal that physically ended a waited process, when the platform reports one.
 ///
@@ -328,7 +342,7 @@ impl DirectScope {
         }
         #[cfg(target_os = "linux")]
         {
-            process_observation::group_has_live_member(self.group)
+            process_observation::has_live_member(Some(self.group))
         }
         #[cfg(target_os = "macos")]
         {

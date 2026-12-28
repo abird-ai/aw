@@ -11,6 +11,30 @@ compile_error!("aw currently supports Unix-family and Windows targets");
 
 use std::path::Path;
 
+/// Distinguish a rejected sweep from an unconfirmed target observation.
+pub enum ScopeTermination {
+    Signalled,
+    NoTarget,
+    Failed,
+    Unconfirmed,
+}
+
+pub fn terminate_observed(scope: &mut DirectScope) -> ScopeTermination {
+    #[cfg(unix)]
+    let result = scope.terminate();
+    #[cfg(windows)]
+    let result = match scope.terminate_observed() {
+        Ok(Ok(live)) => Ok(live),
+        Ok(Err(_)) => return ScopeTermination::Unconfirmed,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(true) => ScopeTermination::Signalled,
+        Ok(false) => ScopeTermination::NoTarget,
+        Err(_) => ScopeTermination::Failed,
+    }
+}
+
 /// Resolve a trusted explicit executable or the first usable system default.
 /// Do not search PATH, the working directory or replace a broken pin.
 pub fn local_program<'a>(configured: Option<&'a Path>, defaults: &[&'a str]) -> Option<&'a Path> {

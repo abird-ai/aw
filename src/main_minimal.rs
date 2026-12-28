@@ -787,6 +787,8 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<u8> {
+    #[cfg(unix)]
+    aw_platform::reset_child_signal().map_err(Error::Io)?;
     let mut args=cli_taxonomy::parse::<Cli>(
         one_shot_prompt_argv(std::env::args_os())
     );

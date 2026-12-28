@@ -1,8 +1,7 @@
-//! Linux anonymous, child-only read capabilities. No filesystem name,
-//! listener, helper Process, or second lifetime owner.
+//! Anonymous Linux child capabilities and sealed executable images.
 use std::{
     fs::File,
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Seek, Write},
     net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -17,28 +16,45 @@ pub enum ReadCapabilityKind {
     OneShotSocket,
 }
 
-fn sealed_file(bytes: &[u8]) -> io::Result<OwnedFd> {
-    // SAFETY: static NUL-terminated name; new owned descriptor on success.
-    // Non-executable file mode, sealed against executable mode changes;
-    // no filesystem pathname.
-    let fd = unsafe {
-        libc::memfd_create(
-            c"aw-process-input".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_NOEXEC_SEAL,
-        )
-    };
+fn memfd(name: &std::ffi::CStr, mode: libc::c_uint) -> io::Result<File> {
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | mode;
+    // SAFETY: name is NUL-terminated. Success returns a fresh owned fd.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: successful memfd_create returned a fresh owned fd.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(bytes)?;
-    file.seek(SeekFrom::Start(0))?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Create an anonymous executable image. Populate and seal before use.
+/// Only kernels predating MFD_EXEC need the legacy flag set; policy errors
+/// propagate. Projected data always requires MFD_NOEXEC_SEAL instead.
+pub fn executable_memfd() -> io::Result<File> {
+    use std::os::unix::fs::PermissionsExt;
+    let name = c"aw-executable";
+    let file = match memfd(name, libc::MFD_EXEC) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => memfd(name, 0)?,
+        other => other?,
+    };
+    file.set_permissions(std::fs::Permissions::from_mode(0o500))?;
+    Ok(file)
+}
+
+/// Rewind and permanently seal the file's contents and length.
+pub fn seal_memfd(file: &mut File) -> io::Result<()> {
+    file.rewind()?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    // SAFETY: valid exclusively owned file. No mappings were created.
+    // SAFETY: fcntl operates on a live descriptor with an integer argument.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+fn sealed_file(mut file: File, bytes: &[u8]) -> io::Result<OwnedFd> {
+    file.write_all(bytes)?;
+    seal_memfd(&mut file)?;
     Ok(file.into())
 }
 
@@ -75,7 +91,9 @@ pub fn install_child_read_capability(
         ));
     }
     let original = match kind {
-        ReadCapabilityKind::SealedFile => sealed_file(bytes)?,
+        ReadCapabilityKind::SealedFile => {
+            sealed_file(memfd(c"aw-process-input", libc::MFD_NOEXEC_SEAL)?, bytes)?
+        }
         ReadCapabilityKind::OneShotSocket => one_shot_socket(bytes)?,
     };
     let fd = install_child_fd(command, original)?;
@@ -119,4 +137,40 @@ fn install_child_fd(command: &mut Command, original: OwnedFd) -> io::Result<i32>
         });
     }
     Ok(fd)
+}
+
+#[cfg(feature = "bubblewrap")]
+const OBSERVER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/observe-shell"));
+
+#[cfg(feature = "bubblewrap")]
+pub fn observer_binding() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    static BINDING: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *BINDING.get_or_init(|| Sha256::digest(OBSERVER).into())
+}
+
+/// Place the sealed witness at the end of a trusted Bubblewrap option prefix.
+/// The command owns both child FDs, with no ambient inheritance.
+#[cfg(feature = "bubblewrap")]
+pub fn install_command_observer(
+    command: &mut Command,
+) -> io::Result<std::os::unix::net::UnixDatagram> {
+    use std::{os::unix::net::UnixDatagram, sync::OnceLock};
+    static IMAGE: OnceLock<OwnedFd> = OnceLock::new();
+    if IMAGE.get().is_none() {
+        let _ = IMAGE.set(sealed_file(executable_memfd()?, OBSERVER)?);
+    }
+    let image = install_child_fd(
+        command,
+        IMAGE.get().expect("observer initialized").try_clone()?,
+    )?;
+    let (host, witness) = UnixDatagram::pair()?;
+    host.set_nonblocking(true)?;
+    let report = install_child_fd(command, witness.into())?;
+    command
+        .args(["--clearenv", "--"])
+        .arg(format!("/proc/self/fd/{image}"))
+        .arg(image.to_string())
+        .arg(report.to_string());
+    Ok(host)
 }

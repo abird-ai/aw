@@ -2564,6 +2564,8 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
 }
 
 fn run() -> Result<u8> {
+    #[cfg(unix)]
+    aw_platform::reset_child_signal().map_err(Error::Io)?;
     #[cfg(target_os = "linux")]
     let cli = cli_taxonomy::parse_checked::<Cli>(std::env::args_os(), bash_sandbox::check_matches);
     #[cfg(not(target_os = "linux"))]

@@ -9,6 +9,7 @@ description = "Target-selected platform facade for aw"
 
 [features]
 default = []
+bubblewrap = ["aw-platform-unix/bubblewrap"]
 local-ipc = ["aw-platform-unix/local-ipc"]
 
 [target.'cfg(unix)'.dependencies]

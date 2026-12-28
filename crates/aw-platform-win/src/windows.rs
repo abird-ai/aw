@@ -421,8 +421,13 @@ impl DirectScope {
     /// failed first termination is retried once immediately; afterward the
     /// scope is inert so no later retry can target a different lifetime.
     pub fn terminate(&mut self) -> io::Result<bool> {
+        self.terminate_observed()?
+    }
+
+    /// Outer failure: termination failed. Inner failure: membership unknown.
+    pub fn terminate_observed(&mut self) -> io::Result<io::Result<bool>> {
         if !self.active {
-            return Ok(false);
+            return Ok(Ok(false));
         }
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -430,7 +435,7 @@ impl DirectScope {
         let observed = self.observe();
         if matches!(observed, Ok(false)) {
             self.active = false;
-            return Ok(false);
+            return Ok(Ok(false));
         }
 
         // Keep cleanup fail-safe even when membership observation is unknown.
@@ -451,7 +456,7 @@ impl DirectScope {
         let terminated = if first.is_err() { terminate() } else { first };
         self.active = false;
         terminated?;
-        observed.map(|_| true)
+        Ok(observed.map(|_| true))
     }
 }
 impl Drop for DirectScope {

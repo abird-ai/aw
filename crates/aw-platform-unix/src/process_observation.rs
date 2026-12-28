@@ -17,7 +17,7 @@ fn mount_id(file: &fs::File) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid procfs mount ID"))
 }
 
-fn state(path: &Path, group: i32) -> io::Result<Option<u8>> {
+fn state(path: &Path, group: Option<i32>) -> io::Result<Option<u8>> {
     let stat = fs::read(path.join("stat"))?;
     // comm is arbitrary bytes and may contain ')'. The last ')' ends it;
     // everything after that is kernel-generated ASCII state/ppid/pgrp/...
@@ -36,14 +36,14 @@ fn state(path: &Path, group: i32) -> io::Result<Option<u8>> {
         .ok()
         .and_then(|value| value.parse::<i32>().ok())
         .ok_or(io::ErrorKind::InvalidData)?;
-    Ok((pgrp == group).then_some(*state))
+    Ok(group.is_none_or(|group| pgrp == group).then_some(*state))
 }
 
 fn vanished(path: &Path) -> bool {
     matches!(path.try_exists(), Ok(false))
 }
 
-fn live(path: &Path, group: i32) -> io::Result<bool> {
+fn live(path: &Path, group: Option<i32>) -> io::Result<bool> {
     match state(path, group)? {
         None => Ok(false),
         Some(b'X' | b'Z') => {
@@ -115,7 +115,7 @@ fn unfiltered_proc_mount(mounts: impl BufRead, visible_id: u64) -> io::Result<bo
     Ok(false)
 }
 
-pub(crate) fn group_has_live_member(group: i32) -> io::Result<bool> {
+pub(crate) fn has_live_member(group: Option<i32>) -> io::Result<bool> {
     let root = fs::File::open("/proc")?;
     let root_path = format!("/proc/self/fd/{}", root.as_raw_fd());
     let proc = Path::new(&root_path);
@@ -131,12 +131,9 @@ pub(crate) fn group_has_live_member(group: i32) -> io::Result<bool> {
         else {
             continue;
         };
-        // The waited leader is terminal but deliberately unreaped by settlement.
-        if pid == group {
-            continue;
-        }
-        // SAFETY: numeric PID query only, no pointers or side effects.
-        if unsafe { libc::getpgid(pid) } != group {
+        // Direct: omit the unreaped leader. Namespace: omit Bubblewrap init
+        // and this observer; the actual command has already been waited.
+        if group.map_or(pid == 1 || pid == std::process::id() as i32, |id| pid == id) {
             continue;
         }
         let path = entry.path();

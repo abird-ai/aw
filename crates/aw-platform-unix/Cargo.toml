@@ -9,6 +9,7 @@ description = "Unix platform primitives for aw"
 
 [features]
 default = []
+bubblewrap = []
 local-ipc = ["dep:tokio"]
 
 [dependencies]
