@@ -228,6 +228,15 @@ Filesystem semantics:
   generations, runtime identity and conservative footprints before admission.
   The outer AW TurnJournal is the durable no-replay fence; internal Graph state
   is intentionally not resurrected after process loss.
+- Shell and Batch constructors accept an optional one-line `desc` (255 Unicode
+  characters) describing the goal and reason. This labels the original Job;
+  it grants nothing and does not change execution identity. Shell nodes in
+  a Batch use the root description. Agent nodes keep their own title.
+- A shell leader exiting 0 with live children fails before dependencies run.
+  Preserve exit, requested stop, proved cause and cleanup separately. Only
+  observed pipe EOF establishes an exact total; a finished writer or the
+  end of retained data alone cannot. Only delivered contiguous bytes count
+  towards a prefix ACK, never a tail preview.
 - Windows trusted PowerShell execution remains owned by AW's existing contained
   Process/Job-Object path; this is process-tree custody, **not** an arbitrary
   filesystem/network sandbox.

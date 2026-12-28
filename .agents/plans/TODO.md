@@ -6,8 +6,8 @@
 - [!] P1 session-workspace-ux — @pvl — native edit and descendant inspection checked; owner review, wider journeys and authority contracts open — [TODO](session-workspace-ux/TODO.md)
 - [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1 local build ready; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)
-- [~] P1 release-readiness — @pvl — 0.16.0 at `30f29221` built for five targets; requalify any changed cut. [Other native checks and distribution](release-readiness/TODO.md) remain separate
-- [!] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — host scope landed; owner-deferred Windows and macOS checks — [TODO](017-shared-runtime-convergence-2026-11-18/TODO.md)
+- [~] P1 release-readiness — @pvl — 0.17.0 needs new qualification; five-target builds cover only 0.16.0. [Other native checks and distribution](release-readiness/TODO.md) remain separate
+- [!] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — 0.17.9 consumer fixes local; publication and owner-deferred Windows/macOS checks open — [TODO](017-shared-runtime-convergence-2026-11-18/TODO.md)
 - [~] P1 dl200-unified-jobs-agent-events-2026-11-20 — @pvl — R6 approved local scope qualified (43/43); reuse existing owners. Strong launcher, production and release gates separate — [TODO](dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
 - [!] P2 restored-state-authority — @pvl — local owner inspection resumed; independent human, clone fencing and external evidence required before activation — [details](restored-state-authority/TODO.md)
 - [~] P2 workspace-views — @pvl — [details](workspace-views/TODO.md)

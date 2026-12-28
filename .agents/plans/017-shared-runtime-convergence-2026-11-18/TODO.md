@@ -4,10 +4,24 @@ Base: `796225e9b50e824606586859d7bcc88722b4919e`
 
 Design: [README.md](README.md), [DESIGN.md](DESIGN.md)
 Audit: [AUDIT.md](AUDIT.md)
-Current dotlink release reference:
+Historical Dotlink release reference:
 `release/0.17 = origin/release/0.17 = v0.17.5 =`
 `3995448d7bf33794ef84c7bb51150d77cc260ada`.
 Historical v0.17.4 baseline remains `fd1cdb6429a341a4e3d27805cae0bec288fc26df`.
+
+## 0.17.9 consumer corrections
+
+- [x] `a8871bec`, `a7e54d34`, `b5560af1`: [shared execution contracts](PORT-API.md)
+      in Process, platform backends, JobManager, tools, MCP and AW adapter.
+      `a8b2957d` shows local execution intent in Activity, not file attribution.
+      Linux: 756 affected tests including real Bubblewrap, three Activity
+      tests and 761 paired Dotlink tests passed (one opt-in skipped). All
+      three failures from the earlier workspace run passed on rerun.
+- [x] `06003295`: fix overlapping grants without implicit mount traversal.
+      48 tests passed; Dotlink stdio listing, grep and read passed on a
+      separate tmpfs with and without a broader grant.
+- [ ] Qualify and publish AW 0.17.0 before Dotlink adopts the reviewed pin.
+      Local paired checks are not native or distribution evidence.
 
 ## Committed
 
