@@ -345,6 +345,62 @@ impl Ui {
         self.open_local_agent_view(session, branch);
     }
 
+    // General search stays local to direct relatives. Explicit & search can
+    // follow visible delegation edges, never a fork or hidden intermediary.
+    pub(super) fn palette_family(&self, descendants: bool) -> BTreeMap<&str, String> {
+        let s = &self.snapshot;
+        let mut family = BTreeMap::new();
+        let Some(current) = s.session.as_deref() else {
+            return family;
+        };
+        let mut visible = BTreeSet::new();
+        for session in &s.sessions {
+            if SessionScope::User.includes(session) {
+                visible.insert(session.id.as_str());
+            } else if session.id == current {
+                return family;
+            }
+        }
+        let status = if s.busy {
+            "current · working"
+        } else {
+            "current · idle"
+        };
+        family.insert(current, status.into());
+        visible.remove(current);
+        let mut children = BTreeMap::<&str, Vec<_>>::new();
+        for edge in &s.subagents {
+            if edge.child_session == current && visible.remove(edge.parent_session.as_str()) {
+                family.insert(edge.parent_session.as_str(), "parent".into());
+            }
+            if descendants || edge.parent_session == current {
+                children.entry(&edge.parent_session).or_default().push(edge);
+            }
+        }
+        let mut pending = vec![current];
+        while let Some(parent) = pending.pop() {
+            for child in children.remove(parent).into_iter().flatten() {
+                let id = child.child_session.as_str();
+                if !visible.remove(id) {
+                    continue;
+                }
+                let role = if parent == current {
+                    "child"
+                } else {
+                    "descendant"
+                };
+                family.insert(
+                    id,
+                    format!("{role} · recorded {} · {}", child.state, child.mode),
+                );
+                if descendants {
+                    pending.push(id);
+                }
+            }
+        }
+        family
+    }
+
     pub(super) fn open_local_agent_view(&mut self, session: String, branch: String) -> bool {
         let Some(store_id) = self.snapshot.store_id.clone() else {
             self.notice =
@@ -1434,7 +1490,7 @@ mod tests {
     #[test]
     fn family_inspection_returns_to_the_busy_writer_without_activation() {
         use crate::workspace::owner::{SavedBranch, SavedSession, SavedSubagent};
-        let (mut ui, _store, _owner, member, a, _) = fixture();
+        let (mut ui, _store, _owner, member, a, b) = fixture();
         ui.snapshot.actor = member.as_str().into();
         let child = resource(&a).unwrap();
         let parent = ui.snapshot.session.clone().unwrap();
@@ -1490,6 +1546,52 @@ mod tests {
         assert!(ui.agent_view_plain(id).join("\n").contains("ALPHA"));
         assert!(!ui.input && ui.back_to_center_draft());
         assert!(ui.input && ui.snapshot.busy && !ui.switching && ui.parked.is_empty());
+        assert_eq!(ui.snapshot.session.as_ref(), Some(&parent));
+        assert_eq!(ui.draft, draft);
+
+        // Explicit family search can reach the grandchild through the child,
+        // but must not turn a disappeared relation into another selection.
+        let leaf = resource(&b).unwrap();
+        let mut saved = ui.snapshot.sessions.last().unwrap().clone();
+        saved.id = leaf.session_id.clone();
+        saved.title = "Leaf review".into();
+        saved.branches[1].id = leaf.branch_id;
+        ui.snapshot.subagents.push(SavedSubagent {
+            parent_session: ui.snapshot.sessions.last().unwrap().id.clone(),
+            child_session: leaf.session_id,
+            depth: 2,
+            ..ui.snapshot.subagents.last().unwrap().clone()
+        });
+        let middle = ui.snapshot.sessions.len() - 1;
+        ui.snapshot.sessions.push(saved);
+        ui.open_palette();
+        ui.palette.as_mut().unwrap().set("&Leaf review").unwrap();
+        let choices = ui.palette_choices();
+        assert_eq!(choices.len(), 1);
+        assert!(choices[0].description.contains("descendant"));
+        assert!(
+            !ui.palette_item_allowed(&choices[0]),
+            "cannot resume while busy"
+        );
+        ui.snapshot.sessions[middle].archived = true;
+        assert!(ui.palette_choices().is_empty());
+        ui.snapshot.sessions[middle].archived = false;
+        let choices = ui.palette_choices();
+        ui.inspect_palette_branch(&choices);
+        assert!(ui.palette.is_some(), "restored row must be reselected");
+        ui.palette.as_mut().unwrap().set("&Leaf review").unwrap();
+        let choices = ui.palette_choices();
+        ui.inspect_palette_branch(&choices);
+        let tab = ui.layout.active(ui.layout.focused).unwrap();
+        assert_eq!(tab.target, b);
+        let id = tab.id;
+        draw(&mut ui);
+        ui.schedule_agent_views();
+        replies(&mut ui, 1);
+        draw(&mut ui);
+        assert!(ui.agent_view_plain(id).join("\n").contains("BETA"));
+        assert!(ui.back_to_center_draft());
+        assert!(ui.snapshot.busy && !ui.switching && ui.parked.is_empty());
         assert_eq!(ui.snapshot.session.as_ref(), Some(&parent));
         assert_eq!(ui.draft, draft);
     }

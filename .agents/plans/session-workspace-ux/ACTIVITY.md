@@ -36,6 +36,13 @@
   with the responsible owner. Don't infer that a parent is waiting from the
   mere existence of an active child, nor that all descendants stopped.
 
+Native **F1 → &** follows the owner's bounded list of visible local
+delegations from the current Session. Search can reveal deeper descendants
+without adding them all to the rail. Keep the direct parent and current
+Agent available. **Ctrl+O** inspects the selected Agent or Session branch
+with the existing reader; **Enter** keeps its explicit focus/resume meaning.
+No saved run state supplies a live wait, a Job or an input destination.
+
 ### One composer, one recipient
 
 | Intent | Experience and admission |

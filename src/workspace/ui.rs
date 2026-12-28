@@ -1,7 +1,7 @@
 use super::{
     agent_view::Anchor,
     background::Executor as BackgroundExecutor,
-    files::{Access, Browser, Content, Request, Scopes},
+    files::{Access, Browser, Content, Preview, Request, Scopes},
     git,
     owner::{Command, Snapshot, Worker},
     palette::{self, Category as PaletteCategory},
@@ -293,8 +293,15 @@ struct PaletteItem {
 }
 
 impl PaletteItem {
-    fn key(&self) -> String {
-        format!("{}:{:?}", self.category.prefix(), self.target)
+    fn key(&self, owner: &Snapshot) -> String {
+        let scope = self.category.prefix();
+        if matches!(self.target, PaletteTarget::Session { .. }) {
+            return format!(
+                "{scope}:{:?}:{:?}:{:?}",
+                owner.store_id, owner.actor, self.target
+            );
+        }
+        format!("{scope}:{:?}", self.target)
     }
 }
 
@@ -843,8 +850,7 @@ pub struct Ui {
     remote_agent_listing: Option<agent_views::Discovery>,
     saved_selections: BTreeMap<Id, TextSelection>,
     nav: BTreeMap<(Id, Navigator), NavState>,
-    files: BTreeMap<FileKey, String>,
-    file_lines: BTreeMap<FileKey, Arc<Vec<String>>>,
+    files: BTreeMap<FileKey, Preview>,
     file_highlights: BTreeMap<FileKey, HighlightCache>,
     diff_highlights: BTreeMap<String, HighlightCache>,
     highlight_generation: u64,
@@ -1003,7 +1009,6 @@ impl Ui {
             saved_selections: BTreeMap::new(),
             nav: BTreeMap::new(),
             files: BTreeMap::new(),
-            file_lines: BTreeMap::new(),
             file_highlights: BTreeMap::new(),
             diff_highlights: BTreeMap::new(),
             highlight_generation: 0,
@@ -1424,10 +1429,12 @@ impl Ui {
             return Vec::new();
         };
         let choices = self.palette_items(state.text());
-        self.palette
-            .as_mut()
-            .expect("open palette")
-            .reconcile(&choices.iter().map(PaletteItem::key).collect::<Vec<_>>());
+        self.palette.as_mut().expect("open palette").reconcile(
+            &choices
+                .iter()
+                .map(|item| item.key(&self.snapshot))
+                .collect::<Vec<_>>(),
+        );
         choices
     }
 
@@ -1681,70 +1688,32 @@ impl Ui {
         }
 
         if include(PaletteCategory::Agents) {
-            // These are actual session relationships from the owner snapshot,
-            // not a parallel runtime registry or an inference-on-browse path.
-            let mut agents = BTreeMap::<String, String>::new();
-            if let Some(current) = &self.snapshot.session {
-                agents.insert(
-                    current.clone(),
-                    if self.snapshot.busy {
-                        "current · working"
-                    } else {
-                        "current · idle"
-                    }
-                    .into(),
-                );
-                for child in &self.snapshot.subagents {
-                    if child.parent_session == *current {
-                        agents.insert(
-                            child.child_session.clone(),
-                            format!("child · {} · {}", child.state, child.mode),
-                        );
-                    } else if child.child_session == *current {
-                        agents.insert(child.parent_session.clone(), "parent".into());
-                    }
-                }
-            }
             let mut agent_items = Vec::new();
-            for (session_id, state) in agents {
-                if self
-                    .snapshot
-                    .sessions
-                    .iter()
-                    .any(|s| s.id == session_id && (s.archived || s.autonomous))
-                {
-                    continue;
-                }
-                let label = self.session_title(&session_id);
-                let description = format!("{state} · {session_id}");
-                let branch = if self.snapshot.session.as_ref() == Some(&session_id) {
-                    self.snapshot.branch_id.clone()
+            let descendants = parsed.category == Some(PaletteCategory::Agents);
+            for (id, state) in self.palette_family(descendants) {
+                let session = self.snapshot.sessions.iter().find(|s| s.id == id);
+                let current = self.snapshot.session.as_deref() == Some(id);
+                let branch = if current {
+                    self.snapshot.branch_id.as_deref()
                 } else {
-                    self.snapshot
-                        .sessions
-                        .iter()
-                        .find(|session| session.id == session_id)
-                        .and_then(|session| {
-                            session
-                                .branches
-                                .iter()
-                                .find(|branch| branch.name == "main")
-                                .or_else(|| session.branches.first())
-                        })
-                        .map(|branch| branch.id.clone())
+                    session
+                        .and_then(|s| session_nav::primary_branch(s, None, ""))
+                        .map(|b| b.id.as_str())
                 };
-                if let (Some(score), Some(branch)) = (
-                    palette_resource_score(PaletteCategory::Agents, &label, &description, query),
-                    branch,
-                ) {
+                let Some(branch) = branch else { continue };
+                let label = session.map_or(id, |s| &s.title);
+                let description = format!("{state} · {id}");
+                if let Some(score) =
+                    palette_resource_score(PaletteCategory::Agents, label, &description, query)
+                {
                     agent_items.push(PaletteItem {
                         category: PaletteCategory::Agents,
-                        label,
+                        label: label.into(),
                         description,
                         shortcut: String::new(),
                         target: PaletteTarget::Session {
-                            session: session_id,
-                            branch,
+                            session: id.into(),
+                            branch: branch.into(),
                         },
                         score,
                     });
@@ -4216,7 +4185,8 @@ mod render_tests {
     #[test]
     fn repaint_reuses_unchanged_file_rows() {
         let mut ui = model();
-        ui.files.insert("a.txt".into(), "source".into());
+        ui.files
+            .insert("a.txt".into(), Preview::new("source".into(), None));
         let target = Target::File {
             scope_id: ScopeId::launch(),
             path: "a.txt".into(),
@@ -4385,9 +4355,8 @@ mod render_tests {
         let lines = (0..8192)
             .map(|index| format!("pub fn bird_{index}() {{}}"))
             .collect::<Vec<_>>();
-        ui.file_lines
-            .insert(path.clone().into(), Arc::new(lines.clone()));
-        ui.files.insert(path.clone().into(), lines.join("\n"));
+        ui.files
+            .insert(path.clone().into(), Preview::new(lines.join("\n"), None));
         let slice = ui.file_view_slice(&path.clone().into(), 7000, 31);
         assert_eq!(slice.len(), 31);
         assert!(line_plain_text(&slice[0]).contains("bird_6998"));
@@ -4448,7 +4417,7 @@ mod render_tests {
         ui.open_palette();
         let before = ui.palette_choices();
         let original_index=before.iter().position(|item|matches!(&item.target,PaletteTarget::Session {session,branch} if session=="chosen-session" && branch=="work")).unwrap();
-        let key = before[original_index].key();
+        let key = before[original_index].key(&ui.snapshot);
         ui.palette.as_mut().unwrap().select(original_index);
         ui.palette_choices();
         ui.palette_file_results.push(Entry {
@@ -4459,7 +4428,7 @@ mod render_tests {
         let after = ui.palette_choices();
         let selected = ui.palette.as_ref().unwrap().selected(after.len()).unwrap();
         assert!(selected > original_index);
-        assert_eq!(after[selected].key(), key);
+        assert_eq!(after[selected].key(&ui.snapshot), key);
         assert_eq!(
             ui.palette
                 .as_mut()
@@ -4493,7 +4462,7 @@ mod render_tests {
             .iter()
             .position(|item| matches!(&item.target, PaletteTarget::Window { .. }))
             .unwrap();
-        let key = before[original_index].key();
+        let key = before[original_index].key(&ui.snapshot);
         ui.palette.as_mut().unwrap().select(original_index);
         ui.palette_choices();
         ui.palette_file_results.push(Entry {
@@ -4504,7 +4473,7 @@ mod render_tests {
         let after = ui.palette_choices();
         let selected = ui.palette.as_ref().unwrap().selected(after.len()).unwrap();
         assert!(selected > original_index);
-        assert_eq!(after[selected].key(), key);
+        assert_eq!(after[selected].key(&ui.snapshot), key);
         assert!(ui.jobs.is_empty());
     }
 
@@ -4785,9 +4754,8 @@ mod render_tests {
         let lines = (0..8192)
             .map(|index| format!("fn bird_{index}() {{}}"))
             .collect::<Vec<_>>();
-        ui.file_lines
-            .insert(path.clone().into(), Arc::new(lines.clone()));
-        ui.files.insert(path.into(), lines.join("\n"));
+        ui.files
+            .insert(path.into(), Preview::new(lines.join("\n"), None));
 
         let started = Instant::now();
         ui.update_find(tab, "bird_7000".into(), false);
@@ -4974,11 +4942,9 @@ mod render_tests {
     fn theme_rehighlight_is_deferred_and_replaces_cache_with_plain_fallback_first() {
         let mut ui = model();
         let path = "src/lib.rs".to_owned();
-        ui.files
-            .insert(path.clone().into(), "pub fn bird() {}".into());
-        ui.file_lines.insert(
+        ui.files.insert(
             path.clone().into(),
-            Arc::new(vec!["pub fn bird() {}".into()]),
+            Preview::new("pub fn bird() {}".into(), None),
         );
         ui.ui_config.theme = aw::config::ThemeMode::Dark;
         ui.schedule_file_highlight(&path.clone().into());
@@ -5067,9 +5033,8 @@ mod render_tests {
         let mut ui = model();
         let path = "src/lib.rs".to_owned();
         let text = "pub fn bird() -> usize { 1 }".to_owned();
-        ui.files.insert(path.clone().into(), text.clone());
-        ui.file_lines
-            .insert(path.clone().into(), Arc::new(vec![text.clone()]));
+        ui.files
+            .insert(path.clone().into(), Preview::new(text.clone(), None));
         let generation = 7;
         ui.file_highlights.insert(
             path.clone().into(),
@@ -5108,7 +5073,10 @@ mod render_tests {
     fn stale_or_wrong_theme_highlight_chunks_cannot_replace_current_cache() {
         let mut ui = model();
         let path = "src/lib.rs".to_owned();
-        ui.files.insert(path.clone().into(), "fn bird() {}".into());
+        ui.files.insert(
+            path.clone().into(),
+            Preview::new("fn bird() {}".into(), None),
+        );
         ui.file_highlights.insert(
             path.clone().into(),
             HighlightCache {
@@ -5147,7 +5115,10 @@ mod render_tests {
     fn replacing_highlight_generation_cancels_previous_worker_token() {
         let mut ui = model();
         let path = "src/lib.rs".to_owned();
-        ui.files.insert(path.clone().into(), "fn bird() {}".into());
+        ui.files.insert(
+            path.clone().into(),
+            Preview::new("fn bird() {}".into(), None),
+        );
         let old_cancel = Arc::new(AtomicBool::new(false));
         ui.file_highlights.insert(
             path.clone().into(),
@@ -5204,8 +5175,8 @@ mod render_tests {
         let mut ui = model();
         let path = "src/overscroll.rs".to_owned();
         let source = (0..20).map(|i| format!("line-{i}")).collect::<Vec<_>>();
-        ui.files.insert(path.clone().into(), source.join("\n"));
-        ui.file_lines.insert(path.clone().into(), Arc::new(source));
+        ui.files
+            .insert(path.clone().into(), Preview::new(source.join("\n"), None));
         let total = ui.file_line_count(&path.clone().into());
         let mut viewport = Viewport::default();
         viewport.configure(total, 8, true);
@@ -6271,11 +6242,7 @@ mod render_tests {
         ui.scroll.insert(tab, scroll);
         ui.files.insert(
             "src/lib.rs".into(),
-            (0..200).map(|row| format!("line {row}\n")).collect(),
-        );
-        ui.file_lines.insert(
-            "src/lib.rs".into(),
-            Arc::new((0..200).map(|row| format!("line {row}")).collect()),
+            Preview::new((0..200).map(|row| format!("line {row}\n")).collect(), None),
         );
         ui.draft.set("unsent draft").unwrap();
         ui.apply(Action::Focus(group));

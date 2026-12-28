@@ -10,12 +10,11 @@ pub(super) fn draw(
     ui: &aw::config::UiConfig,
     empty: &str,
 ) -> Geometry {
-    // Session and Agent rows activate a saved binding, not a read-only Agent view.
     let hint = state
         .selected(rows.len())
         .and_then(|i| match rows[i].category {
             Category::Sessions | Category::Agents => {
-                Some("Focus the current Agent or resume the selected session")
+                Some("Ctrl+O inspect read-only · Enter focus or resume")
             }
             Category::Files => Some("Open the file in Workspace"),
             Category::Windows => Some("Switch to this tab"),

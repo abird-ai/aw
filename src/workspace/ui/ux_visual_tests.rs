@@ -54,17 +54,7 @@ mod ux_v15_native {
         }
         ui.files.insert(
             "src/fixture.rs".into(),
-            "// Invented, read-only visual fixture\nfn main() {\n    println!(\"界 · café\");\n}\n"
-                .into(),
-        );
-        ui.file_lines.insert(
-            "src/fixture.rs".into(),
-            Arc::new(
-                ui.files[&FileKey::from("src/fixture.rs")]
-                    .lines()
-                    .map(str::to_owned)
-                    .collect(),
-            ),
+            Preview::new("// Invented, read-only visual fixture\nfn main() {\n    println!(\"界 · café\");\n}\n".into(), None),
         );
         ui
     }

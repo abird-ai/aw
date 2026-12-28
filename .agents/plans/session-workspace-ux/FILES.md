@@ -234,6 +234,21 @@ selected edit the first slot, then checks the remaining paths in order.
 Don't combine versions from successive checks. A new observation invalidates
 the prior check. No file contents enter the observation history.
 
+Native file Activity compares each successful observed mutation against
+the source preview's own version, not the last Changed check. The Files
+worker reads once and prepares the display and version together. Refresh,
+eviction and reader loss retire them together. A failed or remote preview
+doesn't supply a local version. Show equality to the preimage, postimage,
+both or neither; never manufacture a patch, infer who changed it later
+or call an old preview the current disk state.
+
+For an exact local edit, show independent old/new pairs from the
+matched ToolRecord, not a reconstruction. Require a unique settled
+call, the exact path and distinct known endpoints. For Batch use only
+the observed one-based node, even under a failed parent. Omit details
+beyond eight pairs or 2048 combined UTF-8 bytes per call or node.
+Writes and ambiguous records never supply replacement text.
+
 Start with bounded owner-memory review data and existing durable references.
 Coalesce changed-path refresh, page long histories, fetch contents on demand
 and invalidate derived data on loss of authority. Mark oversized, binary,

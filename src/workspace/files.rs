@@ -79,10 +79,13 @@ impl Grant {
         match &self.reader {
             Reader::Local { files, .. } => Ok(match request {
                 Request::List(path) => Content::Directory(files.list(&path)?),
-                Request::Read(path) => Content::File {
-                    text: files.read(&path)?,
-                    path,
-                },
+                Request::Read(path) => {
+                    let (text, version) = files.read_versioned(&path)?;
+                    Content::File {
+                        path,
+                        preview: Preview::new(text, Some(version)),
+                    }
+                }
                 Request::Search {
                     query,
                     limit,
@@ -382,13 +385,41 @@ pub enum Request {
         cancel: Arc<AtomicBool>,
     },
 }
+/// One cache entry and lifetime for source, presentation and version.
+/// Only a successful local read supplies version evidence.
+#[derive(Debug)]
+pub struct Preview {
+    pub text: Arc<String>,
+    pub lines: Arc<Vec<String>>,
+    pub truncated: bool,
+    pub version: Option<aw::file_activity::Version>,
+}
+
+impl Preview {
+    pub fn new(text: String, version: Option<aw::file_activity::Version>) -> Self {
+        let mut source = text.lines();
+        let lines = source
+            .by_ref()
+            .take(8192)
+            .map(aw_workspace::editor::display)
+            .collect();
+        let truncated = source.next().is_some();
+        Self {
+            text: Arc::new(text),
+            lines: Arc::new(lines),
+            truncated,
+            version,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Content {
     Authorized(Grant),
     Directory(Listing),
     File {
         path: String,
-        text: String,
+        preview: Preview,
     },
     Search {
         query: String,
@@ -577,9 +608,9 @@ mod tests {
 
     fn text(response: Response) -> String {
         match response.result.unwrap() {
-            Content::File { path, text } => {
+            Content::File { path, preview } => {
                 assert_eq!(path, "src/lib.rs");
-                text
+                preview.text.to_string()
             }
             other => panic!("expected file, got {other:?}"),
         }
@@ -761,7 +792,7 @@ mod tests {
             .request(1, &access, Request::Read("src/lib.rs".into()))
             .unwrap();
         match reply(&mut browser).result {
-            Ok(Content::File { text, .. }) => assert_eq!(text, "Alpha 雪"),
+            Ok(Content::File { preview, .. }) => assert_eq!(&*preview.text, "Alpha 雪"),
             Err(_) => (), // Existing platform identity checks may fail closed.
             other => panic!("unexpected root replacement response: {other:?}"),
         }

@@ -1688,8 +1688,8 @@ mod tests {
                     .unwrap()
             });
         ui.response(reply);
-        assert!(ui.files[&key].contains("ALPHA雪"));
-        assert!(!ui.files[&key].contains("BETAλ"));
+        assert!(ui.files[&key].text.contains("ALPHA雪"));
+        assert!(!ui.files[&key].text.contains("BETAλ"));
         assert_eq!(ui.layout.focused, b);
         assert_eq!(ui.file_bindings[&tab].1, Some(container));
         assert!(ui.schedule_find(tab, key.target(), "// ALPHA雪 ".into(), false));

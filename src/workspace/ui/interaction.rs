@@ -234,9 +234,9 @@ impl Ui {
         let file = match &target {
             Target::File { scope_id, path } => {
                 let key = FileKey::new(scope_id.clone(), path.clone());
-                self.file_lines
+                self.files
                     .get(&key)
-                    .map(|lines| (lines.clone(), self.file_key_context(&key)))
+                    .map(|file| (file.lines.clone(), self.file_key_context(&key)))
             }
             _ => None,
         };
@@ -961,7 +961,10 @@ impl Ui {
                         if let Some(state) = self.palette.as_mut() {
                             state.select(next);
                             state.reconcile(
-                                &choices.iter().map(PaletteItem::key).collect::<Vec<_>>(),
+                                &choices
+                                    .iter()
+                                    .map(|item| item.key(&self.snapshot))
+                                    .collect::<Vec<_>>(),
                             );
                         }
                     }
@@ -1960,6 +1963,10 @@ impl Ui {
             .unwrap_or_default();
         let parsed = palette::parse(&typed);
         let choices = self.palette_choices();
+        if is_ctrl_char(&key, 'o') {
+            self.inspect_palette_branch(&choices);
+            return true;
+        }
         let intent = match self
             .palette
             .as_mut()
@@ -2372,10 +2379,8 @@ mod tests {
             path: path.clone(),
         });
         let tab = ui.layout.active(ui.group()).unwrap().id;
-        ui.file_lines.insert(
-            path.into(),
-            Arc::new(vec!["before".into(), "needle".into()]),
-        );
+        ui.files
+            .insert(path.into(), Preview::new("before\nneedle".into(), None));
         commit(&mut ui, tab, "needle");
         let generation = ui.find_generation[&tab];
         complete(&mut ui, tab);

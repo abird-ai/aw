@@ -72,6 +72,11 @@ impl Ui {
         if super::super::files::remote_scope(&key.scope_id) && !self.files.contains_key(key) {
             return self.file_scope_label(&key.scope_id);
         }
+        let partial = if self.files.get(key).is_some_and(|file| file.truncated) {
+            "First 8192 lines · "
+        } else {
+            ""
+        };
         let directory = key
             .path
             .rsplit_once('/')
@@ -80,12 +85,12 @@ impl Ui {
             let location = self.root.join(directory);
             let label = extensions::compact_path(&location.to_string_lossy());
             return format!(
-                "Read only · not model context   {}",
+                "{partial}Read only · not model context   {}",
                 aw_workspace::editor::display(&label)
             );
         }
         format!(
-            "{} · {} · read only; not model context",
+            "{partial}{} · {} · read only; not model context",
             self.file_scope_label(&key.scope_id),
             aw_workspace::editor::display(if directory.is_empty() { "." } else { directory })
         )
@@ -103,7 +108,7 @@ impl Ui {
     }
 
     pub(super) fn file_line_count(&self, key: &FileKey) -> usize {
-        2 + self.file_lines.get(key).map_or(1, |lines| lines.len())
+        2 + self.files.get(key).map_or(1, |file| file.lines.len())
     }
 
     pub(super) fn file_view_slice(
@@ -116,7 +121,7 @@ impl Ui {
         let count = self.file_line_count(key);
         let end = start.saturating_add(height).min(count);
         let highlighted = self.file_highlights.get(key);
-        let source = self.file_lines.get(key);
+        let source = self.files.get(key).map(|file| &file.lines);
         (start..end)
             .map(|row| match row {
                 0 => Line::styled(
@@ -466,7 +471,7 @@ impl Ui {
             ),
             Target::SessionTree => self.snapshot.tree.clone(),
             Target::Activity=>return self.activity_rows(width).lines,
-            Target::File{scope_id,path}=>format!("File: {} — read only; not model context\n\n{}",path,self.files.get(&FileKey::new(scope_id.clone(),path.clone())).map(String::as_str).unwrap_or("Loading explicit local file preview…")),
+            Target::File{scope_id,path}=>format!("File: {} — read only; not model context\n\n{}",path,self.files.get(&FileKey::new(scope_id.clone(),path.clone())).map(|file| file.text.as_str()).unwrap_or("Loading explicit local file preview…")),
             Target::Help=>{
                 let header = crate::tui::agent_chrome::AgentHeader::from_resources(&self.snapshot.loaded_resources);
                 let resources = crate::tui::agent_chrome::header_lines(&header, crate::tui::agent_chrome::HeaderMode::Full, &self.ui_config);

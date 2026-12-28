@@ -325,8 +325,6 @@ impl Ui {
         self.files.retain(|key, _| {
             live.contains(key) && self.file_scopes.access(&key.scope_id).is_some()
         });
-        self.file_lines
-            .retain(|key, _| self.files.contains_key(key));
         self.file_highlights
             .retain(|key, _| self.files.contains_key(key));
         let obsolete = self
@@ -576,7 +574,6 @@ impl Ui {
             self.nav.remove(&(pane, Navigator::Files));
         }
         self.files.retain(|key, _| &key.scope_id != scope);
-        self.file_lines.retain(|key, _| &key.scope_id != scope);
         self.file_highlights.retain(|key, _| &key.scope_id != scope);
         let tabs = self
             .layout
@@ -628,6 +625,12 @@ impl Ui {
         );
     }
 
+    pub(super) fn preview_changed(&mut self) {
+        self.file_revision = self.file_revision.wrapping_add(1);
+        // Activity can remain visible in a split without a new owner snapshot.
+        self.rendered.retain(|_, view| view.target != Target::Activity);
+    }
+
     pub(super) fn refresh_file(&mut self, browser: &Browser, key: FileKey) {
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if let Err(error) = self.file_scopes.retry_remote(&key.scope_id) {
@@ -636,7 +639,6 @@ impl Ui {
         }
         self.invalidate_file_work();
         self.files.remove(&key);
-        self.file_lines.remove(&key);
         self.file_highlights.remove(&key);
         let tabs = self
             .layout
@@ -648,7 +650,7 @@ impl Ui {
         for tab in tabs {
             self.discard_file_derived(tab);
         }
-        self.file_revision = self.file_revision.wrapping_add(1);
+        self.preview_changed();
         self.read_file_key(browser, key);
     }
 
@@ -857,8 +859,8 @@ mod tests {
         pump(&mut ui, &mut browser, |ui| {
             ui.files.contains_key(&a) && ui.files.contains_key(&b)
         });
-        assert!(ui.files[&a].contains("ALPHA") && !ui.files[&a].contains("BETA"));
-        assert!(ui.files[&b].contains("BETA") && !ui.files[&b].contains("ALPHA"));
+        assert!(ui.files[&a].text.contains("ALPHA") && !ui.files[&a].text.contains("BETA"));
+        assert!(ui.files[&b].text.contains("BETA") && !ui.files[&b].text.contains("ALPHA"));
         let location = header(&mut ui, 54, 16);
         assert!(
             location.contains("View local")
@@ -1233,8 +1235,9 @@ mod tests {
                     .get(&(nav, Navigator::Files))
                     .is_some_and(|n| n.loaded)
         });
-        assert_eq!(ui.files[&remote], "REMOTE ONLY");
-        assert!(ui.files[&local].contains("ALPHA"));
+        assert_eq!(&*ui.files[&remote].text, "REMOTE ONLY");
+        assert!(ui.files[&remote].version.is_none());
+        assert!(ui.files[&local].text.contains("ALPHA"));
         assert!(!ui.authorize_files(&browser, roots.a.to_str().unwrap(), true));
 
         let catalog = ui.remote_catalog.as_ref().unwrap();
@@ -1379,9 +1382,8 @@ mod tests {
             .iter()
             .any(|item| matches!(item.target, PaletteTarget::Window { tab: id, .. } if id == tab)));
         assert!(!ui.files.contains_key(&remote));
-        assert!(!ui.file_lines.contains_key(&remote));
         assert!(!ui.file_highlights.contains_key(&remote));
-        assert!(ui.files[&local].contains("ALPHA"));
+        assert!(ui.files[&local].text.contains("ALPHA"));
         assert_eq!(ui.layout.files_scope_for(nav), Some(&scope));
         assert!(!ui.authorize_files(&browser, roots.a.to_str().unwrap(), true));
         assert_eq!((ui.draft.text().to_owned(), ui.draft.cursor()), draft);
@@ -1470,7 +1472,7 @@ mod tests {
         pump(&mut ui, &mut browser, |ui| {
             ui.files
                 .get(&key_b)
-                .is_some_and(|text| text.contains("BETA"))
+                .is_some_and(|file| file.text.contains("BETA"))
         });
         let ids = ui.layout.tabs.keys().copied().collect::<Vec<_>>();
         let draft = (ui.draft.text().to_owned(), ui.draft.cursor());
@@ -1568,7 +1570,7 @@ mod tests {
         pump(&mut ui, &mut browser, |ui| {
             ui.files
                 .get(&key)
-                .is_some_and(|text| text.contains("ALPHA"))
+                .is_some_and(|file| file.text.contains("ALPHA"))
         });
     }
 
@@ -1595,7 +1597,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         };
         ui.files.remove(&key);
-        ui.file_lines.remove(&key);
         ui.read_file(&browser, "src/lib.rs".into());
         let old_read = next_reply(ui.ticket, &mut ui, &mut browser);
         ui.nav.entry((nav, Navigator::Files)).or_default().filter = "lib".into();
@@ -1619,9 +1620,9 @@ mod tests {
         pump(&mut ui, &mut browser, |ui| {
             ui.files
                 .get(&key)
-                .is_some_and(|text| text.contains("ALPHA"))
+                .is_some_and(|file| file.text.contains("ALPHA"))
         });
-        assert!(!ui.files[&key].contains("BETA"));
+        assert!(!ui.files[&key].text.contains("BETA"));
         assert_eq!(ui.layout.tabs[&tab].target, key.target());
         assert_eq!(ui.snapshot.agent_root, Some(roots.a.clone()));
     }
@@ -1679,7 +1680,9 @@ mod tests {
         let grant = next_reply(ui.ticket, &mut ui, &mut browser);
         ui.response(grant);
         pump(&mut ui, &mut browser, |ui| {
-            ui.files.get(&key).is_some_and(|text| text.contains("BETA"))
+            ui.files
+                .get(&key)
+                .is_some_and(|file| file.text.contains("BETA"))
         });
         assert_eq!(ui.layout.focused, nav);
         assert_eq!(ui.layout.active(group).unwrap().target, key.target());
@@ -1729,7 +1732,9 @@ mod tests {
         );
         let key = FileKey::new(scope, "src/lib.rs".into());
         pump(&mut restored, &mut browser, |ui| {
-            ui.files.get(&key).is_some_and(|text| text.contains("BETA"))
+            ui.files
+                .get(&key)
+                .is_some_and(|file| file.text.contains("BETA"))
         });
         assert_eq!(restored.layout.tabs[&tab].target, key.target());
         restored.reveal_document(&browser, "files-reveal").unwrap();
@@ -1766,8 +1771,8 @@ mod tests {
         );
         let fresh = next_reply(fresh_ticket, &mut ui, &mut browser);
         ui.response(fresh);
-        assert!(ui.files[&key].contains("FRESH refresh only"));
-        assert!(!ui.files[&key].contains("ALPHA"));
+        assert!(ui.files[&key].text.contains("FRESH refresh only"));
+        assert!(!ui.files[&key].text.contains("ALPHA"));
     }
 
     #[test]

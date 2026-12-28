@@ -284,15 +284,18 @@ impl Ui {
     }
 
     pub(super) fn schedule_file_highlight(&mut self, key: &FileKey) {
-        let Some(text) = self.files.get(key).cloned() else {
+        let Some(file) = self.files.get(key) else {
             return;
         };
+        let text = file.text.clone();
+        // Syntax uses split('\n'), including a possible empty final row.
+        let trailing = usize::from(text.is_empty() || text.ends_with('\n'));
+        let total = (file.lines.len() + trailing).min(8192);
         let Some(generation) = self.next_highlight_generation() else {
             self.notice = "Syntax request IDs exhausted.".into();
             return;
         };
         let theme = self.ui_config.theme;
-        let total = text.split('\n').take(8192).count();
         let cancel = Arc::new(AtomicBool::new(false));
         self.file_highlights.insert(
             key.clone(),
@@ -500,7 +503,6 @@ impl Ui {
                     Ok(()) => {
                         self.reset_file_lifetime(Some(&scope));
                         self.files.retain(|key, _| key.scope_id != scope);
-                        self.file_lines.retain(|key, _| key.scope_id != scope);
                         self.reconcile_layout_state();
                         self.notice = "Files folder reconnected; Agent unchanged.".into();
                     }
@@ -601,35 +603,25 @@ impl Ui {
             }
             Job::Read { path, token, .. } => {
                 let key = FileKey::new(token.access.scope_id().clone(), path.clone());
-                let text = match response.result {
+                let preview = match response.result {
                     Ok(Content::File {
                         path: resolved,
-                        text,
-                    }) if resolved == path => text,
-                    Err(error) => format!("[file unavailable]\n{error}"),
-                    _ => "[unexpected preview response]".into(),
+                        preview,
+                    }) if resolved == path => preview,
+                    Err(error) => Preview::new(format!("[file unavailable]\n{error}"), None),
+                    _ => Preview::new("[unexpected preview response]".into(), None),
                 };
                 while self.files.len() >= 8 {
                     if let Some(evicted) = self.files.keys().find(|other| **other != key).cloned() {
                         self.files.remove(&evicted);
-                        self.file_lines.remove(&evicted);
                         self.file_highlights.remove(&evicted);
                     } else {
                         break;
                     }
                 }
                 self.file_highlights.remove(&key);
-                self.file_lines.insert(
-                    key.clone(),
-                    Arc::new(
-                        text.lines()
-                            .take(8192)
-                            .map(aw_workspace::editor::display)
-                            .collect(),
-                    ),
-                );
-                self.files.insert(key.clone(), text);
-                self.file_revision = self.file_revision.wrapping_add(1);
+                self.files.insert(key.clone(), preview);
+                self.preview_changed();
                 self.schedule_file_highlight(&key);
                 self.refresh_file_find(&key);
             }

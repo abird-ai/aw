@@ -704,11 +704,19 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"No matches", b"/m\r")  # neither miss.txt nor moved.txt
         self.expect(b"note.txt", b"/\x15note\r")
         self.expect(b"initial", b"\r")
+        # File Activity compares the held preview, not the current path.
+        note.write_text("revised")
         start = len(self.output)
-        self.expect(b"Job", b"\x1bwa")
-        self.assertIn(b"failed", self.output[start:])
+        self.expect(b"before", b"\x1bwa")
         # Differential repaint can move the cursor instead of printing the space.
-        self.assertRegex(self.output[start:], rb"node(?: +|\x1b\[\d+;\d+H)2\b")
+        gap = rb"(?: +|\x1b\[\d+;\d+H)"
+        comparison = rb"Preview" + gap + rb"matches" + gap
+        self.assertRegex(self.output[start:], comparison + b"before")
+        self.assertIn(b'"initial"', self.output[start:])
+        self.assertIn(b'"revised"', self.output[start:])
+        self.assertNotIn(b"wrong", self.output[start:])
+        self.assertIn(b"failed", self.output[start:])
+        self.assertRegex(self.output[start:], rb"node" + gap + rb"2\b")
 
         # A node observation does not imply the synchronous Graph was published.
         self.expect(b"b Jobs", b"\x1b[A")
@@ -719,6 +727,14 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"mixed", b"\r")  # the same Batch is still selected
         self.expect(b"failed", b"\x1b")
         self.expect(b"initial", b"\x1b")
+
+        # Refresh replaces both the displayed source and its comparison.
+        self.expect(b"revised", b"\x12")  # Ctrl+R
+        start = len(self.output)
+        self.expect(b"after", b"a")
+        self.assertRegex(self.output[start:], comparison + b"after")
+        self.expect(b"revised", b"\x1b")
+        note.write_text("initial")
 
         # A restored edit still has two independent Git diffs.
         self.expect(b"moved.txt", b"\x1bOP>git changes\r")

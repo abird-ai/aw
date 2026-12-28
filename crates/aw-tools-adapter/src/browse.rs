@@ -83,6 +83,13 @@ impl WorkspaceFiles {
         crate::platform_fs(self.root.read(path))
     }
 
+    /// Version the exact preview bytes without a second path lookup.
+    pub fn read_versioned(&self, path: &str) -> Result<(String, [u8; 32])> {
+        let text = self.read(path)?;
+        let version = Sha256::digest(text.as_bytes()).into();
+        Ok((text, version))
+    }
+
     /// Inspect a bounded set of observed paths, reading only those marked
     /// for verification. Callers fence the complete result at publication.
     pub fn inspect_paths<'a>(
@@ -99,9 +106,7 @@ impl WorkspaceFiles {
             }
             let version = if verify && budget > 0 && authorize() {
                 budget -= 1;
-                self.read(path)
-                    .ok()
-                    .map(|text| Sha256::digest(text.as_bytes()).into())
+                self.read_versioned(path).ok().map(|(_, version)| version)
             } else {
                 // Keep visible but unchecked edits distinct from a complete check.
                 result.incomplete |= verify;

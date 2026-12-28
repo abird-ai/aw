@@ -1,4 +1,4 @@
-# Native Agent and Workspace — current through Phase 68 + validated prior hardening / 0.15.0
+# Native Agent and Workspace
 
 ## Native surfaces
 
@@ -87,6 +87,14 @@
   just its calls. Select a tool with **↑** or **↓** and press **Enter** to
   see it in Conversation. **Esc** returns to Activity, then to the same
   file. **f** leaves the file filter and shows all recent Activity.
+  For a small exact edit, **Replace** and **With** show the recorded
+  text pairs, not a full-file diff. A Batch shows only the matching node.
+  Each observed edit or write compares the held preview with that
+  call's before and after bytes. **Before unknown** is not evidence of
+  file creation. This compares the full text loaded for the preview,
+  even if only the first 8192 lines are displayed. It never reopens the
+  path. Return to the file and press **Ctrl+R** for a new preview, or use
+  **Changed** for a separate check of the working set.
   File observations need the same Agent, branch and launch Files reader.
   No shell effects, late background work or restored history.
 - In a focused Git diff, **[** and **]** go to the previous and next hunk.
@@ -116,6 +124,13 @@
   of the active Session. **Inspect Main** opens a read-only branch; **Esc**
   returns to the original draft. Only **Resume Main** requests a writer
   switch. Narrow panes drop Resume first. Use Sessions for other branches.
+- **F1 → &** searches the current Agent, its direct parent and visible
+  descendants in the saved local Session list. Narrow by title or ID;
+  results stop at 24. Recorded child status is not live Job state. The
+  search does not follow archived, autonomous or missing intermediaries.
+  Use **Ctrl+O** on an Agent or Session result to inspect read-only even
+  while the writer is busy. From Conversation, **Esc** returns to the
+  original draft. **Enter** still requests focus or activation.
 - **Command Center** (`/center`, Workspace `Ctrl+K C`) is global, not a
   per-conversation Dashboard. **Tab** switches Sessions, Automations and
   Machines; **←/→** changes views; **Esc** returns to the same workspace.
@@ -256,8 +271,8 @@ Moving a tab preserves its ID/resource. Hiding/closing terminal tabs does not te
 ## Read-only Agent views
 
 In Sessions, select a saved branch and press `o`, or choose **Open read-only
-Agent view** in the Workspace palette. Enter keeps its existing activation
-behavior. A read-only tab has no composer: opening, splitting, moving or closing
+Agent view** in the Workspace palette. **Ctrl+O** inspects the selected
+Session or Agent result. Enter keeps its existing activation behavior. A read-only tab has no composer: opening, splitting, moving or closing
 it preserves the current Agent and its draft/caret. Existing group actions let
 two differently targeted views sit side by side, with independent scroll,
 follow-end, find and selection state. Opening the same target in the same group

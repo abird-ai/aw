@@ -516,6 +516,24 @@ impl Ui {
         None
     }
 
+    pub(super) fn inspect_palette_branch(&mut self, choices: &[PaletteItem]) {
+        if self.switching {
+            return;
+        }
+        let Some(index) = self
+            .palette
+            .as_ref()
+            .and_then(|p| p.selected(choices.len()))
+        else {
+            return;
+        };
+        let PaletteTarget::Session { session, branch } = &choices[index].target else {
+            return;
+        };
+        self.close_palette();
+        self.inspect_branch(|ui| ui.open_local_agent_view(session.clone(), branch.clone()));
+    }
+
     fn inspect_branch(&mut self, open: impl FnOnce(&mut Ui) -> bool) {
         let origin = self
             .layout

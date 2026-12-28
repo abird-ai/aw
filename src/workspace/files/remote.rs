@@ -109,7 +109,10 @@ impl Files {
                     Value::String(text) => text,
                     _ => return Err("invalid remote file".into()),
                 };
-                Ok(Content::File { path, text })
+                Ok(Content::File {
+                    path,
+                    preview: super::Preview::new(text, None),
+                })
             }
             Request::Search { query, .. } if result["query"] == query => Ok(Content::Search {
                 query,

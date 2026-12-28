@@ -2,6 +2,7 @@
 use super::*;
 use crate::workspace::owner::turn_jobs;
 use aw::conversation::{Outcome, Turn};
+use aw::file_activity::{Observation, Version};
 use aw_agent_core::{ToolRecord, ToolStatus};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -81,7 +82,72 @@ fn problem(tool: &ToolRecord) -> bool {
     ) || tool.output.as_ref().is_some_and(|output| output.is_error)
 }
 
-type FileEvents<'a> = Vec<(&'a str, &'a aw::file_activity::Touch)>;
+type FileEvents<'a> = Vec<(&'a str, &'a Observation)>;
+
+// Compare only with the exact bytes of the open preview. It can predate
+// the edit or outlive another write; this says nothing about disk now.
+fn preview_match(
+    before: Option<Version>,
+    after: Version,
+    preview: Option<Version>,
+) -> &'static str {
+    match preview {
+        None => "Preview unavailable",
+        Some(v) if v == after && Some(v) == before => "Preview matches both · unchanged",
+        Some(v) if Some(v) == before => "Preview matches before",
+        Some(v) if v == after && before.is_none() => "Preview matches after · before unknown",
+        Some(v) if v == after => "Preview matches after",
+        Some(_) if before.is_none() => "Preview differs from after · before unknown",
+        Some(_) => "Preview matches neither version",
+    }
+}
+
+// Only after the observation has joined one settled local call. Show the
+// independent replacements, never a synthetic diff or another Batch node.
+fn edit_pairs<'a>(
+    record: &'a ToolRecord,
+    event: &Observation,
+    path: &str,
+) -> Option<Vec<aw_tools::filesystem::exact_edit::Replacement<'a>>> {
+    use aw_tools::filesystem::exact_edit::Replacement;
+    use serde_json::Value::{Bool, String as Text};
+
+    let mut args = &record.call.arguments;
+    if let Some(node) = &event.touch.node {
+        let op = args
+            .get("ops")?
+            .get(node.coordinate.checked_sub(1)?)?
+            .as_array()?;
+        if op.first()?.as_str()? != "edit" {
+            return None;
+        }
+        args = op.get(1)?;
+    }
+    if args.get("path")?.as_str()? != path {
+        return None;
+    }
+    let edits = args.get("edits")?.as_array()?;
+    if edits.is_empty() || edits.len() > 8 {
+        return None;
+    }
+    let mut budget = 2048usize;
+    let mut pairs = Vec::with_capacity(edits.len());
+    for item in edits {
+        let (old, new, all) = match item.as_array()?.as_slice() {
+            [Text(old), Text(new)] => (old, new, false),
+            [Text(old), Text(new), Bool(all)] => (old, new, *all),
+            _ => return None,
+        };
+        budget = budget.checked_sub(old.len() + new.len())?;
+        if old.is_empty() {
+            return None;
+        }
+        if old != new {
+            pairs.push(Replacement { old, new, all });
+        }
+    }
+    (!pairs.is_empty()).then_some(pairs)
+}
 
 #[derive(Default)]
 struct FileRows<'a> {
@@ -90,6 +156,7 @@ struct FileRows<'a> {
     incomplete: bool,
     shown: usize,
     single: bool,
+    preview: Option<Version>,
 }
 
 impl<'a> FileRows<'a> {
@@ -115,7 +182,7 @@ impl<'a> FileRows<'a> {
                     .calls
                     .entry((touch.turn, &touch.call))
                     .or_default()
-                    .push((path, touch));
+                    .push((path, event));
             }
         }
         result
@@ -141,7 +208,8 @@ impl<'a> FileRows<'a> {
             self.incomplete = true;
             return;
         }
-        for &(path, touch) in events {
+        for &(path, event) in events {
+            let touch = &event.touch;
             let parent = if touch.node.is_some() {
                 "batch"
             } else {
@@ -168,6 +236,23 @@ impl<'a> FileRows<'a> {
                 aw_editor::display(path),
                 node
             ));
+            if self.single {
+                if let Some((before, after)) = event.versions {
+                    if touch.operation == "edit" && before.is_some_and(|v| v != after) {
+                        if let Some(pairs) = edit_pairs(record, event, path) {
+                            for pair in pairs {
+                                let all = if pair.all { " all" } else { "" };
+                                lines.push(format!("      Replace{all} {:?}", pair.old));
+                                lines.push(format!("      With {:?}", pair.new));
+                            }
+                        } else {
+                            lines.push("      Replacement details omitted · Enter for call".into());
+                        }
+                    }
+                    let label = preview_match(before, after, self.preview);
+                    lines.push(format!("      {label}"));
+                }
+            }
             self.shown += 1;
         }
     }
@@ -345,6 +430,10 @@ impl Ui {
         let mut files = activity
             .map(|activity| FileRows::from_activity(activity, &s.actor, only))
             .unwrap_or_default();
+        if let Some(path) = only {
+            let key = FileKey::new(ScopeId::launch(), path.to_owned());
+            files.preview = self.files.get(&key).and_then(|preview| preview.version);
+        }
         let mut remaining = 128;
         let mut history = Vec::new();
         for (index, turn) in s.turns.iter().enumerate().rev().take(64) {
