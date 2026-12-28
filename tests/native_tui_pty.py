@@ -458,7 +458,11 @@ class NativeTerminal(unittest.TestCase):
             self.expect(b"b Jobs for Turn 2")
             self.assertNotIn(b"conflict", self.output[start:])
             self.assertNotIn(suffix, self.output[start:])
-            self.expect(suffix, b"\x1b[A\x1b[Ab")
+            self.expect(b"Graph", b"\x1b[A\x1b[Ab")
+            # Repaint the full reference; unchanged cells can split the random Job ID.
+            termios.tcsetwinsize(self.slave, (32, 252))
+            self.child.send_signal(signal.SIGWINCH)
+            self.expect(suffix)
             self.expect(b"KeepDraft", b"\r")
             self.expect(LEAVE, b"\x1bOP/quit-discard\r")
             self.finished(0)
@@ -884,8 +888,8 @@ class NativeTerminal(unittest.TestCase):
         shell.write_text("#!/bin/sh\nprintf 'SHELL_ARGS=%s\\n' \"$#\"\n")
         shell.chmod(0o700)
         self.expect(b"Connections", b"/settings\r")
-        # A differential repaint can move the cursor between words.
-        self.expect(b"absolute", b"shell\r")
+        # The editor repaints its save hint; unchanged cells can split the help text.
+        self.expect(b"save", b"shell\r")
         self.expect(b"shell", b"\x1b[200~" + os.fsencode(shell) + b"\x1b[201~")
         self.expect(b"Choose", b"\r")
         self.expect(b"Ask", b"\x1b")
