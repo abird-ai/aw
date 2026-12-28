@@ -2,7 +2,7 @@
 
 Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
 
-[Proposed behavior and scope](README.md) · [Parallel roadmap](../../docs/CURRENT_HANDOFF.md#parallel-delivery)
+[Proposed behavior and scope](README.md) · [Budget rules](BUDGETS.md) · [Parallel roadmap](../../docs/CURRENT_HANDOFF.md#parallel-delivery)
 
 ## Committed
 
@@ -17,16 +17,25 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   and [web follow-ups](../../docs/BROWSER-WORKSPACE.md#recover-a-prompt-steer-it-queue-a-follow-up-or-stop-its-run)
   have distinct receipts. Eligible pending entries survive ordinary restart;
   an uncertain claim can block progression. Native busy drafts aren't receipts.
+- [HTTP metering](../../docs/SDK.md#meter-http-attempts) observes attempts.
+  [Delegation](../../../crates/aw-store/src/subagents.rs) shares a root's
+  attempt and child limits. Sponsored forks accept a host-supplied
+  [BudgetIssuer](../../../crates/aw-store/src/resources/sponsored_fork/issuer.rs).
+  None supplies general recurring Session, Workspace or user spending caps.
 
 ## Uncommitted
 
 Start A–D in parallel. Agree first on the dispositions, stable identities and
 which owner may change each one. Integrate shared changes once, then E–F.
 
-- [ ] **A · Failure and policy.** Preserve bounded, sanitized provider failure
-  evidence and retry timing separately from dispatch certainty. Resolve scoped
-  policy and budgets in one pure decision function. Fix the foreground vs
-  web/Agent host pre-dispatch setting mismatch. Keep reduced builds portable.
+- [ ] **A1 · Failure and policy.** Preserve bounded, sanitized provider failure
+  evidence and retry timing separately from dispatch certainty. Share scoped
+  preference resolution and pure limit checks with budgets. Align foreground
+  and web/Agent host pre-dispatch settings. Keep reduced builds portable.
+- [ ] **A2 · Budgets.** Separate defaults from shared caps. Resolve
+  exact scope, unit, period and supported maximum. After compatibility review,
+  reserve before dispatch and settle once per attempt across direct and derived
+  calls. Preserve unresolved holds and reject unenforceable hard limits.
 - [ ] **B · Recovery.** Map input → admission → Run → model round → effect
   and result. Establish the smallest sufficient restart checkpoint and claim
   fencing, including owner death after claim but before admission. Check
@@ -39,15 +48,17 @@ which owner may change each one. Integrate shared changes once, then E–F.
   the next Input.
 - [ ] **D · Clients.** Expose effective policy/source and a single view of
   pending work, due time, reason, attempts, blocked items and available
-  actions in CLI, SDK, native and web. Start with existing receipt reads.
+  actions in CLI, SDK, native and web. Show budget source, spent, held,
+  available and next renewal. Start with existing receipt reads.
 - [!] **Compatibility decision before persistence changes.** Review any
   required SQLite, persisted JSON, protocol or authority change explicitly.
   Include old writers, inert legacy work and unsupported continuation types.
 - [ ] **E · Drive recovery.** After A–C, integrate startup and next-due wake
   into the [existing driver](../../../src/agent_lifecycle/driver.rs), not
   Store open. Revalidate claimant and authority at admission. Handle
-  independent Sessions fairly. Keep one autonomous task occurrence;
-  don't mint a new schedule, Alarm or prompt.
+  independent Sessions fairly. Recheck budgets on renewal and settlement
+  without bypassing backoff or explicit stops. Keep one autonomous task
+  occurrence; don't mint a new schedule, Alarm or prompt.
 - [ ] **F · End-to-end.** Join D and E. Start with saved text and a known
   safe model boundary. Expand by demonstrated recoverability to tool loops,
   delegated work, media and questions. Surface unsupported cases explicitly.
@@ -58,6 +69,11 @@ which owner may change each one. Integrate shared changes once, then E–F.
 - [ ] Extend existing provider/Store fixtures with a controlled clock: backoff
   into periodic wait, server reset, credit pause, policy inheritance, limits
   and restart without resetting elapsed time, counters or original identity.
+- [ ] Race two Agents for one remaining allowance. Include a delegated call,
+  unknown hold and late settlement across midnight. Reopen after missed days;
+  verify one renewal, no duplicate charge or catch-up, no monthly-cap bypass
+  and ordered continuation only when allowed. Cover a local clock change and
+  a request with no enforceable upper bound.
 - [ ] Extend the [follow-up journey](../../../examples/sdk-client/test_web_followup.py)
   and native equivalent: queue two messages, steer, interrupt or kill the
   owner, reopen twice. Check ordered delivery, stale-control disposition,

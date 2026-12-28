@@ -1,4 +1,4 @@
-# Session continuity — retries, restart and pending input
+# Session continuity — budgets, retries, restart and pending input
 
 Author: OpenAI
 Owner: @pvl
@@ -23,11 +23,15 @@ Sessions continue. A missed deadline earns one due check, not a burst.
 
 ## Policy
 
-- Resolve each field independently, least to most specific: product/host
-  defaults → shared Workspace → user → user in this Workspace → Session →
-  autonomous task/step → individual Input/Turn. Reuse the host-selected
-  principal and Workspace identities from [model scoping](../../../crates/aw-providers/src/config/policy.rs),
-  not the focused checkout, process user or a file in the project.
+- Resolve preferences field by field using the existing [model scopes](../../../crates/aw-providers/src/config/policy.rs):
+  host/connection → organization → Workspace → project → user → user in
+  Workspace → user in project → Session → Agent → task/step → Input/Turn.
+  Use host-selected identities and exact project roots, not the focused
+  checkout, a viewer's identity or a file in the project.
+- [Optional budgets and scheduled renewal](BUDGETS.md): preferences inherit;
+  binding limits apply together. A Workspace can set both a shared monthly
+  cap and a daily default for each Session. Recheck available funds at
+  dispatch, not just when saving a policy or queuing a message.
 - All scopes can tune restart mode, eligible failures, fast delays, periodic
   interval, attempt/time/cost limits and queue progression after failure or
   interruption. Show effective values and sources. Support inherit/reset and
@@ -63,6 +67,7 @@ Sessions continue. A missed deadline earns one due check, not a burst.
 |---|---|
 | Confirmed no dispatch, retryable rejection or known temporary outage | Retry the affected model step under policy. Throttle per affected destination, not across unrelated work. |
 | Rate limit with a known reset | Wait at least until reset; do not mistake every 429 for rate limiting. |
+| AW budget spent or reserved | Pause the affected work, preserve its queue and recheck on renewal, settlement or authorized change. Do not consume a retry. |
 | Confirmed depleted credit or exhausted quota | Keep queued; wake on replenishment, known reset or explicit retry. Use periodic authorized read-only status checks where available, not paid inference as a balance probe. |
 | Invalid credentials, revoked grant, invalid input, unsupported request | Wait for correction; no silent provider, model or payer switch. |
 | Saved result, including a lost client reply or attachment conflict | Reuse the result, reconcile attachment or show conflict; no regeneration. |

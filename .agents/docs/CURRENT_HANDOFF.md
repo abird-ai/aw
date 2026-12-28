@@ -37,7 +37,7 @@ Run these outcomes concurrently; the existing plans retain their checklists:
 
 | Track | Independent work | Integration point |
 |---|---|---|
-| Continuity | Provider evidence and policy, recovery and claim analysis, queue/control operations, client status | One owner-driven restart path; review durable changes before implementation |
+| Continuity | Provider evidence and policy, [shared budgets and renewal](../plans/session-continuity/BUDGETS.md), recovery and claim analysis, queue controls, client status | Recheck limits before dispatch and on restart. Review durable changes before implementation |
 | [Daily coding](../plans/harness-trial-foundations-2026-12-20/TODO.md) | Concurrent file and Git review, terminal and draft flow, native narrow and browser phone layouts | Exercise the interrupted task above, then owner review on real work |
 | [Multi-Agent](../plans/session-workspace-ux/TODO.md) | Family and concurrent Session navigation, execution roots, follow work from Now to Job, Turn and edit | Consume authorized owner projections. Add controls only on qualified bindings |
 | [Providers](../plans/provider-contracts-2026-12-20/TODO.md) and [harness](../plans/harness2-parity-2026-12-20/TODO.md) | Extended operations, SDK and Pi interoperability, local package lifetime | Share failure and receipt semantics; keep live billing, generated code and H6 gates separate |
