@@ -17,8 +17,14 @@ before upgrading; the same package version does not imply the same schema.
 
 - Update Rust consumers for [Process and Job changes](../017-shared-runtime-convergence-2026-11-18/PORT-API.md).
   Refresh tool discovery. Shell and Batch `desc` is optional, not authority.
-- No new State or JSONL format. The previous binary comparison below
-  does not cover this cut.
+- No new State or JSONL format. Linux Full musl `30f29221` (0.16.0)
+  and `ab5302c6` (0.17.0) had identical root help and parsed `cli schema`
+  (v2, 307 command paths).
+- The newer binary resumed the older binary's first-send Session after
+  clean owner exit. SQLite v80 and `quick_check` passed before and after.
+  Same Session and binding, one turn → two. The loopback follow-up
+  included the earlier prompt, not the pinned preview. This is a
+  same-schema upgrade, not a downgrade or mixed-writer guarantee.
 
 ## 0.16.0 Linux Full
 

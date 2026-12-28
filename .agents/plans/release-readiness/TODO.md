@@ -9,11 +9,12 @@ permission. Source 0.17.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 ## Current candidate
 
-- **0.17.0 source candidate.** Qualify the [shared runtime changes](../017-shared-runtime-convergence-2026-11-18/PORT-API.md)
-  before Dotlink 0.18.0 adopts the published revision. Update Rust consumers
-  for terminal, capture, output page and ACK fields and lifecycle matches.
-  Test the embedded Linux observer in the release binaries. The builds
-  below do not contain these changes.
+- **0.17.0, product inputs `ab5302c6`.** Five packages built; Linux x86_64
+  [installation and upgrade](CLI-COMPATIBILITY.md#0170-source-changes)
+  passed. Hosted CI, other native hosts and distribution remain open.
+  Publish only after review. Dotlink 0.18.0 must adopt the published
+  [shared runtime](../017-shared-runtime-convergence-2026-11-18/PORT-API.md)
+  and recheck its own release binaries.
 
 - **Earlier 0.16.0 candidate.** Linux Workspace can browse before provider setup, check
   observed edits separately from Git and inspect an idle local turn's
@@ -119,6 +120,18 @@ permission. Source 0.17.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   [R13 record](AGENTC-PARITY-R13-CERTIFICATION-2026-10-10.md#measured-footprint-and-performance)
   are not release measurements.
 
+### `a159e03f`, `a4c39036`, `ab5302c6` — Ownership and test environment
+
+- [x] Reproduce the JSONL directory conflict with a duplicate descriptor.
+  Release on the original owner's final handle, not on an unrelated close.
+  Preserve exclusion while a cursor or successor owns the directory.
+  `cargo test -p aw-store-jsonl`: 13 passed; strict Clippy passed.
+  [Earlier hosted failure](https://github.com/abird-ai/aw/actions/runs/52214638272):
+  same symptom, exact cause unconfirmed.
+- [x] Supply Linux `prlimit` in the pinned shell. The isolated partial-export
+  test passed without a runner shim. Check the full Job ID on repaint and
+  wait for the shell editor's save hint.
+
 ## Uncommitted
 
 - [ ] Qualify the final revision and its exact assets via the
@@ -138,6 +151,22 @@ permission. Source 0.17.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 ## Tests and verification
 
+- [x] `ab5302c6`, Linux x86_64: formatting, 8 release-output tests and
+  199 Node tests passed. `cargo test --workspace --locked`: 3,497 passed,
+  24 ignored, 12 doctests passed. Both paired Dotlink stdio checks and
+  both sandbox opt-ins passed separately. Minimal checked with two
+  existing dead-code warnings.
+- [x] Same source, `nix build` of `release-all`: five packages, manifest,
+  sizes, profiles, architectures, VERSION and SHA-256 sidecars verified.
+  Both static Linux binaries embed target-native observers. Windows
+  imports were system DLLs only. Apple Silicon: macOS 11.0, SDK 14.4;
+  all 14,223 ad-hoc code pages matched. No publisher identity claim.
+- [x] Same outputs: all 15 files matched after isolated assembly.
+  `tests/native_release_asset.py` on Linux x86_64 passed install, no-op
+  reinstall, bad-checksum refusal and synthetic Unicode streaming.
+  `tests/native_tui_pty.py`: 28 passed. Under inherited ignored SIGCHLD,
+  release Bubblewrap distinguished exit 137 from SIGKILL and reported
+  failure for exit 0 with a live child.
 - [x] `bd2c1dad` — Manual workflow update: `actionlint` passed. Linux x86_64
   `cargo test --lib` included `aw-platform-unix` (14) and
   `aw-tools-fs-unix` (47), including mode and xattr replacement.

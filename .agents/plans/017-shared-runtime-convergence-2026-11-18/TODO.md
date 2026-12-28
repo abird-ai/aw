@@ -20,8 +20,14 @@ Historical v0.17.4 baseline remains `fd1cdb6429a341a4e3d27805cae0bec288fc26df`.
 - [x] `06003295`: fix overlapping grants without implicit mount traversal.
       48 tests passed; Dotlink stdio listing, grep and read passed on a
       separate tmpfs with and without a broader grant.
-- [ ] Qualify and publish AW 0.17.0 before Dotlink adopts the reviewed pin.
-      Local paired checks are not native or distribution evidence.
+- [x] `44d70012`: sample original-owner obligations with the status.
+      Keep single-node Batch handoffs distinct from Process exits, retain
+      unproven stop requests and explain inline live-child failures.
+      Linux: 120 Job tests and paired Dotlink checks passed.
+- [x] `ab5302c6`: [local release checks](../release-readiness/TODO.md#tests-and-verification)
+      passed, including the Linux x86_64 release observer.
+- [ ] Obtain review, publish AW and verify hosted CI before Dotlink adopts
+      the pin. Local pairing does not qualify the pinned consumer.
 
 ## Committed
 

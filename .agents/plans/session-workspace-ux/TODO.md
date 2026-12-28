@@ -7,6 +7,13 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `3894a53b`, `ab5302c6` — Native Settings
+
+- [x] Group related rows only when they fit. Keep selection, mouse targets,
+  values, help and shortcuts inside the same bounded form. Checked scrolling,
+  ignored gaps, the five-size native gallery and the saved-shell PTY.
+  Wait for the editor's save hint, not a word split by differential repaint.
+
 ### `2a65c061` — Local edit and family review
 
 - [x] Show bounded exact replacement pairs and held preview comparisons

@@ -5,16 +5,19 @@
 - **Hold both cuts.** The 0.17.x audit found incorrect background success,
   incomplete pipes reported as EOF and overlapping grant failures on the
   public-pin Dotlink candidate below. The [shared fixes](../plans/017-shared-runtime-convergence-2026-11-18/PORT-API.md)
-  and consumer changes are local. Qualify AW 0.17.0 first, then repin
-  Dotlink to the published revision and verify the 0.18.0 artifacts.
+  and consumer changes are local. AW 0.17.0 `ab5302c6` passed five builds
+  and Linux x86_64 release checks. After approved AW publication and CI,
+  repin Dotlink and verify the 0.18.0 artifacts.
 
-- [AW `39b90cd2`](https://github.com/abird-ai/aw/actions/runs/52188732665)
-  is published and green. [AW 0.16.0](../plans/release-readiness/TODO.md#current-candidate)
-  built for five targets at `30f29221` (same product inputs). Linux x86_64
-  installer and same-schema Session upgrade passed. Later local changes
-  require their own qualification if selected for the cut.
-- Dotlink 0.18.0 `8a49dc4` pins that public AW revision. All five builds,
-  Linux installer, profile discovery and stdio interoperability passed.
+- [AW `65ff0d4d`](https://github.com/abird-ai/aw/actions/runs/52214638272)
+  passed the product build but failed the JSONL compaction reopen in CI.
+  Local `a159e03f` fixes a reproduced lock lifetime issue. Check the
+  [current candidate](../plans/release-readiness/TODO.md#current-candidate)
+  before selecting a release.
+- Dotlink 0.18.0 `8a49dc4` pins the earlier
+  [AW `39b90cd2`](https://github.com/abird-ai/aw/actions/runs/52188732665).
+  Its five builds, Linux installer, profile discovery and stdio
+  interoperability passed, but the later audit found the gaps above.
   The [last hosted run](https://github.com/abird-ai/dotlink/actions/runs/52116284346)
   predates the Job and Windows corrections. Local `590163c` keeps DL-150
   open for cross-process redelivery and native filesystem acceptance.
