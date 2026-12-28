@@ -1,6 +1,6 @@
 [package]
 name = "aw-platform"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -13,10 +13,10 @@ bubblewrap = ["aw-platform-unix/bubblewrap"]
 local-ipc = ["aw-platform-unix/local-ipc"]
 
 [target.'cfg(unix)'.dependencies]
-aw-platform-unix = { path = "../aw-platform-unix", version = "=0.16.0" }
+aw-platform-unix = { path = "../aw-platform-unix", version = "=0.17.0" }
 
 [target.'cfg(windows)'.dependencies]
-aw-platform-win = { path = "../aw-platform-win", version = "=0.16.0" }
+aw-platform-win = { path = "../aw-platform-win", version = "=0.17.0" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

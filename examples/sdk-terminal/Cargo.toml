@@ -1,8 +1,8 @@
 [package]
 name = "aw-terminal-example"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
 [dependencies]
-aw-terminal = { path = "../../crates/aw-terminal", version = "=0.16.0" }
+aw-terminal = { path = "../../crates/aw-terminal", version = "=0.17.0" }

@@ -1,6 +1,6 @@
 [package]
 name = "aw-process"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -11,8 +11,8 @@ description = "Agent-neutral async Process lifetime, containment, pipe and settl
 bubblewrap = ["aw-platform/bubblewrap"]
 
 [dependencies]
-aw-tools = { path = "../aw-tools", version = "=0.16.0", default-features = false, features = ["batch"] }
-aw-platform = { path = "../aw-platform", version = "=0.16.0" }
+aw-tools = { path = "../aw-tools", version = "=0.17.0", default-features = false, features = ["batch"] }
+aw-platform = { path = "../aw-platform", version = "=0.17.0" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "time", "sync", "signal"] }
 
@@ -20,7 +20,7 @@ tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "time
 tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-aw-tools = { path = "../aw-tools", version = "=0.16.0", default-features = false, features = ["sandbox"] }
+aw-tools = { path = "../aw-tools", version = "=0.17.0", default-features = false, features = ["sandbox"] }
 libc = "=0.2.189"
 
 [lints.rust]

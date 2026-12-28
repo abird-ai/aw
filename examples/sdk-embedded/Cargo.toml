@@ -1,6 +1,6 @@
 [package]
 name = "aw-embedded-example"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -15,8 +15,8 @@ path = "src/lib.rs"
 default = []
 
 [dependencies]
-aw-embedded = { version = "=0.16.0", path = "../../crates/aw-embedded", default-features = false, features = ["alloc"] }
-aw-agent-kernel = { version = "=0.16.0", path = "../../crates/aw-agent-kernel", default-features = false, features = ["alloc"] }
+aw-embedded = { version = "=0.17.0", path = "../../crates/aw-embedded", default-features = false, features = ["alloc"] }
+aw-agent-kernel = { version = "=0.17.0", path = "../../crates/aw-agent-kernel", default-features = false, features = ["alloc"] }
 serde_json = { version = "=1.0.145", default-features = false, features = ["alloc"] }
 
 [lints.rust]

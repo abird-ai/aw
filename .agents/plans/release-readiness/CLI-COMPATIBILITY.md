@@ -8,10 +8,17 @@ Reviewed source: `769e9ef27f5edc88f24ae3fe6be1f8ddfe388596`.
 
 Existing exported CLI flag entries are unchanged. Linux Full adds seven
 command paths. Rust source consumers, native layouts and typed capabilities
-consumers have upgrade boundaries below. The source candidate is 0.16.0;
+consumers have upgrade boundaries below. The source candidate is 0.17.0;
 the reviewed revision used AW 0.15.0, SQLite v33 and JSONL v1. These
 counts and compatibility results are historical. See the [current candidate](TODO.md#current-candidate)
 before upgrading; the same package version does not imply the same schema.
+
+## 0.17.0 source changes
+
+- Update Rust consumers for [Process and Job changes](../017-shared-runtime-convergence-2026-11-18/PORT-API.md).
+  Refresh tool discovery. Shell and Batch `desc` is optional, not authority.
+- No new State or JSONL format. The previous binary comparison below
+  does not cover this cut.
 
 ## 0.16.0 Linux Full
 

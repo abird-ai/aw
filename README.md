@@ -14,7 +14,7 @@ One native runtime, from a personal coding workspace to an autonomous stack.
 
 ## Quick start
 
-**0.16.0 source candidate.** From a checkout with the pinned toolchain,
+**0.17.0 source candidate.** From a checkout with the pinned toolchain,
 build the Full CLI and put its directory on your path:
 
 ```sh
@@ -379,6 +379,12 @@ revisions and lifecycle. Use them together as a programmable autonomous stack,
 or use either with other compatible providers.
 
 ## Upgrading a source build
+
+For 0.17, update Rust consumers of Process terminals, lifecycle events,
+output pages and ACKs. Shell and Batch calls accept an optional one-line
+`desc` (up to 255 Unicode characters) explaining the goal. A shell that
+exits zero with live children no longer counts as successful. Reaching
+the end of retained output does not imply the producer reached EOF.
 
 Pin AW and its Rust libraries to the same revision. The package version
 alone doesn't identify the database, Workspace layout or protocol in use.

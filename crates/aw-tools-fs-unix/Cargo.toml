@@ -1,6 +1,6 @@
 [package]
 name = "aw-tools-fs-unix"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -8,7 +8,7 @@ license = "MIT"
 description = "Reusable descriptor-rooted Unix filesystem backend for aw-tools"
 
 [dependencies]
-aw-tools = { path = "../aw-tools", version = "=0.16.0", default-features = false, features = ["rw"] }
+aw-tools = { path = "../aw-tools", version = "=0.17.0", default-features = false, features = ["rw"] }
 libc = "0.2.189"
 sha2 = "0.10.9"
 getrandom = "0.3.4"

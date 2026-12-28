@@ -1,12 +1,12 @@
 [package]
 name = "aw-owner-client-example"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
 license = "MIT"
 [dependencies]
-aw-client = { path = "../../crates/aw-client", version = "=0.16.0" }
+aw-client = { path = "../../crates/aw-client", version = "=0.17.0" }
 serde_json = { workspace = true }
 tokio = { version = "=1.48.0", features = ["rt", "macros"] }
 

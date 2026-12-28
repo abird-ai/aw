@@ -5,11 +5,17 @@ Provenance: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 Accepted checkpoint: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 
 This plan carries unfinished validation/distribution work, not release
-permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
+permission. Source 0.17.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 ## Current candidate
 
-- **Unreleased 0.16.0.** Linux Workspace can browse before provider setup, check
+- **0.17.0 source candidate.** Qualify the [shared runtime changes](../017-shared-runtime-convergence-2026-11-18/PORT-API.md)
+  before Dotlink 0.18.0 adopts the published revision. Update Rust consumers
+  for terminal, capture, output page and ACK fields and lifecycle matches.
+  Test the embedded Linux observer in the release binaries. The builds
+  below do not contain these changes.
+
+- **Earlier 0.16.0 candidate.** Linux Workspace can browse before provider setup, check
   observed edits separately from Git and inspect an idle local turn's
   published Jobs without reading output. Process extensions reject a
   withdrawn Tool epoch before starting the package.
@@ -23,7 +29,7 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   [same-schema upgrade](CLI-COMPATIBILITY.md#0160-linux-full)
   passed. Run the other four natively and verify the final approved source
   before distribution. Later local Store, Workspace and provider changes
-  are **not** covered by those artifacts. Choose the cut before rebuilding.
+  are **not** covered by those artifacts.
   The earlier 0.15.0 checks below are historical.
 
 ## Committed
@@ -122,7 +128,7 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   Check the distinct same-revision platform and filesystem test step;
   an installer pass alone does not exercise the dependency test suites.
   Keep UNC shares, ACLs, crash recovery and real deployment separate.
-- [ ] Approve the 0.16.0 cut after final [compatibility](CLI-COMPATIBILITY.md)
+- [ ] Approve the 0.17.0 cut after final [compatibility](CLI-COMPATIBILITY.md)
   and native checks. Obtain separate authorization for distribution. Include
   `VERSION` alongside the five binaries and their checksums: both installers
   require it. Publish the matching manifest, platform notes and installers.

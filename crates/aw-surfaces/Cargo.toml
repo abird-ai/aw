@@ -1,6 +1,6 @@
 [package]
 name = "aw-surfaces"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -8,10 +8,10 @@ license = "MIT"
 description = "Explicit host-owned workspace surfaces, independent of HTTP and UI"
 
 [dependencies]
-aw-platform = { version = "=0.16.0", path = "../aw-platform" }
-aw-git = { version = "=0.16.0", path = "../aw-git" }
-aw-terminal = { version = "=0.16.0", path = "../aw-terminal" }
-aw-tools-adapter = { version = "=0.16.0", path = "../aw-tools-adapter" }
+aw-platform = { version = "=0.17.0", path = "../aw-platform" }
+aw-git = { version = "=0.17.0", path = "../aw-git" }
+aw-terminal = { version = "=0.17.0", path = "../aw-terminal" }
+aw-tools-adapter = { version = "=0.17.0", path = "../aw-tools-adapter" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

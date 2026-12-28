@@ -1,6 +1,6 @@
 [package]
 name = "aw-agent-core"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -17,13 +17,13 @@ native-ui = ["dep:aw-ui-extension"]
 routing = ["dep:aw-routing"]
 
 [dependencies]
-aw-tools = { version = "=0.16.0", path = "../aw-tools", default-features = false, features = ["prompt-image"], optional = true }
+aw-tools = { version = "=0.17.0", path = "../aw-tools", default-features = false, features = ["prompt-image"], optional = true }
 jsonschema = { version = "=0.58.6", default-features = false, optional = true }
 left-right = "=0.11.8"
-aw-ui-extension = { version = "=0.16.0", path = "../aw-ui-extension", optional = true }
-aw-agent-kernel = { version = "=0.16.0", path = "../aw-agent-kernel" }
+aw-ui-extension = { version = "=0.17.0", path = "../aw-ui-extension", optional = true }
+aw-agent-kernel = { version = "=0.17.0", path = "../aw-agent-kernel" }
 sha2 = "=0.10.9"
-aw-routing = { version = "=0.16.0", path = "../aw-routing", optional = true }
+aw-routing = { version = "=0.17.0", path = "../aw-routing", optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }
@@ -34,4 +34,4 @@ tokio = { version = "=1.48.0", default-features = false, features = ["rt", "time
 unsafe_code = "forbid"
 
 [dev-dependencies]
-aw-embedded-example = { version = "=0.16.0", path = "../../examples/sdk-embedded" }
+aw-embedded-example = { version = "=0.17.0", path = "../../examples/sdk-embedded" }

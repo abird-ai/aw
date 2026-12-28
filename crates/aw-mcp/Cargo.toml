@@ -1,6 +1,6 @@
 [package]
 name = "aw-mcp"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -12,15 +12,15 @@ default = []
 server = ["dep:aw-client", "dep:aw-host", "dep:aw-control", "rmcp/server", "tokio/io-std"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-aw-client = { version = "=0.16.0", path = "../aw-client", optional = true }
+aw-client = { version = "=0.17.0", path = "../aw-client", optional = true }
 
 [dependencies]
-aw-host = { version = "=0.16.0", path = "../aw-host", features = ["service"], optional = true }
-aw-control = { version = "=0.16.0", path = "../aw-control", features = ["schema"], optional = true }
-aw-agent-core = { version = "=0.16.0", path = "../aw-agent-core" }
-aw-agent-kernel = { version = "=0.16.0", path = "../aw-agent-kernel" }
-aw-tools = { version = "=0.16.0", path = "../aw-tools", default-features = false, features = ["conformance", "durable"] }
-aw-mcp-protocol = { version = "=0.16.0", path = "../aw-mcp-protocol" }
+aw-host = { version = "=0.17.0", path = "../aw-host", features = ["service"], optional = true }
+aw-control = { version = "=0.17.0", path = "../aw-control", features = ["schema"], optional = true }
+aw-agent-core = { version = "=0.17.0", path = "../aw-agent-core" }
+aw-agent-kernel = { version = "=0.17.0", path = "../aw-agent-kernel" }
+aw-tools = { version = "=0.17.0", path = "../aw-tools", default-features = false, features = ["conformance", "durable"] }
+aw-mcp-protocol = { version = "=0.17.0", path = "../aw-mcp-protocol" }
 rmcp = { version = "=3.5.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde_json = { workspace = true }
 serde = { workspace = true }

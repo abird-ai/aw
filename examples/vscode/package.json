@@ -2,7 +2,7 @@
   "name": "aw-selection",
   "displayName": "AW Selection Review",
   "description": "Review unsaved selections and explicitly approved isolated Git handoffs with AW.",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "publisher": "aw-local",
   "private": true,
   "engines": { "vscode": "^1.90.0" },

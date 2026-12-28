@@ -1,6 +1,6 @@
 [package]
 name = "aw-session-format"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -8,8 +8,8 @@ license = "MIT"
 description = "Backend-neutral aw and Pi session JSONL codecs"
 
 [dependencies]
-aw-agent-core = { path = "../aw-agent-core", version = "=0.16.0" }
-aw-store-api = { path = "../aw-store-api", version = "=0.16.0" }
+aw-agent-core = { path = "../aw-agent-core", version = "=0.17.0" }
+aw-store-api = { path = "../aw-store-api", version = "=0.17.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "=0.10.9"

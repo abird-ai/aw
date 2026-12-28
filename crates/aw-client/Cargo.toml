@@ -1,6 +1,6 @@
 [package]
 name = "aw-client"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -8,8 +8,8 @@ publish = false
 description = "Typed Unix-socket and stdio clients for an explicitly running aw owner"
 
 [dependencies]
-aw-control = { version = "=0.16.0", path = "../aw-control", features = ["wire"] }
-aw-platform = { version = "=0.16.0", path = "../aw-platform", features = ["local-ipc"] }
+aw-control = { version = "=0.17.0", path = "../aw-control", features = ["wire"] }
+aw-platform = { version = "=0.17.0", path = "../aw-platform", features = ["local-ipc"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
