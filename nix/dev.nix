@@ -29,7 +29,8 @@ in
       pkgs.git
       pkgs.bash
       pkgs.tmux # Visible-screen validation must not rely on runner image tools.
-    ];
+    ]
+    ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linuxMinimal.bin; # prlimit for partial exports
     AW_GIT = "${pkgs.git}/bin/git";
     RUST_BACKTRACE = "1";
     AW_BASH = "${pkgs.bash}/bin/bash";

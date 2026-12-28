@@ -76,6 +76,8 @@ node --test tests/web_model.test.mjs tests/web_workspace.test.mjs \
 Keep other Cargo writers out of the same target directory through the end
 of rustdoc. A second build can replace libraries while doctests use them.
 On Linux, set `AW_GIT`, `AW_BASH` and `AW_NODE` to absolute executables.
+Keep the development shell’s `prlimit` on the test runner’s `PATH` for
+the partial-export test. It limits only the disposable child.
 If personal Git settings require a signing agent, isolate the synthetic
 repositories with `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null`
 **on the test command only**. Do not give fixtures the signing agent.
