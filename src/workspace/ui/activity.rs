@@ -75,6 +75,21 @@ pub(super) struct Rows {
     pub file_links: Vec<(usize, Anchor)>,
 }
 
+// Model-authored context only, never an approval label or file attribution.
+fn execution_description(record: &ToolRecord) -> Option<&str> {
+    use aw_tools::{ExecutionClass, OperationId};
+    if record.execution_site != "local" || record.authored.is_some() {
+        return None;
+    }
+    let text = record.call.arguments.get("desc")?.as_str()?;
+    match OperationId::from_model_name(&record.call.name)?.class() {
+        ExecutionClass::Process | ExecutionClass::Graph => {
+            aw_tools::ExecutionDescription::validate(text).ok()
+        }
+        _ => None,
+    }
+}
+
 fn problem(tool: &ToolRecord) -> bool {
     matches!(
         tool.status,
@@ -328,11 +343,16 @@ impl Rows {
                     source.id, record.call.name
                 ));
             } else {
-                self.lines.push(format!(
+                let mut line = format!(
                     "  {status:<13}{}  ·  {}",
                     chrome::caption(&aw::presentation::tool_label(record), 64),
                     chrome::caption(&record.execution_site, 64),
-                ));
+                );
+                if let Some(desc) = execution_description(record) {
+                    line.push_str("  ·  ");
+                    line.push_str(&chrome::caption(desc, 128));
+                }
+                self.lines.push(line);
             }
             if let Some((turn, source)) = origin {
                 let anchor = Anchor {
@@ -1216,6 +1236,7 @@ fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() 
     turn.actor = Some(aw_agent_core::PrincipalId::new("owner").unwrap());
     let mut batch = tool_record(ToolStatus::Failed, true);
     batch.call.name = "batch".into();
+    batch.call.arguments = serde_json::json!({"desc": "Check both inputs"});
     let mut read = tool_record(ToolStatus::Succeeded, false);
     read.call.id = "other".into();
     read.call.name = "read".into();
@@ -1250,6 +1271,8 @@ fn file_rows_link_successful_nodes_to_a_mixed_batch_but_not_an_ambiguous_call() 
     assert_eq!(filtered.lines.len(), 3);
     assert!(filtered.lines[0].contains("failed"));
     assert!(!filtered.lines.join(" ").contains("second"));
+    assert!(result.lines[0].contains("Check both inputs"));
+    assert!(!filtered.lines[0].contains("Check both inputs"));
     assert_eq!(filtered.links, result.links[..1]);
     assert_eq!(filtered.file_links, result.file_links[..2]);
     assert!(result.lines[0].contains("failed"));
