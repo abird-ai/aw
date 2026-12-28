@@ -93,7 +93,26 @@ fn decode<T: serde::de::DeserializeOwned>(value: &Value, name: &'static str) -> 
     if !value.is_object() {
         return Err(Error::Shape(name));
     }
-    T::deserialize(value).map_err(|_| Error::Shape(name))
+    T::deserialize(value).map_err(|error| {
+        // Report only an actual key, never values or the decoder's message.
+        let message = error.to_string();
+        if let Some(rest) = message.strip_prefix("unknown field `") {
+            if let Some(key) = value.as_object().and_then(|map| {
+                map.keys().find(|k| {
+                    rest.strip_prefix(k.as_str())
+                        .is_some_and(|tail| tail.starts_with('`'))
+                })
+            }) {
+                let field: String = key
+                    .chars()
+                    .take(48)
+                    .flat_map(char::escape_default)
+                    .collect();
+                return Error::Detail(format!("{name}: unknown field '{field}'"));
+            }
+        }
+        Error::Shape(name)
+    })
 }
 fn dot() -> String {
     ".".into()

@@ -92,7 +92,8 @@ pub fn parameters_for(tools: impl IntoIterator<Item = NodeTool>) -> Value {
     names.sort_unstable();
     names.dedup();
     serde_json::json!({"type":"object","properties":{
-        "ops":{"type":"array","minItems":1,"maxItems":MAX_OPS,
+        "desc":crate::ExecutionDescription::parameter(),
+        "ops":{"type":"array","minItems":1,"maxItems":MAX_OPS,"description":"Ordered [tool, arguments, optional condition] steps.",
             "items":{"type":"array","minItems":2,"maxItems":3,
                 "prefixItems":[
                     {"type":"string","enum":names},
@@ -276,7 +277,7 @@ pub struct Step {
 
 /// Clones share the sealed topology and arguments, not execution authority.
 #[derive(Debug, Clone)]
-pub struct Graph(Arc<CompiledGraph>);
+pub struct Graph(Arc<CompiledGraph>, Option<crate::ExecutionDescription>);
 
 #[derive(Debug)]
 struct CompiledGraph {
@@ -285,6 +286,14 @@ struct CompiledGraph {
 }
 
 impl Graph {
+    pub fn with_description(mut self, description: Option<crate::ExecutionDescription>) -> Self {
+        self.1 = description;
+        self
+    }
+    pub fn description(&self) -> Option<&crate::ExecutionDescription> {
+        self.1.as_ref()
+    }
+
     /// Stable semantic identity, including every argument and dependency.
     /// This is a replay-domain fingerprint, NOT a source/grant capability.
     pub fn fingerprint(&self) -> [u8; 32] {
@@ -348,7 +357,14 @@ impl Graph {
             });
         }
         let object = input.as_object().ok_or(Error::InvalidGraph)?;
-        if object.len() != 1 {
+        let description = object
+            .get("desc")
+            .map(|value| {
+                let text = value.as_str().ok_or(Error::InvalidArguments)?;
+                crate::ExecutionDescription::new(text).map_err(|_| Error::InvalidArguments)
+            })
+            .transpose()?;
+        if object.len() != 1 + usize::from(description.is_some()) {
             return Err(Error::InvalidGraph);
         }
         let ops = object
@@ -367,7 +383,12 @@ impl Graph {
             let name = tuple[0].as_str().ok_or(Error::InvalidNode)?;
             let tool = resolve(name).ok_or(Error::UnknownTool)?;
             let arguments = &tuple[1];
-            if !arguments.is_object() || !validate(tool, arguments) {
+            if !arguments.is_object()
+                || arguments.get("desc").is_some()
+                // A host-qualified Agent owns its own title and delegation policy.
+                || (!tool.is_agent() && (arguments.get("title").is_some() || arguments.get("background").is_some()))
+                || !validate(tool, arguments)
+            {
                 return Err(Error::InvalidArguments);
             }
             let when = if tuple.len() == 3 {
@@ -384,16 +405,23 @@ impl Graph {
                     predicate: Predicate::Complete,
                 }
             };
+            // Canonical fingerprints must not depend on serde_json feature
+            // unification (e.g. a host preserving discovery property order).
+            let mut arguments = arguments.clone();
+            arguments.sort_all_objects();
             result.push(Step {
                 tool,
-                arguments: arguments.clone(),
+                arguments,
                 when,
             });
         }
-        Ok(Self(Arc::new(CompiledGraph {
-            steps: result,
-            fingerprint: OnceLock::new(),
-        })))
+        Ok(Self(
+            Arc::new(CompiledGraph {
+                steps: result,
+                fingerprint: OnceLock::new(),
+            }),
+            description,
+        ))
     }
 }
 struct Parser<'a> {
@@ -556,6 +584,22 @@ mod tests {
                 .len(),
             512 * 1024
         );
+    }
+
+    #[test]
+    fn description_is_bounded_root_metadata_not_an_execution_key() {
+        let mut input = serde_json::json!({"ops":[["read",{"path":"p"}]]});
+        let compile = |v: &Value| Graph::compile(v, |_, _| true);
+        let id = compile(&input).unwrap().fingerprint();
+        input["desc"] = "🐦".repeat(255).into();
+        assert_eq!(compile(&input).unwrap().fingerprint(), id);
+        for invalid in ["a".repeat(256), String::from("a\nb")] {
+            input["desc"] = invalid.into();
+            assert!(compile(&input).is_err());
+        }
+        input.as_object_mut().unwrap().remove("desc");
+        input["ops"][0][1]["desc"] = "nested".into();
+        assert!(compile(&input).is_err());
     }
 
     #[test]

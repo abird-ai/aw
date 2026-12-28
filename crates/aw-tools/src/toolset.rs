@@ -393,6 +393,67 @@ pub struct Descriptor {
     pub effect: ToolEffect,
 }
 
+impl Descriptor {
+    /// Check the final, host-narrowed catalog, not an intermediate schema.
+    pub fn validate_advertised(&self) -> Result<(), ToolsetError> {
+        fn doc(s: &str) -> Result<(), ToolsetError> {
+            validate_text(s, 4096)?;
+            if s.contains("${") {
+                return Err(ToolsetError::Invalid("unexpanded tool metadata"));
+            }
+            Ok(())
+        }
+        fn visit(root: &Value, v: &Value, depth: u8, tuple_args: bool) -> Result<(), ToolsetError> {
+            if depth > 24 {
+                return Err(ToolsetError::Invalid("too deep or recursive schema"));
+            }
+            if let Some(path) = v.get("$ref") {
+                let target = path
+                    .as_str()
+                    .and_then(|s| s.strip_prefix('#'))
+                    .filter(|p| p.starts_with("/$defs/") || p.starts_with("/definitions/"))
+                    .and_then(|p| root.pointer(p))
+                    .ok_or(ToolsetError::Invalid("invalid schema reference"))?;
+                visit(root, target, depth + 1, false)?;
+            }
+            let object = v["type"] == "object"
+                || v.get("properties").is_some()
+                || v["type"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|t| t == "object"));
+            if object && !tuple_args && v["additionalProperties"] != false {
+                return Err(ToolsetError::Invalid("open tool argument object"));
+            }
+            if let Some(props) = v.get("properties").and_then(Value::as_object) {
+                for field in props.values() {
+                    doc(field["description"].as_str().unwrap_or_default())?;
+                    visit(root, field, depth + 1, false)?;
+                }
+            }
+            if let Some(items) = v.get("items") {
+                visit(root, items, depth + 1, false)?;
+            }
+            for key in ["oneOf", "allOf", "anyOf", "prefixItems"] {
+                if let Some(alts) = v[key].as_array() {
+                    for (i, alt) in alts.iter().enumerate() {
+                        let args = key == "prefixItems"
+                            && i == 1
+                            && std::ptr::eq(v, &root["properties"]["ops"]["items"]);
+                        visit(root, alt, depth + 1, args)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        doc(&self.title)?;
+        doc(&self.description)?;
+        if self.parameters["type"] != "object" || !self.parameters["properties"].is_object() {
+            return Err(ToolsetError::Invalid("expected tool parameter object"));
+        }
+        visit(&self.parameters, &self.parameters, 0, false)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CompiledText {
     resolved: ToolText,
@@ -704,6 +765,58 @@ impl Toolset {
             return Err(ToolsetError::Invalid("tool parameters must be an object"));
         }
         let jobs = self.jobs.apply_to_schema(op, &mut parameters).validate()?;
+        if let Some(props) = parameters
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            for (key, value) in props {
+                if value.get("description").is_some() {
+                    continue;
+                }
+                let help = match (op, key.as_str()) {
+                    (_, "command") => "Shell script to run, not an argv array.",
+                    (_, "stdin") => "Text to send to standard input.",
+                    (_, "dir") => "Working directory within the allowed roots.",
+                    (_, "timeout_secs") => {
+                        "Hard execution deadline in seconds; background does not extend it."
+                    }
+                    (_, "max_output_bytes") => "Maximum bytes per stream in the immediate result.",
+                    (_, "interactive") => "Keep stdin open for jobs_send; requires background.",
+                    (_, "writes") => {
+                        "Expected write paths for scheduling only; never grants access."
+                    }
+                    (_, "parallel") => "Allow concurrent scheduling with disjoint writes.",
+                    (_, "background") => "Return the same Job immediately instead of waiting.",
+                    (_, "wake") => "Events to deliver from this Job and their delivery modes.",
+                    (_, "ref") => {
+                        "Opaque j:<handle> or a selected Graph node j:<handle>/n:<index>."
+                    }
+                    (_, "cursor") => "Opaque continuation from the previous list.",
+                    (_, "view") => "Select stdout, stderr or result.",
+                    (_, "tail") => "Combined raw preview bytes; zero disables preview.",
+                    (_, "wait_ms") => "Maximum wait in milliseconds; zero returns immediately.",
+                    (OperationId::JobsGet, "rev") => {
+                        "Last observed Job revision; not proof of settlement."
+                    }
+                    (_, "rev") => "Act only on this Job revision.",
+                    (OperationId::JobsRead, "offset") => {
+                        "Absolute raw byte offset, or -N for an immediate tail snapshot."
+                    }
+                    (OperationId::JobsAck, "offset") => {
+                        "Acknowledge a delivered prefix; omit to finish and discard unread output."
+                    }
+                    (OperationId::JobsRead, "limit") => {
+                        "Maximum raw bytes in this page before encoding."
+                    }
+                    (_, "limit") => "Maximum Jobs per page.",
+                    (_, "encoding") => "Text (lossy UTF-8) or lossless base64.",
+                    (_, "mode") => "Input delivery mode.",
+                    (_, "input") => "Send text or close standard input.",
+                    _ => continue,
+                };
+                value["description"] = help.into();
+            }
+        }
         let mut descriptor = Descriptor {
             name: op.model_name(),
             title: operation_title(op).to_owned(),
@@ -853,7 +966,7 @@ fn describe_properties(value: &mut Value, tool: Tool, caps: SchemaCaps) {
 
 fn property_description(tool: Tool, name: &str, caps: SchemaCaps) -> String {
     match (tool, name) {
-        (Tool::Grep, "pattern") => "Regular expression, or literal text with literal=true.".into(),
+        (Tool::Grep, "pattern") => format!("Regular expression or literal text; at most {} UTF-8 bytes.",crate::search::MAX_GREP_PATTERN),
         (Tool::Grep, "context") => format!("Default context for both sides, 0..={}; each explicit side overrides it.", caps.grep_context_max),
         (Tool::Grep, "before" | "after") => format!("Context lines on this side, 0..={}; overrides symmetric context.", caps.grep_context_max),
         (Tool::Grep, "mode") => "content=matching lines, files=matching paths, count=per-file hit counts.".into(),
@@ -861,8 +974,11 @@ fn property_description(tool: Tool, name: &str, caps: SchemaCaps) -> String {
         (Tool::Read, "lines") => format!("Maximum lines to read, at most {}.", caps.read_line_limit),
         (Tool::Read, "byte") => "Exact byte continuation within the first selected line.".into(),
         (Tool::Bread, "format") => "mcp complete typed media, or bounded base64/hex byte windows.".into(),
-        (Tool::Bread, "limit") => format!("Raw bytes to read; maximum {} (encoded windows may be tighter).", caps.binary_read_bytes),
-        (Tool::Write | Tool::Bwrite, "content" | "data") => "Content to write atomically, within the configured payload ceiling.".into(),
+        (Tool::Bread, "limit") => format!("Raw bytes; at most {} for media or {} for encoded windows.",caps.binary_read_bytes,caps.binary_encoded_read_bytes),
+        (Tool::Write, "content") => format!("File contents, at most {} UTF-8 bytes.", caps.text_write_bytes),
+        (Tool::Patch, "patch") => format!("Add or update patch, at most {} UTF-8 bytes.",caps.patch_bytes),
+        (Tool::Bwrite|Tool::Bedit,"data") => format!("Encoded payload, at most {} bytes.",caps.binary_data_bytes),
+        (Tool::Bedit|Tool::Bread,"offset") => "Absolute zero-based byte offset.".into(),
         (Tool::Edit | Tool::Bedit, "edits") => "Bounded exact, original-relative replacement coordinates; no implicit best-effort writes.".into(),
         (Tool::Copy | Tool::Move, "from") => "Exact source path, subject to current host authority.".into(),
         (Tool::Copy | Tool::Move, "to") => "Exact destination path; never silently overwrite an existing entry.".into(),

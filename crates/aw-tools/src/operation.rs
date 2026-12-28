@@ -238,6 +238,48 @@ pub mod tools {
     }
 }
 
+/// A model-authored display hint, not an approval, authority or replay key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionDescription(std::sync::Arc<str>);
+
+impl ExecutionDescription {
+    pub const MAX_CHARS: usize = 255;
+
+    pub fn new(text: &str) -> Result<Self, &'static str> {
+        Self::validate(text).map(|text| Self(text.into()))
+    }
+
+    /// Borrow for preflight or display; allocate only when retaining a Job.
+    pub fn validate(text: &str) -> Result<&str, &'static str> {
+        if text.len() > Self::MAX_CHARS * 4
+            || text.chars().count() > Self::MAX_CHARS
+            || text.trim().is_empty()
+            || text.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("desc must be one nonempty line of at most 255 characters");
+        }
+        Ok(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn parameter() -> serde_json::Value {
+        serde_json::json!({"type":"string","minLength":1,"maxLength":Self::MAX_CHARS,
+            "description":"Tell the user what you want to accomplish and why. One short sentence, not the command."})
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExecutionDescription {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = std::borrow::Cow::<str>::deserialize(deserializer)?;
+        Self::new(&value).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

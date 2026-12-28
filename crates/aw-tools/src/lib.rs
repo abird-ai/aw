@@ -31,7 +31,7 @@ pub mod receipt_policy;
 pub mod remote_start;
 #[cfg(feature = "read")]
 pub mod toolset;
-pub use operation::{ExecutionClass, OperationId};
+pub use operation::{ExecutionClass, ExecutionDescription, OperationId};
 #[cfg(feature = "write")]
 pub mod matching;
 #[cfg(feature = "binary")]
