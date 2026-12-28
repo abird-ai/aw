@@ -19,6 +19,13 @@ integration Clippy, scoped format, Node syntax and diff checks passed.
 - §10.2.2: same-owner Chrome partition/crash and Linux post-Ready partition results below. See [native custody](NATIVE-PTY-CUSTODY.md) and [delegated read authority](DELEGATED-BROWSER-AUTHORITY.md). Neither a view grant nor an ACK authorizes terminal execution.
 - Remaining: other handoff failure timings, separate remote/Actor PTY authority and durable execution recovery. Windows filesystem execution, macOS/Windows PTY and separately owned visual acceptance need their respective hosts/owner. No grant broadening or process replay.
 
+### Browser Release reconciliation
+
+- [x] Inspect one ambiguous Release with the original, unexpired in-memory
+  proof. Same-owner and delegated status checks never resend Release or
+  close the original. Covered response loss, expiry, replacement, revocation
+  and receiver closure in the browser model suites. No restart recovery.
+
 ### Handoff checks · 2026-12-27
 
 `dfbf24d4` — separate renderer failures, final ticket and broker deadline:

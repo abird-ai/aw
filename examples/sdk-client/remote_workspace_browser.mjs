@@ -426,6 +426,14 @@ const phases = {
     await approveBash("sh worker.sh");
     await until(() => visible(".tool-row", "bash · running"), "foreground process");
     await until(() => visible(".now-line", "Running bash"), "Now names the running tool");
+    await click(".now-line");
+    await click('.activity-surface .activity-now [data-activity-call="call_bash_3"]');
+    await until(() => evaluate(() => document.activeElement.matches('.tool-row[data-tool-call="call_bash_3"]')),
+      "Now focuses the running command, not the earlier failed command");
+    await click(".activity-back");
+    await until(() => evaluate(() => document.activeElement.matches('.activity-now [data-activity-call="call_bash_3"]')),
+      "return to the running call");
+    await click("#workspace-tab-chat");
     await click('.nav-tab[aria-label="Activity"]');
     await until(() => visible(".activity-item", "bash · running"), "live tool in Activity");
     assert(!(await requests()).some(r => ["files", "git_list"].includes(r.body?.request?.op)),

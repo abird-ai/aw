@@ -5,7 +5,7 @@ import { TrustedDevices } from "./trusted-devices.jsx";
 import { renderMarkdown } from "./markdown.js";
 import { Icon } from "./icons.jsx";
 import { GitSnapshot } from "./git-snapshot.jsx";
-import { activityState, toolPresentation } from "./tool-presentation.js";
+import { activityPoint, activityPosition, activityState, toolCallNumbers, toolPresentation } from "./tool-presentation.js";
 import { AgentViewPanel } from "./agent-view-panel.jsx";
 import { AGENT_VIEW_LIMITS, createAgentViews } from "./agent-views.js";
 import { discoverRemoteAgents, remoteAgentReader, remoteAgentResource } from "./remote-agent-views.js";
@@ -67,17 +67,10 @@ function Mark() {
 // on screen. Preserve focus and disclosure only for an unambiguous call.
 function ToolStack(props) {
   const records = createMemo(() => props.tools);
-  const calls = createMemo(() => {
-    const unique = new Map();
-    for (const record of records() || []) {
-      const id = record.call?.id;
-      if (id) unique.set(id, unique.has(id) ? null : record);
-    }
-    return unique;
-  });
+  const calls = createMemo(() => toolCallNumbers(records()));
   function key(record) {
     const id = record.call?.id;
-    return calls().get(id) === record ? JSON.stringify([props.run, id]) : record;
+    return calls().get(id) ? JSON.stringify([props.run, id]) : record;
   }
   return <div class="tool-stack">
     <For each={records()} keyed={key}>{tool => {
@@ -1302,6 +1295,7 @@ function InputReceiptNotice({ action, label, inspection, acknowledge }) {
 
 function ConversationMessages(props) {
   const scope = createMemo(() => sessionTarget(props.snapshot));
+  const pending = () => props.snapshot?.pending;
   const key = turn => Number.isSafeInteger(turn.id) ? scope() + ":" + turn.id : turn;
   const blocks = index => (props.context || []).filter(block => block.before_turn === index);
   return <>
@@ -1312,10 +1306,10 @@ function ConversationMessages(props) {
         commandOutput={props.commandOutput} showTools={props.ui?.show_tool_calls} showThinking={props.ui?.show_thinking} />
     </>}</For>
     <For each={blocks(props.snapshot?.turns?.length || 0)}>{block => <ContextCard block={block} />}</For>
-    <Show when={props.snapshot?.pending}>{pending => <>
+    <Show keyed when={pending() && JSON.stringify([scope(), pending().run_id])}>{run => <>
       <Message role="user" text={pending().prompt} />
       <Message role="assistant" text={pending().answer} outcome="streaming" tools={pending().tool_records}
-        run={JSON.stringify([scope(), pending().run_id])}
+        run={run}
         commandOutput={props.commandOutput} showTools={props.ui?.show_tool_calls} showThinking={props.ui?.show_thinking} />
     </>}</Show>
   </>;
@@ -2619,6 +2613,9 @@ function App() {
   });
   const [dockingDocument, setDockingDocument] = createSignal(null);
   const [dockingAgentView, setDockingAgentView] = createSignal(null);
+  const [documentRelease, setDocumentRelease] = createSignal(null);
+  const [surfaceRelease, setSurfaceRelease] = createSignal(null);
+  const [agentRelease, setAgentRelease] = createSignal(null);
   const [handoffLink, setHandoffLink] = createSignal(null);
   const [delegatedDocumentLink, setDelegatedDocumentLink] = createSignal(null);
   const [agentHandoffLink, setAgentHandoffLink] = createSignal(null);
@@ -2724,6 +2721,13 @@ function App() {
     externalDocumentCount: () => tabs().filter(tab => !["file", "review", "snapshot"].includes(tab.kind)).length,
     onChange: event => untrack(() => {
       if (event.type === "clear") presentationControllers.clear();
+      if (event.type === "clear" || (event.type === "source-clear" && workspaceSource())) {
+        documentDocking.reset();
+        delegatedSurfaceDocking.reset();
+      } else {
+        documentDocking.revalidate();
+        delegatedSurfaceDocking.revalidate();
+      }
       setWorkspaceChange({});
       const documents = workspaceViews.listDocuments();
       const live = new Set(documents.map(document => document.id));
@@ -2979,15 +2983,16 @@ function App() {
   const restoreDocumentPresentation = (documentId, state) => presentationControllers.get(documentId)?.restore(state) || false;
   const isDocumentRendered = documentId => activeTab() === documentId
     && Boolean(document.querySelector('.surface.code-surface:not([hidden]) .cm-editor'));
+  async function dockApi(...args) {
+    const lifetime = observationLifetime;
+    try { return await api(...args); }
+    catch (error) {
+      if (lifetime === observationLifetime && error?.status === 401) expireBrowserAccess();
+      throw error;
+    }
+  }
   const delegatedSurfaceDocking = createDelegatedSurfaceDocking({
-    api: async (...args) => {
-      try { return await api(...args); }
-      catch (error) {
-        if (error?.status === 401) expireBrowserAccess();
-        throw error;
-      }
-    },
-    views: workspaceViews,
+    api: dockApi, views: workspaceViews, onRecovery: setSurfaceRelease,
     capture: captureDocumentPresentation,
     restore: restoreDocumentPresentation,
     isRendered: isDocumentRendered,
@@ -3007,18 +3012,10 @@ function App() {
       setError("This browser identity cannot receive delegated File/Review views. No view was opened.");
       return;
     }
-    try {
-      await preloadCodeSurfaces();
-      await delegatedSurfaceDocking.receive(ticket);
-    } catch (error) { setError(error.message); }
-  }
-  async function delegateWorkspaceDocument(documentId, recipientId) {
-    setError("");
-    try { return await delegatedSurfaceDocking.send(documentId, recipientId); }
-    catch (error) { setError(error.message); return false; }
+    await receiveHandoff(delegatedSurfaceDocking, ticket);
   }
   const documentDocking = createDocumentDocking({
-    api, views: workspaceViews,
+    api: dockApi, views: workspaceViews, onRecovery: setDocumentRelease,
     onLinkReady: (documentId, url) => setHandoffLink(current =>
       url ? { documentId, url } : current?.documentId === documentId ? null : current),
     retireWindow: windowIdentity => {
@@ -3062,10 +3059,7 @@ function App() {
       setError("The original read-only workspace owner is unavailable here. No view was transferred.");
       return;
     }
-    try {
-      await preloadCodeSurfaces();
-      await documentDocking.receive(ticket);
-    } catch (error) { setError(error.message); }
+    await receiveHandoff(documentDocking, ticket);
   }
   const agentViews = createAgentViews({
     read: async (target, { signal }) => {
@@ -3085,6 +3079,7 @@ function App() {
       }
     },
     onChange: () => {
+      agentDocking.revalidate();
       setViewChange({});
       const live = new Set(agentViews.list().map(view => view.id));
       setTabs(current => {
@@ -3100,14 +3095,9 @@ function App() {
     },
   });
   const agentDocking = createAgentDocking({
-    api: async (...args) => {
-      try { return await api(...args); }
-      catch (error) {
-        if (error?.status === 401) expireBrowserAccess();
-        throw error;
-      }
-    },
-    agentViews,
+    api: dockApi, agentViews, onRecovery: setAgentRelease,
+    isRendered: id => activeTab() === id && Boolean(document.querySelector(
+      `.pinned-agent-panel[data-agent-view-id="${id}"]:not([hidden]) .pinned-agent-transcript`)),
     popup: () => window.open("about:blank", "_blank"),
     onProgress: (viewId, active) => setDockingAgentView(active ? viewId : null),
     onLinkReady: (viewId, url) => setAgentHandoffLink(current =>
@@ -3125,13 +3115,35 @@ function App() {
       setError("This browser identity cannot receive delegated Agent views. No view was opened.");
       return;
     }
-    try { await agentDocking.receive(ticket); }
-    catch (error) { setError(error.message); }
+    await receiveHandoff(agentDocking, ticket);
   }
-  async function delegateAgentView(viewId, recipientId) {
+  async function receiveHandoff(dock, ticket) {
+    const lifetime = observationLifetime;
+    try {
+      if (dock !== agentDocking) await preloadCodeSurfaces();
+      if (lifetime === observationLifetime) await dock.receive(ticket);
+    } catch (error) {
+      if (lifetime === observationLifetime) setError(error.message);
+    }
+  }
+  const releaseMessage = {
+    unknown: "Handoff release unknown. Check its status before closing this tab.",
+    pending: "Handoff pending at last check. Release is not confirmed.",
+    released: "The owner recorded release. This tab stayed open. The receiver may no longer be connected.",
+    unavailable: "Handoff status unavailable. The release outcome is unknown.",
+  };
+  const releaseNotice = createMemo(() => [
+    { result: documentRelease(), dock: documentDocking },
+    { result: surfaceRelease(), dock: delegatedSurfaceDocking },
+    { result: agentRelease(), dock: agentDocking },
+  ].find(({ result }) => result?.documentId === activeTab()));
+  async function sendHandoff(dock, id, ...args) {
+    const lifetime = observationLifetime;
     setError("");
-    try { return await agentDocking.send(viewId, recipientId, { external: true }); }
-    catch (error) { setError(error.message); return false; }
+    try { await dock.send(id, ...args); }
+    catch (error) {
+      if (lifetime === observationLifetime && !error.releaseUnknown) setError(error.message);
+    }
   }
   // Find, scrolling and selection don't change tab identities or labels.
   const snapshotViews = createMemo(() => { viewChange(); return agentViews.list(); }, {
@@ -3258,6 +3270,7 @@ function App() {
     } catch (error) { catalog.setError(error.message); if (catalog === centerAgents) setError(error.message); return false; }
   }
   function clearAgentViews(reason, keepCatalogRequest = false) {
+    agentDocking.reset();
     if (!keepCatalogRequest && sessionCatalogRequest < Number.MAX_SAFE_INTEGER) sessionCatalogRequest += 1;
     finishReturn();
     agentViews.clear(reason);
@@ -4173,7 +4186,11 @@ function App() {
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("focus", wake);
     window.addEventListener("keydown", presentationKey);
-    const retireDockOnPageHide = () => documentDocking.retire();
+    const retireDockOnPageHide = () => {
+      documentDocking.retire();
+      delegatedSurfaceDocking.reset();
+      agentDocking.reset();
+    };
     window.addEventListener("pagehide", retireDockOnPageHide);
     void loadPresentation();
     finishBoot();
@@ -4257,17 +4274,33 @@ function App() {
     const panel = activityView() ? ".pinned-agent-panel:not([hidden])" : ".current-agent-panel";
     return document.querySelectorAll(panel + " .message." + role);
   }
+  function activityMessage(index, call) {
+    if (!(index >= 0)) return null;
+    if (!call) return activityMessages()[index];
+    const tools = activityMessages("assistant")[index]?.querySelectorAll("[data-tool-call]");
+    return [...(tools || [])].find(row => row.dataset.toolCall === call);
+  }
   const [activityReturn, setActivityReturn] = createSignal(null);
   const activityScope = () => sessionTarget(snapshot());
   createEffect(() => [activeTab(), activityScope()], ([tab, scope]) => {
     if (tab !== "chat" || activityReturn()?.scope !== scope) setActivityReturn(null);
   });
+  function showActivityNow() {
+    activateWorkspaceTab("activity");
+    onSettled(() => {
+      if (activeTab() !== "activity") return;
+      const list = document.querySelector(".activity-surface .activity-log");
+      if (!list) return;
+      list.scrollTop = 0;
+      (list.querySelector(".activity-now button") || tabTargets.get("activity"))?.focus({ preventScroll: true });
+    });
+  }
   function jumpToTurn(turn, call = null) {
     const view = activityView();
-    const index = turn ? activitySnapshot()?.turns.indexOf(turn) : -1;
-    if (turn && index < 0) return;
-    setActivityReturn(activeTab() === "activity" && turn
-      ? { index, id: turn.id, call, scope: activityScope() } : null);
+    const point = activeTab() === "activity" && turn ? activityPoint(snapshot(), turn, call) : null;
+    const original = turn && !point ? activitySnapshot()?.turns.indexOf(turn) : -1;
+    if (turn && !point && !(original >= 0)) return;
+    setActivityReturn(point);
     if (view) setMobileNav(false);
     else showChat();
     onSettled(() => {
@@ -4278,12 +4311,12 @@ function App() {
         (request || composerTextarea)?.focus();
         return;
       }
-      if (!turn || activitySnapshot()?.turns[index] !== turn) return;
-      const row = call
-        ? [...(activityMessages("assistant")[index]?.querySelectorAll("[data-tool-call]") || [])]
-          .find(node => node.dataset.toolCall === call)
-        : activityMessages()[index];
-      if (!row) return;
+      if (point ? activityReturn() !== point : activitySnapshot()?.turns[original] !== turn) return;
+      const row = activityMessage(point ? activityPosition(snapshot(), point)?.index : original, call);
+      if (!row) {
+        document.querySelector(".activity-back")?.focus();
+        return;
+      }
       row.focus({ preventScroll: true });
       row.scrollIntoView({ block: "start" });
     });
@@ -4291,23 +4324,38 @@ function App() {
 
   function returnToActivity(origin) {
     const point = activityReturn();
-    if (origin && !origin.matches(".message.user") &&
-        !(point?.call && origin.matches(".tool-row") && origin.dataset.toolCall === point.call)) return false;
-    const full = point && point.scope === activityScope();
-    const index = full ? point.index : Array.from(activityMessages()).indexOf(origin);
-    const turn = activitySnapshot()?.turns[index];
-    if (!turn || (full ? turn.id !== point.id : nav() !== "activity")) return false;
-    const selector = (full ? ".activity-surface" : ".sidebar") + ' .activity-item[data-activity-index="' + index + '"]';
-    if (full) activateWorkspaceTab("activity");
-    else showNav("activity");
+    const view = activityView();
+    let index;
+    if (point) {
+      if (point.scope !== activityScope() || activeTab() !== "chat") return false;
+      // Settlement removes the focused pending message from the transcript.
+      const retired = point.run && snapshot()?.pending?.run_id !== point.run;
+      if (origin && !origin.matches(".activity-back") && !(retired && origin === document.body)) {
+        const position = activityPosition(snapshot(), point);
+        if (!activityMessage(position?.index, point.call)?.contains(origin)) return false;
+      }
+      activateWorkspaceTab("activity");
+    } else {
+      if (!origin?.matches(".message.user") || nav() !== "activity") return false;
+      index = Array.from(activityMessages()).indexOf(origin);
+      if (!activitySnapshot()?.turns[index]) return false;
+      showNav("activity");
+    }
     onSettled(() => {
-      const prompt = document.querySelector(selector);
-      if (!prompt) return;
-      const link = full && point.call
-        ? [...prompt.parentElement.querySelectorAll("[data-activity-call]")].find(item => item.dataset.activityCall === point.call) || prompt
+      if (activityView() !== view || (point && (activeTab() !== "activity" || point.scope !== activityScope()))) return;
+      const position = point ? activityPosition(snapshot(), point) : { index };
+      const root = document.querySelector(point ? ".activity-surface" : ".sidebar");
+      const prompt = position && root?.querySelector(position.live ? ".activity-now .activity-item"
+        : '.activity-item[data-activity-index="' + position.index + '"]');
+      if (!prompt && !point) return;
+      const link = prompt && point?.call
+        ? [...prompt.parentElement.querySelectorAll("[data-activity-call]")].find(item => item.dataset.activityCall === point.call)
         : prompt;
-      link.focus({ preventScroll: true });
-      link.scrollIntoView({ block: "nearest" });
+      // Never substitute another run when the original leaves this view.
+      if (!link) setError(current => current || "The original item is no longer visible in this Activity view.");
+      const target = link || prompt || root?.querySelector('.activity-log .segmented [aria-pressed="true"]') || tabTargets.get("activity");
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "nearest" });
     });
     return true;
   }
@@ -5771,6 +5819,20 @@ function App() {
             </div>
           </Show>
 
+          <Show when={releaseNotice()}>{notice =>
+            <div class="dock-link-share">
+              <span role="status">{releaseMessage[notice().result.state]}</span>
+              <div>
+                <Show when={["unknown", "pending"].includes(notice().result.state)}>
+                  <button type="button" class="quiet" disabled={notice().result.checking}
+                    onClick={() => void notice().dock.checkRelease(notice().result.documentId)}>
+                    {notice().result.checking ? "Checking…" : "Check handoff status"}
+                  </button>
+                </Show>
+                <button type="button" class="quiet" onClick={() => notice().dock.dismissRelease()}>Dismiss</button>
+              </div>
+            </div>
+          }</Show>
           <Show when={fileReview()}>{review =>
             <FileQuestion review={review()} cancel={cancelFileReview} send={sendFileQuestion} />
           }</Show>
@@ -5830,7 +5892,7 @@ function App() {
               maximized={reviewPane() === "agent"} toggleMax={() => toggleReviewMax("agent")}>
               <Show when={dashboard() && !codeReview() && activeTab() === "chat" && snapshot()}>
                 <AgentDashboard presets={canReview()} snapshot={snapshot()} account={account()} close={closeDashboard} reveal={revealReport}
-                  activity={() => activateWorkspaceTab("activity")} family={relatives()} inspect={inspectRelative}
+                  activity={showActivityNow} family={relatives()} inspect={inspectRelative}
                   restore={sessionReturn()?.from === "dashboard" ? sessionReturn() : null} restored={finishReturn}
                   history={currentSession()?.automation ? () => showAutomations("History") : null}
                   canDraft={canDraftReport()} draft={draftReport}
@@ -5879,7 +5941,7 @@ function App() {
               <div class="composer-dock">
 
                 <Show when={!emptyChat() && (sessionBusy(snapshot()) || snapshot()?.needs_reconciliation)}>
-                  <button class="now-line" type="button" onClick={() => activateWorkspaceTab("activity")}>
+                  <button class="now-line" type="button" onClick={showActivityNow}>
                     <Icon name="pulse" size={14} /><strong>{activityState(snapshot(), account(), presentationUi().show_tool_calls)}</strong><span>View activity ›</span>
                   </button>
                 </Show>
@@ -6079,7 +6141,7 @@ function App() {
                     find={view()?.find} viewport={view()?.viewport}
                     remote={view()?.remote} delegatable={!view()?.remote && !view()?.delegated && Boolean(teamInfo()?.delegated_agent_views)} recipients={delegationRecipients()}
                     delegating={dockingAgentView() === id} handoffLink={agentHandoffLink()?.viewId === id ? agentHandoffLink().url : null}
-                    onDelegate={recipientId => void delegateAgentView(id, recipientId)} onCopyLink={value => void copyPrivateLink(value)}
+                    onDelegate={recipientId => void sendHandoff(agentDocking, id, recipientId, { external: true })} onCopyLink={value => void copyPrivateLink(value)}
                     onFind={find => agentViews.updateView(id, { find })} onViewport={viewport => agentViews.updateView(id, { viewport })}
                     onRefresh={() => void agentViews.refresh(id)} onCheckAccess={() => Boolean(agentViews.get(id)?.snapshot)}>
                     <Show when={data()?.omitted_turns > 0}>
@@ -6151,7 +6213,7 @@ function App() {
                         </For>
                       </select>
                     </Show>
-                    <Show when={!document()?.delegated && workspaceSourceMode() === "ordinary"
+                    <Show when={!document()?.delegated && !document()?.remoteTargetId && workspaceSourceMode() === "ordinary"
                       && ["file", "review"].includes(document()?.kind) && data()
                       && !document()?.pending && !document()?.unavailable && workspaceEnabled()}>
                       <button class="mini-icon" type="button"
@@ -6163,7 +6225,7 @@ function App() {
                         onPointerDown={() => documentDocking.stage(id)}
                         onPointerLeave={() => documentDocking.cancelStage(id)}
                         onPointerCancel={() => documentDocking.cancelStage(id)}
-                        onClick={() => void documentDocking.send(id).catch(error => setError(error.message))}>
+                        onClick={() => void sendHandoff(documentDocking, id)}>
                         <Icon name="popout" size={13} />
                       </button>
                       <button class="mini-icon" type="button"
@@ -6173,15 +6235,15 @@ function App() {
                         onPointerDown={() => documentDocking.stage(id)}
                         onPointerLeave={() => documentDocking.cancelStage(id)}
                         onPointerCancel={() => documentDocking.cancelStage(id)}
-                        onClick={() => void documentDocking.send(id, { external: true }).catch(error => setError(error.message))}>
+                        onClick={() => void sendHandoff(documentDocking, id, { external: true })}>
                         <Icon name="link" size={13} />
                       </button>
                     </Show>
-                    <Show when={!document()?.delegated && workspaceSourceMode() === "team-delegated"
+                    <Show when={!document()?.delegated && !document()?.remoteTargetId && workspaceSourceMode() === "team-delegated"
                       && teamInfo()?.delegated_surface_views && data() && !document()?.pending
                       && !document()?.unavailable && delegationRecipients().length > 0}>
                       <select class="surface-delegate-recipient" aria-label="Delegate read-only document to recipient"
-                        value={surfaceRecipient()}
+                        value={surfaceRecipient()} disabled={dockingDocument() === id}
                         onPointerDown={() => delegatedSurfaceDocking.stage(id)}
                         onChange={event => setSurfaceRecipient(event.currentTarget.value)}>
                         <option value="">Recipient…</option>
@@ -6192,7 +6254,7 @@ function App() {
                         disabled={!surfaceRecipient() || Boolean(dockingDocument())}
                         onPointerDown={() => delegatedSurfaceDocking.stage(id, { preserveFocus: true })}
                         onPointerCancel={() => delegatedSurfaceDocking.cancelStage(id)}
-                        onClick={() => void delegateWorkspaceDocument(id, surfaceRecipient())}>
+                        onClick={() => void sendHandoff(delegatedSurfaceDocking, id, surfaceRecipient())}>
                         <Icon name="link" size={13} />
                       </button>
                     </Show>
@@ -6216,7 +6278,7 @@ function App() {
                   </Show>
                   <Show when={delegatedDocumentLink()?.documentId === id}>
                     <div class="dock-link-share" role="status">
-                      <span>Private recipient link. Only the selected Team participant can use this grant.</span>
+                      <span>Private recipient link. Only the original recipient can use this grant.</span>
                       <input type="text" readOnly value={delegatedDocumentLink().url}
                         aria-label="Delegated read-only document link"
                         onFocus={event => event.currentTarget.select()} />

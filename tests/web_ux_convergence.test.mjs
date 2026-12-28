@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { activityHistory, activityState, toolPresentation } from '../web/src/tool-presentation.js';
+import { activityHistory, activityNowTools, activityPoint, activityPosition, activityState, toolCallNumbers, toolPresentation } from '../web/src/tool-presentation.js';
 import { reviewToDocuments } from '../web/src/review.js';
 import { sessionReport } from '../web/src/session-report.js';
 
@@ -99,6 +99,52 @@ test('Now prioritizes attention and questions, respecting hidden tool details', 
   pending.approval = { call_id: 'write' };
   assert.equal(now(), 'Approval pending');
   assert.equal(activityState({ pending, needs_reconciliation: true }, null, true), 'Needs attention');
+});
+
+test('Now keeps active work and failures ahead of recent successes within the call limit', () => {
+  const running = { status: 'running' };
+  const failed = { status: 'succeeded', output: { is_error: true } };
+  const recent = Array.from({ length: 20 }, (_, id) => ({ status: 'succeeded', call: { id: String(id) } }));
+  const pending = { tool_records: [failed, ...recent] };
+  assert.equal(activityState({ pending }), 'Working');
+  assert.equal(activityState({ pending }, null, true), 'Working · 1 tool issue');
+  assert.deepEqual(activityNowTools([running, ...pending.tool_records]), [running, failed, ...recent.slice(-14).reverse()]);
+});
+
+test('Activity follows an exact foreground call through refresh and settlement, never a reused call ID', () => {
+  const tool = { call: { id: 'check', name: 'bash' }, status: 'running' };
+  const pending = { run_id: 2, steer: { turn_id: 7, request_id: 'prompt' }, tool_records: [tool] };
+  const snapshot = { instance: 'owner', saved: { session_id: 's', branch_id: 'main' }, pending,
+    turns: [{ id: 2, tool_records: [tool] }] };
+  const point = activityPoint(snapshot, pending, 'check');
+  const failed = { ...tool, status: 'failed' };
+  const updated = { ...snapshot, pending: { ...pending, tool_records: [failed] } };
+  assert.deepEqual(activityPosition(updated, point), { index: 1, live: true });
+  const next = { ...updated, pending: { ...pending, run_id: 3, steer: { turn_id: 8, request_id: 'next' } } };
+  assert.equal(activityPosition(next, point), null);
+  const recorded = { id: 7, outcome: 'completed', tool_records: [failed] };
+  next.turns = [...next.turns, recorded];
+  assert.deepEqual(activityPosition(next, point), { index: 1, live: false });
+  assert.equal(activityPosition({ ...next, instance: 'other' }, point), null);
+  assert.equal(activityPosition({ ...next, saved: { ...next.saved, branch_id: 'fork' } }, point), null);
+  assert.equal(activityPosition({ ...next, turns: [recorded, recorded] }, point), null);
+  const unlinked = { ...snapshot, pending: { ...pending, steer: null } };
+  assert.equal(activityPosition(next, activityPoint(unlinked, unlinked.pending, 'check')), null);
+});
+
+test('Activity numbers calls in the complete turn and withholds ambiguous links even in Problems', () => {
+  const first = { call: { id: 'a', name: 'bash' }, status: 'succeeded' };
+  const failed = { ...first, status: 'failed' };
+  const other = { ...failed, call: { ...first.call, id: 'b' } };
+  const turn = { id: 4, tool_records: [first, failed, other] };
+  const snapshot = { instance: 'owner', turns: [turn] };
+  const [row] = activityHistory(snapshot.turns, true).rows;
+  assert.deepEqual(row.tools, [failed, other]);
+  const numbers = toolCallNumbers(row.turn.tool_records);
+  assert.equal(numbers.get('a'), null);
+  assert.equal(numbers.get('b'), 3);
+  assert.equal(activityPosition(snapshot, activityPoint(snapshot, turn, 'a')), null);
+  assert.deepEqual(activityPosition(snapshot, activityPoint(snapshot, turn, 'b')), { index: 0, live: false });
 });
 
 test('Activity filters bounded history without losing the turn that contained a tool error', () => {

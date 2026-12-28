@@ -4,7 +4,7 @@ import { toolRecordLabel } from "../model.js";
 import { currentBranch, resultPage } from "./session-catalog.js";
 import { TranscriptFind } from "./transcript-find.jsx";
 import { Icon } from "./icons.jsx";
-import { activityHistory, activityState, toolPresentation } from "./tool-presentation.js";
+import { activityHistory, activityNowTools, activityState, toolCallNumbers, toolPresentation } from "./tool-presentation.js";
 import { sessionReport } from "./session-report.js";
 
 // Closing a modal may reset selection before its action reads the composer.
@@ -342,16 +342,24 @@ export function ActivityNavigator(props) {
   const [problems, setProblems] = createSignal(false);
   const history = createMemo(() => activityHistory(props.snapshot?.turns, problems()));
   const report = createMemo(() => props.dashboard && sessionReport(props.snapshot?.turns));
-  function Tools(props) {
-    return <For each={props.records}>{tool => {
-      const { tone, status } = toolPresentation(tool);
-      const label = [toolRecordLabel(tool) + " · " + status, tool.execution_site].filter(Boolean).join(" · ");
-      const id = tool.call?.id;
-      if (props.turn && id && props.turn.tool_records.filter(record => record.call?.id === id).length === 1) {
-        return <button type="button" class={"activity-tool " + tone} data-activity-call={id}
-          title={"Show in conversation · " + label} onClick={() => props.jump(props.turn, id)}>{label} ↗</button>;
+  const pendingTools = createMemo(() => props.showTools && !props.readonly ? props.snapshot?.pending?.tool_records : null);
+  const nowTools = createMemo(() => pendingTools() ? activityNowTools(pendingTools()) : []);
+  const scope = createMemo(() => sessionTarget(props.snapshot));
+  function Tools(list) {
+    const numbers = createMemo(() => toolCallNumbers(list.turn?.tool_records));
+    const key = record => numbers().get(record.call?.id)
+      ? JSON.stringify([scope(), list.turn.run_id, list.turn.id, record.call.id]) : record;
+    return <For each={list.records} keyed={key}>{tool => {
+      const state = createMemo(() => toolPresentation(tool()));
+      const label = () => [toolRecordLabel(tool()), state().status, tool().execution_site].filter(Boolean).join(" · ");
+      const id = tool().call?.id;
+      if (numbers().get(id)) {
+        return <button type="button" class={"activity-tool " + state().tone} data-activity-call={id}
+          title={"Show in conversation · " + label()} onClick={() => props.jump(list.turn, id)}>
+          Call {numbers().get(id)} · {label()} ↗
+        </button>;
       }
-      return <span class={"activity-tool " + tone} title={label}>{label}</span>;
+      return <span class={"activity-tool " + state().tone} title={label()}>{label()}</span>;
     }}</For>;
   }
   return <div class="navigator activity-log" ref={element => { viewport = element; }}>
@@ -365,11 +373,19 @@ export function ActivityNavigator(props) {
       </Show>
     </div>
     <Show when={!props.readonly && (props.snapshot?.pending || props.snapshot?.saved || props.snapshot?.turns?.length)}>
-      <button class="activity-item" type="button" onClick={() => props.jump(null)}>
-        <strong>{props.snapshot?.saved?.title || "Agent"}</strong>
-        <span>{props.snapshot?.pending?.prompt || props.snapshot?.model || "Open conversation"}</span>
-        <Show when={props.showTools}><Tools records={props.snapshot?.pending?.tool_records?.slice(-16)} /></Show>
-      </button>
+      <div class="activity-turn activity-now" onKeyDown={navigateRows}>
+        <button class="activity-item" type="button" onClick={() => props.jump(props.dashboard ? props.snapshot?.pending : null)}>
+          <strong>{props.snapshot?.saved?.title || "Agent"}<Show when={props.dashboard && props.snapshot?.pending}> · View prompt ↗</Show></strong>
+          <span>{props.snapshot?.pending?.prompt || props.snapshot?.model || "Open conversation"}</span>
+          <Show when={!props.dashboard && nowTools().length}><Tools records={nowTools()} /></Show>
+        </button>
+        <Show when={props.dashboard && nowTools().length}>
+          <Show when={pendingTools()?.length > nowTools().length}>
+            <p class="activity-coverage">{nowTools().length} of {pendingTools()?.length} calls · Running calls and issues first. See all in Conversation.</p>
+          </Show>
+          <Tools records={nowTools()} turn={props.snapshot?.pending} />
+        </Show>
+      </div>
     </Show>
     <Show when={props.showTools && props.dashboard && !props.readonly && props.snapshot}>
       <p class="activity-coverage">Turn and tool history only. Background jobs and waits aren’t shown.</p>
@@ -401,7 +417,7 @@ export function ActivityNavigator(props) {
                   <Show when={props.showTools && !props.readonly && !props.dashboard}><Tools records={row().tools} /></Show>
                 </button>
                 <Show when={props.showTools && !props.readonly && props.dashboard}>
-                  <Tools records={row().tools} turn={row().turn} jump={props.jump} />
+                  <Tools records={row().tools} turn={row().turn} />
                 </Show>
               </div>
             }</For>

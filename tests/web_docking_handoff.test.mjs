@@ -82,6 +82,21 @@ test('cross-window Git Review origin prepares only immutable scope and ID, no pl
   assert.ok(f.calls.every(value => value.path !== '/api/workspace/action'));
 });
 
+test('popup closing during Release keeps the original Review without replay', async () => {
+  const f = fixture();
+  const id = f.document.id;
+  const notices = [];
+  const docking = f.make({
+    popup: () => ({ get closed() { return f.calls.some(call => call.path.endsWith('/release')); } }),
+    onRecovery: notice => notices.push(notice),
+  });
+  assert.equal(await docking.send(id), false);
+  assert.equal(f.document.id, id);
+  assert.deepEqual(notices, [{ documentId: id, state: 'released', checking: false }]);
+  assert.equal(await docking.checkRelease(id), null);
+  assert.deepEqual(f.calls.slice(-2).map(call => call.path), ['/api/dock/status', '/api/dock/release']);
+});
+
 test('receiving Git Review creates one exact independently loaded read-only document', async () => {
   const f = fixture();
   assert.deepEqual(await f.make().receive(ticket), {
@@ -169,9 +184,10 @@ test('distinct-Actor Agent handoff sends only exact target identity and closes s
   assert.ok(calls.every(call => !call.path.includes('/api/workspace')));
 });
 
-test('lost delegated Agent release response preserves the source and cannot cancel a committed handoff', async () => {
+test('lost delegated Agent release survives an overlapping unchanged refresh without replay', async () => {
   const calls = [];
-  const agentViews = createAgentViews({ read: async target => agentPayload(target) });
+  let held, refresh;
+  const agentViews = createAgentViews({ read: target => held?.promise ?? agentPayload(target) });
   const viewId = agentViews.open(agentTarget);
   assert.equal(await agentViews.refresh(viewId), true);
   const api = async (path, body) => {
@@ -181,9 +197,14 @@ test('lost delegated Agent release response preserves the source and cannot canc
       store_id: agentTarget.store_id, source_epoch: agentTarget.source_epoch,
     };
     if (path.endsWith('/prepare')) return { ticket, grant_generation: '9' };
-    if (path.endsWith('/status')) return { state: 'accepted', document_id: viewId };
-    if (path.endsWith('/release')) throw Object.assign(new Error('release response lost'), { status: 503 });
-    if (path.endsWith('/cancel')) throw Object.assign(new Error('already released'), { status: 409 });
+    if (path.endsWith('/status')) return {
+      state: calls.some(call => call.path.endsWith('/release')) ? 'released' : 'accepted', document_id: viewId,
+    };
+    if (path.endsWith('/release')) {
+      held = Promise.withResolvers();
+      refresh = agentViews.refresh(viewId);
+      throw Object.assign(new Error('release response lost'), { status: 503 });
+    }
     throw new Error('Unexpected delegated Agent operation ' + path);
   };
   const docking = createAgentDocking({
@@ -192,10 +213,16 @@ test('lost delegated Agent release response preserves the source and cannot canc
     navigate: () => {}, sleep: async () => {},
   });
   await assert.rejects(docking.send(viewId, 'bob'), /release response lost/);
+  assert.equal(agentViews.get(viewId).pending, true);
+  held.resolve(agentPayload(agentTarget));
+  assert.equal(await refresh, true);
+  agentViews.updateView(viewId, { find: { query: 'private' } });
+  assert.equal(await docking.checkRelease(viewId), 'released');
   assert.equal(agentViews.get(viewId).snapshot.title, 'Private delegated Agent');
   assert.deepEqual(calls.slice(-2).map(call => call.path), [
-    '/api/dock/agent/release', '/api/dock/agent/cancel',
+    '/api/dock/agent/release', '/api/dock/agent/status',
   ]);
+  assert.deepEqual(calls.at(-1).body, calls.at(-2).body);
 });
 
 test('delegated Agent receiver uses only its ticket reader and scrubs on known revoke', async () => {
@@ -343,13 +370,10 @@ test('lost delegated File release response preserves source and cannot pretend t
       store_id: 'store-team', source_epoch: 'owner-epoch',
     };
     if (path.endsWith('/prepare')) return { ticket, grant_generation: '31' };
-    if (path.endsWith('/status')) return { state: 'accepted', document_id: document.id };
-    if (path.endsWith('/release')) {
-      throw Object.assign(new Error('release response lost'), { status: 503 });
-    }
-    if (path.endsWith('/cancel')) {
-      throw Object.assign(new Error('already committed'), { status: 409 });
-    }
+    if (path.endsWith('/status')) return {
+      state: calls.some(call => call.path.endsWith('/release')) ? 'revoked' : 'accepted', document_id: document.id,
+    };
+    if (path.endsWith('/release')) return { state: 'released', document_id: 'different' };
     throw new Error('Unexpected delegated Surface operation ' + path);
   };
   const docking = createDelegatedSurfaceDocking({
@@ -357,10 +381,13 @@ test('lost delegated File release response preserves source and cannot pretend t
     makeLink: value => 'https://owner.invalid/#aw-surface-dock=' + value,
   });
   await assert.rejects(docking.send(document.id, 'bob'), /release response lost/);
+  assert.equal(await docking.checkRelease(document.id), 'unavailable');
+  assert.equal(await docking.checkRelease(document.id), null);
   assert.equal(document.data.text, 'release loss bytes');
   assert.deepEqual(calls.slice(-2).map(call => call.path), [
-    '/api/dock/surface/release', '/api/dock/surface/cancel',
+    '/api/dock/surface/release', '/api/dock/surface/status',
   ]);
+  assert.deepEqual(calls.at(-1).body, calls.at(-2).body);
 });
 
 test('delegated File receiver restores bounded Find, caret and scroll before acceptance', async () => {
@@ -515,7 +542,7 @@ test('delegated presentation fingerprint mismatch cannot accept or retain receiv
   assert.equal(calls.some(call => call.path.endsWith('/accept')), false);
 });
 
-test('known delegated File revoke after acceptance closes and scrubs the exact receiver document', async () => {
+function delegatedFileReceiver(heartbeat, options = {}) {
   const views = createWorkspaceViews({ request: async () => { throw new Error('ordinary reader must not run'); } });
   const api = async path => {
     if (path.endsWith('/receive')) return {
@@ -529,15 +556,34 @@ test('known delegated File revoke after acceptance closes and scrubs the exact r
         text: 'must be scrubbed', read_only: true },
     };
     if (path.endsWith('/accept')) return { state: 'accepted' };
-    if (path.endsWith('/heartbeat')) throw Object.assign(new Error('grant revoked'), { status: 403 });
+    if (path.endsWith('/heartbeat')) return heartbeat();
     throw new Error('Unexpected delegated Surface operation ' + path);
   };
-  let id;
-  const docking = createDelegatedSurfaceDocking({
-    api, views, sleep: async () => {}, onReceiveDocument: value => { id = value; },
+  const docking = createDelegatedSurfaceDocking({ api, views, sleep: async () => {}, ...options });
+  return { docking, views };
+}
+
+test('delegated File heartbeats require the original rendered document after acceptance', async () => {
+  for (const change of ['hide', 'refresh']) {
+    let rendered = true, heartbeats = 0, id;
+    const { docking, views } = delegatedFileReceiver(() => ({ state: ++heartbeats === 1 ? 'confirming' : 'released' }), {
+      onReceiveDocument: value => { id = value; }, isRendered: () => rendered,
+      sleep: async () => {
+        if (change === 'hide') rendered = false;
+        else await views.refreshDocument(id);
+      },
+    });
+    await assert.rejects(docking.receive(ticket), /not confirmed/);
+    assert.equal(heartbeats, 1);
+    assert.ok(views.getDocument(id).data, 'loss of liveness is not proof of denial');
+  }
+});
+
+test('known delegated File revoke after acceptance closes and scrubs the exact receiver document', async () => {
+  const { docking, views } = delegatedFileReceiver(() => {
+    throw Object.assign(new Error('grant revoked'), { status: 403 });
   });
   await assert.rejects(docking.receive(ticket), /revoked/);
-  assert.equal(views.getDocument(id), null);
   assert.deepEqual(views.listDocuments(), []);
 });
 

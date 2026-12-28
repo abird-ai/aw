@@ -331,6 +331,12 @@ view intact. A lost acknowledgment is **unknown**, not confirmation;
 an existing authorized read-only receiver view remains inspectable
 without replaying effects or silently transferring additional authority.
 
+After a lost Release response, use **Check handoff status** in the
+original tab. It asks about that handoff only, never resends Release or
+closes the source. Check the receiver before closing either tab. **Dismiss**
+forgets the check, not the transfer. The proof lives only in the current
+page and expires; replacing the original document invalidates it.
+
 The same **Move Review to a new window** control is available for a
 loaded, retained **immutable Git Review**. The owner rechecks its exact
 Git source, worktree scope and Review ID on prepare, inspection,
@@ -547,6 +553,8 @@ without discarding a draft or requesting a reset.
   after a failed, interrupted or denied tool. Select a turn to inspect its
   prompt or a recorded tool to focus that call in the conversation.
   **Back to Activity** or **Esc** on the target returns to the filtered row.
+  The live list prioritizes running and failed calls in its 16 slots.
+  A call follows settlement only when the same Turn and call still match.
   **Dashboard** shows reported checklist progress. **Now** prioritizes
   reconciliation, approvals and questions ahead of running tools. With tool
   details enabled it names a single running tool and its execution site, or

@@ -10,13 +10,13 @@ const snapshot = Object.freeze({ kind: 'file', text: 'synthetic content never tr
 const target = Object.freeze({ source_id: owner.source_id, scope_id: owner.scope_id, path: 'fixture.rs' });
 const later = () => new Promise(resolve => setImmediate(resolve));
 
-function caseOwner({ crashAfterAccept = false, loseReleaseResponse = false } = {}) {
+function caseOwner({ crashAfterAccept = false, loseReleaseResponse = false, inspect, ttl = 90_000 } = {}) {
   let state = 'prepared', confirmationRequested = false, confirmed = false;
   let retired = false, registered = 0, released = false, sourceClosed = false;
   let original = { id: 'workspace-document-1', containerId: 'original-file-view',
     kind: 'file', target, data: snapshot, pending: false, error: '', unavailable: false };
   let receiving = null, receiverTask;
-  const calls = [];
+  const calls = [], notices = [];
   const credentials = registered => ({
     ...owner, window_id: (registered === 1 ? 'b' : 'd').repeat(64),
     window_proof: (registered === 1 ? 'c' : 'e').repeat(64),
@@ -24,7 +24,7 @@ function caseOwner({ crashAfterAccept = false, loseReleaseResponse = false } = {
   async function api(route, body) {
     calls.push({ route, body });
     if (route.endsWith('register')) return credentials(++registered);
-    if (route.endsWith('prepare')) return { state: 'prepared', ticket };
+    if (route.endsWith('prepare')) return { state: 'prepared', ticket, expires_in_ms: ttl };
     if (route.endsWith('inspect')) return { kind: 'file', ...owner, path: target.path };
     if (route.endsWith('accept')) {
       if (state !== 'prepared' || retired) throw Object.assign(Error('not available'), { status: 409 });
@@ -47,6 +47,7 @@ function caseOwner({ crashAfterAccept = false, loseReleaseResponse = false } = {
       return { state: confirmed ? 'accepted' : 'confirming' };
     }
     if (route.endsWith('status')) {
+      if (released && inspect) return inspect();
       if (retired) return { state: 'receiver_unavailable', document_id: original?.id || 'workspace-document-1' };
       if (state === 'prepared') return { state, document_id: original.id };
       return { state: state === 'released' ? 'released' : (confirmed ? 'accepted' : 'confirming'),
@@ -55,7 +56,7 @@ function caseOwner({ crashAfterAccept = false, loseReleaseResponse = false } = {
     if (route.endsWith('release')) {
       if (!confirmed || retired || state !== 'accepted') throw Object.assign(Error('missing recent ACK'), { status: 409 });
       state = 'released'; released = true;
-      if (loseReleaseResponse) throw Error('HTTP release response lost');
+      if (loseReleaseResponse) throw Error('HTTP release response lost: ' + body.window_proof);
       return { state: 'released', document_id: original.id };
     }
     if (route.endsWith('retire')) { retired = true; return { state: 'retired' }; }
@@ -91,6 +92,7 @@ function caseOwner({ crashAfterAccept = false, loseReleaseResponse = false } = {
   });
   const source = createDocumentDocking({
     api, views: originalViews, currentOwner: () => owner, select: () => {},
+    onRecovery: status => notices.push(status),
     close: id => {
       assert.equal(id, original.id);
       assert.equal(state, 'released');
@@ -105,7 +107,8 @@ function caseOwner({ crashAfterAccept = false, loseReleaseResponse = false } = {
     isRendered: () => true,
   });
   return {
-    source, receiver, api, calls,
+    source, receiver, api, calls, notices,
+    replaceDocument() { original = { ...original }; },
     get receiverTask() { return receiverTask; },
     get original() { return original; },
     get received() { return receiving; },
@@ -153,7 +156,9 @@ test('receiver crash after accept but before live confirmation keeps original do
 
 test('ambiguous origin release response never destroys the original tab or duplicates effects', async () => {
   const t = caseOwner({ loseReleaseResponse: true });
-  await assert.rejects(t.source.send('workspace-document-1'), /response lost/);
+  const id = t.original.id;
+  await assert.rejects(t.source.send(id), error => /response lost/.test(error.message)
+    && !error.message.includes('c'.repeat(64)));
   assert.deepEqual(await t.receiverTask, {
     containerId: 'receiver-files', documentId: 'receiver-document-1',
   });
@@ -161,5 +166,64 @@ test('ambiguous origin release response never destroys the original tab or dupli
   assert.equal(t.sourceClosed, false, 'client cannot assume success without exact response');
   assert.equal(t.original.data, snapshot);
   assert.equal(t.released, true);
-  assert.equal(t.calls.filter(x => x.route.endsWith('release')).length, 1);
+  assert.deepEqual(t.notices, [{ documentId: id, state: 'unknown', checking: false }]);
+  const release = t.calls.find(x => x.route.endsWith('/release'));
+  assert.equal(await t.source.checkRelease('another-document'), null);
+  assert.equal(await t.source.checkRelease(id), 'released');
+  assert.equal(await t.source.checkRelease(id), null);
+  assert.deepEqual(t.calls.slice(t.calls.indexOf(release) + 1).filter(x => !x.route.endsWith('/heartbeat')),
+    [{ route: '/api/dock/status', body: release.body }]);
+  assert.deepEqual(t.notices.at(-1), { documentId: id, state: 'released', checking: false });
+  assert.equal(t.sourceClosed, false, 'even a recovered release cannot close the tab');
+  t.source.dismissRelease();
+  assert.equal(t.notices.at(-1), null);
+});
+
+test('checks require exact status, never retry effects, and retire lost authority', async () => {
+  const id = 'workspace-document-1';
+  const replies = [
+    { state: 'released', document_id: 'other' }, { state: 'accepted', document_id: id },
+    new Error(ticket), Object.assign(new Error(ticket), { status: 404 }),
+  ];
+  const t = caseOwner({ loseReleaseResponse: true, inspect() {
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return reply;
+  } });
+  await assert.rejects(t.source.send(id), /response lost/);
+  await t.receiverTask;
+  const start = t.calls.length;
+  for (const expected of ['unknown', 'pending', 'unknown', 'unavailable', null]) {
+    assert.equal(await t.source.checkRelease(id), expected);
+  }
+  assert.deepEqual(t.calls.slice(start).map(x => x.route), Array(4).fill('/api/dock/status'));
+  assert.equal(t.notices.at(-1).state, 'unavailable');
+  assert.ok(!JSON.stringify(t.notices).includes(ticket));
+  assert.equal(t.original.data, snapshot);
+});
+
+test('delayed status cannot cross document replacement, logout or the original deadline', async context => {
+  let now = Date.now();
+  context.mock.method(Date, 'now', () => now);
+  for (const change of ['replace', 'logout', 'expiry']) {
+    const held = Promise.withResolvers();
+    const t = caseOwner({ loseReleaseResponse: true, inspect: () => held.promise, ttl: 5_000 });
+    const id = t.original.id;
+    await assert.rejects(t.source.send(id), /response lost/);
+    await t.receiverTask;
+    const checking = t.source.checkRelease(id);
+    const count = t.calls.length;
+    assert.equal(t.notices.at(-1).checking, true);
+    assert.equal(await t.source.checkRelease(id), null, 'no concurrent lookups');
+    if (change === 'replace') t.replaceDocument();
+    else if (change === 'logout') t.source.reset();
+    else now += 5_000;
+    held.resolve({ state: 'released', document_id: id });
+    assert.equal(await checking, null);
+    assert.equal(await t.source.checkRelease(id), null);
+    assert.equal(t.notices.at(-1)?.state, change === 'expiry' ? 'unavailable' : undefined);
+    assert.equal(t.calls.length, count);
+    assert.equal(t.original.data, snapshot);
+    t.source.dispose();
+  }
 });

@@ -233,7 +233,10 @@ body.resizing-sidebar {
 .family-member small { font-size: 12px; color: var(--muted); }
 .activity-surface .activity-item { padding: 12px; font-size: 13px; border-bottom: 1px solid var(--border); }
 .activity-surface .activity-item > * { white-space: normal; overflow-wrap: anywhere; }
+.activity-surface .activity-now .activity-item > span { white-space: nowrap; }
+.activity-surface .activity-now .activity-coverage { margin: 4px 12px; }
 .activity-surface .navigator-caption { font-size: 13px; flex-wrap: wrap; }
+.activity-surface .navigator-caption > span:first-child { white-space: normal; overflow-wrap: anywhere; }
 .activity-surface .navigator-status { color: var(--primary); }
 .activity-surface .activity-turn { border-bottom: 1px solid var(--border); padding-block: 4px; }
 .activity-turn .activity-item { border-bottom: none; }
@@ -249,7 +252,8 @@ body.resizing-sidebar {
   border-radius: 2px;
   overflow-wrap: anywhere;
 }
-.activity-turn > button.activity-tool:hover { background: var(--hover); color: var(--fg); }
+.activity-turn > button.activity-tool:is(:hover, :focus-visible) { background: var(--hover); color: var(--fg); }
+.activity-turn > button.activity-tool:active { background: var(--selected); }
 .activity-surface .segmented { width: auto; }
 .activity-surface .segmented button { flex: auto; }
 .sidebar-activity .return-document { margin: 0 10px 6px; background: var(--surface); color: var(--primary); }
@@ -266,7 +270,8 @@ body.resizing-sidebar {
   font-size: 12px;
   color: var(--muted);
 }
-.activity-log > .activity-item { flex: none; max-height: 32%; overflow-y: auto; }
+.sidebar .activity-now { flex: none; max-height: 32%; overflow-y: auto; }
+.sidebar .activity-now .activity-item { border-bottom: 1px solid var(--border); outline-offset: -2px; }
 .activity-log .segmented { width: 100%; }
 .activity-log .segmented button { flex: 1; }
 .activity-item:hover, .activity-item:focus-visible { background: var(--hover); }
@@ -3120,6 +3125,7 @@ html.aw-theme-resolved .command-menu {
   .sidebar .nav-tab, .dashboard-presets button, .review-switch button, .welcome-actions button, .preview-back,
   .workspace-chrome button, .workspace-target-switch { min-height: 44px; min-width: 38px; }
   .dock-divider { height: 12px; }
+  .activity-surface button.activity-tool, .activity-back, .now-line,
   .sidebar .nav-row, .sidebar .navigator-search, .settings-tabs button,
   .command-center .quiet, .dashboard-draft, .dashboard-filter, .minimal-status button, .draft-place button,
   .composer :is(.send, .model-select), .composer .prompt-attachments button:not(.attachment-file) { min-height: 44px; }
