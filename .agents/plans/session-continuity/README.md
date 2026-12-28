@@ -61,6 +61,44 @@ Sessions continue. A missed deadline earns one due check, not a burst.
   JSONL history do not provide this durable Queue. Label those limits rather
   than silently writing prompts to disk or offering false recovery.
 
+## Input origin and history filters
+
+**Different in AW, identical to the model.** If a person and a loop both send
+“continue”, both become ordinary `user` messages. For the same content and
+context, changing only origin or tags must not change the model request.
+No automatic prefix, name, wrapper, system hint, Tool result or source tag.
+A plugin can identify itself in its own prompt. Keep existing explicit
+[Event payloads](../../../crates/aw-store/src/event_input.rs) intact.
+
+- Record origin **per submitted Input**, including queued follow-ups and
+  same-Turn steer/interrupt text. Separate who supplied it from how it
+  arrived. A person's queued message stays human; an automatic follow-up
+  under that person's account stays automation.
+- Reserve origin tags for the admitting host: human, automation, other Agent
+  or unknown. Derive them from the submission path, not words, role, payer,
+  Session type or caller ID alone. Keep optional bounded, namespaced tags
+  such as `plugin:ralph` separate. No built-in loop or special plugin role.
+  A tag cannot claim human origin, grant authority or prove approval.
+- Bind attribution to the exact input revision and resulting Turn or
+  [segment](../../../crates/aw-agent-core/src/journal.rs). Keep it through
+  queue delivery, restart, retry and inherited history. A retry isn't a new
+  user message. Don't guess missing or imported provenance. Do not keep
+  another copy of the prompt to tag it.
+- Offer **All**, **User messages**, **User turns** and source/tag filters.
+  **User messages** shows human inputs only, optionally just mine. **User
+  turns** includes replies and Tools when all contributing inputs are human.
+  A human steer during an automated Turn appears in **User messages**, not
+  **User turns**. Don't label mixed or unknown text as purely human.
+- Apply the selected view to transcript search, previews and Previous/Next
+  prompt recall. In a user-only view, skip loop prompts on Ctrl+P/Ctrl+N.
+  Filter before truncating or collapsing repeated text. Page within existing
+  bounds so a long loop doesn't bury the last human prompt.
+  Restore the draft when leaving recall. Reveal the original Turn in place.
+- Filter authorized history only. Hidden items stay in model context, usage,
+  budgets and recovery. Never expose private tag details or hidden counts
+  to unauthorized readers. Keep tags out of provider messages, public
+  message digests, automatic summaries and model-facing history tools.
+
 ## Decide from evidence, not an error string
 
 | Evidence | Owner action |

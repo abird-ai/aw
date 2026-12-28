@@ -22,6 +22,11 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   attempt and child limits. Sponsored forks accept a host-supplied
   [BudgetIssuer](../../../crates/aw-store/src/resources/sponsored_fork/issuer.rs).
   None supplies general recurring Session, Workspace or user spending caps.
+- [#automation](../../docs/WORKSPACE.md#finding-automated-work) groups whole
+  Sessions. [Native recall](../../../src/workspace/ui/interaction.rs) reads
+  up to 128 recent Turns and collapses consecutive equal prompts.
+  [Role and actor](../../../crates/aw-agent-core/src/conversation.rs) alone
+  don't establish who supplied each message.
 
 ## Uncommitted
 
@@ -41,11 +46,16 @@ which owner may change each one. Integrate shared changes once, then E–F.
   fencing, including owner death after claim but before admission. Check
   claimant plus generation at admission, not just `claimed` state. Share the
   due-time calculation between settlement and explicit scheduling.
-- [ ] **C · Queue and controls.** Reuse keyed publication and status reads.
+- [ ] **C1 · Queue and controls.** Reuse keyed publication and status reads.
   Close gaps before Run admission and after settlement. Keep unanswered text
   recoverable even if a Run failed. Unify native and web follow-ups, ordering,
   hold, resume, stop and stale controls. Don't let a delayed retry consume
   the next Input.
+- [ ] **C2 · [Input origin and history filters](README.md#input-origin-and-history-filters).**
+  Reuse submission, Queue, segment and history evidence. Cover direct,
+  plugin, scheduled, Event and delegated work. Keep source and custom tags
+  separate from prompt data. Share the authorized filter across SDK, CLI,
+  native and browser history, previews and recall. Preserve Session grouping.
 - [ ] **D · Clients.** Expose effective policy/source and a single view of
   pending work, due time, reason, attempts, blocked items and available
   actions in CLI, SDK, native and web. Show budget source, spent, held,
@@ -74,6 +84,10 @@ which owner may change each one. Integrate shared changes once, then E–F.
   verify one renewal, no duplicate charge or catch-up, no monthly-cap bypass
   and ordered continuation only when allowed. Cover a local clock change and
   a request with no enforceable upper bound.
+- [ ] Send identical human and loop prompts. Compare captured model requests
+  with origin alone varied. After a long loop, mixed steer and restart,
+  recover the human prompt in Previous/Next and previews, exclude mixed
+  Turns from pure user Turns, then reveal the full unchanged history.
 - [ ] Extend the [follow-up journey](../../../examples/sdk-client/test_web_followup.py)
   and native equivalent: queue two messages, steer, interrupt or kill the
   owner, reopen twice. Check ordered delivery, stale-control disposition,
