@@ -286,6 +286,7 @@ impl JobObservation {
     pub fn running_process(&self) -> bool; // selected, Running, not cancelling/ambiguous
 }
 impl JobManager {
+    pub fn observe_job(&self, reference: &JobRef) -> Result<JobObservation, Error>;
     pub fn observe_for_owner(
         &self, reference: &JobRef, owner: OutputOwner,
     ) -> Result<JobObservation, Error>;
@@ -299,10 +300,12 @@ file-filtered rows or a new durable field. No change to signed request binding. 
 is display-only, never an execution identity, grant, result or replacement for
 the actual command or Batch operations in approvals.
 
-Check exposure and exact owner/selection before disclosure. Use a coherent
-manager revision and the selected owner's leases only. Never infer Process
-from `total == 1`; use the immutable kind at admission. A Graph root never
-borrows a sibling's terminal or deadline. No read, credit, ACK or new owner.
+Check exposure and exact owner/selection before disclosure. Use `observe_job`
+for the original Job owner, `observe_for_owner` for a specific lease owner.
+Both sample one manager revision and only the selected owner's obligations.
+Never infer Process from `total == 1`; use the immutable kind at admission.
+A Graph root never borrows a node's terminal or deadline, even at handoff.
+No read, credit, ACK or new owner.
 Use existing `spool_usage()` only for a host authorized to show that entire
 session's pressure; do not infer global usage from one owner's obligations.
 
@@ -755,8 +758,7 @@ impl JobManager {
 }
 
 // Same final observation on immediate return, settlement and wait expiry.
-let owner = shared.job_output_owner(id)?;
-let job = shared.observe_for_owner(&reference, owner)?;
+let job = shared.observe_job(&reference)?;
 let advice = if turn_advice && job.running_process() && !entry.cancel.is_cancelled() {
     entry.process_clocks.get(&coordinate)
         .and_then(|&(at, secs)| deadline_advice(at, secs, TokioInstant::now()))

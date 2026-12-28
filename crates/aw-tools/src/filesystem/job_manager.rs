@@ -2140,12 +2140,29 @@ impl JobManager {
         self.with_exposed(id, |managed| Self::snapshot(id, managed))
     }
 
+    /// Observe an exposed Job for its original output owner. As with
+    /// job_output_owner, the host must authorize this scope first.
+    pub fn observe_job(
+        &self,
+        reference: &crate::execution_ref::JobRef,
+    ) -> Result<JobObservation, Error> {
+        self.observe(reference, None)
+    }
+
     /// One exposed revision and this owner's obligations, without reading or
     /// crediting output. Hosts still authorize the reference and the owner.
     pub fn observe_for_owner(
         &self,
         reference: &crate::execution_ref::JobRef,
         owner: OutputOwner,
+    ) -> Result<JobObservation, Error> {
+        self.observe(reference, Some(owner))
+    }
+
+    fn observe(
+        &self,
+        reference: &crate::execution_ref::JobRef,
+        owner: Option<OutputOwner>,
     ) -> Result<JobObservation, Error> {
         let id = reference.job().as_str();
         self.with_exposed(id, |managed| {
@@ -2158,7 +2175,9 @@ impl JobManager {
                 .map(|n| Self::node_status(managed, n))
                 .transpose()?;
             let mut outstanding = OutputObligation::default();
-            let mut known = owner == managed.job_owner()?;
+            let original = managed.job_owner()?;
+            let owner = owner.unwrap_or(original);
+            let mut known = owner == original;
             for ((index, _), handle) in &managed.outputs {
                 if coordinate.is_some_and(|n| n != *index) {
                     continue;

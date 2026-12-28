@@ -59,31 +59,25 @@ fn graph_error(primary: Primary) -> bool {
     matches!(primary, Primary::Fail | Primary::Mixed | Primary::Unknown)
 }
 
-fn handoff_receipt(
-    host: &crate::job_host::JobHost,
-    id: &str,
-    snapshot: &aw_tools::filesystem::job_manager::Snapshot,
-    budget: usize,
-) -> Result<ToolOutput> {
+fn handoff_receipt(host: &crate::job_host::JobHost, id: &str, budget: usize) -> Result<ToolOutput> {
     let reference = host.job_ref(id, None)?;
-    let content = aw_tools::receipt::render_handoff(
+    let job = host
+        .manager()
+        .observe_job(&reference)
+        .map_err(|_| Error::Protocol("exposed Job status unavailable"))?;
+    let budget = budget.min(aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES);
+    let mut content = aw_tools::receipt::render_handoff(
         &reference,
-        snapshot,
-        if snapshot.lifecycle == aw_tools::filesystem::job::Lifecycle::Terminal
-            && snapshot.total == 1
-        {
-            host.manager()
-                .process_terminal(id, 1)
-                .map_err(|_| Error::Protocol("Job Process terminal facts unavailable"))?
-        } else {
-            None
-        },
-        budget.min(aw_tools::filesystem::job_manager::MAX_COMPACT_JOB_STATUS_BYTES),
+        &job.snapshot,
+        job.node.as_ref().and_then(|n| n.terminal),
+        budget,
     )
     .map_err(|_| Error::Protocol("cannot render typed compact handoff receipt"))?;
+    aw_tools::receipt::append_observation_hints(&mut content, &job, None, budget);
     Ok(ToolOutput {
         content,
-        is_error: snapshot
+        is_error: job
+            .snapshot
             .summary
             .is_some_and(|summary| graph_error(summary.0)),
         truncated: false,
@@ -157,6 +151,11 @@ fn semantic_constructor_arguments(arguments: &Value) -> Result<Value> {
     Ok(semantic)
 }
 
+fn background_parameter() -> Value {
+    json!({"type":"boolean","default":false,
+        "description":"Return the Job reference immediately instead of waiting. Does not extend the execution deadline."})
+}
+
 fn batch_parameters_with_background(
     tools: Vec<aw_tools::filesystem::batch::NodeTool>,
     wake_capable: bool,
@@ -166,10 +165,7 @@ fn batch_parameters_with_background(
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
-        properties.insert(
-            "background".into(),
-            json!({"type":"boolean","default":false}),
-        );
+        properties.insert("background".into(), background_parameter());
         if wake_capable {
             properties.insert("wake".into(), constructor_event_rules_schema());
         }
@@ -225,10 +221,7 @@ impl Tool for JobShell {
             .get_mut("properties")
             .and_then(Value::as_object_mut)
         {
-            properties.insert(
-                "background".into(),
-                json!({"type":"boolean","default":false}),
-            );
+            properties.insert("background".into(), background_parameter());
             if self
                 .runtime
                 .upgrade()
@@ -333,11 +326,7 @@ impl Tool for JobShell {
                 StartDecision::New(started) => started,
                 StartDecision::Existing { id, host } => {
                     host.expose(&id)?;
-                    let snapshot = host
-                        .manager()
-                        .runtime_snapshot(&id)
-                        .map_err(|_| Error::Protocol("replayed shell Job is unavailable"))?;
-                    return handoff_receipt(&host, &id, &snapshot, direct_budget);
+                    return handoff_receipt(&host, &id, direct_budget);
                 }
                 StartDecision::Unknown => {
                     return Ok(ToolOutput::error(
@@ -348,13 +337,8 @@ impl Tool for JobShell {
             let mut handoff = HandoffGuard::new(started.host.clone(), started.id.clone());
             if run_background {
                 handoff.expose()?;
-                let snapshot = started
-                    .host
-                    .manager()
-                    .runtime_snapshot(&started.id)
-                    .map_err(|_| Error::Protocol("new Process Job status unavailable"))?;
                 drop(started.task);
-                return handoff_receipt(&started.host, &started.id, &snapshot, direct_budget);
+                return handoff_receipt(&started.host, &started.id, direct_budget);
             }
             let completed = tokio::select! {
                 result = &mut started.task => result,
@@ -380,7 +364,7 @@ impl Tool for JobShell {
             };
             if snapshot.journal_unknown {
                 handoff.expose()?;
-                return handoff_receipt(&started.host, &started.id, &snapshot, direct_budget);
+                return handoff_receipt(&started.host, &started.id, direct_budget);
             }
             let primary = snapshot
                 .summary
@@ -399,12 +383,26 @@ impl Tool for JobShell {
                 let result = page(OutputStream::Result)?;
                 ToolOutput::error(String::from_utf8_lossy(&result.bytes))
             } else {
-                let exit = terminal.map_or(ProcessExit::Unknown, |fact| fact.exit);
+                // Inline results retire the hidden Job. Never discard the only
+                // explanation for a failed zero exit or incomplete output.
+                let header = match terminal {
+                    Some(fact)
+                        if fact.stop.is_some()
+                            || fact.occupancy == aw_tools::filesystem::runner::Occupancy::Live
+                            || fact.status().incomplete =>
+                    {
+                        format!("outcome={} {}", primary.as_str(), fact.status_detail())
+                    }
+                    _ => format!(
+                        "exit: {}",
+                        terminal.map_or(ProcessExit::Unknown, |fact| fact.exit)
+                    ),
+                };
                 let stdout = page(OutputStream::Stdout)?;
                 let stderr = page(OutputStream::Stderr)?;
                 ToolOutput {
                     content: format!(
-                        "exit: {exit}\nstdout:\n{}\nstderr:\n{}",
+                        "{header}\nstdout:\n{}\nstderr:\n{}",
                         String::from_utf8_lossy(&stdout.bytes),
                         String::from_utf8_lossy(&stderr.bytes),
                     ),
@@ -414,7 +412,7 @@ impl Tool for JobShell {
             };
             if direct.content.len() > direct_budget {
                 handoff.expose()?;
-                let output = handoff_receipt(&started.host, &started.id, &snapshot, direct_budget)?;
+                let output = handoff_receipt(&started.host, &started.id, direct_budget)?;
                 output.validate()?;
                 Ok(output)
             } else {
@@ -574,11 +572,7 @@ impl Tool for Batch {
                         ));
                     }
                     host.expose(&id)?;
-                    let snapshot = host
-                        .manager()
-                        .runtime_snapshot(&id)
-                        .map_err(|_| Error::Protocol("replayed batch Job is unavailable"))?;
-                    return handoff_receipt(&host, &id, &snapshot, direct_budget);
+                    return handoff_receipt(&host, &id, direct_budget);
                 }
                 StartDecision::Unknown => {
                     if self.source_backed() {
@@ -592,13 +586,8 @@ impl Tool for Batch {
             let mut handoff = HandoffGuard::new(started.host.clone(), started.id.clone());
             if run_background {
                 handoff.expose()?;
-                let snapshot = started
-                    .host
-                    .manager()
-                    .runtime_snapshot(&started.id)
-                    .map_err(|_| Error::Protocol("new Graph Job status unavailable"))?;
                 drop(started.task);
-                return handoff_receipt(&started.host, &started.id, &snapshot, direct_budget);
+                return handoff_receipt(&started.host, &started.id, direct_budget);
             }
             let completed = tokio::select! {
                 result = &mut started.task => result,
@@ -642,7 +631,7 @@ impl Tool for Batch {
             }
             if snapshot.journal_unknown {
                 handoff.expose()?;
-                return handoff_receipt(&started.host, &started.id, &snapshot, direct_budget);
+                return handoff_receipt(&started.host, &started.id, direct_budget);
             }
             let rendered = started
                 .host
@@ -663,7 +652,7 @@ impl Tool for Batch {
                 return Ok(output);
             }
             handoff.expose()?;
-            let output = handoff_receipt(&started.host, &started.id, &snapshot, direct_budget)?;
+            let output = handoff_receipt(&started.host, &started.id, direct_budget)?;
             output.validate()?;
             Ok(output)
         })
@@ -1190,7 +1179,7 @@ mod tests {
         let started = Batch::new(runtime.clone())
             .execute(
                 ctx.clone(),
-                &json!({"ops":[["bash",{"command":"printf shell-start"}]],"background":true}),
+                &json!({"desc":"Check the shell","ops":[["bash",{"command":"printf shell-start"}]],"background":true}),
             )
             .await
             .unwrap();
@@ -1200,6 +1189,8 @@ mod tests {
         let status = wait_terminal(&runtime, &ctx, &reference).await;
         assert!(status.contains("graph settled") && status.contains("outcome=ok"));
         assert!(!status.contains("exit="), "Graph root is not the Process");
+        let handoff = handoff_receipt(&runtime.host_for(&ctx).unwrap(), id, 1024).unwrap();
+        assert!(handoff.content.contains("Check the shell") && !handoff.content.contains("exit="));
         let read = JobsTool::new(runtime.clone(), JobsKind::Read);
         let stdout = read
             .execute(ctx.clone(), &json!({"ref":node,"view":"stdout"}))
@@ -1311,11 +1302,24 @@ mod tests {
         let (root, _agent, runtime, ctx, shell) = shell_fixture();
         let tool = JobShell::new(runtime.clone(), shell);
         let output = tool
-            .execute(ctx, &json!({"command":"printf nope; exit 7"}))
+            .execute(ctx.clone(), &json!({"command":"printf nope; exit 7"}))
             .await
             .unwrap();
         assert!(output.is_error);
         assert!(output.content.starts_with("exit: 7\nstdout:\nnope"));
+        #[cfg(target_os = "linux")]
+        {
+            let mut ctx = ctx;
+            ctx.call_id = "child-left-running".into();
+            let output = tool
+                .execute(ctx, &json!({"command":"sleep 30 & exit 0"}))
+                .await
+                .unwrap();
+            assert!(
+                output.is_error && output.content.contains("exit=0 occupancy=live"),
+                "{output:?}"
+            );
+        }
         let _ = fs::remove_dir_all(root);
     }
 

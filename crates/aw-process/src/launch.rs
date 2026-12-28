@@ -134,8 +134,8 @@ mod linux {
                 // A launcher lost after the private wait report cannot undo
                 // that observation. A conflicting normal exit is ambiguous.
                 return match launcher {
-                    ProcessExit::Code(_) => (ProcessExit::Unknown, None, Occupancy::Unknown),
-                    _ => (exit, None, Occupancy::Unknown),
+                    ProcessExit::Code(_) => (ProcessExit::Unknown, stop, Occupancy::Unknown),
+                    _ => (exit, stop, Occupancy::Unknown),
                 };
             }
             if let Some(before) = self.before_stop {

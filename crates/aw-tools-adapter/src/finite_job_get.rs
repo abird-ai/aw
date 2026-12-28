@@ -162,19 +162,28 @@ impl JobRuntime {
         conditional_snapshot(host, &id, node, revision, wait_ms, ctx).await?;
         status.check()?;
         let reference = host.job_ref(&id, node)?;
-        let manager = host.manager();
-        let observed = manager
-            .job_output_owner(&id)
-            .and_then(|owner| manager.observe_for_owner(&reference, owner))
+        let observed = host
+            .manager()
+            .observe_job(&reference)
             .map_err(|_| Error::Denied("Job status is unavailable"))?;
         let mut content = aw_tools::receipt::render_observation_facts(&observed, budget)
             .map_err(|_| Error::Limit("Job status exceeds result budget"))?;
         append_finite_provenance(host, &id, budget, &mut content)?;
-        aw_tools::receipt::append_observation_hints(&mut content, &observed, None, budget);
+        // A description must not crowd out the tail marker on a narrow get.
+        let hint_budget = if matches!(tail, StatusTail::None) {
+            budget
+        } else {
+            budget.saturating_sub("\ntail=budget".len())
+        };
+        aw_tools::receipt::append_observation_hints(&mut content, &observed, None, hint_budget);
         // Keep optional bytes local until status and tail share the original
         // Actor's final authority check. Producer proof remains preflight.
         let metadata_len = content.len();
-        let payload = tail.append(host, &id, budget, &mut content)?;
+        let payload = if metadata_len > hint_budget && !tail.is_explicit() {
+            None
+        } else {
+            tail.append(host, &id, budget, &mut content)?
+        };
         match status.check_delivery(payload) {
             Err(Error::Denied(_)) if payload.is_some() && !tail.is_explicit() => {
                 content.truncate(metadata_len);
@@ -314,7 +323,7 @@ impl<'a> StatusTail<'a> {
             return Ok(None);
         }
         // Lossy UTF-8 can expand threefold. Reserve status and markers first.
-        let capacity = budget.saturating_sub(content.len().saturating_add(128)) / 3;
+        let capacity = budget.saturating_sub(content.len().saturating_add(160)) / 3;
         let take = (*limit).min(capacity);
         if take == 0 {
             content.push_str("\ntail=budget");
