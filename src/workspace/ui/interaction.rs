@@ -1196,10 +1196,9 @@ impl Ui {
                 self.apply(Action::Focus(group));
                 let previous_ui = self.ui_config.clone();
                 let previous_theme = self.ui_config.theme;
-                let action = self
-                    .settings
-                    .as_mut()
-                    .map(|settings| settings.click(area, event.row, &mut self.ui_config));
+                let action = self.settings.as_mut().map(|settings| {
+                    settings.click(area, (event.column, event.row), &mut self.ui_config)
+                });
                 if self.ui_config.theme != previous_theme {
                     self.refresh_file_highlights_for_theme();
                 }

@@ -336,19 +336,19 @@ impl Row {
     fn section(&self) -> &'static str {
         match self.key {
             SettingKey::ProviderSetup => "Provider & model",
-            SettingKey::WorkspaceEditorPadding | SettingKey::WorkspaceOutputPadding => "Workspace",
+            SettingKey::Theme | SettingKey::TuiMode => "Appearance",
+            SettingKey::AgentEditorPadding
+            | SettingKey::AgentOutputPadding
+            | SettingKey::WorkspaceEditorPadding
+            | SettingKey::WorkspaceOutputPadding => "Padding",
             #[cfg(feature = "workspace")]
             SettingKey::TerminalShell
             | SettingKey::TerminalTarget
             | SettingKey::TerminalStartup
             | SettingKey::TerminalDirectory
-            | SettingKey::TerminalConfirm => "Workspace",
-            SettingKey::AgentEditorPadding
-            | SettingKey::AgentOutputPadding
-            | SettingKey::Thinking
-            | SettingKey::ToolCalls => "Agent",
+            | SettingKey::TerminalConfirm => "Terminal",
             SettingKey::Status(_) => "Status",
-            _ => "Terminal",
+            _ => "Agent",
         }
     }
 
@@ -379,57 +379,77 @@ impl Row {
     }
 }
 
-/// Drawing and mouse activation must agree even between spaced rows and after scrolling.
-struct SettingsLayout {
-    area: Rect,
+fn settings_area(area: Rect) -> Rect {
+    let inset = if area.width >= 60 {
+        2
+    } else {
+        u16::from(area.width >= 32)
+    };
+    let mut area = area.inner(Margin::new(inset, u16::from(area.height >= 28)));
+    area.width = area.width.min(80);
+    area
+}
+
+/// Drawing and mouse activation use the same section breaks and scroll window.
+struct SettingsLayout<'a> {
+    rows: &'a [Row],
     list: Rect,
-    stride: u16,
+    grouped: bool,
     details: Rect,
 }
 
-impl SettingsLayout {
-    fn new(area: Rect) -> Self {
-        let area = area.inner(Margin::new(
-            if area.width >= 60 {
-                2
-            } else {
-                u16::from(area.width >= 32)
-            },
-            u16::from(area.height >= 28),
-        ));
+impl<'a> SettingsLayout<'a> {
+    fn new(area: Rect, rows: &'a [Row]) -> Self {
         let h = area.height;
-        let top = u16::from(h >= 2) + u16::from(h >= 10);
-        let bottom = u16::from(h >= 3) + u16::from(h >= 12);
+        let gap = u16::from(h >= 10);
+        let top = u16::from(h >= 2) + gap;
+        let hints = u16::from(h >= 3);
         let notes = match h {
             0..=4 => 0,
             5..=7 => 1,
             8..=11 => 2,
             _ => 3,
         };
+        let available = h - top - gap - notes - hints;
+        // Never scroll just to make room for whitespace.
+        let breaks = rows
+            .windows(2)
+            .filter(|pair| pair[0].section() != pair[1].section())
+            .count();
+        let grouped = rows.len() + breaks <= usize::from(available);
+        let lines = rows.len() + if grouped { breaks } else { 0 };
         let list = Rect {
             y: area.y + top,
-            height: h - top - bottom - notes - u16::from(h >= 10),
+            height: lines.max(1).min(usize::from(available)) as u16,
             ..area
         };
         let details = Rect {
-            y: area.bottom() - bottom - notes,
+            y: list.bottom() + gap,
             height: notes,
             ..area
         };
         Self {
-            area,
+            rows,
             list,
-            stride: if h >= 26 { 2 } else { 1 },
+            grouped,
             details,
         }
     }
 
-    fn rows(&self, len: usize, selected: usize) -> impl Iterator<Item = (Rect, usize)> {
-        let window = menu::window(len, selected, self.list.height.div_ceil(self.stride));
-        self.list
-            .rows()
-            .step_by(usize::from(self.stride))
-            .zip(window)
+    fn visible(&self, selected: usize) -> impl Iterator<Item = (Rect, usize)> + '_ {
+        let window = menu::window(self.rows.len(), selected, self.list.height);
+        let mut offset = 0;
+        window.map(move |index| {
+            if self.grouped
+                && index > 0
+                && self.rows[index - 1].section() != self.rows[index].section()
+            {
+                offset += 1;
+            }
+            let rect = menu::row(self.list, offset);
+            offset += 1;
+            (rect, index)
+        })
     }
 }
 
@@ -582,16 +602,16 @@ impl SettingsState {
     }
 
     #[cfg(feature = "workspace")]
-    pub fn click(&mut self, area: Rect, y: u16, ui: &mut UiConfig) -> SettingsInput {
+    pub fn click(&mut self, area: Rect, point: (u16, u16), ui: &mut UiConfig) -> SettingsInput {
         if self.shell.is_some() {
             return SettingsInput::Handled;
         }
         let visible = self.filtered(ui);
         self.clamp(visible.len());
-        let layout = SettingsLayout::new(area);
+        let layout = SettingsLayout::new(settings_area(area), &visible);
         let Some((_, index)) = layout
-            .rows(visible.len(), self.selected)
-            .find(|(rect, _)| rect.y == y)
+            .visible(self.selected)
+            .find(|(rect, _)| rect.contains(point.into()))
         else {
             return SettingsInput::Handled;
         };
@@ -652,8 +672,7 @@ impl SettingsState {
             return;
         }
         frame.buffer_mut().set_style(area, palette.base_style());
-        let layout = SettingsLayout::new(area);
-        let area = layout.area;
+        let area = settings_area(area);
         if let Some(shell) = &self.shell {
             let body = menu::search_page(
                 frame,
@@ -681,6 +700,7 @@ impl SettingsState {
         }
         let visible = self.filtered(ui);
         self.clamp(visible.len());
+        let layout = SettingsLayout::new(area, &visible);
         let current = visible.get(self.selected);
         if area.height >= 2 {
             let mut title = vec![Span::styled("Settings", palette.markdown_strong_style())];
@@ -723,15 +743,9 @@ impl SettingsState {
                 layout.list,
             );
         }
-        let column = area.width.saturating_sub(10).max(area.width / 2).min(35);
-        for (rect, index) in layout.rows(visible.len(), self.selected) {
+        let column = area.width.saturating_sub(10).max(area.width / 2).min(30);
+        for (rect, index) in layout.visible(self.selected) {
             let row = &visible[index];
-            let selected = index == self.selected;
-            let style = if selected {
-                palette.user_marker_style()
-            } else {
-                palette.text_style()
-            };
             let label = if area.width < 36 {
                 match row.key {
                     SettingKey::AgentEditorPadding => "Agent input",
@@ -751,10 +765,10 @@ impl SettingsState {
                 frame,
                 rect,
                 palette,
-                selected,
+                index == self.selected,
                 label,
                 column,
-                Span::styled(row.value.as_str(), style),
+                Span::raw(row.value.as_str()),
             );
         }
         if let Some(row) = current {
@@ -804,7 +818,7 @@ impl SettingsState {
             };
             menu::hints(
                 frame,
-                menu::row(area, area.height - 1),
+                menu::row(area, layout.details.bottom() - area.y),
                 palette,
                 &[("↑↓", "move"), (enter, change), ("Esc", "back"), search],
             );
@@ -892,6 +906,41 @@ mod tests {
 
     #[cfg(feature = "workspace")]
     #[test]
+    fn wide_settings_keep_sections_together_and_clicks_inside_the_form() {
+        let mut settings = SettingsState::default();
+        let mut ui = UiConfig::default();
+        let area = Rect::new(0, 0, 176, 50);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal
+            .draw(|frame| settings.draw(frame, area, &ui))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let lines: Vec<String> = area
+            .rows()
+            .map(|r| (0..area.width).map(|x| buffer[(x, r.y)].symbol()).collect())
+            .collect();
+        let y = |needle: &str| lines.iter().position(|row| row.contains(needle)).unwrap() as u16;
+        let first = y("Connections…");
+        let theme = y("Theme");
+        assert_eq!(theme, first + 2);
+        assert_eq!(y("Presentation"), theme + 1);
+        assert_eq!(y("Workspace output padding"), y("Agent editor padding") + 3);
+        assert_eq!(y("Terminal shell"), y("Workspace output padding") + 2);
+        assert_eq!(y("Add, edit"), y("Status · state") + 2);
+        assert_eq!(buffer[(4, first)].fg, buffer[(32, first)].fg);
+
+        let before = ui.clone();
+        settings.click(area, (4, theme - 1), &mut ui);
+        settings.click(area, (area.right() - 1, theme), &mut ui);
+        assert_eq!(ui, before);
+        settings.click(area, (4, theme), &mut ui);
+        assert_ne!(ui.theme, before.theme);
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
     fn clicks_follow_scrolled_settings_rows_and_ignore_spacing() {
         let mut settings = SettingsState {
             selected: usize::MAX,
@@ -917,9 +966,9 @@ mod tests {
             })
             .unwrap();
         let before = ui.clone();
-        settings.click(area, y - 1, &mut ui);
+        settings.click(area, (area.x + 4, y + 1), &mut ui);
         assert_eq!(ui, before);
-        settings.click(area, y, &mut ui);
+        settings.click(area, (area.x + 4, y), &mut ui);
         assert_ne!(
             status_enabled(&ui, StatusItem::State),
             status_enabled(&before, StatusItem::State)
