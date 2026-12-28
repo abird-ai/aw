@@ -1836,7 +1836,7 @@ Use these private locators for resume, branch recovery, import/export
 and JSONL navigation. `session show` includes history, not just status.
 An Agent ref is not a substitute for a saved Session/branch pair.
 
-With `session-interop` (included in Full), import one branch of a Pi v2/v3
+Full (`durable` + `session-interop`) can import one branch of a Pi v2/v3
 JSONL session. List candidate leaves in file order without opening a Store.
 The list shows only entry IDs, one-based line numbers and the default
 selection. Import checks the chosen ancestry. Use the entry ID, not the

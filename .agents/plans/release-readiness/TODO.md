@@ -11,10 +11,10 @@ permission. Source 0.17.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 - **0.17.0, product inputs `ab5302c6`.** Five packages built; Linux x86_64
   [installation and upgrade](CLI-COMPATIBILITY.md#0170-source-changes)
-  passed. Hosted CI, other native hosts and distribution remain open.
-  Publish only after review. Dotlink 0.18.0 must adopt the published
-  [shared runtime](../017-shared-runtime-convergence-2026-11-18/PORT-API.md)
-  and recheck its own release binaries.
+  passed. Both jobs passed on the [published source `45c9546d`](https://github.com/abird-ai/aw/actions/runs/52312191469).
+  Other native hosts and distribution remain open. Dotlink 0.18.0
+  `f725efa` uses this pin and passed five builds, assembly and Linux x86_64
+  checks. Newer local AW changes are not part of either candidate.
 
 - **Earlier 0.16.0 candidate.** Linux Workspace can browse before provider setup, check
   observed edits separately from Git and inspect an idle local turn's

@@ -2,30 +2,27 @@
 
 ## Release candidates
 
-- **Hold both cuts.** The 0.17.x audit found incorrect background success,
-  incomplete pipes reported as EOF and overlapping grant failures on the
-  public-pin Dotlink candidate below. The [shared fixes](../plans/017-shared-runtime-convergence-2026-11-18/PORT-API.md)
-  and consumer changes are local. AW 0.17.0 `ab5302c6` passed five builds
-  and Linux x86_64 release checks. After approved AW publication and CI,
-  repin Dotlink and verify the 0.18.0 artifacts.
-
-- [AW `65ff0d4d`](https://github.com/abird-ai/aw/actions/runs/52214638272)
-  passed the product build but failed the JSONL compaction reopen in CI.
-  Local `a159e03f` fixes a reproduced lock lifetime issue. Check the
-  [current candidate](../plans/release-readiness/TODO.md#current-candidate)
-  before selecting a release.
-- Dotlink 0.18.0 `8a49dc4` pins the earlier
-  [AW `39b90cd2`](https://github.com/abird-ai/aw/actions/runs/52188732665).
-  Its five builds, Linux installer, profile discovery and stdio
-  interoperability passed, but the later audit found the gaps above.
-  The [last hosted run](https://github.com/abird-ai/dotlink/actions/runs/52116284346)
-  predates the Job and Windows corrections. Local `590163c` keeps DL-150
-  open for cross-process redelivery and native filesystem acceptance.
-  Dotlink publication and corrected hosted CI are still pending. Existing 0.17.9 clients need
-  fresh MCP discovery and `jobs_*`, not a profile schema-number edit.
-- Both candidates are untagged. Preserve the daily executable. Push,
-  dispatch, signing policy, release and live service checks require
-  separate decisions. Cross-builds are not native execution.
+- **AW 0.17.0:** both hosted jobs passed on the [published source
+  `45c9546d`](https://github.com/abird-ai/aw/actions/runs/52312191469).
+  The same product inputs (`ab5302c6`) passed all five builds and the
+  [Linux x86_64 installation and upgrade](../plans/release-readiness/TODO.md#current-candidate).
+  The JSONL lock fix followed the earlier failure at `65ff0d4d`.
+- **Dotlink 0.18.0:** the original `8a49dc4` candidate was not equivalent
+  to 0.17.9. The audit found false background success, incomplete pipes
+  reported as EOF and overlapping grant failures. The corrected local
+  `f725efa` uses the [shared fixes](../plans/017-shared-runtime-convergence-2026-11-18/PORT-API.md)
+  from `45c9546d`. It passed 761 source tests, five builds, exact assembly,
+  Linux x86_64 install and direct stdio checks. Bubblewrap ran with the
+  development build. The portable release refused a bare Nix-store
+  launcher; it still needs a host-selected one. The [last hosted run](https://github.com/abird-ai/dotlink/actions/runs/52116284346)
+  predates the Job and Windows corrections. DL-150 remains open for
+  cross-process redelivery and native filesystem acceptance. Clients
+  need fresh MCP discovery and `jobs_*`, not a schema-number change.
+- **Neither release is tagged.** Cross-builds are not native runs.
+  Dotlink publication, further pushes, dispatch, signing policy and
+  distribution require separate approval. Later AW Workspace, CLI and
+  extension changes are outside both release checks. Keep the daily
+  executable unchanged.
 
 ## What remains after packaging
 
@@ -38,10 +35,11 @@
 2. **Make live work understandable before adding controls.** Native
    [file Activity](WORKSPACE.md#native-surfaces) compares the held preview
    with observed edits. **F1 → & → Ctrl+O** inspects visible descendants
-   without switching writers. Extend file attribution to overlapping roots
-   and child Agents.
-   Show actual waits, dependencies and output ownership. Keep Job inspection
-   distinct from input, ACK and cancellation. Reuse the
+   without switching writers. A resumed Agent can match one exact additional
+   Files reader. **Now** reports observed foreground waits. Job pages show
+   node dependencies and available owner retention, not logs or controls.
+   Extend attribution to child Agents and remote sources only with proof.
+   Keep Job inspection distinct from input, ACK and cancellation. Reuse the
    [qualified Job owners](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md);
    the 43/43 local scope is complete.
 3. **Prove recovery before expanding remote execution.** Protected reads

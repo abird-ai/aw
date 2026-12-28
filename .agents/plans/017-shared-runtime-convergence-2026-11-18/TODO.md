@@ -26,8 +26,10 @@ Historical v0.17.4 baseline remains `fd1cdb6429a341a4e3d27805cae0bec288fc26df`.
       Linux: 120 Job tests and paired Dotlink checks passed.
 - [x] `ab5302c6`: [local release checks](../release-readiness/TODO.md#tests-and-verification)
       passed, including the Linux x86_64 release observer.
-- [ ] Obtain review, publish AW and verify hosted CI before Dotlink adopts
-      the pin. Local pairing does not qualify the pinned consumer.
+- [x] Approved AW source push [`45c9546d`](https://github.com/abird-ai/aw/actions/runs/52312191469): both jobs passed.
+      Dotlink `f725efa` passed its own five builds, Linux x86_64 installer,
+      direct stdio and both AW interoperability checks. Positive portable
+      sandbox and other native host checks remain separate.
 
 ## Committed
 

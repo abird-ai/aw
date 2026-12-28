@@ -336,10 +336,10 @@ surfaces before closing this plan.
 
 **Foreground and navigation · Linux x86_64**
 
-- Workspace and CLI taxonomy: 256 passed, one measurement ignored.
+- Workspace and CLI taxonomy: 257 passed, one measurement ignored.
   Workspace-only build passed with dead-code warnings; Full strict Clippy
-  and 28 PTYs passed. A FIFO-held `jobs_get` showed a settlement wait
-  only while pending. No process output reached the model or inspector.
+  and 28 PTYs passed. F1 → Now showed a FIFO-held `jobs_get` settlement
+  wait only while pending. No process output reached the model or inspector.
 - 245 Node tests passed. Chrome/Xvfb followed the running Bash call past
   an earlier failure, returned to that call and completed the coding,
   approval, Files and concurrent review journeys. Not owner UX acceptance.
