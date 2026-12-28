@@ -115,8 +115,19 @@ struct Loaded {
 struct Inner {
     root: PathBuf,
     incarnation: String,
-    _owner_lock: File,
+    owner_lock: File,
+    owner_pid: u32,
     gate: Mutex<()>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // A concurrent spawn can retain the open-file description until exec.
+        // Only the original process may release it at the last Arc.
+        if self.owner_pid == std::process::id() {
+            let _ = FileExt::unlock(&self.owner_lock);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -367,13 +378,15 @@ impl JsonlStore {
                 .truncate(false)
                 .open(&lock_path)?
         };
+        let incarnation = id("jsonl_owner")?;
         FileExt::try_lock_exclusive(&lock)
             .map_err(|_| Error::Conflict("another aw process owns this JSONL session directory"))?;
         Ok(Self {
             inner: Arc::new(Inner {
                 root,
-                incarnation: id("jsonl_owner")?,
-                _owner_lock: lock,
+                incarnation,
+                owner_lock: lock,
+                owner_pid: std::process::id(),
                 gate: Mutex::new(()),
             }),
         })
@@ -384,6 +397,9 @@ impl JsonlStore {
     }
 
     fn gate(&self) -> Result<MutexGuard<'_, ()>> {
+        if self.inner.owner_pid != std::process::id() {
+            return Err(Error::Conflict("JSONL store belongs to another process"));
+        }
         self.inner
             .gate
             .lock()
@@ -1866,6 +1882,24 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_lock_follows_the_last_cursor_not_a_duplicate_fd() {
+        let root = temp();
+        let store = JsonlStore::open(&root).unwrap();
+        let (_, _, cursor) = store.create(&owner(), "first", binding(&root)).unwrap();
+        // Same open-file description as a child between fork and exec.
+        let inherited = store.inner.owner_lock.try_clone().unwrap();
+        drop(store);
+        assert!(matches!(JsonlStore::open(&root), Err(Error::Conflict(_))));
+        drop(cursor);
+        let next = JsonlStore::open(&root).unwrap();
+        drop(inherited);
+        assert!(matches!(JsonlStore::open(&root), Err(Error::Conflict(_))));
+        drop(next);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
