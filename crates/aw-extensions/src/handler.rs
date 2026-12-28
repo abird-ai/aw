@@ -31,6 +31,7 @@ pub struct ProcessHandler(Callback);
 
 /// Install the entire Action-only offer in the caller's original registry. A
 /// mixed offer is inspectable but never partially installed by this operation.
+/// For whole-package maintenance use [`ProcessInstallation::install_actions`].
 pub async fn install_process_actions<'a>(
     registry: &ExtensionRegistry,
     expected_revision: u64,

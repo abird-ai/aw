@@ -56,15 +56,15 @@ fn state_fixture() -> aw_agent_core::Result<StateFixture> {
 #[tokio::test]
 async fn process_state_uses_only_the_released_agent_key_and_original_cas(
 ) -> aw_agent_core::Result<()> {
-    let fixture = state_fixture()?;
+    use aw_extensions::ProcessInstallation;
+
+    let mut fixture = state_fixture()?;
     let state = fixture.bind_count("demo", "native:1", 1, "counter:1")?;
-    let registry = &fixture.registry;
-    let handles = install_process_actions(
-        registry,
-        registry.revision()?,
-        &fixture_options("action", &["state_read", "state_append"]),
-    )
-    .await?;
+    let registry = &mut fixture.registry;
+    let opts = fixture_options("action", &["state_read", "state_append"]);
+    let package =
+        ProcessInstallation::install_actions(registry, registry.revision()?, &opts).await?;
+    let handles = &package.members().callbacks.actions;
     let action = registry
         .snapshot()?
         .action(handles.iter().find(|h| h.name().id == "read").unwrap())?;
@@ -106,6 +106,27 @@ async fn process_state_uses_only_the_released_agent_key_and_original_cas(
         .await
         .is_err());
     assert!(!action.is_available());
+    assert_eq!(state.get()?, Some(StateSnapshot { seq: 2, value: 9 }));
+    drop(action);
+
+    // Same package label, different ports: recovery must match the first describe.
+    let rev = registry.revision()?;
+    assert!(matches!(
+        package
+            .restart(registry, rev, &options("action"), None)
+            .await,
+        Err(Error::Denied(
+            "Process declaration differs from host contract"
+        ))
+    ));
+    let fresh = package.restart(registry, rev, &opts, None).await?;
+    let current = registry.snapshot()?;
+    assert!(handles.iter().all(|key| current.action(key).is_err()));
+    assert_eq!(current.actions().count(), 2);
+    drop(current);
+    assert_eq!(fresh.withdraw(registry, rev + 1)?, rev + 2);
+    assert_eq!(registry.snapshot()?.actions().count(), 0);
+    // The independently registered State outlives both Actions. No append replay.
     assert_eq!(state.get()?, Some(StateSnapshot { seq: 2, value: 9 }));
     Ok(())
 }

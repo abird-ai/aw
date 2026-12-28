@@ -2878,7 +2878,9 @@ nested callbacks inline: a started child cannot resume outside that
 parent. Spawning a separate task is not a supported delegation mechanism;
 task-local limits do not grant or supervise detached work.
 
-To restart after loss, inspect the original effect first. Drop live implementation/snapshot pins and withdraw the old handles with `remove_action(&handle, Some(current_revision))`. Each withdrawal publishes separately. Call `install_process_actions` explicitly at the new root revision: it starts a fresh Process, validates `describe` and publishes the whole replacement offer or none. An identical manifest revision does not revive old handles or replay the call. Resolve the returned handles and authorize any new invocation independently.
+For whole-package maintenance, use `ProcessInstallation::install_actions` at installation instead. Keep the installation, resolve `members().callbacks.actions` in the original registry and guard the package with the assigned Actor owners. Restart after loss requires identical declarations; reload requires explicit pins. Drain work and release outstanding pins before replacement or atomic withdrawal. Neither operation settles or retries the interrupted Action.
+
+With individual handles, inspect the original effect first. Drop live implementation/snapshot pins and withdraw the old handles with `remove_action(&handle, Some(current_revision))`. Each withdrawal publishes separately. Call `install_process_actions` explicitly at the new root revision: it starts a fresh Process, validates `describe` and publishes the whole replacement offer or none. An identical manifest revision does not revive old handles or replay the call. Resolve the returned handles and authorize any new invocation independently.
 
 ### Lend one journaled native Read to an Action
 

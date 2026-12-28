@@ -50,6 +50,24 @@ pub struct ProcessInstallation {
 }
 
 impl ProcessInstallation {
+    /// Like `install_process_actions`, retaining the entire Action-only offer
+    /// for exact restart, explicit reload or atomic withdrawal. Use `install`
+    /// when the host also requires individual member pins at initial selection.
+    pub async fn install_actions<'a>(
+        registry: &ExtensionRegistry,
+        expected_revision: u64,
+        launch: impl Into<ProcessLaunch<'a>>,
+    ) -> Result<Self> {
+        let offer = Offer::action_only(registry, expected_revision, launch.into()).await?;
+        Self::publish(
+            offer,
+            Target::Install(registry, &[]),
+            expected_revision,
+            #[cfg(feature = "native-ui")]
+            None,
+        )
+    }
+
     /// Like `install_process_members`, retaining an immutable restart selection.
     pub async fn install<'a>(
         registry: &ExtensionRegistry,
