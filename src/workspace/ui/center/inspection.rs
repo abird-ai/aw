@@ -13,6 +13,16 @@ pub(super) struct Trail {
 }
 
 impl Trail {
+    fn hint(&self) -> &'static str {
+        match self.tabs.last().map(|tab| &tab.target) {
+            Some(Target::AgentView { remote: None, .. }) => "Read only · & family · Esc back",
+            _ if self.tabs.len() == 2 && self.tabs[0].target == Target::Conversation => {
+                "Read-only branch · Esc returns to the local draft"
+            }
+            _ => "Read-only branch · Esc back",
+        }
+    }
+
     fn current(&self, ui: &Ui) -> bool {
         let s = &ui.snapshot;
         self.store == s.store_id
@@ -36,7 +46,7 @@ impl Ui {
         &mut self,
         sessions: Option<(Id, SessionScope)>,
         open: impl FnOnce(&mut Ui) -> bool,
-    ) {
+    ) -> bool {
         let trail = self.center.inspection.as_ref().filter(|t| t.current(self));
         let continuing = trail.is_some();
         let input = self.input;
@@ -63,7 +73,7 @@ impl Ui {
             if self.center.is_open() {
                 self.center.notice = Some(self.notice.clone());
             }
-            return;
+            return false;
         }
         if self.center.is_open() {
             self.center.close();
@@ -71,15 +81,16 @@ impl Ui {
         if !continuing {
             self.center.inspection = start;
         }
-        let Some(tab) = self.layout.active(self.layout.focused) else {
-            return;
-        };
-        if let Some(trail) = &mut self.center.inspection {
+        if let (Some(trail), Some(tab)) = (
+            &mut self.center.inspection,
+            self.layout.active(self.layout.focused),
+        ) {
             if trail.tabs.last().is_none_or(|last| last.id != tab.id) {
                 trail.tabs.push(tab.clone());
             }
-            self.notice = inspection_hint(&tab.target).into();
+            self.notice = trail.hint().into();
         }
+        true
     }
 
     pub(in crate::workspace::ui) fn back_to_center_draft(&mut self) -> bool {
@@ -109,7 +120,7 @@ impl Ui {
             self.apply(Action::Select { group, tab });
             self.input = trail.input && previous.target == Target::Conversation;
             if trail.tabs.len() > 1 || trail.sessions.is_some() {
-                self.notice = inspection_hint(&previous.target).into();
+                self.notice = trail.hint().into();
                 self.center.inspection = Some(trail);
             }
         } else if let Some((pane, scope)) = trail.sessions {
@@ -154,12 +165,5 @@ impl Ui {
         }
         self.apply(Action::Focus(pane));
         true
-    }
-}
-
-fn inspection_hint(target: &Target) -> &'static str {
-    match target {
-        Target::AgentView { remote: None, .. } => "Read only · & family · Esc back",
-        _ => "Read-only branch · Esc returns to the local draft",
     }
 }

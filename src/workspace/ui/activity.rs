@@ -16,7 +16,29 @@ enum Filter {
     Feed(Feed),
     Progress,
     Jobs(Arc<turn_jobs::Check>, Origin),
-    Now(Origin, Option<(Id, bool)>),
+    Now(Origin, Option<Box<ReturnTab>>),
+}
+
+// An unpinned preview can change targets without changing tab ID.
+struct ReturnTab {
+    tab: aw_workspace::Tab,
+    input: bool,
+    file_epoch: u64,
+    git_epoch: u64,
+}
+
+impl ReturnTab {
+    fn current(&self, ui: &Ui) -> bool {
+        ui.layout
+            .tabs
+            .get(&self.tab.id)
+            .is_some_and(|tab| tab.target == self.tab.target)
+            && match self.tab.target {
+                Target::File { .. } => self.file_epoch == ui.file_epoch,
+                Target::Diff { .. } => self.git_epoch == ui.git_epoch,
+                _ => true,
+            }
+    }
 }
 
 impl Default for Filter {
@@ -892,7 +914,11 @@ impl Ui {
         } else {
             Link::Problems
         };
-        for (label, link) in [(filter, first), (action, link)] {
+        let now_link = (!checking && !now).then_some(("w Now", Link::Now));
+        for (label, link) in [(filter, first), (action, link)]
+            .into_iter()
+            .chain(now_link)
+        {
             if x >= bar.right() {
                 break;
             }
@@ -982,8 +1008,15 @@ impl Ui {
         let from = self
             .layout
             .active(self.layout.focused)
-            .filter(|t| t.target == Target::Conversation)
-            .map(|t| (t.id, self.input));
+            .filter(|t| t.target != Target::Activity)
+            .map(|t| {
+                Box::new(ReturnTab {
+                    tab: t.clone(),
+                    input: self.input && t.target == Target::Conversation,
+                    file_epoch: self.file_epoch,
+                    git_epoch: self.git_epoch,
+                })
+            });
         self.open(Target::Activity);
         let Some(tab) = self
             .layout
@@ -993,9 +1026,14 @@ impl Ui {
             return;
         };
         let tab = tab.id;
-        let origin = match &self.activity.filter {
-            Filter::Now(..) => return,
-            Filter::Jobs(_, origin) => origin.clone(),
+        let origin = match &mut self.activity.filter {
+            Filter::Now(origin, previous) if origin.tab == tab => {
+                if from.is_some() {
+                    *previous = from;
+                }
+                return;
+            }
+            Filter::Jobs(_, origin) if origin.tab == tab => origin.clone(),
             _ => self.activity_origin(tab, None),
         };
         self.set_activity_filter(Filter::Now(origin, from));
@@ -1285,9 +1323,18 @@ impl Ui {
     }
 
     pub(super) fn reconcile_activity_link(&mut self) {
-        if matches!(self.activity.filter, Filter::Jobs(..))
-            && (self.selection().is_none() || self.snapshot.check_owner_idle().is_err())
-        {
+        let retired = match &self.activity.filter {
+            Filter::Jobs(..) => {
+                self.selection().is_none() || self.snapshot.check_owner_idle().is_err()
+            }
+            Filter::Now(origin, _) => !self
+                .layout
+                .tabs
+                .get(&origin.tab)
+                .is_some_and(|t| t.target == Target::Activity),
+            _ => false,
+        };
+        if retired {
             self.set_activity_filter(Filter::default());
         }
         if let Some(Feed::File { source, key }) = self.activity.filter.feed() {
@@ -1313,7 +1360,12 @@ impl Ui {
     fn leave_inspector(&mut self, back: bool) -> bool {
         let (origin, from) = match &self.activity.filter {
             Filter::Jobs(_, origin) => (origin, None),
-            Filter::Now(origin, from) => (origin, *from),
+            Filter::Now(origin, from) => (
+                origin,
+                from.as_ref()
+                    .filter(|point| back && point.current(self))
+                    .map(|point| (point.tab.id, point.input)),
+            ),
             _ => return false,
         };
         let Some(tab) = self
@@ -1336,13 +1388,7 @@ impl Ui {
         } else {
             self.set_activity_filter(Filter::default());
         }
-        if let Some((tab, input)) = from.filter(|(id, _)| {
-            back && self
-                .layout
-                .tabs
-                .get(id)
-                .is_some_and(|t| t.target == Target::Conversation)
-        }) {
+        if let Some((tab, input)) = from {
             if let Some(group) = self.layout.group_for(tab) {
                 self.apply(Action::Select { group, tab });
                 self.input = input;

@@ -204,7 +204,9 @@ surfaces before closing this plan.
   Process facts, available retention and exact returns. Idle Jobs remain
   separate from the Agent's own authorized calls.
 - [x] Inspect local descendants by generation without switching the writer.
-  Find saved editors by the Draft label, not their contents.
+  Find saved editors by the Draft label, not their contents. F1 remote
+  inspection and Command Center share the same nested Back path. Now
+  returns only to a matching view; layout restore clears both histories.
 - [x] Compare a held preview to the same Changed check. Attribute a resumed
   Agent's edits to an already open, exact additional root. Git review can
   switch staged/unstaged diffs and inspect HEAD without retargeting Files.

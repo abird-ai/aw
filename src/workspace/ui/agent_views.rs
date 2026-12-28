@@ -654,7 +654,7 @@ impl Ui {
             self.notice = "Invalid remote Agent selection.".into();
             return false;
         };
-        self.inspect_remote_agent(generation, index)
+        self.inspect_from(None, |ui| ui.inspect_remote_agent(generation, index))
     }
 
     #[cfg(all(feature = "net", feature = "surfaces"))]

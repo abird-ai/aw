@@ -683,6 +683,25 @@ impl Ui {
             Job::Authorize { .. } => unreachable!(),
         }
     }
+    fn restore_layout(&mut self, layout: Workspace) {
+        // Layouts can reuse every tab ID. Neither inspection trails nor
+        // pending preview destinations belong to the restored views.
+        self.center.forget_return();
+        self.activity = activity::History::default();
+        self.git_previews.clear();
+        self.reset_file_lifetime(None);
+        self.reset_git_lifetime();
+        self.container_last_group.clear();
+        self.layout = layout;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+        self.terminal_return = None;
+        self.reconcile_layout_state();
+        self.input &= self
+            .layout
+            .active(self.layout.focused)
+            .is_some_and(|tab| tab.target == Target::Conversation);
+    }
+
     pub(super) fn apply_background_result(&mut self, result: UiBackgroundResult) {
         match result {
             #[cfg(target_os = "linux")]
@@ -758,22 +777,7 @@ impl Ui {
                 }
                 match result {
                     Ok(Some(layout)) => {
-                        self.center.forget_return();
-                        self.reset_file_lifetime(None);
-                        self.reset_git_lifetime();
-                        self.container_last_group.clear();
-                        self.layout = layout;
-                        self.layout_generation = self.layout_generation.wrapping_add(1);
-                        self.terminal_return = None;
-                        self.reconcile_layout_state();
-                        if !matches!(
-                            self.layout
-                                .active(self.layout.focused)
-                                .map(|tab| &tab.target),
-                            Some(Target::Conversation)
-                        ) {
-                            self.input = false;
-                        }
+                        self.restore_layout(layout);
                         self.notice =
                             "Saved layout restored asynchronously; Agent/session state unchanged"
                                 .into();
@@ -795,22 +799,7 @@ impl Ui {
                             self.notice = "Loaded layout ignored because the workspace changed while the load was running".into();
                             return;
                         }
-                        self.center.forget_return();
-                        self.reset_file_lifetime(None);
-                        self.reset_git_lifetime();
-                        self.container_last_group.clear();
-                        self.layout = layout;
-                        self.layout_generation = self.layout_generation.wrapping_add(1);
-                        self.terminal_return = None;
-                        self.reconcile_layout_state();
-                        if !matches!(
-                            self.layout
-                                .active(self.layout.focused)
-                                .map(|tab| &tab.target),
-                            Some(Target::Conversation)
-                        ) {
-                            self.input = false;
-                        }
+                        self.restore_layout(layout);
                         self.notice = "Layout loaded; active session and drafts unchanged".into();
                     }
                     Ok(None) => {

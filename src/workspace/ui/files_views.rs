@@ -1124,6 +1124,70 @@ mod tests {
 
     #[cfg(all(feature = "net", feature = "surfaces"))]
     #[test]
+    fn remote_palette_inspection_returns_through_the_exact_tabs_to_the_draft() {
+        use crate::workspace::remote::{AgentCatalog, Catalog};
+
+        let roots = Roots::new();
+        let (mut ui, _browser) = fixture(&roots);
+        ui.remote_catalog = Some(Catalog::new(remote_routes(Arc::default())));
+        ui.open(Target::Conversation);
+        let group = ui.layout.focused;
+        let origin = ui.layout.active(group).unwrap().id;
+        let draft = ui.draft.clone();
+        let branch = |name: &str| aw_store::WorkspaceAgentTarget {
+            session_id: "session".into(),
+            branch_id: name.into(),
+            title: "Build report".into(),
+            branch_name: name.into(),
+        };
+        ui.remote_agent_listing = Some(agent_views::Discovery {
+            generation: 1,
+            started: Instant::now(),
+            listing: AgentCatalog {
+                machine: "Remote fixture".into(),
+                source: aw_workspace::RemoteAgentSource {
+                    target_id: "rwt_other".into(),
+                    source_id: "source".into(),
+                    scope_id: "scope".into(),
+                },
+                store_id: "store".into(),
+                targets: vec![branch("feature"), branch("release")],
+            },
+        });
+
+        ui.open_palette();
+        ui.palette.as_mut().unwrap().set(">Build report").unwrap();
+        let choices = ui.palette_choices();
+        let selection = "1:0";
+        let action = format!("agent-remote-open {selection}");
+        let index = choices
+            .iter()
+            .position(|item| matches!(&item.target, PaletteTarget::Command(cmd) if cmd == &action))
+            .unwrap();
+        let key = choices[index].key(&ui.snapshot);
+        assert!(ui.palette_click(index, &key).is_some());
+        assert!(ui.open_remote_agent(selection));
+        let first = ui.layout.active(group).unwrap().id;
+        assert!(!ui.input && first != origin);
+        assert!(ui.open_remote_agent("1:1"));
+        let second = ui.layout.active(group).unwrap().id;
+        assert!(second != first && ui.notice.contains("Esc back"));
+        assert!(!ui.open_remote_agent("0:0"));
+        assert!(ui.notice.contains("selection expired"));
+        assert_eq!(ui.layout.active(group).unwrap().id, second);
+
+        assert!(ui.back_to_center_draft() && !ui.input);
+        assert_eq!(ui.layout.active(group).unwrap().id, first);
+        assert!(ui.back_to_center_draft() && ui.input);
+        assert_eq!(ui.layout.focused, group);
+        assert_eq!(ui.layout.active(group).unwrap().id, origin);
+        assert_eq!(ui.draft, draft);
+        assert!(ui.layout.tabs.contains_key(&first) && ui.layout.tabs.contains_key(&second));
+        assert!(ui.remote_agent_pending.is_none());
+    }
+
+    #[cfg(all(feature = "net", feature = "surfaces"))]
+    #[test]
     fn machines_return_to_the_exact_read_only_agent_without_discovery() {
         let roots = Roots::new();
         let (mut ui, mut browser) = fixture(&roots);

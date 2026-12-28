@@ -3284,7 +3284,10 @@ mod render_tests {
         assert_eq!(ui.snapshot.live_tools.len(), 32);
         ui.snapshot.working_directory = "/checkout/src".into();
         ui.snapshot.agent_root = Some("/checkout".into());
-        ui.show_now();
+        let now = ui.palette_items(">Now").remove(0);
+        assert!(ui.palette_item_allowed(&now));
+        assert!(matches!(now.target, PaletteTarget::Control(Control::Now)));
+        ui.activate_control(Control::Now);
         let text = ui.activity_rows(72).lines.join("\n");
         assert!(
             text.contains("Some calls omitted") && text.contains("Check the build"),
@@ -3301,6 +3304,25 @@ mod render_tests {
         assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, chat);
         assert!(ui.input);
         assert_eq!(ui.draft.text(), "draft remains local");
+
+        // Invoking Now again from a different tab replaces the return target.
+        ui.show_now();
+        ui.open(Target::Help);
+        let help = ui.layout.active(ui.layout.focused).unwrap().id;
+        ui.show_now();
+        assert!(ui.back_to_activity());
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, help);
+        assert!(!ui.input);
+
+        ui.show_now();
+        ui.apply_background_result(UiBackgroundResult::Layout {
+            base_generation: ui.layout_generation,
+            result: Ok(Some(ui.layout.clone())),
+        });
+        assert!(
+            !ui.back_to_activity(),
+            "restored layouts do not inherit Back"
+        );
     }
 
     #[test]

@@ -33,8 +33,9 @@
 - **Dashboard → Overview** keeps the composer and transcript beside current
   or latest turn tools and the [Agent's progress report](#agent-progress).
   Small screens stack the summary and progress bar above the transcript.
-  **Now** opens the foreground inspector. In Activity, **w** switches
-  between Now and history; **Esc** returns to the originating view.
+  **F1 → >Now** opens the foreground inspector. In Activity, press
+  **w** or click **Now** to switch between Now and history. **Esc**
+  returns to the originating tab if it still shows the same view.
   Now keeps up to 32 calls, preferring running calls. A local Job operation
   or a child's first Turn can show a wait only while its admitted operation
   is pending. A requested timeout alone isn't evidence of waiting.
@@ -174,7 +175,8 @@
   separately from opening Files/Git in Machines. Choose a source to read
   its recent branches. **/** searches titles and branches; **F5** rechecks
   access. **Enter** inspects a branch without moving the writer or terminal.
-  The read-only tab stays pinned when you return to the draft.
+  When inspecting from the composer via Command Center or F1, **Esc**
+  retraces the inspected tabs to the draft. Read-only tabs stay pinned.
 - **Watch** remembers exact branches across restarts. **Space** or ☆ toggles
   the branch shown on a card. To watch a different fork without activating
   it, select its row in **Sessions** and press `w`. ★ marks watched rows.
