@@ -2866,6 +2866,13 @@ pub(crate) enum SessionCommand {
         #[command(flatten)]
         store: SessionStoreArgs,
     },
+    /// List candidate Pi branch tips and their line numbers offline, without opening a Store.
+    #[cfg(feature = "session-interop")]
+    PiLeaves {
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Import portable aw JSONL or a supported Pi session into the selected backend.
     #[cfg(feature = "session-interop")]
     Import {
@@ -2873,7 +2880,7 @@ pub(crate) enum SessionCommand {
         /// Override format detection.
         #[arg(long, value_enum)]
         format: Option<SessionFormatArg>,
-        /// Import the ancestry of this Pi leaf instead of the last recorded entry.
+        /// Select an ID from 'aw session pi-leaves' instead of the last recorded entry.
         #[arg(long, value_name = "ID")]
         pi_leaf: Option<String>,
         /// Trusted execution working directory for the imported Session.
@@ -3058,6 +3065,11 @@ pub(crate) fn session(command: SessionCommand) -> Result<u8> {
             let document = store.backend().export_document(&actor, &id, &branch)?;
             let bytes = aw_session_format::encode(session_format(format), &document)?;
             write_session_export(output.as_deref(), &bytes)?;
+        }
+        #[cfg(feature = "session-interop")]
+        SessionCommand::PiLeaves { input, json } => {
+            let bytes = read_session_file(&input)?;
+            print(&aw_session_format::pi_leaves(&bytes)?, json)?;
         }
         #[cfg(feature = "session-interop")]
         SessionCommand::Import {

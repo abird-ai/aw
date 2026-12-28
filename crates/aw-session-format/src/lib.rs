@@ -9,7 +9,10 @@ use aw_store_api::{PortableSession, PortableSessionSource, StoreKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LINES: usize = 32768;
@@ -80,11 +83,7 @@ pub fn decode_with_pi_leaf(
     bytes: &[u8],
     pi_leaf: Option<&str>,
 ) -> aw_agent_core::Result<Decoded> {
-    if bytes.len() > MAX_BYTES || !bytes.ends_with(b"\n") {
-        return Err(aw_agent_core::Error::Limit(
-            "session JSONL must be <=32 MiB and newline terminated",
-        ));
-    }
+    check_frame(bytes)?;
     match format.unwrap_or_else(|| detect(bytes).unwrap_or(Format::Aw)) {
         Format::Aw if pi_leaf.is_some() => Err(aw_agent_core::Error::Config(
             "Pi leaf selection requires a Pi session".into(),
@@ -92,6 +91,15 @@ pub fn decode_with_pi_leaf(
         Format::Aw => decode_aw(bytes),
         Format::Pi => decode_pi(bytes, pi_leaf),
     }
+}
+
+fn check_frame(bytes: &[u8]) -> aw_agent_core::Result<()> {
+    if bytes.len() > MAX_BYTES || !bytes.ends_with(b"\n") {
+        return Err(aw_agent_core::Error::Limit(
+            "session JSONL must be <=32 MiB and newline terminated",
+        ));
+    }
+    Ok(())
 }
 
 pub fn detect(bytes: &[u8]) -> Option<Format> {
@@ -288,7 +296,49 @@ impl PiTurn {
     }
 }
 
-fn decode_pi(bytes: &[u8], pi_leaf: Option<&str>) -> aw_agent_core::Result<Decoded> {
+/// A candidate in file order. Import validates the selected ancestry separately.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct PiLeaf {
+    pub id: String,
+    /// One-based JSONL line, including the header.
+    pub line: usize,
+    pub is_default: bool,
+}
+
+/// List branch tips without projecting or returning message contents.
+pub fn pi_leaves(bytes: &[u8]) -> aw_agent_core::Result<Vec<PiLeaf>> {
+    check_frame(bytes)?;
+    let tree = parse_pi(bytes)?;
+    let parents: BTreeSet<_> = tree.parents().collect();
+    let mut leaves = tree
+        .entries
+        .iter()
+        .filter(|(id, _)| !parents.contains(id.as_str()))
+        .map(|(id, (line, _))| PiLeaf {
+            id: id.clone(),
+            line: *line,
+            is_default: id == &tree.last_id,
+        })
+        .collect::<Vec<_>>();
+    leaves.sort_unstable_by_key(|leaf| leaf.line);
+    Ok(leaves)
+}
+
+struct PiTree {
+    header: Value,
+    entries: BTreeMap<String, (usize, Value)>,
+    last_id: String,
+}
+
+impl PiTree {
+    fn parents(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .values()
+            .filter_map(|(_, entry)| entry.get("parentId").and_then(Value::as_str))
+    }
+}
+
+fn parse_pi(bytes: &[u8]) -> aw_agent_core::Result<PiTree> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| aw_agent_core::Error::Config("Pi JSONL must be UTF-8".into()))?;
     let lines = text.lines().take(MAX_LINES + 1).collect::<Vec<_>>();
@@ -298,22 +348,16 @@ fn decode_pi(bytes: &[u8], pi_leaf: Option<&str>) -> aw_agent_core::Result<Decod
     let header: Value = serde_json::from_str(lines[0])
         .map_err(|_| aw_agent_core::Error::Protocol("invalid Pi session header"))?;
     if header.get("type").and_then(Value::as_str) != Some("session")
+        || header.get("format").and_then(Value::as_str) == Some("aw.portable-session")
         || !matches!(header.get("version").and_then(Value::as_u64), Some(2 | 3))
     {
         return Err(aw_agent_core::Error::Protocol(
             "Pi import requires session format v2 or v3",
         ));
     }
-    let source_id = bounded_string(&header, "id", 256).unwrap_or_else(|| "pi-session".into());
-    let cwd = header
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|value| value.len() <= 32768)
-        .map(PathBuf::from);
-
-    let mut entries = BTreeMap::<String, Value>::new();
+    let mut entries = BTreeMap::new();
     let mut last_id = String::new();
-    for raw in &lines[1..] {
+    for (index, raw) in lines.iter().enumerate().skip(1) {
         if raw.len() > 2 * 1024 * 1024 {
             return Err(aw_agent_core::Error::Limit("Pi session record size"));
         }
@@ -328,40 +372,61 @@ fn decode_pi(bytes: &[u8], pi_leaf: Option<&str>) -> aw_agent_core::Result<Decod
             ));
         }
         id.clone_into(&mut last_id);
-        entries.insert(id.to_owned(), value);
+        entries.insert(id.to_owned(), (index + 1, value));
     }
     if entries.is_empty() {
         return Err(aw_agent_core::Error::Protocol(
             "Pi session has no tree entries",
         ));
     }
+    Ok(PiTree {
+        header,
+        entries,
+        last_id,
+    })
+}
+
+fn decode_pi(bytes: &[u8], pi_leaf: Option<&str>) -> aw_agent_core::Result<Decoded> {
+    let tree = parse_pi(bytes)?;
     if let Some(id) = pi_leaf {
-        if !entries.contains_key(id) {
+        if !tree.entries.contains_key(id) {
             return Err(aw_agent_core::Error::Config(
                 "requested Pi leaf ID was not found".into(),
             ));
         }
-        if entries
-            .values()
-            .any(|entry| entry.get("parentId").and_then(Value::as_str) == Some(id))
-        {
+        if tree.parents().any(|parent| parent == id) {
             return Err(aw_agent_core::Error::Config(
                 "requested Pi entry is not a leaf".into(),
             ));
         }
     }
+    let PiTree {
+        header,
+        entries,
+        last_id,
+    } = tree;
+    let source_id = bounded_string(&header, "id", 256).unwrap_or_else(|| "pi-session".into());
+    let cwd = header
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() <= 32768)
+        .map(PathBuf::from);
     let leaf = pi_leaf.unwrap_or(&last_id);
     let mut path = Vec::new();
     let mut cursor = Some(leaf);
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     while let Some(id) = cursor {
         if !seen.insert(id) || seen.len() > MAX_LINES {
             return Err(aw_agent_core::Error::Protocol("Pi session tree cycle"));
         }
-        let entry = entries
+        let (_, entry) = entries
             .get(id)
             .ok_or(aw_agent_core::Error::Protocol("Pi parent entry missing"))?;
-        cursor = entry.get("parentId").and_then(Value::as_str);
+        cursor = match entry.get("parentId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(parent)) => Some(parent.as_str()),
+            _ => return Err(aw_agent_core::Error::Protocol("invalid Pi parent ID")),
+        };
         path.push(entry);
     }
     path.reverse();
@@ -1264,6 +1329,21 @@ mod tests {
             r#"{"type":"message","id":"00000005","parentId":"00000002","message":{"role":"assistant","content":[{"type":"text","text":"other"}],"stopReason":"stop"}}"#, "\n"
         )
         .as_bytes();
+        assert_eq!(
+            pi_leaves(bytes).unwrap(),
+            [
+                PiLeaf {
+                    id: "00000004".into(),
+                    line: 5,
+                    is_default: false
+                },
+                PiLeaf {
+                    id: "00000005".into(),
+                    line: 6,
+                    is_default: true
+                },
+            ]
+        );
         let default = decode(Some(Format::Pi), bytes).unwrap();
         let selected = decode_with_pi_leaf(None, bytes, Some("00000004")).unwrap();
         for (decoded, leaf, prompt, answer) in [

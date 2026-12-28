@@ -76,6 +76,16 @@ shared execution, Store or disclosure contracts for these trials.
 
 ### Pi host integration
 
+- [x] [List and select Pi session leaves](../../docs/CLI.md#42-saved-history-and-recovery).
+  `session pi-leaves` lists candidate IDs, lines and default selection offline.
+  Five codec tests and isolated CLI checks covered sibling omission, branch-local
+  edits, default selection and local binding. Import rejects invalid selections
+  and malformed selected ancestry before Store creation. No full-tree migration,
+  inherited system authority or effect replay.
+- [x] Maintain an Action-only Process as one installation. Verified lost
+  State response, exact restart and atomic withdrawal with the original CAS.
+  The Node Action and Actor tests also refused replacement with an
+  unsettled parent. Replacing a package does not settle its effects.
 - [x] [One selected TS package](../../../examples/process-extension-ts/README.md#run-one-installed-review-package)
   through the real ABI 3 host: Agent Tool and veto, authorized View, typed
   Store State and separate Action grants. Two nested calls, busy sibling
