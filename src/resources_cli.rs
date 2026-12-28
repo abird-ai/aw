@@ -2873,6 +2873,9 @@ pub(crate) enum SessionCommand {
         /// Override format detection.
         #[arg(long, value_enum)]
         format: Option<SessionFormatArg>,
+        /// Import the ancestry of this Pi leaf instead of the last recorded entry.
+        #[arg(long, value_name = "ID")]
+        pi_leaf: Option<String>,
         /// Trusted execution working directory for the imported Session.
         #[arg(short = 'C', long = "directory")]
         directory: Option<PathBuf>,
@@ -3060,11 +3063,16 @@ pub(crate) fn session(command: SessionCommand) -> Result<u8> {
         SessionCommand::Import {
             input,
             format,
+            pi_leaf,
             directory,
             store: options,
         } => {
             let bytes = read_session_file(&input)?;
-            let decoded = aw_session_format::decode(format.map(session_format), &bytes)?;
+            let decoded = aw_session_format::decode_with_pi_leaf(
+                format.map(session_format),
+                &bytes,
+                pi_leaf.as_deref(),
+            )?;
             let binding = imported_binding(directory.as_deref())?;
             let (store, actor) = session_store_and_actor(&options)?;
             store

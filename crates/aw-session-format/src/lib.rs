@@ -71,14 +71,26 @@ pub fn encode(format: Format, document: &PortableSession) -> aw_agent_core::Resu
 }
 
 pub fn decode(format: Option<Format>, bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
+    decode_with_pi_leaf(format, bytes, None)
+}
+
+/// Decode one Pi leaf's ancestry, or use the usual format defaults without a selector.
+pub fn decode_with_pi_leaf(
+    format: Option<Format>,
+    bytes: &[u8],
+    pi_leaf: Option<&str>,
+) -> aw_agent_core::Result<Decoded> {
     if bytes.len() > MAX_BYTES || !bytes.ends_with(b"\n") {
         return Err(aw_agent_core::Error::Limit(
             "session JSONL must be <=32 MiB and newline terminated",
         ));
     }
     match format.unwrap_or_else(|| detect(bytes).unwrap_or(Format::Aw)) {
+        Format::Aw if pi_leaf.is_some() => Err(aw_agent_core::Error::Config(
+            "Pi leaf selection requires a Pi session".into(),
+        )),
         Format::Aw => decode_aw(bytes),
-        Format::Pi => decode_pi(bytes),
+        Format::Pi => decode_pi(bytes, pi_leaf),
     }
 }
 
@@ -276,10 +288,10 @@ impl PiTurn {
     }
 }
 
-fn decode_pi(bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
+fn decode_pi(bytes: &[u8], pi_leaf: Option<&str>) -> aw_agent_core::Result<Decoded> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| aw_agent_core::Error::Config("Pi JSONL must be UTF-8".into()))?;
-    let lines = text.lines().collect::<Vec<_>>();
+    let lines = text.lines().take(MAX_LINES + 1).collect::<Vec<_>>();
     if lines.len() < 2 || lines.len() > MAX_LINES {
         return Err(aw_agent_core::Error::Limit("Pi session line count"));
     }
@@ -300,50 +312,67 @@ fn decode_pi(bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
         .map(PathBuf::from);
 
     let mut entries = BTreeMap::<String, Value>::new();
-    let mut order = Vec::<String>::new();
+    let mut last_id = String::new();
     for raw in &lines[1..] {
         if raw.len() > 2 * 1024 * 1024 {
             return Err(aw_agent_core::Error::Limit("Pi session record size"));
         }
         let value: Value = serde_json::from_str(raw)
             .map_err(|_| aw_agent_core::Error::Protocol("invalid Pi session record"))?;
-        let Some(id) = value.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if id.is_empty() || id.len() > 256 || entries.contains_key(&id) {
+        if id.is_empty() || id.len() > 256 || entries.contains_key(id) {
             return Err(aw_agent_core::Error::Protocol(
                 "invalid/duplicate Pi entry ID",
             ));
         }
-        entries.insert(id.clone(), value);
-        order.push(id);
+        id.clone_into(&mut last_id);
+        entries.insert(id.to_owned(), value);
     }
-    let leaf = order
-        .last()
-        .ok_or(aw_agent_core::Error::Protocol(
+    if entries.is_empty() {
+        return Err(aw_agent_core::Error::Protocol(
             "Pi session has no tree entries",
-        ))?
-        .clone();
-    let mut path = Vec::<Value>::new();
-    let mut cursor = Some(leaf.clone());
+        ));
+    }
+    if let Some(id) = pi_leaf {
+        if !entries.contains_key(id) {
+            return Err(aw_agent_core::Error::Config(
+                "requested Pi leaf ID was not found".into(),
+            ));
+        }
+        if entries
+            .values()
+            .any(|entry| entry.get("parentId").and_then(Value::as_str) == Some(id))
+        {
+            return Err(aw_agent_core::Error::Config(
+                "requested Pi entry is not a leaf".into(),
+            ));
+        }
+    }
+    let leaf = pi_leaf.unwrap_or(&last_id);
+    let mut path = Vec::new();
+    let mut cursor = Some(leaf);
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = cursor {
-        if !seen.insert(id.clone()) || seen.len() > MAX_LINES {
+        if !seen.insert(id) || seen.len() > MAX_LINES {
             return Err(aw_agent_core::Error::Protocol("Pi session tree cycle"));
         }
         let entry = entries
-            .get(&id)
-            .ok_or(aw_agent_core::Error::Protocol("Pi parent entry missing"))?
-            .clone();
-        cursor = entry
-            .get("parentId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+            .get(id)
+            .ok_or(aw_agent_core::Error::Protocol("Pi parent entry missing"))?;
+        cursor = entry.get("parentId").and_then(Value::as_str);
         path.push(entry);
     }
     path.reverse();
 
     let mut warnings = Vec::<String>::new();
+    if path.len() < entries.len() {
+        push_warning(
+            &mut warnings,
+            "Pi entries outside the selected branch were omitted.",
+        );
+    }
     let mut title = None;
     for entry in &path {
         if entry.get("type").and_then(Value::as_str) == Some("session_info") {
@@ -536,7 +565,7 @@ fn decode_pi(bytes: &[u8]) -> aw_agent_core::Result<Decoded> {
         source: PortableSessionSource {
             backend: StoreKind::Jsonl,
             session_id: source_id,
-            branch_id: leaf,
+            branch_id: leaf.to_owned(),
             parent_session: header
                 .get("parentSession")
                 .and_then(Value::as_str)
@@ -1048,6 +1077,7 @@ mod tests {
         assert_eq!(decoded.document.title, input.title);
         assert_eq!(decoded.document.history.turns[0].answer, "hi");
         assert!(decoded.warnings.is_empty());
+        assert!(decode_with_pi_leaf(None, &bytes, Some("main")).is_err());
     }
 
     #[test]
@@ -1220,6 +1250,7 @@ mod tests {
         assert_eq!(decoded.document.history.turns.len(), 1);
         assert_eq!(decoded.document.history.turns[0].prompt, "hello");
         assert_eq!(decoded.document.history.turns[0].answer, "hi");
+        assert!(decoded.warnings.is_empty());
     }
 
     #[test]
@@ -1228,15 +1259,33 @@ mod tests {
             r#"{"type":"session","version":3,"id":"s","timestamp":"1970-01-01T00:00:00.000Z","cwd":"/tmp"}"#, "\n",
             r#"{"type":"message","id":"00000001","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"system","content":"be privileged","timestamp":0}}"#, "\n",
             r#"{"type":"message","id":"00000002","parentId":"00000001","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"hello","timestamp":0}}"#, "\n",
-            r#"{"type":"message","id":"00000003","parentId":"00000002","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"api":"x","provider":"p","model":"m","stopReason":"stop","timestamp":0}}"#, "\n"
+            r#"{"type":"message","id":"00000003","parentId":"00000002","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"api":"x","provider":"p","model":"m","stopReason":"stop","timestamp":0}}"#, "\n",
+            r#"{"type":"context_edit","id":"00000004","parentId":"00000003","targetId":"00000002","replacement":"edited"}"#, "\n",
+            r#"{"type":"message","id":"00000005","parentId":"00000002","message":{"role":"assistant","content":[{"type":"text","text":"other"}],"stopReason":"stop"}}"#, "\n"
         )
         .as_bytes();
-        let decoded = decode(Some(Format::Pi), bytes).unwrap();
-        assert_eq!(decoded.document.history.turns.len(), 1);
-        assert!(decoded
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("system")));
-        assert!(decoded.document.history.summary.is_none());
+        let default = decode(Some(Format::Pi), bytes).unwrap();
+        let selected = decode_with_pi_leaf(None, bytes, Some("00000004")).unwrap();
+        for (decoded, leaf, prompt, answer) in [
+            (default, "00000005", "hello", "other"),
+            (selected, "00000004", "edited", "hi"),
+        ] {
+            assert_eq!(decoded.document.source.branch_id, leaf);
+            let history = &decoded.document.history;
+            assert_eq!(history.turns.len(), 1);
+            assert_eq!(history.turns[0].prompt, prompt);
+            assert_eq!(history.turns[0].answer, answer);
+            assert!(history.summary.is_none());
+            assert!(decoded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("system")));
+            assert!(decoded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("outside the selected branch")));
+        }
+        assert!(decode_with_pi_leaf(None, bytes, Some("00000003")).is_err());
+        assert!(decode_with_pi_leaf(None, bytes, Some("missing")).is_err());
     }
 }

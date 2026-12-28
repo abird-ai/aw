@@ -1816,6 +1816,19 @@ Use these private locators for resume, branch recovery, import/export
 and JSONL navigation. `session show` includes history, not just status.
 An Agent ref is not a substitute for a saved Session/branch pair.
 
+With `session-interop` (included in Full), import one branch of a Pi v2/v3
+JSONL session. Choose a leaf by its entry ID, not the Session ID:
+
+```sh
+aw session import history.jsonl --session-pi-leaf ENTRY_ID -C ./checkout --output-json
+```
+
+Omit the selector to follow the last recorded entry. Other branches are
+omitted with a warning. Unknown IDs and entries with children are refused.
+Review the imported history and warnings before use. The import binds to
+your chosen local directory, not a path in the file. It grants no tools,
+does not install system instructions and never replays recorded calls.
+
 Phase-42 child execution resources are managed separately:
 
 ```bash
