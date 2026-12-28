@@ -4,6 +4,7 @@
 //! It is not a tenant sandbox against administrators, same-UID native code, mount changes, or
 //! non-cooperating writers.
 
+use aw_tools::filesystem::private_artifact::{ObjectIdentity, Registry};
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::File,
@@ -247,7 +248,7 @@ fn open_root_component(dir: &File, name: &OsStr) -> Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn pin_root_directory(path: &Path) -> Result<File> {
+fn pin_root_directory(path: &Path) -> Result<(File, Option<ObjectIdentity>)> {
     if !path.is_absolute() {
         return Err(ScopedError::Denied("capability root must be absolute"));
     }
@@ -255,16 +256,21 @@ fn pin_root_directory(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open("/")?;
-    for component in path.components() {
+    let mut parent = None;
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         match component {
             Component::RootDir => {}
             Component::Normal(part) => {
+                if components.peek().is_none() {
+                    parent = Some(Root::artifact_identity(&directory.metadata()?));
+                }
                 directory = open_root_component(&directory, part)?;
             }
             _ => return Err(ScopedError::Denied("capability root is not canonical")),
         }
     }
-    Ok(directory)
+    Ok((directory, parent))
 }
 
 #[cfg(target_os = "linux")]
@@ -350,26 +356,30 @@ impl Root {
         )
     }
 
-    pub fn open_with_private_artifacts(
-        root: &Path,
-        private: Arc<aw_tools::filesystem::private_artifact::Registry>,
-    ) -> Result<Self> {
+    pub fn open_with_private_artifacts(root: &Path, private: Arc<Registry>) -> Result<Self> {
+        Self::open_pinned(root, private).map(|(root, _)| root)
+    }
+
+    fn open_pinned(root: &Path, private: Arc<Registry>) -> Result<(Self, Option<ObjectIdentity>)> {
         let root = root.canonicalize()?;
         let expected = std::fs::metadata(&root)?;
         if !expected.is_dir() {
             return Err(ScopedError::Denied("granted root is not a directory"));
         }
-        let directory = pin_root_directory(&root)?;
+        let (directory, parent) = pin_root_directory(&root)?;
         let actual = directory.metadata()?;
         if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
             return Err(ScopedError::Denied("granted root changed while opening"));
         }
-        Ok(Self {
-            directory,
-            serial: Mutex::new(()),
-            private,
-            single_link_files: false,
-        })
+        Ok((
+            Self {
+                directory,
+                serial: Mutex::new(()),
+                private,
+                single_link_files: false,
+            },
+            parent,
+        ))
     }
 
     // Ordinary capabilities retain their existing hardlink semantics. A
@@ -385,21 +395,26 @@ impl Root {
             .map_err(|_| ScopedError::Denied("file root is poisoned; stop and inspect"))
     }
 
-    fn artifact_identity(
-        metadata: &std::fs::Metadata,
-    ) -> aw_tools::filesystem::private_artifact::ObjectIdentity {
-        aw_tools::filesystem::private_artifact::ObjectIdentity {
+    fn artifact_identity(metadata: &std::fs::Metadata) -> ObjectIdentity {
+        ObjectIdentity {
             volume: metadata.dev(),
             object: metadata.ino(),
         }
     }
 
-    pub fn private_artifacts(&self) -> &Arc<aw_tools::filesystem::private_artifact::Registry> {
+    pub fn private_artifacts(&self) -> &Arc<Registry> {
         &self.private
     }
 
     pub fn is_private_path(&self, path: &str) -> Result<bool> {
-        validate_path(path)?;
+        self.private_in(path, std::iter::once(self.private.as_ref()))
+    }
+
+    fn private_in<'a>(
+        &self,
+        path: &str,
+        registries: impl Iterator<Item = &'a Registry>,
+    ) -> Result<bool> {
         let (parent, name) = match self.parent(path) {
             Ok(value) => value,
             Err(ScopedError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -407,7 +422,6 @@ impl Root {
             }
             Err(error) => return Err(error),
         };
-        let parent_id = Self::artifact_identity(&parent.metadata()?);
         let stat = match stat_leaf(&parent, &name, true) {
             Ok(stat) => stat,
             Err(ScopedError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -415,13 +429,32 @@ impl Root {
             }
             Err(error) => return Err(error),
         };
-        let object = aw_tools::filesystem::private_artifact::ObjectIdentity {
+        let object = ObjectIdentity {
             volume: stat.st_dev as u64,
             object: stat.st_ino as u64,
         };
-        self.private
-            .owns(parent_id, &name, object)
-            .map_err(|_| ScopedError::Denied("private mutation artifact registry unavailable"))
+        Self::owned_by_any(
+            registries,
+            Self::artifact_identity(&parent.metadata()?),
+            &name,
+            object,
+        )
+    }
+
+    fn owned_by_any<'a>(
+        registries: impl Iterator<Item = &'a Registry>,
+        parent: ObjectIdentity,
+        name: &str,
+        object: ObjectIdentity,
+    ) -> Result<bool> {
+        for registry in registries {
+            if registry.owns(parent, name, object).map_err(|_| {
+                ScopedError::Denied("private mutation artifact registry unavailable")
+            })? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn ensure_public_path(&self, path: &str) -> Result<()> {

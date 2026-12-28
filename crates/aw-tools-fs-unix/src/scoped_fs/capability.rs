@@ -103,6 +103,7 @@ pub struct GrantIdentity {
 
 struct Grant {
     path: PathBuf,
+    parent: Option<super::ObjectIdentity>,
     root: Root,
     read: bool,
     write: bool,
@@ -278,7 +279,7 @@ impl CapabilitySet {
         let mut opened = Vec::with_capacity(merged.len());
         let mut objects = std::collections::BTreeSet::new();
         for (path, (read, write, private)) in merged {
-            let mut root = Root::open_with_private_artifacts(&path, private)?;
+            let (mut root, parent) = Root::open_pinned(&path, private)?;
             root.single_link_files = single_link_files;
             let path_meta = std::fs::metadata(&path)?;
             let root_meta = root.directory.metadata()?;
@@ -294,6 +295,7 @@ impl CapabilitySet {
             }
             opened.push(Grant {
                 path,
+                parent,
                 root,
                 read,
                 write,
@@ -372,35 +374,32 @@ impl CapabilitySet {
         })
     }
 
-    fn relative_for_grant(grant: &Grant, absolute: &Path) -> Result<Option<String>> {
-        let Ok(relative) = absolute.strip_prefix(&grant.path) else {
-            return Ok(None);
+    /// Resolve once through the selected grant. Wider grants may be on a
+    /// different mount; only their ownership registries participate here.
+    fn private_at(&self, grant: &Grant, relative: &str, absolute: &Path) -> Result<bool> {
+        let registries = self
+            .grants
+            .iter()
+            .filter(|g| absolute.starts_with(&g.path))
+            .map(|g| g.root.private_artifacts().as_ref());
+        if !relative.is_empty() {
+            return grant.root.private_in(relative, registries);
+        }
+        // An independently pinned root can itself be a private directory in
+        // an enclosing grant. Its parent identity came from the same open.
+        let Some(parent) = grant.parent else {
+            return Ok(false);
         };
-        if relative.as_os_str().is_empty() {
-            return Ok(Some(String::new()));
-        }
-        let relative = relative
-            .to_str()
-            .ok_or(ScopedError::Denied("model path is not UTF-8"))?
-            .trim_start_matches('/')
-            .to_owned();
-        super::validate_path(&relative)?;
-        Ok(Some(relative))
-    }
-
-    /// Mutation-private ownership is a visibility union across overlapping
-    /// grants. Each grant keeps its own registry for correct root-relative
-    /// recovery, but no alternate grant may make the same owned object public.
-    fn private_absolute(&self, absolute: &Path) -> Result<bool> {
-        for grant in &self.grants {
-            let Some(relative) = Self::relative_for_grant(grant, absolute)? else {
-                continue;
-            };
-            if !relative.is_empty() && grant.root.is_private_path(&relative)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let name = absolute
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ScopedError::Denied("capability root name is not UTF-8"))?;
+        Root::owned_by_any(
+            registries,
+            parent,
+            name,
+            Root::artifact_identity(&grant.root.directory.metadata()?),
+        )
     }
 
     fn private_subtree_overlap(&self, absolute: &Path) -> Result<bool> {
@@ -488,7 +487,7 @@ impl CapabilitySet {
         }
     }
 
-    fn route(&self, model: &str, need: Need) -> Result<Routed<'_>> {
+    fn select(&self, model: &str, need: Need) -> Result<Routed<'_>> {
         let absolute = self.absolute(model)?;
         if !matches!(need, Need::Coordination) && self.excluded(&absolute, need) {
             return Err(ScopedError::Denied(
@@ -538,11 +537,6 @@ impl CapabilitySet {
         if !relative.is_empty() {
             super::validate_path(&relative)?;
         }
-        if !matches!(need, Need::Coordination) && self.private_absolute(&absolute)? {
-            return Err(ScopedError::Denied(
-                "private mutation artifact is not externally addressable",
-            ));
-        }
         Ok(Routed {
             grant,
             index,
@@ -551,11 +545,21 @@ impl CapabilitySet {
         })
     }
 
+    fn route(&self, model: &str, need: Need) -> Result<Routed<'_>> {
+        let routed = self.select(model, need)?;
+        if self.private_at(routed.grant, &routed.relative, &routed.absolute)? {
+            return Err(ScopedError::Denied(
+                "private mutation artifact is not externally addressable",
+            ));
+        }
+        Ok(routed)
+    }
+
     fn route_lock(&self, model: &str) -> Result<Routed<'_>> {
         // Coordination is not authority: choose the deepest retained capability
         // covering this already-authorized model path to avoid nested-root
         // self-locking while keeping one deterministic namespace.
-        self.route(model, Need::Coordination)
+        self.select(model, Need::Coordination)
     }
 
     fn map_listing(&self, model: &str, routed: &Routed<'_>, max: usize) -> Result<walk::Listing> {
@@ -564,7 +568,9 @@ impl CapabilitySet {
         for entry in listing.entries {
             let model_path = join_model(model, suffix(&entry.path, &routed.relative));
             let absolute = self.absolute(&model_path)?;
-            if self.excluded(&absolute, Need::Read) || self.private_absolute(&absolute)? {
+            if self.excluded(&absolute, Need::Read)
+                || self.private_at(routed.grant, &entry.path, &absolute)?
+            {
                 continue;
             }
             entries.push(walk::WalkEntry {
@@ -722,12 +728,8 @@ impl walk::Backend for CapabilitySet {
 
     fn private_entry(&self, path: &str) -> Result<bool> {
         let authority_path = if path.is_empty() { "." } else { path };
-        let absolute = self.absolute(authority_path)?;
-        if self.private_absolute(&absolute)? {
-            return Ok(true);
-        }
-        let routed = self.route(authority_path, Need::Read)?;
-        Ok(!routed.relative.is_empty() && routed.grant.root.is_private_path(&routed.relative)?)
+        let routed = self.select(authority_path, Need::Read)?;
+        self.private_at(routed.grant, &routed.relative, &routed.absolute)
     }
 }
 
@@ -1286,6 +1288,23 @@ mod tests {
         assert!(identities
             .iter()
             .all(|identity| identity.volume != 0 && identity.object != 0));
+    }
+
+    #[test]
+    fn enclosing_grant_does_not_reopen_the_selected_root() {
+        let f = Fixture::new();
+        fs::write(f.read.join("a.txt"), b"a").unwrap();
+        let set =
+            CapabilitySet::open(&f.read, [GrantSpec::read("/"), GrantSpec::read(&f.read)]).unwrap();
+        assert_eq!(set.list(".", 16).unwrap().entries.len(), 1);
+        assert_eq!(set.read_bytes("a.txt", 16).unwrap(), b"a");
+        // The test runner mounts TMPDIR separately. The wider grant alone
+        // must still fail at that boundary.
+        let ids = set.identities().unwrap();
+        if ids[0].volume != ids[1].volume {
+            let broad = CapabilitySet::open(&f.read, [GrantSpec::read("/")]).unwrap();
+            assert!(broad.read_bytes("a.txt", 16).is_err());
+        }
     }
 
     #[test]
