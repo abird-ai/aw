@@ -207,7 +207,7 @@ mod ux_v15_native {
         running.output = None;
         ui.snapshot.busy = true;
         ui.snapshot.generation += 1;
-        ui.snapshot.live_tools.push(running);
+        ui.snapshot.observe_tool(&running);
         let activity = paint(&mut ui, 105, 32);
         assert!(activity.contains("Running check · fixture-site") && !activity.contains("private"));
         assert_eq!(ui.draft, draft);

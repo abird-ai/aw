@@ -137,6 +137,7 @@ pub(super) fn rows(input: Projection<'_>) -> Vec<Row> {
             active,
             input.active_branch,
             if title_matches { "" } else { &query },
+            0,
         );
         let mut subagent_seen = BTreeSet::new();
         push_subagents(
@@ -179,6 +180,74 @@ pub(super) fn primary_branch<'a>(
     }
 }
 
+// Family links never substitute a fork for a missing or ambiguous Main.
+pub(super) fn main_branch(session: &SavedSession) -> Option<&SavedBranch> {
+    let mut main = session.branches.iter().filter(|b| b.name == "main");
+    let branch = main.next()?;
+    main.next().is_none().then_some(branch)
+}
+
+// & names the actual branch, including a lone named root. Only the rail
+// promises Main; neither path chooses the first of several forks.
+pub(super) fn family_branch(session: &SavedSession) -> Option<&SavedBranch> {
+    match session.branches.as_slice() {
+        [only] if only.parent.is_none() => Some(only),
+        _ => main_branch(session),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Family<'a> {
+    pub parent: Option<&'a SavedSession>,
+    pub children: Vec<(&'a SavedSession, &'a SavedSubagent)>,
+}
+
+// The rail and unqualified search stop at direct links. Explicit & search
+// continues breadth first, consuming each visible Session at most once.
+pub(super) fn family<'a>(
+    sessions: &'a [SavedSession],
+    edges: &'a [SavedSubagent],
+    anchor: &str,
+    descendants: bool,
+) -> Family<'a> {
+    let mut family = Family::default();
+    if !edges
+        .iter()
+        .any(|e| e.parent_session == anchor || e.child_session == anchor)
+    {
+        return family;
+    }
+    let mut visible = sessions
+        .iter()
+        .filter(|s| Scope::User.includes(s) && s.id != anchor)
+        .map(|s| (s.id.as_str(), s))
+        .collect::<BTreeMap<_, _>>();
+    if let Some(edge) = edges.iter().find(|e| e.child_session == anchor) {
+        family.parent = visible.remove(edge.parent_session.as_str());
+    }
+    let mut nested = BTreeMap::<&str, Vec<_>>::new();
+    for edge in edges {
+        if edge.parent_session == anchor {
+            if let Some(child) = visible.remove(edge.child_session.as_str()) {
+                family.children.push((child, edge));
+            }
+        } else if descendants {
+            nested.entry(&edge.parent_session).or_default().push(edge);
+        }
+    }
+    let mut next = 0;
+    while next < family.children.len() && !nested.is_empty() {
+        let parent = family.children[next].0;
+        next += 1;
+        for edge in nested.remove(parent.id.as_str()).into_iter().flatten() {
+            if let Some(child) = visible.remove(edge.child_session.as_str()) {
+                family.children.push((child, edge));
+            }
+        }
+    }
+    family
+}
+
 fn push_list_row(
     out: &mut Vec<Row>,
     session: &SavedSession,
@@ -218,30 +287,31 @@ fn push_branch_tree(
     active_session: bool,
     active_branch: &str,
     query: &str,
+    depth: usize,
 ) {
     let names = session
         .branches
         .iter()
         .map(|branch| branch.name.as_str())
         .collect::<BTreeSet<_>>();
-    let mut children = BTreeMap::<String, Vec<&SavedBranch>>::new();
+    let mut children = BTreeMap::<&str, Vec<&SavedBranch>>::new();
     for branch in &session.branches {
         let parent = branch
             .parent
             .as_deref()
             .filter(|parent| names.contains(parent))
             .unwrap_or("");
-        children.entry(parent.to_owned()).or_default().push(branch);
+        children.entry(parent).or_default().push(branch);
     }
 
     struct BranchWalk<'a, 'b> {
         out: &'a mut Vec<Row>,
-        children: &'a BTreeMap<String, Vec<&'b SavedBranch>>,
+        children: &'a BTreeMap<&'b str, Vec<&'b SavedBranch>>,
         session_id: &'b str,
         active_session: bool,
         active_branch: &'b str,
         query: &'b str,
-        visited: &'a mut BTreeSet<String>,
+        visited: &'a mut BTreeSet<&'b str>,
     }
 
     impl BranchWalk<'_, '_> {
@@ -249,17 +319,20 @@ fn push_branch_tree(
             let Some(branches) = self.children.get(parent) else {
                 return;
             };
-            for (index, branch) in branches.iter().enumerate() {
-                if !self.visited.insert(branch.name.clone()) {
+            for (index, &branch) in branches.iter().enumerate() {
+                if !self.visited.insert(&branch.name) {
                     continue;
                 }
                 let matches = self.query.is_empty()
                     || branch.name.to_lowercase().contains(self.query)
-                    || self.children.get(&branch.name).is_some_and(|nested| {
-                        nested
-                            .iter()
-                            .any(|child| child.name.to_lowercase().contains(self.query))
-                    });
+                    || self
+                        .children
+                        .get(branch.name.as_str())
+                        .is_some_and(|nested| {
+                            nested
+                                .iter()
+                                .any(|child| child.name.to_lowercase().contains(self.query))
+                        });
                 if !matches {
                     continue;
                 }
@@ -300,13 +373,13 @@ fn push_branch_tree(
         query,
         visited: &mut visited,
     }
-    .walk("", 0);
+    .walk("", depth);
     for branch in &session.branches {
-        if visited.insert(branch.name.clone())
+        if visited.insert(branch.name.as_str())
             && (query.is_empty() || branch.name.to_lowercase().contains(query))
         {
             out.push(Row {
-                label: format!("  ?- {}", branch.name),
+                label: format!("  {}?- {}", "  ".repeat(depth), branch.name),
                 target: Target::Branch {
                     session: session.id.clone(),
                     branch: branch.id.clone(),
@@ -440,12 +513,13 @@ fn push_subagents(
         };
         out.push(Row {
             label: format!(
-                "{} └─ {}{} {} · d{} · {}",
+                "{} └─ {}{} · d{} · recorded {} {} · {}",
                 "  ".repeat(depth),
                 if collapsed { "▸ " } else { "▾ " },
-                state,
                 child.title,
                 relation.depth,
+                state,
+                relation.state,
                 authority,
             ),
             target: Target::Root {
@@ -455,34 +529,18 @@ fn push_subagents(
         if collapsed {
             continue;
         }
-        for branch in &child.branches {
-            if query.is_empty()
-                || ancestor_matches
-                || direct_matches
-                || branch.name.to_lowercase().contains(query)
-            {
-                out.push(Row {
-                    label: format!(
-                        "{}   └─ {}{}",
-                        "  ".repeat(depth),
-                        if child_active && input.active_branch == branch.id {
-                            "● "
-                        } else {
-                            ""
-                        },
-                        if branch.name == "main" {
-                            "Main"
-                        } else {
-                            &branch.name
-                        },
-                    ),
-                    target: Target::Branch {
-                        session: child.id.clone(),
-                        branch: branch.id.clone(),
-                    },
-                });
-            }
-        }
+        push_branch_tree(
+            out,
+            child,
+            child_active,
+            input.active_branch,
+            if ancestor_matches || direct_matches {
+                ""
+            } else {
+                query
+            },
+            depth + 1,
+        );
         push_subagents(
             out,
             input,

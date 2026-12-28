@@ -1,6 +1,7 @@
 //! Read-only, exact-resource views. The existing owner remains the only executor.
 use super::super::branch_view;
 use super::*;
+use crate::workspace::owner::{SavedBranch, SavedSession};
 
 #[cfg(all(feature = "net", feature = "surfaces"))]
 use super::super::remote::ReadFailure;
@@ -329,76 +330,165 @@ impl Ui {
             self.notice = "Select an exact branch in the Sessions navigator, then Open read-only Agent view (o).".into();
             return;
         }
-        self.nav.entry((pane, Navigator::Sessions)).or_default();
-        let selected = self
-            .nav
-            .get(&(pane, Navigator::Sessions))
-            .map_or(0, |state| state.selected);
+        let state = self.nav.entry((pane, Navigator::Sessions)).or_default();
+        let (selected, scope) = (state.selected, state.session_scope);
         let Some(NavigatorRow {
             item: NavigatorItem::SessionBranch { session, branch },
             ..
-        }) = self.session_rows(pane).get(selected).cloned()
+        }) = self.session_rows(pane).into_iter().nth(selected)
         else {
             self.notice = "Select a saved branch to open its read-only view; Enter still activates the Agent.".into();
             return;
         };
-        self.open_local_agent_view(session, branch);
+        self.inspect_from(Some((pane, scope)), |ui| {
+            ui.open_local_agent_view(session, branch)
+        });
     }
 
-    // General search stays local to direct relatives. Explicit & search can
-    // follow visible delegation edges, never a fork or hidden intermediary.
-    pub(super) fn palette_family(&self, descendants: bool) -> BTreeMap<&str, String> {
+    fn family_writer(&self) -> Option<&str> {
         let s = &self.snapshot;
-        let mut family = BTreeMap::new();
-        let Some(current) = s.session.as_deref() else {
-            return family;
+        let id = s.session.as_deref()?;
+        // The active owner need not be in the bounded library page.
+        (!s.sessions
+            .iter()
+            .any(|v| v.id == id && !SessionScope::User.includes(v)))
+        .then_some(id)
+    }
+
+    fn family_pin(&self, tab: Id) -> Option<(&SavedSession, &SavedBranch)> {
+        let Target::AgentView {
+            store_id,
+            session_id,
+            branch_id,
+            remote: None,
+        } = &self.layout.tabs.get(&tab)?.target
+        else {
+            return None;
         };
-        let mut visible = BTreeSet::new();
-        for session in &s.sessions {
-            if SessionScope::User.includes(session) {
-                visible.insert(session.id.as_str());
-            } else if session.id == current {
-                return family;
-            }
+        let s = &self.snapshot;
+        if s.store_id.as_ref() != Some(store_id) || !self.agent_view_fresh(tab) {
+            return None;
         }
-        let status = if s.busy {
-            "current · working"
-        } else {
-            "current · idle"
-        };
-        family.insert(current, status.into());
-        visible.remove(current);
-        let mut children = BTreeMap::<&str, Vec<_>>::new();
-        for edge in &s.subagents {
-            if edge.child_session == current && visible.remove(edge.parent_session.as_str()) {
-                family.insert(edge.parent_session.as_str(), "parent".into());
-            }
-            if descendants || edge.parent_session == current {
-                children.entry(&edge.parent_session).or_default().push(edge);
-            }
+        let session = s
+            .sessions
+            .iter()
+            .find(|v| &v.id == session_id && SessionScope::User.includes(v))?;
+        let branch = session.branches.iter().find(|b| &b.id == branch_id)?;
+        Some((session, branch))
+    }
+
+    pub(super) fn family_anchor(&self, tab: Id) -> Option<&str> {
+        match self.layout.tabs.get(&tab)?.target {
+            Target::Conversation => self.family_writer(),
+            Target::AgentView { .. } => Some(&self.family_pin(tab)?.0.id),
+            _ => None,
         }
-        let mut pending = vec![current];
-        while let Some(parent) = pending.pop() {
-            for child in children.remove(parent).into_iter().flatten() {
-                let id = child.child_session.as_str();
-                if !visible.remove(id) {
-                    continue;
+    }
+
+    // Only explicit & search follows the inspected branch. A stale or remote
+    // pin cannot silently redirect the query to a different local family.
+    pub(super) fn palette_family<'a>(&'a self, descendants: bool, query: &str) -> Vec<PaletteItem> {
+        let s = &self.snapshot;
+        let writer = self.family_writer().zip(s.branch_id.as_deref());
+        let mut rows = Vec::new();
+        let category = PaletteCategory::Agents;
+        let mut writer_seen = false;
+        let mut add = |id: &'a str, branch: &'a str, label: &'a str, mut description: String| {
+            let current = writer == Some((id, branch));
+            if current {
+                if writer_seen {
+                    return;
                 }
-                let role = if parent == current {
+                writer_seen = true;
+                description.push_str(if s.busy {
+                    " · writer working"
+                } else {
+                    " · writer"
+                });
+            }
+            description.push_str(" · ");
+            description.push_str(id);
+            let score = if descendants && query.is_empty() {
+                // Keep writer, anchor and parent ahead of a broad subtree.
+                if current {
+                    0
+                } else {
+                    rows.len() + 1
+                }
+            } else if let Some(score) = palette_resource_score(category, label, &description, query)
+            {
+                score
+            } else {
+                return;
+            };
+            rows.push((score, label, description, id, branch));
+        };
+        let pin = self
+            .layout
+            .active(self.layout.focused)
+            .filter(|t| descendants && matches!(t.target, Target::AgentView { .. }));
+        let anchor = if let Some(tab) = pin {
+            let Some((session, branch)) = self.family_pin(tab.id) else {
+                return Vec::new();
+            };
+            add(
+                &session.id,
+                &branch.id,
+                &session.title,
+                format!("view · {}", branch.name),
+            );
+            session.id.as_str()
+        } else if let Some((id, _)) = writer {
+            id
+        } else {
+            return Vec::new();
+        };
+
+        let family = session_nav::family(&s.sessions, &s.subagents, anchor, descendants);
+        let parent = family.parent.map(|session| (session, None));
+        let children = family.children.into_iter().map(|(s, edge)| (s, Some(edge)));
+        for (session, edge) in parent.into_iter().chain(children) {
+            let Some(branch) = session_nav::family_branch(session) else {
+                continue;
+            };
+            let detail = if let Some(edge) = edge {
+                let role = if edge.parent_session == anchor {
                     "child"
                 } else {
                     "descendant"
                 };
-                family.insert(
-                    id,
-                    format!("{role} · recorded {} · {}", child.state, child.mode),
-                );
-                if descendants {
-                    pending.push(id);
-                }
-            }
+                format!(
+                    "{role} · {} · recorded {} · {} · d{}",
+                    branch.name, edge.state, edge.mode, edge.depth
+                )
+            } else {
+                format!("parent · {}", branch.name)
+            };
+            add(&session.id, &branch.id, &session.title, detail);
         }
-        family
+        if let Some((id, branch)) = writer {
+            let label = s
+                .sessions
+                .iter()
+                .find(|v| v.id == id)
+                .map_or(id, |v| v.title.as_str());
+            add(id, branch, label, format!("current · {}", s.branch));
+        }
+        rows.sort_by_key(|row| (row.0, row.1));
+        rows.into_iter()
+            .take(24)
+            .map(|(score, label, description, id, branch)| PaletteItem {
+                category,
+                label: label.into(),
+                description,
+                shortcut: String::new(),
+                target: PaletteTarget::Session {
+                    session: id.into(),
+                    branch: branch.into(),
+                },
+                score,
+            })
+            .collect()
     }
 
     pub(super) fn open_local_agent_view(&mut self, session: String, branch: String) -> bool {
@@ -966,7 +1056,7 @@ impl Ui {
                         let (turns, limited, report) = bounded_turns(&turns);
                         let pending = aw::presentation::tail_text(&pending, 8 * 1024);
                         let answer = aw::presentation::tail_text(&answer, 16 * 1024);
-                        let tools_size = serde_json::to_vec(&tools).map_or(MAX_RENDER_INPUT + 1, |bytes| bytes.len());
+                        let tools_size = serde_json::to_vec(tools.as_slice()).map_or(MAX_RENDER_INPUT + 1, |bytes| bytes.len());
                         let tools = if tools_size <= MAX_RENDER_INPUT { &tools[..tools.len().min(8)] } else { &[] };
                         let mut lines = vec![Line::raw(format!("Read only · {title} · {branch} · exact current Agent branch")),
                             Line::raw(format!("Session {} · branch {}", target.session_id, target.branch_id))];
@@ -1544,6 +1634,9 @@ mod tests {
         replies(&mut ui, 1);
         draw(&mut ui);
         assert!(ui.agent_view_plain(id).join("\n").contains("ALPHA"));
+        ui.open(Target::Help);
+        assert!(!ui.back_to_center_draft() && ui.close_help_on_escape());
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, id);
         assert!(!ui.input && ui.back_to_center_draft());
         assert!(ui.input && ui.snapshot.busy && !ui.switching && ui.parked.is_empty());
         assert_eq!(ui.snapshot.session.as_ref(), Some(&parent));
@@ -1590,7 +1683,45 @@ mod tests {
         replies(&mut ui, 1);
         draw(&mut ui);
         assert!(ui.agent_view_plain(id).join("\n").contains("BETA"));
+
+        // Follow the leaf's parent, not the writer's child. Back visits the
+        // exact leaf viewport before the busy composer's independent caret.
+        ui.scroll.get_mut(&id).unwrap().scroll(5);
+        let offset = ui.scroll[&id].offset();
+        ui.open_palette();
+        ui.palette.as_mut().unwrap().set("&Same title").unwrap();
+        let choices = ui.palette_choices();
+        assert!(choices[0].description.starts_with("parent"));
+        ui.inspect_palette_branch(&choices);
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().target, a);
+        assert!(ui.back_to_center_draft() && !ui.input);
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, id);
+        assert_eq!(ui.scroll[&id].offset(), offset);
+        assert!(ui.back_to_center_draft() && ui.input);
+
+        ui.set_library(SessionScope::User);
+        let pane = ui.layout.focused;
+        let leaf = resource(&b).unwrap();
+        let row = ui
+            .session_rows(pane)
+            .iter()
+            .position(|row| {
+                matches!(&row.item, NavigatorItem::SessionBranch { session, branch }
+                if session == &leaf.session_id && branch == &leaf.branch_id)
+            })
+            .unwrap();
+        ui.nav
+            .get_mut(&(pane, Navigator::Sessions))
+            .unwrap()
+            .selected = row;
+        ui.open_selected_agent_view();
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, id);
+        ui.set_explorer_placement(ExplorerPlacement::Hidden);
         assert!(ui.back_to_center_draft());
+        draw(&mut ui);
+        assert_eq!(ui.layout.focused, pane);
+        assert!(ui.pane_visible(pane) && !ui.input);
+        assert_eq!(ui.nav[&(pane, Navigator::Sessions)].selected, row);
         assert!(ui.snapshot.busy && !ui.switching && ui.parked.is_empty());
         assert_eq!(ui.snapshot.session.as_ref(), Some(&parent));
         assert_eq!(ui.draft, draft);

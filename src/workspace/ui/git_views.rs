@@ -3,8 +3,11 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Browse {
+    Open,
     Branch,
     Head,
+    HeadFile,
+    OtherDiff,
     Latest,
     Back,
 }
@@ -20,14 +23,27 @@ impl Ui {
             return false;
         }
         let result = match action {
+            Browse::Open => self.git.open(pane).map(|_| true),
             Browse::Branch => self.git.peek(pane, false).map(|_| true),
             Browse::Head => self.git.peek(pane, true).map(|_| true),
+            Browse::HeadFile => self.git.peek_head_file(pane).map(|_| true),
+            Browse::OtherDiff => self.git.open_other_diff(pane).map(|_| true),
             Browse::Latest => self.git.latest(pane).map(|_| true),
             Browse::Back => self.git.back(pane),
         };
         match result {
             Ok(false) => return false,
             Ok(true) => {
+                // Git admits one pending read per pane. Bind its destination as
+                // well as its source: an unpinned preview can even reuse a tab ID.
+                if matches!(action, Browse::Open | Browse::OtherDiff)
+                    && self.git.panes[&pane].pending.is_some()
+                {
+                    if let Some(group) = self.container_group(pane) {
+                        self.git_previews
+                            .insert(pane, (group, self.layout.active(group).cloned()));
+                    }
+                }
                 self.notice.clear();
                 self.clear_git_controls(pane);
             }
@@ -46,9 +62,82 @@ impl Ui {
         self.hit_regions.retain(|r| {
             !matches!(r.hit,
             Hit::NavigatorRow { pane: id, kind: Navigator::Git, .. }
-                | Hit::Control(Control::GitBrowse(id, _))
+                | Hit::Control(Control::GitBrowse(id, _) | Control::GitChange { pane: id, .. })
+                | Hit::GitDisplay { pane: id, .. }
                 | Hit::GitMode { pane: id, .. } if id == pane)
         });
+    }
+
+    // The inventory ordinal survives filtering and folding; the visible row does not.
+    pub(super) fn git_change_current(&self, pane: Id, revision: u64, index: usize) -> bool {
+        let Some(nav) = self.git.panes.get(&pane) else {
+            return false;
+        };
+        if self.git.revision != revision || nav.pending.is_some() {
+            return false;
+        }
+        let Some(change) = nav.status.as_ref().and_then(|s| s.changes.get(index)) else {
+            return false;
+        };
+        matches!(nav.rows().get(nav.selected).map(|r| &r.item),
+            Some(git::Item::Change(current)) if current == change)
+    }
+
+    // Keep row hit geometry stable when the cursor moves onto a paired change.
+    pub(super) fn draw_change_links(
+        &mut self,
+        frame: &mut Frame<'_>,
+        pane: Id,
+        area: &mut Rect,
+        selected: Option<&git::Row>,
+    ) {
+        let nav = &self.git.panes[&pane];
+        let Some(status) = &nav.status else { return };
+        if status.changes.is_empty() || area.height < 3 {
+            return;
+        }
+        let mut row = chrome::take_rows(area, 1);
+        let change = match selected.map(|r| &r.item) {
+            Some(git::Item::Change(c)) if nav.pending.is_none() => Some(c),
+            _ => None,
+        };
+        let links = change.map(|c| nav.change_links(c)).unwrap_or_default();
+        let head = links.head.is_some() && self.git.can_peek(pane);
+        let other = links.other.map(|change| change.group);
+        let index = change.and_then(|c| status.changes.iter().position(|row| row == c));
+        let revision = self.git.revision;
+        let hit = |action| {
+            Some(Hit::Control(Control::GitChange {
+                pane,
+                action,
+                revision,
+                index: index?,
+            }))
+        };
+        if let Some(group) = other {
+            let label = match group {
+                _ if head && row.width < 18 => "o Other",
+                aw_git::ChangeGroup::Staged => "o Staged",
+                _ => "o Unstaged",
+            };
+            self.right_label(frame, &mut row, label, hit(Browse::OtherDiff));
+        }
+        if head {
+            self.right_label(frame, &mut row, "H HEAD", hit(Browse::HeadFile));
+        }
+        if let Some(branch) = self.git.panes[&pane]
+            .status
+            .as_ref()
+            .and_then(|s| s.branch.as_deref())
+            .filter(|_| row.width >= 6)
+        {
+            let palette = crate::tui::theme::palette_for(&self.ui_config);
+            frame.render_widget(
+                Paragraph::new(chrome::caption(branch, row.width))
+                    .style(Style::default().fg(palette.branch)),
+                row,
+            );
+        }
     }
 
     pub(super) fn git_source_open(&self, pane: Id) -> bool {
@@ -455,6 +544,12 @@ impl Ui {
             self.git
                 .sync(self.git_epoch, &self.git_bindings, &reviews, &retained);
         }
+        self.git_previews.retain(|pane, _| {
+            self.git
+                .panes
+                .get(pane)
+                .is_some_and(|nav| nav.pending.is_some())
+        });
         let bindings = self
             .layout
             .tabs
@@ -860,46 +955,48 @@ impl Ui {
                 {
                     return;
                 }
-                let Some(container) = origin
-                    .container
-                    .and_then(|id| self.layout.container(id).map(|container| (id, container)))
-                else {
-                    return;
-                };
-                let group = self
-                    .container_last_group
-                    .get(&container.0)
-                    .filter(|group| container.1.groups.contains(group))
-                    .copied()
-                    .or_else(|| container.1.groups.first().copied());
-                let Some(group) = group else {
+                let Some((group, active)) = self.git_previews.remove(&origin.pane) else {
+                    self.reconcile_git_views();
                     return;
                 };
                 let focused = self.layout.focused;
-                let input = self.input;
-                // Folded Explorer: show the requested Review only while the
-                // originating row still has focus. Respect explicit zoom.
-                let follow = focused == origin.pane
-                    && !self.maximized
-                    && self.pane_visible(focused)
-                    && !self.pane_visible(group)
-                    && matches!(
-                        self.layout.panes.get(&focused),
-                        Some(Pane::Navigator {
-                            kind: Navigator::Git
-                        })
-                    )
-                    && self.git.selection_matches(focused, &review);
-                self.apply(Action::Open {
+                // Restoring pane focus would still replace the user's active tab.
+                if self.container_group(origin.pane) != Some(group)
+                    || self.layout.active(group) != active.as_ref()
+                    || (focused == group
+                        && (self.input
+                            || matches!(
+                                active.as_ref().map(|t| &t.target),
+                                Some(Target::Conversation)
+                            )))
+                {
+                    self.reconcile_git_views();
+                    return;
+                }
+                let open = Action::Open {
                     group,
                     target: Target::Diff {
                         review: review.clone(),
                     },
                     pinned: false,
-                });
-                if !follow || self.review_id().as_deref() != Some(&review) {
-                    self.apply(Action::Focus(focused));
-                    self.input = input;
+                };
+                let follow = focused == origin.pane
+                    && !self.maximized
+                    && self.pane_visible(focused)
+                    && !self.pane_visible(group)
+                    && self.git.selection_matches(focused, &review);
+                if follow || focused == group {
+                    self.apply(open);
+                } else {
+                    // Publish only the final focus. A background preview must not
+                    // interrupt the composer, zoom or Back in another container.
+                    if let Err(error) = self.layout.apply(open) {
+                        self.notice = error.to_string();
+                        return;
+                    }
+                    self.layout.focused = focused; // Open retains every pane.
+                    self.layout_generation = self.layout_generation.wrapping_add(1);
+                    self.reconcile_layout_state();
                 }
                 self.schedule_diff_highlight(&review);
             }
@@ -1057,7 +1154,7 @@ mod tests {
             .iter()
             .position(|row| matches!(row.item, git::Item::Change(_)))
             .unwrap();
-        ui.git.open(pane).unwrap();
+        ui.browse_git(pane, Browse::Open);
     }
     fn review_tab(ui: &Ui, group: Id) -> (Id, String) {
         let tab = ui.layout.active(group).unwrap();
@@ -1121,6 +1218,22 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(38, 24)).unwrap();
         terminal.draw(|frame| ui.draw(frame)).unwrap();
         assert!(ui.pane_visible(pane) && !ui.pane_visible(group));
+
+        request_review(&mut ui, pane);
+        let delayed = next(&mut ui);
+        ui.open(Target::Conversation);
+        let layout = ui.layout.clone();
+        let draft = ui.draft.clone();
+        ui.git_response(delayed);
+        assert_eq!(ui.layout, layout);
+        assert!(ui.input && ui.draft == draft);
+
+        ui.apply(Action::Focus(pane));
+        request_review(&mut ui, pane);
+        ui.open(Target::Help);
+        ui.apply(Action::Focus(pane));
+        settle(&mut ui);
+        assert_eq!(ui.layout.active(group).unwrap().target, Target::Help);
 
         request_review(&mut ui, pane);
         ui.git.panes.get_mut(&pane).unwrap().selected = 0;
@@ -1450,25 +1563,68 @@ mod tests {
     #[test]
     fn reveal_git_selects_exact_change_group_and_branch_across_modes() {
         let repo = Repo::new();
-        repo.run(&repo.a, &["add", "src/lib.rs"]);
-        std::fs::write(repo.a.join("src/lib.rs"), "also unstaged\n").unwrap();
+        repo.run(&repo.a, &["mv", "src/lib.rs", "src/current.rs"]);
+        std::fs::write(repo.a.join("src/current.rs"), "also unstaged\n").unwrap();
+        std::fs::write(repo.a.join("src/lib.rs"), "untracked replacement\n").unwrap();
         let mut ui = fixture(&repo);
         let browser = Browser::new(ui.background.clone());
         let pane = ui.layout.focused;
         let group = ui.group();
         let nav = ui.git.panes.get_mut(&pane).unwrap();
         nav.display = git::Display::Tree;
+        nav.filter = "lib.rs".into(); // Search by the old name.
+        nav.collapsed.insert("Unstaged/src".into());
         nav.selected = nav
             .rows()
             .iter()
             .position(|row| {
-                matches!(&row.item,
-            git::Item::Change(c) if c.group == aw_git::ChangeGroup::Unstaged)
+                matches!(&row.item, git::Item::Change(c) if c.group == aw_git::ChangeGroup::Staged)
             })
             .unwrap();
-        ui.git.open(pane).unwrap();
-        settle(&mut ui);
+        let staged = nav.selected;
+        assert!(draw(&mut ui).contains("o Unstaged"));
+        let other = ui
+            .hit_regions
+            .iter()
+            .find_map(|r| match r.hit {
+                Hit::Control(
+                    c @ Control::GitChange {
+                        action: Browse::OtherDiff,
+                        ..
+                    },
+                ) => Some(c),
+                _ => None,
+            })
+            .unwrap();
         let nav = ui.git.panes.get_mut(&pane).unwrap();
+        nav.collapsed.remove("Unstaged/src");
+        nav.selected = nav.rows().iter().position(|row| {
+            matches!(&row.item, git::Item::Change(c) if c.group == aw_git::ChangeGroup::Unstaged)
+        }).unwrap();
+        ui.activate_control(other);
+        assert!(
+            ui.git.panes[&pane].pending.is_none(),
+            "stale click reversed the diff"
+        );
+        let nav = ui.git.panes.get_mut(&pane).unwrap();
+        nav.selected = staged;
+        nav.collapsed.insert("Unstaged/src".into());
+        ui.activate_control(other);
+        settle(&mut ui);
+        let reviewed = review_tab(&ui, group);
+        let diff = ui.git.reviews[&reviewed.1].display();
+        assert_eq!(diff.path_label, "src/current.rs");
+        assert_eq!(diff.basis, "index → working tree");
+        let row = ui.git.panes[&pane].selected;
+        ui.activate_control(Control::GitBrowse(pane, Browse::HeadFile));
+        settle(&mut ui);
+        let info = ui.git.panes[&pane].peek_info().unwrap();
+        assert_eq!(info.path, "src/lib.rs");
+        assert_eq!(info.text.unwrap().lines_from(0).next(), Some("// BASE 0"));
+        assert!(ui.browse_git(pane, Browse::Back));
+        assert_eq!(review_tab(&ui, group), reviewed);
+        let nav = ui.git.panes.get_mut(&pane).unwrap();
+        assert_eq!((nav.selected, nav.filter.as_str()), (row, "lib.rs"));
         nav.filter = "hidden".into();
         nav.collapsed.extend([
             "group:Unstaged".into(),
@@ -1484,6 +1640,12 @@ mod tests {
             matches!(&nav.rows()[nav.selected].item, git::Item::Change(c) if c.group == aw_git::ChangeGroup::Unstaged)
         );
 
+        repo.run(&repo.a, &["commit", "-m", "rename"]);
+        ui.activate_control(Control::GitBrowse(pane, Browse::HeadFile));
+        settle(&mut ui);
+        let nav = &ui.git.panes[&pane];
+        assert!(nav.peek_info().is_none() && nav.notice.contains("HEAD moved"));
+
         ui.git.set_mode(pane, git::Mode::Branches).unwrap();
         settle(&mut ui);
         let nav = ui.git.panes.get_mut(&pane).unwrap();
@@ -1493,7 +1655,7 @@ mod tests {
             .position(|row| matches!(&row.item, git::Item::Branch(b) if !b.current))
             .unwrap();
         let expected = nav.rows()[nav.selected].item.clone();
-        ui.git.open(pane).unwrap();
+        ui.browse_git(pane, Browse::Open);
         settle(&mut ui);
         ui.git.set_mode(pane, git::Mode::Changes).unwrap();
         settle(&mut ui);

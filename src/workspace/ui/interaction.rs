@@ -595,7 +595,13 @@ impl Ui {
         self.last_tab_click = None;
         match control {
             Control::Connect => self.settings_input(SettingsInput::ProviderSetup),
-            Control::GitBrowse(pane, action) => {
+            Control::GitChange {
+                pane,
+                revision,
+                index,
+                ..
+            } if !self.git_change_current(pane, revision, index) => {}
+            Control::GitBrowse(pane, action) | Control::GitChange { pane, action, .. } => {
                 if self.browse_git(pane, action) && self.layout.focused != pane {
                     self.apply(Action::Focus(pane));
                 }
@@ -683,6 +689,7 @@ impl Ui {
                 self.chrome.recent_index = 0;
             }
             Control::Activity => self.show_activity(false),
+            Control::Now => self.show_now(),
             Control::Progress => self.show_activity(true),
             Control::DraftProgress(group) => {
                 let Some(agent) = self.review_tab(group, ReviewSlot::Agent) else {
@@ -944,8 +951,8 @@ impl Ui {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let down = matches!(event.kind, MouseEventKind::ScrollDown);
                 if self.palette.is_some() {
-                    let choices = self.palette_choices();
-                    let len = choices.len();
+                    let (_, keys) = self.palette_rows();
+                    let len = keys.len();
                     if len > 0 {
                         let selected = self
                             .palette
@@ -960,12 +967,7 @@ impl Ui {
                         };
                         if let Some(state) = self.palette.as_mut() {
                             state.select(next);
-                            state.reconcile(
-                                &choices
-                                    .iter()
-                                    .map(|item| item.key(&self.snapshot))
-                                    .collect::<Vec<_>>(),
-                            );
+                            state.reconcile(&keys);
                         }
                     }
                     return;
@@ -990,7 +992,7 @@ impl Ui {
             .find(|region| {
                 rect_contains(region.area, point)
                     && (self.palette.is_none()
-                        || matches!(region.hit, Hit::PaletteCategory(_) | Hit::PaletteRow(_)))
+                        || matches!(region.hit, Hit::PaletteCategory(_) | Hit::PaletteRow { .. }))
             })
             .map(|region| (region.hit.clone(), region.area));
         let Some((hit, area)) = hit else {
@@ -1214,31 +1216,17 @@ impl Ui {
             Hit::PaletteCategory(category) => {
                 self.toggle_palette_category(category, browser);
             }
-            Hit::PaletteRow(index) => {
-                if let Some(state) = self.palette.as_mut() {
-                    state.select(index);
+            Hit::PaletteRow {
+                index,
+                key,
+                layout,
+                files,
+            } => {
+                // Preview tab IDs and Files scope IDs can be reused.
+                if layout != self.layout_generation || files != self.file_epoch {
+                    return;
                 }
-                let selected = self
-                    .palette
-                    .as_ref()
-                    .and_then(|editor| self.palette_items(editor.text()).get(index).cloned());
-                if let Some(item) = selected {
-                    let completion = match &item.target {
-                        PaletteTarget::Command(command) if command.ends_with(' ') => {
-                            Some(command.clone())
-                        }
-                        PaletteTarget::Slash(command) if command.ends_with(' ') => {
-                            Some(format!("/{command}"))
-                        }
-                        _ => None,
-                    };
-                    if let Some(completion) = completion {
-                        if let Some(editor) = self.palette.as_mut() {
-                            let _ = editor.set(&completion);
-                        }
-                        return;
-                    }
-                    self.close_palette();
+                if let Some(item) = self.palette_click(index, &key) {
                     self.execute_palette_item(item, worker, browser);
                 }
             }
@@ -1643,7 +1631,18 @@ impl Ui {
             if kind == Navigator::Git {
                 let n = self.git.panes.entry(pane).or_default();
                 let source = n.peek_info().is_some_and(|p| p.text.is_some());
+                let changes = n.mode == git::Mode::Changes
+                    && n.peek_info().is_none()
+                    && key.kind == KeyEventKind::Press;
                 match key.code {
+                    KeyCode::Char('o') if changes && key.modifiers.is_empty() => {
+                        self.browse_git(pane, git_views::Browse::OtherDiff);
+                    }
+                    KeyCode::Char('H')
+                        if changes && KeyModifiers::SHIFT.contains(key.modifiers) =>
+                    {
+                        self.browse_git(pane, git_views::Browse::HeadFile);
+                    }
                     KeyCode::Char('v')
                         if n.mode == git::Mode::Branches && key.modifiers.is_empty() =>
                     {
@@ -1679,9 +1678,7 @@ impl Ui {
                         });
                     }
                     KeyCode::Enter | KeyCode::Char('l') => {
-                        if let Err(e) = self.git.open(pane) {
-                            self.notice = e;
-                        }
+                        self.browse_git(pane, git_views::Browse::Open);
                     }
                     _ => {}
                 }
@@ -1841,6 +1838,15 @@ impl Ui {
                     };
                     self.command(verb, worker, browser);
                 }
+                KeyCode::Char('&')
+                    if KeyModifiers::SHIFT.contains(key.modifiers)
+                        && matches!(
+                            self.layout.active(pane).map(|t| &t.target),
+                            Some(Target::AgentView { remote: None, .. })
+                        ) =>
+                {
+                    self.picker("&");
+                }
                 KeyCode::Char('a') if key.modifiers.is_empty() => self.show_file_activity(),
                 KeyCode::Char('i') if conversation => {
                     self.input = true;
@@ -1935,6 +1941,25 @@ impl Ui {
             return true;
         }
         false
+    }
+
+    pub(super) fn palette_click(&mut self, index: usize, key: &str) -> Option<PaletteItem> {
+        let query = self.palette.as_ref()?.text();
+        let item = self.palette_items(query).into_iter().nth(index)?;
+        if item.key(&self.snapshot) != key {
+            return None;
+        }
+        let completion = match &item.target {
+            PaletteTarget::Command(command) if command.ends_with(' ') => Some(command.clone()),
+            PaletteTarget::Slash(command) if command.ends_with(' ') => Some(format!("/{command}")),
+            _ => None,
+        };
+        if let Some(completion) = completion {
+            let _ = self.palette.as_mut()?.set(&completion);
+            return None;
+        }
+        self.close_palette();
+        Some(item)
     }
 
     pub(super) fn palette_key(
@@ -2217,7 +2242,10 @@ impl Ui {
         // Wide previews keep the explorer ready for the next row.
         let group = self.group();
         let folded = self.pane_visible(pane) && !self.pane_visible(group);
-        let key = FileKey::new(self.current_file_scope(), path);
+        let Some(scope) = self.layout.files_scope_for(pane) else {
+            return;
+        };
+        let key = FileKey::new(scope.clone(), path);
         self.read_file_key(browser, key.clone());
         if folded
             && self
@@ -2235,9 +2263,7 @@ impl Ui {
             return;
         };
         if kind == Navigator::Git {
-            if let Err(e) = self.git.open(pane) {
-                self.notice = e;
-            }
+            self.browse_git(pane, git_views::Browse::Open);
             return;
         }
 

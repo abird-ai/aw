@@ -127,7 +127,8 @@ pub(super) struct Identity(std::sync::Weak<Binding>);
 #[cfg(target_os = "linux")]
 impl Identity {
     pub(super) fn matches(&self, access: &Access) -> bool {
-        access.is_valid() && self.0.ptr_eq(&Arc::downgrade(&access.binding))
+        // The Weak reserves the allocation identity, not the reader.
+        access.is_valid() && std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&access.binding))
     }
 }
 
@@ -212,6 +213,13 @@ impl Scopes {
     }
     pub(super) fn launch(&self) -> &Location {
         &self.launch
+    }
+    /// Already opened local grants. No path resolution or filesystem calls.
+    pub(super) fn local_readers(&self) -> impl Iterator<Item = (&Access, &Location)> {
+        self.bindings
+            .values()
+            .filter(|access| access.is_valid())
+            .filter_map(|access| Some((access, access.binding.grant.location()?)))
     }
     pub fn access(&self, scope_id: &ScopeId) -> Option<Access> {
         self.bindings

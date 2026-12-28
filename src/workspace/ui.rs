@@ -102,9 +102,10 @@ const HELP: &str = "The workspace uses familiar VS Code/Helix-style navigation a
 Ctrl+K then R toggles the Code review dashboard. Ctrl+K then A, D or T focuses Agent, Diff or Terminal. Empty panes lead to Git or the terminal picker; they never launch a command.
 F1 → Dashboard · Code review also works from a terminal. Drag a divider or use F1 → Resize.
 Command Center: /center · /automations · /machines. Esc returns to the workspace.
-Dashboard: /dashboard shows the latest Agent report. In Activity press p for the full summary and checklist.
-Files: f Touched / All files · c check edits (Linux launch folder) · / filter · t list/tree. Local prompts only. In an observed File: a Activity · Esc Back.
-Sessions: / search · t list/tree · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
+Dashboard: /dashboard shows the latest Agent report. In Activity press w for Now, f for Problems, p for the full summary and checklist.
+Files: f Touched / All files · c check edits (Linux, matching Agent folder) · / filter · t list/tree. Local prompts only. In an observed File: a Activity · Esc Back.
+Sessions: / search · t list/tree · o inspect branch · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
+F1 → & searches relatives. Ctrl+O inspects; Enter focuses or resumes. In a local read-only tab, & follows its family and Esc goes back.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,7 +243,12 @@ enum Hit {
         group: Id,
     },
     PaletteCategory(PaletteCategory),
-    PaletteRow(usize),
+    PaletteRow {
+        index: usize,
+        key: String,
+        layout: u64,
+        files: u64,
+    },
     TextView {
         group: Id,
         tab: Id,
@@ -830,6 +836,7 @@ pub struct Ui {
     pub(super) git: git::Views,
     git_epoch: u64,
     git_bindings: Vec<(Id, Id, GitContextId)>,
+    git_previews: BTreeMap<Id, (Id, Option<aw_workspace::Tab>)>,
     git_tab_bindings: BTreeMap<Id, (String, Option<Id>)>,
     hunks: BTreeMap<Id, git_views::Hunks>,
     terminal_pool: Option<terminals::Pool>,
@@ -977,6 +984,7 @@ impl Ui {
             git: git::Views::new_with_contexts(git_contexts, background.clone()),
             git_epoch: 1,
             git_bindings: Vec::new(),
+            git_previews: BTreeMap::new(),
             git_tab_bindings: BTreeMap::new(),
             hunks: BTreeMap::new(),
             terminal_pool: None,
@@ -1425,17 +1433,23 @@ impl Ui {
     }
 
     fn palette_choices(&mut self) -> Vec<PaletteItem> {
+        self.palette_rows().0
+    }
+
+    fn palette_rows(&mut self) -> (Vec<PaletteItem>, Vec<String>) {
         let Some(state) = self.palette.as_ref() else {
-            return Vec::new();
+            return Default::default();
         };
         let choices = self.palette_items(state.text());
-        self.palette.as_mut().expect("open palette").reconcile(
-            &choices
-                .iter()
-                .map(|item| item.key(&self.snapshot))
-                .collect::<Vec<_>>(),
-        );
-        choices
+        let keys = choices
+            .iter()
+            .map(|item| item.key(&self.snapshot))
+            .collect::<Vec<_>>();
+        self.palette
+            .as_mut()
+            .expect("open palette")
+            .reconcile(&keys);
+        (choices, keys)
     }
 
     fn palette_items(&self, raw_query: &str) -> Vec<PaletteItem> {
@@ -1688,39 +1702,9 @@ impl Ui {
         }
 
         if include(PaletteCategory::Agents) {
-            let mut agent_items = Vec::new();
-            let descendants = parsed.category == Some(PaletteCategory::Agents);
-            for (id, state) in self.palette_family(descendants) {
-                let session = self.snapshot.sessions.iter().find(|s| s.id == id);
-                let current = self.snapshot.session.as_deref() == Some(id);
-                let branch = if current {
-                    self.snapshot.branch_id.as_deref()
-                } else {
-                    session
-                        .and_then(|s| session_nav::primary_branch(s, None, ""))
-                        .map(|b| b.id.as_str())
-                };
-                let Some(branch) = branch else { continue };
-                let label = session.map_or(id, |s| &s.title);
-                let description = format!("{state} · {id}");
-                if let Some(score) =
-                    palette_resource_score(PaletteCategory::Agents, label, &description, query)
-                {
-                    agent_items.push(PaletteItem {
-                        category: PaletteCategory::Agents,
-                        label: label.into(),
-                        description,
-                        shortcut: String::new(),
-                        target: PaletteTarget::Session {
-                            session: id.into(),
-                            branch: branch.into(),
-                        },
-                        score,
-                    });
-                }
-            }
-            agent_items.sort_by(|a, b| (a.score, &a.label).cmp(&(b.score, &b.label)));
-            items.extend(agent_items.into_iter().take(24));
+            items.extend(
+                self.palette_family(parsed.category == Some(PaletteCategory::Agents), query),
+            );
         }
 
         if include(PaletteCategory::Windows) {
@@ -1941,20 +1925,19 @@ impl Ui {
         self.reconcile_layout_state();
     }
 
+    fn container_group(&self, pane: Id) -> Option<Id> {
+        let id = self.layout.container_for(pane)?;
+        let container = self.layout.container(id)?;
+        self.container_last_group
+            .get(&id)
+            .filter(|group| container.groups.contains(group))
+            .or_else(|| container.groups.first())
+            .copied()
+    }
+
     fn group(&self) -> Id {
-        if let Some(container_id) = self.layout.container_for(self.layout.focused) {
-            if let Some(container) = self.layout.container(container_id) {
-                if let Some(group) = self
-                    .container_last_group
-                    .get(&container_id)
-                    .filter(|group| container.groups.contains(group))
-                {
-                    return *group;
-                }
-                if let Some(group) = container.groups.first() {
-                    return *group;
-                }
-            }
+        if let Some(group) = self.container_group(self.layout.focused) {
+            return group;
         }
         if self.layout.groups().contains(&self.last_group) {
             self.last_group
@@ -2669,6 +2652,7 @@ pub async fn event_loop(
             .chord
             .map(|started| tokio::time::Instant::from_std(started + KEY_CHORD_TIMEOUT));
         let poll_subagents = !ui.snapshot.busy
+            && !ui.inspecting_jobs()
             && !ui.snapshot.state_pending
             && ui
                 .snapshot
@@ -2942,7 +2926,9 @@ mod tests {
                 live: String::new(),
                 thinking: false,
                 turn_started: None,
-                live_tools: vec![],
+                live_tools: Arc::default(),
+                live_tools_limited: false,
+                live_wait: None,
                 rejected_prompt: String::new(),
                 rejected_error: None,
                 rejected_revision: 0,
@@ -3100,7 +3086,9 @@ mod render_tests {
             live: String::new(),
             thinking: false,
             turn_started: None,
-            live_tools: vec![],
+            live_tools: Arc::default(),
+            live_tools_limited: false,
+            live_wait: None,
             rejected_prompt: String::new(),
             rejected_error: None,
             rejected_revision: 0,
@@ -3275,6 +3263,47 @@ mod render_tests {
     }
 
     #[test]
+    fn now_keeps_running_calls_visible_and_returns_to_the_draft() {
+        use aw_agent_core::ToolStatus;
+        let mut ui = model();
+        ui.open(Target::Conversation);
+        ui.input = true;
+        ui.snapshot.busy = true;
+        let chat = ui.layout.active(ui.layout.focused).unwrap().id;
+        let mut running = tool_record(ToolStatus::Running, false);
+        running.output = None;
+        running.call.arguments["desc"] = "Check the build".into();
+        ui.snapshot.observe_tool(&running);
+        let previous = ui.snapshot.clone();
+        for i in 0..40 {
+            let mut finished = tool_record(ToolStatus::Succeeded, false);
+            finished.call.id = format!("done-{i}");
+            ui.snapshot.observe_tool(&finished);
+        }
+        assert_eq!(previous.live_tools.len(), 1);
+        assert_eq!(ui.snapshot.live_tools.len(), 32);
+        ui.snapshot.working_directory = "/checkout/src".into();
+        ui.snapshot.agent_root = Some("/checkout".into());
+        ui.show_now();
+        let text = ui.activity_rows(72).lines.join("\n");
+        assert!(
+            text.contains("Some calls omitted") && text.contains("Check the build"),
+            "{text}"
+        );
+        assert!(!text.contains("echo hello"));
+        assert!(
+            text.contains("Working in · /checkout/src") && text.contains("Tool root · /checkout")
+        );
+        ui.snapshot.execution_site = "builder".into();
+        let remote = ui.activity_rows(72).lines.join("\n");
+        assert!(remote.contains("Agent tools · builder") && !remote.contains("/checkout"));
+        assert!(ui.back_to_activity());
+        assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, chat);
+        assert!(ui.input);
+        assert_eq!(ui.draft.text(), "draft remains local");
+    }
+
+    #[test]
     fn activity_problem_opens_exact_wrapped_turn_and_returns_without_touching_draft() {
         use aw::conversation::Outcome;
         let mut ui = model();
@@ -3352,6 +3381,10 @@ mod render_tests {
         assert!(!ui.input && ui.back_to_activity());
         assert_eq!(ui.layout.active(ui.layout.focused).unwrap().id, tab);
         assert_eq!(ui.selected_activity_link(tab), Some(problem));
+        assert!(ui.activity_key(key(KeyCode::Char('w'))));
+        assert!(ui.back_to_activity());
+        assert_eq!(ui.selected_activity_link(tab), Some(problem));
+        terminal.draw(|f| ui.draw(f)).unwrap();
         assert!(ui.activity_key(key(KeyCode::Up)));
         assert_eq!(ui.selected_activity_link(tab), Some(prompt));
         assert!(ui.activity_key(key(KeyCode::Enter)));
@@ -3504,7 +3537,7 @@ mod render_tests {
     fn fullscreen_tool_summary_uses_shared_semantic_status_without_a_band() {
         let mut snapshot = projection();
         snapshot.pending_prompt = "run it".into();
-        snapshot.live_tools = vec![tool_record(aw_agent_core::ToolStatus::Succeeded, false)];
+        snapshot.observe_tool(&tool_record(aw_agent_core::ToolStatus::Succeeded, false));
         let mut ui = Ui::new(
             Workspace::default(),
             String::new(),
@@ -4313,7 +4346,7 @@ mod render_tests {
         ui.ui_config.show_tool_calls = false;
         ui.snapshot.pending_prompt = "work".into();
         ui.snapshot.thinking = true;
-        ui.snapshot.live_tools = vec![aw_agent_core::ToolRecord {
+        ui.snapshot.observe_tool(&aw_agent_core::ToolRecord {
             authored: None,
             call: aw_agent_core::ToolCall {
                 id: "call-1".into(),
@@ -4324,7 +4357,7 @@ mod render_tests {
             execution_site: "local".into(),
             status: aw_agent_core::ToolStatus::Succeeded,
             output: Some(aw_agent_core::ToolOutput::text("secret-detail")),
-        }];
+        });
         let text = ui.conversation_lines(100).join(
             "
 ",
@@ -6305,6 +6338,36 @@ mod render_tests {
         assert!(items.iter().any(|item| matches!(&item.target, PaletteTarget::Session { session, branch } if session == "root-agent" && branch == "work")));
         assert!(items.iter().any(|item| matches!(&item.target, PaletteTarget::Session { session, branch } if session == "child-agent" && branch == "review") && item.description.contains("completed")));
         assert_eq!(ui.palette_items("&Review").len(), 1);
+
+        // A completed child can disappear from a filtered family between
+        // paint and click. Its replacement even has the same title and fork.
+        let mut sibling = ui.snapshot.sessions[0].clone();
+        sibling.id = "sibling".into();
+        let mut edge = ui.snapshot.subagents[0].clone();
+        edge.child_session = sibling.id.clone();
+        ui.snapshot.sessions.push(sibling);
+        ui.snapshot.subagents.push(edge);
+        ui.open_palette();
+        ui.palette.as_mut().unwrap().set("&completed").unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|frame| ui.draw(frame)).unwrap();
+        let key = ui
+            .hit_regions
+            .iter()
+            .find_map(|r| match &r.hit {
+                Hit::PaletteRow { index: 0, key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .unwrap();
+        ui.snapshot.subagents[0].state = "running".into();
+        assert_eq!(ui.palette_items("&completed").len(), 1);
+        assert!(ui.palette_click(0, &key).is_none());
+        assert!(ui.palette.is_some());
+        ui.snapshot.subagents[0].state = "completed".into();
+        let item = ui.palette_click(0, &key).unwrap();
+        assert!(
+            matches!(item.target, PaletteTarget::Session { session, .. } if session == "child-agent")
+        );
     }
 
     #[test]

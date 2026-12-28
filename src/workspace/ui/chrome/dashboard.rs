@@ -213,9 +213,11 @@ impl Ui {
                 frame.render_widget(Paragraph::new(line), row);
             }
         }
+        self.hit(status, Hit::Control(Control::Now));
         self.hit(
             Rect {
-                height: panel.y - status.y,
+                y: status.bottom(),
+                height: panel.y - status.bottom(),
                 ..status
             },
             Hit::Control(Control::Activity),

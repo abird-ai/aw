@@ -1,5 +1,6 @@
 //! The workspace's single native agent owner. It runs on a dedicated thread;
 //! views observe a bounded coalesced projection, not another agent implementation.
+use super::files::{Access, Scopes};
 use crate::{runtime, Host};
 use aw::{AgentEvent, CancellationToken, Error, Result};
 use aw_agent_core::Turn;
@@ -87,7 +88,10 @@ pub struct Snapshot {
     pub live: String,
     pub thinking: bool,
     pub turn_started: Option<std::time::Instant>,
-    pub live_tools: Vec<aw_agent_core::ToolRecord>,
+    // Shared across streamed text deltas. Copy only on a new tool event.
+    pub live_tools: Arc<Vec<aw_agent_core::ToolRecord>>,
+    pub live_tools_limited: bool,
+    pub live_wait: Option<aw_tools_adapter::wait::Wait>,
     pub rejected_prompt: String,
     pub rejected_error: Option<String>,
     pub rejected_revision: u64,
@@ -122,6 +126,50 @@ impl Snapshot {
             ));
         }
         Ok(())
+    }
+
+    /// Only the original live grant may disclose this history. Borrow the
+    /// reader from the bounded registry, never from a path or layout label.
+    pub(super) fn observations<'a>(
+        &'a self,
+        scopes: &'a Scopes,
+    ) -> Option<(&'a Access, &'a aw::file_activity::Activity)> {
+        #[cfg(target_os = "linux")]
+        {
+            let history = self.file_activity.as_ref()?;
+            scopes.local_readers().find_map(|(reader, _)| {
+                history
+                    .visible(self, reader)
+                    .map(|activity| (reader, activity))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = scopes;
+            None
+        }
+    }
+
+    /// Candidate for a future drive only. The owner rechecks after admission.
+    pub(super) fn observation_reader(&self, scopes: &Scopes) -> Option<Access> {
+        if !cfg!(target_os = "linux") || self.execution_site != "local" {
+            return None;
+        }
+        if let Some((reader, _)) = self.observations(scopes) {
+            return Some(reader.clone());
+        }
+        let root = self.agent_root.as_deref()?;
+        let id = self.agent_root_id?;
+        // Preserve launch when it matches. Never guess between added grants
+        // or translate a relative path across overlapping roots.
+        if scopes.launch().id == id && scopes.launch_root() == root {
+            return scopes.access(&aw_workspace::ScopeId::launch());
+        }
+        let mut exact = scopes
+            .local_readers()
+            .filter(|(_, location)| location.id == id && location.path == root);
+        let (reader, _) = exact.next()?;
+        exact.next().is_none().then(|| reader.clone())
     }
 
     pub fn before_first_turn(&self) -> bool {
@@ -177,7 +225,9 @@ impl Snapshot {
             live: String::new(),
             thinking: false,
             turn_started: None,
-            live_tools: Vec::new(),
+            live_tools: Arc::default(),
+            live_tools_limited: false,
+            live_wait: None,
             rejected_prompt: String::new(),
             rejected_error: None,
             rejected_revision: 0,
@@ -212,7 +262,36 @@ impl Snapshot {
         self.auxiliary_output = None;
         self.tree.clear();
         self.context_output.clear();
-        self.live_tools.clear();
+        self.clear_live_tools();
+    }
+
+    fn clear_live_tools(&mut self) {
+        self.live_tools = Arc::default();
+        self.live_tools_limited = false;
+        self.live_wait = None;
+    }
+
+    pub(super) fn observe_tool(&mut self, record: &aw_agent_core::ToolRecord) {
+        const LIMIT: usize = 32;
+        self.live_wait = None;
+        let tools = Arc::make_mut(&mut self.live_tools);
+        if let Some(existing) = tools.iter_mut().find(|item| item.call.id == record.call.id) {
+            existing.clone_from(record);
+            return;
+        }
+        if tools.len() == LIMIT {
+            self.live_tools_limited = true;
+            // A long turn must not freeze its foreground display on the
+            // first 32 calls. Retain running calls ahead of finished ones.
+            let Some(done) = tools
+                .iter()
+                .position(|t| t.status != aw_agent_core::ToolStatus::Running)
+            else {
+                return;
+            };
+            tools.remove(done);
+        }
+        tools.push(record.clone());
     }
 
     fn activity(&mut self, line: String) {
@@ -258,7 +337,7 @@ impl Projection {
 }
 #[derive(Debug)]
 pub enum Command {
-    Prompt(String, Option<super::files::Access>),
+    Prompt(String, Option<Access>),
     Context(aw::context_flow::Command),
     Refresh,
     Tree,
@@ -701,14 +780,14 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
 
 fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
     match command {
-        Command::Prompt(prompt, _launch) => {
+        Command::Prompt(prompt, _reader) => {
             let started = std::time::Instant::now();
             view.change(|s| {
                 s.busy = true;
                 s.live.clear();
                 s.thinking = false;
                 s.turn_started = Some(started);
-                s.live_tools.clear();
+                s.clear_live_tools();
                 s.pending_prompt = prompt.clone();
                 s.rejected_error = None;
                 s.auxiliary_output = None;
@@ -762,7 +841,13 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             let first_delta = Arc::new(Mutex::new(None::<std::time::Duration>));
             let first_delta_events = first_delta.clone();
             #[cfg(target_os = "linux")]
-            let capture = _launch.and_then(|access| observations::Capture::new(host, view, access));
+            let capture = _reader.and_then(|access| observations::Capture::new(host, view, access));
+            let actor = selected.identity().actor.clone();
+            let binding = host
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.execution_binding())
+                .cloned();
             let drive = host
                 .agent
                 .as_mut()
@@ -835,20 +920,24 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                                         s.live.push_str(text);
                                     }
                                 }
-                                AgentEvent::ToolStarted { record, .. } => {
+                                AgentEvent::ToolStarted { turn_id, record } => {
                                     s.thinking = false;
                                     s.status = format!(
                                         "Tool {} running",
                                         aw::presentation::tool_label(record)
                                     );
-                                    if let Some(existing) = s
-                                        .live_tools
-                                        .iter_mut()
-                                        .find(|item| item.call.id == record.call.id)
-                                    {
-                                        *existing = record.clone();
-                                    } else if s.live_tools.len() < 32 {
-                                        s.live_tools.push(record.clone());
+                                    s.observe_tool(record);
+                                    if let Some(owner) = &binding {
+                                        let view = events.clone();
+                                        aw_tools_adapter::wait::follow(
+                                            &actor,
+                                            owner,
+                                            *turn_id,
+                                            record,
+                                            move |wait| {
+                                                view.change(|s| s.live_wait = wait);
+                                            },
+                                        );
                                     }
                                     s.activity(format!(
                                         "tool {} started on {}",
@@ -858,15 +947,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                                 }
                                 AgentEvent::ToolFinished { record, .. } => {
                                     s.thinking = false;
-                                    if let Some(existing) = s
-                                        .live_tools
-                                        .iter_mut()
-                                        .find(|item| item.call.id == record.call.id)
-                                    {
-                                        *existing = record.clone();
-                                    } else if s.live_tools.len() < 32 {
-                                        s.live_tools.push(record.clone());
-                                    }
+                                    s.observe_tool(record);
                                     s.status = "Continuing turn".into();
                                     s.activity(format!(
                                         "tool {}: {}",
@@ -898,7 +979,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 .runtime
                 .as_ref()
                 .ok_or(Error::Storage("runtime missing"))?
-                .block_on(drive);
+                .block_on(aw_tools_adapter::wait::observe(drive));
             host.remember_turn(&result, aw::config::TuiMode::Fullscreen);
             if let Ok(turn) = &result {
                 let first = *first_delta.lock().unwrap_or_else(|e| e.into_inner());
@@ -943,7 +1024,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 s.live.clear();
                 s.thinking = false;
                 s.turn_started = None;
-                s.live_tools.clear();
+                s.clear_live_tools();
             });
             result?;
         }
@@ -1324,7 +1405,7 @@ mod branch_reader_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn prompt_observes_resolved_batch_nodes_only_for_the_bound_reader() -> Result<()> {
-        use crate::workspace::files::Scopes;
+        use crate::workspace::files::{Browser, Content, Grant};
         use aw_agent_core::{
             CompletionFuture, CompletionMeta, DeltaSink, Message, ModelFuture, ModelReply,
             Provider, Role, ToolCall, ToolSpec,
@@ -1394,18 +1475,44 @@ mod branch_reader_tests {
             ),
             Arc::new(Read),
         )?;
-        let scopes = Scopes::new(root.clone())?;
+        // Model a saved tool root below launch. The parent alone cannot
+        // supply the reader; explicitly open the folder via the Files worker.
+        let mut scopes = Scopes::new(base.clone())?;
         let view = projection(&host);
-        let reader = &scopes.access(&ScopeId::launch()).unwrap();
+        let initial = view.snapshot();
+        assert!(initial.observation_reader(&scopes).is_none());
+        let mut browser = Browser::new(crate::workspace::background::Executor::new()?);
+        let mut open = || -> Result<Grant> {
+            browser.authorize(1, root.clone())?;
+            let response = browser.replies.blocking_recv().unwrap();
+            let Content::Authorized(grant) = response.result.unwrap() else {
+                panic!("expected Files grant")
+            };
+            Ok(grant)
+        };
+        let added = scopes.install(open()?)?;
+        let reader = &initial.observation_reader(&scopes).unwrap();
+        assert_eq!(reader.scope_id(), &added);
         view.set_cancel(Some(CancellationToken::new()));
         execute(
             &mut host,
             &view,
             Command::Prompt("inspect".into(), Some(reader.clone())),
         )?;
-        let mut s = view.snapshot();
+        // Direct execute omits the worker's return to idle.
+        view.change(|s| s.busy = false);
+        let s = view.snapshot();
         let history = s.file_activity.clone().expect("local drive");
-        let activity = history.visible(&s, reader).expect("same selection");
+        let launch = scopes.access(&ScopeId::launch()).unwrap();
+        assert!(history.visible(&s, &launch).is_none());
+        let duplicate = scopes.install(open()?)?;
+        assert!(initial.observation_reader(&scopes).is_none());
+        assert!(s.observation_reader(&scopes).unwrap().same_binding(reader));
+        assert!(history
+            .visible(&s, &scopes.access(&duplicate).unwrap())
+            .is_none());
+        let (bound, activity) = s.observations(&scopes).expect("same selection");
+        assert!(reader.same_binding(bound));
         let (path, timeline) = activity.paths().next().expect("resolved read");
         let touch = &timeline.events[0].touch;
         assert_eq!(
@@ -1449,10 +1556,11 @@ mod branch_reader_tests {
         wrong = s.clone();
         wrong.agent_root = None;
         assert!(history.visible(&wrong, reader).is_none());
-        s.branch_id = Some("other".into());
-        assert!(history.visible(&s, reader).is_none());
-        s.clear_branch_views();
-        assert!(s.file_activity.is_none());
+        wrong = s.clone();
+        wrong.branch_id = Some("other".into());
+        assert!(history.visible(&wrong, reader).is_none());
+        wrong.clear_branch_views();
+        assert!(wrong.file_activity.is_none());
 
         std::fs::rename(&root, base.join("original"))?;
         std::fs::create_dir(&root)?;
@@ -1460,6 +1568,14 @@ mod branch_reader_tests {
         assert!(history.visible(&view.snapshot(), reader).is_none());
         assert!(history.inspect_edits(reader, Some(0), || true).is_none());
         assert!(observations::Capture::new(&host, &view, reader.clone()).is_none());
+
+        std::fs::rename(&root, base.join("replacement"))?;
+        std::fs::rename(base.join("original"), &root)?;
+        assert!(s.observations(&scopes).is_some());
+        scopes.rebind(&added, open()?)?;
+        assert!(!reader.is_valid());
+        assert!(s.observations(&scopes).is_none());
+        assert!(history.inspect_edits(reader, None, || true).is_none());
         Ok(())
     }
 

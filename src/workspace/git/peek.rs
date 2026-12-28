@@ -39,6 +39,7 @@ pub(super) enum Step {
 
 pub(super) enum Read {
     Start(Option<Branch>),
+    HeadFile { head: String, path: RepoPath },
     Latest(Arc<Snapshot>),
     Directory(Arc<Snapshot>, Option<RepoPath>, Step),
     Text(Arc<Snapshot>, RepoPath, Step),
@@ -53,6 +54,14 @@ impl Read {
                 Step::Root,
                 None,
             ),
+            Self::HeadFile { head, path } => {
+                let pin = repo.snapshot(None)?;
+                if pin.commit() != head.as_str() {
+                    return Err(aw_git::Error::Stale);
+                }
+                let text = Source::new(pin.text(path)?);
+                (Arc::new(pin), Some(path), Step::Root, Some(text))
+            }
             Self::Latest(pin) => (Arc::new(pin.latest()?), None, Step::Root, None),
             Self::Directory(pin, path, step) => (pin.clone(), path.as_ref(), *step, None),
             Self::Text(pin, path, step) => (
@@ -199,8 +208,7 @@ impl Nav {
         match step {
             Step::Root | Step::Child => {
                 if matches!(step, Step::Root) && !trail.is_empty() {
-                    // Latest returns to the new root, keeping the original
-                    // Branches cursor, not a path in the previous tree.
+                    // Latest keeps the inventory cursor, not a path in the old tree.
                     trail.truncate(1);
                 } else {
                     trail.push(cursor);
@@ -243,14 +251,26 @@ impl Views {
         let branch = if head {
             None
         } else {
-            let Some(Item::Branch(branch)) =
-                nav.rows().into_iter().nth(nav.selected).map(|row| row.item)
-            else {
+            let Some(Item::Branch(branch)) = nav.selected_item() else {
                 return Err("Select a listed Git branch".into());
             };
             Some(branch)
         };
         self.request(pane, Job::Peek(Read::Start(branch)))
+    }
+
+    pub fn peek_head_file(&mut self, pane: Id) -> Result<(), String> {
+        let nav = self.panes.get(&pane).ok_or("Git navigator unavailable")?;
+        let change = nav.selected_change()?;
+        let (head, path) = nav
+            .change_links(&change)
+            .head
+            .ok_or("No HEAD source for this change")?;
+        let read = Read::HeadFile {
+            head: head.to_owned(),
+            path: path.clone(),
+        };
+        self.request(pane, Job::Peek(read))
     }
 
     pub fn latest(&mut self, pane: Id) -> Result<(), String> {
@@ -273,11 +293,12 @@ impl Views {
         let Some(peek) = &nav.peek else {
             return Ok(false);
         };
-        let Some(path) = &peek.page.path else {
+        // A direct Changes → HEAD file has no directory cursor to pop.
+        if peek.trail.len() == 1 {
             nav.discard_peek();
             return Ok(true);
-        };
-        let bytes = path.bytes();
+        }
+        let bytes = peek.page.path.as_ref().expect("committed child").bytes();
         let parent = bytes
             .iter()
             .rposition(|&b| b == b'/')

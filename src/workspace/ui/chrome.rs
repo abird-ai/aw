@@ -41,6 +41,12 @@ pub(super) enum Control {
     #[cfg(target_os = "linux")]
     Changed(Id, u64),
     GitBrowse(Id, git_views::Browse),
+    GitChange {
+        pane: Id,
+        action: git_views::Browse,
+        revision: u64,
+        index: usize,
+    },
     Dashboard(Id),
     Review(Id),
     Slot(Id, ReviewSlot),
@@ -56,6 +62,7 @@ pub(super) enum Control {
     HideSidebar,
     Recents(Id),
     Activity,
+    Now,
     Progress,
     DraftProgress(Id),
     Navigator(Navigator),
@@ -218,6 +225,13 @@ impl Ui {
                     Control::DraftProgress(group),
                 );
             }
+            offer(
+                PaletteCategory::Actions,
+                "Now",
+                "Inspect current work and recent tool activity",
+                "w in Activity",
+                Control::Now,
+            );
             offer(
                 PaletteCategory::Actions,
                 "Session progress",

@@ -216,8 +216,10 @@ impl Ui {
             };
             let view = if *kind == Navigator::Files {
                 FileView::Navigator
-            } else if *scope == ScopeId::launch() && self.file_bindings.contains_key(&pane) {
-                // The same launch container remembers Files under Git and Sessions.
+            } else if self.file_bindings.contains_key(&pane)
+                && self.file_scopes.label(scope).is_some()
+            {
+                // The same local container remembers Files under Git and Sessions.
                 // Visibility changes still fence work; parked panes cannot read.
                 FileView::Parked
             } else {
@@ -298,7 +300,11 @@ impl Ui {
                 .values()
                 .filter_map(|container| container.files_scope.clone()),
         );
+        let observed = self.snapshot.observations(&self.file_scopes).is_some();
         self.file_scopes.retain(&retained);
+        if observed && self.snapshot.observations(&self.file_scopes).is_none() {
+            self.retire_observation_rows();
+        }
         for scope in &retained {
             if self.file_scopes.access(scope).is_none() {
                 continue;
@@ -404,6 +410,13 @@ impl Ui {
                         .is_some_and(|(current, _, _)| current != scope)
                 })
         });
+        // A Touched filter must not become a disk search on the new reader.
+        if matches!(self.search.as_ref().map(|s| &s.target),
+            Some(SearchTarget::Navigator { pane, kind: Navigator::Files })
+                if !self.nav.contains_key(&(*pane, Navigator::Files)))
+        {
+            self.search = None;
+        }
         self.invalidate_file_work();
         let tabs = self
             .layout
@@ -625,10 +638,25 @@ impl Ui {
         );
     }
 
+    // Compare only with the document's own Files pane, never a different
+    // container's check of the same relative path. Pins keep their bytes.
+    pub(super) fn file_check_note(&self, group: Id, tab: Id) -> Option<&'static str> {
+        let active = self.layout.active(group).filter(|t| t.id == tab)?;
+        let Target::File { scope_id, path } = &active.target else {
+            return None;
+        };
+        let pane = self.document_navigator(group)?;
+        let cursor = &self.nav.get(&(pane, Navigator::Files))?.touched;
+        let activity = self.pane_activity(pane)?;
+        let key = FileKey::new(scope_id.clone(), path.clone());
+        cursor.preview_note(activity, path, self.files.get(&key)?.version)
+    }
+
     pub(super) fn preview_changed(&mut self) {
         self.file_revision = self.file_revision.wrapping_add(1);
         // Activity can remain visible in a split without a new owner snapshot.
-        self.rendered.retain(|_, view| view.target != Target::Activity);
+        self.rendered
+            .retain(|_, view| view.target != Target::Activity);
     }
 
     pub(super) fn refresh_file(&mut self, browser: &Browser, key: FileKey) {
@@ -656,12 +684,15 @@ impl Ui {
 
     pub(super) fn refresh_files_navigator(&mut self, browser: &Browser, pane: Id, path: String) {
         #[cfg(target_os = "linux")]
-        if self
-            .nav
-            .get(&(pane, Navigator::Files))
-            .is_some_and(|n| n.touched.checking_edits())
-        {
-            return self.check_edits(pane);
+        if let Some(state) = self.nav.get(&(pane, Navigator::Files)) {
+            if state.touched.checking_edits() {
+                return self.check_edits(pane);
+            }
+            if state.touched.active {
+                // Refresh must not list a hidden directory behind Touched.
+                self.notice = "Touched follows local prompts · c checks edits".into();
+                return;
+            }
         }
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if let Some(scope) = self.layout.files_scope_for(pane) {
@@ -1606,8 +1637,15 @@ mod tests {
         ui.apply(Action::Focus(nav));
         assert!(ui.authorize_files(&browser, roots.a.to_str().unwrap(), true));
         let grant = next_reply(ui.ticket, &mut ui, &mut browser);
+        ui.toggle_touched(nav);
+        ui.start_search();
+        assert!(ui.search.is_some());
         ui.response(grant);
         assert!(!old_access.is_valid());
+        let ticket = ui.ticket;
+        ui.paste_search("lib", &browser);
+        assert!(ui.search.is_none());
+        assert_eq!(ui.ticket, ticket, "no filter replay on the new root");
         ui.response(old_read);
         ui.response(old_search);
         ui.apply_background_result(old_highlight);

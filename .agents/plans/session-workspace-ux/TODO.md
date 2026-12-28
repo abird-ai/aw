@@ -190,13 +190,26 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 The checklist describes whole journeys. An open item can have working parts;
 check the live tree before implementing. Keep the product usable at each step.
 
-**Still open:** file attribution outside the launch reader and active drive,
-Job coverage beyond direct local finite roots, waits, family evidence,
-cross-host membership and the end-to-end checks below. The browser
+**Still open:** file attribution beyond an exact local reader and active drive,
+Job coverage beyond direct local finite roots, non-foreground dependencies,
+durable family evidence, cross-host membership and end-to-end checks. The browser
 foreground snapshot is not a Job reader. Local file Activity needs the
 standalone owner, not a paired Agent browser. Review missing owner contracts
 before enabling any F action. Obtain visual and workflow acceptance on both
 surfaces before closing this plan.
+
+### Foreground work and local inspection
+
+- [x] Native Now and History, observed foreground waits, typed node and
+  Process facts, available retention and exact returns. Idle Jobs remain
+  separate from the Agent's own authorized calls.
+- [x] Inspect local descendants by generation without switching the writer.
+  Find saved editors by the Draft label, not their contents.
+- [x] Compare a held preview to the same Changed check. Attribute a resumed
+  Agent's edits to an already open, exact additional root. Git review can
+  switch staged/unstaged diffs and inspect HEAD without retargeting Files.
+- [x] Browser Now → active command → Back. If the call has settled, follow
+  only a unique matching Turn and call. A new run is not a substitute.
 
 ### Owner review
 
@@ -318,6 +331,16 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Foreground and navigation · Linux x86_64**
+
+- Workspace and CLI taxonomy: 256 passed, one measurement ignored.
+  Workspace-only build passed with dead-code warnings; Full strict Clippy
+  and 28 PTYs passed. A FIFO-held `jobs_get` showed a settlement wait
+  only while pending. No process output reached the model or inspector.
+- 245 Node tests passed. Chrome/Xvfb followed the running Bash call past
+  an earlier failure, returned to that call and completed the coding,
+  approval, Files and concurrent review journeys. Not owner UX acceptance.
 
 **Local review · `2a65c061` · Linux x86_64**
 

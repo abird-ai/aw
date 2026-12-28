@@ -33,9 +33,15 @@
 - **Dashboard → Overview** keeps the composer and transcript beside current
   or latest turn tools and the [Agent's progress report](#agent-progress).
   Small screens stack the summary and progress bar above the transcript.
-  **Now** opens Activity: current work, recent events and up to 64 recent
-  turns / 128 recorded tools from this branch. A running foreground tool
-  names its execution site. The feed isn't a background Job or wait inventory.
+  **Now** opens the foreground inspector. In Activity, **w** switches
+  between Now and history; **Esc** returns to the originating view.
+  Now keeps up to 32 calls, preferring running calls. A local Job operation
+  or a child's first Turn can show a wait only while its admitted operation
+  is pending. A requested timeout alone isn't evidence of waiting.
+  Check the Agent’s tool mode and site here. Local **Working in** and
+  a separate tool root (when different) describe the Agent, not the
+  focused Files folder, the shell’s current directory or a grant.
+  History covers up to 64 recent turns / 128 recorded tools on this branch.
 - In **Activity**, press **f** or click the filter to switch between All and
   Problems. A completed turn can include a failed, denied or interrupted tool.
   Use **↑/↓** then **Enter**, or click a turn number or recorded tool status.
@@ -53,7 +59,9 @@
   **↑/↓** scroll the eight-root page. **n** or **Next page** asks
   the same owner for the next page when available. **b** checks the first
   page again; **Enter** opens the turn. An unknown outcome can be settled
-  or outstanding.
+  or outstanding. Node dependencies describe the plan, not live waits.
+  Process records distinguish exit, stop and observed output bytes.
+  Owner retention counters may be unavailable; they never imply EOF.
   **Esc** from Jobs restores the filter, selected turn or tool and scroll
   position in the same history. No log read, ACK, cancellation or model call.
   Unavailable means the check failed, not that the turn had no Jobs.
@@ -62,13 +70,13 @@
   include the Job and node number, even when another node failed. Click
   a path to follow its parent tool in Conversation. Keyboard navigation
   stops once per tool. Activity shows up to 128 file observations.
-- In the Linux launch folder, **f** switches Files between **All files**
+- In the matching Linux Files folder, **f** switches between **All files**
   and **Touched**. **/** filters the observed paths without searching
   the disk. **Enter** previews a file or lists the selected directory
   in All files. Listing a directory doesn't count as reading its children.
   Touched shows the latest operation, age and Actor per path, not a diff.
 - With Explorer focused, **Alt+1** opens Sessions, **Alt+2** Files and
-  **Alt+3** Git. Returning to the same launch Files pane keeps completed
+  **Alt+3** Git. Returning to the same Files pane keeps completed
   filters and selections. Switching away discards pending Files results.
   Press **c** to retry an interrupted comparison. Reconnecting the reader
   or restoring a layout resets its navigation state.
@@ -95,8 +103,16 @@
   even if only the first 8192 lines are displayed. It never reopens the
   path. Return to the file and press **Ctrl+R** for a new preview, or use
   **Changed** for a separate check of the working set.
-  File observations need the same Agent, branch and launch Files reader.
-  No shell effects, late background work or restored history.
+  A File banner compares the held preview to the same Changed check.
+  File observations need the original Agent, branch and local Files reader.
+  A resumed Agent can match an already open additional folder at its exact
+  root. A parent folder, a matching path on another machine or a reconnected
+  reader cannot substitute. No shell effects, late background work or
+  restored history.
+- In Git → Changes, **Enter** opens the selected diff. When the same path
+  has both staged and unstaged changes, **o** opens the other diff. **H**
+  previews the corresponding file at HEAD when available. Neither changes
+  the index or working tree.
 - In a focused Git diff, **[** and **]** go to the previous and next hunk.
   The counter wraps and tracks the selected hunk even if several fit on
   screen. The buttons and F1 commands use the same selection. **+ / −**
@@ -129,8 +145,9 @@
   results stop at 24. Recorded child status is not live Job state. The
   search does not follow archived, autonomous or missing intermediaries.
   Use **Ctrl+O** on an Agent or Session result to inspect read-only even
-  while the writer is busy. From Conversation, **Esc** returns to the
-  original draft. **Enter** still requests focus or activation.
+  while the writer is busy. In a saved local read-only tab, press **&**
+  to search from that Agent instead. **Esc** walks back through inspections
+  to the original view and draft. **Enter** still requests focus or activation.
 - **Command Center** (`/center`, Workspace `Ctrl+K C`) is global, not a
   per-conversation Dashboard. **Tab** switches Sessions, Automations and
   Machines; **←/→** changes views; **Esc** returns to the same workspace.
@@ -144,7 +161,8 @@
   reports the saved state, not evidence of a live Job.
 - **Branch drafts** stay in this native Workspace only. Resume, New, Switch
   and Fork keep up to four inactive saved-branch editors, including caret
-  and undo. Command Center marks **Draft** on visible branches. Resume the
+  and undo. Search **draft** in Command Center to find the current and
+  parked editors by label, without searching their contents. Resume the
   exact branch to continue; inspecting it never reveals its unsent text.
   **Esc** from a branch inspected from Conversation returns to the original
   draft if its owner and branch still match. Unsaved or rejected input

@@ -64,6 +64,12 @@ impl Ui {
         if tab.pinned || self.maximized {
             return None;
         }
+        self.document_navigator(group)
+    }
+
+    // Require one matching binding inside the document's current container.
+    pub(super) fn document_navigator(&self, group: Id) -> Option<Id> {
+        let tab = self.layout.active(group)?;
         let container = self.layout.container(self.layout.container_for(group)?)?;
         let mut candidates = container.navigators.iter().copied().filter(|pane| {
             match (&tab.target, self.layout.panes.get(pane)) {

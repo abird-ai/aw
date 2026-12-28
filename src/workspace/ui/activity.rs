@@ -9,13 +9,14 @@ use aw_agent_core::{ToolRecord, ToolStatus};
 enum Feed {
     All,
     Problems,
-    File { source: Id, path: Arc<str> },
+    File { source: Id, key: Arc<FileKey> },
 }
 
 enum Filter {
     Feed(Feed),
     Progress,
-    Jobs(Arc<turn_jobs::Check>, JobOrigin),
+    Jobs(Arc<turn_jobs::Check>, Origin),
+    Now(Origin, Option<(Id, bool)>),
 }
 
 impl Default for Filter {
@@ -29,23 +30,25 @@ impl Filter {
     fn feed(&self) -> Option<&Feed> {
         match self {
             Self::Feed(feed) => Some(feed),
-            Self::Jobs(_, origin) => Some(&origin.feed),
+            Self::Jobs(_, origin) | Self::Now(origin, _) => Some(&origin.feed),
             Self::Progress => None,
         }
     }
 }
 
 #[derive(Clone)]
-struct JobOrigin {
+struct Origin {
     feed: Feed,
     tab: Id,
-    anchor: Anchor,
+    anchor: Option<Anchor>,
+    history: std::sync::Weak<Vec<Turn>>,
     scroll: Viewport,
     horizontal: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Link {
+    Now,
     Problems,
     Progress,
     Back,
@@ -91,10 +94,7 @@ fn execution_description(record: &ToolRecord) -> Option<&str> {
 }
 
 fn problem(tool: &ToolRecord) -> bool {
-    matches!(
-        tool.status,
-        ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Interrupted
-    ) || tool.output.as_ref().is_some_and(|output| output.is_error)
+    aw::presentation::tool_tone(Some(tool)) == aw::presentation::ToolTone::Failure
 }
 
 type FileEvents<'a> = Vec<(&'a str, &'a Observation)>;
@@ -274,6 +274,98 @@ impl<'a> FileRows<'a> {
 }
 
 impl Rows {
+    fn job_details(&mut self, job: &turn_jobs::Job, width: u16) {
+        use aw_tools::filesystem::job::NodeState;
+        use std::fmt::Write as _;
+
+        let root = &job.root;
+        let settlement = if root.settled { "settled" } else { "unsettled" };
+        let mut heading = format!(
+            "{:?} · {} · {settlement} · {}/{} finished",
+            root.kind,
+            root.state.as_str(),
+            root.finished,
+            root.total
+        );
+        let retention = job
+            .details
+            .as_ref()
+            .map(|details| match details.outstanding {
+                Some(pending) => format!(
+                    "Owner retention · {} B unacked · {} pending streams",
+                    pending.unacked_bytes, pending.pending_streams
+                ),
+                None => "Owner retention unavailable".into(),
+            });
+        // Keep a single-node Job compact on wide pages. On narrow ones
+        // keep the whole reference together before the additional facts.
+        let mut retention = retention.as_deref();
+        if let Some(text) =
+            retention.filter(|s| heading.width() + 3 + s.width() <= usize::from(width))
+        {
+            heading.push_str(" · ");
+            heading.push_str(text);
+            retention = None;
+        }
+        self.lines.extend(wrap(&heading, width));
+        self.lines.extend(wrap(root.job_ref.as_str(), width));
+        let Some(details) = &job.details else {
+            self.lines.extend(wrap("  Details unavailable", width));
+            return;
+        };
+        if let Some(text) = retention {
+            self.lines.extend(wrap(text, width));
+        }
+        for (index, (node, dependencies)) in details.nodes.iter().enumerate() {
+            let mut line = match root.kind {
+                aw_control::FiniteJobKind::Graph => format!("  Node {} · ", index + 1),
+                aw_control::FiniteJobKind::Process => "  ".to_owned(),
+            };
+            line.push_str(node.tool.name());
+            line.push_str(" · ");
+            if node.journal_unknown {
+                line.push_str("journal unknown");
+            } else {
+                match node.state {
+                    NodeState::Pending => line.push_str("pending"),
+                    NodeState::Claimed { .. } => line.push_str("claimed"),
+                    NodeState::Running { .. } => line.push_str("running"),
+                    NodeState::Terminal { status, .. } => {
+                        line.push_str("terminal · ");
+                        line.push_str(status.primary.as_str());
+                        if status.more {
+                            line.push_str(" · more");
+                        }
+                        if status.incomplete {
+                            line.push_str(" · incomplete");
+                        }
+                    }
+                }
+            }
+            // Static activation edges, not evidence of a live wait.
+            if let Some((first, rest)) = dependencies.split_first() {
+                write!(line, " · depends on {first}").unwrap();
+                for n in rest {
+                    write!(line, ", {n}").unwrap();
+                }
+            }
+            self.lines.extend(wrap(&line, width));
+            if let Some(process) = node.terminal {
+                self.lines.extend(wrap(
+                    &format!("    Process record · {}", process.status_detail()),
+                    width,
+                ));
+                self.lines.extend(wrap(
+                    &format!(
+                        "    Observed · stdout {} B · stderr {} B",
+                        process.output.stdout.observed_bytes, process.output.stderr.observed_bytes
+                    ),
+                    width,
+                ));
+            }
+        }
+    }
+
     fn turn_jobs(check: &turn_jobs::Check, turn: &Turn, width: u16) -> Self {
         let anchor = Anchor {
             turn: check.index,
@@ -281,35 +373,27 @@ impl Rows {
         };
         let mut rows = Self::default();
         rows.links.push((0, anchor));
-        rows.lines.push(format!("  Turn {} · Local Jobs", turn.id));
-        let lines = &mut rows.lines;
+        rows.lines
+            .extend(wrap(&format!("  Turn {} · Local Jobs", turn.id), width));
         match check.page.get() {
-            None => lines.push("Checking published Jobs…".into()),
-            Some(None) => lines.extend(wrap(
+            None => rows.lines.extend(wrap("Checking published Jobs…", width)),
+            Some(None) => rows.lines.extend(wrap(
                 "Jobs unavailable · requires the original local owner and current access",
                 width,
             )),
             Some(Some(page)) => {
-                lines.extend(wrap("Published roots at last check · status only", width));
+                rows.lines
+                    .extend(wrap("Published roots at last check · status only", width));
                 if page.jobs.is_empty() {
-                    lines.push("No published Jobs on this page".into());
+                    rows.lines
+                        .extend(wrap("No published Jobs on this page", width));
                 }
                 for job in &page.jobs {
-                    let settlement = if job.settled { "settled" } else { "unsettled" };
-                    lines.extend(wrap(
-                        &format!(
-                            "{:?} · {} · {settlement} · {}/{} finished",
-                            job.kind,
-                            job.state.as_str(),
-                            job.finished,
-                            job.total
-                        ),
-                        width,
-                    ));
-                    lines.extend(wrap(job.job_ref.as_str(), width));
+                    rows.job_details(job, width);
                 }
                 if check.has_next() {
-                    lines.extend(wrap("More Jobs may be available · n Next page", width));
+                    rows.lines
+                        .extend(wrap("More Jobs may be available · n Next page", width));
                 }
             }
         }
@@ -374,13 +458,29 @@ impl Rows {
 
 impl Ui {
     pub(super) fn foreground_status(&self) -> String {
+        use aw_tools_adapter::wait::Wait;
+        if let Some(reason) = self
+            .snapshot
+            .live_wait
+            .filter(|_| self.snapshot.busy && !self.snapshot.fatal)
+        {
+            let cause = match reason {
+                Wait::Settlement => "Job settlement",
+                Wait::Revision => "a revision change",
+                Wait::Snapshot => "a Job status snapshot",
+                Wait::Output => "Job output",
+                Wait::GraphResult => "Graph settlement",
+                Wait::ChildTurn => "the child Agent’s first Turn",
+            };
+            return format!("Waiting for {cause}");
+        }
         let mut running = self
             .snapshot
             .live_tools
             .iter()
             .filter(|record| record.status == ToolStatus::Running);
         match (running.next(), running.next()) {
-            (None, _) => "Working".into(),
+            (None, _) => chrome::caption(&self.snapshot.status, 128),
             (Some(tool), None) => format!(
                 "Running {} · {}",
                 aw::presentation::tool_label(tool),
@@ -390,8 +490,111 @@ impl Ui {
         }
     }
 
+    fn now_rows(&self, width: u16) -> Rows {
+        let s = &self.snapshot;
+        let mut rows = Rows::default();
+        let lines = &mut rows.lines;
+        if s.fatal {
+            lines.extend(wrap(
+                "Owner failed · inspect effects before continuing",
+                width,
+            ));
+            return rows;
+        }
+        if s.needs_inspection {
+            lines.extend(wrap(
+                "Inspection required · no effects acknowledged here",
+                width,
+            ));
+        }
+        if s.busy {
+            lines.extend(wrap(&self.foreground_status(), width));
+        } else if s.state_pending {
+            lines.push("Owner update pending".into());
+        }
+        if s.live_tools_limited {
+            lines.push("Some calls omitted".into());
+        }
+        if !s.live_tools.is_empty() {
+            for (title, running) in [("Running", true), ("Recently finished", false)] {
+                let mut calls = s
+                    .live_tools
+                    .iter()
+                    .rev()
+                    .filter(|r| (r.status == ToolStatus::Running) == running)
+                    .peekable();
+                if calls.peek().is_none() {
+                    continue;
+                }
+                lines.push(title.into());
+                for call in calls.take(if running { s.live_tools.len() } else { 4 }) {
+                    let status = crate::tui::agent_chrome::factual_tool_status(call);
+                    let name = chrome::caption(&aw::presentation::tool_label(call), 64);
+                    let site = chrome::caption(&call.execution_site, 64);
+                    lines.extend(wrap(&format!("  {name} · {site} · {status}"), width));
+                    if let Some(desc) = execution_description(call) {
+                        lines.extend(wrap(&format!("    {desc}"), width));
+                    }
+                }
+            }
+        } else if !s.busy && !s.state_pending && !s.needs_inspection {
+            lines.push("No foreground work".into());
+        }
+        // These are the Agent's bindings, not the focused Files or terminal path.
+        lines.extend(wrap(
+            &format!(
+                "Agent tools · {} · mode {}",
+                chrome::caption(&s.execution_site, 128),
+                s.tools
+            ),
+            width,
+        ));
+        if s.execution_site == "local" {
+            let directory = chrome::caption(&s.working_directory.to_string_lossy(), 1024);
+            lines.extend(wrap(&format!("Working in · {directory}"), width));
+            match s.agent_root.as_deref() {
+                Some(root) if root != s.working_directory => {
+                    let root = chrome::caption(&root.to_string_lossy(), 1024);
+                    lines.extend(wrap(&format!("Tool root · {root}"), width));
+                }
+                None => lines.push("Tool root unavailable".into()),
+                _ => {}
+            }
+        }
+        // A saved Turn is a link into history, not a live dependency.
+        let turn = if s.needs_inspection {
+            s.turns
+                .iter()
+                .enumerate()
+                .rev()
+                .take(64)
+                .find(|(_, t)| t.needs_reconciliation)
+        } else {
+            s.turns.iter().enumerate().next_back()
+        };
+        if let Some((index, turn)) = turn {
+            rows.links.push((
+                lines.len(),
+                Anchor {
+                    turn: index,
+                    tool: None,
+                },
+            ));
+            let status = if turn.needs_reconciliation {
+                "Needs inspection".into()
+            } else {
+                format!("{:?}", turn.outcome)
+            };
+            lines.push(format!("  Turn {} · {status} · History", turn.id));
+        }
+        rows
+    }
+
     pub(super) fn activity_rows(&self, width: u16) -> Rows {
         let s = &self.snapshot;
+        if matches!(self.activity.filter, Filter::Now(..)) {
+            return self.now_rows(width);
+        }
         let mut result = Rows::default();
         if let Filter::Jobs(check, _) = &self.activity.filter {
             if let Some(turn) = s.turns.get(check.index).filter(|_| check.current(s)) {
@@ -434,25 +637,26 @@ impl Ui {
             return result;
         }
         let problems = matches!(self.activity.filter, Filter::Feed(Feed::Problems));
-        let activity = self.launch_activity();
+        let activity = s.observations(&self.file_scopes);
         let only = match self.activity.filter.feed() {
-            Some(Feed::File { source, path }) => {
-                if activity.is_none() || self.observed_file(*source) != Some(path.as_ref()) {
+            Some(Feed::File { source, key }) => {
+                if !self.same_observed_file(*source, key) {
                     result
                         .lines
                         .push("File activity unavailable · f All".into());
                     return result;
                 }
-                Some(path.as_ref())
+                Some(key.as_ref())
             }
             _ => None,
         };
         let mut files = activity
-            .map(|activity| FileRows::from_activity(activity, &s.actor, only))
+            .map(|(_, activity)| {
+                FileRows::from_activity(activity, &s.actor, only.map(|key| key.path.as_str()))
+            })
             .unwrap_or_default();
-        if let Some(path) = only {
-            let key = FileKey::new(ScopeId::launch(), path.to_owned());
-            files.preview = self.files.get(&key).and_then(|preview| preview.version);
+        if let Some(key) = only {
+            files.preview = self.files.get(key).and_then(|preview| preview.version);
         }
         let mut remaining = 128;
         let mut history = Vec::new();
@@ -511,6 +715,14 @@ impl Ui {
             result
                 .lines
                 .push("No problems in recent turns · f Show all".into());
+        }
+        if let Some((reader, _)) = activity
+            .filter(|(reader, _)| files.shown > 0 && *reader.scope_id() != ScopeId::launch())
+        {
+            result.lines.push(format!(
+                "Files · {}",
+                self.file_scope_label(reader.scope_id())
+            ));
         }
         if !problems {
             files.incomplete |= files.shown != files.calls.values().map(Vec::len).sum::<usize>();
@@ -607,16 +819,20 @@ impl Ui {
                 },
                 Link::Jobs(check.index),
             ),
+            Filter::Now(..) => ("Esc Back", "w History", Link::Now),
             Filter::Feed(Feed::Problems) => ("Problems · f All", "p Progress", Link::Progress),
             Filter::Feed(Feed::File { .. }) => ("File · f All", "Esc Back", Link::Back),
             Filter::Feed(Feed::All) => ("All · f Problems", "p Progress", Link::Progress),
             Filter::Progress => ("Progress · f Problems", "p All", Link::Progress),
         };
         let checking = matches!(self.activity.filter, Filter::Jobs(..));
+        let now = matches!(self.activity.filter, Filter::Now(..));
         let keys = if checking {
             "Enter Open turn"
+        } else if now {
+            "↑↓ Select   Enter Open saved turn"
         } else {
-            "↑↓ Select   Enter Open turn/tool"
+            "w Now   ↑↓ Select   Enter Open turn/tool"
         };
         let palette = crate::tui::theme::palette_for(&self.ui_config);
         frame.render_widget(
@@ -624,7 +840,7 @@ impl Ui {
                 .style(Style::default().fg(palette.muted)),
             bar,
         );
-        if area.height >= 6 && !self.showing_progress() {
+        if area.height >= 6 && !self.showing_progress() && !now {
             let line = chrome::take_rows(area, 1);
             let action = if checking {
                 self.jobs_view(tab).filter(|c| c.has_next()).map(|_| {
@@ -671,7 +887,11 @@ impl Ui {
             );
         }
         let mut x = bar.x;
-        let first = if checking { Link::Back } else { Link::Problems };
+        let first = if checking || now {
+            Link::Back
+        } else {
+            Link::Problems
+        };
         for (label, link) in [(filter, first), (action, link)] {
             if x >= bar.right() {
                 break;
@@ -687,6 +907,12 @@ impl Ui {
             );
             x += width + 3;
         }
+    }
+
+    // An automatic refresh would replace the history under the inspected page.
+    pub(super) fn inspecting_jobs(&self) -> bool {
+        matches!(&self.activity.filter, Filter::Jobs(_, origin)
+            if self.layout.active(self.layout.focused).is_some_and(|tab| tab.id == origin.tab && tab.target == Target::Activity))
     }
 
     fn jobs_view(&self, tab: Id) -> Option<&turn_jobs::Check> {
@@ -711,7 +937,7 @@ impl Ui {
                 .or_else(|| self.snapshot.turns.len().checked_sub(1)),
             // A filtered feed may not contain the latest Turn.
             Filter::Feed(_) => self.selected_activity_link(tab).map(|a| a.turn),
-            Filter::Progress => None,
+            Filter::Progress | Filter::Now(..) => None,
         }
     }
 
@@ -737,25 +963,62 @@ impl Ui {
         }
     }
 
+    fn activity_origin(&self, tab: Id, fallback: Option<Anchor>) -> Origin {
+        Origin {
+            feed: self.activity.filter.feed().cloned().unwrap_or(Feed::All),
+            tab,
+            anchor: self.selected_activity_link(tab).or(fallback),
+            history: Arc::downgrade(&self.snapshot.turns),
+            scroll: self
+                .scroll
+                .get(&tab)
+                .copied()
+                .unwrap_or_else(Viewport::following_end),
+            horizontal: self.horizontal.get(&tab).copied().unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn show_now(&mut self) {
+        let from = self
+            .layout
+            .active(self.layout.focused)
+            .filter(|t| t.target == Target::Conversation)
+            .map(|t| (t.id, self.input));
+        self.open(Target::Activity);
+        let Some(tab) = self
+            .layout
+            .active(self.layout.focused)
+            .filter(|t| t.target == Target::Activity)
+        else {
+            return;
+        };
+        let tab = tab.id;
+        let origin = match &self.activity.filter {
+            Filter::Now(..) => return,
+            Filter::Jobs(_, origin) => origin.clone(),
+            _ => self.activity_origin(tab, None),
+        };
+        self.set_activity_filter(Filter::Now(origin, from));
+        self.scroll.entry(tab).or_default().home();
+    }
+
+    fn toggle_now(&mut self) {
+        if matches!(self.activity.filter, Filter::Now(..)) {
+            self.leave_inspector(false);
+        } else {
+            self.show_now();
+        }
+    }
+
     fn show_turn_jobs(&mut self, tab: Id, check: Arc<turn_jobs::Check>) {
         let turn = Anchor {
             turn: check.index,
             tool: None,
         };
         let origin = match &self.activity.filter {
-            Filter::Progress => return,
+            Filter::Progress | Filter::Now(..) => return,
             Filter::Jobs(_, origin) => origin.clone(),
-            Filter::Feed(feed) => JobOrigin {
-                feed: feed.clone(),
-                tab,
-                anchor: self.selected_activity_link(tab).unwrap_or(turn),
-                scroll: self
-                    .scroll
-                    .get(&tab)
-                    .copied()
-                    .unwrap_or_else(Viewport::following_end),
-                horizontal: self.horizontal.get(&tab).copied().unwrap_or_default(),
-            },
+            Filter::Feed(_) => self.activity_origin(tab, Some(turn)),
         };
         self.set_activity_filter(Filter::Jobs(check, origin));
         self.select_activity(tab, turn);
@@ -781,7 +1044,7 @@ impl Ui {
             self.set_activity_filter(Filter::Progress);
         } else if matches!(
             self.activity.filter,
-            Filter::Jobs(..) | Filter::Progress | Filter::Feed(Feed::File { .. })
+            Filter::Jobs(..) | Filter::Now(..) | Filter::Progress | Filter::Feed(Feed::File { .. })
         ) {
             self.set_activity_filter(Filter::default());
         }
@@ -807,9 +1070,22 @@ impl Ui {
             (Filter::Feed(a), Filter::Feed(b)) if a == b => return,
             _ => {}
         }
+        self.activity.filter = filter;
+        self.invalidate_activity_rows();
+    }
+
+    // A grant can disappear without changing the owner's generation.
+    pub(super) fn retire_observation_rows(&mut self) {
+        if matches!(self.activity.filter.feed(), Some(Feed::File { .. })) {
+            self.clear_activity_context();
+        } else if matches!(self.activity.filter, Filter::Feed(_)) {
+            self.invalidate_activity_rows();
+        }
+    }
+
+    fn invalidate_activity_rows(&mut self) {
         self.hit_regions
             .retain(|r| !matches!(r.hit, Hit::Activity { .. }));
-        self.activity.filter = filter;
         self.activity.selected = None;
         let tabs: Vec<_> = self
             .layout
@@ -849,6 +1125,7 @@ impl Ui {
                 self.select_activity(tab, anchor);
                 self.open_activity_link(tab);
             }
+            Link::Now => self.toggle_now(),
             Link::Progress => self.toggle_progress(),
             Link::Back => {
                 self.back_to_activity();
@@ -876,6 +1153,7 @@ impl Ui {
         let tab = tab.id;
         match key.code {
             KeyCode::Char('f') => self.toggle_problems(),
+            KeyCode::Char('w') => self.toggle_now(),
             KeyCode::Char('p') => self.toggle_progress(),
             KeyCode::Enter => self.open_activity_link(tab),
             // Jobs has one link at the top. Let the text viewport scroll.
@@ -960,31 +1238,32 @@ impl Ui {
             .then_some((link.tab, self.snapshot.turns.get(link.anchor.turn)?.id))
     }
 
-    fn observed_file(&self, tab: Id) -> Option<&str> {
+    fn observed_file(&self, tab: Id) -> Option<(&ScopeId, &str)> {
         let Target::File { scope_id, path } = &self.layout.tabs.get(&tab)?.target else {
             return None;
         };
-        if *scope_id != ScopeId::launch() {
-            return None;
-        }
-        self.launch_activity()?
-            .paths()
-            .find(|(p, _)| *p == path)
-            .map(|(p, _)| p)
+        let (reader, activity) = self.snapshot.observations(&self.file_scopes)?;
+        (reader.scope_id() == scope_id && activity.paths().any(|(p, _)| p == path))
+            .then_some((scope_id, path.as_str()))
     }
 
-    pub(super) fn focused_observation(&self) -> Option<(Id, &str)> {
+    fn same_observed_file(&self, source: Id, key: &FileKey) -> bool {
+        self.observed_file(source) == Some((&key.scope_id, key.path.as_str()))
+    }
+
+    pub(super) fn focused_observation(&self) -> Option<(Id, &ScopeId, &str)> {
         let tab = self.layout.active(self.layout.focused)?;
-        Some((tab.id, self.observed_file(tab.id)?))
+        let (scope, path) = self.observed_file(tab.id)?;
+        Some((tab.id, scope, path))
     }
 
     pub(super) fn show_file_activity(&mut self) {
-        let Some((source, path)) = self.focused_observation() else {
+        let Some((source, scope, path)) = self.focused_observation() else {
             return;
         };
         let filter = Filter::Feed(Feed::File {
             source,
-            path: path.into(),
+            key: Arc::new(FileKey::new(scope.clone(), path.to_owned())),
         });
         self.open(Target::Activity);
         if self
@@ -999,7 +1278,7 @@ impl Ui {
     pub(super) fn clear_activity_context(&mut self) {
         if matches!(
             self.activity.filter,
-            Filter::Jobs(..) | Filter::Feed(Feed::File { .. })
+            Filter::Jobs(..) | Filter::Now(..) | Filter::Feed(Feed::File { .. })
         ) {
             self.set_activity_filter(Filter::default());
         }
@@ -1011,9 +1290,9 @@ impl Ui {
         {
             self.set_activity_filter(Filter::default());
         }
-        if let Some(Feed::File { source, path }) = self.activity.filter.feed() {
+        if let Some(Feed::File { source, key }) = self.activity.filter.feed() {
             // A preview can change its target without changing its tab ID.
-            if self.observed_file(*source) != Some(path.as_ref())
+            if !self.same_observed_file(*source, key)
                 || !self
                     .layout
                     .tabs
@@ -1031,31 +1310,57 @@ impl Ui {
         }
     }
 
-    pub(super) fn back_to_activity(&mut self) -> bool {
-        if let Filter::Jobs(check, origin) = &self.activity.filter {
-            if let Some(tab) = self
-                .layout
-                .active(self.layout.focused)
-                .filter(|t| t.target == Target::Activity)
-            {
-                if tab.id == origin.tab && check.current(&self.snapshot) {
-                    let origin = origin.clone();
-                    self.set_activity_filter(Filter::Feed(origin.feed));
-                    self.select_activity(origin.tab, origin.anchor);
-                    self.scroll.insert(origin.tab, origin.scroll);
-                    self.horizontal.insert(origin.tab, origin.horizontal);
-                } else {
-                    self.set_activity_filter(Filter::default());
+    fn leave_inspector(&mut self, back: bool) -> bool {
+        let (origin, from) = match &self.activity.filter {
+            Filter::Jobs(_, origin) => (origin, None),
+            Filter::Now(origin, from) => (origin, *from),
+            _ => return false,
+        };
+        let Some(tab) = self
+            .layout
+            .active(self.layout.focused)
+            .filter(|t| t.target == Target::Activity)
+        else {
+            return false;
+        };
+        if origin.tab == tab.id {
+            let origin = origin.clone();
+            self.set_activity_filter(Filter::Feed(origin.feed));
+            if origin.history.ptr_eq(&Arc::downgrade(&self.snapshot.turns)) {
+                if let Some(anchor) = origin.anchor {
+                    self.select_activity(origin.tab, anchor);
                 }
-                return true;
+                self.scroll.insert(origin.tab, origin.scroll);
+                self.horizontal.insert(origin.tab, origin.horizontal);
+            }
+        } else {
+            self.set_activity_filter(Filter::default());
+        }
+        if let Some((tab, input)) = from.filter(|(id, _)| {
+            back && self
+                .layout
+                .tabs
+                .get(id)
+                .is_some_and(|t| t.target == Target::Conversation)
+        }) {
+            if let Some(group) = self.layout.group_for(tab) {
+                self.apply(Action::Select { group, tab });
+                self.input = input;
             }
         }
-        if let Filter::Feed(Feed::File { source, path }) = &self.activity.filter {
+        true
+    }
+
+    pub(super) fn back_to_activity(&mut self) -> bool {
+        if self.leave_inspector(true) {
+            return true;
+        }
+        if let Filter::Feed(Feed::File { source, key }) = &self.activity.filter {
             if self
                 .layout
                 .active(self.layout.focused)
                 .is_some_and(|t| t.target == Target::Activity)
-                && self.observed_file(*source) == Some(path.as_ref())
+                && self.same_observed_file(*source, key)
             {
                 let tab = *source;
                 let Some(group) = self.layout.group_for(tab) else {
@@ -1143,6 +1448,14 @@ fn rechecking_jobs_preserves_the_original_activity_viewport() {
 fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
     use super::render_tests::{model, turn_with_trace};
     use aw_control::{FiniteJobKind, FiniteJobState, FiniteJobView};
+    use aw_tools::filesystem::{
+        batch::{NodeTool, Status},
+        job::NodeState,
+        job_manager::{FiniteDetails, NodeStatus, OutputObligation},
+        runner::{ProcessExit, ProcessTerminal},
+        schema::Tool,
+        status::Primary,
+    };
     let mut ui = model();
     ui.snapshot.turns = Arc::new(vec![turn_with_trace(
         "inspect",
@@ -1166,21 +1479,74 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
         kind: FiniteJobKind::Graph,
         state: FiniteJobState::Unknown,
         settled,
-        finished: u32::from(settled),
-        total: 1,
+        finished: if settled { 2 } else { 0 },
+        total: if settled { 2 } else { 1 },
+    };
+    let node = |tool, primary, terminal: Option<ProcessTerminal>| NodeStatus {
+        tool,
+        revision: 8,
+        journal_unknown: false,
+        state: NodeState::Terminal {
+            sequence: 7,
+            status: Status {
+                primary,
+                more: false,
+                incomplete: terminal.is_some(),
+            },
+        },
+        terminal,
+    };
+    let process = ProcessTerminal {
+        exit: ProcessExit::Unknown,
+        stop: None,
+        cleanup: None,
+        occupancy: Default::default(),
+        output: Default::default(),
+    };
+    let details = FiniteDetails {
+        nodes: vec![
+            (
+                node(NodeTool::Native(Tool::Read), Primary::Ok, None),
+                vec![],
+            ),
+            (
+                node(NodeTool::Bash, Primary::Unknown, Some(process)),
+                vec![1],
+            ),
+        ],
+        outstanding: Some(OutputObligation {
+            pending_streams: 2,
+            unacked_bytes: 37,
+        }),
     };
     let next = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
     assert!(ui.jobs_key(next).is_none(), "still pending");
     assert!(check
         .page
         .set(Some(turn_jobs::Page::new(
-            vec![job("one", false), job("two", true)],
+            vec![
+                turn_jobs::Job {
+                    root: job("one", false),
+                    details: None,
+                },
+                turn_jobs::Job {
+                    root: job("two", true),
+                    details: Some(details),
+                },
+            ],
             Some("private-continuation".into()),
         )))
         .is_ok());
     let rows = ui.activity_rows(100).lines.join("\n");
     assert!(rows.contains("unknown · unsettled · 0/1"));
-    assert!(rows.contains("unknown · settled · 1/1"));
+    assert!(rows.contains("unknown · settled · 2/2"));
+    assert!(rows.contains("Details unavailable"));
+    let narrow = ui.activity_rows(24).lines;
+    assert!(narrow.iter().all(|line| line.width() <= 24));
+    let narrow = narrow.concat();
+    assert!(narrow.contains("Node 2 · bash · terminal · unknown · incomplete · depends on 1"));
+    assert!(narrow.contains("exit=unknown"));
+    assert!(narrow.contains("37 B unacked · 2 pending streams"));
     assert!(rows.contains("n Next page"));
     assert!(!rows.contains("private-continuation"));
     // The displayed reference must survive padding and wrapping intact.

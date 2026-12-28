@@ -7,6 +7,7 @@ use crate::tui::theme::Palette;
 mod automation;
 #[cfg(all(feature = "net", feature = "surfaces"))]
 mod branches;
+mod inspection;
 mod machines;
 use crate::workspace::owner::{SavedBranch, SavedSession};
 use aw::config::{WorkspaceBranch, MAX_WORKSPACE_WATCH};
@@ -122,15 +123,6 @@ struct Card {
     target: Destination,
 }
 
-struct DraftReturn {
-    inspection: Id,
-    conversation: Id,
-    store: Option<String>,
-    actor: String,
-    session: Option<String>,
-    branch: Option<String>,
-}
-
 #[derive(Default)]
 pub(in crate::workspace) struct Center {
     page: Option<Page>,
@@ -141,7 +133,7 @@ pub(in crate::workspace) struct Center {
     machine_view: Option<machines::View>,
     #[cfg(all(feature = "net", feature = "surfaces"))]
     machine_filter: Option<String>,
-    draft_return: Option<DraftReturn>,
+    inspection: Option<inspection::Trail>,
     #[cfg(all(feature = "net", feature = "surfaces"))]
     machine_paint: Option<Instant>,
     // Resolve input against the targets actually displayed, not a newer row index.
@@ -244,7 +236,7 @@ impl Center {
     }
 
     pub(super) fn forget_return(&mut self) {
-        self.draft_return = None;
+        self.inspection = None;
     }
 
     fn close(&mut self) {
@@ -463,14 +455,18 @@ impl Center {
                 }
             }
         }
-        // Keep parked forks reachable even when List collapses to the primary branch.
-        for key in parked.keys() {
+        // Search editor presence, never its contents. A parked fork may not
+        // be the Session's primary branch in the collapsed List.
+        let current = draft.then(|| drafts::branch(s)).flatten();
+        for key in parked.keys().chain(current.as_ref()) {
             if let Some(card) = cards
                 .iter_mut()
                 .find(|c| matches!(&c.target, Destination::Session(target) if target == key))
             {
                 card.detail.insert_str(0, "Draft · ");
-            } else if query.is_empty() && self.mode != Mode::Watch {
+            } else if "draft".contains(&query)
+                && (self.mode != Mode::Watch || self.watch.contains(key))
+            {
                 if let Some((session, branch)) = resolve(s, key, scope) {
                     let mut card = session_card(s, store, session, branch, recovery);
                     card.detail.insert_str(0, "Draft · ");
@@ -498,10 +494,10 @@ impl Ui {
             return None;
         }
         let group = self.layout.group_for(link.tab)?;
-        if !self
-            .layout
-            .active(group)
-            .is_some_and(|tab| tab.id == link.tab && tab.target == Target::Conversation)
+        let tab = self.layout.active(group)?;
+        if tab.id != link.tab
+            || (link.resume && tab.target != Target::Conversation)
+            || self.family_anchor(tab.id).is_none()
         {
             return None;
         }
@@ -534,70 +530,6 @@ impl Ui {
         self.inspect_branch(|ui| ui.open_local_agent_view(session.clone(), branch.clone()));
     }
 
-    fn inspect_branch(&mut self, open: impl FnOnce(&mut Ui) -> bool) {
-        let origin = self
-            .layout
-            .active(self.layout.focused)
-            .filter(|tab| matches!(tab.target, Target::Conversation))
-            .map(|tab| tab.id);
-        if !open(self) {
-            if self.center.is_open() {
-                self.center.notice = Some(self.notice.clone());
-            }
-            return;
-        }
-        if self.center.is_open() {
-            self.center.close();
-        }
-        self.center.draft_return =
-            origin
-                .zip(self.layout.active(self.layout.focused))
-                .map(|(conversation, tab)| DraftReturn {
-                    inspection: tab.id,
-                    conversation,
-                    store: self.snapshot.store_id.clone(),
-                    actor: self.snapshot.actor.clone(),
-                    session: self.snapshot.session.clone(),
-                    branch: self.snapshot.branch_id.clone(),
-                });
-        if self.center.draft_return.is_some() {
-            self.notice = "Read-only branch · Esc returns to the local draft".into();
-        }
-    }
-
-    pub(super) fn back_to_center_draft(&mut self) -> bool {
-        let Some(link) = &self.center.draft_return else {
-            return false;
-        };
-        if !self.layout.active(self.layout.focused).is_some_and(|tab| {
-            tab.id == link.inspection && matches!(tab.target, Target::AgentView { .. })
-        }) {
-            return false;
-        }
-        let tab = link.conversation;
-        let group = self.layout.group_for(tab).filter(|_| {
-            self.layout
-                .tabs
-                .get(&tab)
-                .is_some_and(|t| matches!(t.target, Target::Conversation))
-                && self.snapshot.store_id == link.store
-                && self.snapshot.actor == link.actor
-                && self.snapshot.session == link.session
-                && self.snapshot.branch_id == link.branch
-        });
-        self.center.draft_return = None;
-        if let Some(group) = group {
-            self.apply(Action::Select { group, tab });
-            self.input = self
-                .layout
-                .active(self.layout.focused)
-                .is_some_and(|t| t.id == tab);
-            self.notice.clear();
-        } else {
-            self.notice = "Original conversation changed · select it explicitly".into();
-        }
-        true
-    }
     fn center_open(&mut self, worker: &Worker, browser: &Browser, resume: bool) {
         let Some(card) = self.center.cards.get(self.center.selected) else {
             return;
@@ -1253,6 +1185,18 @@ mod tests {
         assert!(cards
             .iter()
             .any(|card| card.detail.starts_with("Draft · feature")));
+        ui.center.start_search();
+        ui.center.paste("draft");
+        let cards = ui.center.sessions(&ui.snapshot, true, false, &ui.parked);
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().all(|card| card.detail.starts_with("Draft · ")));
+        ui.center.paste(" remains local");
+        assert!(ui
+            .center
+            .sessions(&ui.snapshot, true, false, &ui.parked)
+            .is_empty());
+        ui.center
+            .search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         ui.inspect_branch(|ui| ui.open_local_agent_view("user-session".into(), "feature".into()));
         assert!(!ui.input && !ui.center.is_open());
         assert!(ui.back_to_center_draft());

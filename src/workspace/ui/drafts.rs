@@ -5,7 +5,7 @@ use aw::config::WorkspaceBranch;
 // An Editor includes its own bounded undo and kill buffers, not just the text.
 const MAX_PARKED: usize = 4;
 
-fn branch(s: &Snapshot) -> Option<WorkspaceBranch> {
+pub(super) fn branch(s: &Snapshot) -> Option<WorkspaceBranch> {
     Some(WorkspaceBranch {
         store: s.store_id.clone()?,
         actor: s.actor.clone(),

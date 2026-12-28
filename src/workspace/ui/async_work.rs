@@ -499,8 +499,15 @@ impl Ui {
                 {
                     return;
                 }
+                let observed = self
+                    .snapshot
+                    .observations(&self.file_scopes)
+                    .is_some_and(|(reader, _)| reader.scope_id() == &scope);
                 match self.file_scopes.rebind(&scope, grant) {
                     Ok(()) => {
+                        if observed {
+                            self.retire_observation_rows();
+                        }
                         self.reset_file_lifetime(Some(&scope));
                         self.files.retain(|key, _| key.scope_id != scope);
                         self.reconcile_layout_state();

@@ -1,7 +1,7 @@
-//! Transient filters over one launch reader. Only an explicit Changed
+//! Transient filters over one exact local reader. Only an explicit Changed
 //! check reads files; never scan a tree or infer edits from Git.
 use super::*;
-use aw::file_activity::{Activity, Change, Touch};
+use aw::file_activity::{Activity, Change, Touch, Version};
 use aw_tools_adapter::browse::InspectedPaths;
 
 #[derive(Default)]
@@ -17,13 +17,70 @@ pub(super) struct Cursor {
     changed: Position,
     // Ordinal in the unfiltered history, not the last check's visible rows.
     changed_path: Option<usize>,
-    check: Option<Check>,
+    changed_only: bool,
+    // Touched can explain which edits left Changed at this same check.
+    check: Check,
 }
 
 #[derive(Default)]
-struct Check {
-    pending: Option<Arc<()>>,
-    inspected: Option<InspectedPaths>,
+enum Check {
+    #[default]
+    Unavailable,
+    Pending(Arc<()>),
+    Ready(Review),
+}
+
+#[derive(Clone, Copy)]
+struct Compared {
+    version: Option<Version>,
+    change: Option<Change>,
+}
+
+#[derive(Default)]
+struct Review {
+    // Same ordinals as changed_path. No entry for reads or withheld paths.
+    paths: Vec<Option<Compared>>,
+    incomplete: bool,
+    changed: usize,
+    other: usize,
+    unknown: usize,
+    baseline: usize,
+}
+
+impl Review {
+    fn new(activity: &Activity, inspected: &InspectedPaths) -> Self {
+        let mut review = Self {
+            incomplete: inspected.incomplete,
+            ..Self::default()
+        };
+        for (path, _) in activity.paths() {
+            let edit = activity.edit(path);
+            let Some((edit, &version)) = edit.zip(inspected.paths.get(path)) else {
+                review.incomplete |= edit.is_some();
+                review.paths.push(None);
+                continue;
+            };
+            let change = edit.compare(version);
+            match change {
+                Some(Change::Changed) => review.changed += 1,
+                Some(Change::Other) => review.other += 1,
+                Some(Change::Unverified) => review.unknown += 1,
+                None => review.baseline += 1,
+            }
+            review.paths.push(Some(Compared { version, change }));
+        }
+        review.incomplete |= review.unknown > 0;
+        review
+    }
+}
+
+impl Check {
+    fn at(&self, ordinal: usize) -> Option<Compared> {
+        let Self::Ready(review) = self else {
+            return None;
+        };
+        *review.paths.get(ordinal)?
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -46,9 +103,7 @@ impl NavState {
         }
         // An in-flight check needs an explicit retry. Completed checks
         // remain labelled as snapshots until new history invalidates them.
-        if let Some(check) = &mut self.touched.check {
-            check.pending = None;
-        }
+        self.touched.cancel_pending();
     }
 
     pub(super) fn selection(&mut self) -> &mut usize {
@@ -80,14 +135,12 @@ impl NavState {
     }
 }
 
-fn visible<'a>(snapshot: &'a Snapshot, access: &Access) -> Option<&'a Activity> {
-    #[cfg(target_os = "linux")]
-    return snapshot.file_activity.as_ref()?.visible(snapshot, access);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (snapshot, access);
-        None
-    }
+fn in_scope<'a>(
+    observed: Option<(&Access, &'a Activity)>,
+    scope: &ScopeId,
+) -> Option<&'a Activity> {
+    let (reader, activity) = observed?;
+    (reader.scope_id() == scope).then_some(activity)
 }
 
 fn label(path: &str) -> &str {
@@ -107,7 +160,30 @@ struct Row<'a> {
 
 impl Cursor {
     pub(super) fn checking_edits(&self) -> bool {
-        self.check.is_some()
+        self.changed_only
+    }
+
+    pub(super) fn preview_note(
+        &self,
+        activity: &Activity,
+        path: &str,
+        preview: Option<Version>,
+    ) -> Option<&'static str> {
+        let ordinal = activity.paths().position(|(p, _)| p == path)?;
+        let checked = self.check.at(ordinal)?;
+        Some(match (checked.version, preview) {
+            (_, None) => "Preview unavailable",
+            (None, _) => "No version at check",
+            (Some(a), Some(b)) if a != b => "Preview differs from check",
+            _ if checked.change.is_none() => "Preview matches check · before first edit",
+            _ => "Preview matches check",
+        })
+    }
+
+    fn cancel_pending(&mut self) {
+        if matches!(self.check, Check::Pending(_)) {
+            self.check = Check::Unavailable;
+        }
     }
 
     fn position(&self) -> &Position {
@@ -138,10 +214,8 @@ impl Cursor {
             after?.paths().position(|(path, _)| path == selected)
         });
         // Drop both checked versions and any in-flight request on publication.
-        if let Some(check) = &mut self.check {
-            *check = Check::default();
-            self.changed.selected = 0;
-        }
+        self.check = Check::Unavailable;
+        self.changed.selected = 0;
         let selected = before.and_then(|a| self.latest.rows(a, None).nth(self.latest.selected));
         self.latest.selected = selected
             .and_then(|row| {
@@ -153,7 +227,8 @@ impl Cursor {
     }
 
     fn rows<'a>(&'a self, activity: &'a Activity) -> impl Iterator<Item = Row<'a>> {
-        self.position().rows(activity, self.check.as_ref())
+        self.position()
+            .rows(activity, self.changed_only.then_some(&self.check))
     }
 }
 
@@ -170,9 +245,8 @@ impl Position {
                 return None;
             }
             let (touch, change) = if let Some(check) = check {
-                let current = check.inspected.as_ref()?.paths.get(path)?;
-                let edit = activity.edit(path)?;
-                (&edit.touch, Some(edit.compare(*current)?))
+                let change = check.at(ordinal)?.change?;
+                (&activity.edit(path)?.touch, Some(change))
             } else {
                 (&timeline.events.back()?.touch, None)
             };
@@ -187,33 +261,34 @@ impl Position {
 }
 
 impl Ui {
-    pub(super) fn launch_activity(&self) -> Option<&Activity> {
-        visible(
-            &self.snapshot,
-            &self.file_scopes.access(&ScopeId::launch())?,
+    pub(super) fn pane_activity(&self, pane: Id) -> Option<&Activity> {
+        in_scope(
+            self.snapshot.observations(&self.file_scopes),
+            self.layout.files_scope_for(pane)?,
         )
     }
 
     // Keep the selected path across new observations, without caching names
     // past the reader's lifetime. An old mouse row must not open a new path.
     pub(super) fn update_touched(&mut self, next: &Snapshot) {
-        let Some(access) = self.file_scopes.access(&ScopeId::launch()) else {
-            return;
-        };
-        let before = visible(&self.snapshot, &access);
-        let after = visible(next, &access);
+        let before = self.snapshot.observations(&self.file_scopes);
+        let after = next.observations(&self.file_scopes);
         match (before, after) {
             (None, None) => return,
-            (Some(a), Some(b)) if std::ptr::eq(a, b) => return,
+            (Some((_, a)), Some((_, b))) if std::ptr::eq(a, b) => return,
             _ => {}
         }
+        let lost =
+            before.is_some_and(|(old, _)| after.is_none_or(|(new, _)| !old.same_binding(new)));
         for (&(pane, kind), state) in &mut self.nav {
-            if kind != Navigator::Files
-                || !self
-                    .file_bindings
-                    .get(&pane)
-                    .is_some_and(|(scope, _, _)| *scope == ScopeId::launch())
-            {
+            if kind != Navigator::Files {
+                continue;
+            }
+            let Some((scope, _, _)) = self.file_bindings.get(&pane) else {
+                continue;
+            };
+            let (before, after) = (in_scope(before, scope), in_scope(after, scope));
+            if before.is_none() && after.is_none() {
                 continue;
             }
             // Parked panes must not revive an earlier Actor's checked rows.
@@ -226,21 +301,29 @@ impl Ui {
                 });
             }
         }
+        if lost {
+            self.retire_observation_rows();
+        }
     }
 
-    fn launch_files_pane(&self, pane: Id) -> bool {
-        cfg!(target_os = "linux")
-            && self.layout.files_scope_for(pane) == Some(&ScopeId::launch())
-            && matches!(
+    fn local_files_pane(&self, pane: Id) -> Option<&ScopeId> {
+        if !cfg!(target_os = "linux")
+            || !matches!(
                 self.layout.panes.get(&pane),
                 Some(Pane::Navigator {
                     kind: Navigator::Files
                 })
             )
+        {
+            return None;
+        }
+        let scope = self.layout.files_scope_for(pane)?;
+        self.file_scopes.label(scope)?;
+        Some(scope)
     }
 
     pub(super) fn toggle_touched(&mut self, pane: Id) {
-        if !self.launch_files_pane(pane) {
+        if self.local_files_pane(pane).is_none() {
             return;
         }
         self.apply(Action::Focus(pane));
@@ -256,10 +339,10 @@ impl Ui {
 
     #[cfg(target_os = "linux")]
     pub(super) fn check_edits(&mut self, pane: Id) {
-        if !self.launch_files_pane(pane) {
-            return;
-        }
-        let Some(access) = self.file_scopes.access(&ScopeId::launch()) else {
+        let Some(access) = self
+            .local_files_pane(pane)
+            .and_then(|scope| self.file_scopes.access(scope))
+        else {
             return;
         };
         let Some((history, activity)) = self.snapshot.file_activity.as_ref().and_then(|h| {
@@ -274,15 +357,15 @@ impl Ui {
             .entry((pane, Navigator::Files))
             .or_default()
             .touched;
-        if let Some(check) = &cursor.check {
-            if check.pending.is_some() {
-                return;
-            }
-            if check.inspected.is_some() {
-                // Navigation and Recheck can arrive before the next paint.
-                let row = cursor.rows(activity).nth(cursor.changed.selected);
-                cursor.changed_path = row.map(|row| row.ordinal);
-            }
+        if matches!(cursor.check, Check::Pending(_)) {
+            return;
+        }
+        if cursor.changed_only && matches!(cursor.check, Check::Ready(_)) {
+            // Navigation and Recheck can arrive before the next paint.
+            // A restored path can leave the filtered list empty. Keep its
+            // slot until the user selects another row or changes the filter.
+            let row = cursor.rows(activity).nth(cursor.changed.selected);
+            cursor.changed_path = row.map(|row| row.ordinal).or(cursor.changed_path);
         }
         let selected = cursor.changed_path;
         self.apply(Action::Focus(pane));
@@ -302,13 +385,9 @@ impl Ui {
         };
         let failed = reply.clone();
         let retry = request.clone();
-        let check = &mut self
-            .nav
-            .get_mut(&(pane, Navigator::Files))
-            .unwrap()
-            .touched
-            .check;
-        match self.background.try_submit_with_panic(
+        let cursor = &mut self.nav.get_mut(&(pane, Navigator::Files)).unwrap().touched;
+        cursor.changed_only = true;
+        cursor.check = match self.background.try_submit_with_panic(
             "check edits",
             move || {
                 let inspected = history.upgrade().and_then(|h| {
@@ -318,44 +397,34 @@ impl Ui {
             },
             move || failed(retry, None),
         ) {
-            Ok(()) => {
-                *check = Some(Check {
-                    pending: Some(pending),
-                    inspected: None,
-                })
-            }
+            Ok(()) => Check::Pending(pending),
             Err(error) => {
-                *check = Some(Check::default());
                 self.notice = error.to_string();
+                Check::Unavailable
             }
-        }
+        };
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn apply_checked_edits(&mut self, reply: Reply) {
-        if !self.launch_files_pane(reply.pane) {
-            return;
-        }
-        let Some(access) = self.file_scopes.access(&ScopeId::launch()) else {
+        let Some(scope) = self.local_files_pane(reply.pane) else {
             return;
         };
-        let Some(activity) = visible(&self.snapshot, &access) else {
+        let Some(activity) = in_scope(self.snapshot.observations(&self.file_scopes), scope) else {
             return;
         };
         let Some(state) = self.nav.get_mut(&(reply.pane, Navigator::Files)) else {
             return;
         };
         let cursor = &mut state.touched;
-        let Some(check) = &mut cursor.check else {
+        let Check::Pending(pending) = &cursor.check else {
             return;
         };
-        if check
-            .pending
-            .as_ref()
-            .is_some_and(|pending| reply.request.ptr_eq(&Arc::downgrade(pending)))
-        {
-            check.pending = None;
-            check.inspected = reply.inspected;
+        if reply.request.ptr_eq(&Arc::downgrade(pending)) {
+            cursor.check = match reply.inspected {
+                Some(inspected) => Check::Ready(Review::new(activity, &inspected)),
+                None => Check::Unavailable,
+            };
             if let Some(ordinal) = cursor.changed_path {
                 let selected = cursor.rows(activity).position(|r| r.ordinal == ordinal);
                 if let Some(selected) = selected {
@@ -378,7 +447,11 @@ impl Ui {
             .or_default()
             .touched;
         cursor.active = active;
-        cursor.check = None;
+        cursor.changed_only = false;
+        cursor.cancel_pending();
+        if !active {
+            cursor.check = Check::Unavailable;
+        }
         self.hit_regions.retain(|region| {
             #[cfg(target_os = "linux")]
             if matches!(region.hit, Hit::Control(Control::Changed(id, _)) if id == pane) {
@@ -392,12 +465,12 @@ impl Ui {
     }
 
     pub(super) fn open_touched(&mut self, browser: &Browser, pane: Id) {
-        if self.layout.files_scope_for(pane) != Some(&ScopeId::launch()) {
+        if self.layout.focused != pane || self.local_files_pane(pane).is_none() {
             return;
         }
         let cursor = &self.nav[&(pane, Navigator::Files)].touched;
         let Some(Row { path, touch, .. }) = self
-            .launch_activity()
+            .pane_activity(pane)
             .and_then(|a| cursor.rows(a).nth(cursor.position().selected))
         else {
             return;
@@ -426,7 +499,7 @@ impl Ui {
         };
         self.link(frame, area, label, Control::Touched(pane));
         #[cfg(target_os = "linux")]
-        if self.launch_activity().is_some() {
+        if self.pane_activity(pane).is_some() {
             let offset = area.width.min(label.len() as u16 + 2);
             self.link(
                 frame,
@@ -446,43 +519,62 @@ impl Ui {
         let muted = Style::default().fg(palette.muted);
         self.file_filters(frame, pane, chrome::take_rows(&mut area, 1));
         let cursor = &self.nav[&(pane, Navigator::Files)].touched;
-        let Some(activity) = self
-            .launch_activity()
-            .filter(|_| self.layout.files_scope_for(pane) == Some(&ScopeId::launch()))
-        else {
-            frame.render_widget(Paragraph::new("History unavailable").style(muted), area);
+        let Some(activity) = self.pane_activity(pane) else {
+            frame.render_widget(
+                Paragraph::new("History unavailable\nLocal prompts only\nNot restored on resume")
+                    .style(muted),
+                area,
+            );
             return;
         };
         let mut incomplete = activity.incomplete || activity.paths().any(|(_, t)| t.omitted);
-        if let Some(check) = &cursor.check {
-            let Some(inspected) = &check.inspected else {
-                let status = if check.pending.is_some() {
+        let show_totals = area.height >= 8;
+        let mut note = |text: &str| {
+            frame.render_widget(
+                Paragraph::new(text).style(muted),
+                chrome::take_rows(&mut area, 1),
+            );
+        };
+        if cursor.changed_only {
+            let Check::Ready(totals) = &cursor.check else {
+                note(if matches!(cursor.check, Check::Pending(_)) {
                     "Checking edits…"
                 } else {
                     "Unavailable · c retry"
-                };
-                frame.render_widget(Paragraph::new(status).style(muted), area);
+                });
                 return;
             };
-            incomplete |= inspected.incomplete;
+            incomplete |= totals.incomplete;
+            note(if incomplete {
+                "At check · partial"
+            } else {
+                "Edits at last check"
+            });
+            if show_totals && totals.changed + totals.other > 0 {
+                note(&format!(
+                    "{} changed · {} other",
+                    totals.changed, totals.other
+                ));
+            }
+            if show_totals && totals.unknown > 0 {
+                note(&format!("{} unverified", totals.unknown));
+            }
+            if show_totals && totals.baseline > 0 {
+                note(&format!("{} pre-edit · f", totals.baseline));
+            }
+        } else {
+            note(if incomplete {
+                "Partial · some omitted"
+            } else {
+                "Local prompts · no shell"
+            });
+            if matches!(&cursor.check, Check::Ready(review) if review.baseline > 0) {
+                note("↺ Pre-edit at check");
+            }
         }
-        let note = match (cursor.checking_edits(), incomplete) {
-            (true, true) => "At check · partial",
-            (true, false) => "Edits at last check",
-            (false, true) => "Partial · some omitted",
-            (false, false) => "Local prompts · no shell",
-        };
-        frame.render_widget(
-            Paragraph::new(note).style(muted),
-            chrome::take_rows(&mut area, 1),
-        );
         let position = cursor.position();
         if !position.filter.is_empty() {
-            frame.render_widget(
-                Paragraph::new(format!("filter: {}", aw_editor::display(&position.filter)))
-                    .style(muted),
-                chrome::take_rows(&mut area, 1),
-            );
+            note(&format!("filter: {}", aw_editor::display(&position.filter)));
         }
         let rows: Vec<_> = cursor.rows(activity).collect();
         if rows.is_empty() {
@@ -512,11 +604,20 @@ impl Ui {
                 Some(Change::Unverified) => "Edited ?",
                 None => row.touch.operation,
             };
-            let title = truncate_cells(&format!("{kind}  {path}"), area.width.into());
+            let compared = cursor.check.at(row.ordinal);
+            let marker = if compared.is_some_and(|c| c.change.is_none()) {
+                "↺ "
+            } else {
+                ""
+            };
+            let title = truncate_cells(&format!("{marker}{kind}  {path}"), area.width.into());
             let mut lines = vec![Line::raw(title)];
             if height == 2 {
                 let meta = match row.change {
                     Some(Change::Other) => "Mixed or different".into(),
+                    Some(Change::Unverified) if compared.is_some_and(|c| c.version.is_some()) => {
+                        "Before unknown".into()
+                    }
                     Some(Change::Unverified) => "Diff unavailable".into(),
                     _ => format!(
                         "  {} · {}",
@@ -588,12 +689,21 @@ fn changed_uses_the_edit_not_the_latest_touch_and_retires_old_checks() {
             .paths
             .insert(path.into(), current.map(|v| [v; 32]));
     }
+    let review = Review::new(&activity, &inspected);
+    assert!(review.incomplete);
+    assert_eq!(
+        (
+            review.changed,
+            review.other,
+            review.unknown,
+            review.baseline
+        ),
+        (1, 1, 2, 1)
+    );
     let mut cursor = Cursor {
         active: true,
-        check: Some(Check {
-            pending: None,
-            inspected: Some(inspected),
-        }),
+        changed_only: true,
+        check: Check::Ready(review),
         ..Default::default()
     };
     let rows: Vec<_> = cursor
@@ -612,17 +722,33 @@ fn changed_uses_the_edit_not_the_latest_touch_and_retires_old_checks() {
             ("unreadable", Change::Unverified),
         ]
     );
+    cursor.changed_only = false;
+    assert_eq!(cursor.rows(&activity).count(), 5);
+    assert_eq!(
+        cursor.preview_note(&activity, "restored", Some([1; 32])),
+        Some("Preview matches check · before first edit")
+    );
+    assert_eq!(
+        cursor.preview_note(&activity, "other", Some([4; 32])),
+        Some("Preview differs from check")
+    );
+    assert_eq!(
+        cursor.preview_note(&activity, "unreadable", Some([2; 32])),
+        Some("No version at check")
+    );
     cursor.changed_path = Some(1); // other
     let mut next = activity.clone();
     next.record(3, "first".into(), None, FileFact::Read("another".into()));
     cursor.reconcile(Some(&activity), Some(&next));
     assert_eq!(cursor.changed_path, Some(2));
+    assert!(cursor.preview_note(&next, "other", Some([3; 32])).is_none());
+    cursor.changed_only = true;
     cursor.changed.filter = "other".into();
     cursor.reconcile(Some(&next), None);
     assert!(cursor.changed.filter.is_empty());
     assert_eq!(cursor.changed_path, None);
     assert!(cursor.rows(&activity).next().is_none());
-    cursor.check = None;
+    cursor.changed_only = false;
     assert_eq!(cursor.rows(&activity).count(), 5);
 }
 
@@ -664,14 +790,10 @@ fn touched_tracks_the_latest_observation_and_preserves_both_cursors() {
     assert_eq!(state.touched.rows(&next).count(), 1);
     let request = Arc::new(());
     let retired = Arc::downgrade(&request);
-    state.touched.check = Some(Check {
-        pending: Some(request),
-        inspected: None,
-    });
+    state.touched.check = Check::Pending(request);
     state.park_files();
     assert!(retired.upgrade().is_none());
-    assert!(state.touched.check.as_ref().unwrap().pending.is_none());
-    state.touched.check = None;
+    assert!(matches!(state.touched.check, Check::Unavailable));
     assert_eq!(state.query(), "NOT");
     state.touched.active = false;
     assert_eq!(state.query(), "work");

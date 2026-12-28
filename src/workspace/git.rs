@@ -139,6 +139,12 @@ const CHANGE_GROUPS: [ChangeGroup; 4] = [
     ChangeGroup::Untracked,
 ];
 
+#[derive(Default)]
+pub(super) struct ChangeLinks<'a> {
+    pub other: Option<&'a Change>,
+    pub head: Option<(&'a str, &'a aw_git::RepoPath)>,
+}
+
 struct ChangeRow {
     path: String,
     status: String,
@@ -261,29 +267,76 @@ impl Nav {
             });
         }
     }
+
+    fn selected_item(&self) -> Option<Item> {
+        self.rows()
+            .into_iter()
+            .nth(self.selected)
+            .map(|row| row.item)
+    }
+
+    fn selected_change(&self) -> Result<Change, String> {
+        if self.pending.is_some() {
+            return Err("Git request still pending".into());
+        }
+        match self.selected_item() {
+            Some(Item::Change(change)) => Ok(change),
+            _ => Err("Select a local Git change".into()),
+        }
+    }
+
+    // Both halves of a porcelain record share the destination, not the diff base.
+    pub(super) fn change_links<'a>(&'a self, change: &'a Change) -> ChangeLinks<'a> {
+        let Some(status) = &self.status else {
+            return ChangeLinks::default();
+        };
+        let group = match change.group {
+            ChangeGroup::Staged => ChangeGroup::Unstaged,
+            ChangeGroup::Unstaged => ChangeGroup::Staged,
+            _ => return ChangeLinks::default(),
+        };
+        let other = status
+            .changes
+            .iter()
+            .find(|c| c.group == group && c.path == change.path);
+        // For AM there is no HEAD file. For RM use the staged rename's source.
+        let base = other
+            .filter(|c| c.group == ChangeGroup::Staged)
+            .unwrap_or(change);
+        let head = status
+            .head
+            .as_deref()
+            .filter(|_| !base.submodule && base.code != 'A')
+            .map(|id| (id, base.old_path.as_ref().unwrap_or(&base.path)));
+        ChangeLinks { other, head }
+    }
+
     fn reveal(&mut self, item: Item) -> Result<(), String> {
-        let missing = "Original item no longer in this Git inventory";
-        let parents = match &item {
-            Item::Change(change) => {
-                if !self
-                    .status
-                    .as_ref()
-                    .is_some_and(|s| s.changes.contains(change))
-                {
-                    return Err(missing.into());
-                }
-                Some((change.group, change.path.label()))
-            }
-            Item::Branch(branch) if self.branches.contains(branch) => None,
+        let present = match &item {
+            Item::Change(c) => self.status.as_ref().is_some_and(|s| s.changes.contains(c)),
+            Item::Branch(b) => self.branches.contains(b),
+            #[cfg(all(feature = "net", feature = "surfaces"))]
+            Item::Remote(_) => true, // Already resolved against this exact inventory.
+            _ => false,
+        };
+        if !present {
+            return Err("Original item no longer in this Git inventory".into());
+        }
+        self.discard_peek();
+        self.filter.clear();
+        self.select_row(&item)
+    }
+
+    fn select_row(&mut self, item: &Item) -> Result<(), String> {
+        let parents = match item {
+            Item::Change(change) => Some((change.group, change.path.label())),
             #[cfg(all(feature = "net", feature = "surfaces"))]
             Item::Remote(selection) => CHANGE_GROUPS
                 .into_iter()
                 .find(|group| Some(group.label()) == selection.item.group.as_deref())
                 .map(|group| (group, aw_workspace::editor::display(&selection.item.label))),
-            _ => return Err(missing.into()),
+            _ => None,
         };
-        self.discard_peek();
-        self.filter.clear();
         if let Some((group, path)) = parents {
             self.collapsed.remove(&format!("group:{group:?}"));
             if self.display == Display::Tree {
@@ -295,20 +348,24 @@ impl Nav {
         self.selected = self
             .rows()
             .iter()
-            .position(|row| row.item == item)
-            .ok_or(missing)?;
+            .position(|row| &row.item == item)
+            .ok_or("Original item no longer in this Git inventory")?;
         Ok(())
     }
 
     pub fn set_display(&mut self, display: Display) {
-        let selected = self.rows().get(self.selected).map(|r| r.item.clone());
+        if self.display == display || self.peek.is_some() || self.peek_pending() {
+            return;
+        }
+        let selected = self.selected_item();
         self.display = display;
         if let Some(item) = selected {
-            if let Some(i) = self.rows().iter().position(|r| r.item == item) {
-                self.selected = i;
+            if self.select_row(&item).is_err() {
+                self.selected = 0;
             }
         }
     }
+
     fn select_mode(&mut self, mode: Mode) {
         if self.mode == mode {
             return;
@@ -351,7 +408,12 @@ impl Nav {
                             &mut out,
                             group,
                             status.changes.iter().filter(|c| {
-                                c.group == group && c.path.label().to_lowercase().contains(&query)
+                                c.group == group
+                                    && (query.is_empty()
+                                        || c.path.label().to_lowercase().contains(&query)
+                                        || c.old_path.as_ref().is_some_and(|old| {
+                                            old.label().to_lowercase().contains(&query)
+                                        }))
                             }),
                             |change| ChangeRow {
                                 path: change.path.label(),
@@ -833,14 +895,18 @@ fn execute(request: &Request) -> Result<Data, ReadError> {
             Repository::discover(git, &request.root)?
         }
     };
-    let data: aw_git::Result<Data> = match &request.job {
+    let data = match &request.job {
         Job::Peek(read) => match read.load(&repo) {
             // A binary blob or stale ref must not evict a still-authorized pin.
-            Err(_) if repo.validate_binding().is_err() => return Err(ReadError::StalePeek),
-            Err(aw_git::Error::Stale) => Err(aw_git::Error::Invalid(
-                "branch changed or unavailable; refresh Branches",
-            )),
-            result => result,
+            Err(_) if repo.validate_binding().is_err() => Err(ReadError::StalePeek),
+            Err(aw_git::Error::Stale) => {
+                let message = match read {
+                    peek::Read::HeadFile { .. } => "HEAD moved · Ctrl+R to refresh Changes",
+                    _ => "Branch changed or unavailable · refresh Branches",
+                };
+                Err(ReadError::Other(message.into()))
+            }
+            result => result.map_err(ReadError::from),
         },
         Job::Review(change) => Ok(Data::Review {
             review: repo.review(change)?,
@@ -854,8 +920,8 @@ fn execute(request: &Request) -> Result<Data, ReadError> {
             repo.select_worktree(&worktree.path)?,
         ))),
         #[cfg(all(feature = "net", feature = "surfaces"))]
-        Job::RemoteOpen(_) => Err(aw_git::Error::Invalid(
-            "remote Git requires a remote binding",
+        Job::RemoteOpen(_) => Err(ReadError::Other(
+            "remote Git requires a remote binding".into(),
         )),
         Job::Refresh { reveal } => {
             let (status, worktrees, branches) = match request.mode {
@@ -873,7 +939,7 @@ fn execute(request: &Request) -> Result<Data, ReadError> {
         }
     };
     check_launch()?;
-    Ok(data?)
+    data
 }
 // The renderer only borrows immutable display data. The Local variant alone
 // owns the raw patch suitable for an explicit index effect; Access owns the repository.
@@ -1482,16 +1548,42 @@ impl Views {
         )
     }
 
+    pub fn open_other_diff(&mut self, pane: Id) -> Result<(), String> {
+        let nav = self
+            .panes
+            .get_mut(&pane)
+            .ok_or("Git navigator unavailable")?;
+        let change = nav.selected_change()?;
+        let other = nav
+            .change_links(&change)
+            .other
+            .ok_or("No other staged or unstaged diff for this path")?;
+        let item = Item::Change(other.clone());
+        nav.select_row(&item)?;
+        self.open_item(pane, item)
+    }
+
     pub fn open(&mut self, pane: Id) -> std::result::Result<(), String> {
         let nav = self.panes.entry(pane).or_default();
         if nav.pending.is_some() {
             return Err("Git request still pending".into());
         }
-        match nav.rows().get(nav.selected).map(|row| row.item.clone()) {
-            Some(Item::Change(change)) => self.request(pane, Job::Review(change)),
-            Some(Item::Worktree(worktree)) => self.request(pane, Job::Select(worktree)),
-            Some(Item::Branch(branch)) => self.request(pane, Job::Compare(branch)),
-            Some(Item::Snapshot(index)) => {
+        let Some(item) = nav.selected_item() else {
+            return Ok(());
+        };
+        self.open_item(pane, item)
+    }
+
+    fn open_item(&mut self, pane: Id, item: Item) -> Result<(), String> {
+        let nav = self
+            .panes
+            .get_mut(&pane)
+            .ok_or("Git navigator unavailable")?;
+        match item {
+            Item::Change(change) => self.request(pane, Job::Review(change)),
+            Item::Worktree(worktree) => self.request(pane, Job::Select(worktree)),
+            Item::Branch(branch) => self.request(pane, Job::Compare(branch)),
+            Item::Snapshot(index) => {
                 let read = nav
                     .live_peek()
                     .ok_or("Git snapshot unavailable")?
@@ -1499,14 +1591,13 @@ impl Views {
                 self.request(pane, Job::Peek(read))
             }
             #[cfg(all(feature = "net", feature = "surfaces"))]
-            Some(Item::Remote(selection)) => self.request(pane, Job::RemoteOpen(selection)),
-            Some(Item::Folder(key)) | Some(Item::Heading(key)) => {
+            Item::Remote(selection) => self.request(pane, Job::RemoteOpen(selection)),
+            Item::Folder(key) | Item::Heading(key) => {
                 if !nav.collapsed.remove(&key) {
                     nav.collapsed.insert(key);
                 }
                 Ok(())
             }
-            _ => Ok(()),
         }
     }
     pub async fn next(&mut self) -> Option<Reply> {
@@ -1659,7 +1750,7 @@ impl Views {
                 let nav = self.panes.get_mut(&origin.pane)?;
                 // A later filter or cursor move wins over a pending Reveal.
                 let reveal = reveal.filter(|_| nav.filter.is_empty() && nav.selected == 0);
-                let selected = nav.rows().get(nav.selected).map(|row| row.item.clone());
+                let selected = nav.selected_item();
                 if status.is_some() {
                     nav.select_mode(Mode::Changes);
                     nav.status = status;

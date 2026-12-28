@@ -38,7 +38,7 @@ impl Ui {
         } else {
             text
         };
-        let reader = self.file_scopes.access(&ScopeId::launch());
+        let reader = self.snapshot.observation_reader(&self.file_scopes);
         match worker.send(Command::Prompt(text, reader)) {
             Ok(()) => {
                 self.draft.clear();

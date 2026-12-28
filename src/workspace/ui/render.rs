@@ -586,54 +586,29 @@ impl Ui {
         }
     }
 
-    pub(super) fn agent_family(
-        &self,
-    ) -> Option<(Option<String>, Vec<&crate::workspace::owner::SavedSubagent>)> {
-        let current = self.snapshot.session.as_deref()?;
-        let parent = self
-            .snapshot
-            .subagents
-            .iter()
-            .find(|item| item.child_session == current)
-            .map(|item| item.parent_session.clone());
-        let children = self
-            .snapshot
-            .subagents
-            .iter()
-            .filter(|item| item.parent_session == current)
-            .collect::<Vec<_>>();
-        (parent.is_some() || !children.is_empty()).then_some((parent, children))
-    }
-
-    pub(super) fn session_title(&self, session: &str) -> String {
-        self.snapshot
-            .sessions
-            .iter()
-            .find(|item| item.id == session)
-            .map(|item| item.title.clone())
-            .unwrap_or_else(|| session.to_owned())
-    }
-
-    // Session relatives, not evidence that the selected branch owns a run.
     fn family_main(&self, session: &str) -> Option<&str> {
         self.snapshot.store_id.as_ref()?;
-        let saved = self
-            .snapshot
-            .sessions
-            .iter()
-            .find(|s| s.id == session && SessionScope::User.includes(s))?;
-        let mut main = saved.branches.iter().filter(|b| b.name == "main");
-        let branch = main.next()?;
-        main.next().is_none().then_some(branch.id.as_str())
+        let saved = self.snapshot.sessions.iter().find(|s| s.id == session)?;
+        Some(&session_nav::main_branch(saved)?.id)
     }
 
     fn draw_agent_sidecar(&mut self, frame: &mut Frame<'_>, tab: Id, mut area: Rect) -> u16 {
         if area.width < 14 || area.height < 2 {
             return 0;
         }
-        let Some((parent, children)) = self.agent_family() else {
+        let Some(anchor) = self.family_anchor(tab) else {
             return 0;
         };
+        let session_nav::Family { parent, children } = session_nav::family(
+            &self.snapshot.sessions,
+            &self.snapshot.subagents,
+            anchor,
+            false,
+        );
+        if parent.is_none() && children.is_empty() {
+            return 0;
+        }
+        let writer = self.layout.tabs[&tab].target == Target::Conversation;
         let palette = crate::tui::theme::palette_for(&self.ui_config);
         let mut rows = Vec::<(Option<String>, Line<'static>)>::new();
         const INSPECT: &str = "Inspect Main";
@@ -648,24 +623,23 @@ impl Ui {
             true
         };
         let inspect = reserve(INSPECT);
-        let resume = inspect && reserve(RESUME);
+        let resume = writer && inspect && reserve(RESUME);
 
         if let Some(parent) = parent {
-            let title = self.session_title(&parent);
             rows.push((
-                Some(parent),
+                Some(parent.id.clone()),
                 Line::from(vec![
                     Span::styled("↑ ", Style::default().fg(palette.muted)),
                     Span::styled(
-                        truncate_cells(&title, content - 2),
+                        truncate_cells(&aw_editor::display(&parent.title), content - 2),
                         Style::default().fg(palette.foreground),
                     ),
                 ]),
             ));
         }
 
-        for child in children.into_iter().take(6) {
-            let title = self.session_title(&child.child_session);
+        for (session, child) in children.into_iter().take(6) {
+            let title = aw_editor::display(&session.title);
             let (icon, color) = match child.state.as_str() {
                 "running" => ("●", palette.accent),
                 "completed" => ("✓", palette.success),
@@ -673,31 +647,29 @@ impl Ui {
                 "cancelled" => ("×", palette.muted),
                 _ => ("○", palette.muted),
             };
-            let mode =
-                (child.tool_mode != "off").then(|| format!("{} · isolated", child.tool_mode));
+            let mut mode = format!("recorded {}", child.state);
+            if child.tool_mode != "off" {
+                mode.push_str(&format!(" · {} · isolated", child.tool_mode));
+            }
             let mut line = Line::from(vec![
                 Span::styled(format!("  {icon} "), Style::default().fg(color)),
                 Span::styled(truncate_cells(&title, content - 4), palette.text_style()),
             ]);
-            let mut detail = None;
-            if let Some(mode) = mode {
-                let quiet = Style::default().fg(palette.muted);
-                if line.width() + 3 + mode.width() <= content {
-                    line.spans.push(Span::styled(format!(" · {mode}"), quiet));
-                } else {
-                    detail = Some(Line::styled(format!("    {mode}"), quiet));
-                }
+            let quiet = Style::default().fg(palette.muted);
+            let fits = line.width() + 3 + mode.width() <= content;
+            if fits {
+                line.spans.push(Span::styled(format!(" · {mode}"), quiet));
             }
-            rows.push((Some(child.child_session.clone()), line));
-            if let Some(detail) = detail {
-                rows.push((None, detail));
+            rows.push((Some(session.id.clone()), line));
+            if !fits {
+                rows.push((None, Line::styled(format!("    {mode}"), quiet)));
             }
         }
 
         let height = area.height;
         let mut title = "Subagents".to_owned();
         let mut detail = None;
-        if let Some(budget) = &self.snapshot.delegation_budget {
+        if let Some(budget) = self.snapshot.delegation_budget.as_ref().filter(|_| writer) {
             title.push_str(&format!(
                 " {} {}/{}",
                 budget.state, budget.children_created, budget.max_children_created
@@ -1026,6 +998,7 @@ impl Ui {
         let activity_return = self.activity_return();
         let show_notice = self.search.is_some()
             || activity_return.is_some()
+            || self.snapshot.busy
             || !self.notice.is_empty()
             || self.snapshot.needs_inspection
             || (!self.snapshot.status.is_empty()
@@ -1249,18 +1222,8 @@ impl Ui {
                     "Inspection required before more model work · F1 for actions".into()
                 } else if let Some((_, turn)) = activity_return {
                     format!("Turn {turn} · Esc Back to Activity · i Message")
-                } else if let Some(tool) = self
-                    .snapshot
-                    .live_tools
-                    .iter()
-                    .rev()
-                    .find(|r| r.status == aw_agent_core::ToolStatus::Running)
-                {
-                    format!(
-                        "{} · {}",
-                        aw::presentation::tool_label(tool),
-                        tool.execution_site
-                    )
+                } else if self.snapshot.busy {
+                    self.foreground_status()
                 } else {
                     self.snapshot.status.clone()
                 };
@@ -1272,7 +1235,7 @@ impl Ui {
                         palette.accent
                     };
                     row.push_span(Span::styled("  Now ›  ", Style::default().fg(color)));
-                    self.hit(notice, Hit::Control(Control::Activity));
+                    self.hit(notice, Hit::Control(Control::Now));
                 }
                 row.push_span(Span::styled(
                     aw_workspace::editor::display(&hint),
@@ -1349,7 +1312,12 @@ impl Ui {
                     &nav.notice
                 } else if nav.repo.is_some() {
                     match items.get(selected).map(|row| &row.item) {
-                        Some(git::Item::Change(_)) => "Enter  View diff",
+                        Some(git::Item::Change(change)) => match change.group {
+                            aw_git::ChangeGroup::Staged => "Enter  Staged diff",
+                            aw_git::ChangeGroup::Unstaged => "Enter  Unstaged diff",
+                            aw_git::ChangeGroup::Untracked => "Enter  Untracked diff",
+                            aw_git::ChangeGroup::Conflicts => "Enter  Conflict diff",
+                        },
                         Some(git::Item::Worktree(_)) => "Enter  Open worktree",
                         Some(git::Item::Branch(_)) => "Enter  Compare",
                         Some(git::Item::Snapshot(_)) => "Enter  Open",
@@ -1450,6 +1418,8 @@ impl Ui {
                     "H HEAD",
                     Control::GitBrowse(id, git_views::Browse::Head),
                 );
+            } else if !peeking && mode == git::Mode::Changes {
+                self.draw_change_links(frame, id, &mut rows, items.get(selected));
             }
             if rows.height > 0 {
                 frame.render_widget(
@@ -1582,8 +1552,9 @@ impl Ui {
                 return self.draw_touched(frame, id, rows);
             }
             if cfg!(target_os = "linux")
-                && self.layout.files_scope_for(id) == Some(&ScopeId::launch())
-                && (self.launch_activity().is_some() || !self.snapshot.turns.is_empty())
+                && (self.pane_activity(id).is_some()
+                    || self.layout.files_scope_for(id) == Some(&ScopeId::launch())
+                        && !self.snapshot.turns.is_empty())
                 && rows.height >= 3
             {
                 self.file_filters(frame, id, chrome::take_rows(&mut rows, 1));
@@ -1747,35 +1718,6 @@ impl Ui {
                 .min(items.len().saturating_sub(capacity));
             let active_session = self.snapshot.session.clone();
             let active_branch = self.snapshot.branch_id.clone();
-            let session_meta = self
-                .snapshot
-                .sessions
-                .iter()
-                .map(|session| {
-                    (
-                        session.id.clone(),
-                        (
-                            session.updated_at,
-                            session.turn_count,
-                            session.title.clone(),
-                        ),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>();
-            let completed = self
-                .snapshot
-                .subagents
-                .iter()
-                .filter(|relation| relation.state == "completed")
-                .map(|relation| relation.child_session.clone())
-                .collect::<BTreeSet<_>>();
-            let in_progress = self
-                .snapshot
-                .subagents
-                .iter()
-                .filter(|relation| matches!(relation.state.as_str(), "admitted" | "running"))
-                .map(|relation| relation.child_session.clone())
-                .collect::<BTreeSet<_>>();
 
             for (offset, row) in items.iter().skip(visible_start).take(capacity).enumerate() {
                 let y = rows.y.saturating_add((offset as u16).saturating_mul(2));
@@ -1807,11 +1749,20 @@ impl Ui {
                 } else {
                     "  "
                 };
-                let notification = session_id.is_some_and(|session| completed.contains(session));
-                let running = session_id.is_some_and(|session| {
-                    in_progress.contains(session)
-                        || (active_session.as_deref() == Some(session) && self.snapshot.busy)
+                let saved =
+                    session_id.and_then(|id| self.snapshot.sessions.iter().find(|s| s.id == id));
+                let recorded = saved.and_then(|session| {
+                    let root = session_nav::family_branch(session)?;
+                    if navigator_branch(&row.item)? != root.id {
+                        return None;
+                    }
+                    self.snapshot
+                        .subagents
+                        .iter()
+                        .find(|e| e.child_session == session.id)
                 });
+                let notification = recorded.is_some_and(|e| e.state == "completed");
+                let running = active && self.snapshot.busy;
                 let marker_width = if running {
                     3
                 } else if notification {
@@ -1885,16 +1836,20 @@ impl Ui {
                 }
                 let first = Line::from(first_spans);
 
-                let detail = match session_id.and_then(|session| session_meta.get(session)) {
-                    Some((updated_at, turn_count, _)) => {
+                let detail = match saved {
+                    Some(session) => {
                         let branch = navigator_branch(&row.item).unwrap_or("main");
-                        format!(
+                        let mut detail = format!(
                             "  {} · {} turn{} · {}",
-                            relative_age(*updated_at),
-                            turn_count,
-                            if *turn_count == 1 { "" } else { "s" },
+                            relative_age(session.updated_at),
+                            session.turn_count,
+                            if session.turn_count == 1 { "" } else { "s" },
                             branch
-                        )
+                        );
+                        if let Some(edge) = recorded {
+                            detail.push_str(&format!(" · recorded {}", edge.state));
+                        }
+                        detail
                     }
                     None => "  unsaved Agent".into(),
                 };
@@ -2121,7 +2076,12 @@ impl Ui {
                 },
             );
         }
-        if matches!(tab.target, Target::Conversation) {
+        if !self.snapshot.subagents.is_empty()
+            && matches!(
+                tab.target,
+                Target::Conversation | Target::AgentView { remote: None, .. }
+            )
+        {
             let rail = Rect {
                 height: text_area.height / 3,
                 ..text_area
@@ -2132,6 +2092,19 @@ impl Ui {
         let hunk_row = match tab.target {
             Target::Activity => {
                 self.activity_bar(frame, tab.id, &mut text_area);
+                None
+            }
+            Target::File { .. } if text_area.height >= 3 => {
+                if let Some(note) = self.file_check_note(id, tab.id) {
+                    let mut line = Line::raw(note);
+                    if focused {
+                        line.push_span(Span::raw(" · Ctrl+R refresh"));
+                    }
+                    frame.render_widget(
+                        Paragraph::new(line).style(Style::default().fg(palette.muted)),
+                        chrome::take_rows(&mut text_area, 1),
+                    );
+                }
                 None
             }
             Target::Diff { .. } => self.hunk_bar(frame, tab.id, &mut text_area),
@@ -2367,7 +2340,7 @@ impl Ui {
         if self.palette.is_none() {
             return;
         }
-        let choices = self.palette_choices();
+        let (choices, mut keys) = self.palette_rows();
         let state = self.palette.as_ref().expect("open palette");
         let rows = choices
             .iter()
@@ -2390,7 +2363,16 @@ impl Ui {
             self.hit(area, Hit::PaletteCategory(category));
         }
         for (area, index) in geometry.rows {
-            self.hit(area, Hit::PaletteRow(index));
+            // Reuse the full reconciliation key, not the clipped display row.
+            self.hit(
+                area,
+                Hit::PaletteRow {
+                    index,
+                    key: std::mem::take(&mut keys[index]),
+                    layout: self.layout_generation,
+                    files: self.file_epoch,
+                },
+            );
         }
     }
 }

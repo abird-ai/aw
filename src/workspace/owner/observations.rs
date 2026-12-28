@@ -92,9 +92,6 @@ pub(super) struct Capture {
 
 impl Capture {
     pub(super) fn new(host: &Host, view: &Projection, access: Access) -> Option<Self> {
-        if access.scope_id() != &aw_workspace::ScopeId::launch() {
-            return None;
-        }
         let (root, files) = access.local_files()?;
         if host.tools.execution_site != "local" || host.tools.root.canonicalize().ok()? != root {
             return None;
@@ -166,10 +163,13 @@ impl Capture {
     }
 
     pub(super) fn finish(self) -> Option<Arc<History>> {
-        let (_, files) = self.access.local_files()?;
+        let (root, files) = self.access.local_files()?;
         let mut activity = std::mem::take(&mut *self.activity.lock().ok()?);
         // Check visibility on the owner thread, never in the paint loop.
-        activity.retain_public(|path| files.public_path(path));
+        activity.retain_public(|path| self.access.is_valid() && files.public_path(path));
+        if !self.access.is_valid() || root_id(root)? != self.selection.root_id {
+            return None;
+        }
         Some(Arc::new(History {
             binding: self.access.identity(),
             selection: self.selection,
