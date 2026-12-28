@@ -252,11 +252,7 @@ impl Cli {
             && !self.list_profiles
             && self.mcp.execution_site.is_none()
             && self.resources.trust_project.is_none()
-            && self.resources.revoke_project.is_none()
-            && self.resources.project.is_none()
-            && self.resources.template.is_none()
-            && self.resources.theme.is_none()
-            && self.resources.vars.is_empty();
+            && self.resources.revoke_project.is_none();
         #[cfg(feature = "jsonl")]
         let local_agent = local_agent
             && self.session.is_none()
@@ -1004,7 +1000,14 @@ fn run() -> Result<u8> {
         Err(error) => return run.selection_error(error),
     };
     let mut initial = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
-    let turn_options = match args.turn_options.preflight(&run, turn_options, &profile, &mut initial) {
+    let turn_options = match args.turn_options.preflight(
+        &run,
+        turn_options,
+        &profile,
+        &mut initial,
+        &mut args.resources,
+        project.as_ref(),
+    ) {
         Ok(options) => options,
         Err(error) => return run.selection_error(error),
     };

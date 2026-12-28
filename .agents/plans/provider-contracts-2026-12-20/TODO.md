@@ -155,7 +155,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   passed 148 CLI tests and loopback ordered media, tool follow-up, snapshot,
   strict answer, refusal and open-stdin checks. Full passed
   `examples/sdk-client/test_responses_input.py`, including five strict codecs.
-  Memory-only; no new durable or live-provider claim.
+  Both loopbacks checked an approved template with an image and rejected
+  incompatible MCP resource tools or multiple Ollama captions before peer
+  startup. Memory-only; no new durable or live-provider claim.
 
 Offline root development shell; each Cargo command used `-j 2 --offline --locked`:
 

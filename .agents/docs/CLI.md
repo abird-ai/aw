@@ -513,7 +513,12 @@ Full enables ordered media and strict output by default. Lightweight builds can 
       --output-print --agent-input-media recording.webm \
       --agent-input-text "What was on screen when the alarm sounded?"
 
-The ordinary positional prompt, when supplied, is the first text part. Ordered inputs can stand alone. With ordered inputs, use a lone positional `-` to read leading UTF-8 text from stdin. The earlier `--agent-input-image FILE` continues to accept one static PNG with an ordinary prompt. By itself, `--output-schema FILE` requests a strict final answer from the Responses adapter.
+The positional prompt is the first text part. With an approved
+`--resources-template`, the rendered prompt takes its place. The remaining
+parts stay in order. They can also stand alone. Use a lone positional `-`
+to read leading UTF-8 text from stdin. The earlier `--agent-input-image FILE`
+continues to accept one static PNG with an ordinary prompt. By itself,
+`--output-schema FILE` requests a strict final answer from the Responses adapter.
 
 | AW provider adapter | Image input | Audio input | Video input |
 |---|---|---|---|

@@ -76,6 +76,7 @@ impl PromptRun {
         (!mcp.is_empty() || !extensions.is_empty())
             && (mode != aw::ToolMode::Off
                 || !mcp.allow.is_empty()
+                || !mcp.resource_allow.is_empty()
                 || !extensions.extension_tool_allow.is_empty())
     }
 
@@ -188,9 +189,15 @@ fn prompt_input(
 fn one_shot_input(
     initial: Option<String>,
     options: &mut aw_agent_core::TurnOptions,
+    resources: &mut resource_cli_args::ResourcesArgs,
+    project: Option<&aw::project_resources::Catalog>,
 ) -> Result<String> {
     let prompt = prompt_input(initial, options)?
         .ok_or_else(|| Error::Config("--output-print requires prompt input".into()))?;
+    // Render the approved caption before folding it into ordered parts.
+    // Submission still rechecks the project, but must not expand it twice.
+    let prompt = resources.render_prompt(project, prompt)?;
+    resources.template = None;
     #[cfg(feature = "prompt-media")]
     if !options.parts.is_empty() {
         use aw_agent_core::{PromptPart, TurnOptions};

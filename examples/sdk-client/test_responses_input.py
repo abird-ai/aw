@@ -618,7 +618,27 @@ def exercise(aw, root, server):
     result = settled(run(image, "ollama", with_schema=False, tools=False), 0)
     assert result["answer"] == "Received."
 
+    # Only one caption may precede the images. Expand an approved template
+    # once, before checking that order or starting an external peer.
+    prompts = root / ".agents" / "prompts"
+    prompts.mkdir(parents=True)
+    (prompts / "describe.md").write_text("Describe {{input}}.")
+    subprocess.run([aw, "--resources-trust-project", root], cwd=root, env=env,
+                   stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20)
+    server.caption = "Describe this."
+    template = ["--resources-project", root, "--resources-template", "describe", "--agent-input-media", image]
+    settled(run(profile="ollama", with_schema=False, tools=False, parts=template, prompt="this"), 0)
+
     before = server.calls
+    peer = ["--mcp-http", f"box=http://127.0.0.1:{server.server_port}/mcp"]
+    resource = ["--mcp-resource-allow", "box:test://docs/report"]
+    strict = ["--model-request", json.dumps({"schema_protocol": "ollama"}), *resource]
+    for options, schema_requested in [(strict, True), (["--agent-input-text", "second", *pair], False)]:
+        proc = run(profile="ollama", with_schema=schema_requested, parts=[*peer, *options],
+                   prompt="first", tools=False)
+        assert proc.returncode == 2 and server.calls == before, proc
+        assert json.loads(proc.stdout)["data"]["code"] == "unavailable", proc
+
     denied = ["--model-policy", '{"models":{"fixture":{"limits":{"image_input":false}}}}', *pair]
     for parts in (ordered, audio, video, ["--agent-input-media", second_image], denied):
         proc = native("ollama", "ollama", *parts)

@@ -97,6 +97,8 @@ impl PromptOptionsArgs {
         mut options: TurnOptions,
         profile: &aw::config::Profile,
         initial: &mut Option<String>,
+        resources: &mut super::resource_cli_args::ResourcesArgs,
+        project: Option<&aw::project_resources::Catalog>,
     ) -> Result<TurnOptions> {
         if !run.local_one_shot() {
             return Ok(options);
@@ -113,7 +115,12 @@ impl PromptOptionsArgs {
             if run.output == aw::headless::Output::Jsonl || !options.is_empty() {
                 return Err(Error::Config("model missing".into()));
             }
-            *initial = Some(super::one_shot_input(initial.take(), &mut options)?);
+            *initial = Some(super::one_shot_input(
+                initial.take(),
+                &mut options,
+                resources,
+                project,
+            )?);
             return Ok(options);
         };
         let validate = |options: &TurnOptions| {
@@ -128,8 +135,21 @@ impl PromptOptionsArgs {
             }
             Ok(())
         };
+        // Reject known incompatibilities before waiting on stdin. A rendered
+        // caption can change the provider's permitted part order.
         validate(&options)?;
-        *initial = Some(super::one_shot_input(initial.take(), &mut options)?);
+        #[cfg(feature = "prompt-media")]
+        let parts = options.parts.len();
+        *initial = Some(super::one_shot_input(
+            initial.take(),
+            &mut options,
+            resources,
+            project,
+        )?);
+        #[cfg(feature = "prompt-media")]
+        if options.parts.len() != parts {
+            validate(&options)?;
+        }
         if !self.require_snapshot {
             return Ok(options);
         }

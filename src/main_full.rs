@@ -3364,7 +3364,14 @@ fn run_agent_with_shell_containment(
             Err(error) => return selection_error(error),
         };
     let mut initial = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
-    let turn_options = match args.turn_options.preflight(&run, turn_options, &profile, &mut initial) {
+    let turn_options = match args.turn_options.preflight(
+        &run,
+        turn_options,
+        &profile,
+        &mut initial,
+        &mut args.resources,
+        project.as_ref(),
+    ) {
         Ok(options) => options,
         Err(error) => return selection_error(error),
     };
