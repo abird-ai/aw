@@ -46,6 +46,21 @@ The broker creates no Agent/State/provider context. Migration is Linux trusted
 local. The [different-UID test](../plans/workspace-views/NATIVE-PTY-CUSTODY.md#different-uid-runtime-gate)
 qualifies FD-transfer refusal, not cross-user custody.
 
+## Inspect a quarantined restore (Linux, full CLI)
+
+Confirm `quarantine-inspect` appears in `aw --help` before supplying paths.
+Other builds can treat unknown commands as prompts.
+
+```sh
+aw quarantine-inspect --state-archive ARCHIVE_DIR --state-restored RESTORED_DIR
+```
+
+Keep the [complete composite and offline restore](STATE.md#inspect-a-quarantined-composite-linux)
+private and intact. The effective Unix principal must own every copied Session.
+JSON `risks` can overlap. `recorded_effect_requests` counts requests on this
+copy for this generation, not settlements. Inspect unknown effects at the source;
+attempts may have been charged. Neither exit 0 nor zero counts permit activation or replay.
+
 ---
 
 ## Run a foreground Graph on approved Git sources

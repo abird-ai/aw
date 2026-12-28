@@ -21,6 +21,8 @@ mod native_source_root;
 mod private_approval;
 mod prompt_options_args;
 use prompt_options_args::PromptOptionsArgs;
+#[cfg(target_os = "linux")]
+mod quarantine;
 mod resource_cli_args;
 mod resources_cli;
 #[cfg(feature = "routing")]
@@ -142,6 +144,9 @@ enum TopCommand {
         #[command(subcommand)]
         command: resources_cli::SkillCommand,
     },
+    /// Inspect a quarantined composite offline as the original owner. Never activate or replay.
+    #[cfg(target_os = "linux")]
+    QuarantineInspect(quarantine::Inspect),
     /// Offline capture of independently approved Git sources, or inspect an interrupted capture.
     #[cfg(feature = "workspace")]
     CheckpointCapture {
@@ -2465,6 +2470,8 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
             json,
         } => extension_cli::inspect(options, action, json),
         TopCommand::Skill { command } => resources_cli::skill(command),
+        #[cfg(target_os = "linux")]
+        TopCommand::QuarantineInspect(args) => args.run(),
         #[cfg(feature = "workspace")]
         TopCommand::CheckpointVerify {
             state_dir,
@@ -10340,6 +10347,25 @@ mod phase54_cli_tests {
     impl Drop for SelectionRoot {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quarantine_inspection_does_not_initialize_either_directory() {
+        let archive = SelectionRoot(crate::test_support::temp_dir("archive"));
+        let restored = SelectionRoot(crate::test_support::temp_dir("restored"));
+        let cli = cli_taxonomy::parse::<Cli>([
+            "aw".into(),
+            "quarantine-inspect".into(),
+            "--state-archive".into(),
+            archive.0.as_os_str().to_owned(),
+            "--state-restored".into(),
+            restored.0.as_os_str().to_owned(),
+        ]);
+        assert!(run_top_command(cli.command.unwrap()).is_err());
+        for path in [&archive.0, &restored.0] {
+            assert!(std::fs::read_dir(path).unwrap().next().is_none());
         }
     }
 

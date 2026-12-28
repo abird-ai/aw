@@ -28,6 +28,10 @@ Accepted/provenance checkpoint: `47ee8a03abecbb3aee84a49c0a590096d76ed1a7`.
 
 ## Uncommitted
 
+- [x] Expose the same Linux inspection via [`aw quarantine-inspect`](../../docs/CLI.md#inspect-a-quarantined-restore-linux-full-cli).
+  Return aggregate risks and review-request counts only. Missing paths
+  are refused without initializing an ordinary State directory.
+
 The [W9 design](AW-P6-10W9-FRESH-HUMAN-AND-CROSS-CLONE-AUTHORITY-PREREQUISITES-2026-10-15.md)
 details the still-blocked prerequisites. Its version references describe
 the original checkpoint. AW 0.16.0 supports internal composite v1 / SQLite
