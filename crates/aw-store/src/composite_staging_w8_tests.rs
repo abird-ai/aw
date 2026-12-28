@@ -821,7 +821,11 @@ fn aw_p6_10w8_two_offline_clones_cannot_turn_local_review_into_global_authority(
     );
     assert_eq!(first.store_id, second.store_id);
     let original_owner = PrincipalId::new("local").unwrap();
+    let other = PrincipalId::new("other").unwrap();
+    assert!(crate::inspect_quarantined_restore(&archive, &first_cold, &other).is_err());
     for (index, cold, plan) in [(1, &first_cold, &first), (2, &second_cold, &second)] {
+        let before = crate::inspect_quarantined_restore(&archive, cold, &original_owner).unwrap();
+        assert_eq!(before.recorded_effect_requests, 0);
         let review_id = format!("w8-clone-{index}-original-review");
         let review = record_original_owner_effect_review(
             &archive,
@@ -836,11 +840,12 @@ fn aw_p6_10w8_two_offline_clones_cannot_turn_local_review_into_global_authority(
             !review.original_effect_settled && !review.fresh_authority_granted && !review.runnable
         );
         assert!(SessionStore::open(cold).is_err());
-        let inspection =
-            crate::cold_quarantine_review::inspect_quarantined_cold_restore(&archive, cold)
-                .unwrap();
-        assert_eq!(inspection.queued_pending, 1);
-        assert!(!inspection.activation_authorized && inspection.outstanding_review);
+        let after = crate::inspect_quarantined_restore(&archive, cold, &original_owner).unwrap();
+        assert_eq!(after.recorded_effect_requests, 1);
+        assert_eq!(before.risks, after.risks);
+        assert_eq!(after.risks.queued_pending, 1);
+        assert!(!after.risks.activation_authorized && after.risks.outstanding_review);
+        assert!(!cold.join("owner.lock").exists());
     }
     // Local SQL receipts are independent in two cloned private Stores;
     // this is why a future runnable transition NEEDS a separate global

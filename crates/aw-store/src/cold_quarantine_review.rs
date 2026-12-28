@@ -1,9 +1,9 @@
-//! AW-P6-10T: INTERNAL owner-private, bounded, READ-ONLY pre-activation review
-//! of an original S quarantined v33 Store and the EXACT published source R V1.
+//! Owner-private, bounded, read-only review of a quarantined Store
+//! and its verified complete composite archive.
 //! No operator/MCP/Web/Agent callable activation; no stored consent, new
 //! authority, model/provider/Tool invocation, Queue claim or implicit replay.
 #![cfg(target_os = "linux")]
-#![allow(dead_code)] // private future operator inspection path, not a public API
+#![allow(dead_code)] // request writers are private; only owner inspection is public
 
 use crate::{actor_admission, actor_control, actor_queue, db, QueueState};
 use aw_agent_core::{Error, JournalEntry, Result, ToolRecord, ToolStatus};
@@ -53,28 +53,28 @@ pub(crate) fn original_tool_obligations(
 /// external tool command arguments, plaintext ToolOutput, queued Input bodies,
 /// billing identities, ciphertext or provider credentials to any caller.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct ColdQuarantineInspection {
-    pub(crate) generation: u64,
-    pub(crate) sessions: usize,
-    pub(crate) unfinished_runs: usize,
-    pub(crate) uncertain_provider_receipts: usize,
-    pub(crate) possibly_paid_attempts: usize,
-    pub(crate) unresolved_effect_hazards: usize,
-    pub(crate) hazardous_execution_leases: usize,
-    pub(crate) incomplete_tool_intents: usize,
-    pub(crate) mismatched_tool_receipts: usize,
-    pub(crate) queued_pending: usize,
-    pub(crate) queued_claimed: usize,
-    pub(crate) queued_accepted: usize,
-    pub(crate) actor_input_needs_inspection: usize,
-    pub(crate) actor_control_needs_inspection: usize,
-    pub(crate) open_recovery_hints: usize,
-    pub(crate) retry_schedules_requiring_owner: usize,
+#[non_exhaustive]
+pub struct ColdQuarantineInspection {
+    pub generation: u64,
+    pub sessions: usize,
+    pub unfinished_runs: usize,
+    pub uncertain_provider_receipts: usize,
+    pub possibly_paid_attempts: usize,
+    pub unresolved_effect_hazards: usize,
+    pub hazardous_execution_leases: usize,
+    pub incomplete_tool_intents: usize,
+    pub mismatched_tool_receipts: usize,
+    pub queued_pending: usize,
+    pub queued_claimed: usize,
+    pub queued_accepted: usize,
+    pub actor_input_needs_inspection: usize,
+    pub actor_control_needs_inspection: usize,
+    pub open_recovery_hints: usize,
+    pub retry_schedules_requiring_owner: usize,
     /// Data-only classification. This NEVER means permission to activate.
-    pub(crate) outstanding_review: bool,
-    /// Always false in AW-P6-10T. A later separate authenticated owner-origin
-    /// authorization protocol must handle the review and runnable transition.
-    pub(crate) activation_authorized: bool,
+    pub outstanding_review: bool,
+    /// Always false. Zero observed obligations do not authorize activation.
+    pub activation_authorized: bool,
 }
 
 fn counted(c: &Connection, sql: &str) -> Result<usize> {

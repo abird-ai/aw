@@ -4006,11 +4006,32 @@ mod tests {
         drop(owner);
         let destination = parent.join("aw-restored-t-missing-file-marker");
         restore_complete_cold_quarantined(&published, &destination, |_, _| Ok(())).unwrap();
+        let owner = SessionStore::open(&source).unwrap();
+        let original = owner.owner_incarnation().unwrap();
+        assert!(SessionStore::open(&published).is_err());
+        assert!(!published.join("owner.lock").exists());
+        for root in [&published, &destination] {
+            assert!(matches!(
+                owner.restore_backup(&root.join("sessions.sqlite3")),
+                Err(Error::Denied(_))
+            ));
+        }
         // Negative-first: the old S implementation only tested THIS marker.
         // Removing a local file must NOT grant permission to run the copied
         // Agent or register a fresh process from a restored paid/Tool history.
         let marker = destination.join(COLD_QUARANTINE_MARKER);
         fs::remove_file(&marker).unwrap();
+        assert!(matches!(
+            owner.restore_backup(&destination.join("sessions.sqlite3")),
+            Err(Error::Denied(crate::QUARANTINED))
+        ));
+        assert_eq!(owner.owner_incarnation().unwrap(), original);
+        assert!(crate::inspect_quarantined_restore(
+            &published,
+            &destination,
+            &PrincipalId::new("local").unwrap()
+        )
+        .is_err());
         assert!(
             SessionStore::open(&destination).is_err(),
             "removing only the OS marker cannot grant owner Process authority"

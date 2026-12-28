@@ -159,6 +159,10 @@ pub use checkpoint_owner::{
     CheckpointSourceSummary, EmptyBaselineScope, InspectedCheckpointCapture,
     InspectedCheckpointRestore, PreparedCheckpointCapture, PreparedCheckpointRestore,
 };
+#[cfg(target_os = "linux")]
+pub use cold_effect_reconciliation::review::{inspect_quarantined_restore, ColdRestoreReview};
+#[cfg(target_os = "linux")]
+pub use cold_quarantine_review::ColdQuarantineInspection;
 pub use context::{
     ApplyContext, ApplyMode, ContextApplied, ContextJournal, ContextNode, ContextPlan,
     MaterializedContextProjection, MaterializedContextRequest, PlanKind, PrepareContext, Selection,
@@ -1175,17 +1179,29 @@ fn ensure_supported_local_filesystem(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// AW-P6-10S: a cold-restored v1 composite is QUARANTINED before any
-/// original owner Process registration, SQLite migration, recovery or model/
-/// Tool/Queue admission. This is a private inert marker, not an executable
-/// user grant or a stable restore/activation API. Refuse symlinked markers too.
-fn reject_unapproved_cold_restore(directory: &Path) -> Result<()> {
-    const QUARANTINED: &str = "cold-restored State requires independent owner activation review; no automatic Actor, Queue, paid or Tool replay";
+const QUARANTINED: &str = "cold-restored State requires independent owner activation review; no automatic Actor, Queue, paid or Tool replay";
+
+fn reject_cold_directory(directory: &Path) -> Result<()> {
+    // A composite is not a live State or a standalone SQLite backup.
+    if let Some(name) = directory.file_name().and_then(|s| s.to_str()) {
+        if (name.starts_with("aw-composite-") && directory.join("manifest.json").try_exists()?)
+            || (name.starts_with(".aw-internal-") && name.ends_with(".partial"))
+        {
+            return Err(Error::Denied(
+                "composite archive requires offline inspection",
+            ));
+        }
+    }
     match fs::symlink_metadata(directory.join(".aw-cold-restore-pending")) {
         Ok(_) => return Err(Error::Denied(QUARANTINED)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::Io(error)),
     }
+    Ok(())
+}
+
+fn reject_unapproved_cold_restore(directory: &Path) -> Result<()> {
+    reject_cold_directory(directory)?;
     // AW-P6-10T: a removed FILE marker is not activation. Independently
     // refuse persistent original SQLite evidence BEFORE opening owner.lock,
     // registering a Process, migrating schema or running recovery. New empty
@@ -1208,22 +1224,25 @@ fn reject_unapproved_cold_restore(directory: &Path) -> Result<()> {
         &database,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ))?;
+    reject_quarantined_image(&connection)
+}
+
+// Check the actual connection, including the private staging image before
+// same-Store restore can mint a Process. Marker contents never grant consent.
+fn reject_quarantined_image(connection: &Connection) -> Result<()> {
     let has_meta: bool = db(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='store_meta')",
         [],
         |row| row.get(0),
     ))?;
-    if has_meta {
-        let marker: Option<String> = db(connection
-            .query_row(
-                "SELECT value FROM store_meta WHERE key='cold_restore_quarantine'",
-                [],
-                |row| row.get(0),
-            )
-            .optional())?;
-        if marker.is_some() {
-            return Err(Error::Denied(QUARANTINED));
-        }
+    if has_meta
+        && db(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_meta WHERE key='cold_restore_quarantine')",
+            [],
+            |row| row.get::<_, bool>(0),
+        ))?
+    {
+        return Err(Error::Denied(QUARANTINED));
     }
     Ok(())
 }
@@ -1381,6 +1400,7 @@ impl SessionStore {
         drop(database);
         validate_private_sqlite_sidecars(&directory)?;
         let mut conn = db(Connection::open(directory.join("sessions.sqlite3")))?;
+        reject_quarantined_image(&conn)?;
         initialize(&mut conn)?;
         event_cutover::validate_audiences(&conn)?;
         source_compatibility::revalidate(&mut conn, &source_drivers, true)?;
@@ -1446,6 +1466,7 @@ impl SessionStore {
             &database_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         ))?;
+        reject_quarantined_image(&conn)?;
         configure_connection(&conn)?;
         validate_current_schema(&conn)?;
         event_cutover::validate_audiences(&conn)?;
@@ -2859,6 +2880,12 @@ impl SessionStore {
                 "restore source must be a regular SQLite backup file",
             ));
         }
+        let source = source.canonicalize()?;
+        reject_cold_directory(
+            source
+                .parent()
+                .ok_or(Error::Denied("invalid restore source"))?,
+        )?;
         let source_conn = db(Connection::open_with_flags(
             source,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -2873,6 +2900,7 @@ impl SessionStore {
                 "restore source is not a current aw SQLite snapshot",
             ));
         }
+        reject_quarantined_image(&source_conn)?;
         let source_check: String =
             db(source_conn.query_row("PRAGMA quick_check", [], |r| r.get(0)))?;
         let source_fk: i64 = db(source_conn.query_row(
@@ -2917,6 +2945,10 @@ impl SessionStore {
         let staged = (|| -> Result<(Connection, coordination::ProcessIdentity)> {
             let mut staged = db(Connection::open_in_memory())?;
             copy_sqlite_backup(&source_conn, &mut staged, "restore staging")?;
+            reject_quarantined_image(&staged)?;
+            if store_scope::StoreId::load(&staged)?.as_str() != live_store_id {
+                return Err(Error::Conflict("restore staging Store identity changed"));
+            }
             event_cutover::validate_audiences(&staged)?;
             let next = coordination::prepare_restore_snapshot(
                 &mut staged,

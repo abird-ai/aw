@@ -107,7 +107,30 @@ An import creates a new ID, current owner and current explicit execution binding
 
 Export includes saved prompts, instructions, output, tools, actor labels and paths; those **can contain sensitive information**. Provider secret configuration/handles and private continuation state are excluded structurally, but normal text is not semantically scrubbed. Unsent drafts are not exported. An idle/recovered session is required; incomplete active runs cannot be exported as completed history.
 
-`backup` uses SQLite `VACUUM INTO` to a new private path, never a blind file copy or overwrite. Treat the entire backup as private state. Restore only offline into a new owned state directory, with no other aw owner, and keep the original backup. Opening validates application/schema and recovers unfinished work conservatively. No automatic command to overwrite a live database is supplied.
+`backup` uses SQLite `VACUUM INTO` to a new private path. Keep the original
+backup private. The CLI does not overwrite a live database. The SDK's
+`SessionStore::restore_backup` is for a current-schema snapshot of the
+**same Store** under its exclusive owner, not for moving authority to a clone.
+It stages and fences a new generation before publication.
+
+### Inspect a quarantined composite (Linux)
+
+- A complete operator archive and its offline restore are **not** standalone
+  SQLite backups. Keep them intact. Never open either as a live Store, remove
+  markers or extract a database to start another owner.
+- On a blocking worker, a trusted local host can call
+  `aw_store::inspect_quarantined_restore(archive, restored, &owner)`.
+  Authenticate the original principal first. Require 1–8192 copied Sessions,
+  all belonging to that owner. Both quarantine markers, the archive, private files
+  and a single SQLite evidence snapshot are checked. No live Store is opened.
+- `risks` reports original observations, including possibly charged attempts,
+  unfinished Tools, admissions and retry schedules. `recorded_effect_requests`
+  counts local review requests for that generation, not settled effects.
+  Counts can overlap. Neither zero counts nor a request on every copy proves
+  safety. Unknown outcomes still require inspection at the original source.
+- No activation, credential recovery, automatic Queue delivery or new grant.
+  See [restored-State authority](../plans/restored-state-authority/TODO.md)
+  for independent human, fencing and reconciliation requirements.
 
 ## 9. SDK surface and validation
 

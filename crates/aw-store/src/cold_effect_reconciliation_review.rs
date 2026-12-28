@@ -17,9 +17,75 @@ const REVIEW_KIND: &str = "store.cold_effect_original_owner_review_requested";
 const REVIEW_AUDIT_OUTCOME_UNKNOWN: &str =
     "cold original owner review audit outcome unknown after commit; inspect original immutable receipt; never automatically retry or execute";
 
-const MAX_REVIEW_PER_RESTORE: i64 = 1024;
+const MAX_REVIEW_PER_RESTORE: usize = 1024;
 const MAX_SOURCE_ROWS: usize = 8192;
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Owner-only observations from one offline snapshot. No replay or activation
+/// capability. Counts can overlap; requests never subtract from original risks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ColdRestoreReview {
+    pub risks: ColdQuarantineInspection,
+    /// Local audit rows for this Store and restored generation, not dispositions.
+    pub recorded_effect_requests: usize,
+}
+
+/// Inspect a private cold restore without opening a live Store or registering
+/// a Process. Both quarantine markers and the matching archive are mandatory.
+///
+/// Blocking, trusted local host only. The host authenticates `owner`; this
+/// checks original ownership of every Session, not live human presence.
+/// No account, Session, effect identifiers or original payloads are returned.
+pub fn inspect_quarantined_restore(
+    archive: &Path,
+    cold_state: &Path,
+    owner: &PrincipalId,
+) -> Result<ColdRestoreReview> {
+    super::with_verified_cold_snapshot(
+        archive,
+        cold_state,
+        |c, _, risks, store_id, generation| {
+            let recorded_effect_requests = owner_review_count(c, owner, store_id, generation)?;
+            Ok(ColdRestoreReview {
+                risks,
+                recorded_effect_requests,
+            })
+        },
+        || Ok(()),
+    )
+}
+
+fn owner_review_count(
+    c: &Connection,
+    owner: &PrincipalId,
+    store_id: &str,
+    generation: u64,
+) -> Result<usize> {
+    crate::cold_quarantine_review::require_original_cold_owner_of_all_sessions(c, owner)?;
+    // Old Process/WriterEpoch/claim authority is never transferred. Review is
+    // only permitted while the copied State is still wholly non-executable.
+    let active: i64 = crate::db(c.query_row(
+        "SELECT (SELECT count(*) FROM local_process_incarnations WHERE state='active')
+              + (SELECT count(*) FROM workspace_writer_state WHERE state='active')
+              + (SELECT count(*) FROM local_coordination_leases WHERE state='active')
+              + (SELECT count(*) FROM local_maintenance_lease WHERE state='active')",
+        [],
+        |r| r.get(0),
+    ))?;
+    if active != 0 {
+        return Err(Error::Denied(
+            "original cold review detected live copied execution authority",
+        ));
+    }
+    let prior: usize = crate::db(c.query_row(
+        "SELECT count(*) FROM local_coordination_events WHERE kind=?1 AND store_id=?2 AND store_generation=?3",
+        params![REVIEW_KIND, store_id, generation], |r| r.get(0)))?;
+    if prior > MAX_REVIEW_PER_RESTORE {
+        return Err(Error::Limit("original effect review audit budget exceeded"));
+    }
+    Ok(prior)
+}
 
 /// The original v33 primary key, not a natural-language task or model command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -563,26 +629,7 @@ fn record_original_owner_effect_review_impl<
             "original effect source changed before review audit transaction",
         ));
     }
-    crate::cold_quarantine_review::require_original_cold_owner_of_all_sessions(&tx, owner)?;
-    // Old Process/WriterEpoch/claim authority is never transferred. Review is
-    // only permitted while the copied State is still wholly non-executable.
-    let active: i64 = crate::db(tx.query_row(
-        "SELECT (SELECT count(*) FROM local_process_incarnations WHERE state='active')
-              + (SELECT count(*) FROM workspace_writer_state WHERE state='active')
-              + (SELECT count(*) FROM local_coordination_leases WHERE state='active')
-              + (SELECT count(*) FROM local_maintenance_lease WHERE state='active')",
-        [],
-        |r| r.get(0),
-    ))?;
-    if active != 0 {
-        return Err(Error::Denied(
-            "original cold review detected live copied execution authority",
-        ));
-    }
-    let prior: i64 = crate::db(tx.query_row(
-        "SELECT count(*) FROM local_coordination_events WHERE kind=?1 AND store_id=?2 AND store_generation=?3",
-        params![REVIEW_KIND, store_id, generation], |r| r.get(0)))?;
-    if prior >= MAX_REVIEW_PER_RESTORE {
+    if owner_review_count(&tx, owner, &store_id, generation)? >= MAX_REVIEW_PER_RESTORE {
         return Err(Error::Limit("original effect review audit budget exceeded"));
     }
     let subject_json = serde_json::to_string(&plan.subject)
