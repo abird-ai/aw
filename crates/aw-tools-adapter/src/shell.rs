@@ -104,7 +104,7 @@ enum ShellBackend {
 }
 
 pub(crate) enum ShellLaunch {
-    Local(PreparedPipeLaunch),
+    Local(Box<PreparedPipeLaunch>),
     Source(Arc<dyn SourceJobProcessExecutor>),
 }
 #[cfg(unix)]
@@ -297,6 +297,7 @@ impl NativeShell {
             ShellBackend::Sandbox(profile) => {
                 hash.update(b"aw-bwrap-bash-job-v1\0");
                 hash.update(profile.plan().runtime_binding());
+                hash.update(aw_process::Launch::observer_binding());
             }
             ShellBackend::Source { binding, .. } => {
                 hash.update(b"aw-source-process-job-v1\0");
@@ -479,14 +480,19 @@ impl NativeShell {
             }
             #[cfg(target_os = "linux")]
             ShellBackend::Sandbox(profile) => {
-                let mut command = profile.plan().command();
-                command.args(shell_args);
-                PreparedPipeLaunch::from_trusted_command(command, stdin_open, ())
+                let (prefix, env, argv) = profile.plan().command_parts();
+                let args = argv
+                    .iter()
+                    .map(|s| s.as_os_str())
+                    .chain(shell_args.iter().map(std::ffi::OsStr::new));
+                let launch = aw_process::Launch::bubblewrap(prefix.into(), args, env)
+                    .map_err(|_| Error::Config("cannot prepare sandbox command observer".into()))?;
+                PreparedPipeLaunch::from_launch(launch, stdin_open, ())
             }
             ShellBackend::Source { .. } => unreachable!("source Process returned above"),
         };
         Ok(PreparedShell {
-            launch: ShellLaunch::Local(launch.requiring_containment(self.containment)),
+            launch: ShellLaunch::Local(Box::new(launch.requiring_containment(self.containment))),
             stdin: args.stdin.map(String::into_bytes),
             interactive: args.interactive,
             timeout: Duration::from_secs(args.timeout_secs.unwrap_or(600)),

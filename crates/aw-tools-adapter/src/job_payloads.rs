@@ -87,7 +87,7 @@ pub fn binary_stream_page(
         bytes: page.bytes,
         next_offset: page.next_offset.map(Into::into),
         retained_bytes: page.retained_bytes.into(),
-        total_bytes: page.total_bytes.into(),
+        total_bytes: page.observed_bytes.into(),
         truncated: page.truncated,
         writer_finished: page.writer_finished,
     })

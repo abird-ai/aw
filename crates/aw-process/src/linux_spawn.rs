@@ -17,6 +17,7 @@ const SPAWN_QUEUE: usize = 64;
 
 struct Request {
     command: Command,
+    event_sink: Option<Arc<dyn super::ExecutionEventSink>>,
     runtime: Handle,
     control: Option<LaneControl>,
     gate: Arc<LaunchGate>,
@@ -113,6 +114,10 @@ fn facility() -> Result<Facility> {
                         request.gate,
                         &request.reply,
                     )
+                    .map(|mut spawned| {
+                        spawned.lifecycle.sink = request.event_sink;
+                        spawned
+                    })
                 }));
                 let result = match result {
                     Ok(result) => result,
@@ -194,7 +199,11 @@ fn launch(
     Ok(spawned)
 }
 
-pub(crate) async fn spawn(command: Command, control: Option<SpawnControl>) -> Result<Spawned> {
+pub(crate) async fn spawn(
+    command: Command,
+    control: Option<SpawnControl>,
+    event_sink: Option<Arc<dyn super::ExecutionEventSink>>,
+) -> Result<Spawned> {
     let facility = facility()?;
     if facility.poisoned.load(Ordering::Acquire) {
         return Err(Error::SetupUncertain(
@@ -256,6 +265,7 @@ pub(crate) async fn spawn(command: Command, control: Option<SpawnControl>) -> Re
     };
     permit.send(Request {
         command,
+        event_sink,
         runtime,
         control: lane_control,
         gate: gate.clone(),

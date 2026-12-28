@@ -2858,6 +2858,7 @@ async fn finite_ack_keys_recover_original_consumer_watermarks_after_writer_loss(
         .apply(|consumer| {
             assert_eq!(consumer, scope);
             Ok(aw_tools::filesystem::job_manager::OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: false,
             })

@@ -291,20 +291,20 @@ impl JobRuntime {
                 .manager()
                 .job_output_owner(&id)
                 .map_err(|_| Error::Denied("Job output owner is unavailable"))?;
-            let page = host
+            let (page, range) = host
                 .manager()
-                .output_page_for_owner_at(&id, coordinate, stream, owner, position, limit)
+                .stage_output_page_for_owner(&id, coordinate, stream, owner, position, limit)
                 .map_err(|_| Error::Denied("Job output view is unavailable"))?;
             let (rendered, credited) = page.render(encoding, budget).map_err(Error::Limit)?;
-            delivered = Some((coordinate, stream, owner, page.offset, credited));
+            delivered = Some((range, credited));
             rendered
         };
         let output = ToolOutput::text(content);
         output.validate_with_limit(budget.get())?;
         read.check()?;
-        if let Some((coordinate, stream, owner, start, count)) = delivered {
+        if let Some((range, count)) = delivered {
             host.manager()
-                .record_delivered_output(&id, coordinate, stream, owner, start, count)
+                .credit_staged_output(&id, range, count)
                 .map_err(|_| {
                     Error::Denied("Job output owner cannot record this delivered prefix")
                 })?;
@@ -395,7 +395,8 @@ fn graph_result_page(
         next_offset: (end < bytes.len()).then_some(end as u64),
         writer_finished: true,
         truncated: false,
-        total_bytes: bytes.len() as u64,
+        source: aw_tools::filesystem::job_manager::OutputSource::Materialized,
+        observed_bytes: bytes.len() as u64,
         retained_bytes: bytes.len() as u64,
     };
     Ok(page.render(encoding, budget).map_err(Error::Limit)?.0)

@@ -7,6 +7,9 @@ publish = false
 license = "MIT"
 description = "Agent-neutral async Process lifetime, containment, pipe and settlement runtime for aw"
 
+[features]
+bubblewrap = ["aw-platform/bubblewrap"]
+
 [dependencies]
 aw-tools = { path = "../aw-tools", version = "=0.16.0", default-features = false, features = ["batch"] }
 aw-platform = { path = "../aw-platform", version = "=0.16.0" }

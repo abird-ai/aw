@@ -146,6 +146,12 @@ fn semantic_constructor_arguments(arguments: &Value) -> Result<Value> {
     let object = semantic
         .as_object_mut()
         .ok_or(Error::Denied("constructor arguments must be an object"))?;
+    if let Some(value) = object.get("desc") {
+        aw_tools::ExecutionDescription::validate(
+            value.as_str().ok_or(Error::Denied("desc must be text"))?,
+        )
+        .map_err(Error::Denied)?;
+    }
     object.remove("background");
     object.remove("wake");
     Ok(semantic)
@@ -210,6 +216,7 @@ impl JobShell {
 impl Tool for JobShell {
     fn spec(&self) -> ToolSpec {
         let mut spec = self.shell.spec();
+        spec.parameters["properties"]["desc"] = aw_tools::ExecutionDescription::parameter();
         if self.shell.source_backed() {
             return spec;
         }
@@ -248,12 +255,20 @@ impl Tool for JobShell {
 
     fn validate(&self, arguments: &Value) -> Result<()> {
         let runtime = self.runtime()?;
-        if self.shell.source_backed() {
-            return self.shell.validate(arguments);
+        if self.shell.source_backed()
+            && (arguments.get("background").is_some() || arguments.get("wake").is_some())
+        {
+            return Err(Error::Denied(
+                "source Process requires foreground execution",
+            ));
         }
         let run_background = background(arguments)?;
         let _ = constructor_wake_rules(arguments, &runtime)?;
-        let semantic = semantic_constructor_arguments(arguments)?;
+        let mut semantic = semantic_constructor_arguments(arguments)?;
+        semantic
+            .as_object_mut()
+            .expect("checked object")
+            .remove("desc");
         self.shell.validate(&semantic)?;
         if semantic
             .get("interactive")
@@ -299,7 +314,14 @@ impl Tool for JobShell {
                 node.remove("parallel");
             }
             let direct_budget = ctx.result_budget(runtime.result_limit())?;
-            let graph = json!({"ops":[[self.shell.name(), semantic]]});
+            let desc = semantic
+                .as_object_mut()
+                .expect("checked object")
+                .remove("desc");
+            let mut graph = json!({"ops":[[self.shell.name(), semantic]]});
+            if let Some(desc) = desc {
+                graph["desc"] = desc;
+            }
             let decision = runtime.start_finite_replay(
                 &ctx,
                 &graph,
@@ -681,7 +703,8 @@ mod tests {
             next_offset: None,
             writer_finished: true,
             truncated: false,
-            total_bytes: 100,
+            source: aw_tools::filesystem::job_manager::OutputSource::Materialized,
+            observed_bytes: 100,
             retained_bytes: 100,
         };
         let (rendered, credit) = page
@@ -1136,7 +1159,7 @@ mod tests {
     async fn direct_job_shell_dropped_response_hands_off_without_cancelling_process() {
         let (root, _agent, runtime, ctx, shell) = shell_fixture();
         let tool = JobShell::new(runtime.clone(), shell);
-        let args = json!({"command":"sleep 0.08; printf done"});
+        let args = json!({"desc":"Verify retained output","command":"sleep 0.08; printf done"});
         let timed = tokio::time::timeout(
             std::time::Duration::from_millis(10),
             tool.execute(ctx.clone(), &args),
@@ -1150,6 +1173,7 @@ mod tests {
         let reference = list.content.split_whitespace().next().unwrap();
         let status = wait_terminal(&runtime, &ctx, reference).await;
         assert!(status.contains("outcome=ok exit=0"));
+        assert!(status.contains("Verify retained output"));
         let stdout = JobsTool::new(runtime, JobsKind::Read)
             .execute(ctx, &json!({"ref":reference}))
             .await
@@ -1174,7 +1198,8 @@ mod tests {
         let reference = format!("j:{id}");
         let node = format!("{reference}/n:1");
         let status = wait_terminal(&runtime, &ctx, &reference).await;
-        assert!(status.contains("outcome=ok exit=0"));
+        assert!(status.contains("graph settled") && status.contains("outcome=ok"));
+        assert!(!status.contains("exit="), "Graph root is not the Process");
         let read = JobsTool::new(runtime.clone(), JobsKind::Read);
         let stdout = read
             .execute(ctx.clone(), &json!({"ref":node,"view":"stdout"}))
@@ -1200,7 +1225,7 @@ mod tests {
             .execute(ctx.clone(), &json!({"ref":node}))
             .await
             .is_err());
-        assert!(wait_terminal(&runtime, &ctx, &reference)
+        assert!(wait_terminal(&runtime, &ctx, &node)
             .await
             .contains("outcome=ok exit=0"));
 

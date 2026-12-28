@@ -11,7 +11,7 @@ use aw_store::{
     SandboxEffectOutcome, SandboxToolRecovery, SandboxToolRecoverySelection, SessionStore,
 };
 use aw_tools::{
-    execution_stop::StopEvidence,
+    execution_stop::{Cleanup, StopEvidence},
     filesystem::runner::{ProcessExit, ProcessTerminal},
 };
 use aw_tools_adapter::process::{
@@ -102,9 +102,13 @@ fn settle_terminal<F>(
     settle: impl FnOnce(SandboxEffectOutcome) -> Result<()>,
 ) -> Result<SandboxEffectOutcome> {
     if terminal.exit == ProcessExit::Unknown
-        || !terminal
+        || !matches!(
+            terminal.cleanup,
+            Some(Cleanup::Signalled | Cleanup::NoTarget)
+        )
+        || terminal
             .stop
-            .is_some_and(|stop| stop.evidence != StopEvidence::Unknown)
+            .is_some_and(|stop| stop.evidence == StopEvidence::Unknown)
     {
         settle(SandboxEffectOutcome::Unknown)?;
         return Ok(SandboxEffectOutcome::Unknown);

@@ -170,4 +170,48 @@ echo 'addition test passed'
     assert_eq!(fs::read(host_only).unwrap(), b"private\n");
     assert_eq!(fs::read(input.join("value")).unwrap(), b"mounted\n");
     assert_eq!(fs::read(output.join("result")).unwrap(), b"mounted\n");
+
+    #[cfg(feature = "bubblewrap")]
+    for (script, exit, live) in [
+        ("exit 137", ProcessExit::Code(137), false),
+        ("kill -KILL $$", ProcessExit::Signal(9), false),
+        ("while :; do :; done & exit 0", ProcessExit::Code(0), true),
+    ] {
+        use aw_process::{ContainmentRequirement, Launch};
+        let args = [
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            format!("read -r ready || exit 1; {script}").into(),
+        ];
+        let plan = BwrapPlan::prepare(&launcher, &policy, &runtime, &bash, &args).unwrap();
+        let (prefix, env, argv) = plan.command_parts();
+        let launch = Launch::bubblewrap(prefix.into(), argv, env).unwrap();
+        // Bubblewrap's parent must outlive the submitting OS thread.
+        let handle = tokio::runtime::Handle::current();
+        let mut process = std::thread::spawn(move || {
+            handle.block_on(Process::spawn_prepared(
+                launch,
+                SpawnOptions {
+                    stdin_open: true,
+                    ..Default::default()
+                },
+                ContainmentRequirement::BestAvailable,
+            ))
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        process.write(b"go\n").await.unwrap();
+        let result = process
+            .wait(std::future::pending(), Duration::from_secs(5))
+            .await;
+        let terminal = result.terminal;
+        assert_eq!(terminal.exit, exit, "{:?}", result.output.stderr);
+        assert_eq!(
+            terminal.occupancy == aw_tools::filesystem::runner::Occupancy::Live,
+            live
+        );
+        assert_eq!(terminal.shell_status().primary.as_str(), "fail");
+    }
 }

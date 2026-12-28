@@ -124,6 +124,7 @@ pub struct BwrapPlan {
     args: Vec<OsString>,
     binding: [u8; 32],
     command_start: usize,
+    env_start: usize,
 }
 impl BwrapPlan {
     /// Pin the native Bubblewrap executable and the approved mounts.
@@ -267,13 +268,6 @@ impl BwrapPlan {
         if workspace.network() {
             args.push("--share-net".into());
         }
-        for (key, value) in [
-            ("HOME", "/workspace"),
-            ("PATH", "/usr/bin:/bin"),
-            ("LANG", "C.UTF-8"),
-        ] {
-            args.extend(["--setenv".into(), key.into(), value.into()]);
-        }
         args.extend([
             "--ro-bind-fd".into(),
             root_fd.to_string().into(),
@@ -327,10 +321,19 @@ impl BwrapPlan {
         }
         let fixed_pins = held.len();
         mounts.append_bwrap(&mut args, &mut held)?;
+        args.extend(["--chdir".into(), "/workspace".into()]);
+        let env_start = args.len();
+        for (key, value) in [
+            ("HOME", "/workspace"),
+            ("PATH", "/usr/bin:/bin"),
+            ("LANG", "C.UTF-8"),
+        ] {
+            args.extend(["--setenv".into(), key.into(), value.into()]);
+        }
         for (name, value) in mounts.environment() {
             args.extend(["--setenv".into(), name.into(), value.into()]);
         }
-        args.extend(["--chdir".into(), "/workspace".into(), "--".into()]);
+        args.push("--".into());
         let command_start = args.len();
         args.push(executable.as_os_str().to_owned());
         args.extend(arguments.iter().cloned());
@@ -373,6 +376,7 @@ impl BwrapPlan {
             args,
             binding: hash.finalize().into(),
             command_start,
+            env_start,
         })
     }
     /// Compare a current workspace directory with this plan's open workspace.
@@ -396,6 +400,25 @@ impl BwrapPlan {
         let mut command = self.launcher(false);
         command.args(&self.args);
         command
+    }
+
+    /// Pinned prefix, guest environment and argv. Keep guest variables out
+    /// of the observer's loader; never parse a user argument as an option.
+    pub fn command_parts(
+        &self,
+    ) -> (
+        Command,
+        impl Iterator<Item = (&OsString, &OsString)>,
+        &[OsString],
+    ) {
+        let mut command = self.launcher(false);
+        command.args(&self.args[..self.env_start]);
+        let env = self.args[self.env_start..self.command_start - 1]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|triple| (&triple[1], &triple[2]));
+        (command, env, &self.args[self.command_start..])
     }
 
     /// Only for a newly allocated human PTY with its own setsid + controlling

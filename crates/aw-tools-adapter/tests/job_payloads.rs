@@ -85,7 +85,8 @@ fn child_page_and_raw_range_bind_exact_owner_selector_and_limit() {
         next_offset: Some(11),
         writer_finished: false,
         truncated: true,
-        total_bytes: 20,
+        source: aw_tools::filesystem::job_manager::OutputSource::Materialized,
+        observed_bytes: 20,
         retained_bytes: 14,
     };
     let target = FiniteRef::try_from(NODE.to_owned()).unwrap();
@@ -175,6 +176,7 @@ fn original_input_and_ack_facts_match_method_key_input_and_exact_target() {
     ));
     let target = FiniteRef::try_from(NODE.to_owned()).unwrap();
     let fact = OutputAck {
+        outstanding: Default::default(),
         changed: false,
         released: false,
     };
@@ -192,6 +194,7 @@ fn original_input_and_ack_facts_match_method_key_input_and_exact_target() {
         target,
         AckBoundary::Finish {},
         OutputAck {
+            outstanding: Default::default(),
             changed: true,
             released: true,
         },

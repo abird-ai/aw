@@ -8,11 +8,8 @@ use crate::{
     Error, Result,
 };
 use aw_agent_core::{AuthoredReadRequest, ToolContext, ToolOutput};
-use aw_tools::filesystem::{
-    job::Lifecycle,
-    job_manager::{
-        Error as JobError, FiniteJobKind, JobManager, Snapshot, MAX_COMPACT_JOB_STATUS_BYTES,
-    },
+use aw_tools::filesystem::job_manager::{
+    Error as JobError, FiniteJobKind, JobManager, MAX_COMPACT_JOB_STATUS_BYTES,
 };
 use std::sync::Arc;
 
@@ -162,13 +159,18 @@ impl JobRuntime {
         // reopen this observation, including its optional payload projection.
         let tail = StatusTail::prepare(self, ctx, host, &id, node, kind, tail)?;
         status.check_current()?;
-        let snapshot = conditional_snapshot(host, &id, node, revision, wait_ms, ctx).await?;
+        conditional_snapshot(host, &id, node, revision, wait_ms, ctx).await?;
         status.check()?;
-        let mut content = match node {
-            Some(coordinate) => render_node_status(host, &id, coordinate)?,
-            None => render_job_status(host, &id, &snapshot)?,
-        };
+        let reference = host.job_ref(&id, node)?;
+        let manager = host.manager();
+        let observed = manager
+            .job_output_owner(&id)
+            .and_then(|owner| manager.observe_for_owner(&reference, owner))
+            .map_err(|_| Error::Denied("Job status is unavailable"))?;
+        let mut content = aw_tools::receipt::render_observation_facts(&observed, budget)
+            .map_err(|_| Error::Limit("Job status exceeds result budget"))?;
         append_finite_provenance(host, &id, budget, &mut content)?;
+        aw_tools::receipt::append_observation_hints(&mut content, &observed, None, budget);
         // Keep optional bytes local until status and tail share the original
         // Actor's final authority check. Producer proof remains preflight.
         let metadata_len = content.len();
@@ -212,26 +214,6 @@ pub(crate) fn render_node_status(host: &JobHost, id: &str, coordinate: usize) ->
         MAX_COMPACT_JOB_STATUS_BYTES,
     )
     .map_err(|_| Error::Protocol("cannot render typed compact node status"))
-}
-
-fn render_job_status(host: &JobHost, id: &str, snapshot: &Snapshot) -> Result<String> {
-    let reference = host.job_ref(id, None)?;
-    aw_tools::receipt::render_plain(
-        aw_tools::receipt::Receipt::JobStatus {
-            reference: &reference,
-            snapshot,
-            terminal: if snapshot.lifecycle == Lifecycle::Terminal && snapshot.total == 1 {
-                host.manager()
-                    .process_terminal(id, 1)
-                    .map_err(|_| Error::Protocol("Job Process terminal facts unavailable"))?
-            } else {
-                None
-            },
-            next: None,
-        },
-        MAX_COMPACT_JOB_STATUS_BYTES,
-    )
-    .map_err(|_| Error::Protocol("cannot render typed compact Job status"))
 }
 
 /// A Graph root projects status, never a concatenation of node logs.
@@ -356,7 +338,13 @@ impl<'a> StatusTail<'a> {
                             "\n{stream} [{}..{}]{}:\n",
                             page.offset,
                             end,
-                            if page.writer_finished { " eof" } else { "" }
+                            if page.exact_total().is_some() {
+                                " eof"
+                            } else if page.writer_finished {
+                                " drain_incomplete"
+                            } else {
+                                ""
+                            }
                         ));
                         projected.push_str(&String::from_utf8_lossy(&page.bytes));
                     }

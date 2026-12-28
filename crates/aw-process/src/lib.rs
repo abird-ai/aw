@@ -11,7 +11,10 @@ use aw_tools::{
         ExecutionEventSink, ExecutionLifecycleEvent, StopEvidence, StopReason, StopRecord,
         StopTracker,
     },
-    filesystem::runner::{Occupancy, ProcessExit, ProcessOutputMeta, ProcessTerminal},
+    filesystem::runner::{
+        Cleanup, Drain, Occupancy, ProcessExit, ProcessOutputMeta, ProcessTerminal, SinkState,
+        StreamCapture,
+    },
 };
 use std::{
     collections::VecDeque,
@@ -35,6 +38,9 @@ use tokio::{
     task::JoinHandle,
     time::{sleep_until, timeout, Instant},
 };
+
+mod launch;
+pub use launch::Launch;
 
 pub const CAPTURE_HEAD: usize = 48 * 1024;
 pub const CAPTURE_TAIL: usize = 64 * 1024;
@@ -119,6 +125,22 @@ struct Spawned {
     request_socket: Option<Box<request_socket::RequestSocket>>,
     // Also retain custody when an undelivered spawn result is dropped.
     custody: Option<Box<dyn Send>>,
+    lifecycle: Lifecycle,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    sink: Option<Arc<dyn ExecutionEventSink>>,
+    cleanup: Option<Cleanup>,
+}
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.take() {
+            sink.record(ExecutionLifecycleEvent::ProcessAbandoned {
+                cleanup: self.cleanup,
+            });
+        }
+    }
 }
 
 fn spawn_attached(command: &mut Command) -> Result<Spawned> {
@@ -157,6 +179,7 @@ fn spawn_attached(command: &mut Command) -> Result<Spawned> {
         #[cfg(target_os = "linux")]
         request_socket: None,
         custody: None,
+        lifecycle: Lifecycle::default(),
     })
 }
 
@@ -425,7 +448,7 @@ struct CaptureState {
     tail: VecDeque<u8>,
     total: u64,
     closed: bool,
-    read_failed: bool,
+    capture: StreamCapture,
 }
 
 impl CaptureState {
@@ -458,7 +481,7 @@ impl CaptureState {
             total_bytes: self.total,
             truncated: self.total > self.head.len() as u64,
             closed: self.closed,
-            read_failed: self.read_failed,
+            read_failed: self.closed && !self.capture.complete(),
         }
     }
 }
@@ -475,6 +498,18 @@ impl Reader {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .snapshot()
+    }
+
+    fn capture(&self) -> StreamCapture {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        StreamCapture {
+            observed_bytes: state.total,
+            truncated: match state.capture.sink {
+                SinkState::NotAttached => state.total > state.head.len() as u64,
+                _ => state.capture.truncated,
+            },
+            ..state.capture
+        }
     }
 
     fn stop(&self) {
@@ -508,7 +543,8 @@ impl Reader {
                 // One fixed blocking writer per stream and bounded in-flight
                 // storage. The no-sink foreground path allocates no batches.
                 let (tx, mut rx) = mpsc::channel::<Vec<u8>>(SINK_QUEUE);
-                let worker = tokio::task::spawn_blocking(move || -> bool {
+                let worker = tokio::task::spawn_blocking(move || {
+                    let mut truncated = false;
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut failed = false;
                         while let Some(chunk) = rx.blocking_recv() {
@@ -521,8 +557,10 @@ impl Reader {
                                     Err(error) => Err(error),
                                 }
                             };
-                            if result.is_err() {
-                                failed = true;
+                            match result {
+                                Err(_) => failed = true,
+                                Ok(retained) if !failed => truncated |= retained < chunk.len(),
+                                _ => {}
                             }
                         }
                         failed
@@ -535,7 +573,7 @@ impl Reader {
                     // failure: it releases the host sink's writer custody.
                     // Do not short-circuit this call on the failure flag.
                     let finish_failed = sink.finish().is_err();
-                    failed || finish_failed
+                    (failed || finish_failed, truncated)
                 });
                 (Some(tx), Some(worker))
             } else {
@@ -552,16 +590,16 @@ impl Reader {
             let mut buffer = [0u8; PIPE_BUFFER];
             let flush = sleep_until(Instant::now());
             tokio::pin!(flush);
-            let mut failed = loop {
+            let drain = loop {
                 // A quiet, open pipe must publish small logs too. Start the
                 // deadline on the first byte, not on every read. Empty
                 // batches never arm/poll a periodic timer.
                 let flush_batch = tokio::select! {
                     biased;
-                    _ = reader_stop.notified() => break true,
+                    _ = reader_stop.notified() => break Drain::CutShort,
                     _ = &mut flush, if !batch.is_empty() => true,
                     read = input.read(&mut buffer) => match read {
-                        Ok(0) => break consumer_lost,
+                        Ok(0) => break Drain::Eof,
                         Ok(n) => {
                             if protocol {
                                 // A protocol owns framing, not the OS pipe or a second
@@ -573,7 +611,7 @@ impl Reader {
                                 if let Some(output) = &mut forward {
                                     tokio::select! {
                                         biased;
-                                        _ = reader_stop.notified() => break true,
+                                        _ = reader_stop.notified() => break Drain::CutShort,
                                         written = output.write_all(&buffer[..n]) => if written.is_err() {
                                             // Keep draining without retaining discarded protocol data.
                                             forward = None;
@@ -593,35 +631,49 @@ impl Reader {
                             batch.len() >= SINK_BATCH
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break true,
+                        Err(_) => break Drain::ReadError,
                     }
                 };
                 if flush_batch {
-                    let Some(ref tx) = sender else {
-                        break true;
-                    };
+                    let Some(ref tx) = sender else { continue };
                     let full = std::mem::replace(&mut batch, Vec::with_capacity(SINK_BATCH));
                     if tx.send(full).await.is_err() {
                         sender = None;
-                        break true;
+                        consumer_lost = true;
                     }
                 }
             };
 
+            // EOF remains known even when the sink stalls on its final flush.
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .capture
+                .drain = drain;
             if let Some(tx) = sender {
                 if !batch.is_empty() && tx.send(batch).await.is_err() {
-                    failed = true;
+                    consumer_lost = true;
                 }
             }
-            if let Some(writer) = writer {
-                if !matches!(writer.await, Ok(false)) {
-                    failed = true;
+            let (sink, truncated) = match writer {
+                Some(worker) => {
+                    let (failed, truncated) = worker.await.unwrap_or((true, false));
+                    (
+                        if failed || consumer_lost {
+                            SinkState::Failed
+                        } else {
+                            SinkState::Finished
+                        },
+                        truncated,
+                    )
                 }
-            }
-
+                None if consumer_lost => (SinkState::Failed, false),
+                None => (SinkState::NotAttached, false),
+            };
             let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
             state.closed = true;
-            state.read_failed = failed;
+            state.capture.sink = sink;
+            state.capture.truncated = truncated;
         });
 
         (Self { state, stop }, task)
@@ -983,6 +1035,8 @@ pub type ProtocolStdout = tokio::io::ReadHalf<DuplexStream>;
 
 /// Sole asynchronous owner of one Process/Job execution lifetime.
 pub struct Process {
+    #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
+    witness: Option<launch::Witness>,
     #[cfg(target_os = "linux")]
     request_socket: Option<Box<request_socket::RequestSocket>>,
     scope: Scope,
@@ -995,7 +1049,7 @@ pub struct Process {
     known_occupancy: Option<Occupancy>,
     termination_attempted: bool,
     stop_state: StopTracker,
-    event_sink: Option<Arc<dyn ExecutionEventSink>>,
+    lifecycle: Lifecycle,
     // Drop after the managed scope, not on waiter detachment or return from spawn.
     _custody: Option<Box<dyn Send>>,
 }
@@ -1021,7 +1075,8 @@ impl Process {
             stdin_open: true,
             ..Default::default()
         };
-        let process = Self::spawn_inner(command, options, requirement, Some(writer)).await?;
+        let process =
+            Self::spawn_inner(Launch::direct(command), options, requirement, Some(writer)).await?;
         Ok((process, tokio::io::split(reader).0))
     }
 
@@ -1033,16 +1088,25 @@ impl Process {
         options: SpawnOptions,
         requirement: ContainmentRequirement,
     ) -> Result<Self> {
-        Self::spawn_inner(command, options, requirement, None).await
+        Self::spawn_prepared(Launch::direct(command), options, requirement).await
+    }
+
+    pub async fn spawn_prepared(
+        launch: Launch,
+        options: SpawnOptions,
+        minimum: ContainmentRequirement,
+    ) -> Result<Self> {
+        Self::spawn_inner(launch, options, minimum, None).await
     }
 
     async fn spawn_inner(
-        mut command: Command,
+        launch: Launch,
         options: SpawnOptions,
         requirement: ContainmentRequirement,
         forward: Option<DuplexStream>,
     ) -> Result<Self> {
         requirement.require_supported()?;
+        let mut command = launch.command;
         let SpawnOptions {
             stdin_open,
             stdout,
@@ -1072,13 +1136,17 @@ impl Process {
         aw_platform::configure_managed_process(command.as_std_mut());
 
         #[cfg(target_os = "linux")]
-        let mut spawned = linux_spawn::spawn(command, control).await?;
+        let mut spawned = linux_spawn::spawn(command, control, event_sink).await?;
         #[cfg(not(target_os = "linux"))]
         let mut spawned = match control {
             Some(control) => control.launch(&mut command)?,
             None => spawn_attached(&mut command)?,
         };
 
+        #[cfg(not(target_os = "linux"))]
+        {
+            spawned.lifecycle.sink = event_sink;
+        }
         let Some(stdout_pipe) = spawned.child.stdout.take() else {
             let _ = spawned.platform.terminate();
             let _ = spawned.child.start_kill();
@@ -1091,6 +1159,11 @@ impl Process {
                 Reader {
                     state: Arc::new(Mutex::new(CaptureState {
                         closed: true,
+                        capture: StreamCapture {
+                            drain: Drain::Eof,
+                            sink: SinkState::NotAttached,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     })),
                     stop: Arc::new(Notify::new()),
@@ -1117,10 +1190,13 @@ impl Process {
             #[cfg(target_os = "linux")]
             request_socket,
             custody,
+            lifecycle,
         } = spawned;
         Ok(Self {
             #[cfg(target_os = "linux")]
             request_socket,
+            #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
+            witness: launch.witness,
             scope: Scope::new(platform, child, pid),
             stdin,
             stdout: stdout_reader,
@@ -1131,7 +1207,7 @@ impl Process {
             known_occupancy: None,
             termination_attempted: false,
             stop_state: StopTracker::default(),
-            event_sink,
+            lifecycle,
             _custody: custody,
         })
     }
@@ -1421,7 +1497,13 @@ impl Process {
         stop: Option<StopRecord>,
         occupancy: Occupancy,
     ) -> ProcessResult {
-        let (stdout_complete, stderr_complete) = self.drain_output().await;
+        #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
+        let (exit, stop, occupancy) = match self.witness.take() {
+            Some(witness) => witness.settle(exit, stop),
+            None => (exit, stop, occupancy),
+        };
+        self.drain_output().await;
+        self.lifecycle.sink = None;
         let output = self.snapshot();
         #[cfg(windows)]
         let closed_scope_empty = self.scope.platform.permanently_quiescent();
@@ -1431,22 +1513,19 @@ impl Process {
             closed_scope_empty,
             terminal: ProcessTerminal {
                 exit,
-                stop,
+                stop: stop.filter(|record| record.reason.is_some()),
+                cleanup: self.lifecycle.cleanup,
                 occupancy,
                 output: ProcessOutputMeta {
-                    stdout_bytes: output.stdout.total_bytes,
-                    stderr_bytes: output.stderr.total_bytes,
-                    stdout_truncated: output.stdout.truncated,
-                    stderr_truncated: output.stderr.truncated,
-                    stdout_complete,
-                    stderr_complete,
+                    stdout: self.stdout.capture(),
+                    stderr: self.stderr.capture(),
                 },
             },
             output,
         }
     }
 
-    async fn drain_output(&mut self) -> (bool, bool) {
+    async fn drain_output(&mut self) {
         // One Process drain deadline covers both streams together. Sequential
         // per-stream deadlines would let two inherited FDs double the bounded
         // settlement window even though they belong to one Process lifetime.
@@ -1491,23 +1570,25 @@ impl Process {
                 .await;
             }
         }
-        let snapshot = self.snapshot();
-        (
-            snapshot.stdout.closed && !snapshot.stdout.read_failed,
-            snapshot.stderr.closed && !snapshot.stderr.read_failed,
-        )
     }
 
     fn record_stop(&mut self, reason: Option<StopReason>, evidence: StopEvidence) -> StopRecord {
         let record = self.stop_state.record(reason, evidence);
-        if let Some(sink) = &self.event_sink {
+        if let Some(sink) = &self.lifecycle.sink {
             sink.record(ExecutionLifecycleEvent::ProcessStop { record });
         }
         record
     }
 
     fn stop_scope(&mut self, reason: Option<StopReason>) -> StopRecord {
-        let evidence = self.scope.terminate();
+        use aw_platform::ScopeTermination;
+        let (cleanup, evidence) = match aw_platform::terminate_observed(&mut self.scope.platform) {
+            ScopeTermination::Signalled => (Cleanup::Signalled, StopEvidence::Stopped),
+            ScopeTermination::NoTarget => (Cleanup::NoTarget, StopEvidence::NoTarget),
+            ScopeTermination::Failed => (Cleanup::Failed, StopEvidence::Unknown),
+            ScopeTermination::Unconfirmed => (Cleanup::Unknown, StopEvidence::Unknown),
+        };
+        self.lifecycle.cleanup.get_or_insert(cleanup);
         self.record_stop(reason, evidence)
     }
 
@@ -1566,7 +1647,10 @@ impl Process {
         Ok((exit, Some(cleanup), occupancy))
     }
 
-    async fn settle_preexisting_exit(&mut self) -> (StopRecord, ProcessExit, Occupancy) {
+    async fn settle_preexisting_exit(
+        &mut self,
+        reason: StopReason,
+    ) -> (StopRecord, ProcessExit, Occupancy) {
         #[cfg(unix)]
         let occupancy = self.known_occupancy.unwrap_or_else(|| self.scope.observe());
 
@@ -1579,7 +1663,7 @@ impl Process {
             });
 
         self.known_occupancy = Some(occupancy);
-        let cleanup = self.stop_scope(None);
+        self.stop_scope(None);
         let exit = if let Some(exit) = self.known_exit {
             exit
         } else {
@@ -1588,7 +1672,8 @@ impl Process {
                 _ => ProcessExit::Unknown,
             }
         };
-        (cleanup, exit, occupancy)
+        // The command already ended. A sweep may have hit descendants only.
+        (StopRecord::no_target(reason), exit, occupancy)
     }
 
     async fn stop(&mut self, reason: StopReason) -> (StopRecord, ProcessExit, Occupancy) {
@@ -1598,9 +1683,13 @@ impl Process {
         self.stdin.take();
 
         if self.known_exit.is_some() || matches!(self.scope.ready(), Ok(true)) {
-            return self.settle_preexisting_exit().await;
+            return self.settle_preexisting_exit(reason).await;
         }
 
+        #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
+        if let Some(witness) = &mut self.witness {
+            witness.before_stop();
+        }
         let graceful = self.scope.graceful();
         let graceful_record = self.record_stop(Some(reason), graceful);
 
@@ -1613,7 +1702,7 @@ impl Process {
         {
             let occupancy = self.scope.observe();
             self.known_occupancy = Some(occupancy);
-            let cleanup = self.stop_scope(None);
+            self.stop_scope(None);
             let status = match timeout(REAP_DEADLINE, self.scope.reap()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => None,
@@ -1622,11 +1711,7 @@ impl Process {
                 .as_ref()
                 .map_or(ProcessExit::Unknown, |status| exit_fact(*status));
             self.known_exit = Some(exit);
-            let record = if cleanup.evidence == StopEvidence::Unknown {
-                StopRecord::new(reason, StopEvidence::Unknown)
-            } else {
-                reconcile_stop(graceful_record, status.as_ref(), false)
-            };
+            let record = reconcile_stop(graceful_record, status.as_ref(), false);
             return (record, exit, occupancy);
         }
 
@@ -1636,7 +1721,7 @@ impl Process {
         // The leader may have become terminal while graceful settlement was
         // pending. Physical status established before the force stop wins.
         if matches!(self.scope.ready(), Ok(true)) {
-            return self.settle_preexisting_exit().await;
+            return self.settle_preexisting_exit(reason).await;
         }
 
         let mut record = self.stop_scope(Some(reason));
@@ -1687,7 +1772,7 @@ fn reconcile_stop(mut record: StopRecord, status: Option<&ExitStatus>, force: bo
         // The stop operation reached live containment, but this physical main
         // exit is incompatible with our signal/marker. Retain operation evidence
         // without falsely attributing the command ending to timeout/cancel.
-        record.reason = None;
+        record.evidence = StopEvidence::NoTarget;
     }
     record
 }
@@ -1951,8 +2036,8 @@ mod tests {
         assert_eq!(result.terminal.exit, ProcessExit::Code(0));
         assert_eq!(result.output.stdout.total_bytes, 131072);
         assert!(result.output.stdout.head.is_empty() && result.output.stdout.tail.is_empty());
-        assert!(!result.terminal.output.stdout_complete);
-        assert!(result.terminal.output.stderr_complete);
+        assert!(!result.terminal.output.stdout.complete());
+        assert!(result.terminal.output.stderr.complete());
         assert_eq!(result.output.stderr.total_bytes, 0);
     }
 
@@ -2383,8 +2468,8 @@ mod tests {
             Some(&status),
             true,
         );
-        assert_eq!(record.reason, None);
-        assert_eq!(record.evidence, StopEvidence::Stopped);
+        assert_eq!(record.reason, Some(StopReason::Cancelled));
+        assert_eq!(record.terminal_reason(), None);
     }
 
     #[derive(Clone)]

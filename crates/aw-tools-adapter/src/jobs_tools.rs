@@ -708,7 +708,8 @@ mod delivery_tests {
             next_offset: None,
             writer_finished: true,
             truncated: false,
-            total_bytes: 700,
+            source: aw_tools::filesystem::job_manager::OutputSource::Materialized,
+            observed_bytes: 700,
             retained_bytes: 700,
         };
         let (lossy, used) = page.render(JobReadEncoding::Text, serialized(512)).unwrap();
@@ -735,7 +736,8 @@ mod delivery_tests {
             next_offset: None,
             writer_finished: true,
             truncated: true,
-            total_bytes: 100,
+            source: aw_tools::filesystem::job_manager::OutputSource::Materialized,
+            observed_bytes: 100,
             retained_bytes: 0,
         };
         let (rendered, used) = page.render(JobReadEncoding::Text, serialized(512)).unwrap();

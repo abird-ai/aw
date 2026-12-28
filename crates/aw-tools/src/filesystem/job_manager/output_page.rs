@@ -9,7 +9,93 @@ pub enum JobReadEncoding {
     Base64,
 }
 
+pub struct OutputChunk<'a> {
+    pub data: &'a str,
+    pub next_offset: u64,
+    pub retained_complete: bool,
+}
+
 impl OutputPage {
+    pub fn capture(&self) -> Option<super::StreamCapture> {
+        match self.source {
+            super::OutputSource::Pipe(capture) => Some(capture),
+            _ => None,
+        }
+    }
+    pub fn exact_total(&self) -> Option<u64> {
+        match self.source {
+            super::OutputSource::Materialized if self.writer_finished => Some(self.observed_bytes),
+            _ => self.capture()?.exact_total(),
+        }
+    }
+    pub fn retained_complete(&self, represented: usize) -> bool {
+        self.writer_finished
+            && represented <= self.bytes.len()
+            && self.offset.checked_add(represented as u64) == Some(self.retained_bytes)
+    }
+
+    /// Try the entire page first: a final page may omit continuation metadata.
+    /// Probes must be pure. Credit only the returned raw byte count.
+    pub fn fit<T, E>(
+        &self,
+        encoding: JobReadEncoding,
+        mut project: impl FnMut(OutputChunk<'_>) -> Result<Option<T>, E>,
+    ) -> Result<Option<(T, usize)>, E> {
+        let bytes = &self.bytes;
+        if self.offset.checked_add(bytes.len() as u64).is_none() {
+            return Ok(None);
+        }
+        let mut try_prefix = |len: usize| {
+            let data = match encoding {
+                JobReadEncoding::Base64 => std::borrow::Cow::Owned(STANDARD.encode(&bytes[..len])),
+                JobReadEncoding::Text => String::from_utf8_lossy(&bytes[..len]),
+            };
+            project(OutputChunk {
+                data: &data,
+                next_offset: self.offset + len as u64,
+                retained_complete: self.retained_complete(len),
+            })
+        };
+        if let Some(full) = try_prefix(bytes.len())? {
+            return Ok(Some((full, bytes.len())));
+        }
+        let mut best = None;
+        let (mut low, mut high) = (1, bytes.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let mut n = mid;
+            if encoding == JobReadEncoding::Text {
+                // Advance past one whole scalar (or one lossy replacement).
+                // A valid UTF-8 prefix can end at most three bytes later.
+                if let Err(error) = std::str::from_utf8(&bytes[..mid]) {
+                    let mut start = error.valid_up_to();
+                    for chunk in bytes[start..].utf8_chunks() {
+                        if start + chunk.valid().len() >= mid {
+                            while !chunk.valid().is_char_boundary(n - start) {
+                                n += 1;
+                            }
+                            break;
+                        }
+                        start += chunk.valid().len() + chunk.invalid().len();
+                        if start >= mid {
+                            n = start;
+                            break;
+                        }
+                    }
+                }
+            }
+            if n < high {
+                if let Some(result) = try_prefix(n)? {
+                    best = Some((result, n));
+                    low = n + 1;
+                    continue;
+                }
+            }
+            high = mid;
+        }
+        Ok(best)
+    }
+
     /// Render retained bytes and return the raw prefix represented in the result.
     /// Pure projection: recording delivery or advancing an ACK belongs to the host.
     pub fn render(
@@ -23,12 +109,30 @@ impl OutputPage {
         self.offset
             .checked_add(bytes.len() as u64)
             .ok_or("Job output continuation offset overflow")?;
-        let truncated = self.truncated.then(|| {
-            format!(
-                "truncated retained={} total={}",
-                self.retained_bytes, self.total_bytes
-            )
-        });
+        let truncated = if self
+            .capture()
+            .is_some_and(|capture| capture.exact_total().is_none())
+        {
+            Some(format!(
+                "{}drain_incomplete retained={} observed={}",
+                if self.truncated { "truncated " } else { "" },
+                self.retained_bytes,
+                self.observed_bytes
+            ))
+        } else {
+            self.truncated.then(|| {
+                format!(
+                    "truncated retained={} {}={}",
+                    self.retained_bytes,
+                    if self.exact_total().is_some() {
+                        "total"
+                    } else {
+                        "observed"
+                    },
+                    self.exact_total().unwrap_or(self.observed_bytes)
+                )
+            })
+        };
         let fits = |raw: usize, body: usize, newline: bool| {
             let next = self.offset + raw as u64;
             let more = next < self.retained_bytes;
@@ -118,7 +222,8 @@ mod tests {
             next_offset: None,
             writer_finished: true,
             truncated: false,
-            total_bytes: bytes.len() as u64,
+            source: super::super::OutputSource::Materialized,
+            observed_bytes: bytes.len() as u64,
             retained_bytes: bytes.len() as u64,
         }
     }

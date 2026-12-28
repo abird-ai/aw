@@ -550,6 +550,34 @@ fn rollback_receipt_marker(result: &mut CallToolResult, placement: ReceiptMarker
     }
 }
 
+/// Decorate an indivisible result. Unlike text fitting this never shortens
+/// represented output, so a successful projection can safely earn read credit.
+pub fn decorate_exact_result(
+    profile: ReceiptProfile,
+    operation: OperationId,
+    mut result: CallToolResult,
+    host_timestamp: Option<u64>,
+    ceiling: SerializedResultBytes,
+) -> Result<CallToolResult> {
+    validate_complete_result(&result)?;
+    if profile.timestamps(operation) {
+        let ts = stored_receipt_timestamp(&result)
+            .or(host_timestamp)
+            .ok_or(Error::Config("timestamped receipt requires host timestamp"))?;
+        set_stored_receipt_timestamp(&mut result, ts)?;
+        if !has_visible_receipt_timestamp(&result, ts) {
+            append_receipt_marker(&mut result, &format!("ts={ts}"))?;
+        }
+    }
+    validate_complete_result(&result)?;
+    if serialized_result_len(&result)? > ceiling.get() {
+        return Err(Error::Limit(
+            "complete receipt exceeds serialized result ceiling",
+        ));
+    }
+    Ok(result)
+}
+
 /// Apply shared receipt policy and fit one complete result.
 ///
 /// Stored receipt time is immutable replay state. The body is first fitted

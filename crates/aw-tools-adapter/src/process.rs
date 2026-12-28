@@ -148,7 +148,7 @@ impl PipeSpec {
         command.args(self.args).current_dir(self.root).env_clear();
         command.envs(self.env);
         Ok(PreparedPipeLaunch {
-            command,
+            command: aw_process::Launch::direct(command),
             stdin_open: self.stdin_open,
             pins: (),
             containment: ContainmentRequirement::BestAvailable,
@@ -668,7 +668,7 @@ impl ProcessReceipt {
         matches!(
             self.outcome(),
             Outcome::Exited(_) | Outcome::ExitedBySignal(_)
-        ) && self.output_complete()
+        ) && !self.terminal.status().incomplete
     }
 
     pub const fn stop_record(&self) -> Option<StopRecord> {
@@ -685,10 +685,7 @@ impl ProcessReceipt {
 
     pub fn stop_proof(&self) -> StopProof {
         let terminal = self.terminal;
-        if !terminal.output.complete()
-            || terminal
-                .stop
-                .is_some_and(|record| record.evidence == StopEvidence::Unknown)
+        if terminal.status().incomplete
             || (terminal.exit == RunnerExit::Unknown && terminal.stop_reason().is_none())
         {
             StopProof::Unknown(terminal.output)
@@ -793,7 +790,7 @@ pub use aw_process::SpawnOnce;
 /// model arguments select this capability. The Process runtime owns
 /// Scope selection, stdio, launch and terminal facts.
 pub struct PreparedPipeLaunch<P = ()> {
-    command: Command,
+    command: aw_process::Launch,
     stdin_open: bool,
     pins: P,
     containment: ContainmentRequirement,
@@ -802,7 +799,17 @@ pub struct PreparedPipeLaunch<P = ()> {
 impl<P> PreparedPipeLaunch<P> {
     pub fn from_trusted_command(command: std::process::Command, stdin_open: bool, pins: P) -> Self {
         Self {
-            command: Command::from(command),
+            command: aw_process::Launch::direct(Command::from(command)),
+            stdin_open,
+            pins,
+            containment: ContainmentRequirement::BestAvailable,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_launch(command: aw_process::Launch, stdin_open: bool, pins: P) -> Self {
+        Self {
+            command,
             stdin_open,
             pins,
             containment: ContainmentRequirement::BestAvailable,
@@ -1166,7 +1173,7 @@ impl PipeProcess {
     }
 
     async fn spawn_command_inner(
-        command: Command,
+        command: aw_process::Launch,
         stdin_open: bool,
         target: SpawnOutputTarget,
         event_sink: Option<Arc<dyn ExecutionEventSink>>,
@@ -1174,7 +1181,7 @@ impl PipeProcess {
         containment: ContainmentRequirement,
     ) -> std::result::Result<Self, PipeLaunchFailure> {
         let output = Self::prepare_outputs(target).map_err(PipeLaunchFailure::NotStarted)?;
-        let process = aw_process::Process::spawn_with_containment(
+        let process = aw_process::Process::spawn_prepared(
             command,
             aw_process::SpawnOptions {
                 stdin_open,

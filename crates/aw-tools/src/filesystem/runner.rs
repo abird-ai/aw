@@ -6,6 +6,7 @@
 //! incomplete reader/drain state is an independent `Status::incomplete` fact
 //! and never erases an otherwise known physical/semantic process outcome.
 use super::{batch::Status, status::Primary};
+pub use crate::execution_stop::Cleanup;
 use crate::execution_stop::{StopReason, StopRecord};
 use std::fmt::{self, Write as _};
 
@@ -38,28 +39,66 @@ impl fmt::Display for ProcessExit {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Drain {
+    Eof,
+    CutShort,
+    ReadError,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SinkState {
+    NotAttached,
+    Finished,
+    Failed,
+    #[default]
+    Unknown,
+}
+
+/// Observed bytes need not have reached a sink; a full sink need not prevent EOF.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamCapture {
+    pub observed_bytes: u64,
+    pub drain: Drain,
+    pub sink: SinkState,
+    pub truncated: bool,
+}
+
+impl StreamCapture {
+    pub const fn exact_total(self) -> Option<u64> {
+        match self.drain {
+            Drain::Eof => Some(self.observed_bytes),
+            _ => None,
+        }
+    }
+    pub const fn complete(self) -> bool {
+        matches!(self.drain, Drain::Eof)
+            && matches!(self.sink, SinkState::NotAttached | SinkState::Finished)
+    }
+    pub const fn failed(self) -> bool {
+        matches!(self.drain, Drain::ReadError) || matches!(self.sink, SinkState::Failed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessOutputMeta {
-    /// Bytes observed by AW. Exact produced bytes are known only when the stream is complete.
-    pub stdout_bytes: u64,
-    /// Bytes observed by AW. Exact produced bytes are known only when the stream is complete.
-    pub stderr_bytes: u64,
-    pub stdout_truncated: bool,
-    pub stderr_truncated: bool,
-    pub stdout_complete: bool,
-    pub stderr_complete: bool,
+    pub stdout: StreamCapture,
+    pub stderr: StreamCapture,
 }
 
 impl ProcessOutputMeta {
     pub const fn complete(&self) -> bool {
-        self.stdout_complete && self.stderr_complete
+        self.stdout.complete() && self.stderr.complete()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessTerminal {
     pub exit: ProcessExit,
-    /// Final factual semantic/housekeeping stop record, if any.
+    /// Semantic request with reconciled command evidence.
     pub stop: Option<StopRecord>,
+    pub cleanup: Option<Cleanup>,
     /// Live contained work observed before final cleanup.
     pub occupancy: Occupancy,
     pub output: ProcessOutputMeta,
@@ -88,16 +127,75 @@ impl ProcessTerminal {
             // Retained stdout/stderr truncation is observability only.
             more: false,
             incomplete: !self.output.complete()
+                || matches!(self.cleanup, Some(Cleanup::Failed | Cleanup::Unknown))
                 || self.stop.is_some_and(|record| {
                     record.evidence == crate::execution_stop::StopEvidence::Unknown
                 }),
         }
     }
 
+    /// A shell promises to finish its work, not just exit its leader.
+    pub fn shell_status(self) -> Status {
+        let mut status = self.status();
+        if status.primary == Primary::Ok
+            && (self.occupancy == Occupancy::Live
+                || self.cleanup == Some(Cleanup::Failed)
+                || self.output.stdout.failed()
+                || self.output.stderr.failed())
+        {
+            status.primary = Primary::Fail;
+        }
+        status
+    }
+
     pub(crate) fn append_exit_and_stop(&self, content: &mut String) {
         write!(content, "exit={}", self.exit).expect("String write");
         if let Some(reason) = self.stop_reason() {
             write!(content, " stop={}", reason.as_str()).expect("String write");
+        } else if let Some(reason) = self.stop.and_then(|record| record.reason) {
+            write!(content, " requested={}", reason.as_str()).expect("String write");
+        }
+        match self.occupancy {
+            Occupancy::Empty => {}
+            Occupancy::Live => content.push_str(" occupancy=live"),
+            Occupancy::Unknown => content.push_str(" occupancy=unknown"),
+        }
+        match self.cleanup {
+            Some(Cleanup::Failed) => content.push_str(" cleanup=failed"),
+            Some(Cleanup::Unknown) => content.push_str(" cleanup=unknown"),
+            _ => {}
+        }
+        for (name, stream) in [
+            ("stdout", self.output.stdout),
+            ("stderr", self.output.stderr),
+        ] {
+            if stream.failed() {
+                write!(content, " {name}_capture_error").expect("String write");
+            }
+        }
+    }
+
+    /// The aggregate status has an 8 KiB ceiling for 64 nodes. Keep the
+    /// command and per-stream verdicts here; full evidence lives on each node.
+    pub(super) fn append_graph_detail(self, text: &mut String) {
+        write!(text, "exit={}", self.exit).expect("string");
+        if let Some(reason) = self.stop_reason() {
+            write!(text, " stop={}", reason.as_str()).expect("string");
+        }
+        if self.occupancy == Occupancy::Live {
+            text.push_str(" tree=live");
+        }
+        if self.occupancy == Occupancy::Unknown {
+            text.push_str(" tree=?");
+        }
+        for (key, stream) in [("out", self.output.stdout), ("err", self.output.stderr)] {
+            let state = match (stream.truncated, stream.complete()) {
+                (false, true) => continue,
+                (true, true) => "truncated",
+                (false, false) => "incomplete",
+                (true, false) => "truncated,incomplete",
+            };
+            write!(text, " {key}={state}").expect("string");
         }
     }
 
@@ -111,13 +209,13 @@ impl ProcessTerminal {
         for (field, stdout, stderr) in [
             (
                 "truncated",
-                self.output.stdout_truncated,
-                self.output.stderr_truncated,
+                self.output.stdout.truncated,
+                self.output.stderr.truncated,
             ),
             (
                 "incomplete",
-                !self.output.stdout_complete,
-                !self.output.stderr_complete,
+                !self.output.stdout.complete(),
+                !self.output.stderr.complete(),
             ),
         ] {
             let streams = match (stdout, stderr) {
@@ -135,18 +233,18 @@ impl ProcessTerminal {
     /// remain only in their dedicated retained streams.
     pub fn compact_result(self) -> String {
         let mut result = String::with_capacity(128);
-        result.push_str(self.status().primary.as_str());
+        result.push_str(self.shell_status().primary.as_str());
         result.push(' ');
         self.append_exit_and_stop(&mut result);
         write!(
             result,
             " stdout={} stderr={} stdout_truncated={} stderr_truncated={} stdout_complete={} stderr_complete={}",
-            self.output.stdout_bytes,
-            self.output.stderr_bytes,
-            self.output.stdout_truncated,
-            self.output.stderr_truncated,
-            self.output.stdout_complete,
-            self.output.stderr_complete
+            self.output.stdout.observed_bytes,
+            self.output.stderr.observed_bytes,
+            self.output.stdout.truncated,
+            self.output.stderr.truncated,
+            self.output.stdout.complete(),
+            self.output.stderr.complete()
         ).expect("String write");
         result
     }
@@ -186,6 +284,7 @@ impl StopProof {
                 exit: ProcessExit::Unknown,
                 stop: None,
                 occupancy: Occupancy::Unknown,
+                cleanup: None,
                 output,
             },
         }
@@ -197,13 +296,22 @@ mod tests {
     use super::*;
 
     fn output(complete: bool, truncated: bool) -> ProcessOutputMeta {
-        ProcessOutputMeta {
-            stdout_bytes: 100,
-            stderr_bytes: 7,
-            stdout_truncated: truncated,
-            stderr_truncated: false,
-            stdout_complete: complete,
-            stderr_complete: complete,
+        {
+            use crate::filesystem::runner::{Drain, SinkState, StreamCapture};
+            ProcessOutputMeta {
+                stdout: StreamCapture {
+                    observed_bytes: 100,
+                    drain: if complete { Drain::Eof } else { Drain::Unknown },
+                    sink: SinkState::Finished,
+                    truncated,
+                },
+                stderr: StreamCapture {
+                    observed_bytes: 7,
+                    drain: if complete { Drain::Eof } else { Drain::Unknown },
+                    sink: SinkState::Finished,
+                    truncated: false,
+                },
+            }
         }
     }
 
@@ -213,6 +321,7 @@ mod tests {
             exit: ProcessExit::Code(0),
             stop: None,
             occupancy: Occupancy::Empty,
+            cleanup: None,
             output: output(true, true),
         };
         assert_eq!(
@@ -229,11 +338,15 @@ mod tests {
         assert_eq!(terminal.status_detail(), "exit=0 truncated=stdout");
         let terminal = ProcessTerminal {
             output: ProcessOutputMeta {
-                stdout_truncated: false,
-                stderr_truncated: true,
-                stdout_complete: false,
-                stderr_complete: true,
-                ..terminal.output
+                stdout: StreamCapture {
+                    drain: Drain::CutShort,
+                    truncated: false,
+                    ..terminal.output.stdout
+                },
+                stderr: StreamCapture {
+                    truncated: true,
+                    ..terminal.output.stderr
+                },
             },
             ..terminal
         };
@@ -251,6 +364,7 @@ mod tests {
                     exit,
                     stop: None,
                     occupancy: Occupancy::Empty,
+                    cleanup: None,
                     output: output(true, false),
                 }
                 .status()
@@ -262,6 +376,7 @@ mod tests {
             exit: ProcessExit::Signal(11),
             stop: None,
             occupancy: Occupancy::Empty,
+            cleanup: None,
             output: output(true, false),
         };
         assert!(signal.status_detail().contains("exit=signal:11"));
@@ -287,6 +402,7 @@ mod tests {
                 exit,
                 stop: None,
                 occupancy: Occupancy::Unknown,
+                cleanup: None,
                 output: output(false, false),
             }
             .status();
@@ -302,6 +418,7 @@ mod tests {
             exit: ProcessExit::Unknown,
             stop: Some(StopRecord::stopped(StopReason::Timeout)),
             occupancy: Occupancy::Empty,
+            cleanup: None,
             output: output(true, false),
         };
         assert_eq!(terminal.status().primary, Primary::Fail);

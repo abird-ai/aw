@@ -51,10 +51,26 @@ pub struct StopRecord {
     pub evidence: StopEvidence,
 }
 
+/// Outcome of the final scope sweep. Not the command's cause or proof
+/// that the whole workload is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cleanup {
+    Signalled,
+    NoTarget,
+    Failed,
+    Unknown,
+}
+
 /// Host-neutral execution evidence, separate from Job wake events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExecutionLifecycleEvent {
-    ProcessStop { record: StopRecord },
+    ProcessStop {
+        record: StopRecord,
+    },
+    /// Launched custody lost before normal settlement.
+    ProcessAbandoned {
+        cleanup: Option<Cleanup>,
+    },
 }
 
 /// Optional observation hook for execution evidence.

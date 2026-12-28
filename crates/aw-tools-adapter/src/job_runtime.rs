@@ -3632,7 +3632,7 @@ mod tests {
             .unwrap();
         assert_eq!(stdout.bytes, b"12345678");
         assert!(stdout.truncated);
-        assert_eq!(stdout.total_bytes, 15);
+        assert_eq!(stdout.observed_bytes, 15);
         assert_eq!(stdout.retained_bytes, 8);
         let result = host
             .manager()
@@ -3860,7 +3860,7 @@ mod tests {
             .manager()
             .render_job_status(&id)
             .unwrap();
-        assert!(rendered.starts_with("revoked bash "));
+        assert!(rendered.starts_with("revoked graph\n1 "));
         assert!(rendered.contains("stop=cancelled"));
         let _ = fs::remove_dir_all(root);
     }

@@ -2933,29 +2933,24 @@ impl JobHost {
         coordinate: usize,
         terminal: aw_tools::filesystem::runner::ProcessTerminal,
     ) -> Result<aw_tools::filesystem::runner::ProcessTerminal> {
-        use aw_tools::filesystem::{
-            job_manager::OutputStream,
-            runner::{ProcessOutputMeta, ProcessTerminal},
-        };
-        let (stdout, stdout_finished) = self
-            .manager
-            .output_summary(id, coordinate, OutputStream::Stdout)
-            .map_err(|_| Error::Protocol("ShellNode stdout summary unavailable"))?;
-        let (stderr, stderr_finished) = self
-            .manager
-            .output_summary(id, coordinate, OutputStream::Stderr)
-            .map_err(|_| Error::Protocol("ShellNode stderr summary unavailable"))?;
-        Ok(ProcessTerminal {
-            output: ProcessOutputMeta {
-                stdout_bytes: stdout.total_bytes,
-                stderr_bytes: stderr.total_bytes,
-                stdout_truncated: stdout.truncated,
-                stderr_truncated: stderr.truncated,
-                stdout_complete: terminal.output.stdout_complete && stdout_finished,
-                stderr_complete: terminal.output.stderr_complete && stderr_finished,
-            },
-            ..terminal
-        })
+        use aw_tools::filesystem::{job_manager::OutputStream, runner::SinkState};
+        let mut terminal = terminal;
+        for (stream, capture) in [
+            (OutputStream::Stdout, &mut terminal.output.stdout),
+            (OutputStream::Stderr, &mut terminal.output.stderr),
+        ] {
+            let (summary, finished) = self
+                .manager
+                .output_summary(id, coordinate, stream)
+                .map_err(|_| Error::Protocol("ShellNode output summary unavailable"))?;
+            capture.truncated = summary.truncated;
+            if (!finished || summary.total_bytes != capture.observed_bytes)
+                && capture.sink != SinkState::Failed
+            {
+                capture.sink = SinkState::Unknown;
+            }
+        }
+        Ok(terminal)
     }
 
     async fn execute_shell_node(
@@ -3065,7 +3060,7 @@ impl JobHost {
         let execution_deadline = tokio::time::Instant::now() + prepared.timeout;
 
         let launch = match prepared.launch {
-            shell::ShellLaunch::Local(launch) => launch,
+            shell::ShellLaunch::Local(launch) => *launch,
             shell::ShellLaunch::Source(executor) => {
                 // The original sealed node owns these streams and this
                 // deadline. The trusted source driver owns source custody,
@@ -3295,8 +3290,8 @@ impl JobHost {
                 .closed_scope_quiescent()
                 .then_some(ProcessReleaseEvidence::ClosedScopeEmpty),
         );
-        let mut status = receipt.runner_status();
         let terminal = self.retained_process_terminal(id, coordinate, receipt.runner_terminal())?;
+        let mut status = terminal.shell_status();
         let content = if let ControlFlow::Continue(Err(error)) = input {
             // The Job failed to deliver stdin even if the command exited zero.
             if status.primary == Primary::Ok {
@@ -3341,7 +3336,7 @@ impl JobHost {
                     self.retained_process_terminal(id, coordinate, receipt.runner_terminal())?;
                 (
                     Some(terminal),
-                    receipt.runner_status(),
+                    terminal.shell_status(),
                     terminal.compact_result(),
                 )
             }

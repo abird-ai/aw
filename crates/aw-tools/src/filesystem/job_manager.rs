@@ -9,7 +9,7 @@ use super::{
     job::{
         Action, Error as JobError, Job, JournalError, Lifecycle, NodeState, StopReason, Transition,
     },
-    runner::ProcessTerminal,
+    runner::{ProcessTerminal, StreamCapture},
     status::Primary,
 };
 use crate::{
@@ -32,7 +32,7 @@ use std::{
 use tokio::sync::{futures::Notified, watch, Notify};
 
 mod output_page;
-pub use output_page::JobReadEncoding;
+pub use output_page::{JobReadEncoding, OutputChunk};
 
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 256;
 pub const DEFAULT_MAX_EXPOSED_JOBS: usize = DEFAULT_MAX_RETAINED_JOBS;
@@ -460,13 +460,23 @@ pub struct OutputPage {
     /// Retention truncation is observability only; it never mutates Graph
     /// completion/incomplete semantics.
     pub truncated: bool,
-    pub total_bytes: u64,
+    pub observed_bytes: u64,
     pub retained_bytes: u64,
+    pub source: OutputSource,
+}
+
+/// Writer closure seals retention; only the producer can attest completeness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputSource {
+    Pending,
+    Pipe(StreamCapture),
+    Materialized,
 }
 
 /// Names the exact spool and byte range behind a staged page. Keeping the
 /// handle neither enrolls a consumer nor permits reading after retirement.
 pub struct StagedOutputRange {
+    owner: OutputOwner,
     output: Arc<Mutex<OwnedOutput>>,
     coordinate: usize,
     stream: OutputStream,
@@ -509,12 +519,15 @@ pub enum OutputPosition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputAck {
+    /// Remaining logical obligation for the selected lease(s), not other owners.
+    pub outstanding: OutputObligation,
     pub changed: bool,
     pub released: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputOwnerState {
+    pub delivered_through: Option<u64>,
     pub through: u64,
     pub acknowledged: bool,
     pub released: bool,
@@ -612,11 +625,22 @@ struct OwnedOutput {
     gate: Arc<SpoolWriters>,
     owners: BTreeMap<OutputOwner, OwnerAck>,
     writer_finished: bool,
+    source: OutputSource,
     released: bool,
     #[cfg(feature = "async")]
     change: Option<watch::Sender<u64>>,
 }
 impl OwnedOutput {
+    fn obligation(&self, lease: &OwnerAck) -> OutputObligation {
+        let unacked_bytes = self.spool.retained_bytes().saturating_sub(lease.through);
+        OutputObligation {
+            unacked_bytes,
+            pending_streams: usize::from(
+                !self.released && (!lease.acknowledged || unacked_bytes != 0),
+            ),
+        }
+    }
+
     #[cfg(feature = "async")]
     fn signal(&self) {
         if let Some(change) = &self.change {
@@ -655,6 +679,7 @@ impl OwnedOutput {
             gate,
             owners: owner_set,
             writer_finished: false,
+            source: OutputSource::Pending,
             released: false,
             #[cfg(feature = "async")]
             change: None,
@@ -676,6 +701,7 @@ impl OwnedOutput {
             gate,
             owners: owner_set,
             writer_finished: false,
+            source: OutputSource::Pending,
             released: false,
             #[cfg(feature = "async")]
             change: None,
@@ -697,6 +723,7 @@ impl OwnedOutput {
             gate,
             owners: owner_set,
             writer_finished: false,
+            source: OutputSource::Pending,
             released: false,
             #[cfg(feature = "async")]
             change: None,
@@ -716,6 +743,9 @@ impl OwnedOutput {
             return Err(Error::OutputFailure);
         }
         self.writer_finished = true;
+        if spool_result.is_err() {
+            self.source = OutputSource::Pending;
+        }
         let release_result = self.maybe_release();
         #[cfg(feature = "async")]
         self.signal();
@@ -799,8 +829,9 @@ impl OwnedOutput {
             next_offset: (next < summary.retained_bytes).then_some(next),
             writer_finished: self.writer_finished,
             truncated: summary.truncated,
-            total_bytes: summary.total_bytes,
+            observed_bytes: summary.total_bytes,
             retained_bytes: summary.retained_bytes,
+            source: self.source,
         })
     }
 
@@ -815,6 +846,7 @@ impl OwnedOutput {
             return Err(Error::InvalidOutput);
         }
         Ok(Some(OutputAck {
+            outstanding: Default::default(),
             changed: false,
             released: true,
         }))
@@ -933,6 +965,32 @@ pub struct NodeStatus {
     pub revision: u64,
     pub journal_unknown: bool,
     pub terminal: Option<ProcessTerminal>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputObligation {
+    pub unacked_bytes: u64,
+    pub pending_streams: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobObservation {
+    pub reference: crate::execution_ref::JobRef,
+    pub kind: FiniteJobKind,
+    pub description: Option<crate::ExecutionDescription>,
+    pub snapshot: Snapshot,
+    pub node: Option<NodeStatus>,
+    pub outstanding: OutputObligation,
+}
+impl JobObservation {
+    pub fn running_process(&self) -> bool {
+        !self.snapshot.journal_unknown
+            && self.snapshot.lifecycle == Lifecycle::Running
+            && self
+                .node
+                .as_ref()
+                .is_some_and(|n| matches!(n.state, NodeState::Running { .. }) && n.tool.is_shell())
+    }
 }
 
 /// Metadata and optional wake from one exposed Task at one manager revision.
@@ -1118,6 +1176,12 @@ struct ManagedJob {
 }
 
 impl ManagedJob {
+    fn job_owner(&self) -> Result<OutputOwner, Error> {
+        let mut hash = Sha256::new();
+        hash.update(b"aw-tools-job-output-owner-v1\0");
+        hash.update(self.job.binding());
+        OutputOwner::new(hash.finalize().into())
+    }
     fn consumer_owner(&self, scope: [u8; 32]) -> Result<OutputOwner, Error> {
         if scope == [0; 32] {
             return Err(Error::InvalidOutput);
@@ -1781,12 +1845,14 @@ impl JobManager {
     }
 
     fn snapshot(id: &str, managed: &ManagedJob) -> Snapshot {
-        let label = if managed.job.total() == 1 {
+        let single =
+            managed.job.total() == 1 && managed.projection_kind != Some(FiniteJobKind::Graph);
+        let label = if single {
             managed.job.graph().steps()[0].tool.name().to_owned()
         } else {
             "graph".into()
         };
-        let detail = (managed.job.total() == 1)
+        let detail = single
             .then(|| managed.process_terminals.get(&1).copied())
             .flatten()
             .map(ProcessTerminal::status_detail);
@@ -1916,6 +1982,10 @@ impl JobManager {
         if !managed.visibility.is_exposed() {
             return Err(Error::NotExposed);
         }
+        Self::node_status(managed, coordinate)
+    }
+
+    fn node_status(managed: &ManagedJob, coordinate: usize) -> Result<NodeStatus, Error> {
         let node = managed.job.state(coordinate).ok_or(Error::InvalidPlans)?;
         Ok(NodeStatus {
             tool: managed.job.graph().steps()[coordinate - 1].tool,
@@ -2002,7 +2072,7 @@ impl JobManager {
                 }
                 if let Some(terminal) = managed.process_terminals.get(&coordinate).copied() {
                     label.push(' ');
-                    label.push_str(&terminal.status_detail());
+                    terminal.append_graph_detail(&mut label);
                 }
                 label
             }
@@ -2017,7 +2087,7 @@ impl JobManager {
         }
         let snapshot = Self::snapshot(id, managed);
         let mut rendered = snapshot.header();
-        if managed.job.total() == 1 {
+        if managed.job.total() == 1 && managed.projection_kind != Some(FiniteJobKind::Graph) {
             return Ok(rendered);
         }
         let mut start = 1usize;
@@ -2068,6 +2138,51 @@ impl JobManager {
 
     pub fn get(&self, id: &str) -> Result<Snapshot, Error> {
         self.with_exposed(id, |managed| Self::snapshot(id, managed))
+    }
+
+    /// One exposed revision and this owner's obligations, without reading or
+    /// crediting output. Hosts still authorize the reference and the owner.
+    pub fn observe_for_owner(
+        &self,
+        reference: &crate::execution_ref::JobRef,
+        owner: OutputOwner,
+    ) -> Result<JobObservation, Error> {
+        let id = reference.job().as_str();
+        self.with_exposed(id, |managed| {
+            let kind = managed.projection_kind.ok_or(Error::InvalidPlans)?;
+            let coordinate = reference
+                .node()
+                .map(|n| n.get() as usize)
+                .or((kind == FiniteJobKind::Process).then_some(1));
+            let node = coordinate
+                .map(|n| Self::node_status(managed, n))
+                .transpose()?;
+            let mut outstanding = OutputObligation::default();
+            let mut known = owner == managed.job_owner()?;
+            for ((index, _), handle) in &managed.outputs {
+                if coordinate.is_some_and(|n| n != *index) {
+                    continue;
+                }
+                let output = handle.lock().map_err(|_| Error::Poisoned)?;
+                if let Some(lease) = output.owners.get(&owner) {
+                    known = true;
+                    let pending = output.obligation(lease);
+                    outstanding.unacked_bytes += pending.unacked_bytes;
+                    outstanding.pending_streams += pending.pending_streams;
+                }
+            }
+            if !known {
+                return Err(Error::InvalidOutput);
+            }
+            Ok(JobObservation {
+                reference: reference.clone(),
+                kind,
+                node,
+                outstanding,
+                description: managed.job.graph().description().cloned(),
+                snapshot: Self::snapshot(id, managed),
+            })
+        })?
     }
 
     /// After subscribing, sample the exposed owner under one lock. With a
@@ -2419,6 +2534,17 @@ impl JobManager {
                 // Publish the Process facts before waking readers of this revision.
                 if let (Some(terminal), Some(node)) = (terminal, proposal.node) {
                     managed.process_terminals.insert(node, *terminal);
+                    for (stream, capture) in [
+                        (OutputStream::Stdout, terminal.output.stdout),
+                        (OutputStream::Stderr, terminal.output.stderr),
+                    ] {
+                        if let Some(handle) = managed.outputs.get(&(node, stream)) {
+                            // A poisoned spool remains unreadable. Never unwind a committed transition.
+                            if let Ok(mut output) = handle.lock() {
+                                output.source = OutputSource::Pipe(capture);
+                            }
+                        }
+                    }
                 }
                 managed
                     .advance_revision()
@@ -2463,10 +2589,7 @@ impl JobManager {
     pub fn job_output_owner(&self, id: &str) -> Result<OutputOwner, Error> {
         let state = self.state.lock().map_err(|_| Error::Poisoned)?;
         let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
-        let mut hash = Sha256::new();
-        hash.update(b"aw-tools-job-output-owner-v1\0");
-        hash.update(managed.job.binding());
-        OutputOwner::new(hash.finalize().into())
+        managed.job_owner()
     }
 
     /// Host-scoped model/SDK consumer lease. Hosts must hash an authenticated,
@@ -2882,9 +3005,15 @@ impl JobManager {
             return Err(Error::InvalidOutput);
         }
         for (stream, output) in outputs {
-            #[cfg(feature = "async")]
             {
-                output.lock().map_err(|_| Error::Poisoned)?.change = Some(managed.change.clone());
+                let mut writer = output.lock().map_err(|_| Error::Poisoned)?;
+                if stream == OutputStream::Result {
+                    writer.source = OutputSource::Materialized;
+                }
+                #[cfg(feature = "async")]
+                {
+                    writer.change = Some(managed.change.clone());
+                }
             }
             managed.outputs.insert((coordinate, stream), output);
         }
@@ -3363,6 +3492,7 @@ impl JobManager {
         let output = output.lock().map_err(|_| Error::Poisoned)?;
         let ack = output.owners.get(&owner).ok_or(Error::InvalidOutput)?;
         Ok(OutputOwnerState {
+            delivered_through: ack.delivered_once.then_some(ack.delivered_through),
             through: ack.through,
             acknowledged: ack.acknowledged,
             released: output.released,
@@ -3403,6 +3533,7 @@ impl JobManager {
             .map_err(|_| Error::Poisoned)?
             .read_for_owner(owner, position, limit)?;
         let range = StagedOutputRange {
+            owner,
             output,
             coordinate,
             stream,
@@ -3450,6 +3581,30 @@ impl JobManager {
         output.mark_delivered_for_owner(owner, start, count)
     }
 
+    /// Credit only the final represented prefix on this original owner's lease.
+    /// A tail beyond a gap can be returned, but cannot bridge that gap.
+    pub fn credit_staged_output(
+        &self,
+        id: &str,
+        range: StagedOutputRange,
+        represented: usize,
+    ) -> Result<(), Error> {
+        self.with_known_output_mutation(id, range.coordinate, range.stream, |managed, output| {
+            if !managed.visibility.is_exposed() {
+                return Err(Error::NotExposed);
+            }
+            if !Arc::ptr_eq(
+                &managed.outputs[&(range.coordinate, range.stream)],
+                &range.output,
+            ) || represented > range.count
+                || (represented == 0 && range.count != 0)
+            {
+                return Err(Error::InvalidOutput);
+            }
+            output.mark_delivered_for_owner(range.owner, range.start, represented)
+        })
+    }
+
     /// Enroll one authenticated consumer and credit only a contiguous, already
     /// projected page. A gap, invalid page, full owner set or released stream
     /// leaves every lease and watermark unchanged.
@@ -3476,6 +3631,9 @@ impl JobManager {
             }
             let owner = managed.consumer_owner(scope)?;
             let mut output = current.lock().map_err(|_| Error::Poisoned)?;
+            if !output.owners.contains_key(&range.owner) || (represented == 0 && range.count != 0) {
+                return Err(Error::InvalidOutput);
+            }
             let end = output.delivery_end(range.start, represented)?;
             let current = output.owners.get(&owner);
             let mut next = current.copied().unwrap_or_default();
@@ -3661,6 +3819,7 @@ impl JobManager {
             // an explicitly requested nonexistent stream remains invalid.
             return if view.is_none() && !enrolled_only {
                 Ok(OutputAck {
+                    outstanding: Default::default(),
                     changed: false,
                     released: true,
                 })
@@ -3709,13 +3868,18 @@ impl JobManager {
         for output in &mut outputs {
             output.maybe_release().map_err(|_| {
                 Error::OutputAckCommitted(OutputAck {
+                    outstanding: Default::default(),
                     changed,
                     released: false,
                 })
             })?;
             released &= output.released;
         }
-        Ok(OutputAck { changed, released })
+        Ok(OutputAck {
+            changed,
+            released,
+            outstanding: OutputObligation::default(),
+        })
     }
 
     /// Strict public ACK: an owner cannot acknowledge bytes not credited by a
@@ -3777,6 +3941,7 @@ impl JobManager {
             }
             if current.acknowledged && through <= current.through {
                 return Ok(OutputAck {
+                    outstanding: output.obligation(current),
                     changed: false,
                     released: false,
                 });
@@ -3788,13 +3953,16 @@ impl JobManager {
             let current = output.owners.get_mut(&owner).ok_or(Error::InvalidOutput)?;
             current.through = current.through.max(through);
             current.acknowledged = true;
+            let outstanding = output.obligation(&output.owners[&owner]);
             let released = output.maybe_release().map_err(|_| {
                 Error::OutputAckCommitted(OutputAck {
                     changed: true,
+                    outstanding,
                     released: output.released,
                 })
             })?;
             Ok(OutputAck {
+                outstanding,
                 changed: true,
                 released,
             })
@@ -3817,13 +3985,14 @@ impl JobManager {
                 return Ok(ack);
             }
             let retained = output.spool.retained_bytes();
-            let current = output.owners.get_mut(&owner).ok_or(Error::InvalidOutput)?;
+            let current = output.owners.get(&owner).ok_or(Error::InvalidOutput)?;
             // Physical prefix compaction never rewrites an owner's logical ACK
             // history. A lost response may therefore replay a watermark beyond the
             // now-retained prefix, but only up to that exact owner's already-recorded
             // high-water mark. New acknowledgements still cannot skip absent bytes.
             if current.acknowledged && through <= current.through {
                 return Ok(OutputAck {
+                    outstanding: output.obligation(current),
                     changed: false,
                     released: false,
                 });
@@ -3831,10 +4000,13 @@ impl JobManager {
             if through > retained {
                 return Err(Error::InvalidOutput);
             }
+            let current = output.owners.get_mut(&owner).expect("checked owner");
             current.through = current.through.max(through);
             current.acknowledged = true;
+            let outstanding = output.obligation(&output.owners[&owner]);
             let released = output.maybe_release()?;
             Ok(OutputAck {
+                outstanding,
                 changed: true,
                 released,
             })
@@ -4739,13 +4911,23 @@ mod tests {
                                 crate::execution_stop::StopReason::RuntimeError,
                             )),
                             occupancy: crate::filesystem::runner::Occupancy::Unknown,
-                            output: ProcessOutputMeta {
-                                stdout_bytes: u64::MAX,
-                                stderr_bytes: u64::MAX,
-                                stdout_truncated: true,
-                                stderr_truncated: true,
-                                stdout_complete: false,
-                                stderr_complete: false,
+                            cleanup: None,
+                            output: {
+                                use crate::filesystem::runner::{Drain, SinkState, StreamCapture};
+                                ProcessOutputMeta {
+                                    stdout: StreamCapture {
+                                        observed_bytes: u64::MAX,
+                                        drain: Drain::Unknown,
+                                        sink: SinkState::Finished,
+                                        truncated: true,
+                                    },
+                                    stderr: StreamCapture {
+                                        observed_bytes: u64::MAX,
+                                        drain: Drain::Unknown,
+                                        sink: SinkState::Finished,
+                                        truncated: true,
+                                    },
+                                }
                             },
                         },
                         status: Status {
@@ -4769,8 +4951,8 @@ mod tests {
             .skip(1)
             .all(|line| line.contains("exit=signal:")
                 && line.contains("stop=runtime_error")
-                && line.contains("truncated=stdout,stderr")
-                && line.contains("incomplete=stdout,stderr")));
+                && line.contains("out=truncated,incomplete")
+                && line.contains("err=truncated,incomplete")));
         assert!(
             rendered.len() <= MAX_COMPACT_JOB_STATUS_BYTES,
             "compact status grew to {} bytes: {rendered}",
@@ -5038,13 +5220,23 @@ mod tests {
             exit: ProcessExit::Code(7),
             stop: None,
             occupancy: crate::filesystem::runner::Occupancy::Empty,
-            output: ProcessOutputMeta {
-                stdout_bytes: 11,
-                stderr_bytes: 3,
-                stdout_truncated: false,
-                stderr_truncated: true,
-                stdout_complete: true,
-                stderr_complete: true,
+            cleanup: None,
+            output: {
+                use crate::filesystem::runner::{Drain, SinkState, StreamCapture};
+                ProcessOutputMeta {
+                    stdout: StreamCapture {
+                        observed_bytes: 11,
+                        drain: Drain::Eof,
+                        sink: SinkState::Finished,
+                        truncated: false,
+                    },
+                    stderr: StreamCapture {
+                        observed_bytes: 3,
+                        drain: Drain::Eof,
+                        sink: SinkState::Finished,
+                        truncated: true,
+                    },
+                }
             },
         };
         let running = manager.exposed_node_status("terminal-facts", 1).unwrap();
@@ -6735,7 +6927,7 @@ mod tests {
             .unwrap();
         assert_eq!(page.bytes, b"abcd");
         assert_eq!(page.retained_bytes, 4);
-        assert_eq!(page.total_bytes, 8);
+        assert_eq!(page.observed_bytes, 8);
         assert_eq!(manager.spool_usage().unwrap().0, 4);
         assert_eq!(
             manager
@@ -6748,6 +6940,7 @@ mod tests {
                 )
                 .unwrap(),
             OutputAck {
+                outstanding: Default::default(),
                 changed: false,
                 released: false,
             },
@@ -6834,6 +7027,7 @@ mod tests {
         assert_eq!(
             one,
             OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: false
             }
@@ -6845,6 +7039,7 @@ mod tests {
         assert_eq!(
             repeat,
             OutputAck {
+                outstanding: Default::default(),
                 changed: false,
                 released: false
             }
@@ -6855,6 +7050,7 @@ mod tests {
         assert_eq!(
             two,
             OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: true
             }
@@ -7426,6 +7622,7 @@ mod tests {
             assert_eq!(
                 manager.finish_output_for_owner("skip-no-output", target, None, owner),
                 Ok(OutputAck {
+                    outstanding: Default::default(),
                     changed: false,
                     released: true,
                 }),
@@ -7466,6 +7663,7 @@ mod tests {
         assert_eq!(
             manager.acknowledge_delivered_output("known-mixed", 1, OutputStream::Result, owner, 4),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: false,
                 released: true
             }),
@@ -7845,6 +8043,7 @@ mod tests {
         assert_eq!(
             manager.finish_output_for_owner(id, None, None, owner),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: false,
             }),
@@ -7860,6 +8059,7 @@ mod tests {
         assert_eq!(
             manager.finish_output_for_owner(id, Some(1), Some(OutputStream::Stderr), other),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: true,
             })
@@ -7919,6 +8119,7 @@ mod tests {
         assert_eq!(
             manager.finish_output_for_owner(id, None, None, owner),
             Err(Error::OutputAckCommitted(OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: false,
             }))
@@ -7927,6 +8128,7 @@ mod tests {
             assert_eq!(
                 manager.output_owner_state(id, 1, stream, owner).unwrap(),
                 OutputOwnerState {
+                    delivered_through: None,
                     through: 6,
                     acknowledged: true,
                     released: stream == OutputStream::Result,
@@ -7938,6 +8140,7 @@ mod tests {
         assert_eq!(
             manager.finish_output_for_owner(id, None, None, owner),
             Err(Error::OutputAckCommitted(OutputAck {
+                outstanding: Default::default(),
                 changed: false,
                 released: false,
             })),
@@ -7946,6 +8149,7 @@ mod tests {
         assert_eq!(
             manager.finish_output_for_owner(id, Some(1), Some(OutputStream::Stderr), owner),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: false,
                 released: true,
             }),
@@ -8063,6 +8267,7 @@ mod tests {
         assert_eq!(
             manager.acknowledge_delivered_output(id, 1, stream, owner, 6),
             Err(Error::OutputAckCommitted(OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: false,
             }))
@@ -8070,6 +8275,7 @@ mod tests {
         assert_eq!(
             manager.output_owner_state(id, 1, stream, owner).unwrap(),
             OutputOwnerState {
+                delivered_through: Some(6),
                 through: 6,
                 acknowledged: true,
                 released: false,
@@ -8079,6 +8285,7 @@ mod tests {
         assert_eq!(
             manager.acknowledge_delivered_output(id, 1, stream, owner, 6),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: false,
                 released: false,
             }),
@@ -8391,6 +8598,7 @@ mod tests {
         assert_eq!(
             manager.finish_consumer_output("consumer-scope", &node, scope),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: false
             })
@@ -8468,6 +8676,7 @@ mod tests {
                 2
             ),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: false,
                 released: true
             })
@@ -8612,6 +8821,7 @@ mod tests {
         assert_eq!(
             manager.acknowledge_delivered_output("released-owner", 1, stream, owner, 6),
             Ok(OutputAck {
+                outstanding: Default::default(),
                 changed: true,
                 released: true
             }),
@@ -8648,6 +8858,7 @@ mod tests {
             assert_eq!(
                 manager.acknowledge_delivered_output("released-owner", 1, stream, owner, offset),
                 Ok(OutputAck {
+                    outstanding: Default::default(),
                     changed: false,
                     released: true
                 }),
@@ -8655,6 +8866,7 @@ mod tests {
             assert_eq!(
                 manager.acknowledge_output("released-owner", 1, stream, owner, offset),
                 Ok(OutputAck {
+                    outstanding: Default::default(),
                     changed: false,
                     released: true
                 }),
@@ -8738,6 +8950,7 @@ mod tests {
                 .output_owner_state("journal-unknown-ack", 1, stream, owner)
                 .unwrap(),
             OutputOwnerState {
+                delivered_through: Some(6),
                 through: 0,
                 acknowledged: false,
                 released: false,
@@ -8781,6 +8994,7 @@ mod tests {
                 .output_owner_state("owner-state", 1, OutputStream::Stdout, job_owner)
                 .unwrap(),
             OutputOwnerState {
+                delivered_through: None,
                 through: 0,
                 acknowledged: false,
                 released: false,
@@ -8794,6 +9008,7 @@ mod tests {
                 .output_owner_state("owner-state", 1, OutputStream::Stdout, job_owner)
                 .unwrap(),
             OutputOwnerState {
+                delivered_through: None,
                 through: 4,
                 acknowledged: true,
                 released: false,
@@ -8804,6 +9019,7 @@ mod tests {
                 .output_owner_state("owner-state", 1, OutputStream::Stdout, task_owner)
                 .unwrap(),
             OutputOwnerState {
+                delivered_through: None,
                 through: 0,
                 acknowledged: false,
                 released: false,
@@ -8823,6 +9039,7 @@ mod tests {
                 .output_owner_state("owner-state", 1, OutputStream::Stdout, job_owner)
                 .unwrap(),
             OutputOwnerState {
+                delivered_through: None,
                 through: 6,
                 acknowledged: true,
                 released: true,
@@ -9015,11 +9232,11 @@ mod tests {
         assert_eq!(out.bytes, b"abc");
         assert_eq!(err.bytes, b"uvw");
         assert_eq!(
-            (out.total_bytes, out.retained_bytes, out.truncated),
+            (out.observed_bytes, out.retained_bytes, out.truncated),
             (6, 3, true)
         );
         assert_eq!(
-            (err.total_bytes, err.retained_bytes, err.truncated),
+            (err.observed_bytes, err.retained_bytes, err.truncated),
             (6, 3, true)
         );
         let _ = std::fs::remove_file(stdout_path);
@@ -9205,7 +9422,7 @@ mod tests {
             .unwrap();
         assert_eq!(page.bytes, b"abcde");
         assert!(page.truncated);
-        assert_eq!(page.total_bytes, 8);
+        assert_eq!(page.observed_bytes, 8);
         assert_eq!(page.retained_bytes, 5);
         assert!(
             manager
@@ -9423,7 +9640,7 @@ mod tests {
             .output_page("t", 1, OutputStream::Stdout, 0, 3)
             .unwrap();
         assert!(output.truncated);
-        assert_eq!(output.total_bytes, 6);
+        assert_eq!(output.observed_bytes, 6);
         assert_eq!(output.retained_bytes, 3);
         assert_eq!(
             manager.get("t").unwrap().summary,
@@ -9740,13 +9957,23 @@ mod tests {
                 ProcessStopReason::Timeout,
             )),
             occupancy: crate::filesystem::runner::Occupancy::Live,
-            output: ProcessOutputMeta {
-                stdout_bytes: 10,
-                stderr_bytes: 2,
-                stdout_truncated: false,
-                stderr_truncated: false,
-                stdout_complete: true,
-                stderr_complete: true,
+            cleanup: None,
+            output: {
+                use crate::filesystem::runner::{Drain, SinkState, StreamCapture};
+                ProcessOutputMeta {
+                    stdout: StreamCapture {
+                        observed_bytes: 10,
+                        drain: Drain::Eof,
+                        sink: SinkState::Finished,
+                        truncated: false,
+                    },
+                    stderr: StreamCapture {
+                        observed_bytes: 2,
+                        drain: Drain::Eof,
+                        sink: SinkState::Finished,
+                        truncated: false,
+                    },
+                }
             },
         };
         manager

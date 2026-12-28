@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 #[cfg(all(feature = "batch", feature = "durable"))]
 use crate::filesystem::{
     job::{Lifecycle, NodeState, StopReason as JobStopReason},
-    job_manager::Snapshot,
+    job_manager::{JobObservation, Snapshot},
     runner::ProcessTerminal,
 };
 
@@ -23,6 +23,144 @@ pub enum AckMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NextAction {
     ObserveJob,
+    ReadOrFinish,
+    ReadOrCancel,
+}
+
+impl NextAction {
+    #[cfg(all(feature = "batch", feature = "durable"))]
+    fn hint(self) -> &'static str {
+        match self {
+            Self::ObserveJob => " next=jobs_get|jobs_read no-rerun",
+            Self::ReadOrFinish => " next=jobs_read|jobs_ack",
+            Self::ReadOrCancel => " next=jobs_read|jobs_cancel",
+        }
+    }
+}
+
+#[cfg(all(feature = "batch", feature = "durable"))]
+pub fn render_observation(
+    job: &JobObservation,
+    next: Option<NextAction>,
+    budget: usize,
+) -> Result<String, ToolsetError> {
+    let mut text = render_observation_facts(job, budget)?;
+    append_observation_hints(&mut text, job, next, budget);
+    Ok(text)
+}
+
+/// Hosts may need to add mandatory provenance or attribution before hints.
+#[cfg(all(feature = "batch", feature = "durable"))]
+pub fn render_observation_facts(
+    job: &JobObservation,
+    budget: usize,
+) -> Result<String, ToolsetError> {
+    let reference = &job.reference;
+    let snapshot = &job.snapshot;
+    let receipt = if reference.node().is_some() {
+        let node = job
+            .node
+            .as_ref()
+            .ok_or(ToolsetError::Invalid("missing Job node"))?;
+        Receipt::NodeStatus {
+            reference,
+            tool: node.tool.name(),
+            revision: node.revision,
+            state: node.state,
+            journal_unknown: node.journal_unknown,
+            terminal: node.terminal,
+        }
+    } else {
+        Receipt::JobStatus {
+            reference,
+            snapshot,
+            terminal: job.node.as_ref().and_then(|n| n.terminal),
+            next: None,
+        }
+    };
+    let mut text = render_plain(receipt, budget)?;
+    append_obligation(&mut text, job.outstanding, budget)?;
+    Ok(text)
+}
+
+/// Append only complete optional fields. A transport can discard this suffix
+/// if the fully decorated envelope still exceeds its serialized limit.
+#[cfg(all(feature = "batch", feature = "durable"))]
+pub fn append_observation_hints(
+    text: &mut String,
+    job: &JobObservation,
+    next: Option<NextAction>,
+    budget: usize,
+) {
+    let reference = &job.reference;
+    let snapshot = &job.snapshot;
+    // A terminal revision with an unknown effect cannot be Finished.
+    let applicable = |action: &NextAction| match action {
+        NextAction::ObserveJob => true,
+        NextAction::ReadOrCancel => {
+            reference.node().is_none() && snapshot.lifecycle == Lifecycle::Running
+        }
+        NextAction::ReadOrFinish => {
+            let outcome = match &job.node {
+                Some(node) => node.state.result().map(|status| status.primary),
+                None => snapshot.summary.map(|(primary, _, _)| primary),
+            };
+            outcome.is_some_and(|p| p != crate::filesystem::status::Primary::Unknown)
+        }
+    };
+    if let Some(next) = next.filter(|action| !snapshot.journal_unknown && applicable(action)) {
+        let hint = next.hint();
+        if text.len() + hint.len() <= budget {
+            text.push_str(hint);
+        }
+    }
+    if let Some(desc) = &job.description {
+        let quoted = serde_json::to_string(desc.as_str()).expect("string");
+        if text.len() + 6 + quoted.len() <= budget {
+            write!(text, " desc={quoted}").expect("string");
+        }
+    }
+}
+
+#[cfg(all(feature = "batch", feature = "durable"))]
+fn append_obligation(
+    text: &mut String,
+    pending: crate::filesystem::job_manager::OutputObligation,
+    budget: usize,
+) -> Result<(), ToolsetError> {
+    if pending.pending_streams != 0 {
+        write!(
+            text,
+            " unacked_bytes={} pending_streams={}",
+            pending.unacked_bytes, pending.pending_streams
+        )
+        .expect("string");
+    }
+    if text.len() > budget {
+        Err(ToolsetError::ResultLimit)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "batch", feature = "durable"))]
+pub fn render_output_ack(
+    reference: &JobRef,
+    mode: AckMode,
+    ack: crate::filesystem::job_manager::OutputAck,
+    budget: usize,
+) -> Result<String, ToolsetError> {
+    let mut text = render_plain(
+        Receipt::Ack {
+            reference,
+            mode,
+            changed: ack.changed,
+            released: ack.released,
+        },
+        budget,
+    )?;
+    append_obligation(&mut text, ack.outstanding, budget)?;
+    Ok(text)
 }
 
 /// Only trusted, typed, already-authorized facts may become a model receipt.
@@ -71,17 +209,25 @@ fn append_terminal(content: &mut String, terminal: ProcessTerminal) {
     write!(
         content,
         " out={} err={}",
-        terminal.output.stdout_bytes, terminal.output.stderr_bytes
+        terminal.output.stdout.observed_bytes, terminal.output.stderr.observed_bytes
     )
     .expect("writing into a String never fails");
-    if terminal.output.stdout_truncated {
+    if terminal.output.stdout.truncated {
         content.push_str(" out_truncated");
     }
-    if terminal.output.stderr_truncated {
+    if terminal.output.stderr.truncated {
         content.push_str(" err_truncated");
     }
     if !terminal.output.complete() {
         content.push_str(" output_incomplete");
+        for (name, stream) in [
+            ("stdout", terminal.output.stdout),
+            ("stderr", terminal.output.stderr),
+        ] {
+            if stream.exact_total().is_none() {
+                write!(content, " {name}_drain_incomplete").expect("string");
+            }
+        }
     }
 }
 
@@ -155,8 +301,8 @@ pub fn render_plain(receipt: Receipt<'_>, budget: usize) -> Result<String, Tools
             if let Some(terminal) = terminal {
                 append_terminal(&mut content, terminal);
             }
-            if matches!(next, Some(NextAction::ObserveJob)) {
-                content.push_str(" next=jobs_get|jobs_read no-rerun");
+            if let Some(action) = next {
+                content.push_str(action.hint());
             }
         }
         #[cfg(all(feature = "batch", feature = "durable"))]
@@ -411,13 +557,23 @@ false"
             exit: ProcessExit::Code(1),
             stop: None,
             occupancy: Occupancy::Empty,
-            output: ProcessOutputMeta {
-                stdout_bytes: 20_001,
-                stderr_bytes: 732,
-                stdout_truncated: true,
-                stderr_truncated: false,
-                stdout_complete: true,
-                stderr_complete: true,
+            cleanup: None,
+            output: {
+                use crate::filesystem::runner::{Drain, SinkState, StreamCapture};
+                ProcessOutputMeta {
+                    stdout: StreamCapture {
+                        observed_bytes: 20_001,
+                        drain: Drain::Eof,
+                        sink: SinkState::Finished,
+                        truncated: true,
+                    },
+                    stderr: StreamCapture {
+                        observed_bytes: 732,
+                        drain: Drain::Eof,
+                        sink: SinkState::Finished,
+                        truncated: false,
+                    },
+                }
             },
         };
         let snapshot = Snapshot {
@@ -471,13 +627,23 @@ false"
             exit: ProcessExit::Unknown,
             stop: None,
             occupancy: Occupancy::Unknown,
-            output: ProcessOutputMeta {
-                stdout_bytes: 0,
-                stderr_bytes: 3,
-                stdout_truncated: false,
-                stderr_truncated: true,
-                stdout_complete: false,
-                stderr_complete: false,
+            cleanup: None,
+            output: {
+                use crate::filesystem::runner::{Drain, SinkState, StreamCapture};
+                ProcessOutputMeta {
+                    stdout: StreamCapture {
+                        observed_bytes: 0,
+                        drain: Drain::Unknown,
+                        sink: SinkState::Finished,
+                        truncated: false,
+                    },
+                    stderr: StreamCapture {
+                        observed_bytes: 3,
+                        drain: Drain::Unknown,
+                        sink: SinkState::Finished,
+                        truncated: true,
+                    },
+                }
             },
         };
         let node = Receipt::NodeStatus {
@@ -496,7 +662,7 @@ false"
             terminal: Some(unknown_terminal),
         };
         assert_eq!(render_plain(node, 512).unwrap(),
-            "j:7/n:2 bash settled rev=4 outcome=mixed more incomplete exit=unknown out=0 err=3 err_truncated output_incomplete");
+            "j:7/n:2 bash settled rev=4 outcome=mixed more incomplete exit=unknown occupancy=unknown out=0 err=3 err_truncated output_incomplete stdout_drain_incomplete stderr_drain_incomplete");
         let invalid = Receipt::NodeStatus {
             reference: job_ref("j:7/n:2"),
             tool: "bash",
