@@ -80,7 +80,7 @@ jobs:
     name: Execute ${{ matrix.asset }}
     needs: build
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -88,25 +88,35 @@ jobs:
           - asset: aw-linux-x86_64
             runner: ubuntu-24.04
             python_arch: x64
+            rust_host: x86_64-unknown-linux-gnu
           - asset: aw-linux-aarch64
             runner: ubuntu-24.04-arm
             python_arch: arm64
+            rust_host: aarch64-unknown-linux-gnu
           - asset: aw-macos-aarch64
             runner: macos-15
             python_arch: arm64
+            rust_host: aarch64-apple-darwin
           - asset: aw-windows-x86_64.exe
             runner: windows-2025
             python_arch: x64
+            rust_host: x86_64-pc-windows-msvc
           - asset: aw-windows-aarch64.exe
             runner: windows-11-arm
             python_arch: arm64
+            rust_host: aarch64-pc-windows-msvc
     steps:
       - name: Check out the same source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: tests
+          sparse-checkout: |
+            .cargo
+            crates
+            examples
+            src
+            tests
 
       - name: Set up the native Python launcher
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -125,3 +135,19 @@ jobs:
         env:
           ASSET: ${{ matrix.asset }}
         run: python tests/native_release_asset.py native-input "$ASSET" --revision "$GITHUB_SHA"
+
+      # A consumer's cargo test does not exercise its dependencies' tests.
+      # Compile only test targets, never a substitute release executable.
+      - name: Test native process and filesystem owners
+        shell: bash
+        env:
+          RUST_HOST: ${{ matrix.rust_host }}
+        run: |
+          set -euo pipefail
+          version=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          toolchain="$version-$RUST_HOST"
+          rustup toolchain install "$toolchain" --profile minimal
+          platform=unix
+          if [[ "$RUNNER_OS" == Windows ]]; then platform=win; fi
+          cargo "+$toolchain" test --locked --lib --no-fail-fast \
+            -p "aw-platform-$platform" -p "aw-tools-fs-$platform"

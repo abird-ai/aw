@@ -110,6 +110,14 @@ HOME/XDG/cwd. Minimal refuses Workspace without another request. Ordinary CI
 also runs this probe on its Linux x86_64 musl output. Size and the elapsed
 time of one `--version` subprocess are diagnostic, not a startup benchmark.
 
+After the asset probe, the same runner builds **test targets only** for
+`aw-platform-{unix,win}` and `aw-tools-fs-{unix,win}` from the same revision.
+These are separate native source checks, not another CLI build. Use the
+pinned Rust version with a native host toolchain (MSVC for Windows tests;
+the shipped images still use GNU/LLVM-MinGW). Include Windows Job Object
+membership and reparse tests and Darwin mode/xattr replacement. A runner
+without required privileges or filesystem support is not a pass.
+
 The workflow is dispatch-only. Its definition and local Linux execution do not
 establish an executed hosted job. This bounded probe does not qualify native
 interactive UI/PTY behavior, platform filesystem contracts, public downloads, TLS

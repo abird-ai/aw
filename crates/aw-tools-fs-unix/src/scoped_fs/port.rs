@@ -1909,7 +1909,7 @@ mod publication_tests {
         assert_eq!(fs::read(&path).unwrap(), b"external!!");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn replacement_keeps_owner_mode_and_extended_attributes() {
         use std::{
@@ -1930,11 +1930,14 @@ mod publication_tests {
                 name.as_ptr(),
                 data.as_ptr().cast(),
                 data.len(),
+                #[cfg(target_os = "macos")]
+                0, // position
                 0,
             )
         };
         if set != 0 {
             let e = io::Error::last_os_error();
+            #[cfg(target_os = "linux")]
             if matches!(e.raw_os_error(), Some(libc::ENOTSUP)) {
                 return;
             }
@@ -1961,6 +1964,10 @@ mod publication_tests {
                 name.as_ptr(),
                 stored.as_mut_ptr().cast(),
                 stored.len(),
+                #[cfg(target_os = "macos")]
+                0, // position
+                #[cfg(target_os = "macos")]
+                0, // flags
             )
         };
         assert_eq!(n as usize, data.len(), "existing xattr must not be dropped");
