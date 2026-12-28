@@ -1492,6 +1492,39 @@ impl Router {
         Ok(publication)
     }
 
+    /// Immediate status on the issuing local Actor only, under the same
+    /// publication and final disclosure proof as a portable finite get.
+    #[cfg(feature = "workspace")]
+    pub fn inspect_own_finite(
+        &self,
+        owner: &actor_owner::Service,
+        origin: &aw_control::AgentRef,
+        target: &aw_control::FiniteRef,
+        deadline: tokio::time::Instant,
+    ) -> Result<aw_tools_adapter::finite_job_get::InspectedJob> {
+        let (actor, _, _, site, _) = owner.bound_peer_scope();
+        if site != "local" || actor != &self.actor || target.is_node() {
+            return Err(FINITE_UNAVAILABLE);
+        }
+        let ctx =
+            aw_host::CallContext::from_trusted_host(actor, origin.as_str(), origin.project_ref())?;
+        let stop = aw_agent_core::CancellationToken::new();
+        ctx.for_request(&stop, deadline, &|| Ok(())).read_port(|| {
+            let turn = aw_control::TurnRef::new(target.parent_turn_ref())
+                .map_err(|_| FINITE_UNAVAILABLE)?;
+            let publication = self.own_finite_publication(&self.store, ctx, &turn, &stop)?;
+            if !publication.owner.same_instance(owner) {
+                return Err(FINITE_UNAVAILABLE);
+            }
+            publication.host.inspect_finite_job(
+                &publication.authority,
+                target,
+                (actor.as_str(), site),
+                |job| publication.verify(job),
+            )
+        })
+    }
+
     fn supports_finite_control(
         &self,
         store: &SessionStore,
@@ -3219,7 +3252,7 @@ impl AgentJobRouter for Router {
             let snapshot = tokio::select! {
                 biased;
                 _ = ctx.cancelled() => return Err(Error::Cancelled),
-                result = jobs.status_snapshot(&context, &request) => result?,
+                result = aw_tools_adapter::wait::Wait::Snapshot.during(ctx, jobs.status_snapshot(&context, &request)) => result?,
             };
             // The status grant covers metadata. Reading a Turn answer requires jobs_read.
             let mut value = serde_json::to_value(snapshot)
@@ -3266,6 +3299,7 @@ impl AgentJobRouter for Router {
                     baseline,
                     request.wait_ms,
                 );
+                let store = aw_tools_adapter::wait::Wait::Revision.during(ctx, store);
                 tokio::pin!(store);
                 loop {
                     tokio::select! {

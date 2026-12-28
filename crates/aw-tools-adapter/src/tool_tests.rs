@@ -138,6 +138,52 @@ async fn call<T: Tool>(tool: &T, arguments: Value) -> ToolOutput {
         .expect("tool execution")
 }
 #[tokio::test]
+async fn foreground_wait_requires_pending_and_clears_on_cancellation() {
+    use crate::wait::{follow, observe, Wait};
+    let mut ctx = context();
+    ctx.effect = ToolEffect::Read;
+    let record = ToolRecord {
+        call: ToolCall {
+            id: ctx.call_id.clone(),
+            name: "jobs_get".into(),
+            arguments: json!({}),
+        },
+        status: ToolStatus::Running,
+        output: None,
+        authored: None,
+        effect: ctx.effect.clone(),
+        execution_site: ctx.execution_site.clone(),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    observe(async {
+        let arm = || {
+            let tx = tx.clone();
+            follow(
+                &ctx.actor,
+                ctx.execution_owner.as_ref().unwrap(),
+                ctx.turn_id,
+                &record,
+                move |reason| {
+                    tx.send(reason).unwrap();
+                },
+            );
+        };
+        arm();
+        Wait::Settlement.during(&ctx, std::future::ready(())).await;
+        assert!(rx.try_recv().is_err());
+        arm();
+        tokio::select! {
+            biased;
+            _ = Wait::Revision.during(&ctx, std::future::pending::<()>()) => unreachable!(),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(rx.try_recv().unwrap(), Some(Wait::Revision));
+        assert_eq!(rx.try_recv().unwrap(), None);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn inline_question_uses_the_original_successful_call() {
     use question::{AskUser, UserQuestion, ASK_USER};
     let args = json!({"question":"Which entry?", "options":["First","Second"]});

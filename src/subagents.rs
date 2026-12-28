@@ -3163,7 +3163,7 @@ impl Tool for AgentConstructor {
                     binding.branch_id(),
                 )?;
                 return Ok(ToolOutput::text(format!(
-                    "{canonical} agent waiting rev={revision}"
+                    "{canonical} agent input=submitted rev={revision}"
                 )));
             }
 
@@ -3181,9 +3181,17 @@ impl Tool for AgentConstructor {
             }
 
             let first = {
-                let cancellation = ctx.cancellation;
+                let cancellation = ctx.cancellation.clone();
                 let _active = runtime_state.control.begin_turn(cancellation.clone())?;
-                Service::run_stable_claimed_turn(&mut prepared, &runtime_state.owner, cancellation)
+                aw_tools_adapter::wait::Wait::ChildTurn
+                    .during(
+                        &ctx,
+                        Service::run_stable_claimed_turn(
+                            &mut prepared,
+                            &runtime_state.owner,
+                            cancellation,
+                        ),
+                    )
                     .await
             };
             Service::finish_scoped_initial_turn(&mut prepared, &first);

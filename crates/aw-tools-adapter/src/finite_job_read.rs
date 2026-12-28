@@ -277,14 +277,24 @@ impl JobRuntime {
                 ));
             }
             if wait_ms != 0 {
-                let _ = conditional_snapshot(host, &id, None, None, wait_ms, ctx).await?;
+                crate::wait::Wait::GraphResult
+                    .during(
+                        ctx,
+                        conditional_snapshot(host, &id, None, None, wait_ms, ctx),
+                    )
+                    .await?;
             }
             read.check()?;
             graph_result_page(host.manager(), &id, offset, limit, encoding, budget)?
         } else {
             let (coordinate, stream) = stream_for(host.manager(), &id, kind, node, view)?;
             if let OutputPosition::Absolute(offset) = position {
-                wait_for_output(host, &id, coordinate, stream, offset, wait_ms, ctx).await?;
+                crate::wait::Wait::Output
+                    .during(
+                        ctx,
+                        wait_for_output(host, &id, coordinate, stream, offset, wait_ms, ctx),
+                    )
+                    .await?;
             }
             read.check()?;
             let owner = host

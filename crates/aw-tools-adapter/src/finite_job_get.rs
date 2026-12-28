@@ -60,6 +60,12 @@ impl AuthoredReadRequest for JobsGet<'_> {
     }
 }
 
+/// Native-only observation, not part of the portable Job snapshot.
+pub struct InspectedJob {
+    pub root: aw_control::FiniteJobView,
+    pub details: Option<aw_tools::filesystem::job_manager::FiniteDetails>,
+}
+
 impl crate::job_runtime::AgentListHost {
     /// Read metadata from the original published root. Subscribe before reading
     /// so a transition cannot be lost between the comparison and the wait.
@@ -73,6 +79,30 @@ impl crate::job_runtime::AgentListHost {
         aw_control::FiniteJobView,
         Option<tokio::sync::watch::Receiver<u64>>,
     )> {
+        let (job, changes) = self.observe_status(authority, reference, subscribe, None, verify)?;
+        Ok((job.root, changes))
+    }
+
+    /// The trusted host must verify the original owner and Store publication.
+    pub fn inspect_finite_job(
+        &self,
+        authority: &aw_agent_core::tool::ToolBindingAuthority,
+        reference: &aw_control::FiniteRef,
+        owner: (&str, &str),
+        verify: impl FnOnce(&crate::job_host::FiniteJobProvenance) -> Result<()>,
+    ) -> Result<InspectedJob> {
+        self.observe_status(authority, reference, false, Some(owner), verify)
+            .map(|(job, _)| job)
+    }
+
+    fn observe_status(
+        &self,
+        authority: &aw_agent_core::tool::ToolBindingAuthority,
+        reference: &aw_control::FiniteRef,
+        subscribe: bool,
+        owner: Option<(&str, &str)>,
+        verify: impl FnOnce(&crate::job_host::FiniteJobProvenance) -> Result<()>,
+    ) -> Result<(InspectedJob, Option<tokio::sync::watch::Receiver<u64>>)> {
         const UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
         self.require_original_tools(authority)?;
         if reference.is_node() {
@@ -81,9 +111,9 @@ impl crate::job_runtime::AgentListHost {
         let host = self.host()?;
         self.check_publication(reference.as_str())?;
         let (_, id) = reference.as_str().rsplit_once("/j:").ok_or(UNAVAILABLE)?;
-        let observed = host
+        let (observed, details) = host
             .manager()
-            .observe_finite(id, subscribe)
+            .observe_finite_with_details(id, subscribe, owner)
             .map_err(|_| UNAVAILABLE)?;
         let provenance = host.provenance_for_task(id, &observed.task)?;
         if provenance.canonical_job_ref != reference.as_str() {
@@ -102,7 +132,7 @@ impl crate::job_runtime::AgentListHost {
         };
         verify(&provenance)?;
         self.check()?;
-        Ok((job, observed.changes))
+        Ok((InspectedJob { root: job, details }, observed.changes))
     }
 }
 
@@ -159,7 +189,18 @@ impl JobRuntime {
         // reopen this observation, including its optional payload projection.
         let tail = StatusTail::prepare(self, ctx, host, &id, node, kind, tail)?;
         status.check_current()?;
-        conditional_snapshot(host, &id, node, revision, wait_ms, ctx).await?;
+        use crate::wait::Wait;
+        let reason = if revision.is_some() {
+            Wait::Revision
+        } else {
+            Wait::Settlement
+        };
+        reason
+            .during(
+                ctx,
+                conditional_snapshot(host, &id, node, revision, wait_ms, ctx),
+            )
+            .await?;
         status.check()?;
         let reference = host.job_ref(&id, node)?;
         let observed = host

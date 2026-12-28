@@ -36,6 +36,7 @@ pub mod native_filesystem;
 pub mod process;
 pub mod question;
 mod shell;
+pub mod wait;
 #[cfg(target_os = "linux")]
 pub use shell::BashSandbox;
 

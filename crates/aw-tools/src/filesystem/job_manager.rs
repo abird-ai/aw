@@ -993,6 +993,13 @@ impl JobObservation {
     }
 }
 
+/// One entry per coordinate, in plan order. No arguments, handles or payloads.
+#[cfg(feature = "async")]
+pub struct FiniteDetails {
+    pub nodes: Vec<(NodeStatus, Vec<usize>)>,
+    pub outstanding: Option<OutputObligation>,
+}
+
 /// Metadata and optional wake from one exposed Task at one manager revision.
 #[cfg(feature = "async")]
 pub struct FiniteObservation {
@@ -2174,34 +2181,47 @@ impl JobManager {
             let node = coordinate
                 .map(|n| Self::node_status(managed, n))
                 .transpose()?;
-            let mut outstanding = OutputObligation::default();
-            let original = managed.job_owner()?;
-            let owner = owner.unwrap_or(original);
-            let mut known = owner == original;
-            for ((index, _), handle) in &managed.outputs {
-                if coordinate.is_some_and(|n| n != *index) {
-                    continue;
-                }
-                let output = handle.lock().map_err(|_| Error::Poisoned)?;
-                if let Some(lease) = output.owners.get(&owner) {
-                    known = true;
-                    let pending = output.obligation(lease);
-                    outstanding.unacked_bytes += pending.unacked_bytes;
-                    outstanding.pending_streams += pending.pending_streams;
-                }
-            }
-            if !known {
-                return Err(Error::InvalidOutput);
-            }
             Ok(JobObservation {
                 reference: reference.clone(),
                 kind,
                 node,
-                outstanding,
+                outstanding: Self::obligation(managed, coordinate, owner, true)?,
                 description: managed.job.graph().description().cloned(),
                 snapshot: Self::snapshot(id, managed),
             })
         })?
+    }
+
+    fn obligation(
+        managed: &ManagedJob,
+        coordinate: Option<usize>,
+        owner: Option<OutputOwner>,
+        blocking: bool,
+    ) -> Result<OutputObligation, Error> {
+        let mut outstanding = OutputObligation::default();
+        let original = managed.job_owner()?;
+        let owner = owner.unwrap_or(original);
+        let mut known = owner == original;
+        for ((index, _), handle) in &managed.outputs {
+            if coordinate.is_some_and(|n| n != *index) {
+                continue;
+            }
+            let output = if blocking {
+                handle.lock().map_err(|_| Error::Poisoned)?
+            } else {
+                handle.try_lock().map_err(|_| Error::Busy)?
+            };
+            if let Some(lease) = output.owners.get(&owner) {
+                known = true;
+                let pending = output.obligation(lease);
+                outstanding.unacked_bytes += pending.unacked_bytes;
+                outstanding.pending_streams += pending.pending_streams;
+            }
+        }
+        if !known {
+            return Err(Error::InvalidOutput);
+        }
+        Ok(outstanding)
     }
 
     /// After subscribing, sample the exposed owner under one lock. With a
@@ -2231,13 +2251,39 @@ impl JobManager {
     /// A concurrent retention expiry cannot substitute a different Task.
     #[cfg(feature = "async")]
     pub fn observe_finite(&self, id: &str, subscribe: bool) -> Result<FiniteObservation, Error> {
+        self.observe_finite_with_details(id, subscribe, None)
+            .map(|(root, _)| root)
+    }
+
+    /// Optional status details only for the original actor/site. The host
+    /// still authorizes the publication. Never wait on a stream for counters.
+    #[cfg(feature = "async")]
+    pub fn observe_finite_with_details(
+        &self,
+        id: &str,
+        subscribe: bool,
+        owner: Option<(&str, &str)>,
+    ) -> Result<(FiniteObservation, Option<FiniteDetails>), Error> {
         self.with_exposed(id, |managed| {
-            Ok(FiniteObservation {
+            let root = FiniteObservation {
                 task: managed.task_binding.clone().ok_or(Error::InvalidPlans)?,
                 kind: managed.projection_kind.ok_or(Error::InvalidPlans)?,
                 changes: subscribe.then(|| managed.change.subscribe()),
                 snapshot: Self::snapshot(id, managed),
-            })
+            };
+            let task = &root.task;
+            if owner != Some((task.actor.as_str(), task.execution_site.as_str())) {
+                return Ok((root, None));
+            }
+            let mut nodes = Vec::with_capacity(root.snapshot.total);
+            for (i, step) in managed.job.graph().steps().iter().enumerate() {
+                nodes.push((Self::node_status(managed, i + 1)?, step.when.dependencies()));
+            }
+            let details = FiniteDetails {
+                nodes,
+                outstanding: Self::obligation(managed, None, None, false).ok(),
+            };
+            Ok((root, Some(details)))
         })?
     }
 
