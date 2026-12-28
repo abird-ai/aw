@@ -151,9 +151,11 @@ See [multi-instance configuration](../../examples/config.toml) and the
   `input_video` with a string `video_url`. No uploads or external URLs.
 - [Audio](https://openrouter.ai/docs/guides/overview/multimodal/audio)
   uses `input_audio` with base64 data and an explicit format. WAV and
-  MP3 on both APIs; Ogg, FLAC and audio-only MP4 (`m4a`) on Chat only.
-- Choose a model that accepts the inputs. The dialect selects encoding,
-  not a model, upstream route or price. Missing audio or video token
+  MP3 on both APIs; Ogg, FLAC, audio-only MP4 (`m4a`) and audio-only
+  WebM (`webm`) on Chat only. A video track selects the video part instead.
+- Choose a model that accepts the original format. No transcoding.
+  The dialect selects encoding, not a model, upstream route or price.
+  Missing audio or video token
   detail leaves the local estimate incomplete. No media output or
   cross-Turn private context.
 

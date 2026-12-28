@@ -505,7 +505,7 @@ The ordinary positional prompt, when supplied, is the first text part. Ordered i
 | OpenAI-compatible Responses (API profile) | PNG, JPEG, WebP, GIF | — | — |
 | OpenAI-compatible Chat Completions | PNG, JPEG, WebP, GIF | WAV, MP3 | — |
 | OpenRouter Responses | PNG, JPEG, WebP, GIF | WAV, MP3 | MP4, WebM |
-| OpenRouter Chat Completions | PNG, JPEG, WebP, GIF | WAV, MP3, Ogg, FLAC, audio-only MP4/M4A | MP4, WebM |
+| OpenRouter Chat Completions | PNG, JPEG, WebP, GIF | WAV, MP3, Ogg, FLAC, audio-only MP4/M4A or WebM | MP4, WebM |
 | Anthropic Messages | PNG, JPEG, WebP, GIF | — | — |
 | Gemini GenerateContent | PNG, JPEG, WebP | WAV, MP3, Ogg, FLAC, audio-only MP4/M4A or WebM | MP4, WebM |
 | Native Ollama (not the Cloud preset) | PNG, JPEG | — | — |

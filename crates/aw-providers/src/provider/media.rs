@@ -48,6 +48,7 @@ impl Encoding {
             (Protocol::Chat, "audio/ogg") if router => Ok(Self::InputAudio("ogg")),
             (Protocol::Chat, "audio/flac") if router => Ok(Self::InputAudio("flac")),
             (Protocol::Chat, "audio/mp4") if router => Ok(Self::InputAudio("m4a")),
+            (Protocol::Chat, "audio/webm") if router => Ok(Self::InputAudio("webm")),
             (Protocol::Chat, "video/mp4" | "video/webm") if router => Ok(Self::ChatVideo),
             (Protocol::Responses, "video/mp4" | "video/webm") if router => Ok(Self::ResponsesVideo),
             (
@@ -217,6 +218,7 @@ mod tests {
             ("audio/ogg", "ogg"),
             ("audio/flac", "flac"),
             ("audio/mp4", "m4a"),
+            ("audio/webm", "webm"),
         ] {
             let select = |name: &str| Encoding::select(profiles[name].adapter(), mime, &[]);
             let part = select("openrouter").unwrap().encode(mime, b"sample");

@@ -283,6 +283,10 @@ async fn openrouter_inline_media_uses_the_selected_codec_and_keeps_usage_gaps() 
         ],
         ..Default::default()
     };
+    // One silent Opus clip: same container as the video, different tracks.
+    let silence = include_bytes!("../examples/sdk-client/fixtures/silence.webm");
+    let audio = PromptMedia::from_bytes(silence.to_vec()).unwrap();
+    assert_eq!(audio.mime_type(), "audio/webm");
     let chat = json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":7,"completion_tokens":2}});
     for (kind, reply, key, clip) in [
@@ -307,6 +311,23 @@ async fn openrouter_inline_media_uses_the_selected_codec_and_keeps_usage_gaps() 
         let mut profile = config::Profile::for_endpoint(kind, base);
         assert!(profile.validate_model_options("writer", &options).is_err());
         profile.dialect = Some(config::Dialect::Openrouter);
+        let mut options = options.clone();
+        let mut expected = vec![
+            clip,
+            json!({"type":"input_audio","input_audio":{"format":"wav","data":wav}}),
+        ];
+        let mut with_webm = options.clone();
+        with_webm.parts.push(PromptPart::Media(audio.clone()));
+        if key == "messages" {
+            options = with_webm;
+            expected.push(json!({"type":"input_audio","input_audio":{
+                "format":"webm","data":STANDARD.encode(silence)
+            }}));
+        } else {
+            assert!(profile
+                .validate_model_options("writer", &with_webm)
+                .is_err());
+        }
         profile
             .model_capabilities
             .entry("no-video".into())
@@ -355,13 +376,12 @@ async fn openrouter_inline_media_uses_the_selected_codec_and_keeps_usage_gaps() 
         let (_, body) = request.await.unwrap();
         assert_eq!(
             body[key].as_array().unwrap().last().unwrap()["content"],
-            json!([
-                clip, {"type":"input_audio","input_audio":{"format":"wav","data":wav}}
-            ])
+            Value::Array(expected)
         );
         let report = rx.try_recv().unwrap();
         let public = serde_json::to_string(&(&turn, &report)).unwrap();
         assert!(!public.contains(wav) && !public.contains(&url));
+        assert!(!public.contains(&STANDARD.encode(silence)));
         let usage = &report.observation.usage;
         assert!(usage.sent_audio && usage.sent_video);
         let quote = micro_quote("writer", &[InputToken, OutputToken]);
