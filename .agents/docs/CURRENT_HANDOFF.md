@@ -24,6 +24,31 @@
   extension changes are outside both release checks. Keep the daily
   executable unchanged.
 
+## Parallel delivery
+
+**First end-to-end check:** start a saved coding task, queue two follow-ups
+and kill the owner during a provider outage. After restart, AW should
+continue the original work or explain what blocked it. No lost input or
+repeated edit. Another Session must remain usable.
+[Session continuity](../plans/session-continuity/README.md) ·
+[Dependencies and checks](../plans/session-continuity/TODO.md).
+
+Run these outcomes concurrently; the existing plans retain their checklists:
+
+| Track | Independent work | Integration point |
+|---|---|---|
+| Continuity | Provider evidence and policy, recovery and claim analysis, queue/control operations, client status | One owner-driven restart path; review durable changes before implementation |
+| [Daily coding](../plans/harness-trial-foundations-2026-12-20/TODO.md) | Concurrent file and Git review, terminal and draft flow, native narrow and browser phone layouts | Exercise the interrupted task above, then owner review on real work |
+| [Multi-Agent](../plans/session-workspace-ux/TODO.md) | Family and concurrent Session navigation, execution roots, follow work from Now to Job, Turn and edit | Consume authorized owner projections. Add controls only on qualified bindings |
+| [Providers](../plans/provider-contracts-2026-12-20/TODO.md) and [harness](../plans/harness2-parity-2026-12-20/TODO.md) | Extended operations, SDK and Pi interoperability, local package lifetime | Share failure and receipt semantics; keep live billing, generated code and H6 gates separate |
+| [Distributed recovery](../plans/workspace-views/TODO.md) | Handoff failure timings, remote visibility, custody and loss analysis | Exact owner and physical-host checks. No implicit [restore activation](../plans/restored-state-authority/TODO.md) |
+| [Releases](../plans/release-readiness/TODO.md) | Keep the qualified candidates separate from development | Approved source, native hosts, trusted launcher and distribution gates; no product dependency |
+
+Use direct implementation for independent domains and private proposals
+for overlapping changes. One coordinator integrates on main and serializes
+builds and other expensive work across AW and Dotlink. Reuse the existing
+end-to-end journeys in combined gates rather than gating each helper.
+
 ## What remains after packaging
 
 1. **Use the product for a real change and follow-up.** Start with
