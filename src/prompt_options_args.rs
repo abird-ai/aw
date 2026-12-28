@@ -1,3 +1,4 @@
+use super::PromptRun;
 use aw::{Error, Result};
 use aw_agent_core::TurnOptions;
 #[cfg(any(feature = "structured-output", feature = "prompt-image"))]
@@ -34,19 +35,23 @@ pub(super) struct PromptOptionsArgs {
 }
 
 impl PromptOptionsArgs {
-    pub(super) fn load(&self, memory_only: bool) -> Result<TurnOptions> {
+    pub(super) fn load(&self, run: &PromptRun) -> Result<TurnOptions> {
         let mut options = TurnOptions::default();
-        let require_memory = || {
-            if memory_only {
-                Ok(())
-            } else {
-                Err(Error::Config(
+        let require_one_shot = || {
+            if !run.memory_only {
+                return Err(Error::Config(
                     "per-Turn options require --state-memory-only".into(),
-                ))
+                ));
             }
+            if !run.local_one_shot() {
+                return Err(Error::Denied(
+                    "per-Turn options require a local one-shot Agent",
+                ));
+            }
+            Ok(())
         };
         if let Some(json) = &self.model_request {
-            require_memory()?;
+            require_one_shot()?;
             if json.len() > 64 * 1024 {
                 return Err(Error::Limit("--model-request exceeds 64 KiB"));
             }
@@ -54,12 +59,12 @@ impl PromptOptionsArgs {
                 .map_err(|e| Error::Config(format!("invalid --model-request: {e}")))?;
             options = options.with_generation(request);
         } else if self.require_snapshot {
-            require_memory()?;
+            require_one_shot()?;
             options = options.with_generation(aw::config::RequestOptions::default());
         }
         #[cfg(feature = "structured-output")]
         if let Some(path) = &self.output_schema {
-            require_memory()?;
+            require_one_shot()?;
             options.output_schema = Some(aw_agent_core::OutputSchema::from_slice(
                 &super::read_bounded(path, aw_agent_core::OutputSchema::MAX_BYTES)?,
             )?);
@@ -67,7 +72,7 @@ impl PromptOptionsArgs {
         #[cfg(feature = "prompt-image")]
         {
             if let Some(path) = &self.input_image {
-                require_memory()?;
+                require_one_shot()?;
                 options.image = Some(
                     aw_agent_core::PromptImage::png(super::read_bounded(
                         path,
@@ -78,7 +83,7 @@ impl PromptOptionsArgs {
             }
             #[cfg(feature = "prompt-media")]
             if !self.parts.is_empty() {
-                require_memory()?;
+                require_one_shot()?;
                 options.parts = self.parts.load()?;
             }
         }
@@ -88,21 +93,46 @@ impl PromptOptionsArgs {
     /// Resolve only after local one-shot checks, API overrides and model policy.
     pub(super) fn preflight(
         &self,
-        options: TurnOptions,
+        run: &PromptRun,
+        mut options: TurnOptions,
         profile: &aw::config::Profile,
+        initial: &mut Option<String>,
     ) -> Result<TurnOptions> {
+        if !run.local_one_shot() {
+            return Ok(options);
+        }
         // The schema and media live outside RequestOptions. Check their
         // exact local model policy before any cache or credential lookup.
-        match profile.model.as_deref() {
-            Some(model) => profile.validate_model_options(model, &options)?,
-            None => profile.validate_turn_options(&options)?,
-        }
+        let Some(model) = profile.model.as_deref() else {
+            profile.validate_turn_options(&options)?;
+            if self.require_snapshot {
+                return Err(Error::Config(
+                    "--model-require-snapshot needs a selected model".into(),
+                ));
+            }
+            if run.output == aw::headless::Output::Jsonl || !options.is_empty() {
+                return Err(Error::Config("model missing".into()));
+            }
+            *initial = Some(super::one_shot_input(initial.take(), &mut options)?);
+            return Ok(options);
+        };
+        let validate = |options: &TurnOptions| {
+            let facts = profile.validate_model_request(model, options)?;
+            if run.preflight_tools
+                && profile.request_tool_limit(options, &facts)
+                    != aw_agent_core::provider::ToolInputLimit::Unrestricted
+            {
+                return Err(Error::Unavailable(
+                    "this request cannot use the selected tools",
+                ));
+            }
+            Ok(())
+        };
+        validate(&options)?;
+        *initial = Some(super::one_shot_input(initial.take(), &mut options)?);
         if !self.require_snapshot {
             return Ok(options);
         }
-        let model = profile.model.as_deref().ok_or_else(|| {
-            Error::Config("--model-require-snapshot needs a selected model".into())
-        })?;
         let request = options
             .generation::<aw::config::RequestOptions>()?
             .cloned()
@@ -111,7 +141,7 @@ impl PromptOptionsArgs {
             aw::catalog::Cache::default_user()?.admit_request(profile, model, request)?;
         // The admitted row may rule out the attached schema or media.
         let options = options.with_generation(admitted);
-        profile.validate_model_options(model, &options)?;
+        validate(&options)?;
         Ok(options)
     }
 }

@@ -19,8 +19,6 @@ mod native_source_recovery;
 #[cfg(feature = "workspace")]
 mod native_source_root;
 mod private_approval;
-mod prompt_options_args;
-use prompt_options_args::PromptOptionsArgs;
 #[cfg(target_os = "linux")]
 mod quarantine;
 mod resource_cli_args;
@@ -71,7 +69,7 @@ use aw_store_api::SessionBackend;
 use clap::{Parser, Subcommand};
 use std::{
     collections::BTreeMap,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -2173,16 +2171,6 @@ impl WebCommandCliArgs {
 
 const HELP_FOOTER:&str="Sessions persist by default; --state-memory-only explicitly disables persistence. Forks/checkpoints never replay old tools. Current account/config/tool grants control future work; no implicit credential/model fallback.";
 
-fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    std::fs::File::open(path)?
-        .take((max + 1) as u64)
-        .read_to_end(&mut data)?;
-    if data.len() > max {
-        return Err(Error::Limit("input file exceeds explicit byte budget"));
-    }
-    Ok(data)
-}
 fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|_| Error::Storage("cannot render JSON"))?;
@@ -2612,45 +2600,31 @@ fn run_agent_with_shell_containment(
     let mcp_stdio = args.mcp_profile.is_some();
     #[cfg(not(feature = "mcp-server"))]
     let mcp_stdio = false;
-    let option_error = move |error: Error, selected_options: bool| {
-        if args.print && args.output == aw::headless::Output::Jsonl {
-            aw::headless::Emitter::new(io::stdout())
-                .diagnostics(args.diagnostics_protocol)
-                .emit(
-                    "error",
-                    None,
-                    serde_json::json!({
-                        "code": aw::headless::print_error_code(&error, selected_options),
-                        "needs_inspection": false,
-                    }),
-                )?;
-            Ok(2)
-        } else {
-            Err(error)
-        }
+    let run = PromptRun {
+        preflight_tools: PromptRun::attaching_tools(args.tools, &args.mcp, &args.extensions),
+        memory_only: args.no_state,
+        local_agent: !args.rpc_stdio
+            && !args.list_profiles
+            && args.resources.trust_project.is_none()
+            && args.resources.revoke_project.is_none()
+            && !mcp_stdio
+            && !args.web
+            && !args.agent_mode
+            && !args.open_workspace_ui
+            && args.app_mode == AppModeArg::Agent,
+        print: args.print,
+        output: args.output,
+        diagnostics: args.diagnostics_protocol,
     };
     #[cfg(target_os = "linux")]
     let bash_sandbox = match bash_sandbox::select(&args) {
         Ok(profile) => profile,
-        Err(error) => return option_error(error, false),
+        Err(error) => return run.option_error(error, false),
     };
-    let turn_options = match args.turn_options.load(args.no_state) {
+    let turn_options = match args.turn_options.load(&run) {
         Ok(options) => options,
-        Err(error) => return option_error(error, true),
+        Err(error) => return run.option_error(error, true),
     };
-    let local_one_shot = args.no_state
-        && args.print
-        && !args.rpc_stdio
-        && !mcp_stdio
-        && !args.web
-        && !args.agent_mode
-        && !args.open_workspace_ui
-        && args.app_mode == AppModeArg::Agent;
-    if !turn_options.is_empty() && !local_one_shot {
-        return Err(Error::Denied(
-            "per-Turn options require a local one-shot Agent",
-        ));
-    }
     if args.process_input && args.tools != aw::ToolMode::Trusted {
         return Err(Error::Config(
             "--tools-process-input requires --tools-mode full".into(),
@@ -2732,14 +2706,7 @@ fn run_agent_with_shell_containment(
     args.extensions.parsed()?;
     let wants_web = args.web || (wants_owner && args.serve_web);
     let wants_host = wants_owner || wants_web;
-    let local_jsonl = local_one_shot && args.output == aw::headless::Output::Jsonl;
-    let selection_error = |error| {
-        if local_jsonl {
-            option_error(error, true)
-        } else {
-            Err(error)
-        }
-    };
+    let selection_error = |error| run.selection_error(error);
     if turn_options.generation.is_some() && (args.agent_ref.is_some() || args.account.is_some()) {
         return selection_error(Error::Denied(
             "--model-request and --model-require-snapshot require a directly selected local profile",
@@ -2976,8 +2943,10 @@ fn run_agent_with_shell_containment(
         resources_cli::SessionStoreBackendArg::Jsonl
     );
     if args.agent_ref.is_some() {
-        if local_jsonl {
-            return selection_error(Error::Denied("--agent-ref requires local SQLite Agent startup"));
+        if run.local_one_shot() && args.output == aw::headless::Output::Jsonl {
+            return selection_error(Error::Denied(
+                "--agent-ref requires local SQLite Agent startup",
+            ));
         }
         if args.no_state
             || using_jsonl
@@ -3389,22 +3358,15 @@ fn run_agent_with_shell_containment(
         .or_else(|| saved.as_ref().map(|s| s.binding.profile_hint.clone()))
         .or_else(|| file_config.default_profile.clone())
         .unwrap_or_else(|| "ollama".into());
-    let mut profile = match args.startup_profile(&profiles, &profile_name, saved.as_ref(), wants_host) {
-        Ok(profile) => profile,
-        Err(error) => return selection_error(error),
-    };
-    let turn_options = if local_one_shot {
-        match args.turn_options.preflight(turn_options, &profile) {
-            // No Agent was activated. The general print path must treat
-            // errors after activation as potentially needing inspection.
-            Ok(_) if local_jsonl && profile.model.is_none() => {
-                return selection_error(Error::Config("model missing".into()));
-            }
-            Ok(options) => options,
+    let mut profile =
+        match args.startup_profile(&profiles, &profile_name, saved.as_ref(), wants_host) {
+            Ok(profile) => profile,
             Err(error) => return selection_error(error),
-        }
-    } else {
-        turn_options
+        };
+    let mut initial = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
+    let turn_options = match args.turn_options.preflight(&run, turn_options, &profile, &mut initial) {
+        Ok(options) => options,
+        Err(error) => return selection_error(error),
     };
     let selected_project_skills = args
         .skills
@@ -4583,18 +4545,13 @@ fn run_agent_with_shell_containment(
         .map(|()| 0);
     }
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let mut initial = if args.prompt.is_empty() {
-        None
-    } else {
-        Some(args.prompt.join(" "))
-    };
     #[cfg(feature = "workspace")]
     if wants_workspace {
         screen.fullscreen(true)?;
         let returned = run_workspace_with_provider_setup(
             host,
             &mut profiles,
-            initial.take(),
+            initial,
             String::new(),
             if browse_workspace { tui::commands::WorkspaceView::Files } else { tui::commands::WorkspaceView::Default },
         )?;
@@ -4603,72 +4560,14 @@ fn run_agent_with_shell_containment(
         }
         return interactive(returned.host, profiles, None, returned.draft, screen);
     }
-    let piped = !io::stdin().is_terminal();
-    #[cfg(feature = "prompt-media")]
-    let piped = if host.next_turn_options.parts.is_empty() {
-        piped
-    } else if initial.as_deref() == Some("-") {
-        if !piped {
-            return Err(Error::Config(
-                "a leading '-' with input parts requires piped stdin".into(),
-            ));
-        }
-        initial = None;
-        true
-    } else {
-        // Explicit parts form a complete prompt; an inherited open pipe must not stall it.
-        initial.get_or_insert_with(String::new);
-        false
-    };
-    if piped {
-        let mut raw = Vec::new();
-        io::stdin()
-            .take((config::MAX_PROMPT_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > config::MAX_PROMPT_BYTES {
-            return Err(Error::Limit("stdin exceeds 128 KiB"));
-        }
-        let mut input =
-            String::from_utf8(raw).map_err(|_| Error::Config("stdin must be UTF-8".into()))?;
-        if let Some(extra) = initial.take() {
-            if !input.is_empty() {
-                input.push_str("\n\n");
-            }
-            input.push_str(&extra);
-        }
-        initial = Some(input);
+    if !run.local_one_shot() {
+        initial = prompt_input(initial, &host.next_turn_options)?;
     }
     if args.print || !tty || args.output == aw::headless::Output::Jsonl {
         let prompt = initial.ok_or_else(|| {
             Error::Config("--output-print/--output-format requires prompt input".into())
         })?;
-        // Machine-readable mode must report even provider/Session preflight
-        // failures as a versioned error line, never a human-only stderr error.
-        if args.output == aw::headless::Output::Jsonl {
-            return aw::headless::emit_print(
-                &mut host,
-                prompt,
-                io::stdout(),
-                args.diagnostics_protocol,
-            );
-        }
-        host.ensure(false, &prompt)?;
-        host.describe(&mut Default::default())?;
-        if host.next_turn_options.output_schema().is_some() {
-            let turn = host.prompt_with(
-                prompt,
-                PromptSource::Input,
-                aw::CancellationToken::new(),
-                |_| Ok(()),
-            )?;
-            if turn.outcome == Outcome::Completed {
-                writeln!(io::stdout(), "{}", turn.answer)?;
-            }
-            return Ok(report(&turn));
-        }
-        let result = host.prompt(prompt, PromptSource::Input);
-        writeln!(io::stdout())?;
-        return result.map(|turn| report(&turn));
+        return run.print_prompt(&mut host, prompt);
     }
     interactive(host, profiles, initial, String::new(), screen)
 }

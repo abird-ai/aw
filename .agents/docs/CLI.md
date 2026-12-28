@@ -502,7 +502,7 @@ For one model turn without human terminal output:
 
     aw --output-format jsonl --output-print "Explain this code"
 
-The full CLI accepts ordered text and media in a memory-only one-shot Turn. Use a model that accepts the selected inputs. Each `--agent-input-media FILE` sends the original bytes. Repeat it and `--agent-input-text TEXT` in the order the model should see them.
+Full enables ordered media and strict output by default. Lightweight builds can opt in with `--no-default-features --features minimal,prompt-media,structured-output`. Both use a local memory-only one-shot Turn. Persistent JSONL, interactive and RPC prompts do not accept these options. Use a model that accepts the selected inputs. Each `--agent-input-media FILE` sends the original bytes. Repeat it and `--agent-input-text TEXT` in the order the model should see them.
 
     aw --state-memory-only --provider-profile openai-responses --model-id MODEL \
       --output-print --agent-input-media before.jpg \
@@ -831,7 +831,7 @@ aw --provider-profile work --state-memory-only --output-print \
   --model-request '{"max_tokens":768}' 'Explain this change'
 ```
 
-Full CLI: `--model-request` applies to one local memory-only prompt and
+In Full and lightweight builds, `--model-request` applies to one local memory-only prompt and
 its tool follow-ups. It takes [generation settings](SDK.md#override-one-request)
 only. It cannot change the model, account, grants or compaction. A writer
 list must allow `request`; allowing `session` alone is insufficient.

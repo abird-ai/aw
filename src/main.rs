@@ -7,9 +7,13 @@ mod extension_cli;
 mod mcp_cli;
 mod model_cli;
 mod model_session;
+mod prompt_options_args;
 mod skills;
 #[cfg(test)]
 mod test_support;
+
+use prompt_options_args::PromptOptionsArgs;
+use std::io::{Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum TuiModeArg {
@@ -40,6 +44,177 @@ fn cli_styles() -> clap::builder::Styles {
         .usage(heading)
         .literal(AnsiColor::Cyan.on_default().bold())
         .placeholder(AnsiColor::Magenta.on_default())
+}
+
+fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    std::fs::File::open(path)?
+        .take((max + 1) as u64)
+        .read_to_end(&mut data)?;
+    if data.len() > max {
+        return Err(Error::Limit("input file exceeds explicit byte budget"));
+    }
+    Ok(data)
+}
+
+struct PromptRun {
+    preflight_tools: bool,
+    memory_only: bool,
+    local_agent: bool,
+    print: bool,
+    output: aw::headless::Output,
+    diagnostics: bool,
+}
+
+impl PromptRun {
+    // Preserve normal Agent admission when no external peer would be started.
+    fn attaching_tools(
+        mode: aw::ToolMode,
+        mcp: &aw_mcp::Options,
+        extensions: &aw_extensions::Options,
+    ) -> bool {
+        (!mcp.is_empty() || !extensions.is_empty())
+            && (mode != aw::ToolMode::Off
+                || !mcp.allow.is_empty()
+                || !extensions.extension_tool_allow.is_empty())
+    }
+
+    fn local_one_shot(&self) -> bool {
+        self.memory_only && self.local_agent && self.print
+    }
+
+    fn option_error(&self, error: Error, selected_options: bool) -> Result<u8> {
+        if self.print && self.output == aw::headless::Output::Jsonl {
+            aw::headless::Emitter::new(io::stdout())
+                .diagnostics(self.diagnostics)
+                .emit(
+                    "error",
+                    None,
+                    serde_json::json!({
+                        "code": aw::headless::print_error_code(&error, selected_options),
+                        "needs_inspection": false,
+                    }),
+                )?;
+            Ok(2)
+        } else {
+            Err(error)
+        }
+    }
+
+    // Only before activation. Later errors can require inspection.
+    fn selection_error(&self, error: Error) -> Result<u8> {
+        if self.local_one_shot() {
+            self.option_error(error, true)
+        } else {
+            Err(error)
+        }
+    }
+
+    fn print_prompt(&self, host: &mut Host, prompt: String) -> Result<u8> {
+        if self.output == aw::headless::Output::Jsonl {
+            return aw::headless::emit_print(host, prompt, io::stdout(), self.diagnostics);
+        }
+        #[cfg(feature = "durable")]
+        {
+            host.ensure(false, &prompt)?;
+            host.describe(&mut Default::default())?;
+        }
+        if host.next_turn_options.output_schema().is_some() {
+            let turn = host.prompt_with(
+                prompt,
+                PromptSource::Input,
+                aw::CancellationToken::new(),
+                |_| Ok(()),
+            )?;
+            if turn.outcome == Outcome::Completed {
+                writeln!(io::stdout(), "{}", turn.answer)?;
+            }
+            return Ok(report(&turn));
+        }
+        let result = host.prompt(prompt, PromptSource::Input);
+        if cfg!(feature = "durable") || result.is_ok() {
+            writeln!(io::stdout())?;
+        }
+        result.map(|turn| report(&turn))
+    }
+}
+
+fn prompt_input(
+    initial: Option<String>,
+    _options: &aw_agent_core::TurnOptions,
+) -> Result<Option<String>> {
+    let piped = !io::stdin().is_terminal();
+    #[cfg(feature = "prompt-media")]
+    let initial = if _options.parts.is_empty() {
+        initial
+    } else if initial.as_deref() == Some("-") {
+        if !piped {
+            return Err(Error::Config(
+                "a leading '-' with input parts requires piped stdin".into(),
+            ));
+        }
+        None
+    } else {
+        // Explicit parts form a complete prompt; an inherited open pipe must not stall it.
+        return Ok(Some(initial.unwrap_or_default()));
+    };
+    if !piped {
+        return Ok(initial);
+    }
+    let mut raw = Vec::new();
+    io::stdin()
+        .take((config::MAX_PROMPT_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > config::MAX_PROMPT_BYTES {
+        return Err(Error::Limit("stdin exceeds 128 KiB"));
+    }
+    let input = String::from_utf8(raw).map_err(|_| Error::Config("stdin must be UTF-8".into()))?;
+    let Some(extra) = initial else {
+        return Ok(Some(input));
+    };
+    // Ordinary prompts historically prepend stdin in Full and append it in lightweight builds.
+    let (mut first, last) = if cfg!(feature = "durable") {
+        (input, extra)
+    } else {
+        (extra, input)
+    };
+    if !first.is_empty() && (cfg!(feature = "durable") || !last.is_empty()) {
+        first.push_str("\n\n");
+    }
+    first.push_str(&last);
+    Ok(Some(first))
+}
+
+fn one_shot_input(
+    initial: Option<String>,
+    options: &mut aw_agent_core::TurnOptions,
+) -> Result<String> {
+    let prompt = prompt_input(initial, options)?
+        .ok_or_else(|| Error::Config("--output-print requires prompt input".into()))?;
+    #[cfg(feature = "prompt-media")]
+    if !options.parts.is_empty() {
+        use aw_agent_core::{PromptPart, TurnOptions};
+        TurnOptions::validate_ordered_parts(&options.parts, &prompt)?;
+        if prompt.trim().is_empty()
+            && options
+                .parts
+                .iter()
+                .all(|part| matches!(part, PromptPart::Text(text) if text.trim().is_empty()))
+        {
+            return Err(Error::Config("prompt is empty".into()));
+        }
+        if !prompt.is_empty() {
+            options.parts.insert(0, PromptPart::Text(prompt));
+        }
+        return Ok(String::new());
+    }
+    if prompt.trim().is_empty() {
+        return Err(Error::Config("prompt is empty".into()));
+    }
+    if prompt.len() > config::MAX_PROMPT_BYTES {
+        return Err(Error::Limit("prompt exceeds 128 KiB"));
+    }
+    Ok(prompt)
 }
 
 enum PromptSource {

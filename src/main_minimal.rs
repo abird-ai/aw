@@ -12,7 +12,7 @@ use aw::{
 use clap::Parser;
 use std::{
     collections::BTreeMap,
-    io::{self, IsTerminal, Read},
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -230,6 +230,8 @@ struct Cli {
     /// Explicit RPC subcommand state, not a visible CLI flag.
     #[arg(skip)]
     rpc_stdio: bool,
+    #[command(flatten)]
+    turn_options: PromptOptionsArgs,
     /// Run one prompt and exit.
     #[arg(long)]
     #[arg(help_heading = "Interface & output")]
@@ -239,6 +241,65 @@ struct Cli {
     /// Prompt words. When omitted on a TTY, start the inline UI.
     #[arg(value_name = "PROMPT", trailing_var_arg = true)]
     prompt: Vec<String>,
+}
+
+impl Cli {
+    fn prompt_run(&self) -> PromptRun {
+        // Check before dispatching subcommands, changing trust or opening a Session.
+        let local_agent = self.command.is_none()
+            && self.mode == AppModeArg::Agent
+            && !self.rpc_stdio
+            && !self.list_profiles
+            && self.mcp.execution_site.is_none()
+            && self.resources.trust_project.is_none()
+            && self.resources.revoke_project.is_none()
+            && self.resources.project.is_none()
+            && self.resources.template.is_none()
+            && self.resources.theme.is_none()
+            && self.resources.vars.is_empty();
+        #[cfg(feature = "jsonl")]
+        let local_agent = local_agent
+            && self.session.is_none()
+            && !self.resume
+            && !self.list_sessions
+            && !self.context_compact_now;
+        PromptRun {
+            preflight_tools: PromptRun::attaching_tools(self.tools, &self.mcp, &self.extensions),
+            memory_only: self.no_state || !cfg!(feature = "jsonl"),
+            local_agent,
+            print: self.print,
+            output: self.output,
+            diagnostics: self.diagnostics_protocol,
+        }
+    }
+
+    fn startup_profile(&self, profiles: &BTreeMap<String, Profile>, name: &str) -> Result<Profile> {
+        let mut profile = profiles
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Config("unknown profile; use --provider-list-profiles".into()))?;
+        profile.apply_api_overrides(
+            self.provider,
+            self.base_url.as_deref(),
+            self.api_key_env.as_deref(),
+        )?;
+        if let Some(model) = &self.model {
+            profile.model = Some(model.clone());
+        }
+        profile.allow_insecure_http |= self.allow_insecure_http;
+        #[cfg(feature = "jsonl")]
+        let resuming = self.session.is_some() || self.resume;
+        #[cfg(not(feature = "jsonl"))]
+        let resuming = false;
+        model_cli::apply_startup(
+            &mut profile,
+            self.model_policy.as_deref(),
+            self.max_tokens,
+            self.model.is_none() && !resuming,
+        )?;
+        profile.validate()?;
+        Ok(profile)
+    }
 }
 
 struct Host {
@@ -251,6 +312,7 @@ struct Host {
     context: aw::context::ExecutionContext,
     tools: aw::LocalToolOptions,
     agent: Option<Agent>,
+    next_turn_options: aw_agent_core::TurnOptions,
     runtime: tokio::runtime::Runtime,
     #[cfg(feature = "jsonl")]
     sessions: Option<minimal_sessions::Sessions>,
@@ -543,6 +605,7 @@ impl Host {
         cancel: aw::CancellationToken,
         mut sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
+        let options = std::mem::take(&mut self.next_turn_options);
         let text = self.prepare_prompt_text(text, &source)?;
         self.configure_compaction(compaction_cli::Command::Ensure)?;
         #[cfg(feature = "jsonl")]
@@ -551,8 +614,9 @@ impl Host {
             .agent
             .as_mut()
             .ok_or_else(|| Error::Config("configure a provider/model before sending".into()))?;
-        self.runtime.block_on(agent.prompt(
+        self.runtime.block_on(agent.prompt_with_options(
             text,
+            &options,
             async move {
                 tokio::select! {
                     _ = interrupt() => {},
@@ -565,6 +629,10 @@ impl Host {
 }
 
 impl aw::headless::Driver for Host {
+    fn next_turn_options(&self) -> Option<&aw_agent_core::TurnOptions> {
+        Some(&self.next_turn_options)
+    }
+
     fn prompt(
         &mut self,text:String,cancel:aw::CancellationToken,
         emit:&mut (dyn FnMut(&AgentEvent)->Result<()> + Send),
@@ -672,59 +740,49 @@ fn one_shot_prompt_argv(
 ) -> Vec<std::ffi::OsString> {
     use clap::CommandFactory;
     use std::ffi::OsString;
-    let mut args=argv.into_iter().collect::<Vec<_>>();
-    let one_shot=args.iter().any(|token|{
-        let word=token.to_str().unwrap_or("");
-        word=="--print" || word=="--output-print"
-            || word=="--output" || word.starts_with("--output=")
-            || word=="--output-format" || word.starts_with("--output-format=")
+    let args = argv.into_iter().collect::<Vec<_>>();
+    let one_shot = args.iter().any(|token| {
+        let word = token.to_str().unwrap_or("");
+        matches!(word, "--output-print" | "--output-format") || word.starts_with("--output-format=")
     });
-    if !one_shot || args.iter().any(|token|token=="--") {
+    if !one_shot || args.iter().any(|token| token == "--") {
         return args;
     }
-    let definition=cli_taxonomy::normalize(Cli::command());
-    let mut index=1;
-    while index<args.len() {
-        let current=args[index].to_string_lossy();
-        if let Some(flag)=current.strip_prefix("--") {
-            let (name,inline)=flag.split_once('=').map_or((flag,false),|(n,_)|(n,true));
-            let value=definition.get_arguments().find(|arg|
-                arg.get_long()==Some(name)
-            );
-            if !inline && value.is_some_and(|a|a.get_action().takes_values())
-                && index+1<args.len()
-            {
-                // Binding value to its typed option prevents clap's command
-                // precedence from interpreting a MODEL or MCP value that is
-                // also a command name as an executable subcommand.
-                let mut bound=OsString::from(format!("--{name}="));
-                bound.push(&args[index+1]);
-                args[index]=bound;
-                args.remove(index+1);
+    let definition = cli_taxonomy::normalize(Cli::command());
+    let mut normalized = Vec::with_capacity(args.len() + 1);
+    let mut args = args.into_iter().peekable();
+    normalized.extend(args.next());
+    while let Some(mut token) = args.next() {
+        let current = token.to_string_lossy();
+        let option = if let Some(flag) = current.strip_prefix("--") {
+            definition.get_arguments().find(|a| a.get_long() == Some(flag))
+        } else if current.starts_with('-') && current.len() > 1 {
+            definition.get_arguments().find(|a| a.get_short().is_some_and(|c| current[1..].starts_with(c) && current[1..].len() == c.len_utf8()))
+        } else {
+            if !(current == "rpc" && args.peek().is_some_and(|arg| arg == "--agent-stdio")) {
+                normalized.push(OsString::from("--"));
             }
-            index+=1;
-            continue;
-        }
-        if current.starts_with('-') && current.len()>1 {
-            if let Some(short)=current.chars().nth(1) {
-                let value=definition.get_arguments().find(|arg|arg.get_short()==Some(short));
-                if current.chars().count()==2
-                    && value.is_some_and(|a|a.get_action().takes_values())
-                    && index+1<args.len()
-                {
-                    let mut bound=OsString::from(format!("-{short}"));
-                    bound.push(&args[index+1]);
-                    args[index]=bound;
-                    args.remove(index+1);
-                }
+            normalized.push(token);
+            normalized.extend(args);
+            break;
+        };
+        if option.is_some_and(|a| a.get_action().takes_values()) {
+            // Missing values must stay Clap errors, never swallow a later option.
+            let Some(value) = args.next() else {
+                normalized.push(token);
+                break;
+            };
+            if value.to_str().is_some_and(|v| definition.find_subcommand(v).is_some()) {
+                token.push("=");
+                token.push(value);
+            } else {
+                normalized.push(token);
+                token = value;
             }
-            index+=1;
-            continue;
         }
-        args.insert(index,OsString::from("--"));
-        return args;
+        normalized.push(token);
     }
-    args
+    normalized
 }
 
 #[cfg(test)]
@@ -755,22 +813,65 @@ mod r13_cli_prompt_tests {
         }
     }
     #[test]
+    fn print_turn_options_never_turn_stdio_rpc_into_prompt_text() {
+        use clap::CommandFactory;
+        let missing = one_shot_prompt_argv(["aw", "--output-print", "--model-id", "--model-request", "{}", "hello"].map(Into::into));
+        assert!(cli_taxonomy::normalize(Cli::command()).try_get_matches_from(missing).is_err());
+        let args = one_shot_prompt_argv(
+            [
+                "aw",
+                "--state-memory-only",
+                "--output-print",
+                "--model-request",
+                "{}",
+                "rpc",
+                "--agent-stdio",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+        );
+        let cli = parsed_args(args);
+        assert!(matches!(
+            cli.turn_options.load(&cli.prompt_run()),
+            Err(Error::Denied(_))
+        ));
+    }
+
+    #[test]
     fn true_subcommands_and_value_arguments_are_never_reinterpreted() {
-
-
-        let args=one_shot_prompt_argv(
-            ["aw","--state-memory-only","--model-id","mock","rpc","--agent-stdio"]
-                .into_iter().map(std::ffi::OsString::from)
+        let args = one_shot_prompt_argv(
+            [
+                "aw",
+                "--state-memory-only",
+                "--model-id",
+                "mock",
+                "rpc",
+                "--agent-stdio",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
         );
-        let parsed=parsed_args(args);
-        assert!(matches!(parsed.command,Some(model_cli::TopCommand::Rpc{stdio:true})));
-        let values=one_shot_prompt_argv(
-            ["aw","--output-print","--model-id","mcp","--provider-profile","llama","hello"]
-                .into_iter().map(std::ffi::OsString::from)
+        let parsed = parsed_args(args);
+        assert!(matches!(
+            parsed.command,
+            Some(model_cli::TopCommand::Rpc { stdio: true })
+        ));
+        let values = one_shot_prompt_argv(
+            [
+                "aw",
+                "--output-print",
+                "--model-id",
+                "mcp",
+                "--provider-profile",
+                "llama",
+                "hello",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
         );
-        let parsed=parsed_args(values);
-        assert_eq!(parsed.model.as_deref(),Some("mcp"));
-        assert_eq!(parsed.prompt,vec!["hello"]);
+        let parsed = parsed_args(values);
+        assert_eq!(parsed.model.as_deref(), Some("mcp"));
+        assert_eq!(parsed.prompt, vec!["hello"]);
     }
 }
 
@@ -789,17 +890,30 @@ fn main() -> ExitCode {
 fn run() -> Result<u8> {
     #[cfg(unix)]
     aw_platform::reset_child_signal().map_err(Error::Io)?;
-    let mut args=cli_taxonomy::parse::<Cli>(
-        one_shot_prompt_argv(std::env::args_os())
-    );
-    args.mcp.parsed()?; // validate selections before opening Sessions/files/providers
-    args.extensions.parsed()?;
+    let mut args = cli_taxonomy::parse::<Cli>(one_shot_prompt_argv(std::env::args_os()));
+    let run = args.prompt_run();
+    let turn_options = match args.turn_options.load(&run) {
+        Ok(options) => options,
+        Err(error) => return run.option_error(error, true),
+    };
+    let validate_tools = || -> Result<()> {
+        args.mcp.parsed()?;
+        args.extensions.parsed()?;
+        Ok(())
+    };
+    if !run.local_one_shot() {
+        validate_tools()?;
+    }
     if let Some(command) = args.command.take() {
         match command {
-            model_cli::TopCommand::Cli { action } =>
-                return cli_taxonomy::run(action,cli_taxonomy::command_tree::<Cli>()),
+            model_cli::TopCommand::Cli { action } => {
+                return cli_taxonomy::run(action, cli_taxonomy::command_tree::<Cli>())
+            }
             model_cli::TopCommand::Rpc { stdio: true } => {
-                if args.print || !args.prompt.is_empty() || args.output != aw::headless::Output::Text {
+                if args.print
+                    || !args.prompt.is_empty()
+                    || args.output != aw::headless::Output::Text
+                {
                     return Err(Error::Config(
                         "rpc --agent-stdio accepts JSONL requests only; don't combine with a print prompt or --output-format".into()
                     ));
@@ -817,8 +931,6 @@ fn run() -> Result<u8> {
         }
     }
     let local_shell_containment = aw::context::local_shell_containment_from_env()?;
-    #[cfg(not(feature = "jsonl"))]
-    let _ = args.no_state; // stateless compile always memory-only
     if args.mode == AppModeArg::Workspace {
         return Err(Error::Config(
             "this minimal build omits the Workspace application; use --ui-mode=agent".into(),
@@ -830,7 +942,10 @@ fn run() -> Result<u8> {
         println!("{status}");
         return Ok(0);
     }
-    let mut file_config = config::load(args.config.as_deref())?;
+    let mut file_config = match config::load(args.config.as_deref()) {
+        Ok(config) => config,
+        Err(error) => return run.selection_error(error),
+    };
     let mut profiles = file_config.connections();
     if args.list_profiles {
         for (name, profile) in &profiles {
@@ -884,45 +999,50 @@ fn run() -> Result<u8> {
         .clone()
         .or_else(|| file_config.default_profile.clone())
         .unwrap_or_else(|| "ollama".into());
-    let mut profile = profiles
-        .get(&profile_name)
-        .cloned()
-        .ok_or_else(|| Error::Config("unknown profile; use --provider-list-profiles".into()))?;
-
-    profile.apply_api_overrides(
-        args.provider,
-        args.base_url.as_deref(),
-        args.api_key_env.as_deref(),
-    )?;
-    if let Some(model) = &args.model {
-        profile.model = Some(model.clone());
+    let mut profile = match args.startup_profile(&profiles, &profile_name) {
+        Ok(profile) => profile,
+        Err(error) => return run.selection_error(error),
+    };
+    let mut initial = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
+    let turn_options = match args.turn_options.preflight(&run, turn_options, &profile, &mut initial) {
+        Ok(options) => options,
+        Err(error) => return run.selection_error(error),
+    };
+    if run.local_one_shot() {
+        validate_tools()?;
     }
-    profile.allow_insecure_http |= args.allow_insecure_http;
-    #[cfg(feature = "jsonl")]
-    let resuming = args.session.is_some() || args.resume;
-    #[cfg(not(feature = "jsonl"))]
-    let resuming = false;
-    model_cli::apply_startup(
-        &mut profile, args.model_policy.as_deref(), args.max_tokens,
-        args.model.is_none() && !resuming,
-    )?;
-    profile.validate()?;
-    let selected_project_skills = args.skills.iter()
-        .filter(|spec| spec.source().is_none()
-            && !file_config.skills.contains_key(spec.name())
-            && project.as_ref().is_some_and(|p|p.skills.contains_key(spec.name())))
+    let selected_project_skills = args
+        .skills
+        .iter()
+        .filter(|spec| {
+            spec.source().is_none()
+                && !file_config.skills.contains_key(spec.name())
+                && project
+                    .as_ref()
+                    .is_some_and(|p| p.skills.contains_key(spec.name()))
+        })
         .collect::<Vec<_>>();
-    let file_skills = args.skills.iter()
-        .filter(|spec| !selected_project_skills.iter().any(|s|s.name()==spec.name()))
-        .cloned().collect::<Vec<_>>();
+    let file_skills = args
+        .skills
+        .iter()
+        .filter(|spec| {
+            !selected_project_skills
+                .iter()
+                .any(|s| s.name() == spec.name())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     let loaded_skills = skills::load(&file_skills, &file_config.skills)?;
 
-
     let mut screen = tui::terminal_session::AppScreen::default();
-    let mode = args.tui_mode.map(Into::into).unwrap_or(file_config.ui.tui_mode);
+    let mode = args
+        .tui_mode
+        .map(Into::into)
+        .unwrap_or(file_config.ui.tui_mode);
     let should_onboard = profile.model.is_none()
         && mode != config::TuiMode::Compat
-        && !args.rpc_stdio && args.output != aw::headless::Output::Jsonl
+        && !args.rpc_stdio
+        && args.output != aw::headless::Output::Jsonl
         && args.prompt.is_empty()
         && !args.print
         && io::stdin().is_terminal()
@@ -1090,6 +1210,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         context,
         tools,
         agent,
+        next_turn_options: turn_options,
         runtime,
         #[cfg(feature = "jsonl")]
         sessions,
@@ -1158,40 +1279,22 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
 
     if args.rpc_stdio {
         return aw::headless::serve_stdio(
-            &mut host, io::stdin(), io::stdout(), args.diagnostics_protocol,
-        ).map(|()|0);
+            &mut host,
+            io::stdin(),
+            io::stdout(),
+            args.diagnostics_protocol,
+        )
+        .map(|()| 0);
     }
-    let mut initial = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
-    if !io::stdin().is_terminal() {
-        let mut extra = String::new();
-        io::stdin()
-            .take((config::MAX_PROMPT_BYTES + 1) as u64)
-            .read_to_string(&mut extra)?;
-        if extra.len() > config::MAX_PROMPT_BYTES {
-            return Err(Error::Limit("stdin prompt exceeds 128 KiB"));
-        }
-        if let Some(prompt) = &mut initial {
-            if !prompt.is_empty() && !extra.is_empty() {
-                prompt.push_str("
-
-");
-            }
-            prompt.push_str(&extra);
-        } else {
-            initial = Some(extra);
-        }
+    if !run.local_one_shot() {
+        initial = prompt_input(initial, &host.next_turn_options)?;
     }
-
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     if args.print || !tty || args.output == aw::headless::Output::Jsonl {
-        let prompt = initial
-            .ok_or_else(|| Error::Config("--output-print/--output-format requires a prompt or piped stdin".into()))?;
-        if args.output == aw::headless::Output::Jsonl {
-            return aw::headless::emit_print(&mut host,prompt,io::stdout(),args.diagnostics_protocol);
-        }
-        let turn = host.prompt(prompt, PromptSource::Input)?;
-        println!();
-        return Ok(report(&turn));
+        let prompt = initial.ok_or_else(|| {
+            Error::Config("--output-print/--output-format requires prompt input".into())
+        })?;
+        return run.print_prompt(&mut host, prompt);
     }
 
     interactive(host, profiles, initial, screen)
@@ -1798,17 +1901,6 @@ fn report(turn: &aw::conversation::Turn) -> u8 {
         Outcome::Incomplete => 3,
         Outcome::Failed => 1,
     }
-}
-
-fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    std::fs::File::open(path)?
-        .take((max + 1) as u64)
-        .read_to_end(&mut data)?;
-    if data.len() > max {
-        return Err(Error::Limit("input file exceeds explicit byte budget"));
-    }
-    Ok(data)
 }
 
 fn remember(history: &mut Vec<String>, line: &str) {
