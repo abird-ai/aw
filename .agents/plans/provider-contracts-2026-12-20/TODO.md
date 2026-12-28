@@ -126,8 +126,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   Bind private follow-ups to the original media; no new durable format,
   automatic discovery, Cloud support or vision claim for a listed ID.
 - [x] **OpenRouter prompt media.** Inline Chat and Responses video
-  (WebM/MP4) and audio (WAV/MP3), plus Chat Ogg, FLAC and M4A. Reuse
-  exact-model, grant and selected-snapshot checks. No generic API
+  (WebM/MP4) and audio (WAV/MP3), plus Chat Ogg, FLAC, M4A and
+  audio-only WebM on a compatible route. Reuse exact-model, grant and
+  selected-snapshot checks. No generic API
   expansion, media outputs, private history export or new billing units.
 - [x] **Exact-model request coverage.** Compare local resolution,
   snapshot refusal and actual requests in the existing
@@ -170,6 +171,11 @@ Offline root development shell; each Cargo command used `-j 2 --offline --locked
 
 ### Named profiles and OpenRouter inputs
 
+- [x] `cd351534` — Audio-only WebM: `cargo test` with `-p aw-providers --lib` (171)
+  and `-p aw-cli --test http_providers` (Full, 63). The silent Opus
+  fixture used Chat `input_audio.format=webm`; Responses refused before
+  dispatch. The video fixture still used a video part. No media bytes
+  in public reports and no assumed price for missing usage detail.
 - [x] Named catalog lock, both assignments: four SDK comparisons and
   a loopback CLI run. Only the locked profile used the observed 128-token
   cap; its sibling stayed manual. One discovery GET, six expected calls.

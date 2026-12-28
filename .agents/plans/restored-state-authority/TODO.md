@@ -1,18 +1,43 @@
-# Blocked restored-State authority prerequisites
+# Restored-State authority
+
+Base: `39b90cd21d3a5cbbd9c6c185c07e4c0d48a2abf0` (resumed work).
 
 Accepted/provenance checkpoint: `47ee8a03abecbb3aee84a49c0a590096d76ed1a7`.
 
-Design-only and blocked. No runnable activation, quarantine removal, final external-effect settlement or old Queue delivery is authorized. Keep the original Agent/TurnMachine/ToolPolicy/TurnJournal and Runtime, Actor, Message, Envelope with Next/Defer; snapshots and UI focus never mint authority.
+**Resumed: offline review. Activation blocked.** No runnable activation, quarantine removal, final external-effect settlement or old Queue delivery is authorized. Keep the original Agent/TurnMachine/ToolPolicy/TurnJournal and Runtime, Actor, Message, Envelope with Next/Defer; snapshots and UI focus never mint authority.
 
-## Completed
+## Committed
+
+### `47ee8a03` — Original cold review
 
 - [x] Original-owner cold inspection and exact-effect review REQUESTS are implemented; both filesystem and SQL quarantine remain. Copies can independently request review but neither gains execution authority.
 - [x] Exact Session/branch/WriterEpoch, Actor generation, Process incarnation, source kind/ID/epoch/site/effect, payer/account/credential and immutable intent/result provenance remain distinct; uncertain commits demand inspection, not automatic retry.
 
+### `2120dc69` — Offline inspection and restore fencing
+
+- [x] Linux host [inspection](../../docs/STATE.md#inspect-a-quarantined-composite-linux):
+  original owner of every Session, inert authority, matching archive and both
+  markers. One pinned snapshot returns original risk counts and a separate
+  generation-local count of exact review requests. No new journal or endpoint.
+- [x] Check ordinary open, trusted direct and same-Store backup restore.
+  Refuse original composite publication/staging paths and quarantined
+  images; check the actual connection and staged copy before registration.
+  The two-copy and missing-marker regressions both passed. Removing a
+  marker is not recovery; local checks do not protect against hostile edits
+  to the archive and State by a privileged operator.
+
 ## Uncommitted
 
 The [W9 design](AW-P6-10W9-FRESH-HUMAN-AND-CROSS-CLONE-AUTHORITY-PREREQUISITES-2026-10-15.md)
-details the still-blocked prerequisites. It grants no execution authority.
+details the still-blocked prerequisites. Its version references describe
+the original checkpoint. AW 0.16.0 supports internal composite v1 / SQLite
+33 and v2 / current SQLite 80. No schema, archive or JSONL changes.
+
+**Decision before activation work:** designate the independent human
+authorization origin, the service that can fence the old owner and all
+clones, and authoritative accounting and host evidence sources. No local
+flag, lock, signature or second database can substitute for them. Keep
+any successful election distinct from authorization for new effects.
 
 - [ ] Verify every unknown provider attempt against provider-owned usage/invoice or an independently verified human accounting disposition for its original payer/account/credential. Missing evidence stays possibly charged/unresolved, never zero-cost.
 - [ ] Reconcile original Tool/OS effects from exact host/Process/site/intent/result records. Failed/interrupted signals do not prove the process stopped; unverifiable effects remain unresolved/abandoned for a fresh proposal, not successfully executed/rolled back.
@@ -25,3 +50,12 @@ details the still-blocked prerequisites. It grants no execution authority.
 - [ ] Keep user-visible progression factual: Quarantined → effects need inspection → review requested → independent evidence missing → eligible for new proposal review. No Ready/Resume/Activate control before its conditions truly hold; UNKNOWN is never green.
 - [ ] If the threat model requires it, separately analyze fd-bound filesystem/SQL snapshots against privileged mounts/root; current inode anchoring is not that certification.
 - [ ] Keep sensitive v1 composite/SQLite Tool outputs/prompts, ciphertext and master-key custody private. Generic ToolOutput encryption/erasure/rotation, credential-neutral publication and cloud/retention-law certification remain unimplemented; do not infer them from internal Linux backup tests.
+
+## Tests and verification
+
+- [x] Linux x86_64, isolated private State:
+  `cargo test --locked --offline -j 2 -p aw-store --lib --tests --no-fail-fast`
+  with eight test threads: 577 passed, one external member fixture ignored.
+  Includes independent cold copies, missing file marker, same-Store backup
+  restore, interrupted review commits and Process fencing. No live
+  authenticator, remote coordinator, invoice or activation evidence.

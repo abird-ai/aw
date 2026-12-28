@@ -18,10 +18,13 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   Use the exclusive owner to upgrade; direct peers require the current schema.
   The minor change signals source and peer incompatibilities, not a
   change to JSONL or a promise that old clients can downgrade State.
-- **Local candidate `30f29221`:** all five packages built; Linux x86_64
-  installation and [same-schema upgrade](CLI-COMPATIBILITY.md#0160-linux-full)
+- **Published source `39b90cd2`** (product inputs `30f29221`): all five
+  packages built; Linux x86_64 installation and
+  [same-schema upgrade](CLI-COMPATIBILITY.md#0160-linux-full)
   passed. Run the other four natively and verify the final approved source
-  before distribution. The earlier 0.15.0 checks below are historical.
+  before distribution. Later local Store, Workspace and provider changes
+  are **not** covered by those artifacts. Choose the cut before rebuilding.
+  The earlier 0.15.0 checks below are historical.
 
 ## Committed
 
@@ -116,6 +119,9 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   [manual native workflow](../../../.github/workflows/native-release.yml).
   Linux ARM64, macOS ARM64 and Windows x86_64/ARM64 are still unexecuted.
   Verify the assembled files and sidecars again if the cut changes.
+  Check the distinct same-revision platform and filesystem test step;
+  an installer pass alone does not exercise the dependency test suites.
+  Keep UNC shares, ACLs, crash recovery and real deployment separate.
 - [ ] Approve the 0.16.0 cut after final [compatibility](CLI-COMPATIBILITY.md)
   and native checks. Obtain separate authorization for distribution. Include
   `VERSION` alongside the five binaries and their checksums: both installers
@@ -126,6 +132,10 @@ permission. Source 0.16.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
 
 ## Tests and verification
 
+- [x] `bd2c1dad` — Manual workflow update: `actionlint` passed. Linux x86_64
+  `cargo test --lib` included `aw-platform-unix` (14) and
+  `aw-tools-fs-unix` (47), including mode and xattr replacement.
+  No hosted dispatch, Darwin execution or Windows execution.
 - [x] `30f29221`, scoped source, pinned Rust 1.98.1: `nix build` of
   `release-all` passed. Manifest, profiles, sizes, architectures, VERSION
   and all five SHA-256 sidecars matched. Linux Full: static musl, neither

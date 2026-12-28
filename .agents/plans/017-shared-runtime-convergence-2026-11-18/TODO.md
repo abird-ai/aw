@@ -318,6 +318,10 @@ dotlink convergence.
 
 - [ ] **Deferred by owner 2026-12-10:** native Windows process/Job Object and macOS runtime/deployment qualification
       remain external gates; carry to [release readiness](../release-readiness/TODO.md).
+      The [manual workflow](../../../.github/workflows/native-release.yml) at `bd2c1dad`
+      pairs an exact asset probe with same-source native backend tests.
+      Run Dotlink consumer tests separately. Neither a linked image nor
+      the workflow definition establishes native runtime behavior.
 - [x] Trusted-selector Bubblewrap runtime smoke passed with the stock dotlink binary in an unprivileged L5 Linux guest (2026-12-10; exact source/test record below).
 
 ## Scoped shared/Linux closeout — 2026-12-10

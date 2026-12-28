@@ -2,22 +2,21 @@
 
 ## Release candidates
 
-- GitHub `main`: [AW `3b6de13e`](https://github.com/abird-ai/aw/actions/runs/52116278430)
-  passed, including the Linux x86_64 musl build.
-  [Dotlink `6df23fa`](https://github.com/abird-ai/dotlink/actions/runs/52116284346)
-  failed two Job tests and Windows compilation. Local `bd75cab` fixes
-  sibling drain registration, stop evidence and Windows dispatch. Linux
-  Cargo and AW stdio checks passed; rerun CI on the candidate.
-- [AW 0.16.0](../plans/release-readiness/TODO.md#current-candidate)
-  built for all five targets at `30f29221`. Linux x86_64 installer and
-  Session upgrade passed. Other native hosts and signing remain open.
-- **Publication order:** Dotlink 0.18.0 still pins AW `20f42f2d`, which
-  fails to compile on Darwin. Publish the reviewed AW fix first, then
-  pin Dotlink to the reachable revision and rerun the exact build and CI.
-  Existing 0.17.9 clients need fresh MCP discovery and the `jobs_*`
-  contract, not a schema-number edit. Both candidates are untagged.
-  Preserve both checkouts and the daily executable. No push, tag, live
-  service check or deployment is authorized by the previous publication.
+- [AW `39b90cd2`](https://github.com/abird-ai/aw/actions/runs/52188732665)
+  is published and green. [AW 0.16.0](../plans/release-readiness/TODO.md#current-candidate)
+  built for five targets at `30f29221` (same product inputs). Linux x86_64
+  installer and same-schema Session upgrade passed. Later local changes
+  require their own qualification if selected for the cut.
+- Dotlink 0.18.0 `8a49dc4` pins that public AW revision. All five builds,
+  Linux installer, profile discovery and stdio interoperability passed.
+  The [last hosted run](https://github.com/abird-ai/dotlink/actions/runs/52116284346)
+  predates the Job and Windows corrections. Local `590163c` keeps DL-150
+  open for cross-process redelivery and native filesystem acceptance.
+  Dotlink publication and corrected hosted CI are still pending. Existing 0.17.9 clients need
+  fresh MCP discovery and `jobs_*`, not a profile schema-number edit.
+- Both candidates are untagged. Preserve the daily executable. Push,
+  dispatch, signing policy, release and live service checks require
+  separate decisions. Cross-builds are not native execution.
 
 ## What remains after packaging
 
@@ -27,8 +26,11 @@
    reviewer explain an edit, find the responsible call and return to the
    right draft? Check native narrow and browser phone layouts with the
    owner. Record why they needed another tool, not another parity score.
-2. **Make live work understandable before adding controls.** Extend the
-   local review path to overlapping roots, held versions and child Agents.
+2. **Make live work understandable before adding controls.** Native
+   [file Activity](WORKSPACE.md#native-surfaces) compares the held preview
+   with observed edits. **F1 → & → Ctrl+O** inspects visible descendants
+   without switching writers. Extend file attribution to overlapping roots
+   and child Agents.
    Show actual waits, dependencies and output ownership. Keep Job inspection
    distinct from input, ACK and cancellation. Reuse the
    [qualified Job owners](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md);
@@ -37,7 +39,9 @@
    are not execution or terminal custody. [Workspace views](../plans/workspace-views/TODO.md)
    still need physical-host and failure checks. Strong containment,
    host-crash settlement and private multi-executor custody need explicit
-   design approval. Restored State stays inert.
+   design approval. [Offline review](STATE.md#inspect-a-quarantined-composite-linux)
+   returns counts, not authority. Restored State stays inert until independent
+   human approval, cross-clone fencing and effect reconciliation are proven.
 4. **Qualify external claims separately.** [Provider billing and media](../plans/provider-contracts-2026-12-20/TODO.md#remaining-work),
    wider host integration and [H6](../plans/harness2-parity-2026-12-20/TODO.md)
    need their own access, spend or containment decisions. Offline H1–H5

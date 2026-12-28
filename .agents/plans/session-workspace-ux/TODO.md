@@ -7,6 +7,15 @@ Base: `00747a71661ca34af8ae991746b2d650352893a6`
 
 ## Committed
 
+### `2a65c061` — Local edit and family review
+
+- [x] Show bounded exact replacement pairs and held preview comparisons
+  in native file Activity. Keep the failed Batch parent, matched node,
+  selected Turn and Job page distinct. No second path read or file archive.
+- [x] Reach visible descendants in the Agents palette. Inspect a Session
+  or Agent with Ctrl+O while busy and return to the original draft.
+  No activation from inspection, no implied wait or inherited grant.
+
 ### `b59f50b3` — Idle-only Job inspection
 
 - [x] Keep Activity readable without offering or queuing Job checks while
@@ -197,14 +206,16 @@ surfaces before closing this plan.
 
 ### A · Open a directory without starting a conversation
 
-- [ ] Preserve quiet `aw`; expose Files and Git in the empty state. Open
+- [x] Preserve quiet `aw`; expose Files and Git in the empty state. Open
   `aw w` directly on All files when appropriate. Respect explicit run/resume
   and saved-layout choices. Keep optional browser entry owner-admitted.
-- [ ] Audit startup and first-send boundaries in `src/main_full.rs`,
+- [x] Audit startup and first-send boundaries in `src/main_full.rs`,
   `src/workspace/owner.rs` and `src/web.rs`. Defer mandatory onboarding and
   execution-only work on browse entry. Reuse the unsaved Host, scoped readers
   and exclusive Store; neither initialize absent history for browsing nor
   downgrade authorization to make the first screen work.
+  Native absent State stays absent; the standalone browser still uses
+  an exclusive Store without creating a Session. See the cold-open checks.
 - [ ] Lazy launch-directory tree, search, source, status, worktrees, comparison,
   pins and independent root selection. Add **Start here** with explicit
   destination and unsent draft; protect failed setup, cancellation and resume.
@@ -300,6 +311,28 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+**Local review · `2a65c061` · Linux x86_64**
+
+- `cargo test --locked --offline -j 2 -p aw-cli --bin aw workspace::`:
+  252 passed, one measurement ignored. Two real View-only branches on
+  a projected family: inspect child and grandchild, hide the intermediate
+  Session and disarm the result, return to the busy writer's draft.
+  Not a live delegation, child control or dependency test.
+- `AW_TEST_BINARY="$AW_BIN" python3 -B tests/native_tui_pty.py -v`:
+  28/28. A mixed Batch showed only the successful node's replacements.
+  External change, held preview, Ctrl+R, Job check and independent Git
+  comparisons passed. The first assertion expected literal spaces;
+  accept cursor movement between words on differential repaint.
+- Combined development pass before the final Workspace follow-up:
+  `cargo test --locked --offline -j 2 -p aw-cli --lib --bin aw --test
+  http_providers -p aw-tools-adapter -p aw-providers -p aw-tools-fs-unix
+  -p aw-platform-unix`: 1,461 passed including three focused reruns,
+  four ignored. Restored the missing pinned Bash and `/usr/bin/env`
+  inside the disposable runner for those three tests.
+- Final affected sources: formatting and strict Clippy passed.
+  `cargo check -p aw-cli --no-default-features --features workspace --bin aw`
+  passed with the existing `config_path` and `authorize_decision` warnings.
 
 **Job checks during a Turn · `b59f50b3` · Linux**
 
@@ -720,6 +753,7 @@ existing fixtures and record commands, results and revision here.
   missing history. Compare exact versions and Git inventory; confirm no
   sibling access, attribution by shell text or automatic context inclusion.
   Native launch restoration and same-path human review passed above.
+  Held-preview comparison and exact replacement pairs passed locally.
   Cross-root attribution, external leaves and history gaps remain open.
 - [ ] **Follow the cause.** Parent, child, grandchild, independent drafts,
   busy/read-only and controllable cases. From Now inspect process output,
