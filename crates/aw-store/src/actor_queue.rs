@@ -1,6 +1,6 @@
 //! AW-P6-9B2: encrypted, immutable-fact, writer-fenced pending Actor Input.
 //!
-//! This is a *derived service* over the existing Actor Message and SQLite v33
+//! This is a *derived service* over the existing Actor Message and SQLite
 //! audit, not a second mailbox, transcript, effect journal or authority source.
 //! A queued item may be admitted to the original Agent only once by the
 //! current owner. A crash after its claim is an inspection obligation, never
@@ -9,7 +9,7 @@ use crate::{
     actor_admission, actor_control, audit, branch_in, current_facts, db,
     principal_is_session_owner, session_in, workspace_writer, SecretStore, SessionStore,
 };
-use aw_agent_core::{Error, InvocationIdentity, PrincipalId, Result};
+use aw_agent_core::{Error, InvocationIdentity, PrincipalId, Result, TurnJournal};
 use getrandom::fill;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(all(test, unix))]
+mod tests;
+
 pub(super) const ACTION: &str = "actor.queue";
+const MOVE_ACTION: &str = "actor.queue.move";
 const EXECUTION_SCOPE_ACTION: &str = "actor.queue.execution_scope";
 pub(super) const MAX_EVENTS: usize = 8192;
 const AUDIT: crate::ActorAudit = crate::ActorAudit {
@@ -53,6 +57,10 @@ pub enum QueueTarget {
 impl QueueTarget {
     fn matches_next(self, next_turn: u64) -> bool {
         next_turn != 0 && (self == Self::Auto || self == Self::Exact(next_turn))
+    }
+
+    fn is_stale(self, next_turn: u64) -> bool {
+        matches!(self, Self::Exact(turn) if turn < next_turn)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +386,7 @@ impl<T> QueueAdmission<T> {
 /// A private, guarded payload for precisely one claimed receipt; deliberately
 /// not Serialize/Debug so a query/CLI cannot accidentally export its body.
 pub struct ClaimedQueueInput {
+    pub source: aw_agent_core::input_history::Source,
     pub fact: ActorQueueFact,
     pub payload: Zeroizing<String>,
 }
@@ -418,7 +427,7 @@ fn random_secret_ref(session: &str, request_id: &str) -> Result<String> {
 
 pub(super) const JOB_EVENT_QUEUE_ID_PREFIX: &str = "jc_";
 
-/// Factual queue identity shared by finite Job wakes and the v54 bridge.
+/// Factual queue identity for projected Input.
 /// Auto and Queue have the same effective scheduling mode.
 pub fn job_event_queue_id(
     source: &str,
@@ -473,29 +482,15 @@ pub(super) fn sender_history_in<'a>(
     Ok(history)
 }
 
-pub(super) enum QueueEnd {
-    Original,
-    Current,
-}
-
 /// Select the exact immutable Queue fact by audit order, without decrypting
 /// its payload or decoding the recipient's unrelated Queue history.
 pub(super) fn fact_by_id_in(
     c: &rusqlite::Connection,
     session: &str,
     request_id: &str,
-    end: QueueEnd,
 ) -> Result<Option<ActorQueueFact>> {
-    let sql = match end {
-        QueueEnd::Original => {
-            "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
-             AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq LIMIT 1"
-        }
-        QueueEnd::Current => {
-            "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
-             AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq DESC LIMIT 1"
-        }
-    };
+    let sql = "SELECT data_json FROM audit WHERE session_id=?1 AND action=?2
+               AND json_extract(data_json,'$.request.request_id')=?3 ORDER BY seq DESC LIMIT 1";
     let mut query = db(c.prepare_cached(sql))?;
     let mut rows = db(query.query(params![session, ACTION, request_id]))?;
     let Some(row) = db(rows.next())? else {
@@ -723,7 +718,7 @@ pub(crate) fn retire_recovered_in(
             "original recovered queue is not accepted custody",
         ));
     }
-    let fact = retire_in(
+    let fact = revise_in(
         c,
         owner,
         old,
@@ -754,7 +749,7 @@ fn require_input_claim(
     Ok(())
 }
 
-fn retire_in(
+fn revise_in(
     c: &rusqlite::Connection,
     owner: &PrincipalId,
     old: ActorQueueFact,
@@ -819,22 +814,21 @@ impl EnqueueAudit {
     fn read_in(
         c: &rusqlite::Connection,
         request: &ActorQueueRequest,
-        mut foreground_order: Option<&mut MailboxOrder>,
+        foreground_order: Option<&mut MailboxOrder>,
     ) -> Result<Self> {
         let mut audit = Self::default();
         let mut live = BTreeMap::new();
-        scan_events(c, &request.session_id, |fact| {
+        let mut collect = |fact: ActorQueueFact, order: Option<&mut MailboxOrder>| {
             audit.count += 1;
             audit.sender_sequence = audit
                 .sender_sequence
                 .max(fact.sender_sequence(&request.sender));
             let remaining = remaining_facts(fact.state);
             let occupies_slot = fact.occupies_slot(&request.branch_id, &request.recipient_site);
-            let id = if fact.request.request_id == request.request_id {
-                let id = fact.request.request_id.clone();
-                audit.existing = Some(fact);
-                id
-            } else if let Some(order) = foreground_order.as_deref_mut() {
+            if fact.request.request_id == request.request_id {
+                audit.existing = Some(fact.clone());
+            }
+            let id = if let Some(order) = order {
                 let id = fact.request.request_id.clone();
                 order.record(fact, occupies_slot);
                 id
@@ -846,7 +840,14 @@ impl EnqueueAudit {
             } else {
                 live.remove(&id);
             }
-        })?;
+        };
+        if let Some(order) = foreground_order {
+            order.scan_in(c, &request.session_id, |order, fact| {
+                collect(fact, Some(order))
+            })?;
+        } else {
+            scan_events(c, &request.session_id, |fact| collect(fact, None))?;
+        }
         for (remaining, occupies_slot) in live.into_values() {
             audit.remaining += remaining;
             audit.pending += usize::from(occupies_slot);
@@ -864,8 +865,20 @@ impl EnqueueAudit {
     }
 }
 
+/// One placement per moved Pending revision, in the same immutable audit.
+/// Replay at that point, not against today's (possibly retired) anchor.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueMove {
+    request_id: String,
+    revision: u64,
+    anchor: String,
+    anchor_revision: u64,
+    before: bool,
+}
+
 /// Only live slots affect selection. Retired claims still count toward
-/// the four-urgent fairness cap; edits keep the original enqueue order.
+/// the four-urgent fairness cap; edits keep the current mailbox position.
 #[derive(Default)]
 struct MailboxOrder {
     live: BTreeMap<String, (usize, ActorQueueFact)>,
@@ -874,6 +887,65 @@ struct MailboxOrder {
 }
 
 impl MailboxOrder {
+    fn scan_in(
+        &mut self,
+        c: &rusqlite::Connection,
+        session: &str,
+        mut visit: impl FnMut(&mut Self, ActorQueueFact),
+    ) -> Result<()> {
+        let mut query = db(c.prepare_cached(
+            "SELECT data_json,action=?3 FROM audit
+             WHERE session_id=?1 AND action IN (?2,?3) ORDER BY seq",
+        ))?;
+        let mut rows = db(query.query(params![session, ACTION, MOVE_ACTION]))?;
+        let (mut facts, mut moves) = (0, 0);
+        while let Some(row) = db(rows.next())? {
+            if db(row.get::<_, bool>(1))? {
+                AUDIT.count_row(&mut moves)?;
+                self.place(AUDIT.decode(row, 0)?)?;
+            } else {
+                AUDIT.count_row(&mut facts)?;
+                visit(self, AUDIT.decode(row, 0)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, placement: QueueMove) -> Result<()> {
+        let (from, anchor) = match (
+            self.live.get(&placement.request_id),
+            self.live.get(&placement.anchor),
+        ) {
+            (None, None) => return Ok(()), // another branch or site
+            (Some((from, item)), Some((to, anchor)))
+                if from != to
+                    && item.state == QueueState::Pending
+                    && anchor.state == QueueState::Pending
+                    && item.revision == placement.revision
+                    && anchor.revision == placement.anchor_revision =>
+            {
+                (*from, *to)
+            }
+            _ => return Err(Error::Storage("invalid pending Queue placement")),
+        };
+        // Rotate just the affected interval. Retired slots can leave gaps.
+        let to = if from < anchor {
+            anchor - usize::from(placement.before)
+        } else {
+            anchor + usize::from(!placement.before)
+        };
+        for (position, _) in self.live.values_mut() {
+            if *position == from {
+                *position = to;
+            } else if (from..=to).contains(position) {
+                *position -= 1;
+            } else if (to..=from).contains(position) {
+                *position += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn record(&mut self, fact: ActorQueueFact, occupies_slot: bool) {
         let id = &fact.request.request_id;
         if !occupies_slot {
@@ -908,7 +980,7 @@ impl MailboxOrder {
                     "claimed queue item requires inspection, not replay",
                 ));
             }
-            if matches!(fact.request.target, QueueTarget::Exact(t) if t < turn) {
+            if fact.request.target.is_stale(turn) {
                 return Err(Error::Conflict(
                     "stale explicit Turn needs pending queue deletion",
                 ));
@@ -1265,12 +1337,313 @@ pub struct InputDelivery {
 
 #[derive(Debug)]
 pub struct InputActivity {
-    /// Original enqueue order across this branch's recipient sites.
+    /// Mailbox order across this branch's recipient sites, before priority and fairness.
     pub outstanding: Vec<ActorQueueView>,
+    /// Witnessed Runs for accepted Inputs still awaiting finalization, by request ID.
+    pub accepted_executions: BTreeMap<String, InputExecution>,
     /// Up to eight terminal deliveries, newest first. Not an execution queue.
     pub recent: Vec<InputDelivery>,
     pub latest_run: Option<InputExecution>,
     pub needs_reconciliation: bool,
+}
+
+pub(crate) fn pending_followup_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+    id: &str,
+    revision: u64,
+) -> Result<(ActorQueueFact, String)> {
+    let (fact, send) = self_followup_in(c, agent, id, revision)?;
+    if fact.state != QueueState::Pending || fact.claim.is_some() {
+        return Err(Error::Conflict(
+            "expected exact pending Input on this branch",
+        ));
+    }
+    Ok((fact, send))
+}
+
+/// A sender token or request prefix alone is not provenance. Match the
+/// original applied Send, including authorship of the staged text. Callers
+/// check disposition, live writer and permissions in this same transaction.
+fn self_followup_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+    id: &str,
+    revision: u64,
+) -> Result<(ActorQueueFact, String)> {
+    let user = crate::session_owner_user(c, agent.session)?;
+    // Only singleton, untargeted self-Sends create this proof. In particular,
+    // Auto alone doesn't distinguish a Turn-bound browser publication.
+    let send = db(c
+        .query_row(
+            "SELECT f.send_id FROM self_followups f JOIN agent_input_mutation_replay m
+         ON m.actor_user_id=f.actor_user_id AND m.request_id=f.send_id
+         WHERE f.queue_id=?1 AND f.actor_user_id=?2 AND m.session_id=?3 AND m.branch_id=?4
+           AND m.operation='send' AND m.state='applied'",
+            params![id, user, agent.session, agent.branch],
+            |row| row.get::<_, String>(0),
+        )
+        .optional())?
+    .ok_or(Error::Denied(
+        "expected a single untargeted self-sent Followup",
+    ))?;
+    let QueueCustody {
+        original,
+        current: fact,
+        ..
+    } = local_input_in(c, agent, id, revision)?;
+    let request = &fact.request;
+    if !crate::is_sha256_id(id, "hi_")
+        || request.target != QueueTarget::Auto
+        || request.priority != 0
+        || request.sender != crate::agent_input_plan::sender_token(&user)
+        || original.request != *request
+    {
+        return Err(Error::Denied("expected the owner's own published Followup"));
+    }
+    Ok((fact, send))
+}
+
+fn local_input_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+    id: &str,
+    revision: u64,
+) -> Result<QueueCustody> {
+    let custody = custody_in(c, agent.session, agent.branch, id)?;
+    let fact = &custody.current;
+    if fact.revision != revision || fact.request.recipient() != agent {
+        return Err(Error::Conflict(
+            "expected exact Input revision on this branch",
+        ));
+    }
+    fact.request.validate()?;
+    if fact.request.recipient_site != "local"
+        || !crate::is_sha256_id(&fact.payload_ref, "sec_")
+        || !crate::is_sha256_id(&fact.payload_sha256, "")
+    {
+        return Err(Error::Denied("expected local Queue custody"));
+    }
+    let scoped: bool = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit WHERE session_id=?1 AND action=?2
+         AND json_extract(data_json,'$.request_id')=?3)",
+        params![agent.session, EXECUTION_SCOPE_ACTION, id],
+        |row| row.get(0),
+    ))?;
+    if scoped {
+        return Err(Error::Denied(
+            "scoped Queue Input has a separate execution owner",
+        ));
+    }
+    Ok(custody)
+}
+
+enum PendingOp<'a> {
+    Editor(&'a str),
+    Discard(&'a str),
+}
+
+fn discardable_input_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+    all: &[ActorQueueFact],
+    id: &str,
+    revision: u64,
+) -> Result<ActorQueueFact> {
+    // Staged Sends (including Turn-bound browser Inputs) publish Auto and
+    // still require the original self-Followup proof.
+    let old = current_fact(all, id)
+        .filter(|fact| fact.request.recipient() == agent)
+        .ok_or(Error::Denied("expected a Queue Input on this branch"))?;
+    if old.request.target == QueueTarget::Auto {
+        return pending_followup_in(c, agent, id, revision).map(|(fact, _)| fact);
+    }
+    require_projection_owner(id, None)?;
+    let QueueCustody {
+        original,
+        current: fact,
+        ..
+    } = local_input_in(c, agent, id, revision)?;
+    // An ordinary Actor edit can change priority, never the target or sender.
+    let expected = ActorQueueRequest {
+        priority: fact.request.priority,
+        ..original.request
+    };
+    let next = idle_turn(c, agent.session, agent.branch)?;
+    if fact.request != expected
+        || fact.state != QueueState::Pending
+        || fact.claim.is_some()
+        || !fact.request.target.is_stale(next)
+    {
+        return Err(Error::Conflict("expected a stale pending Exact Input"));
+    }
+    Ok(fact)
+}
+
+fn safe_editor_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_BODY
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
+fn require_fenced_claim_in(
+    c: &rusqlite::Connection,
+    process: &crate::coordination::ProcessIdentity,
+    claim: &QueueClaim,
+) -> Result<()> {
+    let scope = crate::store_scope::StoreScope::load(c)?;
+    // Registration order includes direct opens. Only this exclusive registration
+    // may have fenced the claimant; a clean stop or an intervening owner won't do.
+    let fenced: bool = db(c.query_row(
+        "WITH recent AS (
+             SELECT seq,process_id,store_id,store_generation FROM local_coordination_events
+             WHERE kind='process.registered' ORDER BY seq DESC LIMIT 2
+         ) SELECT EXISTS(
+             SELECT 1 FROM recent prev JOIN recent live ON prev.seq<live.seq
+             JOIN local_process_incarnations p ON p.process_id=prev.process_id
+             JOIN local_process_incarnations l ON l.process_id=live.process_id
+             WHERE p.process_id=?1 AND l.process_id=?2
+               AND p.store_id=?3 AND l.store_id=?3 AND prev.store_id=?3 AND live.store_id=?3
+               AND p.store_generation=1 AND l.store_generation=1
+               AND prev.store_generation=1 AND live.store_generation=1
+               AND p.process_kind='owner_lock' AND l.process_kind='owner_lock'
+               AND p.state='fenced' AND l.state='active' AND l.stopped_at IS NULL
+               AND p.stopped_at=l.started_at
+         )",
+        params![
+            claim.owner_process_id,
+            process.process_id,
+            scope.id().as_str()
+        ],
+        |row| row.get(0),
+    ))?;
+    if !fenced
+        || scope.restore_generation() != 1
+        || process.store_generation != 1
+        || claim.owner_store_generation != Some(1)
+    {
+        return Err(Error::Denied(
+            "Queue claimant is not the fenced previous owner",
+        ));
+    }
+    Ok(())
+}
+
+fn require_unstarted_in(
+    c: &rusqlite::Connection,
+    owner: &PrincipalId,
+    branch: &crate::BranchInfo,
+    old: &ActorQueueFact,
+    claim: &QueueClaim,
+) -> Result<()> {
+    let r = &old.request;
+    let agent = r.recipient();
+    let session = session_in(c, agent.session)?;
+    let live = branch_in(c, agent.session, agent.branch)?;
+    // Even an unrelated Run on a sibling consumes the Session-wide Turn.
+    // A bare claim has no head anchor: also exclude context changes that
+    // can move the head without consuming a Turn, in immutable audit order.
+    let busy: bool = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=?1 AND (turn_id>=?2 OR status='running'))
+         OR EXISTS(SELECT 1 FROM branches WHERE session_id=?1 AND active_run IS NOT NULL)
+         OR EXISTS(SELECT 1 FROM context_pending WHERE session_id=?1 AND branch_id=?3 AND state='pending')
+         OR EXISTS(SELECT 1 FROM context_operations o JOIN context_plans p ON p.id=o.plan_id
+                   WHERE p.target_session=?1 AND o.turn_id=?2)
+         OR EXISTS(SELECT 1 FROM audit WHERE session_id=?1
+                   AND action IN ('context.checkpoint','context.applied','agent.history_inherited')
+                   AND seq>(SELECT seq FROM audit WHERE session_id=?1 AND action=?4
+                            AND json_extract(data_json,'$.request.request_id')=?5
+                            AND json_extract(data_json,'$.state')='claimed' ORDER BY seq LIMIT 1))",
+        params![agent.session, claim.turn_id, agent.branch, ACTION, r.request_id],
+        |row| row.get(0),
+    ))?;
+    if busy
+        || session.imported
+        || session.next_turn != claim.turn_id
+        || branch.session_id != agent.session
+        || live.id != branch.id
+        || live.head != branch.head
+        || live.revision != branch.revision
+        || branch.active_run.is_some()
+        || crate::context::needs_reconciliation_in(c, &session)?
+    {
+        return Err(Error::Conflict(
+            "Queue Turn or original idle context changed",
+        ));
+    }
+    crate::context::authorize_node(c, agent.session, &live.head, owner)?;
+    crate::history_owner::source::require_private_audience(
+        c,
+        agent.session,
+        &crate::session_owner_user(c, agent.session)?,
+    )?;
+    require_effect_hazards_clear_in(c, agent.session, None)?;
+    crate::actor_authority_steer::require_close_boundary_in(c, agent)?;
+    crate::job_exposure::require_settled_in(c, agent)?;
+    let input = queued_input_request_id(agent.session, &r.request_id);
+    require_controls_clear(actor_control::has_current_matching_in(
+        c,
+        agent.session,
+        |f| {
+            f.state.needs_inspection()
+                || f.admission.turn_id == claim.turn_id
+                || f.admission.input_request_id == input
+        },
+    )?)?;
+
+    require_delivery_history_in(c, old)
+}
+
+// The claim and any ACK must carry exactly the last Pending revision,
+// including replacement ciphertext for an explicitly edited Followup.
+fn require_delivery_history_in(c: &rusqlite::Connection, old: &ActorQueueFact) -> Result<()> {
+    use QueueState::{Accepted, Claimed, Pending};
+
+    let r = &old.request;
+    let all = events(c, &r.session_id)?;
+    reserve_audit(all.len(), 0, future_facts(&all))?;
+    if current_facts(&all, |f| &f.request.request_id).any(|f| {
+        f.request.request_id != r.request_id
+            && (matches!(f.state, Claimed | Accepted)
+                || (f.state == Pending && f.payload_ref == old.payload_ref))
+    }) {
+        return Err(Error::Conflict(
+            "another Queue delivery requires inspection",
+        ));
+    }
+    let original_ref: String = db(c.query_row(
+        "SELECT payload_ref FROM self_followups WHERE queue_id=?1",
+        [&r.request_id],
+        |row| row.get(0),
+    ))?;
+    let mut previous: Option<&ActorQueueFact> = None;
+    let history = all.iter().filter(|f| f.request.request_id == r.request_id);
+    for (index, fact) in history.enumerate() {
+        let valid = match (previous, fact.state) {
+            (None, Pending) => fact.is_original_custody() && fact.payload_ref == original_ref,
+            (Some(last), Pending) => last.state == Pending && fact.claim.is_none(),
+            (Some(last), Claimed | Accepted) => {
+                matches!(
+                    (last.state, fact.state),
+                    (Pending, Claimed) | (Claimed, Accepted)
+                ) && fact.claim == old.claim
+                    && fact.payload_ref == last.payload_ref
+                    && fact.payload_sha256 == last.payload_sha256
+            }
+            _ => false,
+        };
+        if !valid || fact.request != *r || fact.revision != index as u64 + 1 || fact.note.is_some()
+        {
+            return Err(Error::Conflict("Queue claim differs from pending custody"));
+        }
+        previous = Some(fact);
+    }
+    if previous != Some(old) {
+        return Err(Error::Conflict("Queue claim changed"));
+    }
+    Ok(())
 }
 
 impl crate::SessionHandle {
@@ -1287,7 +1660,7 @@ impl crate::SessionHandle {
             crate::agent_owner::authorize_permission(tx, actor, key, crate::AgentPermission::View)?;
             let mut order = MailboxOrder::default();
             let mut recent = std::collections::VecDeque::new();
-            scan_events(tx, session, |fact| {
+            order.scan_in(tx, session, |order, fact| {
                 let outstanding = fact.outstanding_on(session, &branch.id);
                 if fact.request.session_id == session
                     && fact.request.branch_id == branch.id
@@ -1304,10 +1677,6 @@ impl crate::SessionHandle {
             })?;
             let mut pending: Vec<_> = order.live.into_values().collect();
             pending.sort_unstable_by_key(|(position, _)| *position);
-            let outstanding = pending
-                .into_iter()
-                .map(|(_, fact)| ActorQueueView::from(&fact))
-                .collect();
             let observe = |turn| {
                 match crate::turn_observation::metadata_for_view_in(tx, actor, key, turn) {
                     Ok(Some(run)) => Ok(Some(InputExecution {
@@ -1327,14 +1696,25 @@ impl crate::SessionHandle {
                 |r| r.get(0),
             ))?;
             let latest_run = latest.map(observe).transpose()?.flatten();
+            let witnessed = |fact: &ActorQueueFact| match fact.witnessed_turn_in(tx)? {
+                Some(turn) if Some(turn) == latest => Ok(latest_run),
+                Some(turn) => observe(turn),
+                None => Ok(None),
+            };
+            let mut outstanding = Vec::with_capacity(pending.len());
+            let mut accepted_executions = BTreeMap::new();
+            for (_, fact) in pending {
+                if fact.state == QueueState::Accepted {
+                    if let Some(run) = witnessed(&fact)? {
+                        accepted_executions.insert(fact.request.request_id.clone(), run);
+                    }
+                }
+                outstanding.push(ActorQueueView::from(&fact));
+            }
             let recent = recent
                 .into_iter()
                 .map(|fact| {
-                    let execution = match fact.witnessed_turn_in(tx)? {
-                        Some(turn) if Some(turn) == latest => latest_run,
-                        Some(turn) => observe(turn)?,
-                        None => None,
-                    };
+                    let execution = witnessed(&fact)?;
                     Ok(InputDelivery {
                         request_id: fact.request.request_id,
                         state: fact.state,
@@ -1344,6 +1724,7 @@ impl crate::SessionHandle {
                 .collect::<Result<_>>()?;
             Ok(InputActivity {
                 outstanding,
+                accepted_executions,
                 recent,
                 latest_run,
                 needs_reconciliation: crate::context::needs_reconciliation_in(
@@ -1354,21 +1735,232 @@ impl crate::SessionHandle {
         })
     }
 
-    /// Discard only the displayed revision of an unclaimed Input on this
-    /// branch. Never substitute an intervening edit or a sibling's Input.
-    pub fn discard_pending_input(&self, id: &str, revision: u64, writer_epoch: u64) -> Result<()> {
-        self.store().delete_pending(
+    fn require_input_manager_in(
+        &self,
+        tx: &rusqlite::Connection,
+        agent: crate::agent_owner::AgentKey<'_>,
+        writer_epoch: u64,
+    ) -> Result<()> {
+        writer(tx, self.actor(), agent.session, writer_epoch)?;
+        crate::agent_owner::authorize_permission(
+            tx,
             self.actor(),
-            self.session_id(),
-            id,
-            writer_epoch,
-            Some((&self.branch()?.id, revision)),
+            agent,
+            crate::AgentPermission::Manage,
         )?;
-        Ok(())
+        crate::resources::project::require_active_agent_project(tx, agent)
+    }
+
+    fn mutate_pending<T>(
+        &self,
+        op: PendingOp<'_>,
+        revision: u64,
+        writer_epoch: u64,
+        apply: impl FnOnce(
+            &SessionStore,
+            rusqlite::Transaction<'_>,
+            &[ActorQueueFact],
+            &ActorQueueFact,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let store = self.store();
+        let branch = self.branch()?;
+        let agent = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        let mut conn = store.connection()?;
+        crate::coordination::require_journal_owner(
+            conn.process.as_ref(),
+            self.owner_incarnation(),
+        )?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        self.require_input_manager_in(&tx, agent, writer_epoch)?;
+        let all = events(&tx, agent.session)?;
+        let old = match op {
+            PendingOp::Editor(id) => pending_followup_in(&tx, agent, id, revision)?.0,
+            PendingOp::Discard(id) => discardable_input_in(&tx, agent, &all, id, revision)?,
+        };
+        if old.request.writer_epoch != writer_epoch {
+            return Err(Error::Conflict("pending Input writer changed"));
+        }
+        crate::agent_owner::changed(&tx, agent)?;
+        apply(&store, tx, &all, &old)
+    }
+
+    /// Replace only the displayed text. The original sender, position, target
+    /// and priority stay with the same Queue request.
+    pub fn edit_pending_input(
+        &self,
+        id: &str,
+        revision: u64,
+        writer_epoch: u64,
+        text: &str,
+    ) -> Result<()> {
+        if !safe_editor_text(text) {
+            return Err(Error::Limit("pending Input requires 1..65536 safe bytes"));
+        }
+        self.mutate_pending(
+            PendingOp::Editor(id),
+            revision,
+            writer_epoch,
+            |store, tx, all, old| {
+                store.replace_pending_in(tx, self.actor(), all, old, text, old.request.priority)?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Move within one scheduling class. Only the moved receipt advances;
+    /// neither ciphertext nor any sender sequence is reissued.
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_pending_input(
+        &self,
+        id: &str,
+        revision: u64,
+        writer_epoch: u64,
+        anchor: &str,
+        anchor_revision: u64,
+        before: bool,
+    ) -> Result<()> {
+        if id == anchor {
+            return Err(Error::Denied("pending Input cannot anchor itself"));
+        }
+        self.mutate_pending(
+            PendingOp::Editor(id),
+            revision,
+            writer_epoch,
+            |store, tx, all, old| {
+                let (anchor_fact, _) =
+                    pending_followup_in(&tx, old.request.recipient(), anchor, anchor_revision)?;
+                if anchor_fact.request.writer_epoch != writer_epoch {
+                    return Err(Error::Conflict("pending anchor writer changed"));
+                }
+                old.request.require_open_for_payload(&tx)?;
+                reserve_audit(all.len(), 1, future_facts(all))?;
+                let next = revise_in(&tx, self.actor(), old.clone(), QueueState::Pending, None)?;
+                let placement = QueueMove {
+                    request_id: next.request.request_id,
+                    revision: next.revision,
+                    anchor: anchor.to_owned(),
+                    anchor_revision,
+                    before,
+                };
+                audit(
+                    &tx,
+                    self.session_id(),
+                    self.actor(),
+                    MOVE_ACTION,
+                    serde_json::to_value(placement)
+                        .map_err(|_| Error::Storage("cannot serialize pending Queue placement"))?,
+                )?;
+                store.commit_and_wake(tx)
+            },
+        )
+    }
+
+    /// Transfer exact text to the local editor only after unclaimed custody
+    /// is durably Deleted. Never admit an Input or manufacture a new draft.
+    pub fn pull_pending_input(&self, id: &str, revision: u64, writer_epoch: u64) -> Result<String> {
+        self.mutate_pending(
+            PendingOp::Editor(id),
+            revision,
+            writer_epoch,
+            |store, tx, _, old| {
+                store.retire_to_draft_in(tx, self.actor(), old, QueueState::Deleted, None)
+            },
+        )
+    }
+
+    /// Recover text only from the previous exclusive owner's proven pre-Run
+    /// claim. Inspection is terminal; the caller gets an unsent draft, not a retry.
+    pub fn recover_unstarted_input(
+        &self,
+        id: &str,
+        revision: u64,
+        writer_epoch: u64,
+    ) -> Result<String> {
+        const NOTE: &str = "owner lost before dispatch; retired to unsent draft";
+        let store = self.store();
+        if store.inner.mode != crate::StoreMode::OwnerLock {
+            return Err(Error::Denied(
+                "Input recovery requires the exclusive Store owner",
+            ));
+        }
+        let branch = self.branch()?;
+        let agent = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        let mut conn = store.connection()?;
+        crate::coordination::require_journal_owner(
+            conn.process.as_ref(),
+            self.owner_incarnation(),
+        )?;
+        let process = conn
+            .process
+            .as_ref()
+            .ok_or(Error::Denied("missing Store owner"))?;
+        let tx = db(conn
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+        self.require_input_manager_in(&tx, agent, writer_epoch)?;
+        let (old, _) = self_followup_in(&tx, agent, id, revision)?;
+        let claim = old
+            .claim
+            .as_ref()
+            .ok_or(Error::Conflict("expected a claimed Input"))?;
+        if !matches!(old.state, QueueState::Claimed | QueueState::Accepted)
+            || old.request.writer_epoch != writer_epoch
+            || claim.writer_epoch != writer_epoch
+            || !token(&claim.recipient_actor, 128)
+            || claim.message_id == 0
+        {
+            return Err(Error::Conflict("expected exact unstarted Queue claim"));
+        }
+        require_fenced_claim_in(&tx, process, claim)?;
+        require_unstarted_in(&tx, self.actor(), &branch, &old, claim)?;
+        actor_admission::inspect_unstarted_queue_in(&tx, self.actor(), &old, NOTE)?;
+        crate::agent_owner::changed(&tx, agent)?;
+        store.retire_to_draft_in(tx, self.actor(), &old, QueueState::Inspected, Some(NOTE))
+    }
+
+    /// Discard the displayed revision of a pending self-Followup or a local
+    /// Exact Input that missed its Turn. Neither discloses nor retargets text.
+    pub fn discard_pending_input(&self, id: &str, revision: u64, writer_epoch: u64) -> Result<()> {
+        self.mutate_pending(
+            PendingOp::Discard(id),
+            revision,
+            writer_epoch,
+            |store, tx, _, old| {
+                let retired = revise_in(&tx, self.actor(), old.clone(), QueueState::Deleted, None)?;
+                store.commit_queue_retirement(tx, self.actor(), &retired)
+            },
+        )
     }
 }
 
 impl SessionStore {
+    fn retire_to_draft_in(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        owner: &PrincipalId,
+        old: &ActorQueueFact,
+        state: QueueState,
+        note: Option<&str>,
+    ) -> Result<String> {
+        let vault = self.existing_local_secret_store()?;
+        let bytes = vault.get(&old.payload_ref)?;
+        if hash_payload(&bytes) != old.payload_sha256 {
+            return Err(Error::Denied("queued private payload digest mismatch"));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::Denied("queued private payload is not UTF-8"))?;
+        if !safe_editor_text(text) {
+            return Err(Error::Denied("queued Input is not safe editor text"));
+        }
+        revise_in(&tx, owner, old.clone(), state, note)?;
+        self.commit_and_wake(tx)?;
+        // An unlink error must not lose the editor's only copy after commit.
+        // The retired-custody sweep can retry this exact reference.
+        let _ = vault.delete(&old.payload_ref);
+        Ok(text.to_owned())
+    }
+
     pub(crate) fn write_prepared_queue_custody(
         &self,
         prepared: &PreparedQueueCustody,
@@ -1777,21 +2369,34 @@ impl SessionStore {
         if old.request.request_id.starts_with("edi_") {
             return Err(Error::Denied("accepted EventInput cannot be edited"));
         }
+        self.replace_pending_in(tx, owner, &all, old, payload, priority)
+    }
+
+    fn replace_pending_in(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        owner: &PrincipalId,
+        all: &[ActorQueueFact],
+        old: &ActorQueueFact,
+        payload: &str,
+        priority: i8,
+    ) -> Result<ActorQueueFact> {
         old.request.require_open_for_payload(&tx)?;
-        reserve_audit(all.len(), 1, future_facts(&all))?;
+        reserve_audit(all.len(), 1, future_facts(all))?;
         let vault = self.existing_local_secret_store()?;
-        let new_ref = random_secret_ref(session, request_id)?;
         let mut next = old.clone();
-        let retired = std::mem::replace(&mut next.payload_ref, new_ref);
-        next.revision += 1;
+        next.payload_ref = random_secret_ref(&old.request.session_id, &old.request.request_id)?;
+        next.revision = old
+            .revision
+            .checked_add(1)
+            .ok_or(Error::Limit("queue revision exhausted"))?;
         next.payload_sha256 = hash_payload(payload.as_bytes());
         next.request.priority = priority;
         vault.put_then_publish(&next.payload_ref, payload.as_bytes(), || {
             audit_fact(&tx, owner, &next)?;
-            db(tx.commit())
+            self.commit_and_wake(tx)
         })?;
-        drop(conn);
-        vault.delete(&retired)?;
+        vault.delete(&old.payload_ref)?;
         Ok(next)
     }
 
@@ -1813,8 +2418,7 @@ impl SessionStore {
     ) -> Result<ActorQueueFact> {
         let conn = self.connection()?;
         require_metadata_owner_in(&conn, owner, session)?;
-        fact_by_id_in(&conn, session, id, QueueEnd::Current)?
-            .ok_or(Error::Denied("Actor queue request not found"))
+        fact_by_id_in(&conn, session, id)?.ok_or(Error::Denied("Actor queue request not found"))
     }
 
     /// Bind one durable queue fact to an ephemeral live causal execution owner.
@@ -1916,7 +2520,7 @@ impl SessionStore {
     }
 
     /// Select under BEGIN IMMEDIATE, original-mailbox priority and stable
-    /// acceptance ordering, with a four-urgent fairness cap. Only an unclaimed
+    /// mailbox ordering, with a four-urgent fairness cap. Only an unclaimed
     /// Pending item is recoverable across restarts; a Claimed item is never
     /// replayable even if its corresponding Input receipt was lost.
     pub fn actor_queue_claim_next(
@@ -2006,43 +2610,18 @@ impl SessionStore {
             Some(agent),
             input,
             |tx, process, turn, selected| {
-                // Preserve the pending head, payload and ordering during a budget wait.
-                if let Some(block) = self.chat_budget_block(
-                    tx,
-                    crate::chat_budget::ChatStep {
-                        session: &scope.session_id,
-                        branch: &scope.branch_id,
-                        turn,
-                        actor: &identity.actor,
-                        retry: None,
-                    },
-                    crate::now(),
-                )? {
-                    let Some(due) = block.renews_at else {
-                        return Err(block.reason);
-                    };
-                    return Ok(ControlFlow::Break(
-                        crate::QueueRootWait::new(self, &scope.session_id, identity)
-                            .until_renewal(due),
-                    ));
+                if let QueueDriverInput::Followup(send) = input {
+                    send.require_driver_in(tx, agent, identity, source)?;
                 }
-                let reservation = crate::queue_execution::reserve_in(
+                crate::queue_execution::reserve_in(
+                    self,
                     tx,
                     process,
                     scope,
                     turn,
-                    &selected.request.request_id,
-                    &selected.payload_sha256,
+                    (&selected.request.request_id, &selected.payload_sha256),
                     identity,
-                )?;
-                Ok(match reservation {
-                    Some(reservation) => ControlFlow::Continue(reservation),
-                    None => ControlFlow::Break(crate::QueueRootWait::new(
-                        self,
-                        &scope.session_id,
-                        identity,
-                    )),
-                })
+                )
             },
         )?
         .try_map(|(claim, reservation)| Ok((claim, reservation.permit(self))))
@@ -2206,7 +2785,7 @@ impl SessionStore {
         }
         let mut order = MailboxOrder::default();
         let mut queue_sequence = 0;
-        scan_events(&tx, session, |fact| {
+        order.scan_in(&tx, session, |order, fact| {
             queue_sequence = queue_sequence.max(fact.sender_sequence(recipient_actor));
             let occupies_slot = fact.occupies_slot(branch, site);
             order.record(fact, occupies_slot);
@@ -2313,10 +2892,15 @@ impl SessionStore {
             claim: Some(claim),
             ..selected
         };
+        let source = crate::input_history::queued_in(&tx, &fact)?;
         audit_fact(&tx, owner, &fact)?;
         self.commit_and_wake(tx)?;
         Ok(QueueAdmission::Claimed((
-            ClaimedQueueInput { fact, payload },
+            ClaimedQueueInput {
+                fact,
+                payload,
+                source,
+            },
             reservation,
         )))
     }
@@ -2510,7 +3094,7 @@ impl SessionStore {
         }
         let process = self.coordinated_process()?;
         require_input_claim(&old, input, &process.process_id, process.store_generation)?;
-        retire_in(tx, owner, old, QueueState::Settled, None)
+        revise_in(tx, owner, old, QueueState::Settled, None)
     }
 
     /// Pending deletion is a no-effect disposition: it is impossible after
@@ -2522,17 +3106,6 @@ impl SessionStore {
         id: &str,
         writer_epoch: u64,
     ) -> Result<ActorQueueFact> {
-        self.delete_pending(owner, session, id, writer_epoch, None)
-    }
-
-    fn delete_pending(
-        &self,
-        owner: &PrincipalId,
-        session: &str,
-        id: &str,
-        writer_epoch: u64,
-        expected: Option<(&str, u64)>,
-    ) -> Result<ActorQueueFact> {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
@@ -2541,25 +3114,7 @@ impl SessionStore {
         if old.state != QueueState::Pending {
             return Err(Error::Conflict("only pending queue can be deleted"));
         }
-        if let Some((branch, revision)) = expected {
-            if old.request.branch_id != branch || old.revision != revision {
-                return Err(Error::Conflict(
-                    "queue discard requires exact branch and revision",
-                ));
-            }
-            crate::agent_owner::authorize_permission(
-                &tx,
-                owner,
-                old.request.recipient(),
-                crate::AgentPermission::Manage,
-            )?;
-        }
-        let fact = ActorQueueFact {
-            state: QueueState::Deleted,
-            revision: old.revision + 1,
-            ..old
-        };
-        audit_fact(&tx, owner, &fact)?;
+        let fact = revise_in(&tx, owner, old, QueueState::Deleted, None)?;
         self.commit_queue_retirement(tx, owner, &fact)?;
         Ok(fact)
     }
@@ -2606,7 +3161,7 @@ impl SessionStore {
                 ));
             }
         }
-        let fact = retire_in(&tx, owner, old, QueueState::Inspected, Some(note))?;
+        let fact = revise_in(&tx, owner, old, QueueState::Inspected, Some(note))?;
         self.commit_queue_retirement(tx, owner, &fact)?;
         Ok(fact)
     }

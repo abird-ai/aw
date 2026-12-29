@@ -415,32 +415,3 @@ async fn turn_timeline_mixed_seal_keeps_original_nodes_but_not_a_single_executio
         "an original execution after sealing is not a prefix member"
     );
 }
-
-#[test]
-fn turn_timeline_v3_backfill_adds_an_attempt_not_an_admission_position() {
-    let c = Connection::open_in_memory().unwrap();
-    c.execute_batch(crate::SCHEMA).unwrap();
-    c.execute_batch(crate::CONTEXT_SCHEMA).unwrap();
-    c.execute_batch("BEGIN;
-        INSERT INTO sessions VALUES('s','local','old','{}','key','root',2,0,1,1);
-        INSERT INTO nodes(id,session_id,parent_id,kind,actor,payload,created_at) VALUES
-            ('root','s',NULL,'root','local','{}',1),
-            ('p','s','root','prompt','local','{\"turn_id\":1}',2),
-            ('n','s','p','turn','local','{\"id\":1}',3);
-        INSERT INTO branches VALUES('b','s','main','n',2,NULL,1);
-        INSERT INTO runs(id,session_id,branch_id,turn_id,prompt_node,identity_json,root_key,status,started_at,final_node)
-            VALUES('r','s','b',1,'p','{\"actor\":\"local\"}','key','completed',2,'n');
-        COMMIT;").unwrap();
-    c.execute_batch(crate::DURABLE_RUNTIME_SCHEMA).unwrap();
-    let (attempt, admissions): (u32, u32) = c
-        .query_row(
-            "SELECT a.attempt_no,
-        (SELECT count(*) FROM commit_log WHERE kind='llm.attempt_admitted')
-        FROM llm_attempts a JOIN runs r ON r.id=a.run_id AND r.operation_id=a.operation_id
-        WHERE r.turn_id=1 AND r.session_id='s' AND r.branch_id='b'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((attempt, admissions), (1, 0));
-}

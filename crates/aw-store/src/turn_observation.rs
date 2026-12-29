@@ -104,8 +104,6 @@ pub enum TurnAttachment {
     Pending,
     Attached,
     Conflict,
-    /// Legacy run retained without an attached final result.
-    Unattached,
 }
 
 impl TurnAttachment {
@@ -114,7 +112,6 @@ impl TurnAttachment {
             "pending" => Ok(Self::Pending),
             "attached" => Ok(Self::Attached),
             "conflict" => Ok(Self::Conflict),
-            "unattached" => Ok(Self::Unattached),
             _ => Err(Error::Storage("invalid original Turn attachment")),
         }
     }

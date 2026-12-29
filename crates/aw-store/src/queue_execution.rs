@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
+    ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -58,45 +59,96 @@ pub(crate) fn available_root_in(
 
 /// Read-only readiness hint for a receiver whose original Input is still pending.
 /// Only the next verified Queue claim can acquire its execution root.
-pub struct QueueRootWait {
+pub struct QueueRootWait(WaitFor);
+
+enum WaitFor {
+    Root(Box<BusyRoot>),
+    Budget {
+        renews_at: Option<i64>,
+        settlement_wake: Option<tokio::sync::watch::Receiver<u64>>,
+    },
+}
+
+struct BusyRoot {
     store: SessionStore,
     session: String,
-    identity: Box<InvocationIdentity>,
-    not_before: Option<i64>,
+    identity: InvocationIdentity,
 }
 
 impl QueueRootWait {
     pub(crate) fn new(store: &SessionStore, session: &str, identity: &InvocationIdentity) -> Self {
-        Self {
+        Self(WaitFor::Root(Box::new(BusyRoot {
             store: store.clone(),
             session: session.into(),
-            identity: Box::new(identity.clone()),
-            not_before: None,
+            identity: identity.clone(),
+        })))
+    }
+
+    fn budget(
+        store: &SessionStore,
+        c: &Connection,
+        block: crate::ChatBudgetBlock,
+        checked_at: i64,
+    ) -> Result<Self> {
+        if block.renews_at.is_none() && !block.awaiting_settlement {
+            return Err(block.reason);
         }
+        // An abandoned permit can expire without a settlement wake.
+        let mut renews_at = block.renews_at;
+        if block.awaiting_settlement {
+            let expiry: Option<i64> = db(c.query_row(
+                "SELECT min(expires_at) FROM temp.live_chat_queue_holds WHERE expires_at>?1",
+                [checked_at],
+                |r| r.get(0),
+            ))?;
+            if let Some(at) = expiry {
+                renews_at = Some(renews_at.map_or(at, |reset| reset.min(at)));
+            }
+        }
+        // Subscribe under the claim writer, before any release can commit.
+        Ok(Self(WaitFor::Budget {
+            renews_at,
+            settlement_wake: block
+                .awaiting_settlement
+                .then(|| store.event_wake_receiver()),
+        }))
     }
 
-    pub(crate) fn until_renewal(mut self, due: i64) -> Self {
-        self.not_before = Some(due);
-        self
-    }
-
-    /// Relative hint only. Always recheck the original absolute UTC threshold
-    /// and let a new claim transaction check every applicable rule.
+    /// Relative delay before checking again, not permission to claim. Only
+    /// a fresh claim checks all rules and rearms after an unrelated wake.
     pub fn renewal_delay(&self) -> Option<std::time::Duration> {
-        let micros = self.not_before?.saturating_sub(now());
+        let WaitFor::Budget {
+            renews_at,
+            settlement_wake,
+        } = &self.0
+        else {
+            return None;
+        };
+        let remaining = renews_at.map(|due| due.saturating_sub(now()));
+        let micros = match settlement_wake {
+            Some(wake) if wake.has_changed().unwrap_or(true) => return None,
+            // Both blocking drivers can check the in-memory generation once
+            // a second, even for total limits. No Store read while unchanged.
+            Some(_) => remaining.unwrap_or(i64::MAX).min(1_000_000),
+            None => remaining?,
+        };
         (micros > 0).then(|| std::time::Duration::from_micros(micros as u64))
     }
 
     pub fn blocked(&self) -> Result<bool> {
-        if self.renewal_delay().is_some() {
-            return Ok(true);
-        }
-        match self.check_blocked() {
+        let WaitFor::Root(root) = &self.0 else {
+            // Retry admission before polling a root: the budget may still
+            // block, or Stop may have retired the original wake.
+            return Ok(self.renewal_delay().is_some());
+        };
+        match root.check_blocked() {
             Err(error) if coordination::queue_store_contention(&error) => Ok(true),
             result => result,
         }
     }
+}
 
+impl BusyRoot {
     fn check_blocked(&self) -> Result<bool> {
         let process = self.store.coordinated_process()?;
         let mut conn = self.store.coordination_connection()?;
@@ -127,24 +179,37 @@ pub(crate) struct QueueExecutionReservation {
 }
 
 pub(crate) fn reserve_in(
+    store: &SessionStore,
     tx: &Transaction<'_>,
     process: &ProcessIdentity,
     scope: &InvocationScope,
     turn: u64,
-    request: &str,
-    payload_sha256: &str,
+    (request, payload_sha256): (&str, &str),
     identity: &InvocationIdentity,
-) -> Result<Option<QueueExecutionReservation>> {
+) -> Result<ControlFlow<QueueRootWait, QueueExecutionReservation>> {
+    let step = crate::chat_budget::ChatStep {
+        session: &scope.session_id,
+        branch: &scope.branch_id,
+        turn,
+        actor: &identity.actor,
+        retry: None,
+    };
+    let checked_at = now();
+    if let Some(block) = store.chat_budget_block(tx, step, checked_at)? {
+        return QueueRootWait::budget(store, tx, block, checked_at).map(ControlFlow::Break);
+    }
+    let busy = || ControlFlow::Break(QueueRootWait::new(store, &scope.session_id, identity));
     let physical = key(&session_in(tx, &scope.session_id)?.binding)?;
     let Some(root) = available_root_in(tx, &scope.session_id, physical, identity, false)? else {
-        return Ok(None);
+        return Ok(busy());
     };
     let Some(lease) = coordination::reserve_queue_root_in(tx, process, &root, request)? else {
-        return Ok(None);
+        return Ok(busy());
     };
+    store.hold_queue_budget_in(tx, &lease, step)?;
     let writer =
         crate::workspace_writer::require_workspace_writer_for_session(tx, &scope.session_id)?;
-    Ok(Some(QueueExecutionReservation {
+    Ok(ControlFlow::Continue(QueueExecutionReservation {
         scope: scope.clone(),
         turn,
         writer_epoch: writer.writer_epoch,
@@ -237,8 +302,20 @@ impl QueueExecutionProof {
         let process = self.store.coordinated_process()?;
         let mut conn = self.store.coordination_connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        coordination::settle_scope_lease_in(&tx, &process, &self.reservation.lease, false)?;
-        db(tx.commit())
+        self.settle_lease_in(&tx, &process)?;
+        self.store.commit_and_wake(tx)
+    }
+
+    fn settle_lease_in(&self, tx: &Transaction<'_>, process: &ProcessIdentity) -> Result<()> {
+        let lease = &self.reservation.lease;
+        coordination::settle_scope_lease_in(tx, process, lease, false)?;
+        if self.store.inner.chat_budgets.get().is_some() {
+            db(tx.execute(
+                "DELETE FROM temp.chat_queue_holds WHERE scope_key=?1 AND generation=?2",
+                params![lease.scope_key, lease.generation],
+            ))?;
+        }
+        Ok(())
     }
 }
 
@@ -296,7 +373,7 @@ pub(crate) fn admit_journal_in(
             let process = process.ok_or(Error::Denied(
                 "queued Input requires its original Store process",
             ))?;
-            coordination::settle_scope_lease_in(tx, process, lease, false)
+            proof.settle_lease_in(tx, process)
         }
         (Some(_), None) => Err(Error::Conflict(
             "queued Input root reservation is no longer current",

@@ -1,10 +1,16 @@
 use super::*;
 use crate::store_scope::{StoreId, StorePos};
+use aw_agent_core::retry::Backoff;
 use serde::{Deserialize, Serialize};
 
 // Semantic commit-log envelope version. This is intentionally independent of
-// SQLite PRAGMA user_version and the migration coordination schema epoch.
+// SQLite PRAGMA user_version and the coordination schema epoch.
 const COMMIT_EVENT_SCHEMA_VERSION: i64 = 4;
+
+// Exclusive Unix microseconds. SQLite's integer cast saturates on overflow
+// and preserves NULL for operations without an elapsed limit.
+pub(crate) const RETRY_DEADLINE: &str =
+    "CAST(o.created_at + 1000 * json_extract(o.retry_policy_json,'$.max_elapsed_ms') AS INTEGER)";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -19,39 +25,101 @@ pub struct RetryPolicy {
     #[serde(default)]
     pub mode: RetryMode,
     pub max_attempts: u32,
+    /// Retry admission window from original operation creation, not a Run timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_elapsed_ms: Option<u64>,
     pub retry_unknown: bool,
     pub initial_backoff_ms: u64,
     pub max_backoff_ms: u64,
+    /// Interval after the first capped delay. Without it, repeat the cap
+    /// until the attempt limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic_ms: Option<u64>,
 }
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             mode: RetryMode::Interactive,
             max_attempts: 16,
+            max_elapsed_ms: None,
             retry_unknown: false,
             initial_backoff_ms: 1_000,
             max_backoff_ms: 60_000,
+            periodic_ms: None,
         }
     }
 }
 impl RetryPolicy {
+    fn backoff(&self) -> Backoff {
+        Backoff {
+            initial_ms: self.initial_backoff_ms,
+            maximum_ms: self.max_backoff_ms,
+            periodic_ms: self.periodic_ms,
+        }
+    }
+
     pub(crate) fn due_at(&self, at: i64, attempts: u32) -> i64 {
-        let delay = aw_agent_core::retry::backoff_ms(
-            self.initial_backoff_ms,
-            self.max_backoff_ms,
-            attempts,
-        );
+        let delay = self
+            .backoff()
+            .delay_ms(attempts, 0)
+            .unwrap_or(self.max_backoff_ms);
         at.saturating_add(i64::try_from(delay.saturating_mul(1000)).unwrap_or(i64::MAX))
+    }
+
+    pub(crate) fn deadline_in(&self, c: &Connection, operation: &str) -> Result<Option<i64>> {
+        if self.max_elapsed_ms.is_none() {
+            return Ok(None);
+        }
+        db(c.query_row(
+            &format!("SELECT {RETRY_DEADLINE} FROM llm_operations o WHERE o.id=?1"),
+            [operation],
+            |row| row.get(0).map(Some),
+        ))
+    }
+
+    pub(crate) fn require_time_in(&self, c: &Connection, operation: &str, at: i64) -> Result<()> {
+        if self.deadline_in(c, operation)?.is_some_and(|end| at >= end) {
+            return Err(Error::Limit("retry elapsed time limit reached"));
+        }
+        Ok(())
+    }
+
+    /// Recheck all original attempts when the policy does not permit
+    /// uncertain dispatch. Never trust a due timestamp as dispatch evidence.
+    pub(crate) fn permits_claim_in(&self, c: &Connection, operation: &str) -> Result<bool> {
+        if self.mode != RetryMode::Autonomous {
+            return Ok(false);
+        }
+        if self.retry_unknown {
+            return Ok(true);
+        }
+        db(c.query_row(
+            "SELECT count(*)>0 AND count(*)=count(CASE WHEN r.status='failed' AND r.possible_effect=0
+                AND a.dispatch_state='provider_settled' AND a.outcome='failed'
+                AND i.state='received' AND i.metadata_json IS NULL
+                AND EXISTS(SELECT 1 FROM run_events e WHERE e.run_id=r.id AND e.kind='invocation_finished'
+                    AND json_extract(e.payload,'$.record.ordinal')=i.ordinal
+                    AND json_extract(e.payload,'$.record.outcome')='not_dispatched') THEN 1 END)
+             FROM runs r LEFT JOIN llm_attempts a ON a.run_id=r.id AND a.operation_id=r.operation_id
+             LEFT JOIN invocation_receipts i ON i.run_id=r.id WHERE r.operation_id=?1",
+            [operation], |row| row.get(0),
+        ))
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.max_attempts == 0 || self.max_attempts > 16 {
             return Err(Error::Config("retry max_attempts must be 1..16".into()));
         }
-        if self.initial_backoff_ms > 86_400_000
-            || self.max_backoff_ms > 86_400_000
-            || self.max_backoff_ms < self.initial_backoff_ms
+        if self
+            .max_elapsed_ms
+            .is_some_and(|ms| ms == 0 || ms > i64::MAX as u64 / 1_000)
         {
+            return Err(Error::Config("invalid retry max_elapsed_ms".into()));
+        }
+        // Immediate retries are attempt-limited and never enter a periodic phase.
+        if self.initial_backoff_ms != 0 || self.periodic_ms.is_some() {
+            self.backoff().validate()?;
+        } else if self.max_backoff_ms > Backoff::MAX_DELAY_MS {
             return Err(Error::Config("invalid retry backoff bounds".into()));
         }
         if matches!(self.mode, RetryMode::Interactive)
@@ -106,11 +174,19 @@ pub struct PendingRetry {
     pub claimed: bool,
     /// Absolute Unix microseconds, including a provider's lower bound.
     pub due_at: i64,
+    /// Exclusive Unix microseconds. Expired waits remain inspectable and stoppable.
+    pub deadline_at: Option<i64>,
     pub unknown_attempts: u32,
 }
 
+impl PendingRetry {
+    pub fn is_expired(&self) -> bool {
+        self.deadline_at.is_some_and(|end| now() >= end)
+    }
+}
+
 impl SessionHandle {
-    /// Earliest outstanding autonomous retries for this actor and branch.
+    /// Earliest outstanding autonomous retries for this actor and branch, expired last.
     /// Never acquire a claim or read private prompt text to display status.
     pub fn pending_retries(&self, limit: usize) -> Result<Vec<PendingRetry>> {
         if !(1..=128).contains(&limit) {
@@ -120,18 +196,19 @@ impl SessionHandle {
         let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
         self.store().read_agent_snapshot(|tx| {
             crate::agent_owner::authorize_permission(tx, self.actor(), key, AgentPermission::View)?;
-            let mut q = db(tx.prepare(
+            let mut q = db(tx.prepare(&format!(
                 "SELECT r.turn_id,s.next_attempt_no,s.state='claimed',s.due_at,
-                 (SELECT count(*) FROM llm_attempts a WHERE a.operation_id=o.id AND a.dispatch_state='unknown')
+                 (SELECT count(*) FROM llm_attempts a WHERE a.operation_id=o.id AND a.dispatch_state='unknown'),
+                 {RETRY_DEADLINE} AS deadline_at
                  FROM retry_schedules s JOIN llm_operations o ON o.id=s.operation_id
                  JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
                  WHERE r.session_id=?1 AND r.branch_id=?2 AND o.session_id=?1 AND o.actor=?3
                    AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')
-                 ORDER BY s.due_at,s.operation_id LIMIT ?4",
-            ))?;
-            let rows = db(q.query_map(params![key.session, key.branch, self.actor().as_str(), limit], |r| {
+                 ORDER BY coalesce(deadline_at<=?5,0),s.due_at,s.operation_id LIMIT ?4",
+            )))?;
+            let rows = db(q.query_map(params![key.session, key.branch, self.actor().as_str(), limit, now()], |r| {
                 Ok(PendingRetry { turn:r.get(0)?, next_attempt:r.get(1)?, claimed:r.get(2)?,
-                    due_at:r.get(3)?, unknown_attempts:r.get(4)? })
+                    due_at:r.get(3)?, unknown_attempts:r.get(4)?, deadline_at:r.get(5)? })
             }))?;
             let mut pending = Vec::new();
             for row in rows {
@@ -610,7 +687,129 @@ fn retryable_operation_in(
             "retry requires a new submission with the original Input options",
         ));
     }
-    Ok((session, state, decode(&policy)?, original))
+    let policy: RetryPolicy = decode(&policy)?;
+    // Post-inspection scheduling and due claims bypass interactive preflight.
+    if policy.mode == RetryMode::Autonomous {
+        require_empty_retry_projections_in(tx, &session, operation)?;
+    }
+    Ok((session, state, policy, original))
+}
+
+// The operation's prompt pointer advances on retry. Require an explicit empty
+// projection on each Run's own prompt, not an empty pending set after consumption.
+pub(crate) fn retry_projections_are_empty_in(
+    c: &Connection,
+    session: &str,
+    operation: &str,
+) -> Result<bool> {
+    let mut query = db(c.prepare_cached(
+        "SELECT count(*)>0 AND max(a.attempt_no)=count(*) AND count(p.prompt_node)=count(*)
+         FROM llm_attempts a
+         LEFT JOIN runs r ON r.id=a.run_id AND r.operation_id=a.operation_id
+           AND r.attempt_no=a.attempt_no AND r.session_id=?1
+         LEFT JOIN context_prompt_projections p ON p.prompt_node=r.prompt_node
+           AND json_array_length(p.artifact_ids_json)=0 AND p.prefix_bytes_json IS NULL
+           AND NOT EXISTS(SELECT 1 FROM context_prompt_attachments t WHERE t.prompt_node=r.prompt_node)
+         WHERE a.operation_id=?2",
+    ))?;
+    db(query.query_row(params![session, operation], |row| row.get(0)))
+}
+
+fn require_empty_retry_projections_in(
+    c: &Connection,
+    session: &str,
+    operation: &str,
+) -> Result<()> {
+    if !retry_projections_are_empty_in(c, session, operation)? {
+        return Err(Error::Denied(
+            "retry cannot restore one-prompt context; submit a new request with the intended attachments",
+        ));
+    }
+    Ok(())
+}
+
+// A head-only fork copies no inherited prefix. A local audience seal
+// covers the same nodes, but its parent (if any) is inherited. Check the
+// publication too: losing a pointer cannot make a prefix local.
+pub(crate) fn retry_history_is_local_in(
+    c: &Connection,
+    session: &str,
+    branch: &str,
+) -> Result<bool> {
+    let agent = crate::agent_owner::AgentKey::new(session, branch);
+    let reference = crate::agent_owner::canonical_ref(c, agent)?;
+    let mut query = db(c.prepare_cached(
+        "SELECT NOT EXISTS(SELECT 1 FROM commit_log WHERE entity_type='agent'
+             AND entity_id=?3 AND kind='agent.history_inherited')
+         AND ((a.history_base_id IS NULL AND a.history_grant_id IS NULL) OR EXISTS(
+             SELECT 1 FROM history_bases b JOIN history_spans s ON s.span_id=b.local_span_id
+             WHERE b.base_id=a.history_base_id AND b.parent_base_id IS NULL
+               AND s.backing_session_id=a.session_id AND s.backing_branch_id=a.branch_id))
+         FROM agent_state_current a WHERE a.session_id=?1 AND a.branch_id=?2",
+    ))?;
+    db(query.query_row(params![session, branch, reference], |row| row.get(0)))
+}
+
+// Recovery can leave context_messages empty. The immutable segment, not
+// mailbox acceptance, a recovery hint or private attribution, witnesses the
+// extra Input. Check every attempt, including a steer on a retry fork.
+pub(crate) fn require_retry_inputs_in(
+    c: &Connection,
+    session: &str,
+    operation: &str,
+    target: Option<&str>,
+) -> Result<()> {
+    let mut query = db(c.prepare_cached(
+        "SELECT r.branch_id, a.attempt_no, r.attach_status='attached'
+            AND r.produced_from_head IS o.origin_head
+            AND r.operation_id IS o.id AND r.session_id=o.session_id AND r.attempt_no=a.attempt_no
+            AND (a.attempt_no<>1 OR r.branch_id=o.origin_branch_id)
+            AND NOT EXISTS(SELECT 1 FROM run_events e WHERE e.run_id=r.id
+                AND e.kind='authority_segment_started'
+                AND json_extract(e.payload,'$.segment.boundary') IS NOT 'input')
+         FROM llm_operations o JOIN llm_attempts a ON a.operation_id=o.id
+         JOIN runs r ON r.id=a.run_id WHERE o.session_id=?1 AND o.id=?2 ORDER BY a.attempt_no",
+    ))?;
+    let mut rows = db(query.query(params![session, operation]))?;
+    let mut next = 1;
+    while let Some(row) = db(rows.next())? {
+        let branch: String = db(row.get(0))?;
+        if db(row.get::<_, u32>(1))? != next
+            || !db(row.get::<_, bool>(2))?
+            || !retry_history_is_local_in(c, session, &branch)?
+        {
+            return Err(Error::Denied(
+                "retry cannot restore the exact original Input and history",
+            ));
+        }
+        next += 1;
+    }
+    if next == 1 {
+        return Err(Error::Denied("retry has no original Run"));
+    }
+    require_empty_retry_projections_in(c, session, operation)?;
+    if let Some(branch) = target {
+        if !retry_history_is_local_in(c, session, branch)? {
+            return Err(Error::Denied(
+                "retry branch has different inherited history",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl SessionHandle {
+    /// Check the current view and the operation before making a head-only
+    /// fork, including for previously scheduled attempts. Not authorization.
+    pub fn require_retry_fork_context(&self, operation: &str) -> Result<()> {
+        let branch = self.branch()?;
+        self.store().read_agent_snapshot(|tx| {
+            let (_, _, policy, original) = retryable_operation_in(tx, self.actor(), operation)?;
+            require_retry_actor(self.actor(), &original)?;
+            policy.require_time_in(tx, operation, now())?;
+            require_retry_inputs_in(tx, self.session_id(), operation, Some(&branch.id))
+        })
+    }
 }
 
 fn check_interactive_retry(
@@ -1306,9 +1505,45 @@ impl SessionStore {
         }
         Ok(out)
     }
+
+    fn preflight_interactive_retry_in(
+        &self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        session: &str,
+        operation: &str,
+        policy: &RetryPolicy,
+    ) -> Result<()> {
+        policy.require_time_in(tx, operation, now())?;
+        let branch = require_retry_admission_in(tx, actor, session, operation)?;
+        require_retry_inputs_in(tx, session, operation, None)?;
+        let info = session_in(tx, session)?;
+        if context::needs_reconciliation_in(tx, &info)? {
+            return Err(Error::Denied("inspect unresolved effects before retrying"));
+        }
+        if self.inner.chat_budgets.get().is_none() {
+            return Ok(());
+        }
+        // Before the fork, check the latest Agent plus the operation's origin and pipeline.
+        if let Some(block) = self.chat_budget_block(
+            tx,
+            crate::chat_budget::ChatStep {
+                session,
+                branch: &branch,
+                turn: info.next_turn,
+                actor,
+                retry: Some(operation),
+            },
+            now(),
+        )? {
+            return Err(block.reason);
+        }
+        Ok(())
+    }
+
     /// Preview one Turn's interactive offer, not authority to retry.
-    /// Only absence of a recovery hint returns None. Check live effects and
-    /// grants before preparing the retry, including after inspection.
+    /// A hintless Turn may fall back to a fresh submission only if that
+    /// would not silently discard an update or inherited context.
     pub fn interactive_retry_for_turn(
         &self,
         actor: &PrincipalId,
@@ -1319,10 +1554,10 @@ impl SessionStore {
             authorize(tx, session, actor, false)?;
             // Turn IDs are Session-wide. Only this attempt's Run counts;
             // a concurrent attachment conflict must veto its retry offer.
-            let hint: Option<(String, bool)> = db(tx
+            let hint: Option<(String, Option<bool>)> = db(tx
                 .query_row(
                     "SELECT r.operation_id,min(h.kind='retry_available' AND h.state='open')
-                 FROM runs r JOIN recovery_hints h ON h.session_id=r.session_id
+                 FROM runs r LEFT JOIN recovery_hints h ON h.session_id=r.session_id
                    AND h.operation_id=r.operation_id AND json_extract(h.action_json,'$.run_id')=r.id
                  WHERE r.session_id=?1 AND r.turn_id=?2 GROUP BY r.operation_id",
                     params![session, turn],
@@ -1330,6 +1565,20 @@ impl SessionStore {
                 )
                 .optional())?;
             let Some((id, offered)) = hint else {
+                // An inherited Turn has no Run in the destination Session.
+                let inherited: bool = db(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM audit WHERE session_id=?1
+                     AND action='agent.history_inherited')",
+                    [session],
+                    |row| row.get(0),
+                ))?;
+                if inherited {
+                    return Err(Error::Denied("retry requires the original Turn's Run"));
+                }
+                return Ok(None);
+            };
+            let Some(offered) = offered else {
+                require_retry_inputs_in(tx, session, &id, None)?;
                 return Ok(None);
             };
             let op = Self::durable_operation_in(tx, actor, &id)?;
@@ -1343,6 +1592,7 @@ impl SessionStore {
             if !offered {
                 return Err(Error::Denied("Turn does not offer an interactive retry"));
             }
+            self.preflight_interactive_retry_in(tx, actor, session, &id, &op.retry_policy)?;
             Ok(Some(op))
         })
     }
@@ -1401,7 +1651,19 @@ impl SessionStore {
             |r| r.get(0),
         ))?;
         check_interactive_retry(actor, &original, &policy, &state, attempts)?;
-        require_retry_admission_in(&tx, actor, &session, operation)?;
+        self.preflight_interactive_retry_in(&tx, actor, &session, operation, &policy)?;
+        // A server wait can rule out the offer even before the window closes.
+        if policy.max_elapsed_ms.is_some() {
+            let withheld: bool = db(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM recovery_hints WHERE session_id=?1 AND operation_id=?2
+                 AND kind<>'retry_available' AND state='open')",
+                params![session, operation],
+                |row| row.get(0),
+            ))?;
+            if withheld {
+                return Err(Error::Denied("operation has no interactive retry offer"));
+            }
+        }
         let next = attempts + 1;
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,next,now()]))?;
         let txid = tx_id()?;
@@ -1469,7 +1731,13 @@ impl SessionStore {
                 "no interrupted autonomous attempt awaits post-inspection scheduling",
             ));
         }
-        let due = p.due_at(now_micros, attempts);
+        let at = if p.max_elapsed_ms.is_some() {
+            now_micros.max(now())
+        } else {
+            now_micros
+        };
+        let due = p.due_at(at, attempts);
+        p.require_time_in(&tx, operation, due)?;
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,due_at,next_attempt_no,updated_at) VALUES(?1,1,'scheduled',?2,?3,?4) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='scheduled',due_at=excluded.due_at,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,due,attempts+1,now()]))?;
         db(tx.execute(
             "UPDATE llm_operations SET state='retry_scheduled' WHERE id=?1",
@@ -1584,10 +1852,12 @@ impl SessionStore {
         // can be replaced. Never infer abandonment from a clock, PID or name.
         let row: Option<(String, i64, u32)> = db(tx
             .query_row(
-                "SELECT s.operation_id,s.generation,s.next_attempt_no FROM retry_schedules s
+                &format!(
+                    "SELECT s.operation_id,s.generation,s.next_attempt_no FROM retry_schedules s
              JOIN llm_operations o ON o.id=s.operation_id
              JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
              WHERE s.due_at<=?1 AND o.actor=?2 AND o.state='retry_scheduled'
+               AND coalesce(?7 < {RETRY_DEADLINE},1)
                AND r.attach_status='attached' AND r.status IN ('interrupted','failed')
                AND (?4 IS NULL OR (r.session_id=?4 AND r.branch_id=?5 AND r.turn_id=?6))
                AND (s.state='scheduled' OR (
@@ -1600,14 +1870,16 @@ impl SessionStore {
                       FROM commit_log c WHERE c.entity_type='llm_operation'
                        AND c.entity_id=o.id AND c.kind='llm.retry_claimed'
                       ORDER BY c.seq DESC LIMIT 1)))
-             ORDER BY s.due_at,s.operation_id LIMIT 1",
+             ORDER BY s.due_at,s.operation_id LIMIT 1"
+                ),
                 params![
                     at,
                     actor.as_str(),
                     self.inner.previous_owner_tail.get(),
                     target.map(|(k, _)| k.session),
                     target.map(|(k, _)| k.branch),
-                    target.map(|(_, t)| t)
+                    target.map(|(_, t)| t),
+                    at.max(now()),
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -1638,7 +1910,7 @@ impl SessionStore {
         let (session, _, policy, original) = retryable_operation_in(&tx, actor, &operation)?;
         require_retry_actor(actor, &original)?;
         policy.validate()?;
-        if policy.mode != RetryMode::Autonomous || !policy.retry_unknown {
+        if !policy.permits_claim_in(&tx, &operation)? {
             return Err(Error::Denied("operation has no autonomous retry authority"));
         }
         crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
@@ -1718,5 +1990,33 @@ impl SessionStore {
         }
         db(tx.commit())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_retries_repeat_the_cap_or_switch_to_periodic_waits() {
+        let mut policy = RetryPolicy {
+            initial_backoff_ms: 2,
+            max_backoff_ms: 5,
+            max_attempts: 6,
+            ..Default::default()
+        };
+        for (period, waits) in [(None, [2, 4, 5, 5, 5]), (Some(30), [2, 4, 5, 30, 30])] {
+            policy.periodic_ms = period;
+            policy.validate().unwrap();
+            for (failed, ms) in (1..policy.max_attempts).zip(waits) {
+                assert_eq!(policy.due_at(17, failed), 17 + ms * 1_000);
+            }
+        }
+        policy.periodic_ms = Some(4);
+        assert!(policy.validate().is_err());
+        policy.periodic_ms = None;
+        policy.initial_backoff_ms = 0;
+        policy.validate().unwrap();
+        assert_eq!(policy.due_at(17, 5), 17);
     }
 }

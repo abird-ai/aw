@@ -1190,48 +1190,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_view_v34_to_v35_migration_preserves_store_identity() {
-        let mut c = Connection::open_in_memory().unwrap();
-        crate::initialize_through(&mut c, 34).unwrap();
-        let store_id: String = c
-            .query_row(
-                "SELECT value FROM store_meta WHERE key='store_id'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-
-        crate::initialize(&mut c).unwrap();
-        let version: i64 = c
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        let migrated_store: String = c
-            .query_row(
-                "SELECT value FROM store_meta WHERE key='store_id'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let table_exists: bool = c
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM sqlite_master
-                    WHERE type='table' AND name='remote_view_grants'
-                 )",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let check: String = c
-            .query_row("PRAGMA quick_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
-        assert_eq!(migrated_store, store_id);
-        assert!(table_exists);
-        assert_eq!(check, "ok");
-    }
-
-    #[test]
     fn remote_view_grant_is_reconnectable_only_for_exact_read_identity() {
         let f = fixture();
         let grant = issue(&f);

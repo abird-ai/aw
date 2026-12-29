@@ -920,28 +920,6 @@ mod tests {
         let project = reference.rsplit_once("/a:").unwrap().0;
         drop(store);
 
-        // A real v55 disk reopen, with an existing Agent and history.
-        {
-            let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            crate::remove_post_v62_fixture_objects(&connection);
-            connection
-                .execute_batch(
-                    "DROP TABLE node_context_disclosure;
-                 DROP TABLE context_plan_disclosure;
-                 DROP TABLE agent_vault_grants_current;
-                 DROP TABLE agent_sandbox_grants_current;
-                 DROP INDEX construction_legacy_actor;
-                 DROP INDEX construction_source_prepare_id;
-                 DROP INDEX construction_receipt_replay;
-                 DROP TABLE checkpoint_sources;
-                 DROP TABLE checkpoints;
-                 UPDATE store_meta SET value='55' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=55,activation_epoch=55 WHERE singleton=1;
-                 UPDATE migration_lease SET current_epoch=55 WHERE singleton=1;
-                 PRAGMA user_version=55;",
-                )
-                .unwrap();
-        }
         let git = DriverKey::builtin("fixture-git").unwrap();
         let dataset = DriverKey::extension("fixture", "dataset").unwrap();
         let schemas = |from, current| SourceDriverSchemas {
@@ -968,11 +946,6 @@ mod tests {
         let store = SessionStore::open_with_sources(&temp.0, registry.clone(), limit).unwrap();
         {
             let conn = store.connection().unwrap();
-            assert_eq!(
-                conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                crate::LATEST_SCHEMA_VERSION
-            );
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM checkpoints", [], |row| row
                     .get::<_, u64>(0))

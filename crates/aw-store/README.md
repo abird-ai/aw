@@ -1,8 +1,12 @@
 # aw-store
 
-Optional SQLite host crate for `aw-agent-core`'s journal interface. See [SDK](../../.agents/docs/SDK.md) and [State](../../.agents/docs/STATE.md). One private local process owner; immutable nodes and start-before-effect receipts; no provider credentials or grants restored from history. Source is pre-1.0 and not compiled in the authoring environment. The headless core does not depend on this crate.
+Optional SQLite host crate for `aw-agent-core`'s journal interface. The headless core does not depend on this crate. Nodes are immutable; receipts precede effects. History never restores provider credentials or grants. See [SDK](../../.agents/docs/SDK.md) and [State](../../.agents/docs/STATE.md).
 
+## SQLite schema v81
 
-## Current Phase 10 / source 0.11.0
+- The owner initializes a fresh Store from [schema.sql](schema.sql), the sole schema source. Existing databases require AW's unchanged SQLite `application_id` and `user_version = 81`. All older schemas are refused; there is no in-place migration.
+- Owner/service holds `owner.lock` exclusively. Explicit trusted-local direct peers share the lock only with one another and require an existing current Store. They cannot initialize or restore it.
 
-The store now upgrades to schema2, with pinned plans, summary operations/artifacts, additive/compact/one-shot application, source-read releases, dependency propagation and export controls. Back up before migration; no downgrade is supplied. [SDK contract](../../.agents/docs/SDK.md) · [Context implementation](../../.agents/docs/CONTEXT-FLOW-IMPLEMENTATION.md). These APIs are source candidates, not compiled or security-audited here.
+## Historical: Phase 10 / source 0.11.0
+
+Schema 2 introduced pinned plans, summary operations/artifacts, additive/compact/one-shot application, source-read releases, dependency propagation and export controls. [Context implementation](../../.agents/docs/CONTEXT-FLOW-IMPLEMENTATION.md).

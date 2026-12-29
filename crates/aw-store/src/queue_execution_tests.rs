@@ -1,6 +1,9 @@
 use super::{reserve_in, QueueExecutionPermit, QueueRootWait};
-use crate::{BranchInfo, SessionBinding, SessionInfo, SessionStore, TrustedLocalDirectOptions};
+use crate::{
+    BranchInfo, ChatSpend, SessionBinding, SessionInfo, SessionStore, TrustedLocalDirectOptions,
+};
 use aw_agent_core::{
+    budget::{ChatBudget, ChatLimit, ChatScope, Period},
     AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, JournalEntry, Message,
     PrincipalId, Role, ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus,
     TurnJournal, TurnStart,
@@ -76,6 +79,7 @@ fn reserve_with_identity(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     let reservation = reserve_in(
+        store,
         &tx,
         &process,
         &aw_agent_core::InvocationScope {
@@ -83,12 +87,13 @@ fn reserve_with_identity(
             branch_id: target.1.id.clone(),
         },
         1,
-        request,
-        &format!("{:x}", Sha256::digest(b"original")),
+        (request, &format!("{:x}", Sha256::digest(b"original"))),
         selected,
     )?;
     tx.commit().unwrap();
-    Ok(reservation.map(|reservation| reservation.permit(store)))
+    Ok(reservation
+        .continue_value()
+        .map(|reservation| reservation.permit(store)))
 }
 
 #[tokio::test]
@@ -246,14 +251,13 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
     std::fs::create_dir(&other_root).unwrap();
     let actor = PrincipalId::new("local").unwrap();
     let who = identity(&actor);
-    use aw_agent_core::budget::{ChatBudget, ChatScope, Period};
     store
         .install_chat_budgets(&[ChatBudget {
             scope: ChatScope::User,
             id: Some(actor.as_str().into()),
             workspace: None,
             default: false,
-            attempts: 1,
+            limit: ChatLimit::Attempts(2),
             period: Period::Total,
         }])
         .unwrap();
@@ -288,6 +292,19 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         .unwrap()
         .unwrap();
     assert_eq!(admitted(&a, "input-a"), None);
+    // The first claim holds one shared allowance even before mailbox ACK.
+    // A second claim takes the last one. Dropping it must unblock admission.
+    let second = reserve_with_identity(&store, &b, "input-b", &other)
+        .unwrap()
+        .unwrap();
+    let block = b_journal.next_chat_budget_block().unwrap().unwrap();
+    assert!(block.awaiting_settlement);
+    let wait =
+        QueueRootWait::budget(&store, &store.connection().unwrap(), block, crate::now()).unwrap();
+    assert!(wait.blocked().unwrap());
+    drop(second);
+    assert!(!wait.blocked().unwrap());
+    assert!(b_journal.next_chat_budget_block().unwrap().is_none());
     b_journal
         .begin(TurnStart {
             identity: other.clone(),
@@ -316,7 +333,7 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         )
         .unwrap();
     assert_eq!(roots, 2);
-    // Both Turns passed admission, but only one can spend the last shared start.
+    // Both admitted roots can spend their own provisionally held slot.
     let start = JournalEntry::InvocationStarted {
         ordinal: 1,
         identity: who,
@@ -333,13 +350,10 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
             }
         )
     );
-    let (winner, denied) = match (left, right) {
-        (Ok(()), Err(error)) => (&a_journal, error),
-        (Err(error), Ok(())) => (&b_journal, error),
-        results => panic!("expected one reservation: {results:?}"),
-    };
+    left.unwrap();
+    right.unwrap();
     assert!(matches!(
-        denied,
+        b_journal.next_chat_budget_block().unwrap().unwrap().reason,
         aw_agent_core::Error::Limit("User chat attempt budget exhausted")
     ));
     // The last model start also fences a newly proposed external effect.
@@ -356,7 +370,7 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         output: None,
     };
     assert!(matches!(
-        winner
+        a_journal
             .append(
                 1,
                 JournalEntry::ToolStarted {
@@ -369,6 +383,354 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
             "User chat attempt budget exhausted"
         ))
     ));
+}
+
+fn store_budget(limit: ChatLimit, period: Period) -> ChatBudget {
+    ChatBudget {
+        scope: ChatScope::Store,
+        id: None,
+        workspace: None,
+        default: false,
+        limit,
+        period,
+    }
+}
+
+fn spend(tokens: u64, usd_micros: u64) -> ChatSpend {
+    ChatSpend {
+        tokens: Some(tokens),
+        usd_micros: Some(usd_micros),
+    }
+}
+
+#[test]
+fn hard_chat_budgets_refuse_missing_or_oversized_bounds() -> aw_agent_core::Result<()> {
+    use aw_agent_core::Error;
+
+    let store = SessionStore::in_memory()?;
+    let rules = [
+        ChatBudget {
+            scope: ChatScope::Project,
+            id: Some("/work/./project/".into()),
+            ..store_budget(ChatLimit::Tokens(59), Period::Daily)
+        },
+        store_budget(ChatLimit::UsdMicros(1_000_000), Period::Monthly),
+    ];
+    assert!(matches!(
+        store.install_chat_budgets(&rules),
+        Err(Error::Denied(_))
+    ));
+    let maximum = spend(60, 600_000);
+    for partial in [
+        ChatSpend {
+            tokens: None,
+            ..maximum
+        },
+        ChatSpend {
+            usd_micros: None,
+            ..maximum
+        },
+    ] {
+        assert!(matches!(
+            store.install_bounded_chat_budgets(&rules, partial),
+            Err(Error::Denied(_))
+        ));
+    }
+    // Failed installs leave the owner free to supply both bounds. Even a
+    // fresh daily allowance cannot admit a 60-token request against 59.
+    let _owner = store.install_bounded_chat_budgets(&rules, maximum)?;
+    let actor = PrincipalId::new("local")?;
+    let (session, branch) =
+        store.create(&actor, "oversized", binding(Path::new("/work/project")))?;
+    let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+    let block = journal.next_chat_budget_block()?.unwrap();
+    assert!(matches!(
+        block.reason,
+        Error::Limit("one chat request exceeds the entire budget")
+    ));
+    assert_eq!(block.renews_at, None);
+    let (other, branch) = store.create(&actor, "other", binding(Path::new("/work/project-b")))?;
+    let (_, journal) = store.activate(&actor, &other.id, &branch.id)?;
+    assert!(journal.next_chat_budget_block()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_releases_pre_intent_hold_but_overrun_survives_reset() -> aw_agent_core::Result<()> {
+    let store = SessionStore::in_memory()?;
+    let rules = [store_budget(ChatLimit::Tokens(100), Period::Monthly)];
+    let owner = store.install_bounded_chat_budgets(&rules, spend(60, 600_000))?;
+    let actor = PrincipalId::new("local")?;
+    let (session, branch) = store.create(&actor, "recovery", binding(Path::new("/project")))?;
+    let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+    let mut turn = crate::harness_binding::tests::turn_start(&actor);
+    journal.begin(turn.clone()).await?;
+    let pending = owner.status(&journal)?;
+    assert_eq!(pending.balances[0].held, 60);
+    assert!(pending.block.unwrap().awaiting_settlement);
+    drop(journal);
+    store.recover()?;
+
+    let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+    assert_eq!(owner.status(&journal)?.balances[0].available, Some(100));
+    turn.turn_id = 2;
+    let intent = JournalEntry::InvocationStarted {
+        ordinal: 1,
+        identity: turn.identity.clone(),
+        tool_declarations: None,
+    };
+    journal.begin(turn).await?;
+    journal.append(2, intent).await?;
+    drop(journal);
+    store.recover()?;
+
+    // The prior month's hold no longer counts, but 61 disproves the bound of 60.
+    let next_month = Period::Monthly.window(crate::now())?.1.unwrap();
+    let after_reset = || {
+        let step = crate::chat_budget::ChatStep {
+            session: &session.id,
+            branch: &branch.id,
+            turn: 3,
+            actor: &actor,
+            retry: None,
+        };
+        let c = store.connection()?;
+        store.chat_budget_block(&c, step, next_month)
+    };
+    assert!(after_reset()?.is_none());
+    owner.settle(&session.id, 2, 1, spend(61, 150_000))?;
+    let block = after_reset()?.unwrap();
+    assert!(matches!(
+        block.reason,
+        aw_agent_core::Error::Limit("chat settlement exceeded the trusted executor bound")
+    ));
+    assert_eq!(block.renews_at, None);
+    assert!(!block.awaiting_settlement);
+    Ok(())
+}
+
+#[tokio::test]
+async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_core::Result<()> {
+    use aw_agent_core::Error;
+
+    let state = StateDir::new();
+    let store = SessionStore::open(&state.0)?;
+    let rules = [
+        store_budget(ChatLimit::UsdMicros(1_000_000), Period::Total),
+        store_budget(ChatLimit::Tokens(120), Period::Total),
+    ];
+    let owner = store.install_bounded_chat_budgets(&rules, spend(60, 600_000))?;
+    let actor = PrincipalId::new("local")?;
+    let open = |name: &str| -> aw_agent_core::Result<_> {
+        let root = state.0.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let (session, branch) = store.create(&actor, name, binding(&root))?;
+        let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        Ok(journal)
+    };
+    let (a, b) = (open("left")?, open("right")?);
+    let turn = || TurnStart {
+        turn_id: 1,
+        prompt: "original".into(),
+        identity: identity(&actor),
+    };
+    let start = |ordinal| JournalEntry::InvocationStarted {
+        ordinal,
+        identity: identity(&actor),
+        tool_declarations: None,
+    };
+    // Both token reservations fit, but two $0.60 holds exceed $1.
+    let (winner, waiting) = match tokio::join!(a.begin(turn()), b.begin(turn())) {
+        (Ok(()), Err(Error::Limit(_))) => (&a, &b),
+        (Err(Error::Limit(_)), Ok(())) => (&b, &a),
+        results => panic!("expected one reservation: {results:?}"),
+    };
+    let opening = owner.status(waiting)?;
+    assert_eq!(
+        (opening.balances[0].spent, opening.balances[0].held),
+        (0, 600_000)
+    );
+    winner.append(1, start(1)).await?;
+    let unknown = JournalEntry::InvocationFinished {
+        record: aw_agent_core::InvocationRecord {
+            ordinal: 1,
+            identity: identity(&actor),
+            tool_declarations: None,
+            meta: None,
+            outcome: "failed_or_cancelled".into(),
+            usage_verified: false,
+        },
+    };
+    let actual = spend(40, 150_000);
+    let settle = |charge| owner.settle(winner.session_id(), 1, 1, charge);
+    assert!(settle(actual).is_err());
+    winner.append(1, unknown.clone()).await?;
+    let report = owner.status(waiting)?;
+    assert!(report.block.unwrap().awaiting_settlement);
+    let usd = &report.balances[0];
+    assert_eq!(
+        (usd.spent, usd.held, usd.available),
+        (0, 600_000, Some(400_000))
+    );
+    assert!(matches!(waiting.begin(turn()).await, Err(Error::Limit(_))));
+
+    settle(ChatSpend {
+        usd_micros: None,
+        ..actual
+    })?;
+    assert!(matches!(
+        waiting.begin(turn()).await,
+        Err(Error::Limit("chat USD budget exhausted or reserved"))
+    ));
+    settle(actual)?;
+    assert!(matches!(
+        settle(spend(40, 500_000)),
+        Err(Error::Conflict(_))
+    ));
+    settle(actual)?;
+    // Settling spend doesn't make the unknown provider result safe to retry.
+    assert!(matches!(
+        winner.append(1, start(2)).await,
+        Err(Error::Denied(_))
+    ));
+    waiting.begin(turn()).await?;
+    waiting.append(1, start(1)).await?;
+    waiting.append(1, unknown).await?;
+    owner.settle(waiting.session_id(), 1, 1, actual)?;
+    // $0.70 remains, but only 40 tokens.
+    let report = owner.status(waiting)?;
+    assert!(!report.block.unwrap().awaiting_settlement);
+    assert_eq!(report.balances[0].available, Some(700_000));
+    assert_eq!(report.balances[1].available, Some(40));
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_chat_settlement_debits_only_the_original_windows() -> aw_agent_core::Result<()> {
+    use crate::chat_budget::ChatStep;
+    use aw_agent_core::Error;
+
+    const DAY: i64 = 86_400_000_000;
+    let midnight = 2 * DAY; // 1970-01-03 00:00 UTC
+    let quarter_past = midnight + 900_000_000;
+    let february = 31 * DAY;
+    let rules = [
+        store_budget(ChatLimit::Tokens(60), Period::Daily),
+        store_budget(ChatLimit::Tokens(100), Period::Monthly),
+        store_budget(
+            ChatLimit::UsdMicros(1_000_000),
+            Period::Interval {
+                seconds: 3600,
+                anchor_seconds: 900,
+            },
+        ),
+    ];
+    let maximum = spend(60, 600_000);
+    let state = StateDir::new();
+    let actor = PrincipalId::new("local")?;
+    let (session, branch) = {
+        let store = SessionStore::open(&state.0)?;
+        let _owner = store.install_bounded_chat_budgets(&rules, maximum)?;
+        let (session, branch) = store.create(&actor, "interrupted", binding(&state.0))?;
+        let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        journal
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "original".into(),
+                identity: identity(&actor),
+            })
+            .await?;
+        // Seed the immutable intent one microsecond before midnight. Lose
+        // the owner before any result, leaving recovery to classify it.
+        let start = JournalEntry::InvocationStarted {
+            ordinal: 1,
+            identity: identity(&actor),
+            tool_declarations: None,
+        };
+        let c = store.connection()?;
+        c.execute(
+            "INSERT INTO run_events(run_id,kind,payload,created_at)
+             SELECT id,'invocation_started',?1,?2 FROM runs WHERE session_id=?3 AND turn_id=1",
+            rusqlite::params![crate::json(&start)?, midnight - 1, session.id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO invocation_receipts(
+                 run_id,ordinal,identity_json,state,reserved_tokens,reserved_usd_micros)
+             SELECT id,1,identity_json,'started',?1,?2 FROM runs WHERE session_id=?3 AND turn_id=1",
+            rusqlite::params![maximum.tokens, maximum.usd_micros, session.id],
+        )
+        .unwrap();
+        (session, branch)
+    };
+    let store = SessionStore::open(&state.0)?;
+    let owner = store.install_bounded_chat_budgets(&rules, maximum)?;
+    let settle = |actual| owner.settle(&session.id, 1, 1, actual);
+    let block = |at| {
+        let c = store.connection()?;
+        store.chat_budget_block(
+            &c,
+            ChatStep {
+                session: &session.id,
+                branch: &branch.id,
+                turn: 2,
+                actor: &actor,
+                retry: None,
+            },
+            at,
+        )
+    };
+    // Neither shorter renewal releases the unknown monthly token hold.
+    assert!(matches!(
+        settle(ChatSpend::default()),
+        Err(Error::Denied(_))
+    ));
+    for at in [midnight, quarter_past, february - 1] {
+        assert_eq!(block(at)?.unwrap().renews_at, Some(february));
+    }
+    assert!(block(february)?.is_none());
+
+    let tokens = ChatSpend {
+        tokens: Some(40),
+        usd_micros: None,
+    };
+    settle(tokens)?;
+    settle(tokens)?;
+    // A conflicting correction cannot settle the missing USD half either.
+    assert!(matches!(
+        settle(spend(41, 400_000)),
+        Err(Error::Conflict(_))
+    ));
+    for at in [midnight, quarter_past - 1] {
+        assert_eq!(block(at)?.unwrap().renews_at, Some(quarter_past));
+    }
+    assert!(block(quarter_past)?.is_none());
+
+    let usd = ChatSpend {
+        tokens: None,
+        usd_micros: Some(400_000),
+    };
+    settle(usd)?;
+    settle(usd)?;
+    // Exactly 60 monthly tokens and $0.60 in the original hour remain.
+    // The old day is still spent; the new one can admit exactly one call.
+    assert_eq!(block(midnight - 1)?.unwrap().renews_at, Some(midnight));
+    assert!(block(midnight)?.is_none());
+    let charges: (u32, String, u64, u64) = store
+        .connection()?
+        .query_row(
+            "SELECT count(*),min(state),sum(settled_tokens),sum(settled_usd_micros)
+             FROM invocation_receipts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(charges, (1, "unknown".into(), 40, 400_000));
+    assert!(matches!(
+        block(0)?.unwrap().reason,
+        Error::Limit("chat budget clock moved behind a recorded period")
+    ));
+    Ok(())
 }
 
 struct PrivateChildInput {
@@ -513,7 +875,12 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
         prompt: "original".into(),
         identity: who,
     };
+    assert!(journal.input_activity()?.accepted_executions.is_empty());
     permit.run(journal.begin(start.clone())).await?;
+    assert_eq!(
+        journal.input_activity()?.accepted_executions[&queue_id].status,
+        crate::TurnStatus::Running
+    );
 
     let turn = cancellable()?;
     let cancel_key: aw_control::OperationKey = "stop-original".parse().unwrap();
@@ -598,6 +965,7 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
     ));
     assert!(matches!(selected(), Err(aw_agent_core::Error::Denied(_))));
     assert!(matches!(read(), Err(aw_agent_core::Error::Denied(_))));
+    assert!(journal.input_activity()?.accepted_executions.is_empty());
     let Some(crate::HostOperationReceipt::Create(receipt)) =
         store.host_operation_get(&actor, &origin, key.as_str())?
     else {
@@ -737,7 +1105,7 @@ fn readiness_survives_temporary_store_contention() {
     assert!(!wait.blocked().unwrap());
 
     let maintenance = peer
-        .acquire_local_maintenance_lease("migration", ttl)
+        .acquire_local_maintenance_lease("maintenance", ttl)
         .unwrap();
     assert!(wait.blocked().unwrap());
     peer.release_local_maintenance_lease(&maintenance).unwrap();

@@ -788,28 +788,11 @@ mod tests {
         let origin = create_agent(&store, &owner, &temp.0);
         let before = store.agent_get(&owner, &origin).unwrap();
 
-        // Reopen a populated predecessor under the normal exclusive migration path.
-        {
-            let connection = store.connection().unwrap();
-            crate::remove_post_v62_fixture_objects(&connection);
-            connection.execute_batch(
-                "UPDATE store_meta SET value='62' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=62,activation_epoch=62,migration_phase='ready' WHERE singleton=1;
-                 UPDATE migration_lease SET holder_client_id=NULL,current_epoch=62,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
-                 PRAGMA user_version=62;"
-            ).unwrap();
-        }
         drop(store);
         let store = SessionStore::open(&temp.0).unwrap();
         assert_eq!(store.agent_get(&owner, &origin).unwrap(), before);
         {
             let connection = store.connection().unwrap();
-            assert_eq!(
-                connection
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
-                    .unwrap(),
-                crate::LATEST_SCHEMA_VERSION as u64
-            );
             assert_eq!(
                 connection
                     .query_row("SELECT count(*) FROM harness_candidates", [], |row| row

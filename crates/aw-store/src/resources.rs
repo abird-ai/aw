@@ -801,7 +801,7 @@ pub(crate) fn ensure_default_domain_workspace(
         }
         id
     };
-    authority::initialize_domain_authority_if_available(c, &domain)?;
+    authority::initialize_domain_authority(c, &domain)?;
     let workspace:Option<String>=db(c.query_row("SELECT workspace_id FROM workspaces WHERE domain_id=?1 AND name='local' AND archived_at IS NULL ORDER BY created_at,workspace_id LIMIT 1",[&domain],|r|r.get(0)).optional())?;
     let workspace = if let Some(id) = workspace {
         id
@@ -2767,11 +2767,6 @@ impl SessionStore {
             [],
             |r| r.get(0),
         ))?;
-        let schema_epoch: i64 = db(c.query_row(
-            "SELECT schema_epoch FROM schema_meta WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        ))?;
         let schema_version: i64 = db(c.pragma_query_value(None, "user_version", |r| r.get(0)))?;
         Ok(serde_json::json!({
             "store_id":store,
@@ -2780,7 +2775,7 @@ impl SessionStore {
             "key_fingerprint":key_fingerprint,
             "trusted_peers":peers,
             "transport":transport,
-            "schema_epoch":schema_epoch,
+            "schema_epoch":schema_version,
             "schema_version":schema_version
         }))
     }
@@ -3485,7 +3480,11 @@ pub(crate) fn create_in_workspace_with_ids_and_sandbox_tx(
         branch,
     } = ids;
     let created = now();
-    db(c.execute("INSERT INTO sessions(id,owner,title,binding_json,root_key,root_node,created_at,updated_at,owner_user_id,workspace_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)",params![session,owner.as_str(),title,json(b)?,key(b)?,root,created,user,workspace]))?;
+    db(c.execute(
+        "INSERT INTO sessions(id,owner,title,binding_json,root_key,root_node,created_at,updated_at,owner_user_id,workspace_id,project_key)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?10)",
+        params![session,owner.as_str(),title,json(b)?,key(b)?,root,created,user,workspace,crate::project_key(b)?],
+    ))?;
     insert_node(
         c,
         &session,

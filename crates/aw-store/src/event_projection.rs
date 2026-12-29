@@ -14,7 +14,6 @@ use aw_tools::event_subject::EventSubject;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 pub(crate) const EVENT_MARKER: &str = "_aw_dl200_event";
 pub(crate) const EVENT_MARKER_VERSION: u64 = 1;
-const STORE_SCHEMA_VERSION: i64 = 44;
 
 #[derive(Clone, Copy)]
 struct SubjectParts<'a> {
@@ -67,7 +66,7 @@ pub(crate) fn seed(connection: &Connection) -> Result<()> {
     ))?;
     if existing {
         return Err(Error::Storage(
-            "Event projection state already exists during v44 migration",
+            "Event projection state already exists during Store initialization",
         ));
     }
     let projected: u64 = db(connection.query_row(
@@ -77,7 +76,7 @@ pub(crate) fn seed(connection: &Connection) -> Result<()> {
     ))?;
     if projected != 0 {
         return Err(Error::Storage(
-            "Event projection index unexpectedly populated during v44 migration",
+            "Event projection index unexpectedly populated during Store initialization",
         ));
     }
     let scope = StoreScope::load(connection)?;
@@ -102,14 +101,6 @@ pub(crate) fn project_commit_event(
     payload: &serde_json::Value,
     position: StorePos,
 ) -> Result<()> {
-    // One binary can execute older schema migrations before v44 activates.
-    // Until activation there deliberately is no DL-200 Event projection owner.
-    let store_schema: i64 =
-        db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-    if store_schema < STORE_SCHEMA_VERSION {
-        return Ok(());
-    }
-
     let state = state(connection)?;
     let scope = StoreScope::load(connection)?;
     if !state.matches_scope(&scope) {

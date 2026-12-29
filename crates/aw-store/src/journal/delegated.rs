@@ -1,6 +1,7 @@
 //! A child Turn uses its original Session journal and charges its delegation root.
 use super::{
-    InvocationIdentity, JournalEntry, JournalFuture, Result, SessionHandle, TurnJournal, TurnStart,
+    AdmittedInputSource, InputSource, InputUpdate, InvocationIdentity, JournalEntry, JournalFuture,
+    RestoredInputs, Result, SessionHandle, TurnJournal, TurnStart,
 };
 
 impl SessionHandle {
@@ -72,6 +73,23 @@ impl TurnJournal for BudgetJournal {
     ) -> JournalFuture<'a, ()> {
         self.inner
             .begin_with_context_projection(start, harness, capture, projection)
+    }
+    fn begin_with_input_source<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+        capture: Option<aw_agent_core::PendingContextCapture>,
+        projection: Option<aw_agent_core::ContextProjection>,
+        source: InputSource,
+    ) -> JournalFuture<'a, AdmittedInputSource> {
+        self.inner
+            .begin_with_input_source(start, harness, capture, projection, source)
+    }
+    fn restore_input_sources(
+        &self,
+        history: &aw_agent_core::HistoryState,
+    ) -> Result<Option<RestoredInputs>> {
+        self.inner.restore_input_sources(history)
     }
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         self.inner.validate_context()
@@ -166,6 +184,14 @@ impl TurnJournal for BudgetJournal {
             }),
             entry => self.inner.append(turn_id, entry),
         }
+    }
+    fn finish_with_input_sources<'a>(
+        &'a self,
+        turn: aw_agent_core::Turn,
+        failure: Option<aw_agent_core::retry::FailureEvidence>,
+        updates: &[InputUpdate],
+    ) -> JournalFuture<'a, ()> {
+        self.inner.finish_with_input_sources(turn, failure, updates)
     }
     fn finish_with_failure<'a>(
         &'a self,

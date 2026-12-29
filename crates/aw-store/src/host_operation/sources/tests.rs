@@ -1140,54 +1140,6 @@ async fn directory_watch_delivery_preserves_original_authority_and_recovers_bloc
     );
 }
 
-#[test]
-fn continuous_source_schema_preserves_existing_registrations_and_cancellations() {
-    let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "PRAGMA foreign_keys=ON;
-         CREATE TABLE sessions(id TEXT PRIMARY KEY);
-         CREATE TABLE branches(id TEXT PRIMARY KEY);
-         CREATE TABLE commit_log(event_id TEXT PRIMARY KEY);
-         INSERT INTO sessions VALUES('s');
-         INSERT INTO branches VALUES('b');",
-    )
-    .unwrap();
-    db.execute_batch(include_str!(
-        "../../../migrations/074_durable_source_jobs.sql"
-    ))
-    .unwrap();
-    db.execute_batch(
-        r#"INSERT INTO durable_source_jobs VALUES(
-              'job','turn','origin','s','b',1,'caller','key','{"kind":"clock_at","unix_ms":"0"}',
-              0,NULL,zeroblob(32),1,NULL,'cancelled',2);
-           INSERT INTO durable_source_cancellations VALUES('cancel','job');"#,
-    )
-    .unwrap();
-    let tx = db.transaction().unwrap();
-    tx.execute_batch(include_str!(
-        "../../../migrations/076_continuous_file_sources.sql"
-    ))
-    .unwrap();
-    tx.commit().unwrap();
-    let row: (String, String, Option<String>) = db
-        .query_row(
-            "SELECT j.create_request,j.state,j.start_checkpoint FROM durable_source_jobs j
-         JOIN durable_source_cancellations c USING(job_ref) WHERE c.request_id='cancel'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(row, ("key".into(), "cancelled".into(), None));
-    let clean: bool = db
-        .query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(clean);
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn source_state_directory_exclusion_survives_rename_and_replacement() {

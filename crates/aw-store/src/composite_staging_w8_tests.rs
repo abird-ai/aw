@@ -1225,6 +1225,7 @@ fn aw_p6_w8i_audit_count(path: &Path, operation: &str) -> i64 {
 fn aw_p6_w8i_precommit_faults(operation: &str) {
     for fault in ["new-run", "generation", "device", "quarantine"] {
         let fixture = aw_p6_w8i_fixture(operation);
+        let mut inserted = 0;
         let result = aw_p6_w8i_audit(
             &fixture,
             operation,
@@ -1236,9 +1237,14 @@ fn aw_p6_w8i_precommit_faults(operation: &str) {
                         let c = crate::db(Connection::open(root.join("sessions.sqlite3")))?;
                         match fault {
                             "new-run" => {
-                                crate::db(c.execute("INSERT INTO runs(id,session_id,branch_id,turn_id,prompt_node,identity_json,root_key,status,possible_effect,started_at)
-                        SELECT 'w8i-new-run',s.id,b.id,987999,b.head,'{}','w8i-new-root','running',1,0
-                        FROM sessions s JOIN branches b ON b.session_id=s.id LIMIT 1", []))?;
+                                inserted =
+                                    crate::harness_binding::tests::insert_run_without_harness(
+                                        &c,
+                                        "w8i-new-run",
+                                        987999,
+                                        "w8i-new-root",
+                                        "running",
+                                    );
                             }
                             "generation" => {
                                 crate::db(c.execute("UPDATE store_meta SET value='999' WHERE key='restore_generation'", []))?;
@@ -1253,6 +1259,9 @@ fn aw_p6_w8i_precommit_faults(operation: &str) {
                 |_| Ok(()),
             ),
         );
+        if fault == "new-run" {
+            assert_eq!(inserted, 1);
+        }
         assert!(
             result.is_err(),
             "{operation}/{fault}: stale U/V evidence must not publish an audit"

@@ -236,17 +236,6 @@ fn layout_digest(working_directory: &str, tool_root: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn table_exists(connection: &Connection) -> Result<bool> {
-    db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM sqlite_master
-             WHERE type='table' AND name='sandboxes_current'
-         )",
-        [],
-        |row| row.get(0),
-    ))
-}
-
 pub(crate) fn snapshot_row(
     connection: &Connection,
     canonical_ref: &str,
@@ -306,9 +295,7 @@ pub(crate) fn snapshot_row(
 
 fn snapshot_with_sources(connection: &Connection, canonical_ref: &str) -> Result<SandboxSnapshot> {
     let mut snapshot = snapshot_row(connection, canonical_ref)?;
-    if source_bindings::available(connection)? {
-        snapshot.sources = source_bindings::summaries(connection, canonical_ref)?;
-    }
+    snapshot.sources = source_bindings::summaries(connection, canonical_ref)?;
     Ok(snapshot)
 }
 
@@ -390,9 +377,6 @@ fn require_no_retained_layout_in(
     working_directory: &str,
     own_preparation: Option<&str>,
 ) -> Result<()> {
-    if !source_bindings::available(connection)? {
-        return Ok(());
-    }
     crate::source_barrier::require_unleased_layout_for_in(
         connection,
         tool_root,
@@ -447,9 +431,6 @@ fn require_no_closed_retained_layout_in(
 /// source-bearing layout or a held source-only empty layout, even across
 /// Project identities. The last case survives removal of every binding.
 fn require_ambient_layout_in(connection: &Connection, root: &str, cwd: &str) -> Result<()> {
-    if !source_bindings::available(connection)? {
-        return Ok(());
-    }
     require_no_retained_layout_in(connection, root, cwd, None)?;
     if has_protected_layout_in(connection, root, cwd, Some(SandboxLifecycle::Open))? {
         return Err(Error::Denied(
@@ -1113,15 +1094,7 @@ fn agent_project_and_layout(
     ))
 }
 
-fn bind_auto(
-    connection: &Connection,
-    session: &str,
-    branch: &str,
-    event_actor: Option<&PrincipalId>,
-) -> Result<Option<String>> {
-    if !table_exists(connection)? {
-        return Ok(None);
-    }
+pub(crate) fn bind_auto(connection: &Connection, session: &str, branch: &str) -> Result<()> {
     let (project, layout, current, _, lifecycle) =
         agent_project_and_layout(connection, session, branch)?;
     if let Some(current) = current {
@@ -1146,12 +1119,11 @@ fn bind_auto(
                 "Agent Sandbox binding differs from its immutable execution layout",
             ));
         }
-        return Ok(Some(current));
+        return Ok(());
     }
-    if source_bindings::available(connection)? {
-        require_execution_in(connection, session)?;
-    }
-    let sandbox = ensure_layout(connection, &project, &layout, event_actor)?;
+    require_execution_in(connection, session)?;
+    let actor = crate::stable_user_principal(&project.identity)?;
+    let sandbox = ensure_layout(connection, &project, &layout, Some(&actor))?;
     let changed = db(connection.execute(
         "UPDATE agent_state_current SET sandbox_id=?1
          WHERE session_id=?2 AND branch_id=?3 AND sandbox_id IS NULL",
@@ -1162,38 +1134,7 @@ fn bind_auto(
             "Agent initial Sandbox binding changed concurrently",
         ));
     }
-    Ok(Some(sandbox))
-}
-
-pub(crate) fn bind_auto_if_available(
-    connection: &Connection,
-    session: &str,
-    branch: &str,
-) -> Result<Option<String>> {
-    if !table_exists(connection)? {
-        return Ok(None);
-    }
-    let (project, _, _, _, _) = agent_project_and_layout(connection, session, branch)?;
-    let actor = crate::stable_user_principal(&project.identity)?;
-    bind_auto(connection, session, branch, Some(&actor))
-}
-
-pub(crate) fn seed_existing_agents(connection: &Connection) -> Result<usize> {
-    let agents = {
-        let mut query = db(connection.prepare(
-            "SELECT session_id,branch_id
-             FROM agent_state_current
-             ORDER BY domain_handle,identity_handle,project_handle,created_at,agent_handle",
-        ))?;
-        let rows = db(query.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }))?;
-        db(rows.collect::<rusqlite::Result<Vec<_>>>())?
-    };
-    for (session, branch) in &agents {
-        bind_auto(connection, session, branch, None)?;
-    }
-    Ok(agents.len())
+    Ok(())
 }
 
 pub(crate) fn preflight_initial_selection(
@@ -1350,14 +1291,9 @@ impl SessionStore {
             let (snapshot, disclosed) = if let Some(approval) = approval {
                 approval.require_scope_in(tx, actor)?;
                 let mut snapshot = snapshot_row(tx, &reference)?;
-                let disclosed = if source_bindings::available(tx)? {
-                    let (summaries, disclosed) =
-                        source_bindings::project_summaries(tx, &snapshot, approval)?;
-                    snapshot.sources = summaries;
-                    disclosed
-                } else {
-                    Vec::new()
-                };
+                let (summaries, disclosed) =
+                    source_bindings::project_summaries(tx, &snapshot, approval)?;
+                snapshot.sources = summaries;
                 (snapshot, disclosed)
             } else {
                 (snapshot_with_sources(tx, &reference)?, Vec::new())
@@ -1478,23 +1414,16 @@ impl SessionStore {
         limit: usize,
         mut project_item: impl FnMut(SandboxListEntry) -> Result<T>,
     ) -> Result<Vec<T>> {
-        let mut counts = if source_bindings::available(connection)? {
-            Some(db(connection.prepare(
-                "SELECT count(*) FROM (SELECT 1 FROM sandbox_source_bindings_current
-                 WHERE sandbox_id=?1 LIMIT ?2)",
-            ))?)
-        } else {
-            None // No SourceBindings in the pre-v55 layout.
-        };
+        let mut counts = db(connection.prepare(
+            "SELECT count(*) FROM (SELECT 1 FROM sandbox_source_bindings_current
+             WHERE sandbox_id=?1 LIMIT ?2)",
+        ))?;
         Self::sandbox_list_in(connection, actor, project_ref, after, limit, |row| {
             let reference: String = db(row.get(0))?;
-            let source_count = match &mut counts {
-                Some(statement) => db(statement.query_row(
-                    params![reference, aw_agent_core::HARD_MAX_SOURCES_PER_SANDBOX + 1],
-                    |row| row.get(0),
-                ))?,
-                None => 0,
-            };
+            let source_count = db(counts.query_row(
+                params![reference, aw_agent_core::HARD_MAX_SOURCES_PER_SANDBOX + 1],
+                |row| row.get(0),
+            ))?;
             project_item(SandboxListEntry {
                 reference,
                 rev: db(row.get(1))?,
@@ -1605,14 +1534,12 @@ impl SessionStore {
         if sources.is_empty() {
             // An empty alias would invalidate an otherwise isolated source
             // owner even without an Agent ever attaching to the alias.
-            if source_bindings::available(&tx)?
-                && has_protected_layout_in(
-                    &tx,
-                    &layout.tool_root,
-                    &layout.working_directory,
-                    Some(SandboxLifecycle::Open),
-                )?
-            {
+            if has_protected_layout_in(
+                &tx,
+                &layout.tool_root,
+                &layout.working_directory,
+                Some(SandboxLifecycle::Open),
+            )? {
                 return Err(Error::Conflict(
                     "Sandbox layout is reserved by an open source Sandbox",
                 ));
@@ -1838,15 +1765,15 @@ mod tests {
     }
 
     #[test]
-    fn v60_migration_preserves_ordinary_source_free_admission() {
+    fn reopen_preserves_ordinary_source_free_admission() {
         struct Temp(PathBuf);
         impl Drop for Temp {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let temp = Temp(std::env::temp_dir().join(id("aw-held-source-migration").unwrap()));
-        let actor = PrincipalId::new("internal:fixture:held-source-migration").unwrap();
+        let temp = Temp(std::env::temp_dir().join(id("aw-source-free-reopen").unwrap()));
+        let actor = PrincipalId::new("internal:fixture:source-free-reopen").unwrap();
         let store = SessionStore::open(&temp.0).unwrap();
         let (session, branch) = store.create(&actor, "ambient", binding("/tmp")).unwrap();
         let agent = store
@@ -1864,32 +1791,9 @@ mod tests {
         assert!(store.activate(&actor, &session.id, &branch.id).is_ok());
         drop(store);
 
-        // Reconstruct the actual pre-boundary schema; v61 adds only the
-        // partial index, with no new facts for ordinary ambient layouts.
-        {
-            let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            crate::remove_post_v62_fixture_objects(&connection);
-            connection
-                .execute_batch(
-                    "DROP TABLE node_context_disclosure;
-                 DROP TABLE context_plan_disclosure;
-                 DROP INDEX sandbox_held_source_boundary;
-                 UPDATE store_meta SET value='60' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=60,activation_epoch=60 WHERE singleton=1;
-                 UPDATE migration_lease SET current_epoch=60 WHERE singleton=1;
-                 PRAGMA user_version=60;",
-                )
-                .unwrap();
-        }
         let store = SessionStore::open(&temp.0).unwrap();
         {
             let connection = store.connection().unwrap();
-            assert_eq!(
-                connection
-                    .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                    .unwrap(),
-                crate::LATEST_SCHEMA_VERSION
-            );
             assert!(connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='sandbox_held_source_boundary')",
                 [], |r| r.get::<_, bool>(0),
@@ -1905,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn source_bindings_survive_migration_and_incompatible_restart() {
+    fn source_bindings_survive_incompatible_restart() {
         use aw_agent_core::{
             CheckpointPolicy, DriverKey, SchemaSupport, SourceAccess, SourceDriverRegistry,
             SourceDriverSchemas, SourceName,
@@ -1935,19 +1839,6 @@ mod tests {
             .unwrap();
         drop(store);
 
-        // Exercise a real v54 disk restart, not merely the migration SQL in isolation.
-        {
-            let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            crate::remove_post_v54_fixture_objects(&connection);
-            connection
-                .execute_batch(
-                    "UPDATE store_meta SET value='54' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=54,activation_epoch=54 WHERE singleton=1;
-                 UPDATE migration_lease SET current_epoch=54 WHERE singleton=1;
-                 PRAGMA user_version=54;",
-                )
-                .unwrap();
-        }
         let git = DriverKey::builtin("fixture-git").unwrap();
         let data = DriverKey::extension("fixture", "data").unwrap();
         let schemas = |from, current| SourceDriverSchemas {
@@ -1977,14 +1868,6 @@ mod tests {
             .unwrap()
             .sources
             .is_empty());
-        assert_eq!(
-            store
-                .connection()
-                .unwrap()
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            crate::LATEST_SCHEMA_VERSION
-        );
 
         let sources = [
             SourceBinding {
@@ -2353,9 +2236,9 @@ mod tests {
     }
 
     #[test]
-    fn v40_migration_preserves_layout_identity_and_sandbox_close_is_quiescent() {
+    fn sandbox_identity_follows_layout_and_close_requires_quiescence() {
         let store = SessionStore::in_memory().unwrap();
-        let actor = PrincipalId::new("internal:fixture:sandbox-v41").unwrap();
+        let actor = PrincipalId::new("internal:fixture:sandbox-layout").unwrap();
         let shared = SessionBinding {
             tool_root: PathBuf::from("/tmp//."),
             ..binding("/tmp")
@@ -2363,32 +2246,6 @@ mod tests {
         let (first, first_branch) = store.create(&actor, "first", shared.clone()).unwrap();
         let (second, second_branch) = store.create(&actor, "second", shared).unwrap();
         let (third, third_branch) = store.create(&actor, "third", binding("/var/tmp")).unwrap();
-
-        {
-            let mut connection = store.connection().unwrap();
-            connection
-                .execute_batch(
-                    "DROP TABLE sandboxes_current;
-                     UPDATE agent_state_current SET sandbox_id=NULL;
-                     UPDATE store_meta SET value='40' WHERE key='schema_epoch';
-                     UPDATE schema_meta
-                        SET schema_epoch=40,activation_epoch=40,migration_phase='ready'
-                        WHERE singleton=1;
-                     UPDATE migration_lease
-                        SET holder_client_id=NULL,current_epoch=40,target_epoch=NULL,
-                            lease_expires_at=NULL
-                        WHERE singleton=1;
-                     PRAGMA user_version=40;",
-                )
-                .unwrap();
-            crate::migrate_sandbox_owner(&mut connection).unwrap();
-            assert_eq!(
-                connection
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                41
-            );
-        }
 
         let refs = [
             (&first, &first_branch),

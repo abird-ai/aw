@@ -393,22 +393,17 @@ fn dependency_manifest(connection: &Connection, head: &str) -> Result<String> {
              SELECT id,parent_id FROM nodes WHERE id=?1
              UNION ALL SELECT n.id,n.parent_id FROM nodes n
              JOIN ancestry a ON a.parent_id=n.id
-         ), prompts AS (
-             SELECT r.session_id,r.branch_id,r.turn_id,r.event_input_delivery_id
-             FROM ancestry a JOIN runs r ON r.prompt_node=a.id
          )
          SELECT 0 AS origin,i.disclosure_manifest AS digest
-         FROM prompts r JOIN agent_event_inputs i ON i.delivery_id=r.event_input_delivery_id
+         FROM ancestry a JOIN runs r ON r.prompt_node=a.id
+         JOIN agent_event_inputs i ON i.delivery_id=r.event_input_delivery_id
          UNION
-         SELECT 1,c.manifest_digest FROM prompts r
-         JOIN legacy_event_input_compat c USING(session_id,branch_id,turn_id)
-         UNION
-         SELECT 2,d.manifest_digest FROM ancestry a
+         SELECT 1,d.manifest_digest FROM ancestry a
          JOIN node_context_disclosure d ON d.node_id=a.id
          ORDER BY origin,digest LIMIT ?2",
     ))?;
-    let mut rows = db(query.query(params![head, 3 * MAX_MANIFEST_INPUTS + 1]))?;
-    let mut counts = [0usize; 3];
+    let mut rows = db(query.query(params![head, 2 * MAX_MANIFEST_INPUTS + 1]))?;
+    let mut counts = [0usize; 2];
     while let Some(row) = db(rows.next())? {
         let count = &mut counts[db(row.get::<_, usize>(0))?];
         *count += 1;
@@ -422,30 +417,7 @@ fn dependency_manifest(connection: &Connection, head: &str) -> Result<String> {
     source::add_history_claims(connection, head, manifest)
 }
 
-pub(crate) fn legacy_protected_input_manifest(
-    connection: &Connection,
-    input_request_id: &str,
-    source_agent_ref: Option<&str>,
-) -> Result<String> {
-    let evidence = json(&serde_json::json!({"input_request_id":input_request_id}))?;
-    let root = authority_root(connection, "legacy_protected", input_request_id, &evidence)?;
-    let protected = manifest_from_entries(
-        connection,
-        &BTreeSet::from([ManifestEntry {
-            kind: "authority_root",
-            reference: root,
-        }]),
-    )?;
-    match source_agent_ref {
-        Some(source_agent_ref) => {
-            let source = event_input_manifest(connection, source_agent_ref, None)?;
-            union_manifests(connection, &protected, &source)
-        }
-        None => Ok(protected),
-    }
-}
-
-pub(crate) fn event_input_manifest(
+fn event_input_manifest(
     connection: &Connection,
     source_agent_ref: &str,
     event_manifest: Option<&str>,
@@ -817,7 +789,7 @@ impl SessionStore {
     }
 
     /// Batch immutable attribution for already-committed Turns. This is a
-    /// projection over the v40 HistoryBase/span chain plus the current local
+    /// projection over the HistoryBase/span chain plus the current local
     /// branch; it owns no authority and performs no lazy sealing/write.
     pub fn agent_turn_provenance(
         &self,
@@ -1630,10 +1602,8 @@ impl Ceiling {
     }
 }
 
-// A private fact constrains the selected audience; a source claim also
-// requires the whole receiving Session to be private before delivery.
+// A source claim requires the whole receiving Session to be private before delivery.
 enum Requirement {
-    Private(Ceiling),
     Source(Ceiling),
     Agent(String),
     Metadata(crate::event_placement::EventSelectorPlacement),
@@ -1643,31 +1613,13 @@ enum Requirement {
 }
 
 fn requirements(connection: &Connection, manifest: &str) -> Result<Vec<Requirement>> {
-    decode_requirements(
-        connection,
-        manifest_authority_roots(connection, manifest)?,
-        &|| Ok(()),
-    )
+    decode_requirements(manifest_authority_roots(connection, manifest)?, &|| Ok(()))
 }
 
 fn decode_requirements(
-    connection: &Connection,
     roots: Vec<(String, String, String, String)>,
     checkpoint: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<Requirement>> {
-    // Decode v54 once per manifest. Only a matching root in this closure
-    // can replace a frozen ceiling; it still needs current Agent authority.
-    let mut agents = BTreeSet::new();
-    if roots
-        .iter()
-        .any(|(_, kind, _, _)| kind == "legacy_protected")
-    {
-        for (_, kind, key, _) in &roots {
-            if kind == "agent_source" {
-                agents.insert(key.clone());
-            }
-        }
-    }
     let mut requirements = Vec::with_capacity(roots.len());
     for (digest, kind, key, evidence) in roots {
         checkpoint()?;
@@ -1683,13 +1635,6 @@ fn decode_requirements(
                 session: key,
             },
             "materialized_policy" => Requirement::Materialized(key),
-            "legacy_protected" => {
-                let (source, user) = crate::event_cutover::input_authority(connection, &key)?;
-                if source.is_some_and(|key| agents.contains(&key)) {
-                    continue;
-                }
-                Requirement::Private(Ceiling { user })
-            }
             _ => Requirement::Unknown,
         });
     }
@@ -1725,7 +1670,7 @@ fn validate_input_expansion(
              FROM history_grants g JOIN history_bases b ON b.base_id=g.base_id
              WHERE g.grant_id=?5
          )
-         SELECT i.disclosure_manifest FROM agent_event_inputs i
+         SELECT DISTINCT i.disclosure_manifest FROM agent_event_inputs i
          WHERE i.recipient_session_id=?1 AND i.recipient_branch_id=?2
            AND NOT EXISTS(SELECT 1 FROM agent_event_input_audience a
                WHERE a.delivery_id=i.delivery_id AND a.principal_kind=?3 AND a.principal_handle=?4)
@@ -1733,15 +1678,6 @@ fn validate_input_expansion(
                WHERE n.span_id=(SELECT local_span_id FROM covered_span)
                  AND n.node_id=(SELECT r.prompt_node FROM runs r
                                 WHERE r.event_input_delivery_id=i.delivery_id)))
-         UNION
-         SELECT i.manifest_digest FROM legacy_event_input_compat i
-         WHERE i.session_id=?1 AND i.branch_id=?2
-           AND NOT EXISTS(SELECT 1 FROM legacy_event_input_compat_audience a
-               WHERE a.input_request_id=i.input_request_id AND a.principal_kind=?3 AND a.principal_handle=?4)
-           AND (?5 IS NULL OR NOT EXISTS(SELECT 1 FROM history_span_nodes n
-               WHERE n.span_id=(SELECT local_span_id FROM covered_span)
-                 AND n.node_id=(SELECT r.prompt_node FROM runs r
-                                WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=i.turn_id)))
          LIMIT ?6",
     ))?;
     let rows = db(query.query_map(
@@ -1761,7 +1697,7 @@ fn validate_input_expansion(
     }
     if !manifests.is_empty() {
         let roots = manifest_authority_roots_from(connection, manifests)?;
-        for root in decode_requirements(connection, roots, &|| Ok(()))? {
+        for root in decode_requirements(roots, &|| Ok(()))? {
             root.authorize_principal(connection, actor, kind, handle, None)?;
         }
     }
@@ -1778,9 +1714,7 @@ impl Requirement {
         prior_sessions: Option<&BTreeSet<String>>,
     ) -> Result<()> {
         match self {
-            Self::Private(ceiling) | Self::Source(ceiling) => {
-                ceiling.require(connection, kind, handle)
-            }
+            Self::Source(ceiling) => ceiling.require(connection, kind, handle),
             Self::Agent(key) => {
                 validate_agent_source_expansion(connection, actor, key, kind, handle)
             }
@@ -1892,10 +1826,10 @@ fn authorize_manifest_reader_in(
     {
         return Ok(DisclosureAuthorization::Deny);
     }
-    for root in decode_requirements(connection, roots, checkpoint)? {
+    for root in decode_requirements(roots, checkpoint)? {
         checkpoint()?;
         match root {
-            Requirement::Private(ceiling) | Requirement::Source(ceiling) => {
+            Requirement::Source(ceiling) => {
                 if let Some(decision) =
                     classify_disclosure_check(ceiling.require(connection, "user", &user))?
                 {

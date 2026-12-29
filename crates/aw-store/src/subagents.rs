@@ -197,6 +197,13 @@ pub struct SubagentInfo {
 }
 
 impl SubagentInfo {
+    fn delegation_ids(&self) -> Result<(&str, &str)> {
+        self.delegation_root_id
+            .as_deref()
+            .zip(self.delegation_allocation_id.as_deref())
+            .ok_or(Error::Storage("child relation lacks delegation linkage"))
+    }
+
     fn lifecycle_branch(&self, c: &rusqlite::Connection, expected: Option<&str>) -> Result<String> {
         let branch = crate::agent_owner::delegated_child_branch(
             c,
@@ -532,9 +539,9 @@ fn row(c: &rusqlite::Connection, id: &str) -> Result<SubagentInfo> {
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
                     r.get::<_, String>(12)?,
-                    r.get::<_, Option<String>>(13)?,
-                    r.get::<_, Option<String>>(14)?,
-                    r.get::<_, Option<u8>>(15)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, u8>(15)?,
                     r.get::<_, i64>(16)?,
                     r.get::<_, Option<i64>>(17)?,
                     r.get::<_, Option<i64>>(18)?,
@@ -558,9 +565,9 @@ fn row(c: &rusqlite::Connection, id: &str) -> Result<SubagentInfo> {
         task_sha256: value.10,
         identity: decode(&value.11)?,
         tool_mode: value.12,
-        delegation_root_id: value.13,
-        delegation_allocation_id: value.14,
-        depth: value.15,
+        delegation_root_id: Some(value.13),
+        delegation_allocation_id: Some(value.14),
+        depth: Some(value.15),
         created_at: value.16,
         started_at: value.17,
         settled_at: value.18,
@@ -574,7 +581,7 @@ fn model_only_parent_run(
     root_key: &str,
     identity: Option<&InvocationIdentity>,
 ) -> Result<Option<String>> {
-    let relation: Option<(String, String, u64, String, String, String, Option<String>)> = db(c
+    let relation: Option<(String, String, u64, String, String, String, String)> = db(c
         .query_row(
             "SELECT parent_session_id,parent_branch_id,parent_turn_id,invocation_identity_json,
                     tool_mode,state,delegation_root_id
@@ -612,9 +619,6 @@ fn model_only_parent_run(
     if identity.is_some_and(|identity| identity != &stored_identity) {
         return Ok(None);
     }
-    let Some(root_id) = root_id else {
-        return Ok(None);
-    };
     let root = delegation_root_row(c, &root_id)?;
     if root.state != "active" {
         return Ok(None);
@@ -762,8 +766,8 @@ fn execution_row(c: &rusqlite::Connection, id: &str) -> Result<SubagentExecution
                     r.get::<_, Option<i64>>(14)?,
                     r.get::<_, Option<i64>>(15)?,
                     r.get::<_, Option<String>>(16)?,
-                    r.get::<_, Option<String>>(17)?,
-                    r.get::<_, Option<String>>(18)?,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, String>(18)?,
                 ))
             },
         )
@@ -789,8 +793,8 @@ fn execution_row(c: &rusqlite::Connection, id: &str) -> Result<SubagentExecution
         cleanup_started_at: value.14,
         removed_at: value.15,
         error: value.16,
-        delegation_root_id: value.17,
-        delegation_allocation_id: value.18,
+        delegation_root_id: Some(value.17),
+        delegation_allocation_id: Some(value.18),
     })
 }
 
@@ -1188,10 +1192,9 @@ impl SessionStore {
             db(tx.execute(
                 "INSERT INTO delegation_roots(
                     id,root_session_id,root_branch_id,root_turn_id,created_by_user_id,state,
-                    max_children_created,max_active_children,max_model_attempts,max_depth,
-                    deadline_seconds,deadline_at,created_at,updated_at,recursive_max_depth,
-                    child_routing_revision_id
-                 ) VALUES(?1,?2,?3,?4,?5,'active',?6,?7,?8,1,?9,?10,?11,?11,?12,?13)",
+                    max_children_created,max_active_children,max_model_attempts,recursive_max_depth,
+                    deadline_seconds,deadline_at,created_at,updated_at,child_routing_revision_id
+                 ) VALUES(?1,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?11,?12,?12,?13)",
                 params![
                     root_id,
                     parent_session,
@@ -1201,10 +1204,10 @@ impl SessionStore {
                     limits.max_children_created,
                     limits.max_active_children,
                     limits.max_model_attempts,
+                    limits.max_depth,
                     limits.deadline_seconds,
                     deadline_at,
                     at,
-                    limits.max_depth,
                     child_routing_revision_id,
                 ],
             ))?;
@@ -1227,16 +1230,17 @@ impl SessionStore {
         let at = now();
         db(tx.execute(
             "INSERT INTO delegation_child_allocations(
-                id,root_id,parent_session_id,parent_branch_id,parent_turn_id,depth,state,created_at,
+                id,root_id,parent_session_id,parent_branch_id,parent_turn_id,state,created_at,
                 recursive_depth,parent_allocation_id
-             ) VALUES(?1,?2,?3,?4,?5,1,'reserved',?6,1,NULL)",
+             ) VALUES(?1,?2,?3,?4,?5,'reserved',?6,?7,NULL)",
             params![
                 allocation_id,
                 root_id,
                 parent_session,
                 branch.id,
                 parent_turn_id,
-                at
+                at,
+                depth,
             ],
         ))?;
         let changed = db(tx.execute(
@@ -1352,9 +1356,9 @@ impl SessionStore {
         let at = now();
         db(tx.execute(
             "INSERT INTO delegation_child_allocations(
-                id,root_id,parent_session_id,parent_branch_id,parent_turn_id,depth,state,created_at,
+                id,root_id,parent_session_id,parent_branch_id,parent_turn_id,state,created_at,
                 recursive_depth,parent_allocation_id
-             ) VALUES(?1,?2,?3,?4,?5,1,'reserved',?6,?7,?8)",
+             ) VALUES(?1,?2,?3,?4,?5,'reserved',?6,?7,?8)",
             params![
                 allocation_id,
                 root_id,
@@ -1457,8 +1461,7 @@ impl SessionStore {
         authorize(&c, session_id, actor, false)?;
         let child_root: Option<String> = db(c
             .query_row(
-                "SELECT delegation_root_id FROM subagent_sessions
-                 WHERE child_session_id=?1 AND delegation_root_id IS NOT NULL LIMIT 1",
+                "SELECT delegation_root_id FROM subagent_sessions WHERE child_session_id=?1",
                 [session_id],
                 |r| r.get(0),
             )
@@ -1485,8 +1488,7 @@ impl SessionStore {
              FROM delegation_roots d
              JOIN sessions s ON s.id=d.root_session_id
              LEFT JOIN members m ON m.session_id=s.id
-             WHERE (s.owner_user_id IS NULL AND s.owner=?1)
-                OR (m.principal_user_id IS NULL AND m.principal=?1)
+             WHERE (m.principal_user_id IS NULL AND m.principal=?1)
                 OR (?2 IS NOT NULL AND (s.owner_user_id=?2 OR m.principal_user_id=?2))
              ORDER BY d.created_at DESC,d.id DESC LIMIT 512",
         ))?;
@@ -1562,6 +1564,20 @@ impl SessionStore {
             return Err(Error::Limit("delegation model-attempt limit reached"));
         }
         let at = now();
+        if self.inner.chat_budgets.get().is_some() {
+            self.require_unmetered_model_allowed()?;
+            let parent = delegation_allocation_row(&tx, allocation_id)?;
+            let step = crate::chat_budget::ChatStep {
+                session: &parent.parent_session_id,
+                branch: &parent.parent_branch_id,
+                turn: parent.parent_turn_id,
+                actor,
+                retry: None,
+            };
+            if let Some(block) = self.chat_budget_block(&tx, step, at)? {
+                return Err(block.reason);
+            }
+        }
         db(tx.execute(
             "INSERT INTO delegation_routing_attempts(
                 root_id,allocation_id,routing_operation_id,classifier_identity_json,state,started_at
@@ -2271,8 +2287,7 @@ impl SessionStore {
              FROM subagent_execution_bindings e
              JOIN sessions s ON s.id=e.parent_session_id
              LEFT JOIN members m ON m.session_id=s.id
-             WHERE (s.owner_user_id IS NULL AND s.owner=?1)
-                OR (m.principal_user_id IS NULL AND m.principal=?1)
+             WHERE (m.principal_user_id IS NULL AND m.principal=?1)
                 OR (?2 IS NOT NULL AND (s.owner_user_id=?2 OR m.principal_user_id=?2))
              ORDER BY e.created_at,e.id LIMIT 512",
         ))?;
@@ -2903,8 +2918,8 @@ impl SessionStore {
                 id,parent_session_id,parent_branch_id,parent_head,parent_branch_revision,
                 parent_turn_id,child_session_id,created_by_user_id,mode,state,task_sha256,
                 invocation_identity_json,tool_mode,created_at,
-                delegation_root_id,delegation_allocation_id,depth,recursive_depth
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'admitted',?10,?11,?12,?13,?14,?15,1,?16)",
+                delegation_root_id,delegation_allocation_id,recursive_depth
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'admitted',?10,?11,?12,?13,?14,?15,?16)",
             params![
                 subagent_id,
                 parent_session,
@@ -3173,16 +3188,7 @@ impl SessionStore {
                 "Agent continuation requires a running child relation",
             ));
         }
-        let root_id = relation
-            .delegation_root_id
-            .as_deref()
-            .ok_or(Error::Storage("child relation has no delegation root"))?;
-        let allocation_id = relation
-            .delegation_allocation_id
-            .as_deref()
-            .ok_or(Error::Storage(
-                "child relation has no delegation allocation",
-            ))?;
+        let (root_id, allocation_id) = relation.delegation_ids()?;
         let root = delegation_root_row(c, root_id)?;
         let allocation = delegation_allocation_row(c, allocation_id)?;
         if allocation.root_id != root.id
@@ -3641,8 +3647,7 @@ impl SessionStore {
              FROM subagent_sessions a
              JOIN sessions s ON s.id=a.parent_session_id
              LEFT JOIN members m ON m.session_id=s.id
-             WHERE (s.owner_user_id IS NULL AND s.owner=?1)
-                OR (m.principal_user_id IS NULL AND m.principal=?1)
+             WHERE (m.principal_user_id IS NULL AND m.principal=?1)
                 OR (?2 IS NOT NULL AND (s.owner_user_id=?2 OR m.principal_user_id=?2))
              ORDER BY a.created_at,a.id LIMIT 512",
         ))?;
@@ -3681,43 +3686,39 @@ impl SessionStore {
             return Err(Error::Denied("subagent lifecycle belongs to another owner"));
         }
         let at = now();
-        if let (Some(root_id), Some(allocation_id)) = (
-            info.delegation_root_id.as_deref(),
-            info.delegation_allocation_id.as_deref(),
-        ) {
-            let root = delegation_root_row(&tx, root_id)?;
-            if root.state != "active" || at >= root.deadline_at {
-                db(tx.execute(
-                    "UPDATE delegation_roots SET state='exhausted',updated_at=?1
-                     WHERE id=?2 AND state='active'",
-                    params![at, root_id],
-                ))?;
-                db(tx.commit())?;
-                return Err(Error::Limit("delegation root deadline is exhausted"));
-            }
-            if root.active_children >= root.limits.max_active_children {
-                return Err(Error::Limit("delegation active-child limit reached"));
-            }
-            let allocation_changed = db(tx.execute(
-                "UPDATE delegation_child_allocations
-                 SET state='running',running_at=?1
-                 WHERE id=?2 AND root_id=?3 AND child_session_id=?4 AND state='bound'",
-                params![at, allocation_id, root_id, info.child_session_id],
-            ))?;
-            if allocation_changed != 1 {
-                return Err(Error::Conflict("delegation allocation is not bound"));
-            }
-            let root_changed = db(tx.execute(
-                "UPDATE delegation_roots
-                 SET active_children=active_children+1,updated_at=?1
-                 WHERE id=?2 AND state='active' AND active_children<max_active_children",
+        let (root_id, allocation_id) = info.delegation_ids()?;
+        let root = delegation_root_row(&tx, root_id)?;
+        if root.state != "active" || at >= root.deadline_at {
+            db(tx.execute(
+                "UPDATE delegation_roots SET state='exhausted',updated_at=?1
+                 WHERE id=?2 AND state='active'",
                 params![at, root_id],
             ))?;
-            if root_changed != 1 {
-                return Err(Error::Conflict(
-                    "delegation active-child reservation raced its limit",
-                ));
-            }
+            db(tx.commit())?;
+            return Err(Error::Limit("delegation root deadline is exhausted"));
+        }
+        if root.active_children >= root.limits.max_active_children {
+            return Err(Error::Limit("delegation active-child limit reached"));
+        }
+        let allocation_changed = db(tx.execute(
+            "UPDATE delegation_child_allocations
+             SET state='running',running_at=?1
+             WHERE id=?2 AND root_id=?3 AND child_session_id=?4 AND state='bound'",
+            params![at, allocation_id, root_id, info.child_session_id],
+        ))?;
+        if allocation_changed != 1 {
+            return Err(Error::Conflict("delegation allocation is not bound"));
+        }
+        let root_changed = db(tx.execute(
+            "UPDATE delegation_roots
+             SET active_children=active_children+1,updated_at=?1
+             WHERE id=?2 AND state='active' AND active_children<max_active_children",
+            params![at, root_id],
+        ))?;
+        if root_changed != 1 {
+            return Err(Error::Conflict(
+                "delegation active-child reservation raced its limit",
+            ));
         }
         let changed = db(tx.execute(
             "UPDATE subagent_sessions SET state='running',started_at=?1
@@ -3823,19 +3824,15 @@ impl SessionStore {
         if changed != 1 {
             return Err(Error::Conflict("subagent is not in admitted state"));
         }
-        if let (Some(root_id), Some(allocation_id)) = (
-            info.delegation_root_id.as_deref(),
-            info.delegation_allocation_id.as_deref(),
-        ) {
-            let allocation_changed = db(tx.execute(
-                "UPDATE delegation_child_allocations
-                 SET state='failed',settled_at=?1,error=?2
-                 WHERE id=?3 AND root_id=?4 AND state='bound'",
-                params![at, error, allocation_id, root_id],
-            ))?;
-            if allocation_changed != 1 {
-                return Err(Error::Conflict("delegation allocation is not bound"));
-            }
+        let (root_id, allocation_id) = info.delegation_ids()?;
+        let allocation_changed = db(tx.execute(
+            "UPDATE delegation_child_allocations
+             SET state='failed',settled_at=?1,error=?2
+             WHERE id=?3 AND root_id=?4 AND state='bound'",
+            params![at, error, allocation_id, root_id],
+        ))?;
+        if allocation_changed != 1 {
+            return Err(Error::Conflict("delegation allocation is not bound"));
         }
         let child_branch = info.lifecycle_branch(&tx, None)?;
         let child_key = crate::agent_owner::AgentKey::new(&info.child_session_id, &child_branch);
@@ -3919,30 +3916,26 @@ impl SessionStore {
         if changed != 1 {
             return Err(Error::Conflict("subagent is not running"));
         }
-        if let (Some(root_id), Some(allocation_id)) = (
-            info.delegation_root_id.as_deref(),
-            info.delegation_allocation_id.as_deref(),
-        ) {
-            let allocation_changed = db(tx.execute(
-                "UPDATE delegation_child_allocations
-                 SET state=?1,settled_at=?2,error=?3
-                 WHERE id=?4 AND root_id=?5 AND state='running'",
-                params![state, at, error, allocation_id, root_id],
-            ))?;
-            if allocation_changed != 1 {
-                return Err(Error::Conflict("delegation allocation is not running"));
-            }
-            let root_changed = db(tx.execute(
-                "UPDATE delegation_roots
-                 SET active_children=active_children-1,updated_at=?1
-                 WHERE id=?2 AND active_children>0",
-                params![at, root_id],
-            ))?;
-            if root_changed != 1 {
-                return Err(Error::Conflict(
-                    "delegation active-child counter is inconsistent",
-                ));
-            }
+        let (root_id, allocation_id) = info.delegation_ids()?;
+        let allocation_changed = db(tx.execute(
+            "UPDATE delegation_child_allocations
+             SET state=?1,settled_at=?2,error=?3
+             WHERE id=?4 AND root_id=?5 AND state='running'",
+            params![state, at, error, allocation_id, root_id],
+        ))?;
+        if allocation_changed != 1 {
+            return Err(Error::Conflict("delegation allocation is not running"));
+        }
+        let root_changed = db(tx.execute(
+            "UPDATE delegation_roots
+             SET active_children=active_children-1,updated_at=?1
+             WHERE id=?2 AND active_children>0",
+            params![at, root_id],
+        ))?;
+        if root_changed != 1 {
+            return Err(Error::Conflict(
+                "delegation active-child counter is inconsistent",
+            ));
         }
         audit(
             &tx,

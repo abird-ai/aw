@@ -39,11 +39,12 @@ let
       }
     );
 
-  # Workspace members, tests, fixtures, and migrations.
+  # Workspace members, tests and fixtures. Require the SQLite schema by name.
   cargoFiles = fileset.unions (
     map at [
       ".cargo/config.toml"
       "Cargo.toml"
+      "crates/aw-store/schema.sql"
       "rust-toolchain.toml"
     ]
     ++ lib.optional hasCargoLock cargoLock

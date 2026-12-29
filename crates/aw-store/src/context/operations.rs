@@ -42,7 +42,7 @@ pub(crate) fn insert_artifact(
     }
     let actor_user = ensure_user_for_principal(c, actor)?;
     let count: i64 = db(c.query_row(
-        "SELECT count(*) FROM context_artifacts WHERE owner=?1 OR owner_user_id=?2",
+        "SELECT count(*) FROM context_artifacts WHERE (owner_user_id IS NULL AND owner=?1) OR owner_user_id=?2",
         params![actor.as_str(), actor_user],
         |r| r.get(0),
     ))?;
@@ -132,10 +132,8 @@ impl SessionStore {
         let tx = db(c.transaction())?;
         let actor_user = user_for_principal(&tx, actor)?;
         let owned: bool = db(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM context_operations WHERE id=?1
-             AND ((actor_user_id IS NULL AND actor=?2)
-               OR (?3 IS NOT NULL AND actor_user_id=?3)))",
-            params![operation_id, actor.as_str(), actor_user],
+            "SELECT EXISTS(SELECT 1 FROM context_operations WHERE id=?1 AND actor_user_id=?2)",
+            params![operation_id, actor_user],
             |row| row.get(0),
         ))?;
         if !owned {
@@ -187,8 +185,8 @@ impl SessionStore {
         }
         let actor_user = ensure_user_for_principal(&tx, actor)?;
         let count: i64 = db(tx.query_row(
-            "SELECT count(*) FROM context_operations WHERE actor=?1 OR actor_user_id=?2",
-            params![actor.as_str(), actor_user],
+            "SELECT count(*) FROM context_operations WHERE actor_user_id=?1",
+            [&actor_user],
             |r| r.get(0),
         ))?;
         if count >= MAX_PLANS {
@@ -242,7 +240,14 @@ impl SessionStore {
     ) -> Result<SummaryOperation> {
         let c = self.connection()?;
         let actor_user = user_for_principal(&c, actor)?;
-        let id:Option<String>=db(c.query_row("SELECT id FROM context_operations WHERE ((actor_user_id IS NULL AND actor=?1) OR (?3 IS NOT NULL AND actor_user_id=?3)) AND (id=?2 OR request_id=?2) ORDER BY id=?2 DESC LIMIT 1",params![actor.as_str(),id_or_request,actor_user],|r|r.get(0)).optional())?;
+        let id: Option<String> = db(c
+            .query_row(
+                "SELECT id FROM context_operations WHERE actor_user_id=?1 AND (id=?2 OR request_id=?2)
+                 ORDER BY id=?2 DESC LIMIT 1",
+                params![actor_user, id_or_request],
+                |r| r.get(0),
+            )
+            .optional())?;
         let op = operation_in(
             &c,
             &id.ok_or(Error::Denied("summary operation unavailable"))?,
@@ -259,8 +264,8 @@ fn operation_for_request(
     let actor_user = user_for_principal(c, actor)?;
     let row: Option<(String, String)> = db(c
         .query_row(
-            "SELECT fingerprint,id FROM context_operations WHERE ((actor_user_id IS NULL AND actor=?1) OR (?3 IS NOT NULL AND actor_user_id=?3)) AND request_id=?2 ORDER BY created_at LIMIT 1",
-            params![actor.as_str(), request, actor_user],
+            "SELECT fingerprint,id FROM context_operations WHERE actor_user_id=?1 AND request_id=?2 ORDER BY created_at LIMIT 1",
+            params![actor_user, request],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional())?;
@@ -502,10 +507,11 @@ impl ContextJournal {
                 "summary request already recorded; query status, never automatically regenerate",
             ));
         }
+        self.store.require_unmetered_model_allowed()?;
         let actor_user = ensure_user_for_principal(&tx, &self.actor)?;
         let count: i64 = db(tx.query_row(
-            "SELECT count(*) FROM context_operations WHERE actor=?1 OR actor_user_id=?2",
-            params![self.actor.as_str(), actor_user],
+            "SELECT count(*) FROM context_operations WHERE actor_user_id=?1",
+            [&actor_user],
             |r| r.get(0),
         ))?;
         if count >= MAX_PLANS {

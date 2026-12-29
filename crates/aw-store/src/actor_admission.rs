@@ -642,6 +642,65 @@ pub(crate) fn inspect_recovered_in(
     }
 }
 
+/// The Queue owner has fenced the claimant and excluded Run admission.
+/// Check the entire proposal/ACK chain, not just its last visible state.
+pub(super) fn inspect_unstarted_queue_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    queue: &crate::ActorQueueFact,
+    note: &str,
+) -> Result<()> {
+    use InputAdmissionState::{Accepted, Prepared};
+
+    let session = &queue.request.session_id;
+    let request = crate::queued_input_request_id(session, &queue.request.request_id);
+    let conflict = || Error::Conflict("cannot prove unstarted original Queue admission");
+    let claim = queue.claim.as_ref().ok_or_else(conflict)?;
+    let mut original: Option<ActorInputFact> = None;
+    let mut other = BTreeMap::new();
+    let mut count = AUDIT.scan_indexed(c, session, |_, fact: ActorInputFact| {
+        let input = &fact.admission;
+        if input.request_id != request {
+            if input.turn_id == claim.turn_id {
+                return Err(conflict());
+            }
+            retain_unsettled(&mut other, fact, None);
+            return Ok(());
+        }
+        if input.participant.is_some()
+            || fact.sponsorship.is_some()
+            || fact.web.is_some()
+            || fact.note.is_some()
+            || !queue.matches_input(input)
+        {
+            return Err(conflict());
+        }
+        match (&original, fact.state) {
+            (None, Prepared) => {
+                input.validate()?;
+                writer_guard(c, actor, input, true)?;
+            }
+            (Some(first), Accepted) if first.state == Prepared && first.admission == *input => {}
+            _ => return Err(conflict()),
+        }
+        original = Some(fact);
+        Ok(())
+    })?;
+    if !other.is_empty() {
+        return Err(UNSETTLED_INPUT);
+    }
+    match (queue.state, original.as_ref().map(|fact| fact.state)) {
+        (crate::QueueState::Claimed, None | Some(Prepared))
+        | (crate::QueueState::Accepted, Some(Accepted)) => {}
+        _ => return Err(conflict()),
+    }
+    if let Some(fact) = original {
+        AUDIT.count_row(&mut count)?;
+        inspect_fact_in(c, actor, fact, note)?;
+    }
+    Ok(())
+}
+
 fn inspect_fact_in(
     c: &rusqlite::Connection,
     actor: &PrincipalId,

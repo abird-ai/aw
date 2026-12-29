@@ -616,7 +616,7 @@ impl Router {
             owner,
             wake,
             wake_authority,
-            registration: registration.clone(),
+            registration,
             list_host,
             #[cfg(target_os = "linux")]
             file_watches: Default::default(),
@@ -636,15 +636,6 @@ impl Router {
         let replaced = owners.insert(canonical.into(), live.clone());
         drop(owners);
         drop(replaced);
-        if let Err(error) =
-            self.project_translated_inputs(canonical, &live, mode != OwnerInstall::DriverIfAbsent)
-        {
-            // Never remove a racing replacement, even with the very same Service.
-            self.clear_registration(canonical, |live| {
-                live.is_some_and(|l| Arc::ptr_eq(&l.registration, &registration))
-            })?;
-            return Err(error);
-        }
         if live.wake.is_some() {
             // An explicit native driver attachment owns startup scheduling.
             let _ = self.reconcile_model_event_subscriptions(
@@ -713,11 +704,6 @@ impl Router {
         } else {
             None
         };
-        if wake.is_some() {
-            // Reconcile only the original owner. Nothing has been published
-            // and startup never signals pending work.
-            self.project_translated_inputs(canonical, &original, false)?;
-        }
         let mut owners = self.owners.lock().map_err(|_| REGISTRY_POISONED)?;
         let live = owners
             .get_mut(canonical)

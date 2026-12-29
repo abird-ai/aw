@@ -475,31 +475,18 @@ pub(crate) fn constraint_from_route_in(
     c: &Connection,
     operation: &str,
 ) -> Result<HarnessConstraint> {
-    let row: Option<(Option<String>, Option<String>, Option<String>, Option<u64>)> = db(c
+    let (revision, digest, binding_revision) = db(c
         .query_row(
-            "SELECT h.operation_id,h.revision,c.digest,h.binding_revision
+            "SELECT h.revision,c.digest,h.binding_revision
              FROM routing_operations o
              LEFT JOIN routing_harness_constraints h ON h.operation_id=o.id
              LEFT JOIN harness_candidates c ON c.revision=h.revision WHERE o.id=?1",
             [operation],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional())?;
-    match row {
-        Some((None, None, None, None)) => Ok(HarnessConstraint::Legacy),
-        Some((Some(_), None, None, Some(0))) => Ok(HarnessConstraint::Unbound),
-        Some((Some(_), Some(revision), Some(digest), Some(binding_revision))) => {
-            let pin = aw_agent_core::HarnessExecutionPin {
-                revision,
-                digest,
-                binding_revision,
-            };
-            pin.validate()?;
-            Ok(HarnessConstraint::Exact(pin))
-        }
-        None => Err(Error::Denied("routing operation unavailable")),
-        _ => Err(Error::Storage("invalid routing harness constraint")),
-    }
+        .optional())?
+    .ok_or(Error::Denied("routing operation unavailable"))?;
+    HarnessConstraint::from_stored(revision, digest, binding_revision)
 }
 
 fn matches_routing_digests(
@@ -763,22 +750,11 @@ fn routing_admit_in(
         params![id,strategy.strategy_id,strategy.revision_id,user,session,branch.id,branch.head,branch.revision,role,lineage,mode_str(strategy.definition.mode),source.as_str(),input_sha256,candidate_ids_sha256,state,target_id,at],
     ))?;
     crate::harness_binding::authorize_constraint_in(c, actor, session, &branch.id, constraint)?;
-    match constraint {
-        HarnessConstraint::Legacy => {}
-        HarnessConstraint::Unbound => {
-            db(c.execute(
-                "INSERT INTO routing_harness_constraints(operation_id,revision,binding_revision) VALUES(?1,NULL,0)",
-                [&id],
-            ))?;
-        }
-        HarnessConstraint::Exact(pin) => {
-            pin.validate()?;
-            db(c.execute(
-                "INSERT INTO routing_harness_constraints(operation_id,revision,binding_revision) VALUES(?1,?2,?3)",
-                params![id, pin.revision, pin.binding_revision],
-            ))?;
-        }
-    }
+    let (revision, binding_revision) = constraint.stored_parts()?;
+    db(c.execute(
+        "INSERT INTO routing_harness_constraints(operation_id,revision,binding_revision) VALUES(?1,?2,?3)",
+        params![id, revision, binding_revision],
+    ))?;
     operation_row(c, &id)
 }
 
@@ -1845,6 +1821,7 @@ impl RoutingJournal for RoutingJournalHandle {
             let mut c = self.store.connection()?;
             let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
             let op = self.authorize_in(&tx, input, identity, &["admitted"], harness)?;
+            self.store.require_unmetered_model_allowed()?;
             let attempt = id("routeatt")?;
             let scope = format!("routing:{}", op.id);
             coordination::acquire_execution_lease_in(
@@ -2612,26 +2589,46 @@ mod tests {
         assert_eq!(resolve().strategy, latest);
     }
 
-    #[test]
-    fn pre_dispatch_cancel_settles_only_unstarted_classifier_operation() {
-        let store = SessionStore::in_memory().unwrap();
-        let actor = PrincipalId::new("unix:1000").unwrap();
-        let (session, branch) = store.create(&actor, "route cancel", binding()).unwrap();
+    #[tokio::test]
+    async fn pre_dispatch_cancel_settles_only_unstarted_classifier_operation() {
+        use crate::harness_binding::tests::{create, PrivateTemp};
+        use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
+
+        let temp = PrivateTemp::new();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let actor = PrincipalId::new("internal:fixture:route-cancel").unwrap();
+        let (session, branch, _) = create(&store, &actor, &temp.0);
+        let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
         let strategy = store
             .routing_strategy_define(&actor, strategy(RoutingMode::RouteEachPrompt))
             .unwrap();
-        let op = store
-            .routing_admit_classifier(
-                &actor,
-                &strategy.revision_id,
-                &session.id,
-                &branch.id,
-                "main",
-                "main",
-                &sha('a'),
-                &sha('b'),
+        let request = input(&strategy, "route cancel");
+        let op = handle.routing_admit_classifier(&request).unwrap();
+        let journal = store
+            .routing_classifier_journal(actor.clone(), &op.id)
+            .unwrap();
+        let judge = identity(&actor, "router", "judge-model");
+        journal.authorize(&request, &judge).await.unwrap();
+        store
+            .install_bounded_chat_budgets(
+                &[ChatBudget {
+                    scope: ChatScope::Store,
+                    id: None,
+                    workspace: None,
+                    limit: ChatLimit::Tokens(100),
+                    default: false,
+                    period: Period::Total,
+                }],
+                ChatSpend {
+                    tokens: Some(10),
+                    usd_micros: None,
+                },
             )
             .unwrap();
+        assert!(matches!(
+            journal.begin(&request, &judge).await,
+            Err(Error::Denied(_))
+        ));
         assert!(store
             .routing_settle_unstarted(&actor, &op.id, true, "cancelled before dispatch")
             .unwrap());
@@ -2911,10 +2908,10 @@ mod tests {
         let classifier = store
             .routing_strategy_define(&actor, strategy(RoutingMode::RouteEachPrompt))
             .unwrap();
-        let (legacy_session, legacy_branch, _) = create(&store, &actor, &temp.0);
+        let (fixed_session, fixed_branch, _) = create(&store, &actor, &temp.0);
         let historical = {
             let (_, handle) = store
-                .activate(&actor, &legacy_session.id, &legacy_branch.id)
+                .activate(&actor, &fixed_session.id, &fixed_branch.id)
                 .unwrap();
             handle
                 .routing_admit_resolved(
@@ -2924,35 +2921,17 @@ mod tests {
                 )
                 .unwrap()
         };
-        {
-            let c = store.connection().unwrap();
-            // Reconstruct schema65 with existing native run and routing receipt,
-            // removing later indexes and projection storage before migration.
-            crate::remove_post_v66_fixture_objects(&c);
-            c.execute_batch(
-                "DROP TABLE routing_harness_constraints;
-                 UPDATE store_meta SET value='65' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=65,activation_epoch=65,migration_phase='ready' WHERE singleton=1;
-                 UPDATE migration_lease SET holder_client_id=NULL,current_epoch=65,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
-                 PRAGMA user_version=65;"
-            ).unwrap();
-        }
         drop(store);
         let store = SessionStore::open(&temp.0).unwrap();
         {
             let c = store.connection().unwrap();
-            assert_eq!(
-                c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                crate::LATEST_SCHEMA_VERSION
-            );
             assert_eq!(
                 constraint_from_run_in(&c, &first_run).unwrap(),
                 HarnessConstraint::Exact(pin.clone())
             );
             assert_eq!(
                 constraint_from_route_in(&c, &historical.id).unwrap(),
-                HarnessConstraint::Legacy
+                HarnessConstraint::Unbound
             );
         }
         let mut future_definition = native_definition.clone();
@@ -3543,7 +3522,7 @@ mod tests {
         let c = reopened.connection().unwrap();
         assert_eq!(
             constraint_from_route_in(&c, &historical.id).unwrap(),
-            HarnessConstraint::Legacy
+            HarnessConstraint::Unbound
         );
         assert_eq!(
             constraint_from_route_in(&c, &unbound_route.id).unwrap(),

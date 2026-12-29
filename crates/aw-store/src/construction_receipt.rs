@@ -26,10 +26,9 @@ const MAX_RECEIPT_BYTES: usize =
     HARD_MAX_SOURCES_PER_SANDBOX * (MAX_SOURCE_ANCHOR_FIELDS_BYTES + 8192) + 16384;
 const ACTION: &str = "construction.preparation";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ConstructionOperation {
-    #[default]
     AgentCreate,
     CheckpointCreate,
     CheckpointRestore,
@@ -50,9 +49,7 @@ impl ConstructionOperation {
 
     pub(crate) fn scope(self, creator: &str, origin: AgentKey<'_>) -> String {
         match self {
-            // Preserve the existing task receipt's authenticated origin scope.
             Self::AgentCreate => format!("{}/{}", origin.session, origin.branch),
-            // Host checkpoint-create shares the published checkpoint's caller scope.
             _ => creator.to_owned(),
         }
     }
@@ -116,9 +113,6 @@ pub(crate) struct InitialTask {
     pub(crate) queue_request_id: String,
     pub(crate) payload_ref: String,
     pub(crate) payload_sha256: String,
-    // Old task-only receipts did not record the trusted site. Keep their
-    // exact encoding; new preparations pin it for restart publication.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) execution_site: Option<String>,
 }
 
@@ -148,6 +142,12 @@ impl InitialTask {
         })
     }
 
+    fn pinned_site(&self) -> Result<&str> {
+        self.execution_site
+            .as_deref()
+            .ok_or(Error::Storage("initial task has no pinned execution site"))
+    }
+
     pub(crate) fn custody(&self) -> PreparedQueueCustody {
         PreparedQueueCustody {
             payload_ref: self.payload_ref.clone(),
@@ -162,10 +162,7 @@ impl InitialTask {
         session: &str,
         branch: &str,
     ) -> Result<()> {
-        let site = self
-            .execution_site
-            .as_ref()
-            .ok_or(Error::Storage("initial task has no pinned execution site"))?;
+        let site = self.pinned_site()?;
         let writer = workspace_writer::require_workspace_writer_for_session(connection, session)?;
         actor_queue::publish_prepared_queue_in(
             connection,
@@ -174,7 +171,7 @@ impl InitialTask {
                 request_id: self.queue_request_id.clone(),
                 session_id: session.to_owned(),
                 branch_id: branch.to_owned(),
-                recipient_site: site.clone(),
+                recipient_site: site.to_owned(),
                 sender: "host:create".into(),
                 message_id: 1,
                 writer_epoch: writer.writer_epoch,
@@ -466,16 +463,13 @@ impl ConstructionPreparation {
             if !digest(&task.payload_sha256) || task.payload_ref.contains("://") {
                 return Err(Error::Storage("invalid initial task custody identity"));
             }
-            if let Some(site) = &task.execution_site {
-                crate::agent_host::validate_execution_site(site)?;
-            }
+            crate::agent_host::validate_execution_site(task.pinned_site()?)?;
             if self.operation == ConstructionOperation::CheckpointRestore
-                && (task.execution_site.is_none()
-                    || (self.sources.is_none()
-                        && !self
-                            .restore_boundary
-                            .as_ref()
-                            .is_some_and(|boundary| boundary.has_baseline_selection()))
+                && ((self.sources.is_none()
+                    && !self
+                        .restore_boundary
+                        .as_ref()
+                        .is_some_and(|boundary| boundary.has_baseline_selection()))
                     || task.payload_ref.len() != 68
                     || !task.payload_ref.starts_with("sec_")
                     || !task.payload_ref[4..].bytes().all(|b| b.is_ascii_hexdigit()))
@@ -640,104 +634,31 @@ impl ConstructionPreparation {
     }
 }
 
-// Decode the exact historical task-only schema, without rewriting audit facts.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyTaskPreparation {
-    request_id: String,
-    fingerprint: String,
-    state: PreparationState,
-    parent_branch_id: String,
-    candidate_session_id: String,
-    candidate_root_id: String,
-    candidate_branch_id: String,
-    queue_request_id: String,
-    payload_ref: String,
-    payload_sha256: String,
-    result_ref: Option<String>,
-    note: Option<String>,
-}
-
-fn decode_receipt(connection: &Connection, row: &Row<'_>) -> Result<ConstructionPreparation> {
-    let session: Option<String> = db(row.get(0))?;
-    let project: Option<String> = db(row.get(5))?;
-    let action: String = db(row.get(1))?;
-    let data = db(row.get_ref(3))?;
-    let data = data
+fn decode_receipt(row: &Row<'_>) -> Result<ConstructionPreparation> {
+    let data = db(row.get_ref(2))?
         .as_str()
         .map_err(|_| Error::Storage("invalid construction receipt encoding"))?;
     if data.len() > MAX_RECEIPT_BYTES {
         return Err(Error::Limit("construction receipt exceeds encoded bound"));
     }
-    let receipt = if action == ACTION {
-        crate::decode::<ConstructionPreparation>(data)?
-    } else if action == "agent.create.preparation" {
-        let session = session
-            .as_ref()
-            .ok_or(Error::Storage("legacy receipt has no Session origin"))?;
-        let legacy: LegacyTaskPreparation = crate::decode(data)?;
-        // The original security audit fact captured the stable user. Do not
-        // reinterpret an old raw principal through a possibly changed mapping.
-        let created_at: i64 = db(row.get(4))?;
-        let mut creators = db(connection.prepare_cached(
-            "SELECT DISTINCT actor_user_id FROM security_audit_events
-             WHERE action='agent.create.preparation' AND resource_type='session'
-               AND resource_id=?1 AND created_at=?2 AND metadata_json=?3
-             LIMIT 2",
-        ))?;
-        let mut matches = db(creators.query(params![session, created_at, data]))?;
-        let creator: String = db(matches.next())?
-            .ok_or(Error::Denied("legacy construction caller unavailable"))
-            .and_then(|row| db(row.get::<_, Option<String>>(0)))?
-            .ok_or(Error::Denied("legacy construction caller unavailable"))?;
-        if db(matches.next())?.is_some() {
-            return Err(Error::Denied("ambiguous legacy construction caller"));
-        }
-        let scope = ConstructionOperation::AgentCreate
-            .scope(&creator, AgentKey::new(session, &legacy.parent_branch_id));
-        ConstructionPreparation {
-            operation: ConstructionOperation::AgentCreate,
-            scope,
-            creator,
-            parent_session_id: session.clone(),
-            parent_branch_id: legacy.parent_branch_id,
-            request_id: legacy.request_id,
-            fingerprint: legacy.fingerprint,
-            state: legacy.state,
-            candidate: ConstructionCandidate::Agent {
-                session: legacy.candidate_session_id,
-                root: legacy.candidate_root_id,
-                branch: legacy.candidate_branch_id,
-                sandbox: None,
-            },
-            task: Some(InitialTask {
-                queue_request_id: legacy.queue_request_id,
-                payload_ref: legacy.payload_ref,
-                payload_sha256: legacy.payload_sha256,
-                execution_site: None,
-            }),
-            sources: None,
-            capture_boundary: None,
-            restore_boundary: None,
-            sandbox_boundary: None,
-            result_ref: legacy.result_ref,
-            note: legacy.note,
-        }
-    } else {
-        return Err(Error::Storage("invalid construction receipt action"));
-    };
+    let receipt: ConstructionPreparation = crate::decode(data)?;
     receipt.validate()?;
-    let matches_origin = match receipt.project_origin() {
-        Some(origin) => session.is_none() && project.as_deref() == Some(origin),
-        None => project.is_none() && session.as_deref() == Some(receipt.parent_session_id.as_str()),
+    let origin = |column| {
+        db(row.get_ref(column))?
+            .as_str_or_null()
+            .map_err(|_| Error::Storage("invalid construction receipt origin"))
     };
-    if !matches_origin {
+    let expected = match receipt.project_origin() {
+        Some(project) => (None, Some(project)),
+        None => (Some(receipt.parent_session_id.as_str()), None),
+    };
+    if (origin(0)?, origin(1)?) != expected {
         return Err(Error::Storage("construction receipt origin changed"));
     }
     Ok(receipt)
 }
 
-/// The expression index in v57 covers both historical and current encodings.
+/// Latest fact for the exact construction_receipt_replay key.
 pub(crate) fn lookup_in(
     connection: &Connection,
     operation: ConstructionOperation,
@@ -745,10 +666,10 @@ pub(crate) fn lookup_in(
     request_id: &str,
 ) -> Result<Option<ConstructionPreparation>> {
     let mut query = db(connection.prepare_cached(
-        "SELECT session_id,action,actor,data_json,created_at,project_ref FROM audit
-         WHERE action IN ('agent.create.preparation','construction.preparation')
-           AND COALESCE(json_extract(data_json,'$.scope'),session_id||'/'||json_extract(data_json,'$.parent_branch_id'))=?1
-           AND COALESCE(json_extract(data_json,'$.operation'),'agent_create')=?2
+        "SELECT session_id,project_ref,data_json FROM audit
+         WHERE action='construction.preparation'
+           AND json_extract(data_json,'$.scope')=?1
+           AND json_extract(data_json,'$.operation')=?2
            AND json_extract(data_json,'$.request_id')=?3
          ORDER BY seq DESC LIMIT 1",
     ))?;
@@ -756,7 +677,7 @@ pub(crate) fn lookup_in(
     let Some(row) = db(rows.next())? else {
         return Ok(None);
     };
-    let receipt = decode_receipt(connection, row)?;
+    let receipt = decode_receipt(row)?;
     if receipt.operation != operation || receipt.scope != scope || receipt.request_id != request_id
     {
         return Err(Error::Storage("construction receipt replay key changed"));
@@ -1035,21 +956,19 @@ pub(crate) fn require_task_baseline_claim_in(
         return Err(Error::Conflict("not a task-only baseline receipt"));
     }
     let mut query = db(connection.prepare_cached(
-        "SELECT session_id,action,actor,data_json,created_at,project_ref FROM audit
-         WHERE action IN ('agent.create.preparation','construction.preparation')
-           AND COALESCE(json_extract(data_json,'$.scope'),session_id||'/'||json_extract(data_json,'$.parent_branch_id'))=?1
-           AND COALESCE(json_extract(data_json,'$.operation'),'agent_create')='checkpoint_restore'
+        "SELECT session_id,project_ref,data_json FROM audit
+         WHERE action='construction.preparation'
+           AND json_extract(data_json,'$.scope')=?1
+           AND json_extract(data_json,'$.operation')='checkpoint_restore'
            AND json_extract(data_json,'$.request_id')=?2
            AND json_extract(data_json,'$.state')='prepared'
          LIMIT 2",
     ))?;
     let mut rows = db(query.query(params![receipt.scope, receipt.request_id]))?;
-    let claim = decode_receipt(
-        connection,
-        db(rows.next())?.ok_or(Error::Storage(
-            "original task-only baseline claim unavailable",
-        ))?,
-    )?;
+    let row = db(rows.next())?.ok_or(Error::Storage(
+        "original task-only baseline claim unavailable",
+    ))?;
+    let claim = decode_receipt(row)?;
     if db(rows.next())?.is_some() || current_claim_in(connection, &claim)? != *receipt {
         return Err(Error::Storage("original task-only baseline claim changed"));
     }
@@ -1063,7 +982,7 @@ pub(crate) fn require_no_unresolved_restore_in(
     checkpoint: &str,
 ) -> Result<()> {
     let mut query = db(connection.prepare_cached(
-        "SELECT session_id,action,actor,data_json,created_at,project_ref FROM audit
+        "SELECT session_id,project_ref,data_json FROM audit
          WHERE action='construction.preparation'
            AND json_extract(data_json,'$.operation')='checkpoint_restore'
            AND json_extract(data_json,'$.state')='prepared'
@@ -1071,7 +990,7 @@ pub(crate) fn require_no_unresolved_restore_in(
     ))?;
     let mut rows = db(query.query([checkpoint]))?;
     while let Some(row) = db(rows.next())? {
-        let claim = decode_receipt(connection, row)?;
+        let claim = decode_receipt(row)?;
         if current_claim_in(connection, &claim)?.state.unresolved() {
             return Err(Error::Conflict(if claim.sources.is_some() {
                 "checkpoint has an unresolved restore"
@@ -1510,7 +1429,7 @@ pub(crate) fn find_source_claim_in(
     prepare_id: &str,
 ) -> Result<Option<ConstructionPreparation>> {
     let mut query = db(connection.prepare_cached(
-        "SELECT session_id,action,actor,data_json,created_at,project_ref FROM audit
+        "SELECT session_id,project_ref,data_json FROM audit
          WHERE action='construction.preparation'
            AND json_extract(data_json,'$.state')='prepared'
            AND json_type(data_json,'$.sources')='object'
@@ -1520,7 +1439,7 @@ pub(crate) fn find_source_claim_in(
     let Some(row) = db(rows.next())? else {
         return Ok(None);
     };
-    let claim = decode_receipt(connection, row)?;
+    let claim = decode_receipt(row)?;
     if db(rows.next())?.is_some() {
         return Err(Error::Storage("ambiguous materialization claim"));
     }
@@ -1537,7 +1456,7 @@ pub(crate) fn original_materializations_in(
     sandbox: &str,
 ) -> Result<Option<PreparedSourceSet>> {
     let mut query = db(connection.prepare_cached(
-        "SELECT session_id,action,actor,data_json,created_at,project_ref FROM audit
+        "SELECT session_id,project_ref,data_json FROM audit
          WHERE action='construction.preparation'
            AND json_extract(data_json,'$.state')='prepared'
            AND json_type(data_json,'$.sources')='object'
@@ -1555,7 +1474,7 @@ pub(crate) fn original_materializations_in(
     let Some(row) = db(rows.next())? else {
         return Ok(None);
     };
-    let claim = decode_receipt(connection, row)?;
+    let claim = decode_receipt(row)?;
     if db(rows.next())?.is_some() {
         return Err(Error::Storage(
             "ambiguous original Sandbox restore preparation",
@@ -1649,14 +1568,14 @@ pub(crate) fn visit_unresolved_source_inputs(
     // current receipt is malformed. The unique preparation index bounds
     // this scan to source-bearing claims, not the Session audit history.
     let mut query = db(connection.prepare(
-        "SELECT session_id,action,actor,data_json,created_at,project_ref FROM audit
+        "SELECT session_id,project_ref,data_json FROM audit
          WHERE action='construction.preparation'
            AND json_extract(data_json,'$.state')='prepared'
            AND json_type(data_json,'$.sources')='object'",
     ))?;
     let mut rows = db(query.query([]))?;
     while let Some(row) = db(rows.next())? {
-        let claim = decode_receipt(connection, row)?;
+        let claim = decode_receipt(row)?;
         let receipt = current_claim_in(connection, &claim)?;
         if !receipt.state.unresolved() {
             continue;
@@ -1738,82 +1657,6 @@ mod tests {
     fn prepared_construction_retains_exact_named_source_dependencies() {
         let temp = PrivateTemp(std::env::temp_dir().join(id("aw-construction-test").unwrap()));
         let actor = PrincipalId::new("internal:fixture:construction-owner").unwrap();
-        let store = SessionStore::open(&temp.0).unwrap();
-        let (session, branch) = store
-            .create(
-                &actor,
-                "origin",
-                SessionBinding {
-                    working_directory: PathBuf::from("/tmp"),
-                    tool_root: PathBuf::from("/tmp"),
-                    system_prompt: "system".into(),
-                    profile_hint: "fixture".into(),
-                    model_hint: "model".into(),
-                    destination_fingerprint: "0".repeat(64),
-                },
-            )
-            .unwrap();
-        let origin = AgentKey::new(&session.id, &branch.id);
-        let (creator, reference) = {
-            let connection = store.connection().unwrap();
-            let creator = user_for_principal(&connection, &actor).unwrap().unwrap();
-            let reference = agent_owner::canonical_ref(&connection, origin).unwrap();
-            // Historical v56 task receipt, with its original stable-user
-            // security audit fact. Migration must not rewrite either.
-            let legacy = serde_json::json!({
-                "request_id":"host:legacy",
-                "fingerprint":"1".repeat(64),
-                "state":"applied",
-                "parent_branch_id":branch.id,
-                "candidate_session_id":session.id,
-                "candidate_root_id":id("n").unwrap(),
-                "candidate_branch_id":branch.id,
-                "queue_request_id":"hq_legacy",
-                "payload_ref":"sec_legacy",
-                "payload_sha256":"2".repeat(64),
-                "result_ref":reference,
-                "note":null,
-            });
-            crate::audit(
-                &connection,
-                &session.id,
-                &actor,
-                "agent.create.preparation",
-                legacy,
-            )
-            .unwrap();
-            (creator, reference)
-        };
-        let original_legacy_fact: (u64, String, String, i64) = {
-            let connection = store.connection().unwrap();
-            db(connection.query_row(
-                "SELECT seq,actor,data_json,created_at FROM audit
-                 WHERE action='agent.create.preparation' AND session_id=?1",
-                [&session.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ))
-            .unwrap()
-        };
-        drop(store);
-        {
-            let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            crate::remove_post_v62_fixture_objects(&connection);
-            connection
-                .execute_batch(
-                    "DROP TABLE node_context_disclosure;
-                 DROP TABLE context_plan_disclosure;
-                 DROP TABLE agent_vault_grants_current;
-                 DROP TABLE agent_sandbox_grants_current;
-                 DROP INDEX construction_legacy_actor;
-                 DROP INDEX construction_source_prepare_id;
-                 DROP INDEX construction_receipt_replay;
-                 UPDATE store_meta SET value='56' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=56,activation_epoch=56 WHERE singleton=1;
-                 UPDATE migration_lease SET current_epoch=56 WHERE singleton=1;
-                 PRAGMA user_version=56;",
-                )
-                .unwrap();
-        }
         let git = DriverKey::builtin("fixture-git").unwrap();
         let data = DriverKey::extension("fixture", "data").unwrap();
         let registry = SourceDriverRegistry::new();
@@ -1833,37 +1676,27 @@ mod tests {
             .unwrap();
         let limit = SourceSetLimit::new(2).unwrap();
         let store = SessionStore::open_with_sources(&temp.0, registry, limit).unwrap();
-        {
-            let connection = store.connection().unwrap();
-            assert_eq!(
-                connection
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                crate::LATEST_SCHEMA_VERSION
-            );
-            let migrated_legacy_fact: (u64, String, String, i64) = db(connection.query_row(
-                "SELECT seq,actor,data_json,created_at FROM audit
-                 WHERE action='agent.create.preparation' AND session_id=?1 AND project_ref IS NULL",
-                [&session.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ))
-            .unwrap();
-            assert_eq!(original_legacy_fact, migrated_legacy_fact);
-            let scope = ConstructionOperation::AgentCreate.scope(&creator, origin);
-            let legacy = lookup_in(
-                &connection,
-                ConstructionOperation::AgentCreate,
-                &scope,
-                "host:legacy",
+        let (session, branch) = store
+            .create(
+                &actor,
+                "origin",
+                SessionBinding {
+                    working_directory: PathBuf::from("/tmp"),
+                    tool_root: PathBuf::from("/tmp"),
+                    system_prompt: "system".into(),
+                    profile_hint: "fixture".into(),
+                    model_hint: "model".into(),
+                    destination_fingerprint: "0".repeat(64),
+                },
             )
-            .unwrap()
             .unwrap();
-            legacy.require_actor(&connection, &actor).unwrap();
-            assert_eq!(legacy.state, PreparationState::Applied);
-            assert_eq!(legacy.result_ref.as_deref(), Some(reference.as_str()));
-            assert_eq!(legacy.initial_task().unwrap().payload_ref, "sec_legacy");
-            assert!(legacy.sources.is_none());
-        }
+        let origin = AgentKey::new(&session.id, &branch.id);
+        let (creator, reference) = {
+            let connection = store.connection().unwrap();
+            let creator = user_for_principal(&connection, &actor).unwrap().unwrap();
+            let reference = agent_owner::canonical_ref(&connection, origin).unwrap();
+            (creator, reference)
+        };
 
         let make = |operation, request_id: &str, candidate, sources| ConstructionPreparation {
             operation,

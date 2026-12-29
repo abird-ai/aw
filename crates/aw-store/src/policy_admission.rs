@@ -507,48 +507,6 @@ fn store_current(c: &rusqlite::Connection, fact: &PolicyAdmissionFact) -> Result
     Ok(())
 }
 
-pub(crate) fn backfill_current(c: &rusqlite::Connection) -> Result<()> {
-    let mut query = db(c.prepare(
-        "SELECT data_json FROM audit
-         WHERE action=?1
-         ORDER BY seq",
-    ))?;
-    let rows = db(query.query_map([ACTION], |row| row.get::<_, String>(0)))?;
-    for row in rows {
-        let encoded = db(row)?;
-        let mut value: serde_json::Value = serde_json::from_str(&encoded)
-            .map_err(|_| Error::Storage("cannot decode legacy policy admission fact"))?;
-        let request = value
-            .get_mut("request")
-            .and_then(serde_json::Value::as_object_mut)
-            .ok_or(Error::Storage(
-                "legacy policy admission request is malformed",
-            ))?;
-        if !request.contains_key("subject") {
-            let session_id = request
-                .get("session_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or(Error::Storage(
-                    "legacy policy admission Session identity is malformed",
-                ))?;
-            let actor = crate::session_record_in(c, session_id)?.owner;
-            request.insert(
-                "subject".into(),
-                serde_json::json!({
-                    "actor": actor,
-                    "membership_epoch": 1,
-                    "audience_epoch": 1,
-                    "owner": true,
-                }),
-            );
-        }
-        let fact: PolicyAdmissionFact = serde_json::from_value(value)
-            .map_err(|_| Error::Storage("cannot migrate legacy policy admission fact"))?;
-        store_current(c, &fact)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn fact_in(
     connection: &rusqlite::Connection,
     session: &str,

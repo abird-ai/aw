@@ -571,6 +571,7 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (created, default) = create_in(&tx, owner, &source.title, &binding)?;
+        let owner_user = session_owner_user(&tx, &created.id)?;
         let private_release = !artifacts.is_empty() || release.is_some();
         let mut artifact_map = BTreeMap::new();
         for (_, mut a) in artifacts {
@@ -580,7 +581,11 @@ impl SessionStore {
             a.imported_unverified = true;
             // Provenance is retained in the body, not registered as local sources,
             // invocation receipts, memberships or evidence of native authorship.
-            db(tx.execute("INSERT INTO context_artifacts(id,owner,plan_id,operation_id,body,created_at) VALUES(?1,?2,NULL,NULL,?3,?4)",params![a.id,owner.as_str(),json(&a)?,now()]))?;
+            db(tx.execute(
+                "INSERT INTO context_artifacts(id,owner,plan_id,operation_id,body,created_at,owner_user_id)
+                 VALUES(?1,?2,NULL,NULL,?3,?4,?5)",
+                params![a.id, owner.as_str(), json(&a)?, now(), owner_user],
+            ))?;
             artifact_map.insert(old, a.id);
         }
         if private_release {

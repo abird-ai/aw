@@ -434,13 +434,8 @@ mod tests {
 
     #[tokio::test]
     async fn authorized_same_store_universe_is_complete_and_remote_scope_stales_all_consumers() {
-        let store = SessionStore::in_memory().unwrap();
-        // Exercise an actual v78 cursor and pending receipt through the schema upgrade.
-        {
-            let mut connection = store.inner.conn.lock().unwrap();
-            *connection = Connection::open_in_memory().unwrap();
-            crate::initialize_through(&mut connection, 78).unwrap();
-        }
+        let temp = crate::harness_binding::tests::PrivateTemp::new();
+        let store = SessionStore::open(&temp.0).unwrap();
         let actor = PrincipalId::new("local").unwrap();
         let (session, branch) = store.create(&actor, "universe source", binding()).unwrap();
         let agent_binding = store
@@ -568,7 +563,7 @@ mod tests {
             ]
         );
 
-        let delivery = |expected_scope: &str| {
+        let delivery = |store: &SessionStore, expected_scope: &str| {
             let EventHandlerPoll::Delivery(delivery) =
                 store.events_handler_poll(&handler, &authority).unwrap()
             else {
@@ -580,9 +575,12 @@ mod tests {
             );
             delivery
         };
-        let ack = |receipt: &str| store.events_handler_ack(&handler, &authority, receipt);
-        assert!(ack(&delivery("first-domain").receipt).unwrap().advanced);
-        let second = delivery("second-domain");
+        let ack = |store: &SessionStore, receipt: &str| {
+            store.events_handler_ack(&handler, &authority, receipt)
+        };
+        let first = delivery(&store, "first-domain");
+        assert!(ack(&store, &first.receipt).unwrap().advanced);
+        let second = delivery(&store, "second-domain");
 
         // A Domain outside this actor's authority may live elsewhere without
         // perturbing this actor's placement/completeness token.
@@ -615,8 +613,8 @@ mod tests {
                 .unwrap(),
             EventReadOutcome::Page(_)
         ));
-        assert_eq!(delivery("second-domain"), second);
-        assert!(ack(&second.receipt).unwrap().advanced);
+        assert_eq!(delivery(&store, "second-domain"), second);
+        assert!(ack(&store, &second.receipt).unwrap().advanced);
         store
             .events_publish(
                 &actor,
@@ -625,13 +623,10 @@ mod tests {
                 Some(&serde_json::json!({"scope":"still-local"})),
             )
             .unwrap();
-        let outstanding = delivery("still-local");
-        {
-            let mut connection = store.inner.conn.lock().unwrap();
-            crate::initialize_through(&mut connection, 79).unwrap();
-            crate::initialize(&mut connection).unwrap();
-        }
-        assert_eq!(delivery("still-local"), outstanding);
+        let outstanding = delivery(&store, "still-local");
+        drop(store);
+        let store = SessionStore::open(&temp.0).unwrap();
+        assert_eq!(delivery(&store, "still-local"), outstanding);
         let once_run = store
             .deliver_current_event_for_test(&agent_ref, once.as_str(), 16)
             .unwrap();
@@ -857,10 +852,10 @@ mod tests {
         // The pending Event itself is still local. ACK must recheck completeness
         // of the admitted selector before it can advance even that receipt.
         assert!(matches!(
-            ack(&outstanding.receipt),
+            ack(&store, &outstanding.receipt),
             Err(Error::Conflict("EventHandler became stale before ACK"))
         ));
-        assert!(!ack(&second.receipt).unwrap().advanced);
+        assert!(!ack(&store, &second.receipt).unwrap().advanced);
         assert_eq!(
             store
                 .events_read_page(&actor, pattern, EventReadAfter::Checkpoint(read_cursor), 16,)

@@ -1,11 +1,15 @@
 mod delegated;
 
 use super::*;
+use aw_agent_core::input_history::{RestoredInputs, Source as InputSource};
+use aw_agent_core::journal::AdmittedInputSource;
 use aw_agent_core::{
     AuthorityBoundaryKind, AuthoritySegment, HarnessExecutionPin, InvocationIdentity, JournalEntry,
     JournalFuture, ToolEffect, ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart,
 };
 use std::{collections::BTreeSet, time::Duration};
+
+type InputUpdate = (usize, InputSource, Option<PrincipalId>);
 
 #[derive(Clone, Copy)]
 enum InvocationFunding<'a> {
@@ -136,6 +140,7 @@ pub struct SessionHandle {
     pending_retry_operation: PendingOperationSlot,
     #[cfg(feature = "pipelines")]
     pending_pipeline_operation: PendingOperationSlot,
+    default_retry_policy: crate::RetryPolicy,
     pending_retry_policy: Arc<Mutex<Option<crate::RetryPolicy>>>,
     source_execution: Option<crate::SandboxExecution>,
     #[cfg(feature = "routing")]
@@ -551,6 +556,23 @@ fn require_retry_context_in(
             "retry must retain its original Session, head, destination and prompt",
         ));
     }
+    crate::durability::require_retry_inputs_in(connection, session, operation, Some(&branch.id))?;
+    // Match pending_rows' actor scope without loading or consuming new evidence.
+    let pending: bool = db(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM context_pending WHERE session_id=?1 AND branch_id=?2
+         AND state='pending' AND actor_user_id=?3)",
+        params![
+            session,
+            branch.id,
+            user_for_principal(connection, &identity.actor)?
+        ],
+        |row| row.get(0),
+    ))?;
+    if pending {
+        return Err(Error::Denied(
+            "same-context retry cannot consume pending one-prompt attachments",
+        ));
+    }
     Ok(())
 }
 
@@ -574,6 +596,7 @@ impl SessionHandle {
             pending_retry_operation: Arc::new(Mutex::new(None)),
             #[cfg(feature = "pipelines")]
             pending_pipeline_operation: Arc::new(Mutex::new(None)),
+            default_retry_policy: crate::RetryPolicy::default(),
             pending_retry_policy: Arc::new(Mutex::new(None)),
             source_execution: None,
             #[cfg(feature = "routing")]
@@ -656,6 +679,19 @@ impl SessionHandle {
             *slot = None;
         }
         Ok(())
+    }
+
+    /// Binding default only; excludes next-admission overrides and frozen operations.
+    pub fn retry_policy(&self) -> &crate::RetryPolicy {
+        &self.default_retry_policy
+    }
+
+    /// Set the trusted default for new operations on this journal binding.
+    /// Existing operations (including retries) keep their admitted policy.
+    pub fn with_retry_policy(mut self, policy: crate::RetryPolicy) -> Result<Self> {
+        policy.validate()?;
+        self.default_retry_policy = policy;
+        Ok(self)
     }
 
     /// Host-only: select retry semantics for the next newly admitted logical operation.
@@ -958,6 +994,13 @@ impl SessionHandle {
             ));
         }
         let selected = if let Some(retry) = retry {
+            // A pending step is for a new operation. Retries inherit Task/Step
+            // budgets through the original Run, even on a different branch.
+            if pipeline.is_some() {
+                return Err(Error::Conflict(
+                    "same-context retry cannot claim a new pipeline step",
+                ));
+            }
             let constraint = crate::harness_binding::retry_constraint_in(
                 connection,
                 &identity.actor,
@@ -973,13 +1016,10 @@ impl SessionHandle {
                 prompt,
             )?;
             Some(constraint)
-        } else {
-            None
-        };
-        let selected = if let Some(pipeline) = pipeline {
+        } else if let Some(pipeline) = pipeline {
             #[cfg(feature = "pipelines")]
             {
-                let constraint = crate::pipelines::pipeline_harness_constraint_in(
+                Some(crate::pipelines::pipeline_harness_constraint_in(
                     connection,
                     &identity.actor,
                     &pipeline.operation,
@@ -990,16 +1030,7 @@ impl SessionHandle {
                     &self.session,
                     &branch.id,
                     Some(prompt),
-                )?;
-                if selected
-                    .as_ref()
-                    .is_some_and(|existing| existing != &constraint)
-                {
-                    return Err(Error::Conflict(
-                        "original operation harness constraints disagree",
-                    ));
-                }
-                Some(constraint)
+                )?)
             }
             #[cfg(not(feature = "pipelines"))]
             {
@@ -1009,7 +1040,7 @@ impl SessionHandle {
                 ));
             }
         } else {
-            selected
+            None
         };
         let selected = if let Some(routing) = routing {
             #[cfg(feature = "routing")]
@@ -1150,8 +1181,9 @@ impl SessionHandle {
         harness: Option<aw_agent_core::HarnessExecutionPin>,
         capture: Option<aw_agent_core::PendingContextCapture>,
         projection: Option<aw_agent_core::ContextProjection>,
+        input_source: InputSource,
         bindings: TurnAdmissionBindings,
-    ) -> Result<()> {
+    ) -> Result<AdmittedInputSource> {
         let source =
             crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
         let TurnAdmissionBindings {
@@ -1469,7 +1501,7 @@ impl SessionHandle {
             (existing, next, policy)
         } else {
             let operation = id("op")?;
-            let policy = configured_policy.unwrap_or_default();
+            let policy = configured_policy.unwrap_or_else(|| self.default_retry_policy.clone());
             policy.validate()?;
             let kind = if matches!(policy.mode, crate::RetryMode::Autonomous) {
                 "autonomous"
@@ -1513,6 +1545,12 @@ impl SessionHandle {
                 event_causal.as_ref().map(|scope| scope.parent_event_hop),
             ],
         ))?;
+        let input_source = if attempt_no == 1 {
+            crate::input_history::record_in(&tx, &run, 0, &input_source, None)?;
+            input_source
+        } else {
+            crate::input_history::copy_retry_opening_in(&tx, &run)?
+        };
         if let Some(proof) = queue_execution {
             proof.record_run_in(&tx, &txid, &run)?;
         }
@@ -1627,7 +1665,7 @@ impl SessionHandle {
             proof.committed();
         }
         *cursor = next;
-        Ok(())
+        Ok(input_source.into())
     }
     /// Install the issuer on the original child journal; no alternate Agent or provider loop.
     pub fn with_sponsored_funding(
@@ -1769,7 +1807,7 @@ impl SessionHandle {
         if starts {
             let (admitted_epoch, revision): (u64, Option<String>) = db(tx.query_row(
                 "SELECT r.produced_from_writer_epoch,h.revision
-                 FROM runs r LEFT JOIN run_harness h ON h.run_id=r.id WHERE r.id=?1",
+                 FROM runs r JOIN run_harness h ON h.run_id=r.id WHERE r.id=?1",
                 [&run],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ))?;
@@ -2209,8 +2247,8 @@ impl SessionHandle {
                         "sponsored invocation requires a fresh issuer reservation",
                     ));
                 }
-                // Recheck after admission: a sibling may have used the last slot.
-                if let Some(block) = self.store.chat_budget_block(
+                // Replace only this Run's opening hold; later rounds pay again.
+                if let Some(block) = self.store.invocation_budget_block(
                     &tx,
                     crate::chat_budget::ChatStep {
                         session: &self.session,
@@ -2220,6 +2258,7 @@ impl SessionHandle {
                         retry: None,
                     },
                     event_time,
+                    &run,
                 )? {
                     return Err(block.reason);
                 }
@@ -2269,7 +2308,12 @@ impl SessionHandle {
                         Duration::from_secs(30 * 60),
                     )?;
                 }
-                db(tx.execute("INSERT INTO invocation_receipts(run_id,ordinal,identity_json,state) VALUES(?1,?2,?3,'started')",params![run,ordinal,json(identity)?]))?;
+                let held = self.store.chat_reservation();
+                db(tx.execute(
+                    "INSERT INTO invocation_receipts(run_id,ordinal,identity_json,state,reserved_tokens,reserved_usd_micros)
+                     VALUES(?1,?2,?3,'started',?4,?5)",
+                    params![run,ordinal,json(identity)?,held.tokens,held.usd_micros],
+                ))?;
                 // A trusted no-dispatch retry may have left the prior ordinal
                 // terminal. A NEW original ordinal must mark the attempt as
                 // provider_started until its own factual terminal receipt.
@@ -2319,8 +2363,7 @@ impl SessionHandle {
                 // The original trusted adapter is the sole source of a
                 // BeforeDispatch proof. Its explicit `not_dispatched` outcome
                 // with NO provider metadata is a known NO-CALL terminal, not
-                // a potentially charged provider response. Existing SQLite
-                // v33 has only started/received/unknown states: `received`
+                // a potentially charged provider response. `received`
                 // here means a definitively closed, non-unknown invocation
                 // (either actual response or proven no dispatch); metadata
                 // remains NULL for the no-dispatch path. Do not treat an
@@ -2332,7 +2375,14 @@ impl SessionHandle {
                 } else {
                     "unknown"
                 };
-                let changed=db(tx.execute("UPDATE invocation_receipts SET metadata_json=?1,state=?2 WHERE run_id=?3 AND ordinal=?4 AND identity_json=?5 AND state='started'",params![record.meta.as_ref().map(json).transpose()?,terminal_state,run,record.ordinal,json(&record.identity)?]))?;
+                // Unverified response usage, missing metadata and lost responses
+                // leave the original hold intact until the owner settles it.
+                let no_call = (record.outcome == "not_dispatched").then_some(0_u64);
+                let changed = db(tx.execute(
+                    "UPDATE invocation_receipts SET metadata_json=?1,state=?2,settled_tokens=?6,settled_usd_micros=?6
+                     WHERE run_id=?3 AND ordinal=?4 AND identity_json=?5 AND state='started'",
+                    params![record.meta.as_ref().map(json).transpose()?,terminal_state,run,record.ordinal,json(&record.identity)?,no_call],
+                ))?;
                 if changed != 1 {
                     return Err(Error::Storage("missing/mismatched invocation intent"));
                 }
@@ -2390,12 +2440,18 @@ impl SessionHandle {
             params![run, journal_entry_kind(&entry), encoded, event_time],
         ))?;
         db(tx.commit())?;
+        if matches!(&entry, JournalEntry::InvocationFinished { record } if record.outcome == "not_dispatched")
+            && self.store.chat_reservation() != crate::ChatSpend::default()
+        {
+            self.store.signal_event_wake();
+        }
         Ok(())
     }
     fn finish_sync(
         &self,
         turn: Turn,
         failure: Option<aw_agent_core::retry::FailureEvidence>,
+        updates: &[InputUpdate],
     ) -> Result<()> {
         let mut cursor = self
             .cursor
@@ -2409,7 +2465,7 @@ impl SessionHandle {
             // it records already-attempted work, not permission for another action.
             // The result/attempt fact commits before the branch attachment CAS so a
             // crash cannot erase a paid provider result.
-            persist_finish_in(&tx, &run, turn, false, failure)?;
+            persist_finish_in(&tx, &run, turn, false, failure, updates)?;
             crate::agent_owner::changed(
                 &tx,
                 crate::agent_owner::AgentKey::new(&self.session, &cursor.id),
@@ -2782,6 +2838,19 @@ impl TurnJournal for SessionHandle {
         capture: Option<aw_agent_core::PendingContextCapture>,
         projection: Option<aw_agent_core::ContextProjection>,
     ) -> JournalFuture<'a, ()> {
+        let admission =
+            self.begin_with_input_source(start, harness, capture, projection, Default::default());
+        Box::pin(async move { admission.await.map(drop) })
+    }
+
+    fn begin_with_input_source<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<aw_agent_core::HarnessExecutionPin>,
+        capture: Option<aw_agent_core::PendingContextCapture>,
+        projection: Option<aw_agent_core::ContextProjection>,
+        source: InputSource,
+    ) -> JournalFuture<'a, AdmittedInputSource> {
         let this = self.clone();
         Box::pin(async move {
             if projection.is_some() && capture.is_none() {
@@ -2791,7 +2860,7 @@ impl TurnJournal for SessionHandle {
             }
             let bindings = this.take_turn_bindings()?;
             tokio::task::spawn_blocking(move || {
-                this.begin_sync(start, harness, capture, projection, bindings)
+                this.begin_sync(start, harness, capture, projection, source, bindings)
             })
             .await
             .map_err(|_| Error::Storage("journal worker failed"))?
@@ -3020,6 +3089,26 @@ impl TurnJournal for SessionHandle {
         })
     }
 
+    fn restore_input_sources(&self, history: &HistoryState) -> Result<Option<RestoredInputs>> {
+        if history.turns.is_empty() {
+            return Ok(Some(RestoredInputs::default()));
+        }
+        let branch = self.branch()?;
+        if branch.active_run.is_some() {
+            return Ok(Some(RestoredInputs::default()));
+        }
+        let read = self.execution_connection().and_then(|mut connection| {
+            let tx = db(connection.transaction())?;
+            crate::input_history::restore_in(&tx, &self.actor, &branch, history)
+        });
+        match read {
+            // A Session reader need not have Agent View. Missing disclosure
+            // authority or a stale projection must not fall back to live labels.
+            Err(Error::Denied(_) | Error::Conflict(_)) => Ok(Some(RestoredInputs::default())),
+            result => result.map(Some),
+        }
+    }
+
     fn owner_incarnation(&self) -> Option<&str> {
         self.owner_incarnation.as_deref()
     }
@@ -3070,9 +3159,18 @@ impl TurnJournal for SessionHandle {
         turn: Turn,
         failure: Option<aw_agent_core::retry::FailureEvidence>,
     ) -> JournalFuture<'a, ()> {
+        self.finish_with_input_sources(turn, failure, &[])
+    }
+    fn finish_with_input_sources<'a>(
+        &'a self,
+        turn: Turn,
+        failure: Option<aw_agent_core::retry::FailureEvidence>,
+        updates: &[InputUpdate],
+    ) -> JournalFuture<'a, ()> {
         let this = self.clone();
+        let updates = updates.to_vec();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.finish_sync(turn, failure))
+            tokio::task::spawn_blocking(move || this.finish_sync(turn, failure, &updates))
                 .await
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })
@@ -3337,12 +3435,70 @@ fn validate_original_context_projection(
     Ok(())
 }
 
+// The segment and encrypted control already matched the final trace. Only a
+// singleton applied host Send back to the same Agent can name its editor.
+fn native_control_editor_in(
+    c: &Connection,
+    session: &str,
+    branch: &str,
+    turn: u64,
+    segment: &AuthoritySegment,
+) -> Result<Option<PrincipalId>> {
+    let kind = match segment.boundary {
+        AuthorityBoundaryKind::Steer => "steer",
+        AuthorityBoundaryKind::Interrupt => "interrupt",
+        AuthorityBoundaryKind::Input => return Ok(None),
+    };
+    let agent =
+        crate::agent_owner::canonical_ref(c, crate::agent_owner::AgentKey::new(session, branch))?;
+    let mut query = db(c.prepare_cached(
+        "SELECT a.actor,m.request_id,json_extract(m.result_json,'$.sent[0].id')
+         FROM audit a JOIN sessions s ON s.id=a.session_id AND s.owner=a.actor
+         JOIN agent_input_mutation_replay m ON m.actor_user_id=s.owner_user_id
+           AND m.request_id=json_extract(a.data_json,'$.request_id')
+           AND m.fingerprint=json_extract(a.data_json,'$.fingerprint')
+         WHERE a.session_id=?1 AND a.action='actor.host.operation'
+           AND json_extract(a.data_json,'$.version')=1
+           AND json_extract(a.data_json,'$.kind')='inputs_send'
+           AND json_extract(a.data_json,'$.caller_user')=m.actor_user_id
+           AND json_extract(a.data_json,'$.origin_branch')=?2
+           AND json_extract(a.data_json,'$.target_session')=?1
+           AND json_extract(a.data_json,'$.target_branch')=?2
+           AND m.session_id=?1 AND m.branch_id=?2 AND m.operation='send'
+           AND m.state='applied' AND m.resulting_inputs_rev>0 AND json_valid(m.result_json)
+           AND json_array_length(m.result_json,'$.sent')=1
+           AND json_extract(m.result_json,'$.sent[0].creator')=m.actor_user_id
+           AND json_extract(m.result_json,'$.sent[0].last_editor')=m.actor_user_id
+           AND json_extract(m.result_json,'$.sent[0].intent.turn')=?3
+           AND json_extract(m.result_json,'$.sent[0].intent.kind')=?4",
+    ))?;
+    let mut rows = db(query.query(params![session, branch, turn, kind]))?;
+    let mut editor = None;
+    while let Some(row) = db(rows.next())? {
+        let send: String = db(row.get(1))?;
+        let Some(id) = db(row.get::<_, Option<String>>(2))? else {
+            continue;
+        };
+        if is_sha256_id(&id, "q:")
+            && crate::agent_input_plan::runtime_request_id(&send, &agent, &id, kind)
+                == segment.boundary_id
+        {
+            if editor.is_some() {
+                return Ok(None);
+            }
+            editor = Some(PrincipalId::new(db(row.get::<_, String>(0))?)?);
+        }
+    }
+    Ok(editor)
+}
+
 fn persist_finish_in(
     c: &Connection,
     run: &str,
     mut turn: Turn,
     recovered: bool,
     failure: Option<aw_agent_core::retry::FailureEvidence>,
+    updates: &[InputUpdate],
 ) -> Result<()> {
     super::types::validate_turn(&turn)?;
     let (session,branch,prompt_node,identity,possible,operation,attempt_no,source_head,source_revision):(String,String,String,String,i64,String,u32,String,u64)=db(c.query_row("SELECT session_id,branch_id,prompt_node,identity_json,possible_effect,operation_id,attempt_no,produced_from_head,produced_from_revision FROM runs WHERE id=?1 AND status='running'",[run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))))?;
@@ -3396,6 +3552,31 @@ fn persist_finish_in(
         return Err(Error::Denied(
             "final Turn provider/Tool receipts differ from immutable original journal",
         ));
+    }
+    if !updates.is_empty() {
+        let segments = original
+            .authority_segments
+            .iter()
+            .filter(|s| s.boundary != AuthorityBoundaryKind::Input);
+        let incorporated = turn
+            .context_messages
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, message)| message.role == Role::User)
+            .zip(segments.clone())
+            .map(|((index, _), segment)| (index, segment.evidence.as_ref().map(|e| &e.actor)));
+        if !incorporated.eq(updates.iter().map(|(i, _, actor)| (*i, actor.as_ref()))) {
+            return Err(Error::Denied(
+                "input sources differ from incorporated updates",
+            ));
+        }
+        for ((index, source, actor), segment) in updates.iter().zip(segments) {
+            let editor = source.resolve_control_editor(segment, || {
+                native_control_editor_in(c, &session, &branch, turn.id, segment)
+            })?;
+            crate::input_history::record_in(c, run, *index, source, actor.as_ref().or(editor))?;
+        }
     }
     turn.needs_reconciliation |= possible != 0 && (recovered || turn.outcome != Outcome::Completed);
     let node = id("n")?;
@@ -3459,7 +3640,18 @@ fn persist_finish_in(
         "UPDATE llm_operations SET state=?1,settled_at=?2 WHERE id=?3",
         params![op_state, now(), operation],
     ))?;
-    if recovered || unknown > 0 {
+    // An explicit no-dispatch receipt is the only stock automatic retry
+    // boundary. Timing and other temporary errors alone do not establish it.
+    let refused = !recovered
+        && unknown == 0
+        && turn.outcome == Outcome::Failed
+        && failure.is_some_and(|f| f.cause == aw_agent_core::retry::Failure::BeforeDispatch)
+        && !original.invocations.is_empty()
+        && original
+            .invocations
+            .iter()
+            .all(|i| i.outcome == "not_dispatched");
+    if recovered || unknown > 0 || refused {
         let policy_json: String = db(c.query_row(
             "SELECT retry_policy_json FROM llm_operations WHERE id=?1",
             [&operation],
@@ -3469,20 +3661,42 @@ fn persist_finish_in(
         let has_turn_options = prompt.payload["has_input_media"].as_bool() == Some(true);
         let autonomous = matches!(policy.mode, crate::RetryMode::Autonomous);
         let remaining = attempt_no < policy.max_attempts;
-        let interactive = !autonomous && remaining && !has_turn_options;
-        // A logical retry starts at the original prompt, not at a later
-        // round. Never discard a steer, partial answer or Tool checkpoint.
-        let original_step = original.tool_records.is_empty()
+        // Inspection can settle effects, not restore consumed or omitted inputs.
+        let empty_projections =
+            crate::durability::retry_projections_are_empty_in(c, &session, &operation)?;
+        let opening_inputs = original
+            .authority_segments
+            .iter()
+            .all(|s| s.boundary == AuthorityBoundaryKind::Input)
+            && empty_projections
+            && crate::durability::retry_history_is_local_in(c, &session, &branch)?;
+        let at = now();
+        let due = if autonomous {
+            policy.due_at(at, attempt_no)
+        } else {
+            at
+        };
+        let due = failure
+            .and_then(|e| e.not_before)
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(due, |delay| {
+                let micros = delay.as_nanos().div_ceil(1000);
+                due.max(i64::try_from(micros).unwrap_or(i64::MAX))
+            });
+        // Expiry withholds a retry, never settlement or effect inspection.
+        let in_time = policy
+            .deadline_in(c, &operation)?
+            .is_none_or(|end| due < end);
+        let interactive =
+            !autonomous && remaining && in_time && !has_turn_options && opening_inputs;
+        let original_step = opening_inputs
+            && original.tool_records.is_empty()
             && original.assistants.is_empty()
             && original.assistant_text.is_empty()
             && turn.answer.is_empty()
-            && original.invocations.len() <= 1
-            && original
-                .authority_segments
-                .iter()
-                .all(|s| s.boundary == AuthorityBoundaryKind::Input);
+            && (refused || original.invocations.len() <= 1);
         let auto_retry = autonomous
-            && policy.retry_unknown
+            && (refused || policy.retry_unknown)
             && remaining
             && !has_turn_options
             && original_step
@@ -3491,7 +3705,7 @@ fn persist_finish_in(
         // A clean child Run can still share an interrupted parent's physical root.
         let inspect = possible != 0
             || (auto_retry && context::needs_reconciliation_in(c, &session_in(c, &session)?)?);
-        let schedule = auto_retry && !inspect;
+        let schedule = auto_retry && in_time && !inspect;
         let kind = if interactive {
             // Interactive text retries find this hint again after inspection.
             "retry_available"
@@ -3509,8 +3723,22 @@ fn persist_finish_in(
             "The execution root requires inspection before retrying this operation."
         } else if has_turn_options {
             "The request was interrupted. Inspect the original receipt. A new attempt requires a new submission with the original Input options."
+        } else if !empty_projections {
+            "One-prompt context cannot be restored by retry. Inspect the original Turn and submit a new request with the intended attachments."
+        } else if !opening_inputs {
+            "Retrying the opening prompt would lose a same-Turn Input or inherited history. Inspect the original Turn; no retry is scheduled."
+        } else if refused {
+            if schedule {
+                "No provider dispatch. A new attempt is scheduled under the original policy."
+            } else if interactive {
+                "No provider dispatch. Confirm before retrying the original request."
+            } else {
+                "No provider dispatch. No further attempt is scheduled."
+            }
         } else if !remaining {
             "The request was interrupted. Usage may have occurred; the retry attempt limit was reached."
+        } else if !in_time {
+            "Usage may have occurred. No retry fits the original operation's elapsed time limit."
         } else if schedule {
             "Usage may have occurred. The autonomous retry policy has scheduled a new attempt."
         } else if autonomous {
@@ -3544,14 +3772,6 @@ fn persist_finish_in(
             params![hint, operation, session, branch, kind, severity, message, json(&details)?, now()],
         ))?;
         if schedule {
-            let due = policy.due_at(now(), attempt_no);
-            let due = failure
-                .and_then(|e| e.not_before)
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(due, |delay| {
-                    let micros = delay.as_nanos().div_ceil(1000);
-                    due.max(i64::try_from(micros).unwrap_or(i64::MAX))
-                });
             db(c.execute("INSERT INTO retry_schedules(operation_id,generation,state,due_at,next_attempt_no,updated_at) VALUES(?1,1,'scheduled',?2,?3,?4) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='scheduled',due_at=excluded.due_at,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,due,attempt_no+1,now()]))?;
             db(c.execute(
                 "UPDATE llm_operations SET state='retry_scheduled' WHERE id=?1",
@@ -3951,7 +4171,7 @@ impl SessionStore {
             let turn=Turn{id:turn_id,prompt,answer:original.assistant_text,model:identity.model.clone(),profile:identity.account_id.clone(),outcome:Outcome::Failed,
                 meta:None,error:Some("owner stopped before final settlement; recorded intent recovered, no action replayed".into()),actor:Some(identity.actor.clone()),tool_records:original.tool_records,
                 invocations:original.invocations,context_messages:Vec::new(),needs_reconciliation:possible!=0};
-            persist_finish_in(&tx, &run, turn, true, None)?;
+            persist_finish_in(&tx, &run, turn, true, None, &[])?;
             attach_settled_run(&tx, &run)?;
             audit(
                 &tx,
@@ -4114,19 +4334,73 @@ impl SessionStore {
         branch: &str,
         revision: u64,
     ) -> Result<WebReceipt> {
-        let mut c = self.connection()?;
-        let process = &c.process;
-        let tx = db(c
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         let web = crate::WebInputRequest {
             request_id: request,
             fingerprint,
             view_revision: revision,
         };
-        let (receipt, _) = reserve_web_in(&tx, process.as_ref(), actor, &web, session, branch)?;
+        self.reserve_web_prompt(actor, &web, session, branch, None)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Direct prompts only. The flag is true only for a newly accepted request.
+    pub fn reserve_web_prompt(
+        &self,
+        actor: &PrincipalId,
+        web: &crate::WebInputRequest<'_>,
+        session: &str,
+        branch: &str,
+        retry: Option<&str>,
+    ) -> Result<(WebReceipt, bool)> {
+        let mut c = self.connection()?;
+        let process = &c.process;
+        let tx = db(c
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let (receipt, new) = reserve_web_in(&tx, process.as_ref(), actor, web, session, branch)?;
+        // Actor Inputs check their own exact Turn. Here a denial rolls back
+        // only a fresh receipt, after authorization and exact deduplication.
+        if new && self.inner.chat_budgets.get().is_some() {
+            let turn = session_record_in(&tx, session)?.next_turn;
+            let at = now();
+            let check = |branch: &str| {
+                let step = crate::chat_budget::ChatStep {
+                    session,
+                    branch,
+                    turn,
+                    actor,
+                    retry,
+                };
+                match self.chat_budget_block(&tx, step, at)? {
+                    Some(block) => Err(block.reason),
+                    None => Ok(()),
+                }
+            };
+            if let Some(operation) = retry {
+                // Never probe another actor's or Session's retry ancestry.
+                authorize(&tx, session, actor, true)?;
+                let origin: String = db(tx
+                    .query_row(
+                        "SELECT origin_branch_id FROM llm_operations
+                         WHERE id=?1 AND session_id=?2 AND actor=?3",
+                        params![operation, session, actor.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional())?
+                .ok_or(Error::Denied(
+                    "retry operation unavailable or not permitted",
+                ))?;
+                let latest =
+                    crate::durability::require_retry_admission_in(&tx, actor, session, operation)?;
+                // ChatStep includes the origin; authorization also checks the latest Agent.
+                if latest != origin && latest != receipt.branch_id {
+                    check(&latest)?;
+                }
+            }
+            check(&receipt.branch_id)?;
+        }
         db(tx.commit())?;
-        Ok(receipt)
+        Ok((receipt, new))
     }
     pub fn settle_web(&self, actor: &PrincipalId, run_id: u64) -> Result<()> {
         let mut c = self.connection()?;
@@ -4550,6 +4824,88 @@ mod phase40_retry_destination_tests {
             &original,
             &identity("fast", "deep-model", 99)
         ));
+    }
+
+    #[cfg(feature = "pipelines")]
+    #[tokio::test]
+    async fn retry_rejects_new_pipeline_lineage_with_matching_prompt_and_harness() -> Result<()> {
+        use crate::harness_binding::tests::{create, turn_start};
+        use aw_pipeline::{PipelineDefinition, PipelineStep};
+
+        let store = SessionStore::in_memory()?;
+        let actor = PrincipalId::new("internal:fixture:pipeline-retry")?;
+        let (session, branch, _) = create(&store, &actor, Path::new("/fixture"));
+        let start = turn_start(&actor);
+        let pipeline = store.pipeline_define(
+            &actor,
+            PipelineDefinition {
+                name: "retry".into(),
+                description: String::new(),
+                limits: Default::default(),
+                steps: vec![PipelineStep::Agent {
+                    id: "work".into(),
+                    role: "main".into(),
+                }],
+            },
+        )?;
+        let bind_step = |handle: &SessionHandle, request: &str| {
+            let branch = handle.branch()?.id;
+            let run = store.pipeline_admit_manual(
+                &actor,
+                &pipeline.pipeline_id,
+                None,
+                None,
+                request,
+                &start.prompt,
+                Some(&session.id),
+                Some(&branch),
+            )?;
+            let directive = store.pipeline_next(&actor, &run.id)?;
+            let PipelineDirective::Agent { attempt, input, .. } = directive else {
+                panic!("expected Agent step")
+            };
+            store.pipeline_note_agent_target(
+                &actor,
+                &run.id,
+                &attempt.id,
+                &session.id,
+                &branch,
+                &input,
+            )?;
+            handle.bind_pipeline_attempt_scoped(&run.id, &attempt.id)
+        };
+
+        let (_, original) = store.activate(&actor, &session.id, &branch.id)?;
+        let _first = bind_step(&original, "first")?;
+        original.begin(start.clone()).await?;
+        store.recover()?;
+        let op = store
+            .interactive_retry_for_turn(&actor, &session.id, start.turn_id)?
+            .expect("retry offer");
+        store.authorize_retry(&actor, &op.id)?;
+        let fork = store.fork(&actor, &session.id, "retry", &op.origin_head)?;
+        let (view, handle) = store.activate(&actor, &session.id, &fork.id)?;
+        let _other = bind_step(&handle, "other")?;
+        let retry = TurnStart {
+            turn_id: view.session.next_turn,
+            ..start
+        };
+        let validate = || handle.validate_harness(&retry.identity, &retry.prompt, None);
+        validate().await?;
+        let _mixed = handle.bind_retry_operation_scoped(&op.id)?;
+        assert!(matches!(validate().await, Err(Error::Conflict(_))));
+        assert!(matches!(
+            handle.begin(retry.clone()).await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(store.durable_operation(&actor, &op.id)?.attempts, 1);
+
+        // Failed admission took both hints, not the durable retry authorization.
+        let _retry = handle.bind_retry_operation_scoped(&op.id)?;
+        validate().await?;
+        handle.begin(retry).await?;
+        assert_eq!(store.durable_operation(&actor, &op.id)?.attempts, 2);
+        Ok(())
     }
 
     #[tokio::test]

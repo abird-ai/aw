@@ -332,6 +332,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub(crate) fn candidate_by_source_revision_name(
     connection: &Connection,
     source_ref: &str,

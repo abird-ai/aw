@@ -9862,13 +9862,18 @@ fn assert_autonomous_retry_blocked(
 #[tokio::test]
 async fn autonomous_retry_waits_for_write_inspection() {
     let temp = Temp::new();
+    let policy = RetryPolicy {
+        max_backoff_ms: 1_000,
+        periodic_ms: Some(1_800_000),
+        ..autonomous_retry_policy()
+    };
     let (sid, bid, actor) = {
         let store = SessionStore::open(&temp.0).unwrap();
         let (a, _, _) = agent();
         let actor = a.actor().clone();
         let (s, b) = store.create(&actor, "autonomous write", binding()).unwrap();
         let (_, h) = store.activate(&actor, &s.id, &b.id).unwrap();
-        h.configure_next_retry(autonomous_retry_policy()).unwrap();
+        h.configure_next_retry(policy.clone()).unwrap();
         journal_write_intent(&h, a.default_identity().unwrap()).await;
         (s.id, b.id, actor)
     };
@@ -9892,6 +9897,7 @@ async fn autonomous_retry_waits_for_write_inspection() {
         .schedule_autonomous_retry(&actor, &operation, 0)
         .unwrap();
     assert_eq!(scheduled.state, "retry_scheduled");
+    assert_eq!(scheduled.retry_policy, policy);
     assert_eq!(
         (scheduled.attempts, scheduled.next_retry_at),
         (1, Some(1_000_000))
@@ -10528,6 +10534,16 @@ async fn aw_p6_10k_private_tool_receipt_and_owner_only_export_backup_characteriz
     );
 }
 
+#[test]
+fn sqlite_advertises_backup_restore_but_not_migrations() -> Result<()> {
+    use aw_store_api::{StoreBackend as _, StoreCapability};
+
+    let capabilities = SessionStore::in_memory()?.descriptor().capabilities;
+    assert!(capabilities.contains(StoreCapability::BackupRestore));
+    assert!(!capabilities.contains(StoreCapability::Migrations));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn backup_is_valid_snapshot_and_no_overwrite() {
@@ -10862,16 +10878,15 @@ async fn interactive_retry_requires_the_original_actor_before_authorization() ->
         .unwrap();
     let branch = store.fork(&actor, session, "retry", &offer.origin_head)?;
     let (view, handle) = store.activate(&actor, session, &branch.id)?;
+    let start = TurnStart {
+        turn_id: view.session.next_turn,
+        prompt: offer.prompt,
+        identity: offer.identity,
+    };
     // A recovery offer is not evidence of explicit confirmation.
     handle.bind_retry_operation(id)?;
     assert!(matches!(
-        handle
-            .begin(TurnStart {
-                turn_id: view.session.next_turn,
-                prompt: offer.prompt.clone(),
-                identity: offer.identity.clone(),
-            })
-            .await,
+        handle.begin(start.clone()).await,
         Err(Error::Denied(_))
     ));
     let op = store.authorize_retry(&actor, id)?;
@@ -10881,6 +10896,69 @@ async fn interactive_retry_requires_the_original_actor_before_authorization() ->
     assert_eq!(event.payload["session_id"], *session);
     assert_eq!(event.payload["next_attempt"], 2);
 
+    // Approval cannot add a one-shot to the retry or silently consume it.
+    let plan = store.context_prepare(
+        &actor,
+        PrepareContext {
+            target: (&branch).into(),
+            sources: vec![SourceSelection {
+                session_id: session.clone(),
+                branch: hint.branch_id.clone(),
+                head: None,
+                selection: Selection::Standalone,
+            }],
+            kind: PlanKind::Import,
+            focus: "interruption".into(),
+            max_input_bytes: 64 * 1024,
+            max_output_bytes: 4096,
+            timeout_seconds: 10,
+        },
+    )?;
+    let note = store.context_manual(&actor, &plan.id, "note", "Check prior usage.", None)?;
+    store.context_apply(
+        &actor,
+        ApplyContext {
+            artifact_id: note.id,
+            target: plan.target,
+            mode: ApplyMode::NextPrompt,
+            request_id: "once".into(),
+            confirmed_disclosure: true,
+        },
+    )?;
+    handle.bind_retry_operation(id)?;
+    assert!(matches!(
+        handle.begin(start.clone()).await,
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(store.context_pending(&actor, session, &branch.id)?.len(), 1);
+
+    // A fresh submission consumes it. Recovery must not offer the bare text.
+    let turn = start.turn_id;
+    handle.begin(start).await?;
+    drop(handle);
+    drop(store);
+    let store = SessionStore::open(&temp.0)?;
+    assert!(store
+        .context_pending(&actor, session, &branch.id)?
+        .is_empty());
+    let consumed = store
+        .recovery_hints(&actor, Some(session))?
+        .into_iter()
+        .find(|h| h.branch_id == branch.id)
+        .unwrap();
+    assert_eq!(consumed.kind, "llm_unknown");
+    assert!(matches!(
+        store.interactive_retry_for_turn(&actor, session, turn),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        store.authorize_retry(&actor, &consumed.operation_id),
+        Err(Error::Denied(_))
+    ));
+
+    // The original approval still works on a clean fork at the very same head.
+    let clean = store.fork(&actor, session, "clean", &op.origin_head)?;
+    let (view, handle) = store.activate(&actor, session, &clean.id)?;
     let _binding = handle.bind_retry_operation_scoped(op.id)?;
     handle
         .begin(TurnStart {
@@ -11101,7 +11179,12 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
         .as_nanos()
         .div_ceil(1000) as i64;
     let mut scheduled = None;
-    for status in [Some(429), Some(402), None] {
+    for (status, max_elapsed_ms) in [
+        (Some(429), Some(60_000)), // Server wait exceeds the original window.
+        (Some(429), Some(7_200_000)),
+        (Some(402), None),
+        (None, None),
+    ] {
         let mut a = Agent::builder(
             Arc::new(Rejected(status, until)),
             AgentOptions::new("fixture", "m"),
@@ -11109,8 +11192,11 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
         .build()?;
         let (session, branch) = store.create(a.actor(), "outage", binding())?;
         let (view, handle) = store.activate(a.actor(), &session.id, &branch.id)?;
-        handle.configure_next_retry(autonomous_retry_policy())?;
-        a.load_history(view.history, Some(Arc::new(handle)))?;
+        handle.configure_next_retry(RetryPolicy {
+            max_elapsed_ms,
+            ..autonomous_retry_policy()
+        })?;
+        a.load_history(view.history, Some(Arc::new(handle.clone())))?;
         let result = a.prompt("continue", pending(), |_| Ok(())).await?;
         assert_eq!(result.invocations.len(), 1);
         let hint = store
@@ -11118,9 +11204,10 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
             .remove(0);
         let op = store.durable_operation(a.actor(), &hint.operation_id)?;
         assert_eq!(op.unknown_attempts, 1);
-        if status == Some(429) {
+        if max_elapsed_ms == Some(7_200_000) {
             assert_eq!(op.next_retry_at, Some(micros));
-            scheduled = Some((a.actor().clone(), op.id));
+            let deadline = handle.pending_retries(1)?[0].deadline_at.unwrap();
+            scheduled = Some((a.actor().clone(), op.id, deadline));
         } else {
             assert!(op.next_retry_at.is_none());
             assert!(store
@@ -11130,7 +11217,7 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
     }
     drop(store);
     let store = SessionStore::open(&temp.0)?;
-    let (actor, op) = scheduled.unwrap();
+    let (actor, op, deadline) = scheduled.unwrap();
     assert_eq!(
         store.durable_operation(&actor, &op)?.next_retry_at,
         Some(micros)
@@ -11142,6 +11229,8 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
     let session = &scheduled.session_id;
     let claim = {
         let (_, receiver) = store.activate(&actor, session, &scheduled.branch_id)?;
+        assert_eq!(receiver.pending_retries(1)?[0].deadline_at, Some(deadline));
+        assert!(receiver.claim_pending_retry(1, "late", deadline)?.is_none());
         let current = store.branch_agent_snapshot(&actor, session, &scheduled.branch_id)?;
         let held = store.agent_admission(
             &actor,
@@ -11186,7 +11275,7 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
     drop(store);
     let store = SessionStore::open(&temp.0)?;
     assert!(store
-        .claim_due_autonomous_retry(&actor, "owner", i64::MAX)?
+        .claim_due_autonomous_retry(&actor, "owner", micros)?
         .is_none());
     let stopped = store.durable_operation(&actor, &op)?;
     assert_eq!((stopped.attempts, stopped.unknown_attempts), (1, 1));
@@ -11197,14 +11286,14 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
 #[cfg(feature = "pipelines")]
 #[tokio::test]
 async fn task_budget_parks_the_next_step_before_external_intent() -> Result<()> {
-    use aw_agent_core::budget::{ChatBudget, ChatScope, Period};
+    use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
     use aw_pipeline::{PipelineDefinition, PipelineStep};
     let (mut agent, calls, _) = agent();
     let actor = agent.actor().clone();
     let store = SessionStore::in_memory()?;
     store.install_chat_budgets(&[ChatScope::Task, ChatScope::Step].map(|scope| ChatBudget {
         scope,
-        attempts: 1,
+        limit: ChatLimit::Attempts(1),
         period: Period::Total,
         default: false,
         id: None,
@@ -11281,9 +11370,10 @@ async fn task_budget_parks_the_next_step_before_external_intent() -> Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn chat_budgets_intersect_and_count_durable_starts_across_reopen() -> Result<()> {
-    use aw_agent_core::budget::{ChatBudget, ChatScope, Period};
+    use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
     let temp = Temp::new();
     let store = SessionStore::open(&temp.0)?;
     let (mut a, calls, _) = agent();
@@ -11294,63 +11384,63 @@ async fn chat_budgets_intersect_and_count_durable_starts_across_reopen() -> Resu
         id: None,
         workspace: None,
         default: false,
-        attempts: 1,
+        limit: ChatLimit::Attempts(1),
         period: Period::Daily,
     };
     let rules = [
         ChatBudget {
             scope: ChatScope::Store,
-            attempts: 5,
+            limit: ChatLimit::Attempts(5),
             period: Period::Total,
             ..daily.clone()
         },
         ChatBudget {
             scope: ChatScope::User,
-            attempts: 3,
+            limit: ChatLimit::Attempts(3),
             ..daily.clone()
         },
         ChatBudget {
             scope: ChatScope::Organization,
-            attempts: 5,
+            limit: ChatLimit::Attempts(5),
             ..daily.clone()
         },
         ChatBudget {
             scope: ChatScope::Project,
-            attempts: 5,
+            limit: ChatLimit::Attempts(5),
             ..daily.clone()
         },
         ChatBudget {
             scope: ChatScope::UserWorkspace,
-            attempts: 3,
+            limit: ChatLimit::Attempts(3),
             workspace: Some(session.workspace_id.clone()),
             ..daily.clone()
         },
         ChatBudget {
             scope: ChatScope::Turn,
-            attempts: 1,
+            limit: ChatLimit::Attempts(1),
             ..daily.clone()
         },
         ChatBudget {
             scope: ChatScope::Workspace,
             period: Period::Monthly,
             id: Some(session.workspace_id.clone()),
-            attempts: 2,
+            limit: ChatLimit::Attempts(2),
             ..daily.clone()
         },
         ChatBudget {
             scope: ChatScope::Agent,
-            attempts: 3,
+            limit: ChatLimit::Attempts(3),
             ..daily.clone()
         },
         ChatBudget {
             default: true,
-            attempts: 0,
+            limit: ChatLimit::Attempts(0),
             ..daily.clone()
         },
         ChatBudget {
             default: true,
             workspace: Some(session.workspace_id.clone()),
-            attempts: 4,
+            limit: ChatLimit::Attempts(4),
             ..daily.clone()
         },
         // More generous per-Workspace default cannot override this hard cap.
@@ -15445,6 +15535,14 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
             needs_reconciliation: false,
         })
         .await?;
+    // An accepted control that never reached the journal and one that
+    // reached a boundary without a model start both remain unanswered.
+    let unapplied = journal.control_progress(&missing)?.unwrap();
+    assert_eq!(unapplied.status, aw_store::TurnStatus::Cancelled);
+    assert_eq!(unapplied.boundary, None);
+    let applied = journal.control_progress(&prior_acceptances[1])?.unwrap();
+    assert_eq!(applied.boundary, Some(AuthorityBoundaryKind::Interrupt));
+    assert_eq!((applied.model_admissions, applied.model_starts), (0, 0));
     // The missing boundary must not roll back independent applications.
     let fact = |id| store.authority_steer_fact(owner, &session.id, id);
     for _ in 0..2 {

@@ -1,9 +1,127 @@
-//! Chat-attempt admission under the same SQLite writer as InvocationStarted.
-//! The immutable starts are the debits, including interrupted attempts.
+//! Atomic admission at InvocationStarted. Starts debit the attempt allowance;
+//! the original invocation receipt holds bounded spend until settlement.
 use crate::{db, Error, PrincipalId, Result, SessionStore};
-use aw_agent_core::budget::{ChatBudget, ChatScope};
+use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// Independent units, never estimates. None means no evidence for that unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatSpend {
+    pub tokens: Option<u64>,
+    pub usd_micros: Option<u64>,
+}
+
+impl ChatSpend {
+    fn amount(self, limit: ChatLimit) -> Result<u64> {
+        match limit {
+            ChatLimit::Attempts(_) => Some(1),
+            ChatLimit::Tokens(_) => self.tokens,
+            ChatLimit::UsdMicros(_) => self.usd_micros,
+        }
+        .ok_or(Error::Denied(
+            "hard chat budget requires a trusted executor bound for every attempt",
+        ))
+    }
+
+    fn validate(self) -> Result<()> {
+        if [self.tokens, self.usd_micros]
+            .into_iter()
+            .flatten()
+            .any(|n| n > i64::MAX as u64)
+        {
+            return Err(Error::Limit("chat spend exceeds accounting range"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ChatBudgetPolicy {
+    rules: Box<[ChatBudget]>,
+    maximum: ChatSpend,
+}
+
+/// Private capability retained by the trusted execution owner, not the Agent.
+/// Settlement records authoritative costs, not permission to retry or spend.
+pub struct ChatBudgetOwner {
+    store: crate::WeakSessionStore,
+    scope: crate::store_scope::StoreScope,
+}
+
+/// Owner-only totals, in the unit of `limit`. No second usage ledger.
+#[derive(Debug)]
+pub struct ChatBalance {
+    pub scope: ChatScope,
+    pub limit: ChatLimit,
+    pub period: Period,
+    pub default: bool,
+    pub spent: u64,
+    pub held: u64,
+    /// Absent if some original dispatches lack a bound or a settlement.
+    pub available: Option<u64>,
+    pub renews_at: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+pub struct ChatBudgetStatus {
+    pub balances: Vec<ChatBalance>,
+    pub block: Option<ChatBudgetBlock>,
+}
+
+impl ChatBudgetOwner {
+    /// Observe the next ordinary Turn, including shared balances. Do not
+    /// forward shared usage to a participant merely because they may submit.
+    pub fn status(&self, handle: &crate::SessionHandle) -> Result<ChatBudgetStatus> {
+        let store = self
+            .store
+            .upgrade()
+            .ok_or(Error::Conflict("chat budget owner closed"))?;
+        if !store.shares_owner(&handle.store()) {
+            return Err(Error::Denied("chat budget belongs to a different owner"));
+        }
+        let mut balances = Vec::new();
+        let block = handle.next_budget(Some((&self.scope, &mut balances)))?;
+        Ok(ChatBudgetStatus { balances, block })
+    }
+
+    /// Settle a terminal invocation against its original dispatch period. Exact
+    /// duplicates are inert. Missing amounts leave their reservations in place.
+    pub fn settle(&self, session: &str, turn: u64, ordinal: u32, actual: ChatSpend) -> Result<()> {
+        actual.validate()?;
+        if actual == ChatSpend::default() {
+            return Err(Error::Denied(
+                "chat settlement requires an authoritative amount",
+            ));
+        }
+        let store = self
+            .store
+            .upgrade()
+            .ok_or(Error::Conflict("chat budget owner closed"))?;
+        let mut c = store.connection()?;
+        let tx = db(c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+        if crate::store_scope::StoreScope::load(&tx)? != self.scope {
+            return Err(Error::Conflict("chat budget owner no longer current"));
+        }
+        let changed = db(tx.execute(
+            "UPDATE invocation_receipts SET settled_tokens=coalesce(settled_tokens,?4),
+                settled_usd_micros=coalesce(settled_usd_micros,?5)
+             WHERE run_id=(SELECT id FROM runs WHERE session_id=?1 AND turn_id=?2)
+               AND ordinal=?3 AND state<>'started'
+               AND (?4 IS NULL OR (reserved_tokens IS NOT NULL AND (settled_tokens IS NULL OR settled_tokens=?4)))
+               AND (?5 IS NULL OR (reserved_usd_micros IS NOT NULL AND (settled_usd_micros IS NULL OR settled_usd_micros=?5)))",
+            params![session, turn, ordinal, actual.tokens, actual.usd_micros],
+        ))?;
+        if changed != 1 {
+            return Err(Error::Conflict(
+                "missing, active or conflicting chat reservation",
+            ));
+        }
+        db(tx.commit())?;
+        store.signal_event_wake();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ChatStep<'a> {
     pub session: &'a str,
     pub branch: &'a str,
@@ -16,6 +134,8 @@ pub(crate) struct ChatStep<'a> {
 #[derive(Debug)]
 pub struct ChatBudgetBlock {
     pub reason: Error,
+    /// Recheck when a reservation settles, even without a scheduled reset.
+    pub awaiting_settlement: bool,
     /// Latest applicable reset, in UTC Unix microseconds. None if any
     /// exhausted ceiling requires a policy change.
     pub renews_at: Option<i64>,
@@ -25,6 +145,13 @@ impl crate::SessionHandle {
     /// Check the next ordinary Turn in the current branch. No private usage
     /// counts or other principals' identifiers leave the budget owner.
     pub fn next_chat_budget_block(&self) -> Result<Option<ChatBudgetBlock>> {
+        self.next_budget(None)
+    }
+
+    fn next_budget(
+        &self,
+        report: Option<(&crate::store_scope::StoreScope, &mut Vec<ChatBalance>)>,
+    ) -> Result<Option<ChatBudgetBlock>> {
         let store = self.store();
         if store.inner.chat_budgets.get().is_none() {
             return Ok(None);
@@ -39,7 +166,15 @@ impl crate::SessionHandle {
                 crate::agent_owner::authorize_permission(tx, actor, agent, permission)?;
             }
             let turn = crate::session_in(tx, session)?.next_turn;
-            store.chat_budget_block(
+            let balances = if let Some((scope, balances)) = report {
+                if crate::store_scope::StoreScope::load(tx)? != *scope {
+                    return Err(Error::Conflict("chat budget owner no longer current"));
+                }
+                Some(balances)
+            } else {
+                None
+            };
+            store.evaluate_budget(
                 tx,
                 ChatStep {
                     session,
@@ -49,6 +184,9 @@ impl crate::SessionHandle {
                     retry: None,
                 },
                 crate::now(),
+                None,
+                None,
+                balances,
             )
         })
     }
@@ -61,17 +199,125 @@ impl SessionStore {
         if rules.is_empty() {
             return Ok(());
         }
+        self.install_bounded_chat_budgets(rules, ChatSpend::default())
+            .map(drop)
+    }
+
+    /// Bind a configured runtime to its owner's policy. Empty configuration
+    /// adds no limit and cannot clear a policy already installed by the host.
+    pub fn ensure_chat_budgets(&self, rules: &[ChatBudget]) -> Result<()> {
+        if rules.is_empty() {
+            return Ok(());
+        }
+        if self.inner.chat_budgets.get().is_none() {
+            match self.install_chat_budgets(rules) {
+                Err(Error::Conflict(_)) => (), // Another installer may have won.
+                result => return result,
+            }
+        }
+        if self
+            .inner
+            .chat_budgets
+            .get()
+            .is_some_and(|p| p.rules.as_ref() == rules)
+        {
+            Ok(())
+        } else {
+            Err(Error::Conflict(
+                "execution owner has different chat budgets",
+            ))
+        }
+    }
+
+    /// The executor must enforce this maximum across *every* possible chat
+    /// invocation, including hidden provider work and delegated calls. Do not
+    /// use a user preference, average, price estimate or output cap as proof.
+    /// Unsupported side calls fail closed under monetary or token ceilings.
+    pub fn install_bounded_chat_budgets(
+        &self,
+        rules: &[ChatBudget],
+        maximum: ChatSpend,
+    ) -> Result<ChatBudgetOwner> {
         ChatBudget::validate_all(rules)?;
+        maximum.validate()?;
+        for rule in rules {
+            maximum.amount(rule.limit)?;
+        }
         if self.trusted_local_direct() {
             return Err(Error::Denied(
                 "chat budgets require a single execution owner",
             ));
         }
-        let _writer = self.connection()?;
+        let writer = self.connection()?;
+        let scope = crate::store_scope::StoreScope::load(&writer)?;
+        // Budgeted execution has just one owner connection. These bindings
+        // cannot outlive it, renew a lease, or authorize delivery on reopen.
+        db(writer.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS chat_queue_holds (
+                 scope_key TEXT PRIMARY KEY, generation INTEGER NOT NULL,
+                 process_id TEXT NOT NULL, store_generation INTEGER NOT NULL,
+                 session_id TEXT NOT NULL, branch_id TEXT NOT NULL,
+                 turn_id INTEGER NOT NULL, actor TEXT NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TEMP VIEW IF NOT EXISTS live_chat_queue_holds AS
+             SELECT q.*,min(l.expires_at,coalesce(p.lease_expires_at,l.expires_at)) AS expires_at
+             FROM chat_queue_holds q
+             JOIN main.local_coordination_leases l ON l.scope_kind='write'
+               AND l.scope_key=q.scope_key AND l.generation=q.generation
+               AND l.holder_process_id=q.process_id AND l.store_generation=q.store_generation
+             JOIN main.local_process_incarnations p ON p.process_id=q.process_id
+               AND p.store_generation=q.store_generation
+             WHERE l.state='active' AND p.state='active';",
+        ))?;
         self.inner
             .chat_budgets
-            .set(rules.into())
-            .map_err(|_| Error::Conflict("chat budgets already installed"))
+            .set(ChatBudgetPolicy {
+                rules: rules.into(),
+                maximum,
+            })
+            .map_err(|_| Error::Conflict("chat budgets already installed"))?;
+        Ok(ChatBudgetOwner {
+            store: self.downgrade(),
+            scope,
+        })
+    }
+
+    pub(crate) fn hold_queue_budget_in(
+        &self,
+        c: &Connection,
+        lease: &crate::LocalCoordinationLease,
+        step: ChatStep<'_>,
+    ) -> Result<()> {
+        if self.inner.chat_budgets.get().is_some() {
+            db(c.execute(
+                "INSERT OR REPLACE INTO temp.chat_queue_holds
+                 (scope_key,generation,process_id,store_generation,session_id,branch_id,turn_id,actor)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![lease.scope_key, lease.generation, lease.holder_process_id, lease.store_generation,
+                        step.session, step.branch, step.turn, step.actor.as_str()],
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn chat_reservation(&self) -> ChatSpend {
+        self.inner
+            .chat_budgets
+            .get()
+            .map_or_else(ChatSpend::default, |p| p.maximum)
+    }
+
+    pub(crate) fn require_unmetered_model_allowed(&self) -> Result<()> {
+        if self.inner.chat_budgets.get().is_some_and(|p| {
+            p.rules
+                .iter()
+                .any(|r| !matches!(r.limit, ChatLimit::Attempts(_)))
+        }) {
+            return Err(Error::Denied(
+                "hard chat budget cannot bound this auxiliary model call",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn chat_budget_block(
@@ -92,15 +338,41 @@ impl SessionStore {
         at: i64,
         pipeline: Option<(&str, &str)>,
     ) -> Result<Option<ChatBudgetBlock>> {
-        let Some(rules) = self.inner.chat_budgets.get() else {
+        self.evaluate_budget(c, step, at, pipeline, None, None)
+    }
+
+    /// Only the journal may exchange this Run's provisional slot for intent.
+    pub(crate) fn invocation_budget_block(
+        &self,
+        c: &Connection,
+        step: ChatStep<'_>,
+        at: i64,
+        run: &str,
+    ) -> Result<Option<ChatBudgetBlock>> {
+        self.evaluate_budget(c, step, at, None, Some(run), None)
+    }
+
+    fn evaluate_budget(
+        &self,
+        c: &Connection,
+        step: ChatStep<'_>,
+        at: i64,
+        pipeline: Option<(&str, &str)>,
+        replacing: Option<&str>,
+        mut balances: Option<&mut Vec<ChatBalance>>,
+    ) -> Result<Option<ChatBudgetBlock>> {
+        let Some(policy) = self.inner.chat_budgets.get() else {
             return Ok(None);
         };
-        let (workspace, organization, project): (String, String, String) = db(c.query_row(
-            "SELECT s.workspace_id,w.domain_id,json_extract(s.binding_json,'$.working_directory')
-             FROM sessions s JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE s.id=?1",
-            [step.session],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ))?;
+        let rules = &policy.rules;
+        let (workspace, organization, project, has_queue_holds): (String, String, String, bool) =
+            db(c.query_row(
+                "SELECT s.workspace_id,w.domain_id,s.project_key,
+                        EXISTS(SELECT 1 FROM temp.live_chat_queue_holds WHERE expires_at>?2)
+                 FROM sessions s JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE s.id=?1",
+                params![step.session, at],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ))?;
         // A stable user can submit as a legacy principal, a linked identity
         // or the canonical principal. Revocation must not erase past starts.
         let user_rule =
@@ -125,28 +397,129 @@ impl SessionStore {
             None
         };
         let actor = stable.as_ref().unwrap_or(step.actor).as_str();
-        let mut blocked = None;
+        // Use the original intent time. Do not admit starts in a rolled-back
+        // period that would disappear as soon as the clock caught up.
+        let latest: Option<i64> = if rules.iter().any(|r| r.period != Period::Total) {
+            db(c.query_row(
+                "SELECT max(created_at) FROM run_events WHERE kind='invocation_started'",
+                [],
+                |r| r.get(0),
+            ))?
+        } else {
+            None
+        };
+        // A verified overrun invalidates that executor maximum, including
+        // after renewal. Preserve the actual; a new owner must correct the bound.
+        let overruns: ChatSpend = if policy.maximum != ChatSpend::default() {
+            db(c.query_row("SELECT
+                (SELECT max(settled_tokens) FROM invocation_receipts WHERE settled_tokens>reserved_tokens),
+                (SELECT max(settled_usd_micros) FROM invocation_receipts WHERE settled_usd_micros>reserved_usd_micros)",
+                [], |r| Ok(ChatSpend { tokens: r.get(0)?, usd_micros: r.get(1)? })))?
+        } else {
+            ChatSpend::default()
+        };
+        let mut blocked: Option<ChatBudgetBlock> = None;
         let mut check = |rule: &ChatBudget, id: &str, turn: u64| -> Result<()> {
             if !rule.applies(rules, &workspace, |selector| {
-                selector == id || (user_rule(rule) && aliases.iter().any(|alias| alias == selector))
+                selector == id
+                    || (rule.scope == ChatScope::Project
+                        && std::path::Path::new(selector) == std::path::Path::new(id))
+                    || (user_rule(rule) && aliases.iter().any(|alias| alias == selector))
             }) {
                 return Ok(());
             }
             let (start, end) = rule.period.window(at)?;
-            if rule.attempts != 0 && !exhausted(c, rule, id, &workspace, turn, start)? {
-                return Ok(());
+            let maximum = policy.maximum.amount(rule.limit)?;
+            let limit = rule.limit.amount();
+            let impossible = limit == 0 || maximum > limit;
+            let exceeded = match rule.limit {
+                ChatLimit::Tokens(_) => overruns.tokens,
+                ChatLimit::UsdMicros(_) => overruns.usd_micros,
+                ChatLimit::Attempts(_) => None,
             }
-            let renews_at = if rule.attempts == 0 { None } else { end };
-            // The last applicable renewal wins. A total or zero cap never
-            // wakes on a timer just because a different rule rolls over.
-            if blocked.as_ref().is_none_or(|prior: &ChatBudgetBlock| {
-                prior.renews_at.is_some() && (renews_at.is_none() || renews_at > prior.renews_at)
-            }) {
-                blocked = Some(ChatBudgetBlock {
-                    reason: exhausted_error(rule.scope),
-                    renews_at,
+            .is_some_and(|actual| actual > maximum);
+            let rollback = end.is_some_and(|boundary| latest.is_some_and(|t| t >= boundary));
+            let usage = if (impossible || exceeded || rollback) && balances.is_none() {
+                Usage::default()
+            } else {
+                usage(
+                    c,
+                    rule,
+                    id,
+                    &workspace,
+                    turn,
+                    Window {
+                        start,
+                        checked_at: at,
+                        has_queue_holds,
+                        maximum,
+                        replacing,
+                        report: balances.is_some(),
+                    },
+                )?
+            };
+            let available = (!usage.unknown)
+                .then(|| limit.saturating_sub(usage.spent).saturating_sub(usage.held));
+            if let Some(report) = &mut balances {
+                report.push(ChatBalance {
+                    scope: rule.scope,
+                    limit: rule.limit,
+                    period: rule.period,
+                    default: rule.default,
+                    spent: usage.spent,
+                    held: usage.held,
+                    available,
+                    renews_at: end,
                 });
             }
+            if !impossible && !exceeded && !rollback && available.is_some_and(|n| n >= maximum) {
+                return Ok(());
+            }
+            let renews_at = if impossible || exceeded {
+                None
+            } else if rollback {
+                latest
+            } else {
+                end
+            };
+            let awaiting_settlement = !impossible
+                && !exceeded
+                && !rollback
+                && !usage.unknown
+                && usage.held > 0
+                && usage.spent <= limit - maximum;
+            // Recheck all rules when this blocker clears. Wait for a mandatory
+            // reset before watching holds; a total *hold* isn't a permanent stop.
+            if let Some(prior) = &blocked {
+                let priority =
+                    |settles: bool, reset: Option<i64>| (!settles, reset.unwrap_or(i64::MAX));
+                if priority(prior.awaiting_settlement, prior.renews_at)
+                    >= priority(awaiting_settlement, renews_at)
+                {
+                    return Ok(());
+                }
+            }
+            let reason = if exceeded {
+                Error::Limit("chat settlement exceeded the trusted executor bound")
+            } else if rollback {
+                Error::Limit("chat budget clock moved behind a recorded period")
+            } else {
+                match rule.limit {
+                    ChatLimit::Attempts(_) => exhausted_error(rule.scope),
+                    _ if maximum > limit => {
+                        Error::Limit("one chat request exceeds the entire budget")
+                    }
+                    ChatLimit::Tokens(_) => Error::Limit("chat token budget exhausted or reserved"),
+                    ChatLimit::UsdMicros(_) => {
+                        Error::Limit("chat USD budget exhausted or reserved")
+                    }
+                }
+            };
+            blocked = Some(ChatBudgetBlock {
+                reason,
+                renews_at,
+                awaiting_settlement,
+            });
             Ok(())
         };
         for rule in rules.iter() {
@@ -168,6 +541,7 @@ impl SessionStore {
             matches!(
                 r.scope,
                 ChatScope::Session
+                    | ChatScope::Project
                     | ChatScope::Agent
                     | ChatScope::Turn
                     | ChatScope::Task
@@ -179,6 +553,9 @@ impl SessionStore {
         let tracks_tasks = rules
             .iter()
             .any(|r| matches!(r.scope, ChatScope::Task | ChatScope::Step));
+        let tracks_operations = tracks_tasks || rules.iter().any(|r| r.scope == ChatScope::Agent);
+        let tracks_projects = rules.iter().any(|r| r.scope == ChatScope::Project);
+        let mut ancestor_projects = Vec::new();
         let mut parent = None;
         for depth in 0..=crate::DelegationLimits::MAX_DEPTH {
             let (session, branch, turn) = parent.as_ref().map_or(
@@ -186,21 +563,58 @@ impl SessionStore {
                 |(s, b, t): &(String, String, u64)| (s.as_str(), b.as_str(), *t),
             );
             let retry = if depth == 0 { step.retry } else { None };
+            // A managed worktree can have a different directory. It draws
+            // from its own project and every delegating project's ceiling.
+            if depth != 0 && tracks_projects {
+                let ancestor: String = db(c.query_row(
+                    "SELECT project_key FROM sessions WHERE id=?1",
+                    [session],
+                    |r| r.get(0),
+                ))?;
+                if ancestor != project && !ancestor_projects.contains(&ancestor) {
+                    for rule in rules.iter().filter(|r| r.scope == ChatScope::Project) {
+                        check(rule, &ancestor, turn)?;
+                    }
+                    ancestor_projects.push(ancestor);
+                }
+            }
+            let next: Option<(String, String, u64)> = db(c
+                .query_row(
+                    "SELECT parent_session_id,parent_branch_id,parent_turn_id
+                     FROM subagent_sessions WHERE child_session_id=?1",
+                    [session],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional())?;
+            // A retry can carry delegation even without an Agent rule. Before
+            // Run admission its operation comes from the retry binding.
+            let operation: Option<(String, String)> = if tracks_operations || next.is_some() {
+                db(c.query_row(
+                    "SELECT id,origin_branch_id FROM llm_operations
+                         WHERE session_id=?1 AND id=coalesce(?2,(SELECT operation_id FROM runs
+                             WHERE session_id=?1 AND branch_id=?3 AND turn_id=?4))",
+                    params![session, retry, branch, turn],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional())?
+            } else {
+                None
+            };
+            let origin = operation
+                .as_ref()
+                .map(|(_, b)| b.as_str())
+                .filter(|b| *b != branch);
             if tracks_tasks {
                 let current = if depth == 0 { pipeline } else { None };
-                let linked: Option<(String, String)> = if current.is_some() {
-                    None
-                } else {
-                    db(c.query_row(
-                        "SELECT a.run_id,a.id FROM pipeline_step_attempts a
-                         JOIN runs r ON r.id=a.native_run_id
-                         WHERE r.operation_id=coalesce(?1,
-                           (SELECT operation_id FROM runs WHERE session_id=?2 AND turn_id=?3))",
-                        params![retry, session, turn],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional())?
+                let linked = match &operation {
+                    Some((id, _)) => pipeline_link(c, session, id)?,
+                    None => None,
                 };
+                if current.is_some() && linked.is_some() {
+                    return Err(Error::Conflict(
+                        "chat operation already has a pipeline link",
+                    ));
+                }
                 if let Some((task, step)) =
                     current.or_else(|| linked.as_ref().map(|(t, s)| (t.as_str(), s.as_str())))
                 {
@@ -213,34 +627,31 @@ impl SessionStore {
                     }
                 }
             }
-            // A retry fork and its delegated descendants consume both the
-            // executing and original Agent allowance. Still just one event.
-            let origin: Option<String> = if rules.iter().any(|r| r.scope == ChatScope::Agent) {
-                db(c.query_row(
-                    "SELECT o.origin_branch_id FROM llm_operations o WHERE o.session_id=?1 AND o.id=coalesce(?2,
-                     (SELECT operation_id FROM runs WHERE session_id=?1 AND turn_id=?3)) AND o.origin_branch_id<>?4",
-                    params![session,retry,turn,branch], |r| r.get(0)).optional())?
-            } else {
-                None
-            };
             for rule in rules.iter() {
                 match rule.scope {
                     ChatScope::Session | ChatScope::Turn => check(rule, session, turn)?,
                     ChatScope::Agent => {
                         check(rule, branch, turn)?;
-                        if let Some(id) = origin.as_deref() {
+                        if let Some(id) = origin {
                             check(rule, id, turn)?;
                         }
                     }
                     _ => (),
                 }
             }
-            parent = db(c.query_row(
-                "SELECT parent_session_id,parent_branch_id,parent_turn_id FROM subagent_sessions WHERE child_session_id=?1",
-                [session],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
-            if parent.is_none() {
+            let Some((parent_session, parent_branch, _)) = &next else {
+                return Ok(blocked);
+            };
+            // History-only siblings share the Session, not the delegation.
+            let delegated = crate::agent_owner::delegated_child_branch(
+                c,
+                session,
+                crate::agent_owner::AgentKey::new(parent_session, parent_branch),
+            )?;
+            if branch != delegated && origin != Some(delegated.as_str()) {
                 return Ok(blocked);
             }
+            parent = next;
         }
         Err(Error::Denied(
             "chat budget ancestry exceeds delegation depth",
@@ -248,69 +659,192 @@ impl SessionStore {
     }
 }
 
-fn exhausted(
+// Native Run links are unique, but retries share an operation.
+fn pipeline_link(
+    c: &Connection,
+    session: &str,
+    operation: &str,
+) -> Result<Option<(String, String)>> {
+    let mut query = db(c.prepare_cached(
+        "SELECT a.run_id,a.id FROM runs r
+         JOIN pipeline_step_attempts a ON a.native_run_id=r.id
+         WHERE r.session_id=?1 AND r.operation_id=?2 LIMIT 2",
+    ))?;
+    let mut rows = db(query.query(params![session, operation]))?;
+    let Some(row) = db(rows.next())? else {
+        return Ok(None);
+    };
+    let link = (db(row.get(0))?, db(row.get(1))?);
+    if db(rows.next())?.is_some() {
+        return Err(Error::Storage(
+            "ambiguous pipeline links for chat operation",
+        ));
+    }
+    Ok(Some(link))
+}
+
+#[derive(Default)]
+struct Usage {
+    spent: u64,
+    held: u64,
+    unknown: bool,
+}
+
+struct Window<'a> {
+    start: i64,
+    checked_at: i64,
+    has_queue_holds: bool,
+    maximum: u64,
+    replacing: Option<&'a str>,
+    report: bool,
+}
+
+fn usage(
     c: &Connection,
     rule: &ChatBudget,
     id: &str,
     workspace: &str,
     turn: u64,
-    start: i64,
-) -> Result<bool> {
+    window: Window<'_>,
+) -> Result<Usage> {
     // Include later starts on clock rollback. Stop at the cap rather than
     // summing the entire history. Only constant predicates enter the SQL.
+    // Seed all direct Runs (including every branch for a Session or project).
+    // At each delegation follow only the exact child Agent or its retries.
+    // UNION keeps a Run reached both directly and by delegation a single debit.
+    macro_rules! with_descendants {
+        ($root:expr) => {
+            concat!(
+                "r.id IN (WITH RECURSIVE tree(id,session_id,branch_id,turn_id) AS (
+                    SELECT root.id,root.session_id,root.branch_id,root.turn_id FROM runs root WHERE ",
+                $root,
+                " UNION
+                    SELECT child.id,child.session_id,child.branch_id,child.turn_id FROM tree
+                    JOIN subagent_sessions a ON a.parent_session_id=tree.session_id
+                        AND a.parent_branch_id=tree.branch_id AND a.parent_turn_id=tree.turn_id
+                    JOIN runs child ON child.session_id=a.child_session_id
+                    LEFT JOIN llm_operations o ON o.id=child.operation_id AND o.session_id=child.session_id
+                    WHERE EXISTS (
+                        SELECT 1 FROM agent_state_current p JOIN agent_state_current d
+                          ON d.parent_agent_ref=('/d:' || p.domain_handle || '/i:' || p.identity_handle ||
+                                                 '/p:' || p.project_handle || '/a:' || p.agent_handle)
+                        WHERE p.session_id=a.parent_session_id AND p.branch_id=a.parent_branch_id
+                          AND d.session_id=child.session_id AND d.branch_id IN (child.branch_id,o.origin_branch_id)
+                    )
+                ) SELECT id FROM tree)"
+            )
+        };
+    }
+    // Keep the Task and Step lookups indexed; retries share the original operation.
+    macro_rules! pipeline_runs {
+        ($selector:literal) => {
+            with_descendants!(concat!(
+                "(root.session_id,root.operation_id) IN (
+                    SELECT original.session_id,original.operation_id FROM pipeline_step_attempts a
+                    JOIN main.runs original ON original.id=a.native_run_id WHERE ",
+                $selector,
+                "=?1)"
+            ))
+        };
+    }
     let predicate = match rule.scope {
         ChatScope::Store => "1",
         ChatScope::Organization => "r.session_id IN (SELECT s.id FROM sessions s JOIN workspaces w ON w.workspace_id=s.workspace_id WHERE w.domain_id=?1)",
-        ChatScope::User | ChatScope::UserWorkspace => "json_extract(e.payload,'$.identity.actor') IN (
+        ChatScope::User | ChatScope::UserWorkspace => "CASE WHEN e.seq IS NULL THEN json_extract(r.identity_json,'$.actor')
+            ELSE json_extract(e.payload,'$.identity.actor') END IN (
             SELECT ?1 UNION ALL SELECT external_key FROM user_identities
             WHERE substr(?1,1,5)='user:' AND user_id=substr(?1,6)
         ) AND (?6=0 OR r.session_id IN (SELECT id FROM sessions WHERE workspace_id=?2))",
         ChatScope::Workspace => "r.session_id IN (SELECT id FROM sessions WHERE workspace_id=?1)",
-        ChatScope::Project => "r.session_id IN (SELECT id FROM sessions WHERE json_extract(binding_json,'$.working_directory')=?1)",
-        ChatScope::Session => "r.session_id IN (WITH RECURSIVE tree(id) AS (
-            VALUES(?1) UNION SELECT child_session_id FROM subagent_sessions JOIN tree ON parent_session_id=tree.id
-        ) SELECT id FROM tree)",
-        ChatScope::Agent => "(r.branch_id=?1 OR r.operation_id IN (SELECT id FROM llm_operations WHERE origin_branch_id=?1)
-            OR r.session_id IN (WITH RECURSIVE tree(id) AS (
-            SELECT a.child_session_id FROM subagent_sessions a
-            LEFT JOIN runs parent ON parent.session_id=a.parent_session_id AND parent.turn_id=a.parent_turn_id
-            LEFT JOIN llm_operations o ON o.id=parent.operation_id
-            WHERE a.parent_branch_id=?1 OR o.origin_branch_id=?1
-            UNION SELECT child_session_id FROM subagent_sessions JOIN tree ON parent_session_id=tree.id
-        ) SELECT id FROM tree))",
-        ChatScope::Task | ChatScope::Step => "(r.id IN (WITH RECURSIVE
-            roots(operation_id) AS (
-                SELECT original.operation_id FROM pipeline_step_attempts a
-                JOIN runs original ON original.id=a.native_run_id
-                WHERE CASE WHEN ?6 THEN a.run_id ELSE a.id END=?1
-            ), tree(id,session_id,turn_id) AS (
-                SELECT id,session_id,turn_id FROM runs WHERE operation_id IN roots
-                UNION SELECT child.id,child.session_id,child.turn_id FROM tree
-                    JOIN subagent_sessions a ON a.parent_session_id=tree.session_id AND a.parent_turn_id=tree.turn_id
-                    JOIN runs child ON child.session_id=a.child_session_id
-            ) SELECT id FROM tree))",
-        ChatScope::Turn => "((r.session_id=?1 AND r.turn_id=?3) OR r.session_id IN (WITH RECURSIVE tree(id) AS (
-            SELECT child_session_id FROM subagent_sessions WHERE parent_session_id=?1 AND parent_turn_id=?3
-            UNION SELECT child_session_id FROM subagent_sessions JOIN tree ON parent_session_id=tree.id
-        ) SELECT id FROM tree))",
+        ChatScope::Project => with_descendants!(
+            "root.session_id IN (SELECT id FROM sessions WHERE project_key=?1)"
+        ),
+        ChatScope::Session => with_descendants!("root.session_id=?1"),
+        ChatScope::Agent => with_descendants!(
+            "root.session_id=(SELECT session_id FROM branches WHERE id=?1)
+             AND (root.branch_id=?1 OR EXISTS (SELECT 1 FROM llm_operations o
+                 WHERE o.id=root.operation_id AND o.session_id=root.session_id AND o.origin_branch_id=?1))"
+        ),
+        ChatScope::Task => pipeline_runs!("a.run_id"),
+        ChatScope::Step => pipeline_runs!("a.id"),
+        ChatScope::Turn => with_descendants!("root.session_id=?1 AND root.turn_id=?3"),
     };
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM runs r JOIN run_events e ON e.run_id=r.id
-         WHERE e.kind='invocation_started' AND e.created_at>=?4 AND {predicate} LIMIT 1 OFFSET ?5)"
+    let narrow = rule.scope == ChatScope::UserWorkspace;
+    // Keep indexed Run lookups when no live Queue hold needs the union.
+    // Only pending usage sees the holds; completed ancestors still link children.
+    let queue = if window.has_queue_holds {
+        "WITH runs AS NOT MATERIALIZED (
+            SELECT id,session_id,branch_id,turn_id,operation_id,identity_json,status FROM main.runs
+            UNION ALL
+            SELECT scope_key,session_id,branch_id,turn_id,NULL,json_object('actor',actor),'running'
+              FROM temp.live_chat_queue_holds WHERE expires_at>?8
+         ) "
+    } else {
+        ""
+    };
+    let pending = format!(
+        "{queue}SELECT count(*) FROM runs r
+         LEFT JOIN run_events e ON e.run_id=r.id AND e.kind='invocation_started'
+         WHERE r.status='running' AND e.seq IS NULL AND r.id IS NOT ?7 AND {predicate}"
     );
+    // Only constants enter SQL. For monetary and token ceilings a missing
+    // reservation in this period is unknown, never a zero-cost request.
+    let amounts = match rule.limit {
+        ChatLimit::Attempts(_) => None,
+        ChatLimit::Tokens(_) => Some("i.settled_tokens,i.reserved_tokens"),
+        ChatLimit::UsdMicros(_) => Some("i.settled_usd_micros,i.reserved_usd_micros"),
+    };
+    let filter = format!("WHERE e.kind='invocation_started' AND e.created_at>=?4 AND {predicate}");
+    let sql = match amounts {
+        None => format!("SELECT count(*) FROM (SELECT 1 FROM runs r JOIN run_events e ON e.run_id=r.id {filter} LIMIT ?5)"),
+        Some(columns) => format!("SELECT {columns} FROM runs r JOIN run_events e ON e.run_id=r.id
+            LEFT JOIN invocation_receipts i ON i.run_id=r.id AND i.ordinal=json_extract(e.payload,'$.ordinal') {filter}"),
+    };
     let mut statement = db(c.prepare_cached(&sql))?;
-    let limit = rule.attempts - 1;
-    match rule.scope {
-        ChatScope::Task | ChatScope::Step | ChatScope::User | ChatScope::UserWorkspace => {
-            let narrow = matches!(rule.scope, ChatScope::Task | ChatScope::UserWorkspace);
-            db(
-                statement.query_row(params![id, workspace, turn, start, limit, narrow], |r| {
-                    r.get(0)
-                }),
-            )
-        }
-        _ => db(statement.query_row(params![id, workspace, turn, start, limit], |r| r.get(0))),
+    let limit = rule.limit.amount();
+    let stop = if window.report { -1 } else { limit as i64 };
+    let args = params![
+        id,
+        workspace,
+        turn,
+        window.start,
+        stop,
+        narrow,
+        window.replacing,
+        window.checked_at
+    ];
+    let mut pending = db(c.prepare_cached(&pending))?;
+    let pending_args = &args[..pending.parameter_count()];
+    let provisional: u64 = db(pending.query_row(pending_args, |r| r.get(0)))?;
+    let args = &args[..statement.parameter_count()];
+    let mut usage = Usage {
+        held: provisional
+            .checked_mul(window.maximum)
+            .ok_or(Error::Limit("chat spend exceeds accounting range"))?,
+        ..Usage::default()
+    };
+    if amounts.is_none() {
+        usage.spent = db(statement.query_row(args, |r| r.get(0)))?;
+        return Ok(usage);
     }
+    let mut rows = db(statement.query(args))?;
+    while let Some(row) = db(rows.next())? {
+        let (total, debit) = if let Some(settled) = db(row.get::<_, Option<u64>>(0))? {
+            (&mut usage.spent, settled)
+        } else if let Some(hold) = db(row.get::<_, Option<u64>>(1))? {
+            (&mut usage.held, hold)
+        } else {
+            usage.unknown = true;
+            continue;
+        };
+        *total = total
+            .checked_add(debit)
+            .ok_or(Error::Limit("chat spend exceeds accounting range"))?;
+        if !window.report && usage.spent >= limit {
+            break;
+        }
+    }
+    Ok(usage)
 }
 
 fn exhausted_error(scope: ChatScope) -> Error {

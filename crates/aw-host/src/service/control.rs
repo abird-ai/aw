@@ -2089,7 +2089,6 @@ fn job_lookup(
                     aw_store::TurnAttachment::Pending => aw_control::TurnAttachment::Pending,
                     aw_store::TurnAttachment::Attached => aw_control::TurnAttachment::Attached,
                     aw_store::TurnAttachment::Conflict => aw_control::TurnAttachment::Conflict,
-                    aw_store::TurnAttachment::Unattached => aw_control::TurnAttachment::Unattached,
                 },
                 provider_dispatch_unknown: view.provider_dispatch_unknown,
                 result: view.result.map(|result| aw_control::TurnResult {

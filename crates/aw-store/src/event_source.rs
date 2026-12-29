@@ -9,12 +9,10 @@ use crate::{
     Result,
 };
 use aw_agent_core::EventSchemaRef;
-use aw_tools::{event_subject::EventSubject, job_event::SourceEventBook};
+use aw_tools::event_subject::EventSubject;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest as _, Sha256};
 
-const STORE_SCHEMA_VERSION: i64 = 45;
-const DELIVERY_CUTOVER_SCHEMA_VERSION: i64 = 54;
 const MAX_EVENTS_PER_TRANSITION: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -98,10 +96,6 @@ pub(crate) fn emit_custom_event(
             "DL-200 Event emission requires an existing Store transaction",
         ));
     }
-    let schema_version = schema_version(connection)?;
-    if schema_version < STORE_SCHEMA_VERSION {
-        return Err(Error::Storage("custom Event schema is not active"));
-    }
     if turn == Some(0) || !name.starts_with('#') {
         return Err(Error::Denied(
             "custom Event publication requires a #name and valid Turn provenance",
@@ -130,11 +124,7 @@ pub(crate) fn emit_custom_event(
         }
     }
 
-    let event_rev = reserve_revision(connection, source_ref, schema_version)?;
-    #[cfg(test)]
-    if schema_version < DELIVERY_CUTOVER_SCHEMA_VERSION {
-        crate::agent_job_events::v53::record_publication(connection, source_ref, event_rev, &[])?;
-    }
+    let event_rev = reserve_revision(connection, source_ref)?;
     let causal = event_causal::descendant_event_scope(connection, source_ref, turn, actor)?;
     let (causal_root, causal_hop) = match causal {
         event_causal::DescendantEventScope::Fresh => (None, 0),
@@ -186,39 +176,9 @@ pub(crate) fn emit_custom_event(
     }))
 }
 
-pub(crate) fn seed_legacy_sources(connection: &Connection) -> Result<()> {
-    let mut query = db(connection.prepare(
-        "SELECT source_ref,event_book_json
-         FROM agent_job_event_sources
-         ORDER BY source_ref",
-    ))?;
-    let rows = db(query.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    }))?;
-    for row in rows {
-        let (source_ref, encoded) = db(row)?;
-        EventSubject::encode(&source_ref, "changed")
-            .map_err(|_| Error::Storage("legacy Event source ref is not canonical"))?;
-        let book: SourceEventBook = serde_json::from_str(&encoded)
-            .map_err(|_| Error::Storage("cannot decode legacy Event source revision state"))?;
-        book.validate().map_err(Error::Storage)?;
-        let next_event_rev = book.next_event_revision().map_err(Error::Storage)?;
-        db(connection.execute(
-            "INSERT INTO event_sources_current(
-                 source_ref,next_event_rev,delivery_cutover_rev,updated_at
-             ) VALUES(?1,?2,NULL,?3)",
-            params![source_ref, next_event_rev, now()],
-        ))?;
-    }
-    Ok(())
-}
-
 pub(crate) fn next_event_revision(connection: &Connection, source_ref: &str) -> Result<u64> {
     EventSubject::encode(source_ref, "changed")
         .map_err(|_| Error::Storage("Event source ref is not canonical"))?;
-    if schema_version(connection)? < STORE_SCHEMA_VERSION {
-        return Ok(1);
-    }
     db(connection.query_row(
         "SELECT COALESCE(
              (SELECT next_event_rev FROM event_sources_current WHERE source_ref=?1),
@@ -279,10 +239,6 @@ pub(crate) fn emit_from(
             "DL-200 Event emission requires an existing Store transaction",
         ));
     }
-    let schema_version = schema_version(connection)?;
-    if schema_version < STORE_SCHEMA_VERSION {
-        return Ok(None);
-    }
     if matches!(origin, SystemOrigin::Source(_, Some(0))) {
         return Err(Error::Storage("invalid Event Turn provenance"));
     }
@@ -308,13 +264,7 @@ pub(crate) fn emit_from(
         }
     }
 
-    let event_rev = reserve_revision(connection, source_ref, schema_version)?;
-    #[cfg(test)]
-    if schema_version < DELIVERY_CUTOVER_SCHEMA_VERSION {
-        crate::agent_job_events::v53::record_publication(
-            connection, source_ref, event_rev, events,
-        )?;
-    }
+    let event_rev = reserve_revision(connection, source_ref)?;
     let (actor, turn, causal) = match origin {
         SystemOrigin::Source(actor, turn) => (
             Some(actor),
@@ -356,91 +306,18 @@ pub(crate) fn emit_from(
     Ok(Some(event_rev))
 }
 
-#[cfg(test)]
-pub(crate) fn legacy_delivery_admission_open(
-    connection: &Connection,
-    source_ref: &str,
-) -> Result<bool> {
-    if schema_version(connection)? >= DELIVERY_CUTOVER_SCHEMA_VERSION {
-        return Ok(false);
-    }
-    Ok(delivery_cutover_revision(connection, source_ref)?.is_none())
-}
-
-pub(crate) fn delivery_cutover_revision(
-    connection: &Connection,
-    source_ref: &str,
-) -> Result<Option<u64>> {
-    let mut query = db(connection.prepare_cached(
-        "SELECT delivery_cutover_rev FROM event_sources_current WHERE source_ref=?1",
-    ))?;
-    db(query.query_row([source_ref], |row| row.get(0)).optional()).map(Option::flatten)
-}
-
-pub(crate) fn cutover_delivery_in(
-    connection: &Connection,
-    source_ref: &str,
-    expected_next_event_rev: u64,
-) -> Result<u64> {
-    let current: Option<(u64, Option<u64>)> = db(connection
-        .query_row(
-            "SELECT next_event_rev,delivery_cutover_rev
-             FROM event_sources_current WHERE source_ref=?1",
-            [source_ref],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional())?;
-    let Some((next_event_rev, cutover)) = current else {
-        return Err(Error::Storage(
-            "legacy Event source has no DL-200 source revision owner",
-        ));
-    };
-    if next_event_rev != expected_next_event_rev {
-        return Err(Error::Storage(
-            "legacy and DL-200 Event source revisions diverged before cutover",
-        ));
-    }
-    if let Some(cutover) = cutover {
-        if cutover != next_event_rev {
-            return Err(Error::Storage(
-                "stored Event delivery cutover is inconsistent",
-            ));
-        }
-        return Ok(cutover);
-    }
-    let changed = db(connection.execute(
-        "UPDATE event_sources_current
-         SET delivery_cutover_rev=?1,updated_at=?2
-         WHERE source_ref=?3 AND next_event_rev=?1 AND delivery_cutover_rev IS NULL",
-        params![next_event_rev, now(), source_ref],
-    ))?;
-    if changed != 1 {
-        return Err(Error::Conflict(
-            "Event delivery cutover changed concurrently",
-        ));
-    }
-    Ok(next_event_rev)
-}
-
-fn schema_version(connection: &Connection) -> Result<i64> {
-    db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))
-}
-
 // Caller validated the source as part of its Event subject and holds the
-// publication transaction. Only a newly born source gets a new cutover fence.
-fn reserve_revision(connection: &Connection, source_ref: &str, version: i64) -> Result<u64> {
-    let born_cutover = (version >= DELIVERY_CUTOVER_SCHEMA_VERSION).then_some(1u64);
+// publication transaction.
+fn reserve_revision(connection: &Connection, source_ref: &str) -> Result<u64> {
     let mut statement = db(connection.prepare_cached(
-        "INSERT INTO event_sources_current(source_ref,next_event_rev,delivery_cutover_rev,updated_at)
-         VALUES(?1,2,?2,?3)
+        "INSERT INTO event_sources_current(source_ref,next_event_rev,updated_at)
+         VALUES(?1,2,?2)
          ON CONFLICT(source_ref) DO UPDATE SET next_event_rev=next_event_rev+1,updated_at=excluded.updated_at
-         WHERE next_event_rev>=1 AND next_event_rev<?4 AND typeof(next_event_rev)='integer'
+         WHERE next_event_rev>=1 AND next_event_rev<?3 AND typeof(next_event_rev)='integer'
          RETURNING next_event_rev-1",
     ))?;
     let allocated = db(statement
-        .query_row(params![source_ref, born_cutover, now(), i64::MAX], |row| {
-            row.get(0)
-        })
+        .query_row(params![source_ref, now(), i64::MAX], |row| row.get(0))
         .optional())?;
     if let Some(revision) = allocated {
         return Ok(revision);

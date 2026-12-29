@@ -1,6 +1,6 @@
-//! Real configured empty-baseline task restore. SQLite CLI is used only
-//! in the explicit fault fixture, with the Store owner stopped, to fail
-//! final publication after original encrypted custody. No runtime hook.
+//! Real configured empty-baseline task restore. After RPC opens the Store,
+//! the fixture uses SQLite CLI to fail final publication after encrypted
+//! task custody. No runtime hook.
 use super::{frame, frames, Temp};
 use aw::{config, sessions};
 use aw_agent_core::PrincipalId;
@@ -9,10 +9,10 @@ use aw_store_api::SessionBackend;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     net::TcpListener,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
 };
 
 #[test]
@@ -125,17 +125,18 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
         c.current_dir(&controller_root);
         c
     };
-    let run = |mut c: Command, input: &[u8]| -> Output {
-        let mut child = c
-            .stdin(Stdio::piped())
+    let spawn = |mut c: Command| {
+        c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    };
+    let finish = |mut child: Child, input: &[u8]| -> Output {
         child.stdin.take().unwrap().write_all(input).unwrap();
         child.wait_with_output().unwrap()
     };
-    let rpc_with = |path: &Path, args: &[&str], requests: &[Value]| {
+    let start_rpc = |path: &Path, args: &[&str]| {
         let mut c = command();
         c.args(["rpc", "--agent-stdio", "--agent-actor-owner", "--state-dir"])
             .arg(&state)
@@ -161,11 +162,14 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
             ])
             .arg(path)
             .args(args);
+        spawn(c)
+    };
+    let rpc_with = |path: &Path, args: &[&str], requests: &[Value]| {
         let input = requests
             .iter()
             .map(|r| format!("{r}\n"))
             .collect::<String>();
-        frames(&run(c, input.as_bytes()))
+        frames(&finish(start_rpc(path, args), input.as_bytes()))
     };
     let rpc = |path: &Path, requests: &[Value]| rpc_with(path, &[], requests);
     fn reply<'a>(events: &'a [Value], id: &str, kind: &str) -> &'a Value {
@@ -197,7 +201,7 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
         if actor_owner {
             c.arg("--agent-actor-owner");
         }
-        let events = frames(&run(c, request.as_bytes()));
+        let events = frames(&finish(spawn(c), request.as_bytes()));
         assert_eq!(
             events[0]["data"]["capabilities"]["actor_query"],
             actor_owner
@@ -246,7 +250,7 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
                     &controller,
                 ])
                 .args(args);
-            run(c, payload)
+            finish(spawn(c), payload)
         };
     let offline = |path: &Path, checkpoint: &str, id: &str, mode: &str, payload: &[u8]| {
         offline_with(path, checkpoint, id, mode, payload, &[])
@@ -360,14 +364,25 @@ fn configured_empty_baseline_tasks_recover_and_abandon_original_custody() {
     };
     let interrupt = |path: &Path, args: &[&str], request: Value| -> Value {
         let id = request["id"].as_str().unwrap();
+        // Store open validates the exact catalog. Wait for hello before
+        // installing the fault, with the restore request still unsent.
+        let mut child = start_rpc(path, args);
+        let mut hello = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut hello)
+            .unwrap();
+        let hello: Value = serde_json::from_str(&hello).expect("RPC hello after Store open");
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["data"]["capabilities"]["checkpoint_restore"], true);
         sql("CREATE TRIGGER fixture_fail_baseline BEFORE INSERT ON audit
             WHEN NEW.action='construction.preparation'
               AND json_extract(NEW.data_json,'$.operation')='checkpoint_restore'
               AND json_extract(NEW.data_json,'$.state')='applied'
             BEGIN SELECT RAISE(ABORT,'fixture baseline publication'); END;");
-        let events = rpc_with(path, args, std::slice::from_ref(&request));
-        reply(&events, id, "error");
+        let output = finish(child, format!("{request}\n").as_bytes());
         sql("DROP TRIGGER fixture_fail_baseline");
+        let events = frames(&output);
+        assert_eq!(reply(&events, id, "error")["needs_inspection"], true);
         let receipt: Value = serde_json::from_str(&sql(&format!(
             "SELECT data_json FROM audit WHERE action='construction.preparation'
              AND json_extract(data_json,'$.request_id')='rpc:stdio:checkpoint-restore:{id}'

@@ -348,25 +348,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_extension_state_migrates_empty_and_reopens_after_exact_cas() {
+    fn agent_extension_state_starts_empty_and_reopens_after_exact_cas() {
         let temp = PrivateTemp::new();
         let actor = PrincipalId::new("internal:fixture:state-owner").unwrap();
         let (session, branch, agent) = {
-            let v77 = SessionStore::open(&temp.0).unwrap();
-            let fixture = create(&v77, &actor, &temp.0);
-            // Represent v77 with the original Agent and no v78 objects.
-            v77.connection()
-                .unwrap()
-                .execute_batch(
-                    "ALTER TABLE agent_event_inputs RENAME COLUMN source_scope_ref TO source_agent_ref;
-                     DROP TABLE agent_extension_state_log;
-                     UPDATE store_meta SET value='77' WHERE key='schema_epoch';
-                     UPDATE schema_meta SET schema_epoch=77,activation_epoch=77;
-                     UPDATE migration_lease SET current_epoch=77;
-                     PRAGMA user_version=77;",
-                )
-                .unwrap();
-            fixture
+            let store = SessionStore::open(&temp.0).unwrap();
+            create(&store, &actor, &temp.0)
         };
         let root = ExtensionRegistry::new();
         let key = declare(&root, "native:1", 1);
@@ -429,14 +416,6 @@ mod tests {
             Err(Error::Unavailable("original State Store closed"))
         ));
         let store = SessionStore::open(&temp.0).unwrap();
-        assert_eq!(
-            store
-                .connection()
-                .unwrap()
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            crate::LATEST_SCHEMA_VERSION
-        );
         let compatible = declare(&root, "native:2", 1);
         assert_eq!(
             bind(&store, &compatible).get().unwrap(),

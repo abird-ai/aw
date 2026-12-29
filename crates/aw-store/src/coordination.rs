@@ -10,7 +10,7 @@ const QUEUE_ROOT_PREFIX: &str = "queue-execution:";
 pub(crate) const ORDINARY_ACCESS_SCOPE: &str = "store:ordinary-access";
 const LIVE_LEASE_HELD: &str = "local coordination lease is held by another live process";
 const ORDINARY_MAINTENANCE: &str =
-    "store migration/maintenance is active; ordinary access is temporarily fenced";
+    "store maintenance is active; ordinary access is temporarily fenced";
 const ADMISSION_MAINTENANCE: &str =
     "store maintenance lease is active; local write/effect admission is fenced";
 
@@ -1349,7 +1349,7 @@ pub(crate) fn acquire_maintenance(
     purpose: &str,
     ttl: Duration,
 ) -> Result<LocalMaintenanceLease> {
-    if !matches!(purpose, "migration" | "backup" | "restore" | "maintenance") {
+    if !matches!(purpose, "backup" | "restore" | "maintenance") {
         return Err(Error::Config("invalid local maintenance purpose".into()));
     }
     let ttl = duration_micros(ttl)?;
@@ -1363,9 +1363,7 @@ pub(crate) fn acquire_maintenance(
         |r| Ok((r.get(0)?, r.get(1)?)),
     ))?;
     if current.0 == "active" {
-        return Err(Error::Conflict(
-            "another local migration/maintenance lease is active",
-        ));
+        return Err(Error::Conflict("another local maintenance lease is active"));
     }
     let blockers: i64 = db(tx.query_row(
         "SELECT count(*) FROM local_coordination_leases
@@ -1832,11 +1830,11 @@ mod tests {
             .is_err());
 
         assert!(b
-            .acquire_local_maintenance_lease("migration", Duration::from_secs(1))
+            .acquire_local_maintenance_lease("maintenance", Duration::from_secs(1))
             .is_err());
         b.settle_local_lease(&write2, false).unwrap();
         assert!(b
-            .acquire_local_maintenance_lease("migration", Duration::from_secs(1))
+            .acquire_local_maintenance_lease("maintenance", Duration::from_secs(1))
             .is_err());
         b.resolve_local_execution_hazard(
             "effect:unknown",
@@ -1846,7 +1844,7 @@ mod tests {
         .unwrap();
 
         let maintenance = b
-            .acquire_local_maintenance_lease("migration", Duration::from_secs(1))
+            .acquire_local_maintenance_lease("maintenance", Duration::from_secs(1))
             .unwrap();
         assert!(b
             .acquire_local_write_lease("new-write", Duration::from_secs(1))
@@ -1968,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn active_writer_excludes_migration_and_backup_maintenance() {
+    fn active_writer_excludes_maintenance_and_backup() {
         let path = temp_state("maintenance-writer");
         let backup = path.with_extension("maintenance-backup.sqlite3");
         let owner = SessionStore::open(&path).unwrap();
@@ -1980,12 +1978,12 @@ mod tests {
         assert!(owner.backup(&backup).is_err());
         assert!(!backup.exists());
         assert!(owner
-            .acquire_local_maintenance_lease("migration", Duration::from_secs(1))
+            .acquire_local_maintenance_lease("maintenance", Duration::from_secs(1))
             .is_err());
 
         writer.settle_local_lease(&write, false).unwrap();
-        let migration = owner
-            .acquire_local_maintenance_lease("migration", Duration::from_secs(1))
+        let maintenance = owner
+            .acquire_local_maintenance_lease("maintenance", Duration::from_secs(1))
             .unwrap();
         assert!(writer
             .acquire_local_write_lease("workspace:new-write", Duration::from_secs(1))
@@ -1993,7 +1991,7 @@ mod tests {
         assert!(writer
             .create(&actor(), "must be fenced by maintenance", binding())
             .is_err());
-        owner.release_local_maintenance_lease(&migration).unwrap();
+        owner.release_local_maintenance_lease(&maintenance).unwrap();
         owner.backup(&backup).unwrap();
 
         drop(writer);

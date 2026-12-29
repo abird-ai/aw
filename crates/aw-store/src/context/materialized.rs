@@ -639,8 +639,16 @@ mod tests {
             )
             .unwrap();
         assert!(pending.pending_id.is_some());
+        let alias = stable_user_principal(&fact.materialized_by_user_id).unwrap();
+        assert_eq!(
+            store
+                .context_application(&alias, "pending-1")
+                .unwrap()
+                .pending_id,
+            pending.pending_id
+        );
         assert!(store
-            .context_pending(&actor, &session.id, &applied.branch.id)
+            .context_pending(&alias, &session.id, &applied.branch.id)
             .unwrap()
             .iter()
             .any(|(_, artifact_id)| artifact_id == &second.artifact.id));

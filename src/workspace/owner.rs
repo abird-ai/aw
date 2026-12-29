@@ -2012,9 +2012,11 @@ mod branch_reader_tests {
         saved.handle.configure_next_retry(aw_store::RetryPolicy {
             mode: aw_store::RetryMode::Autonomous,
             max_attempts: 2,
+            max_elapsed_ms: None,
             retry_unknown: true,
             initial_backoff_ms: 0,
             max_backoff_ms: 0,
+            periodic_ms: None,
         })?;
         lose_response(&mut host, "keep input".into(), PromptSource::Interactive)?;
         let due = saved.handle.pending_retries(1)?.remove(0);

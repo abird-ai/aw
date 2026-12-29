@@ -164,8 +164,6 @@ fn session_manifest_roots(
          SELECT disclosure_manifest FROM agent_event_inputs
          WHERE recipient_session_id=?1 AND disclosure_manifest IS NOT NULL
          UNION
-         SELECT manifest_digest FROM legacy_event_input_compat WHERE session_id=?1
-         UNION
          SELECT d.manifest_digest FROM node_context_disclosure d
          JOIN nodes n ON n.id=d.node_id WHERE n.session_id=?1
          LIMIT ?2",

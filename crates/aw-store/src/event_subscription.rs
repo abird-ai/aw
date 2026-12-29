@@ -5,7 +5,7 @@
 //! EventInputs, run delivery workers or acknowledge EventHandlers.
 
 use crate::{
-    agent_owner, db, event_authority, event_cutover, event_input,
+    agent_owner, db, event_authority, event_input,
     event_placement::{self, EventSelectorPlacement},
     event_projection, event_retention,
     event_scan::{self, EventAuthorization, EventScanFence, EventScanResult, MAX_EVENT_SCAN_ROWS},
@@ -29,8 +29,7 @@ struct WakeSourceReadiness {
 }
 
 enum Delivery<'a> {
-    // Absent epoch: original v54 translation only, not attached recovery.
-    Wake(&'a EventSubscriptionView, Option<StorePos>, Option<u64>),
+    Wake(&'a EventSubscriptionView, Option<StorePos>, u64),
     DirectoryWatch {
         caller: &'a PrincipalId,
         job: &'a str,
@@ -318,7 +317,6 @@ impl SessionStore {
             if changed != 1 {
                 return Err(Error::Conflict("Event subscription changed concurrently"));
             }
-            event_cutover::retire_translation_in(tx, recipient_ref, Some(pattern.as_str()))?;
             return Ok(update(
                 recipient_ref,
                 pattern.as_str(),
@@ -370,7 +368,6 @@ impl SessionStore {
         let baseline = projection.indexed_through.get();
 
         if existing.is_some() {
-            event_cutover::retire_translation_in(tx, recipient_ref, Some(pattern.as_str()))?;
             db(tx.execute(
                 "DELETE FROM event_one_shot_subscriptions
                  WHERE recipient_ref=?1 AND subject=?2 AND delivery_id IS NULL",
@@ -615,7 +612,6 @@ impl SessionStore {
                AND i.event_position>?6 AND i.event_position<=?9 AND i.recipient_access_generation=?8
                AND i.recipient_session_id=?10 AND i.recipient_branch_id=?11
                AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.event_input_delivery_id=i.delivery_id)
-               AND NOT EXISTS(SELECT 1 FROM event_legacy_input_compat l WHERE l.delivery_id=i.delivery_id)
              ORDER BY i.event_position LIMIT ?7"
         ))?;
         let mut rows = db(query.query(params![
@@ -753,18 +749,8 @@ impl SessionStore {
             &rule.recipient_ref,
             &rule.subject,
             limit,
-            Delivery::Wake(rule, None, Some(writer_epoch)),
+            Delivery::Wake(rule, None, writer_epoch),
         )
-    }
-
-    /// Catch up a live v54 translation without requiring an attached driver.
-    /// Commits accepted Inputs, not Queue custody or a wake signal.
-    pub fn catch_up_translated_event_wake(
-        &self,
-        rule: &EventSubscriptionView,
-        limit: usize,
-    ) -> Result<()> {
-        self.sweep_event_wake(rule, limit, None, || Ok(()), |_| Ok(()))
     }
 
     /// Recover unconsumed Inputs under the attached driver's original epoch.
@@ -808,22 +794,6 @@ impl SessionStore {
             check()?;
             return recover(self.event_wake_tail()?.get());
         }
-        self.sweep_event_wake(rule, limit, Some(writer_epoch), &check, recover)
-    }
-
-    fn event_wake_tail(&self) -> Result<StorePos> {
-        let connection = self.connection()?;
-        Ok(event_projection::snapshot(&connection)?.indexed_through)
-    }
-
-    fn sweep_event_wake(
-        &self,
-        rule: &EventSubscriptionView,
-        limit: usize,
-        writer_epoch: Option<u64>,
-        check: impl Fn() -> Result<()>,
-        mut recover: impl FnMut(u64) -> Result<()>,
-    ) -> Result<()> {
         let tail = self.event_wake_tail()?;
         loop {
             check()?;
@@ -840,6 +810,11 @@ impl SessionStore {
             }
             recover(run.through)?;
         }
+    }
+
+    fn event_wake_tail(&self) -> Result<StorePos> {
+        let connection = self.connection()?;
+        Ok(event_projection::snapshot(&connection)?.indexed_through)
     }
 
     /// Check the Store tail so quiet streams can advance past unrelated Events before retention.
@@ -945,18 +920,13 @@ impl SessionStore {
             _ => {}
         }
         if let Delivery::Wake(rule, _, epoch) = delivery {
-            if let Some(epoch) = epoch {
-                let (session, _) = agent_owner::key_for_ref(tx, recipient_ref)?;
-                crate::workspace_writer::verify_writer_epoch_for_session(tx, &session, epoch)?;
-            }
+            let (session, _) = agent_owner::key_for_ref(tx, recipient_ref)?;
+            crate::workspace_writer::verify_writer_epoch_for_session(tx, &session, epoch)?;
             if subscription.generation != rule.generation
                 || subscription.authority_ref != rule.authority_ref
                 || subscription.created_by != rule.created_by
                 || subscription.state != "active"
             {
-                if epoch.is_none() {
-                    return Err(Error::Conflict("Event subscription replaced before wake"));
-                }
                 // A racing sweeper may already have accepted this one-shot.
                 // Let the caller recover that exact input without scanning a
                 // newer generation that reused the subject.
@@ -1000,17 +970,6 @@ impl SessionStore {
         }
 
         let once = is_once(tx, &subscription)?;
-        // The writer transaction pins both routes. Epoch-free catch-up is
-        // only for a captured compatibility rule, not native wake recovery.
-        let translation = if once {
-            None
-        } else {
-            event_input::legacy_compat(tx, &subscription)?
-        };
-        if matches!(delivery, Delivery::Wake(_, _, None)) && translation.is_none() {
-            return Err(Error::Conflict("Event wake has no live translation"));
-        }
-
         let creator = PrincipalId::new(subscription.created_by.clone())?;
         let scope = StoreScope::load(tx)?;
         if subscription.store_id != scope.id().as_str()
@@ -1055,14 +1014,6 @@ impl SessionStore {
             return Ok(run);
         }
 
-        use event_input::DeliveryRoute::{Native, Translated};
-        // Give an authorized translated wake its original scheduling hint
-        // when both routes name one Input. Native still checks its own grant.
-        let (primary, secondary) = match translation.as_ref() {
-            None => (Native(None), None),
-            Some(rule) if rule.shadow_existing => (Translated(rule), Some(Native(Some(rule)))),
-            Some(rule) => (Translated(rule), None),
-        };
         let mut fence = EventScanFence::capture(tx)?;
         if let Delivery::Wake(_, Some(ceiling), _) = delivery {
             fence.ceiling = Some(ceiling);
@@ -1073,7 +1024,7 @@ impl SessionStore {
         let mut authority_cache =
             HashMap::<String, EventAuthorization<agent_owner::AgentAccessEvidence>>::new();
 
-        'scan: while terminal < limit && examined < MAX_EVENT_SCAN_ROWS {
+        while terminal < limit && examined < MAX_EVENT_SCAN_ROWS {
             let remaining = MAX_EVENT_SCAN_ROWS - examined;
             let result = event_scan::scan_events(
                 tx,
@@ -1107,36 +1058,23 @@ impl SessionStore {
                         source_evidence,
                         candidate_evidence,
                     } = *candidate;
-                    // A native cursor (including a wildcard) can predate cutover.
-                    // Only the migration may bridge a revision owned by the old book.
-                    if crate::event_source::delivery_cutover_revision(tx, &event.source.reference)?
-                        .is_some_and(|first| event.event_rev < first)
-                    {
-                        run.skipped += 1;
-                        terminal += 1;
-                        position = event.position;
-                        continue;
-                    }
-                    for route in std::iter::once(primary).chain(secondary) {
-                        let admission = event_input::admit_subscription_candidate(
-                            tx,
-                            &subscription,
-                            &event,
-                            &source_evidence,
-                            &candidate_evidence,
-                            route,
-                        )?;
-                        match record_admission(&mut run, admission) {
-                            AdmissionProgress::Terminal => {}
-                            AdmissionProgress::Blocked => {
-                                run.blocked = true;
-                                break 'scan;
-                            }
-                            AdmissionProgress::Stale => {
-                                lag_subscription_in(tx, &subscription, "placement_stale")?;
-                                run.lagged = true;
-                                break 'scan;
-                            }
+                    let admission = event_input::admit_subscription_candidate(
+                        tx,
+                        &subscription,
+                        &event,
+                        &source_evidence,
+                        &candidate_evidence,
+                    )?;
+                    match record_admission(&mut run, admission) {
+                        AdmissionProgress::Terminal => {}
+                        AdmissionProgress::Blocked => {
+                            run.blocked = true;
+                            break;
+                        }
+                        AdmissionProgress::Stale => {
+                            lag_subscription_in(tx, &subscription, "placement_stale")?;
+                            run.lagged = true;
+                            break;
                         }
                     }
                     if once && !run.ready_inputs.is_empty() {
@@ -1206,7 +1144,7 @@ impl SessionStore {
     }
 }
 
-pub(crate) fn subscription_view(
+fn subscription_view(
     recipient_ref: impl Into<String>,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<EventSubscriptionView> {
@@ -1331,11 +1269,7 @@ fn lag_subscription_in(
             "Event subscription lag state changed concurrently",
         ));
     }
-    event_cutover::retire_translation_in(
-        connection,
-        &subscription.recipient_ref,
-        Some(&subscription.subject),
-    )
+    Ok(())
 }
 
 /// Recipient lifecycle fence used by the Agent close owners.
@@ -1347,7 +1281,6 @@ pub(crate) fn disable_recipient_in(
     connection: &rusqlite::Connection,
     recipient_ref: &str,
 ) -> Result<usize> {
-    event_cutover::retire_translation_in(connection, recipient_ref, None)?;
     db(connection.execute(
         "UPDATE event_subscriptions_current
          SET state='disabled',lag_reason=NULL,updated_at=?1
@@ -1527,10 +1460,6 @@ mod tests {
 
         // One previously accepted Input without a signal, then two scan windows.
         publish()?;
-        assert!(matches!(
-            store.catch_up_translated_event_wake(&rule, 2),
-            Err(Error::Conflict("Event wake has no live translation"))
-        ));
         assert!(matches!(
             store.reconcile_event_wake(
                 &actor,

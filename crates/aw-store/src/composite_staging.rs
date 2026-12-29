@@ -7,7 +7,10 @@
 // by shipping code until atomic publication + offline restore are verified.
 #![allow(dead_code)]
 
-use crate::{db, secret_custody_inventory, SessionStore, StoreMode};
+use crate::{
+    db, secret_custody_inventory, store_scope::StoreScope, SessionStore, StoreMode, APPLICATION_ID,
+    LATEST_SCHEMA_VERSION,
+};
 use aw_agent_core::{Error, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -26,7 +29,6 @@ const CAPTURE_ID: &str = "aw-INTERNAL-PARTIAL-NOT-RECOVERABLE";
 /// SAME-FILESYSTEM, no-overwrite publication. This is NOT a general user CLI,
 /// remote/model grant or safe cold-restore implementation.
 const COMPLETE_FORMAT: &str = "aw.operator-composite";
-const COMPLETE_V1: u32 = 1;
 const COMPLETE_V2: u32 = 2;
 /// AW-P6-10S: private inert marker required at every restored destination.
 /// Normal SessionStore::open and trusted-local direct mode reject it BEFORE
@@ -37,20 +39,6 @@ const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PRIVATE_ITEMS: usize = 32_768;
 const ITEM_LIMIT: u64 = 64 * 1024 + 6 + 12 + 16;
-const LEGACY_SQLITE_SCHEMA: i64 = 33;
-const SQLITE_APPLICATION: i64 = 0x41575333;
-
-fn supported_sqlite_schema(schema: i64) -> bool {
-    schema == LEGACY_SQLITE_SCHEMA || schema == crate::LATEST_SCHEMA_VERSION
-}
-
-fn complete_version_for_schema(schema: i64) -> Option<u32> {
-    match schema {
-        LEGACY_SQLITE_SCHEMA => Some(COMPLETE_V1),
-        current if current == crate::LATEST_SCHEMA_VERSION => Some(COMPLETE_V2),
-        _ => None,
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,8 +85,7 @@ impl CompleteManifest {
     fn from_verified_partial(partial: PartialManifest, restore_generation: u64) -> Self {
         Self {
             format: COMPLETE_FORMAT.into(),
-            version: complete_version_for_schema(partial.schema)
-                .expect("verified partial has a supported SQLite schema"),
+            version: COMPLETE_V2,
             complete: true,
             store_id: partial.store_id,
             restore_generation,
@@ -154,7 +141,7 @@ impl PartialCapture {
 
     /// AW-P6-10R: explicit ORIGINAL owner-only complete-manifest publication,
     /// still PRIVATE to the Store. No CLI, RPC, model Tool or restore entrypoint
-    /// exists. Final V1 data is sensitive: SQLite plaintext + decryptable vault.
+    /// exists. Final data is sensitive: SQLite plaintext + decryptable vault.
     /// A fault after rename returns Err but MUST NOT unlink the named artifact.
     #[cfg(target_os = "linux")]
     fn publish_complete<F>(
@@ -171,23 +158,10 @@ impl PartialCapture {
                 "complete publication requires original exclusive Store owner",
             ));
         }
-        let _process = owner.coordinated_process()?;
-        // The publication is an explicit local owner action, not a copied
-        // private stage that a *different* authenticated Store can promote.
+        // Only the same live Store and generation can publish the capture.
         let partial = self.verify()?;
-        let store_id: String = {
-            let connection = owner
-                .inner
-                .conn
-                .lock()
-                .map_err(|_| Error::Storage("original owner SQLite lock poisoned"))?;
-            db(connection.query_row(
-                "SELECT value FROM store_meta WHERE key='store_id'",
-                [],
-                |row| row.get(0),
-            ))?
-        };
-        if store_id != partial.store_id {
+        let scope = owner.validated_store_scope()?;
+        if scope.id().as_str() != partial.store_id {
             return Err(Error::Denied(
                 "operator Store identity differs from captured original SQLite",
             ));
@@ -213,19 +187,18 @@ impl PartialCapture {
                 "operator composite destination already exists",
             ));
         }
-        // Build a DISTINCT stable complete V1 contract; never just toggle
-        // the old partial marker and pretend the image is recoverable.
+        // A complete manifest is distinct from the internal partial marker.
         let generation = inspect_restore_generation(&self.directory.join("sessions.sqlite3"))?;
-        if generation != _process.store_generation {
+        if generation != scope.restore_generation() {
             return Err(Error::Denied(
                 "source owner generation differs from snapshot at publication",
             ));
         }
         let completed = CompleteManifest::from_verified_partial(partial, generation);
         let encoded = serde_json::to_vec(&completed)
-            .map_err(|_| Error::Storage("failed to encode original complete manifest V1"))?;
+            .map_err(|_| Error::Storage("failed to encode original complete manifest"))?;
         if encoded.len() > MAX_MANIFEST_BYTES {
-            return Err(Error::Limit("complete V1 manifest exceeds 8MiB"));
+            return Err(Error::Limit("complete manifest exceeds 8MiB"));
         }
         let final_manifest = self.directory.join("manifest.json");
         let mut output = aw_platform::open_private_new(&final_manifest)?;
@@ -274,8 +247,8 @@ fn verify_partial_directory(directory: &Path) -> Result<PartialManifest> {
         .map_err(|_| Error::Denied("invalid internal partial capture manifest"))?;
     if manifest.format != CAPTURE_ID
         || manifest.complete
-        || !supported_sqlite_schema(manifest.schema)
-        || manifest.application_id != SQLITE_APPLICATION
+        || manifest.schema != LATEST_SCHEMA_VERSION
+        || manifest.application_id != APPLICATION_ID
         || manifest.store_id.is_empty()
         || manifest.files.is_empty()
         || manifest.files.len() > MAX_PRIVATE_ITEMS + 2
@@ -288,8 +261,6 @@ fn verify_partial_directory(directory: &Path) -> Result<PartialManifest> {
         directory,
         "manifest.partial.json",
         &manifest.store_id,
-        manifest.application_id,
-        manifest.schema,
         manifest.active_items,
         manifest.unreferenced_items,
         &manifest.files,
@@ -370,8 +341,9 @@ fn verify_complete_payload(directory: &Path) -> Result<CompleteManifest> {
         .map_err(|_| Error::Denied("invalid operator-composite manifest"))?;
     if manifest.format != COMPLETE_FORMAT
         || !manifest.complete
-        || complete_version_for_schema(manifest.schema) != Some(manifest.version)
-        || manifest.application_id != SQLITE_APPLICATION
+        || manifest.version != COMPLETE_V2
+        || manifest.schema != LATEST_SCHEMA_VERSION
+        || manifest.application_id != APPLICATION_ID
         || manifest.store_id.is_empty()
         || manifest.files.is_empty()
         || manifest.files.len() > MAX_PRIVATE_ITEMS + 2
@@ -380,22 +352,17 @@ fn verify_complete_payload(directory: &Path) -> Result<CompleteManifest> {
             "unsupported or incomplete operator-composite manifest",
         ));
     }
-    verify_manifest_payload(
+    let generation = verify_manifest_payload(
         directory,
         "manifest.json",
         &manifest.store_id,
-        manifest.application_id,
-        manifest.schema,
         manifest.active_items,
         manifest.unreferenced_items,
         &manifest.files,
     )?;
-    if manifest.restore_generation == 0
-        || manifest.restore_generation
-            != inspect_restore_generation(&directory.join("sessions.sqlite3"))?
-    {
+    if manifest.restore_generation != generation {
         return Err(Error::Denied(
-            "original restore generation differs from completed V1 receipt",
+            "original restore generation differs from completed receipt",
         ));
     }
     Ok(manifest)
@@ -408,12 +375,10 @@ fn verify_manifest_payload(
     directory: &Path,
     manifest_name: &str,
     store_id: &str,
-    application_id: i64,
-    schema: i64,
     active_items: usize,
     unreferenced_items: usize,
     files: &[FileReceipt],
-) -> Result<()> {
+) -> Result<u64> {
     let mut unique = BTreeSet::new();
     let mut total = 0u64;
     for entry in files {
@@ -520,27 +485,19 @@ fn verify_manifest_payload(
         require_exact_entries(&secrets, &secrets_expected)?;
     }
     require_exact_entries(directory, &root_expected)?;
-    let (actual_id, actual_application, actual_schema) =
-        inspect_sqlite(&directory.join("sessions.sqlite3"))?;
-    if actual_id != store_id || actual_application != application_id || actual_schema != schema {
+    let (image, scope) = inspect_sqlite(&directory.join("sessions.sqlite3"))?;
+    if scope.id().as_str() != store_id {
         return Err(Error::Denied("captured original SQLite identity changed"));
     }
-    // AW-P6-10Q: the decisive independent boundary. Re-open ONLY the STAGED
-    // read-only supported SQLite image and the STAGED, owner-private SecretStore.
-    // Reuse the SAME O active-reference/version/AEAD/Queue-digest validator
-    // as the live maintenance-gated Store; do not trust manifest hashes alone.
-    // This does NOT create a new key or run the original Agent/Queue/Tool.
-    let image = db(Connection::open_with_flags(
-        directory.join("sessions.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ))?;
+    // Check active references, AEAD and Queue digests on the same read-only
+    // staged image, not just manifest hashes. Never create a key or run work.
     let actual = secret_custody_inventory::verify_existing_secret_custody(&image, directory)?;
     if actual.active_unique != active_items || actual.unreferenced_items != unreferenced_items {
         return Err(Error::Denied(
             "staged active encrypted custody differs from original receipt counts",
         ));
     }
-    Ok(())
+    Ok(scope.restore_generation())
 }
 
 impl Drop for PartialCapture {
@@ -612,52 +569,15 @@ fn copy_private(source: &Path, target: &Path, limit: u64, name: &str) -> Result<
 }
 
 fn inspect_restore_generation(path: &Path) -> Result<u64> {
-    let original = aw_platform::open_private_existing(path, false)?;
-    drop(original);
-    let c = db(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ))?;
-    let value: String = db(c.query_row(
-        "SELECT value FROM store_meta WHERE key='restore_generation'",
-        [],
-        |row| row.get(0),
-    ))?;
-    let generation = value
-        .parse::<u64>()
-        .map_err(|_| Error::Denied("original SQLite restore generation is not valid"))?;
-    if generation == 0 {
-        return Err(Error::Denied(
-            "original SQLite restore generation cannot be zero",
-        ));
-    }
-    Ok(generation)
+    let image = crate::open_private_snapshot(path)?;
+    Ok(crate::validate_current_schema(&image)?.restore_generation())
 }
 
-fn inspect_sqlite(path: &Path) -> Result<(String, i64, i64)> {
-    let file = aw_platform::open_private_existing(path, false)?;
-    drop(file);
-    let connection = db(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ))?;
-    let check: String = db(connection.query_row("PRAGMA quick_check", [], |r| r.get(0)))?;
-    if check != "ok" {
-        return Err(Error::Denied("partial SQLite integrity check failed"));
-    }
-    let id: String = db(connection.query_row(
-        "SELECT value FROM store_meta WHERE key='store_id'",
-        [],
-        |r| r.get(0),
-    ))?;
-    let application: i64 = db(connection.pragma_query_value(None, "application_id", |r| r.get(0)))?;
-    let schema: i64 = db(connection.pragma_query_value(None, "user_version", |r| r.get(0)))?;
-    if !supported_sqlite_schema(schema) || application != SQLITE_APPLICATION {
-        return Err(Error::Denied(
-            "partial SQLite has unsupported schema/application",
-        ));
-    }
-    Ok((id, application, schema))
+fn inspect_sqlite(path: &Path) -> Result<(Connection, StoreScope)> {
+    let image = crate::open_private_snapshot(path)?;
+    let scope = crate::validate_live_image(&image)?;
+    crate::validate_sqlite_integrity(&image)?;
+    Ok((image, scope))
 }
 
 fn capture_partial<F>(
@@ -685,6 +605,7 @@ where
             "composite staging must be separate from original owner Store",
         ));
     }
+    let live = store.validated_store_scope()?;
     let lease = store.acquire_local_maintenance_lease("backup", Duration::from_secs(5 * 60))?;
     let result = (|| {
         // Do not expose private encrypted refs or plaintext: use the original
@@ -718,7 +639,9 @@ where
         }
         staged_sqlite.sync_all()?;
         drop(staged_sqlite);
-        let _ = inspect_sqlite(&sqlite)?;
+        if inspect_sqlite(&sqlite)?.1 != live {
+            return Err(Error::Denied("captured SQLite Store identity changed"));
+        }
         let mut sqlite_file = aw_platform::open_private_existing(&sqlite, false)?;
         let len = sqlite_file.metadata()?.len();
         let mut digest = Sha256::new();
@@ -801,13 +724,12 @@ where
                 aw_platform::sync_parent(&vault.join("child"))?;
             }
         }
-        let (store_id, app, schema) = inspect_sqlite(&sqlite)?;
         let manifest = PartialManifest {
             format: CAPTURE_ID.into(),
             complete: false,
-            store_id,
-            application_id: app,
-            schema,
+            store_id: live.id().as_str().to_owned(),
+            application_id: APPLICATION_ID,
+            schema: LATEST_SCHEMA_VERSION,
             active_items: current.active_unique,
             unreferenced_items: current.unreferenced_items,
             files,
@@ -844,7 +766,7 @@ where
 }
 
 /// AW-P6-10S: native Linux internal *offline* cold-restore only. A verified
-/// COMPLETE V1 bundle is copied to a brand-new owner-private directory and
+/// COMPLETE bundle is copied to a brand-new owner-private directory and
 /// its original Process/generation/WriterEpoch authority is FENCED while the
 /// private quarantine marker prevents ANY owner/Agent/Queue/Tool activation.
 /// It is deliberately NOT a public operator method, CLI/SDK/RPC/MCP action or
@@ -919,20 +841,15 @@ fn verify_cold_quarantined_state(
     }
     // Original source-independent schema/AEAD verification is reused, not a new
     // decryption engine, signing key or hidden provider credential grant.
-    let (store_id, app, schema) = inspect_sqlite(&root.join("sessions.sqlite3"))?;
-    if store_id != original.store_id
-        || app != original.application_id
-        || schema != original.schema
-        || inspect_restore_generation(&root.join("sessions.sqlite3"))? != expected_generation
+    let c = crate::open_private_snapshot(&root.join("sessions.sqlite3"))?;
+    let scope = crate::validate_current_schema(&c)?;
+    crate::validate_sqlite_integrity(&c)?;
+    if scope.id().as_str() != original.store_id || scope.restore_generation() != expected_generation
     {
         return Err(Error::Denied(
             "offline cold restored SQLite identity/generation mismatched",
         ));
     }
-    let c = db(Connection::open_with_flags(
-        root.join("sessions.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ))?;
     // The filesystem marker and the persistent original SQLite denial record
     // must match the SAME original Store and fenced generation. Neither a
     // missing nor a spoofed value grants an owner/Process/replay authority.
@@ -1142,7 +1059,7 @@ where
     let mut total = 0u64;
     for file in &original.files {
         let relative = Path::new(&file.path);
-        // The completed V1 validator already checked every component, but
+        // The complete manifest validator already checked every component, but
         // repeat these critical checks before writing into a new State.
         if relative
             .components()
@@ -1221,11 +1138,9 @@ where
     // The full stage is verified before any modification to the STAGED SQL.
     // Quarantine's extra private marker is its only additional State file.
     let staged_sqlite = stage.directory.join("sessions.sqlite3");
-    let (staged_id, app, schema) = inspect_sqlite(&staged_sqlite)?;
-    if staged_id != original.store_id
-        || app != original.application_id
-        || schema != original.schema
-        || inspect_restore_generation(&staged_sqlite)? != original.restore_generation
+    let (_, scope) = inspect_sqlite(&staged_sqlite)?;
+    if scope.id().as_str() != original.store_id
+        || scope.restore_generation() != original.restore_generation
     {
         return Err(Error::Denied(
             "cold restore snapshot identity changed before generation fencing",
@@ -1239,10 +1154,10 @@ where
             &staged_sqlite,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ))?;
-        db(connection.execute_batch(
-            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-             PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;",
-        ))?;
+        if crate::validate_live_image(&connection)? != scope {
+            return Err(Error::Denied("cold restore staging Store identity changed"));
+        }
+        db(connection.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;"))?;
         let next = crate::coordination::prepare_offline_cold_restore(
             &mut connection,
             &original.store_id,
@@ -1253,17 +1168,7 @@ where
                 "original offline restore process generation changed",
             ));
         }
-        let quick: String = db(connection.query_row("PRAGMA quick_check", [], |row| row.get(0)))?;
-        let fk: i64 = db(connection.query_row(
-            "SELECT count(*) FROM pragma_foreign_key_check",
-            [],
-            |row| row.get(0),
-        ))?;
-        if quick != "ok" || fk != 0 {
-            return Err(Error::Denied(
-                "offline staged original SQLite integrity failed after fencing",
-            ));
-        }
+        crate::validate_sqlite_integrity(&connection)?;
         drop(connection);
     }
     let original_sqlite = aw_platform::open_private_existing(&staged_sqlite, false)?;
@@ -1745,10 +1650,45 @@ mod tests {
     }
 
     #[test]
+    fn inconsistent_snapshot_metadata_blocks_open_and_restore_before_writes() {
+        let root = TempRoot::new();
+        let owner = SessionStore::open(&root.child("owner")).unwrap();
+        let copy = root.child("copy");
+        let path = copy.join("sessions.sqlite3");
+        owner.backup(&path).unwrap();
+        let changes = || owner.coordination_connection().unwrap().total_changes();
+        let before = changes();
+        let image = Connection::open(&path).unwrap();
+        image
+            .execute(
+                "UPDATE store_meta SET value='80' WHERE key='schema_epoch'",
+                [],
+            )
+            .unwrap();
+        drop(image);
+        let original = fs::read(&path).unwrap();
+        assert!(inspect_sqlite(&path).is_err());
+        assert!(owner.restore_backup(&path).is_err());
+        assert_eq!(changes(), before, "no live lease or restore writes");
+        assert!(SessionStore::open(&copy).is_err());
+        assert!(!copy.join("owner.lock").exists());
+        aw_platform::open_private_new(&copy.join("owner.lock")).unwrap();
+        assert!(SessionStore::open_trusted_local_direct(&copy, Default::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(crate::private_sqlite_sidecars(&path).unwrap() == crate::Sidecars::Absent);
+        let wal = copy.join("sessions.sqlite3-wal");
+        aw_platform::open_private_new(&wal).unwrap();
+        assert!(SessionStore::open(&copy).is_err());
+        assert_eq!(fs::metadata(wal).unwrap().len(), 0);
+        assert!(!copy.join("sessions.sqlite3-shm").exists());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
     fn aw_p6_10q_rehashed_sqlite_audit_cannot_relabel_active_queue_body() {
         // A coherent-looking rewritten SQLite file AND updated manifest SHA
         // are not permission to redefine the immutable queued Input bytes.
-        // Q independently checks the STAGED v33 Queue digest against the
+        // Q independently checks the STAGED Queue digest against the
         // STAGED original authenticated ciphertext without any source Store.
         let root = TempRoot::new();
         let state = root.child("state");
@@ -1758,43 +1698,46 @@ mod tests {
         let stage = capture_partial(&store, &target, |_, _| Ok(())).unwrap();
         stage.verify().unwrap();
         let sqlite = stage.directory.join("sessions.sqlite3");
-        let connection = Connection::open(&sqlite).unwrap();
-        let original: String = connection
+        // Rewrite only the copied digest and restore the exact catalog before verification.
+        let mut connection = Connection::open(&sqlite).unwrap();
+        let tx = connection.transaction().unwrap();
+        let trigger: String = tx
             .query_row(
-                "SELECT data_json FROM audit WHERE action='actor.queue' ORDER BY seq DESC LIMIT 1",
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='audit_immutable_update'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        let mut fact: serde_json::Value = serde_json::from_str(&original).unwrap();
-        fact["payload_sha256"] = serde_json::Value::String("f".repeat(64));
-        // Test-only simulated offline rewrite of a *copied* SQLite image:
-        // remove the staged copy's immutable-update trigger to model fully
-        // replaced snapshot bytes. Real original v33 sources retain it.
-        connection
-            .execute("DROP TRIGGER audit_immutable_update", [])
+        tx.execute("DROP TRIGGER audit_immutable_update", [])
             .unwrap();
-        connection
-            .execute(
-                "UPDATE audit SET data_json=?1 WHERE seq=(SELECT seq FROM audit
-             WHERE action='actor.queue' ORDER BY seq DESC LIMIT 1)",
-                [serde_json::to_string(&fact).unwrap()],
-            )
-            .unwrap();
+        tx.execute(
+            "UPDATE audit SET data_json=json_set(data_json,'$.payload_sha256',?1)
+             WHERE seq=(SELECT max(seq) FROM audit WHERE action='actor.queue')",
+            ["f".repeat(64)],
+        )
+        .unwrap();
+        tx.execute(&trigger, []).unwrap();
+        tx.commit().unwrap();
         drop(connection);
         let manifest_file = stage.directory.join("manifest.partial.json");
         let mut manifest: PartialManifest =
             serde_json::from_slice(&fs::read(&manifest_file).unwrap()).unwrap();
-        manifest
+        let receipt = manifest
             .files
             .iter_mut()
             .find(|file| file.path == "sessions.sqlite3")
-            .unwrap()
-            .sha256 = format!("{:x}", Sha256::digest(fs::read(&sqlite).unwrap()));
+            .unwrap();
+        let bytes = fs::read(&sqlite).unwrap();
+        receipt.length = bytes.len() as u64;
+        receipt.sha256 = format!("{:x}", Sha256::digest(bytes));
         fs::write(manifest_file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let error = stage.verify().unwrap_err();
         assert!(
-            stage.verify().is_err(),
-            "SQLite audit and file hashes cannot silently redefine a queued Input body"
+            matches!(
+                error,
+                Error::Denied("queued Input differs from original immutable digest")
+            ),
+            "unexpected rejection: {error:?}"
         );
     }
 
@@ -3041,7 +2984,7 @@ mod tests {
         use crate::cold_activation_dry_run::inspect_cold_activation_dry_run;
         use std::os::unix::fs::PermissionsExt;
         // A full same-UID copy of SQLite, marker and device receipt cannot be
-        // distinguished by purely local v33 metadata. U/V correctly NEVER
+        // distinguished by purely local metadata. U/V correctly NEVER
         // treat it as runnable; cross-host uniqueness requires an external
         // independent owner nonce or signed authority not yet implemented.
         fn copy_owned_tree(src: &Path, dst: &Path) {
@@ -3104,23 +3047,23 @@ mod tests {
         // This simulates a trusted-local stale mutation between signing and
         // dry-run, not normal operation (the cold Store stays quarantined).
         let c = Connection::open(&db).unwrap();
-        let created = c
-            .execute(
-                "INSERT INTO runs(id,session_id,branch_id,turn_id,prompt_node,identity_json,
-                               root_key,status,possible_effect,started_at)
-             SELECT 'run_v_unfinished',s.id,b.id,987654,b.head,'{}',
-                    'run_v_unique_root','running',1,0
-             FROM sessions s JOIN branches b ON b.session_id=s.id LIMIT 1",
-                [],
-            )
-            .unwrap();
+        let created = crate::harness_binding::tests::insert_run_without_harness(
+            &c,
+            "run_v_unfinished",
+            987654,
+            "run_v_unique_root",
+            "running",
+        );
         assert_eq!(created, 1);
         drop(c);
         assert!(verify().is_err(),
             "a new original unfinished, potentially effectful Run after consent invalidates the copied risk fingerprint");
         let c = Connection::open(&db).unwrap();
-        c.execute("DELETE FROM runs WHERE id='run_v_unfinished'", [])
-            .unwrap();
+        c.execute_batch(
+            "DELETE FROM runs WHERE id='run_v_unfinished';
+             DELETE FROM llm_operations WHERE id='op_run_v_unfinished';",
+        )
+        .unwrap();
         drop(c);
         assert!(verify().is_ok(),
             "an absent effect means a new READ-ONLY dry run may inspect again; never activate automatically");
@@ -3142,6 +3085,7 @@ mod tests {
             &fixture.signature,
         )
         .is_ok());
+        let mut inserted = 0;
         let result = record_cold_activation_dry_run_with_pretransaction(
             &fixture.archive,
             &fixture.restored,
@@ -3150,23 +3094,22 @@ mod tests {
             &fixture.signature,
             "inflight-effect-cas",
             |root| {
-                // Test-only original-v33 SQL injection at the exact seam
+                // Test-only SQL injection at the exact seam
                 // AFTER the first valid U signature/risk scan and BEFORE
                 // the audit transaction's BEGIN IMMEDIATE. No model/Tool
                 // executor or external paid provider is invoked.
                 let db = crate::db(Connection::open(root.join("sessions.sqlite3")))?;
-                let inserted = crate::db(db.execute(
-                    "INSERT INTO runs(id,session_id,branch_id,turn_id,prompt_node,identity_json,
-                                       root_key,status,possible_effect,started_at)
-                     SELECT 'run_v_after_scan',s.id,b.id,987659,b.head,'{}',
-                            'run_v_new_effect_root','running',1,0
-                     FROM sessions s JOIN branches b ON b.session_id=s.id LIMIT 1",
-                    [],
-                ))?;
-                assert_eq!(inserted, 1);
+                inserted = crate::harness_binding::tests::insert_run_without_harness(
+                    &db,
+                    "run_v_after_scan",
+                    987659,
+                    "run_v_new_effect_root",
+                    "running",
+                );
                 Ok(())
             },
         );
+        assert_eq!(inserted, 1);
         assert!(result.is_err(),
             "a newly started effect between read-only consent check and SQL audit write MUST invalidate that audit");
         let c = Connection::open_with_flags(
@@ -3303,7 +3246,7 @@ mod tests {
         assert_eq!(
             results,
             [0, 47],
-            "one native process must atomically win original v33 immutable review request CAS"
+            "one native process must atomically win immutable review request CAS"
         );
         let c = Connection::open_with_flags(
             fixture.restored.join("sessions.sqlite3"),
@@ -3701,7 +3644,7 @@ mod tests {
             })
             .await
             .unwrap();
-        // TEST-ONLY v33 fixture: inject two deliberately INCONSISTENT factual
+        // TEST-ONLY fixture: inject two deliberately INCONSISTENT factual
         // run_events under one real finished original Run. No OS Tool runs;
         // this models an interrupted/crash-lost terminal receipt. The review
         // must correlate exact call IDs, not subtract unrelated event totals.
@@ -4574,6 +4517,11 @@ mod tests {
             assert!(verify_complete_directory(&completed).is_ok());
         };
         mutate(&|value| value.version = COMPLETE_V2 + 1);
+        mutate(&|value| {
+            value.version = 1;
+            value.schema = 33;
+        });
+        mutate(&|value| value.schema = LATEST_SCHEMA_VERSION - 1);
         mutate(&|value| value.restore_generation += 1);
         mutate(&|value| value.active_items = 0);
         mutate(&|value| value.format = "aw-INTERNAL-PARTIAL-NOT-RECOVERABLE".into());
@@ -4740,7 +4688,7 @@ mod tests {
     fn aw_p6_10q_rehashed_tampered_active_ciphertext_cannot_pass_standalone_verification() {
         // Negative first: the original 10P verifier checks ONLY manifest
         // per-file SHA-256. A trusted operator could rewrite both ciphertext
-        // and its manifest hash; independent original v33 AEAD and immutable
+        // and its manifest hash; independent original AEAD and immutable
         // Queue payload SHA must still deny this coherent-looking partial.
         let root = TempRoot::new();
         let state = root.child("state");

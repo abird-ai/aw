@@ -205,11 +205,7 @@ pub(super) fn authorized_session_record(
 }
 
 pub(crate) fn audience(c: &Connection, session: &str) -> Result<BTreeSet<PrincipalId>> {
-    let s = session_record_in(c, session)?;
-    let owner = match session_owner_user(c, session) {
-        Ok(user) => stable_user_principal(&user)?,
-        Err(_) => s.owner,
-    };
+    let owner = stable_user_principal(&session_owner_user(c, session)?)?;
     let mut out = BTreeSet::from([owner]);
     let mut q = db(c.prepare(
         "SELECT principal,principal_user_id FROM members WHERE session_id=?1 LIMIT 1025",
@@ -407,7 +403,7 @@ pub(crate) fn artifact_owner_principal(
             |r| r.get(0),
         )
         .optional())?
-    .flatten();
+    .ok_or(Error::Denied("summary unavailable or not permitted"))?;
     owner_user
         .as_deref()
         .map(stable_user_principal)
@@ -695,9 +691,10 @@ impl SessionStore {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         target(&tx, actor, &request.target, true)?;
+        let actor_user = ensure_user_for_principal(&tx, actor)?;
         let total: i64 = db(tx.query_row(
-            "SELECT count(*) FROM context_plans WHERE actor=?1",
-            [actor.as_str()],
+            "SELECT count(*) FROM context_plans WHERE actor_user_id=?1",
+            [&actor_user],
             |r| r.get(0),
         ))?;
         if total >= MAX_PLANS {
@@ -953,7 +950,6 @@ impl SessionStore {
             ));
         }
         let digest = aw_agent_core::summary_message_digest(&messages)?;
-        let actor_user = ensure_user_for_principal(&tx, actor)?;
         db(tx.execute("INSERT INTO context_plans(id,actor,target_session,body,digest,created_at,actor_user_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plan.id,actor.as_str(),plan.target.session_id,json(&plan)?,digest,now(),actor_user]))?;
         if let Some(manifest) = manifest {
             db(tx.execute(
@@ -995,8 +991,8 @@ pub(crate) fn plan_in(c: &Connection, actor: &PrincipalId, id: &str) -> Result<C
     let actor_user = user_for_principal(c, actor)?;
     let body: Option<String> = db(c
         .query_row(
-            "SELECT body FROM context_plans WHERE id=?1 AND ((actor_user_id IS NULL AND actor=?2) OR (?3 IS NOT NULL AND actor_user_id=?3))",
-            params![id, actor.as_str(), actor_user],
+            "SELECT body FROM context_plans WHERE id=?1 AND actor_user_id=?2",
+            params![id, actor_user],
             |r| r.get(0),
         )
         .optional())?;
@@ -1609,5 +1605,6 @@ mod phase30_artifact_owner_regressions {
             "user:usr_remote_fixture"
         );
         assert!(!artifact_owned_by(&c, "ca_owner_collision", &local, &local).unwrap());
+        assert!(artifact_owned_by(&c, "ca_missing", &local, &local).is_err());
     }
 }

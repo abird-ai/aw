@@ -631,15 +631,11 @@ fn nonfinite_locator_in(
 }
 
 fn queue_receipt_in(connection: &Connection, locator: &Locator) -> Result<ActorQueueView> {
-    let fact = actor_queue::fact_by_id_in(
-        connection,
-        &locator.target_session,
-        &locator.request_id,
-        actor_queue::QueueEnd::Current,
-    )?
-    .ok_or(Error::Storage(
-        "host operation lost its original queue custody",
-    ))?;
+    let fact =
+        actor_queue::fact_by_id_in(connection, &locator.target_session, &locator.request_id)?
+            .ok_or(Error::Storage(
+                "host operation lost its original queue custody",
+            ))?;
     if !locator.matches_queue(&fact) {
         return Err(Error::Storage(
             "host queue custody target differs from its origin locator",

@@ -286,21 +286,6 @@ fn peer_grant_row(c: &Connection, grant_id: &str) -> Result<DomainAuthorityPeerG
     })
 }
 
-pub(crate) fn initialize_domain_authority_if_available(
-    c: &Connection,
-    domain_id: &str,
-) -> Result<()> {
-    let available: bool = db(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_authority_sets')",
-        [],
-        |r| r.get(0),
-    ))?;
-    if available {
-        initialize_domain_authority(c, domain_id)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn initialize_domain_authority(c: &Connection, domain_id: &str) -> Result<()> {
     let local_node: String = db(c.query_row(
         "SELECT value FROM store_meta WHERE key='local_node_id'",
@@ -326,16 +311,6 @@ pub(crate) fn initialize_domain_authority(c: &Connection, domain_id: &str) -> Re
         "INSERT INTO domain_authority_members(domain_id,node_id,ordinal,state,joined_at) VALUES(?1,?2,0,'active',?3)",
         params![domain_id,local_node,when],
     ))?;
-    Ok(())
-}
-
-pub(crate) fn backfill_domain_authority(c: &Connection) -> Result<()> {
-    let mut q = db(c.prepare("SELECT domain_id FROM domains ORDER BY domain_id"))?;
-    let ids =
-        db(db(q.query_map([], |r| r.get::<_, String>(0)))?.collect::<rusqlite::Result<Vec<_>>>())?;
-    for domain in ids {
-        initialize_domain_authority(c, &domain)?;
-    }
     Ok(())
 }
 

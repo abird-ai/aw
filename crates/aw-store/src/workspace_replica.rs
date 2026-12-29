@@ -1765,7 +1765,14 @@ impl SessionStore {
                 }
                 db(tx.execute("UPDATE sessions SET next_turn=MAX(next_turn,?1),updated_at=MAX(updated_at,?2),import_review_needed=MAX(import_review_needed,?3) WHERE id=?4",params![session.next_turn,session.updated_at,if session.import_review_needed{1}else{0},session.session_id]))?;
             } else {
-                db(tx.execute("INSERT INTO sessions(id,owner,title,binding_json,root_key,root_node,next_turn,import_review_needed,created_at,updated_at,owner_user_id,workspace_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![session.session_id,session.owner,session.title,binding,session.root_key,session.root_node,session.next_turn,if session.import_review_needed{1}else{0},session.created_at,session.updated_at,session.owner_user_id,snapshot.workspace.workspace_id]))?;
+                db(tx.execute(
+                    "INSERT INTO sessions(id,owner,title,binding_json,root_key,root_node,next_turn,import_review_needed,
+                         created_at,updated_at,owner_user_id,workspace_id,project_key)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    params![session.session_id,session.owner,session.title,binding,session.root_key,session.root_node,
+                        session.next_turn,session.import_review_needed,session.created_at,session.updated_at,
+                        session.owner_user_id,snapshot.workspace.workspace_id,crate::project_key(&session.binding)?],
+                ))?;
                 sessions_imported += 1;
             }
             db(tx.execute(

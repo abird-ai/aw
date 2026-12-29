@@ -194,12 +194,26 @@ async fn committed_turn_outcome_needs_neither_answer_nor_provenance() {
 
 #[tokio::test]
 async fn committed_turn_fact_separates_prefix_access_from_original_attribution() {
+    use aw_agent_core::input_history::{Origin, Source, View};
+    use std::sync::Arc;
+
     let store = SessionStore::in_memory().unwrap();
     let owner = PrincipalId::new("local").unwrap();
     let reader = PrincipalId::new("point-reader").unwrap();
     let (s, main) = store.create(&owner, "private", binding()).unwrap();
     let (_, journal) = store.activate(&owner, &s.id, &main.id).unwrap();
-    start_turn(&journal, &owner, 1).await;
+    let source = Source::new(Origin::Automation)
+        .with_tags(["private:original".into()])
+        .unwrap();
+    let start = TurnStart {
+        turn_id: 1,
+        prompt: "seed".into(),
+        identity: identity(&owner),
+    };
+    journal
+        .begin_with_input_source(start, None, None, None, source.clone())
+        .await
+        .unwrap();
     finish_turn(&journal, &owner, 1).await;
     let group = store
         .create_principal_group(&owner, None, "point readers", &[])
@@ -241,6 +255,27 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
         || inherited_outcome_in(&store.connection().unwrap(), &reader, &d.id, &fork.id, 1).unwrap();
     let added = members(std::slice::from_ref(&reader), group.rev);
     assert_eq!(inherited().unwrap().0, Outcome::Completed);
+    store.grant(&owner, &d.id, &reader, Some(false)).unwrap();
+    let (view, handle) = store.activate(&reader, &d.id, &fork.id).unwrap();
+    let handle = Arc::new(handle);
+    let mut agent = crate::input_history::tests::new_agent().unwrap();
+    let mut check_input = |expected: &Source| {
+        agent
+            .load_history(view.history.clone(), Some(handle.clone()))
+            .unwrap();
+        let input = agent
+            .input_history()
+            .select(agent.turns(), View::All)
+            .next()
+            .unwrap();
+        assert_eq!(input.source.origin(), expected.origin());
+        assert_eq!(input.source.tags(), expected.tags());
+    };
+    let unknown = Source::default();
+    check_input(&unknown); // destination only
+    store.grant(&owner, &s.id, &reader, Some(false)).unwrap();
+    check_input(&unknown); // original node, but no original Agent View
+    store.grant(&owner, &s.id, &reader, None).unwrap();
     let original = fact(&store, &owner, &source_ref, &source_ref, 1).unwrap();
     let redacted = get().unwrap();
     assert_eq!(redacted.history_fact_id, original.history_fact_id);
@@ -280,8 +315,10 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
         redacted,
         "source Agent View alone does not release original-node attribution"
     );
+    check_input(&unknown);
     store.grant(&owner, &s.id, &reader, Some(false)).unwrap();
     assert_eq!(get().unwrap().provenance, original.provenance);
+    check_input(&source);
     let before_revoke = inherited().unwrap().1;
     let removed = members(&[], added);
     unavailable(get()); // source access cannot replace destination authority
@@ -293,6 +330,7 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
     assert_eq!(get().unwrap().provenance, original.provenance);
     store.grant(&owner, &s.id, &reader, None).unwrap();
     assert_eq!(get().unwrap(), redacted);
+    check_input(&unknown);
     // Keep the View: a missing exact HistoryGrant must not release even an ID.
     store.connection().unwrap().execute("UPDATE agent_state_current SET history_grant_id=NULL WHERE session_id=?1 AND branch_id=?2",params![d.id,fork.id]).unwrap();
     assert!(matches!(outcome(&fork_ref), Err(Error::Denied(_))));

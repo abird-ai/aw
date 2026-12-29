@@ -141,15 +141,7 @@ impl StoredBinding {
     }
 }
 
-pub(super) fn available(connection: &Connection) -> Result<bool> {
-    let version: i64 = db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-    Ok(version >= 55)
-}
-
 pub(super) fn has_sources(connection: &Connection, sandbox: &str) -> Result<bool> {
-    if !available(connection)? {
-        return Ok(false);
-    }
     db(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sandbox_source_bindings_current WHERE sandbox_id=?1)",
         [sandbox],

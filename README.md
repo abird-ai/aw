@@ -27,7 +27,8 @@ The planned Linux x86_64/ARM64 and Apple Silicon downloads use Full.
 Linux-only authorities remain unavailable on macOS. Windows x86_64/ARM64
 downloads use Minimal: inline chat and stateless execution, without
 SQLite, the browser, fullscreen Workspace or distributed roles.
-See [upgrade precautions](#upgrading-a-source-build) before using existing State.
+Full builds use SQLite schema v81 for persistent State. If you have older
+State, [use a new directory](#upgrading-a-source-build).
 
 On a Full build, start in the terminal, open the workspace, or use the browser:
 
@@ -388,14 +389,19 @@ the end of retained output does not imply the producer reached EOF.
 
 Pin AW and its Rust libraries to the same revision. The package version
 alone doesn't identify the database, Workspace layout or protocol in use.
-Before opening existing State with a newer build, stop other owners and
-keep a private, consistent backup of the database and your saved layouts.
-Don't copy an active SQLite file by itself or point an older binary at
-migrated State. The candidate uses SQLite schema 80. To roll back, stop
-the new owner and restore the pre-upgrade backup and layouts with the old
-build. Reconcile later work separately; a restore cannot undo external
-effects. Refresh peers together: older capability records can lack the
-source and scope required by newer clients. See [storage and migration](.agents/docs/STATE.md) and
+
+**SQLite schema v81 is a fresh baseline.** AW creates new databases and
+reopens v81 databases. It refuses all older schemas, including v80. There
+is no in-place migration.
+
+If you have older State, stop the old owner and keep a private, consistent
+backup of the database and saved layouts. Don't copy an active SQLite file
+by itself. Leave the original State intact for the matching old build and
+select a new, empty directory with `--state-dir` for v81. Reconcile work
+separately; switching databases cannot undo external effects.
+
+Refresh peers together: older capability records can lack the source and
+scope required by newer clients. See [State](.agents/docs/STATE.md) and
 [release readiness](.agents/plans/release-readiness/TODO.md).
 
 ## Engineering

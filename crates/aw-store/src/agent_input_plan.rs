@@ -384,6 +384,7 @@ impl<'a> InputOwnerBinding<'a> {
 }
 
 pub struct PreparedAgentInputSend {
+    source: aw_agent_core::input_history::Source,
     store: SessionStore,
     caller: PrincipalId,
     host: Option<HostInputOperation>,
@@ -404,6 +405,12 @@ pub struct PreparedAgentInputSend {
 }
 
 impl PreparedAgentInputSend {
+    /// Private evidence for the selected text. Never used to authorize Send.
+    pub fn with_followup_source(mut self, source: aw_agent_core::input_history::Source) -> Self {
+        self.source = source;
+        self
+    }
+
     fn require_scope(
         &self,
         store: &SessionStore,
@@ -596,25 +603,7 @@ impl MutationProjection for ReceiptProjection {
     }
 }
 
-fn table_exists(connection: &Connection) -> Result<bool> {
-    db(connection.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM sqlite_master
-             WHERE type='table' AND name='agent_input_plans'
-         )",
-        [],
-        |row| row.get(0),
-    ))
-}
-
-pub(crate) fn ensure_for_agent_if_available(
-    connection: &Connection,
-    session: &str,
-    branch: &str,
-) -> Result<()> {
-    if !table_exists(connection)? {
-        return Ok(());
-    }
+pub(crate) fn ensure_for_agent(connection: &Connection, session: &str, branch: &str) -> Result<()> {
     db(connection.execute(
         "INSERT INTO agent_input_plans(session_id,branch_id,inputs_rev)
          VALUES(?1,?2,1) ON CONFLICT(session_id,branch_id) DO NOTHING",
@@ -1512,6 +1501,7 @@ impl SessionStore {
 
         Ok(InputSendPreparation::Prepared(Box::new(
             PreparedAgentInputSend {
+                source: Default::default(),
                 store: self.clone(),
                 caller: actor.clone(),
                 host,
@@ -1739,16 +1729,31 @@ impl SessionStore {
                     control_staged_custody = Some(custody);
                     continue;
                 }
+                let queue_id = runtime_request_id(
+                    &prepared.request_id,
+                    &prepared.canonical_ref,
+                    &item.id,
+                    "followup",
+                );
+                if prepared.host.is_some()
+                    && prepared.bound_origin.as_deref() == Some(prepared.canonical_ref.as_str())
+                    && matches!(item.intent, AgentInputIntent::Followup { after: None })
+                    && item.creator == prepared.actor_user
+                    && item.last_editor == prepared.actor_user
+                    && prepared.selected.len() == 1
+                {
+                    db(tx.execute(
+                        "INSERT INTO self_followups(queue_id,actor_user_id,send_id,payload_ref,origin,tags_json)
+                         VALUES(?1,?2,?3,?4,?5,?6)",
+                        params![queue_id, prepared.actor_user, prepared.request_id, item.payload_ref,
+                                crate::input_history::origin_name(&prepared.source),crate::json(&prepared.source.tags())?],
+                    ))?;
+                }
                 actor_queue::publish_prepared_queue_in(
                     &tx,
                     runtime_owner,
                     crate::ActorQueueRequest {
-                        request_id: runtime_request_id(
-                            &prepared.request_id,
-                            &prepared.canonical_ref,
-                            &item.id,
-                            "followup",
-                        ),
+                        request_id: queue_id,
                         session_id: session.clone(),
                         branch_id: branch.clone(),
                         recipient_site: recipient_site.to_owned(),
@@ -1905,51 +1910,6 @@ mod tests {
             model_hint: "model".into(),
             destination_fingerprint: "0".repeat(64),
         }
-    }
-
-    #[test]
-    fn v43_staged_input_plan_seeds_existing_agents() {
-        let store = SessionStore::in_memory().unwrap();
-        let actor = PrincipalId::new("internal:fixture:input-plan").unwrap();
-        let (_, _, canonical) =
-            crate::harness_binding::tests::create(&store, &actor, std::path::Path::new("/tmp"));
-        {
-            let mut connection = store.connection().unwrap();
-            connection
-                .execute_batch(
-                    "DROP TABLE agent_input_mutation_replay;
-                     DROP TABLE agent_input_plan_items;
-                     DROP TABLE agent_input_plans;
-                     UPDATE store_meta SET value='41' WHERE key='schema_epoch';
-                     UPDATE schema_meta
-                        SET schema_epoch=41,activation_epoch=41,migration_phase='ready'
-                        WHERE singleton=1;
-                     UPDATE migration_lease
-                        SET holder_client_id=NULL,current_epoch=41,target_epoch=NULL,
-                            lease_expires_at=NULL
-                        WHERE singleton=1;
-                     PRAGMA user_version=41;",
-                )
-                .unwrap();
-            crate::migrate_agent_input_plan(&mut connection).unwrap();
-            assert_eq!(
-                connection
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                42
-            );
-            crate::migrate_agent_input_replay(&mut connection).unwrap();
-            assert_eq!(
-                connection
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                43
-            );
-        }
-
-        let plan = store.agent_inputs_list(&actor, &canonical).unwrap();
-        assert_eq!(plan.inputs_rev, 1);
-        assert!(plan.items.is_empty());
     }
 
     #[tokio::test]

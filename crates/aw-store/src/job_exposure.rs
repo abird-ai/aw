@@ -239,7 +239,7 @@ fn project_agent(
     branch_id: &str,
     position: StorePos,
 ) -> Result<()> {
-    let binding = crate::legacy_agent_binding_unchecked(c, session_id, branch_id)?;
+    let binding = crate::initial_agent_binding_in(c, session_id, branch_id)?;
     insert_agent_projection(
         c,
         &AgentExposureSeed {
@@ -360,40 +360,6 @@ pub(crate) fn publish_agent_branch_created(
     )
 }
 
-pub(crate) fn repair_missing_agent_exposures(c: &rusqlite::Connection) -> Result<usize> {
-    // Pre-v38 migration repair only. Once agent_state_current is activated,
-    // authoritative rebuilds must use normalize_agent_exposures() below.
-    let mut query = db(c.prepare(
-        "SELECT b.session_id,b.id,b.head,b.name,s.owner
-         FROM branches b JOIN sessions s ON s.id=b.session_id
-         LEFT JOIN job_exposure_current e
-           ON e.kind='agent' AND e.generation=''
-          AND e.session_id=b.session_id AND e.branch_id=b.id
-         WHERE e.canonical_ref IS NULL
-         ORDER BY b.created_at,b.session_id,b.id",
-    ))?;
-    let rows = db(query.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    }))?
-    .collect::<rusqlite::Result<Vec<_>>>()
-    .map_err(|_| Error::Storage("cannot enumerate missing Agent exposure bindings"))?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let txid = durability::tx_id()?;
-    for (session_id, branch_id, head, name, owner) in &rows {
-        let actor = PrincipalId::new(owner.clone())?;
-        publish_agent_branch_created(c, &txid, Some(&actor), session_id, branch_id, head, name)?;
-    }
-    Ok(rows.len())
-}
-
 fn authoritative_agent_exposure_seeds(c: &rusqlite::Connection) -> Result<Vec<AgentExposureSeed>> {
     let mut query = db(c.prepare(
         "SELECT
@@ -447,7 +413,7 @@ fn authoritative_agent_exposure_seeds(c: &rusqlite::Connection) -> Result<Vec<Ag
     .collect()
 }
 
-fn projected_agent_exposure_seeds(c: &rusqlite::Connection) -> Result<Vec<AgentExposureSeed>> {
+fn agent_exposures_match(c: &rusqlite::Connection, expected: &[AgentExposureSeed]) -> Result<bool> {
     let mut query = db(c.prepare(
         "SELECT canonical_ref,domain_handle,identity_handle,project_handle,
                 session_id,branch_id,position
@@ -466,7 +432,13 @@ fn projected_agent_exposure_seeds(c: &rusqlite::Connection) -> Result<Vec<AgentE
             position: row.get(6)?,
         })
     }))?;
-    db(rows.collect::<rusqlite::Result<Vec<_>>>())
+    let mut expected = expected.iter();
+    let mut matches = true;
+    // Still decode every row: a read failure is not authority to rebuild.
+    for row in rows {
+        matches &= expected.next() == Some(&db(row)?);
+    }
+    Ok(matches && expected.next().is_none())
 }
 
 /// Private replacement for only the Agent rows of the Jobs projection.
@@ -480,7 +452,7 @@ impl AgentExposureRepair {
     fn prepare(c: &mut rusqlite::Connection) -> Result<Option<Self>> {
         let tx = db(c.transaction())?;
         let rows = authoritative_agent_exposure_seeds(&tx)?;
-        let repair = if rows == projected_agent_exposure_seeds(&tx)? {
+        let repair = if agent_exposures_match(&tx, &rows)? {
             None
         } else {
             Some(Self {
@@ -514,7 +486,7 @@ impl AgentExposureRepair {
         for seed in &rows {
             insert_agent_projection(&tx, seed)?;
         }
-        if projected_agent_exposure_seeds(&tx)? != rows {
+        if !agent_exposures_match(&tx, &rows)? {
             return Err(Error::Storage(
                 "authoritative Agent exposure rebuild did not converge",
             ));
@@ -568,39 +540,6 @@ pub(crate) fn project_commit_event(
         }
         _ => Ok(()),
     }
-}
-
-pub(crate) fn backfill_current(c: &rusqlite::Connection) -> Result<()> {
-    let mut query = db(c.prepare(
-        "SELECT seq,kind,entity_type,entity_id,payload_json
-         FROM commit_log
-         WHERE kind IN ('session.created','branch.created',?1,?2,?3)
-         ORDER BY seq",
-    ))?;
-    let rows = db(
-        query.query_map(params![RESERVED, PUBLISHED, RELEASED], |row| {
-            Ok((
-                row.get::<_, u64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        }),
-    )?;
-    for row in rows {
-        let (position, kind, entity_type, entity_id, encoded) = db(row)?;
-        let payload: Value = crate::decode(&encoded)?;
-        project_commit_event(
-            c,
-            &kind,
-            &entity_type,
-            &entity_id,
-            &payload,
-            StorePos::new(position),
-        )?;
-    }
-    Ok(())
 }
 
 fn latest(

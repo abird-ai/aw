@@ -1,8 +1,7 @@
 //! Authoritative durable DL-200 Agent envelope owner.
 //!
-//! Schema v38 seeds this owner once under the existing exclusive migration
-//! transaction. After activation, legacy Session/audit state remains Turn/history
-//! and compatibility evidence but never defines Agent revision/lifecycle/lineage.
+//! Session history and audit records are evidence, not the authority for
+//! Agent revision, lifecycle or lineage.
 
 use crate::{
     db, now,
@@ -283,120 +282,6 @@ fn seed_acl_for_agent(connection: &Connection, agent: AgentKey<'_>) -> Result<()
     Ok(())
 }
 
-/// Seed all existing public Agents and their conservative direct ACL snapshots.
-/// Called only from the exclusive v38 migration before owner activation.
-pub(crate) fn seed_from_legacy(connection: &Connection) -> Result<usize> {
-    let rows = {
-        let mut query = db(connection.prepare(
-            "SELECT e.canonical_ref,e.domain_handle,e.identity_handle,e.project_handle,
-                    e.session_id,e.branch_id,s.owner_user_id,s.title,b.created_at,
-                    COALESCE((SELECT MAX(a.seq)+1 FROM audit a WHERE a.session_id=e.session_id),1)
-             FROM job_exposure_current e
-             JOIN sessions s ON s.id=e.session_id
-             JOIN branches b ON b.id=e.branch_id AND b.session_id=e.session_id
-             WHERE e.kind='agent' AND e.generation='' AND e.state='published'
-             ORDER BY b.created_at,e.session_id,e.branch_id",
-        ))?;
-        let rows = db(query.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, u64>(9)?,
-            ))
-        }))?;
-        db(rows.collect::<rusqlite::Result<Vec<_>>>())?
-    };
-
-    for (canonical, domain, identity, project, session, branch, owner, title, created, rev) in &rows
-    {
-        let owner = owner.as_deref().ok_or(Error::Storage(
-            "Agent migration requires stable Session owner identity",
-        ))?;
-        let handle = agent_handle(canonical)?;
-        if owner != identity {
-            return Err(Error::Storage(
-                "Agent migration owner differs from frozen canonical identity",
-            ));
-        }
-        db(connection.execute(
-            "INSERT INTO agent_state_current(
-                 domain_handle,identity_handle,project_handle,agent_handle,
-                 session_id,branch_id,owner_kind,owner_handle,title,rev,acl_rev,
-                 lifecycle,admission,created_at,updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,'user',?7,?8,?9,1,'open','open',?10,?10)",
-            params![domain, identity, project, handle, session, branch, owner, title, rev, created],
-        ))?;
-        seed_acl_for_agent(connection, AgentKey::new(session, branch))?;
-    }
-
-    // Freeze trusted delegation lineage only onto the original child Agent.
-    let relations = {
-        let mut query = db(connection.prepare(
-            "SELECT child_session_id,parent_session_id,parent_branch_id,state,
-                    EXISTS(SELECT 1 FROM audit a
-                           WHERE a.session_id=s.child_session_id
-                             AND a.action='agent.close_requested')
-             FROM subagent_sessions s ORDER BY created_at,id",
-        ))?;
-        let rows = db(query.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, bool>(4)?,
-            ))
-        }))?;
-        db(rows.collect::<rusqlite::Result<Vec<_>>>())?
-    };
-    for (child_session, parent_session, parent_branch, state, close_requested) in relations {
-        let child_branch: Option<String> = db(connection
-            .query_row(
-                "SELECT branch_id FROM agent_state_current
-                 WHERE session_id=?1 ORDER BY created_at,branch_id LIMIT 1",
-                [&child_session],
-                |row| row.get(0),
-            )
-            .optional())?;
-        let Some(child_branch) = child_branch else {
-            return Err(Error::Storage(
-                "delegated child migration lacks authoritative Agent row",
-            ));
-        };
-        let parent = canonical_ref(connection, AgentKey::new(&parent_session, &parent_branch))?;
-        let terminal = matches!(
-            state.as_str(),
-            "completed" | "failed" | "cancelled" | "interrupted"
-        );
-        let (lifecycle, admission) = if terminal {
-            ("closed", "held")
-        } else if close_requested {
-            ("closing", "held")
-        } else {
-            ("open", "open")
-        };
-        let changed = db(connection.execute(
-            "UPDATE agent_state_current
-             SET parent_agent_ref=?1,lifecycle=?2,admission=?3
-             WHERE session_id=?4 AND branch_id=?5 AND parent_agent_ref IS NULL",
-            params![parent, lifecycle, admission, child_session, child_branch],
-        ))?;
-        if changed != 1 {
-            return Err(Error::Storage(
-                "delegated child migration lineage is ambiguous",
-            ));
-        }
-    }
-    Ok(rows.len())
-}
-
 /// Create one exact Agent owner row inside the caller's existing transaction.
 /// Repeated creation is allowed only to attach immutable delegation lineage in
 /// that same constructor transaction.
@@ -478,13 +363,9 @@ pub(crate) fn created_with_initial_state(
                 fresh,
             )?;
         } else {
-            crate::sandbox_owner::bind_auto_if_available(connection, agent.session, agent.branch)?;
+            crate::sandbox_owner::bind_auto(connection, agent.session, agent.branch)?;
         }
-        crate::agent_input_plan::ensure_for_agent_if_available(
-            connection,
-            agent.session,
-            agent.branch,
-        )?;
+        crate::agent_input_plan::ensure_for_agent(connection, agent.session, agent.branch)?;
         return Ok(());
     }
 
@@ -543,12 +424,8 @@ pub(crate) fn created_with_initial_state(
             "Agent owner already exists with different creation lineage",
         )),
     }?;
-    crate::sandbox_owner::bind_auto_if_available(connection, agent.session, agent.branch)?;
-    crate::agent_input_plan::ensure_for_agent_if_available(
-        connection,
-        agent.session,
-        agent.branch,
-    )?;
+    crate::sandbox_owner::bind_auto(connection, agent.session, agent.branch)?;
+    crate::agent_input_plan::ensure_for_agent(connection, agent.session, agent.branch)?;
     Ok(())
 }
 

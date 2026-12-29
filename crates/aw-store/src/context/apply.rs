@@ -58,7 +58,14 @@ impl SessionStore {
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let a = check_artifact(&tx, actor, &request.artifact_id, true)?;
         let actor_user = ensure_user_for_principal(&tx, actor)?;
-        let prior:Option<(String,String)>=db(tx.query_row("SELECT fingerprint,result_json FROM context_applications WHERE ((actor_user_id IS NULL AND actor=?1) OR actor_user_id=?3) AND request_id=?2 ORDER BY created_at LIMIT 1",params![actor.as_str(),request.request_id,actor_user],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+        let prior: Option<(String, String)> = db(tx
+            .query_row(
+                "SELECT fingerprint,result_json FROM context_applications
+                 WHERE actor_user_id=?1 AND request_id=?2 ORDER BY created_at LIMIT 1",
+                params![actor_user, request.request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?;
         if let Some((fp, body)) = prior {
             if fp != fingerprint {
                 return Err(Error::Conflict(
@@ -70,8 +77,8 @@ impl SessionStore {
             return Ok(result);
         }
         let applications: i64 = db(tx.query_row(
-            "SELECT count(*) FROM context_applications WHERE actor=?1 OR actor_user_id=?2",
-            params![actor.as_str(), actor_user],
+            "SELECT count(*) FROM context_applications WHERE actor_user_id=?1",
+            [&actor_user],
             |r| r.get(0),
         ))?;
         if applications >= 65_536 {
@@ -192,7 +199,11 @@ impl SessionStore {
         let mut pending_id = None;
         let mut reused = false;
         if matches!(request.mode, ApplyMode::NextPrompt) {
-            let count:i64=db(tx.query_row("SELECT count(*) FROM context_pending WHERE (actor=?1 OR actor_user_id=?4) AND session_id=?2 AND branch_id=?3 AND state='pending'",params![actor.as_str(),session.id,branch.id,actor_user],|r|r.get(0)))?;
+            let count: i64 = db(tx.query_row(
+                "SELECT count(*) FROM context_pending WHERE actor_user_id=?1 AND session_id=?2 AND branch_id=?3 AND state='pending'",
+                params![actor_user, session.id, branch.id],
+                |r| r.get(0),
+            ))?;
             if count >= 8 {
                 return Err(Error::Limit(
                     "at most eight explicit next-prompt attachments",
@@ -330,7 +341,14 @@ impl SessionStore {
         request_id(request)?;
         let c = self.connection()?;
         let actor_user = user_for_principal(&c, actor)?;
-        let row:Option<(String,String)>=db(c.query_row("SELECT artifact_id,result_json FROM context_applications WHERE ((actor_user_id IS NULL AND actor=?1) OR (?3 IS NOT NULL AND actor_user_id=?3)) AND request_id=?2 ORDER BY created_at LIMIT 1",params![actor.as_str(),request,actor_user],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+        let row: Option<(String, String)> = db(c
+            .query_row(
+                "SELECT artifact_id,result_json FROM context_applications
+                 WHERE actor_user_id=?1 AND request_id=?2 ORDER BY created_at LIMIT 1",
+                params![actor_user, request],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?;
         let (artifact, body) = row.ok_or(Error::Denied("context application unavailable"))?;
         check_artifact(&c, actor, &artifact, true)?;
         let result: ContextApplied = decode(&body)?;
@@ -363,7 +381,10 @@ impl SessionStore {
 
 fn discard_pending(c: &Connection, actor: &PrincipalId, id: &str) -> Result<usize> {
     let actor_user = user_for_principal(c, actor)?;
-    db(c.execute("UPDATE context_pending SET state='discarded' WHERE id=?1 AND ((actor_user_id IS NULL AND actor=?2) OR (?3 IS NOT NULL AND actor_user_id=?3)) AND state='pending'",params![id,actor.as_str(),actor_user]))
+    db(c.execute(
+        "UPDATE context_pending SET state='discarded' WHERE id=?1 AND actor_user_id=?2 AND state='pending'",
+        params![id, actor_user],
+    ))
 }
 
 fn pending_rows(
@@ -373,12 +394,14 @@ fn pending_rows(
     branch: &str,
 ) -> Result<Vec<(String, String, String, u64)>> {
     let actor_user = user_for_principal(c, actor)?;
-    let mut q=db(c.prepare("SELECT id,artifact_id,head,revision FROM context_pending WHERE ((actor_user_id IS NULL AND actor=?1) OR (?4 IS NOT NULL AND actor_user_id=?4)) AND session_id=?2 AND branch_id=?3 AND state='pending' ORDER BY created_at,id LIMIT 9"))?;
-    let out = db(db(
-        q.query_map(params![actor.as_str(), session, branch, actor_user], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        }),
-    )?
+    let mut q = db(c.prepare(
+        "SELECT id,artifact_id,head,revision FROM context_pending
+         WHERE actor_user_id=?1 AND session_id=?2 AND branch_id=?3 AND state='pending'
+         ORDER BY created_at,id LIMIT 9",
+    ))?;
+    let out = db(db(q.query_map(params![actor_user, session, branch], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    }))?
     .collect::<rusqlite::Result<Vec<_>>>())?;
     if out.len() > 8 {
         return Err(Error::Limit("pending context bound exceeded"));
@@ -481,7 +504,13 @@ pub(crate) fn consume_pending(
             ))?;
         }
         let actor_user = user_for_principal(c, actor)?;
-        db(c.execute("UPDATE context_pending SET state='consumed' WHERE id=?1 AND ((actor_user_id IS NULL AND actor=?2) OR (?3 IS NOT NULL AND actor_user_id=?3)) AND state='pending'",params![block.node_id,actor.as_str(),actor_user]))?;
+        if db(c.execute(
+            "UPDATE context_pending SET state='consumed' WHERE id=?1 AND actor_user_id=?2 AND state='pending'",
+            params![block.node_id, actor_user],
+        ))? != 1
+        {
+            return Err(Error::Conflict("pending context changed before consumption"));
+        }
         db(c.execute("INSERT OR IGNORE INTO context_prompt_attachments(prompt_node,artifact_id) VALUES(?1,?2)",params![prompt,block.artifact_id]))?;
         audit(
             c,

@@ -90,6 +90,105 @@ pub struct PipelineScheduleClaim {
     pub occurrence: PipelineScheduleOccurrenceInfo,
 }
 
+/// One explicit driver handoff. Reading an admitted run is not a dispatch claim.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScheduleRunDue {
+    scope: store_scope::StoreScope,
+    process_id: String,
+    actor: PrincipalId,
+    occurrence_id: String,
+    run_id: String,
+    binding_revision: u64,
+}
+
+impl ScheduleRunDue {
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+// Only the returning driver can park its handoff. A lost owner, a hold and a
+// cancelled preparation can all leave the same bare 'admitted' pipeline row.
+const PRE_INTENT_LIMIT: &str = "limit before first Agent intent";
+
+enum DueCheck<'a> {
+    First(&'a str),
+    Park(&'a str),
+    Resume,
+}
+
+fn run_due_candidate(
+    c: &Connection,
+    actor: &PrincipalId,
+    process_id: &str,
+    check: DueCheck<'_>,
+) -> Result<Option<ScheduleRunDue>> {
+    let Some(user) = user_for_principal(c, actor)? else {
+        return Ok(None);
+    };
+    let scope = store_scope::StoreScope::load(c)?;
+    let (occurrence, reason, first) = match check {
+        DueCheck::First(id) => (Some(id), None, true),
+        DueCheck::Park(id) => (Some(id), None, false),
+        DueCheck::Resume => (None, Some(PRE_INTENT_LIMIT), false),
+    };
+    // Recheck the immutable request and current task authority by ID, not name.
+    // Preparation can commit a deterministic prefix. Never cross an approval,
+    // a selected target or any Agent intent, even one that has since settled.
+    db(c.query_row(
+        "SELECT o.id,r.id,b.revision FROM pipeline_runs r
+         JOIN pipeline_schedule_occurrences o ON o.pipeline_run_id=r.id
+         JOIN pipeline_schedules s ON s.id=o.schedule_id
+         JOIN local_process_incarnations i ON i.process_id=o.claimed_by
+         JOIN pipeline_bindings b ON b.id=s.binding_id
+         JOIN pipelines p ON p.id=s.pipeline_id
+         JOIN pipeline_revisions v ON v.revision_id=s.revision_id AND v.pipeline_id=p.id
+         WHERE r.actor_user_id=?1 AND s.actor_user_id=?1 AND p.owner_user_id=?1
+           AND i.store_id=?2 AND i.store_generation=?3
+           AND (?4 IS NULL OR o.id=?4) AND o.reason IS ?5 AND o.state='admitted'
+           AND s.state='active' AND s.generation=o.claim_generation
+           AND p.status='active' AND b.status='active' AND b.mode='task'
+           AND b.scope_kind='user' AND b.scope_user_id=?1
+           AND b.pipeline_id=s.pipeline_id AND b.revision_id=s.revision_id
+           AND r.pipeline_id=s.pipeline_id AND r.revision_id=s.revision_id
+           AND r.binding_id=s.binding_id AND r.input_utf8=s.input_utf8
+           AND r.request_id=o.request_id AND o.request_id='sched:'||s.id||':'||o.occurrence_no
+           AND r.state='admitted' AND r.failure_code IS NULL AND r.deadline_at>=?6
+           AND r.run_revision=r.next_step_index+1
+           AND (r.next_step_index<>0 OR r.current_utf8=r.input_utf8)
+           AND r.session_id IS NULL AND r.branch_id IS NULL AND r.output_utf8 IS NULL
+           AND NOT EXISTS (SELECT 1 FROM pipeline_harness_constraints WHERE pipeline_run_id=r.id)
+           AND NOT EXISTS (SELECT 1 FROM pipeline_approvals WHERE run_id=r.id)
+           AND NOT EXISTS (SELECT 1 FROM pipeline_step_attempts a WHERE a.run_id=r.id
+               AND (a.kind NOT IN ('check','transform') OR a.state<>'completed'
+                    OR a.step_index>=r.next_step_index OR a.agent_session_id IS NOT NULL))
+           AND r.next_step_index=(SELECT count(*) FROM pipeline_step_attempts WHERE run_id=r.id)
+           AND CASE WHEN ?7 THEN r.next_step_index=0
+                    ELSE json_extract(v.definition_json,'$.steps['||r.next_step_index||'].kind')='agent' END
+         ORDER BY o.updated_at,o.id LIMIT 1",
+        params![
+            user,
+            scope.id().as_str(),
+            scope.restore_generation(),
+            occurrence,
+            reason,
+            now(),
+            first
+        ],
+        |row| {
+            Ok(ScheduleRunDue {
+                scope: scope.clone(),
+                process_id: process_id.to_owned(),
+                actor: actor.clone(),
+                occurrence_id: row.get(0)?,
+                run_id: row.get(1)?,
+                binding_revision: row.get(2)?,
+            })
+        },
+    )
+    .optional())
+}
+
 fn validate_schedule_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 128
@@ -882,6 +981,49 @@ impl SessionStore {
         Ok(None)
     }
 
+    /// Explicit owner only. Consume a parked receipt before looking for another
+    /// interval; neither opening the Store nor ordinary claim recovery resumes it.
+    pub fn schedule_claim_run_due(
+        &self,
+        actor: &PrincipalId,
+        at: i64,
+    ) -> Result<Option<ScheduleRunDue>> {
+        if self.trusted_local_direct() {
+            return Err(Error::Denied(
+                "schedule run-due requires the exclusive owner",
+            ));
+        }
+        let client = self.local_process_info()?.process_id;
+        {
+            let mut c = self.connection()?;
+            let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+            if let Some(due) = run_due_candidate(&tx, actor, &client, DueCheck::Resume)? {
+                let changed = db(tx.execute(
+                    "UPDATE pipeline_schedule_occurrences SET reason=NULL,updated_at=?1
+                     WHERE id=?2 AND pipeline_run_id=?3 AND state='admitted' AND reason=?4",
+                    params![now(), due.occurrence_id, due.run_id, PRE_INTENT_LIMIT],
+                ))?;
+                if changed != 1 {
+                    return Err(Error::Conflict("schedule resumption changed"));
+                }
+                db(tx.commit())?;
+                return Ok(Some(due));
+            }
+        }
+        let Some(claim) = self.schedule_claim_due(actor, &client, at)? else {
+            return Ok(None);
+        };
+        let occurrence = &claim.occurrence;
+        self.admit_schedule_claim(
+            actor,
+            &occurrence.id,
+            &client,
+            occurrence.claim_generation,
+            true,
+        )
+        .map(|(_, due)| due)
+    }
+
     pub fn schedule_admit_claim(
         &self,
         actor: &PrincipalId,
@@ -889,6 +1031,18 @@ impl SessionStore {
         client_id: &str,
         claim_generation: u64,
     ) -> Result<PipelineRunInfo> {
+        self.admit_schedule_claim(actor, occurrence_id, client_id, claim_generation, false)
+            .map(|(run, _)| run)
+    }
+
+    fn admit_schedule_claim(
+        &self,
+        actor: &PrincipalId,
+        occurrence_id: &str,
+        client_id: &str,
+        claim_generation: u64,
+        run_due: bool,
+    ) -> Result<(PipelineRunInfo, Option<ScheduleRunDue>)> {
         validate_client_id(client_id)?;
         let process = self.process_identity()?;
         if let Some(process) = process.as_ref() {
@@ -920,7 +1074,7 @@ impl SessionStore {
                 // pipeline_run performs its own authorized lookup and acquires
                 // the store connection; do not recursively lock this guard.
                 drop(c);
-                return self.pipeline_run(actor, &run_id);
+                return self.pipeline_run(actor, &run_id).map(|run| (run, None));
             }
             if occurrence.state != "claimed"
                 || occurrence.claim_generation != claim_generation
@@ -1025,8 +1179,39 @@ impl SessionStore {
                 ));
             }
         }
+        // Only the winner of the link CAS gets an initial handoff. Preserve
+        // even an ineligible admission as evidence, not authority to dispatch.
+        let first = run_due && changed == 1;
+        let due = if first {
+            run_due_candidate(&tx, actor, client_id, DueCheck::First(occurrence_id))?
+        } else {
+            None
+        };
         db(tx.commit())?;
-        Ok(run)
+        if first && due.is_none() {
+            return Err(Error::Conflict(
+                "schedule run no longer eligible for dispatch",
+            ));
+        }
+        Ok((run, due))
+    }
+
+    /// Consume the handoff even on failure. Only a limit with a proven
+    /// pre-intent cursor can be tried by another explicit run-due invocation.
+    pub fn schedule_finish_run_due(
+        &self,
+        due: ScheduleRunDue,
+        error: Option<&Error>,
+    ) -> Result<PipelineScheduleOccurrenceInfo> {
+        if self.trusted_local_direct() {
+            return Err(Error::Denied(
+                "schedule run-due requires the exclusive owner",
+            ));
+        }
+        if self.coordinated_process()?.process_id != due.process_id {
+            return Err(Error::Conflict("schedule run-due owner changed"));
+        }
+        self.settle_occurrence(&due.actor, &due.occurrence_id, Some((&due, error)))
     }
 
     pub fn schedule_settle_occurrence(
@@ -1034,28 +1219,57 @@ impl SessionStore {
         actor: &PrincipalId,
         occurrence_id: &str,
     ) -> Result<PipelineScheduleOccurrenceInfo> {
+        self.settle_occurrence(actor, occurrence_id, None)
+    }
+
+    fn settle_occurrence(
+        &self,
+        actor: &PrincipalId,
+        occurrence_id: &str,
+        driver: Option<(&ScheduleRunDue, Option<&Error>)>,
+    ) -> Result<PipelineScheduleOccurrenceInfo> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let user = stable_actor_user(&tx, actor)?;
         let occurrence = occurrence_row(&tx, occurrence_id)?;
-        let _schedule = schedule_row(&tx, &user, &occurrence.schedule_id)?;
+        let owned: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pipeline_schedules WHERE id=?1 AND actor_user_id=?2)",
+            params![occurrence.schedule_id, user],
+            |row| row.get(0),
+        ))?;
+        if !owned {
+            return Err(Error::Denied("schedule unavailable or not permitted"));
+        }
+        if let Some((due, _)) = driver {
+            if due.scope != store_scope::StoreScope::load(&tx)?
+                || occurrence.pipeline_run_id.as_deref() != Some(due.run_id())
+            {
+                return Err(Error::Conflict("schedule run-due handoff changed"));
+            }
+        }
         let Some(run_id) = occurrence.pipeline_run_id.as_deref() else {
             db(tx.commit())?;
             return Ok(occurrence);
         };
         let run_state: String = db(tx.query_row(
-            "SELECT state FROM pipeline_runs WHERE id=?1",
-            [run_id],
+            "SELECT state FROM pipeline_runs WHERE id=?1 AND actor_user_id=?2",
+            params![run_id, user],
             |r| r.get(0),
         ))?;
-        let terminal = match run_state.as_str() {
-            "completed" => Some(("completed", None::<&str>)),
-            "failed" | "cancelled" => Some(("failed", Some(run_state.as_str()))),
+        let disposition = match (run_state.as_str(), driver) {
+            ("completed", _) => Some(("completed", None::<&str>)),
+            ("failed" | "cancelled", _) => Some(("failed", Some(run_state.as_str()))),
+            ("admitted", Some((due, Some(Error::Limit(_))))) => {
+                let pending =
+                    run_due_candidate(&tx, actor, &due.process_id, DueCheck::Park(occurrence_id))?;
+                (pending.as_ref() == Some(due)).then_some(("admitted", Some(PRE_INTENT_LIMIT)))
+            }
             _ => None,
         };
-        if let Some((state, reason)) = terminal {
+        if let Some((state, reason)) = disposition {
             db(tx.execute(
-                "UPDATE pipeline_schedule_occurrences SET state=?1,reason=?2,updated_at=?3                  WHERE id=?4 AND state='admitted'",
+                "UPDATE pipeline_schedule_occurrences SET state=?1,reason=?2,updated_at=?3
+                 WHERE id=?4 AND state='admitted'",
                 params![state, reason, now(), occurrence_id],
             ))?;
         }
@@ -1103,22 +1317,22 @@ mod tests {
         (store, actor, binding)
     }
 
+    fn session_binding() -> SessionBinding {
+        SessionBinding {
+            working_directory: "/workspace".into(),
+            tool_root: "/workspace".into(),
+            system_prompt: "system".into(),
+            profile_hint: "fixture".into(),
+            model_hint: "fixture".into(),
+            destination_fingerprint: "0".repeat(64),
+        }
+    }
+
     #[test]
     fn schedule_occurrence_commits_one_replayable_marker_under_the_selected_agent() {
         let (store, actor, binding) = setup();
         let (session, branch) = store
-            .create(
-                &actor,
-                "schedule events",
-                SessionBinding {
-                    working_directory: "/workspace".into(),
-                    tool_root: "/workspace".into(),
-                    system_prompt: "system".into(),
-                    profile_hint: "fixture".into(),
-                    model_hint: "fixture".into(),
-                    destination_fingerprint: "0".repeat(64),
-                },
-            )
+            .create(&actor, "schedule events", session_binding())
             .unwrap();
         let agent = {
             let c = store.connection().unwrap();
@@ -1439,6 +1653,10 @@ mod tests {
                     id: "nonempty".into(),
                     check: CheckSpec::NonEmpty,
                 },
+                PipelineStep::Agent {
+                    id: "agent".into(),
+                    role: "main".into(),
+                },
                 PipelineStep::Emit { id: "emit".into() },
             ],
         };
@@ -1466,6 +1684,140 @@ mod tests {
             .unwrap();
         drop(store);
         (root, actor, binding.id, schedule.id)
+    }
+
+    #[test]
+    fn run_due_resumes_one_pre_intent_limit_without_another_occurrence() {
+        use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope};
+
+        let (root, actor, _, schedule_id) = persistent_setup("limit");
+        let store = SessionStore::open(&root).unwrap();
+        let at = store.schedule(&actor, &schedule_id).unwrap().next_due_at;
+        let due = store.schedule_claim_run_due(&actor, at).unwrap().unwrap();
+        let cadence = store.schedule(&actor, &schedule_id).unwrap();
+        let (session, branch) = store
+            .create(&actor, "scheduled", session_binding())
+            .unwrap();
+        let prepare = |input: &str, original: Option<(&str, &str)>| {
+            assert!(original.is_none());
+            Ok(PipelineAgentTarget {
+                session_id: session.id.clone(),
+                branch_id: branch.id.clone(),
+                effective_prompt: input.into(),
+                harness: None,
+            })
+        };
+        store
+            .install_chat_budgets(&[ChatBudget {
+                scope: ChatScope::Task,
+                id: Some(due.run_id().to_owned()),
+                workspace: None,
+                limit: ChatLimit::Attempts(0),
+                default: false,
+                period: Default::default(),
+            }])
+            .unwrap();
+        let limit = store
+            .pipeline_next_prepared(&actor, due.run_id(), prepare)
+            .unwrap_err();
+        assert!(matches!(limit, Error::Limit(_)));
+        let run = store.pipeline_run(&actor, due.run_id()).unwrap();
+        let prefix = store.pipeline_steps(&actor, &run.id).unwrap();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].kind, "check");
+        // A bare admitted row is not permission to start again.
+        assert!(store.schedule_claim_run_due(&actor, at).unwrap().is_none());
+        let parked = store.schedule_finish_run_due(due, Some(&limit)).unwrap();
+        assert_eq!(parked.state, "admitted");
+        assert_eq!(parked.reason.as_deref(), Some(PRE_INTENT_LIMIT));
+        drop(store);
+
+        let store = SessionStore::open(&root).unwrap();
+        let other = PrincipalId::new("internal:schedule:other").unwrap();
+        assert!(store.schedule_claim_run_due(&other, at).unwrap().is_none());
+        let claim = || store.schedule_claim_run_due(&actor, at).unwrap();
+        let (one, two) = std::thread::scope(|scope| {
+            let peer = scope.spawn(claim);
+            (claim(), peer.join().unwrap())
+        });
+        let resumed = one.xor(two).expect("exactly one handoff");
+        assert_eq!(resumed.run_id(), run.id);
+        assert_eq!(store.pipeline_run(&actor, &run.id).unwrap(), run);
+        assert_eq!(store.pipeline_steps(&actor, &run.id).unwrap(), prefix);
+        assert_eq!(store.schedule(&actor, &schedule_id).unwrap(), cadence);
+        let mut original = parked;
+        original.reason = None;
+        assert_eq!(
+            store.schedule_occurrences(&actor, &schedule_id).unwrap(),
+            [original]
+        );
+
+        assert!(matches!(
+            store
+                .pipeline_next_prepared(&actor, resumed.run_id(), prepare)
+                .unwrap(),
+            PipelineDirective::Agent { .. }
+        ));
+        // Even another limit is not permission to repeat a committed intent.
+        store
+            .schedule_finish_run_due(resumed, Some(&limit))
+            .unwrap();
+        assert!(claim().is_none());
+        assert!(matches!(
+            store.pipeline_next(&actor, &run.id).unwrap(),
+            PipelineDirective::UnknownExternal { .. }
+        ));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lost_run_due_handoff_cannot_park_on_a_replacement_owner() {
+        let (root, actor, _, schedule) = persistent_setup("lost-handoff");
+        let store = SessionStore::open(&root).unwrap();
+        let at = store.schedule(&actor, &schedule).unwrap().next_due_at;
+        let due = store.schedule_claim_run_due(&actor, at).unwrap().unwrap();
+        let limit = store
+            .pipeline_next_prepared(&actor, due.run_id(), |_, _| Err(Error::Limit("fixture")))
+            .unwrap_err();
+        drop(store);
+        let store = SessionStore::open(&root).unwrap();
+        assert!(matches!(
+            store.schedule_finish_run_due(due, Some(&limit)),
+            Err(Error::Conflict(_))
+        ));
+        assert!(store.schedule_claim_run_due(&actor, at).unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_due_rechecks_authority_and_never_rearms_a_hold_or_cancel() {
+        for stop in [Error::Denied("Agent admission is held"), Error::Cancelled] {
+            let (root, actor, binding, schedule) = persistent_setup("stop");
+            let store = SessionStore::open(&root).unwrap();
+            let at = store.schedule(&actor, &schedule).unwrap().next_due_at;
+            let claim = || store.schedule_claim_run_due(&actor, at).unwrap();
+            let due = claim().unwrap();
+            let blocked = store
+                .pipeline_next_prepared(&actor, due.run_id(), |_, _| Err(Error::Limit("fixture")))
+                .unwrap_err();
+            store.schedule_finish_run_due(due, Some(&blocked)).unwrap();
+            store
+                .pipeline_binding_set(&actor, &binding, 1, false, None)
+                .unwrap();
+            assert!(claim().is_none());
+            store
+                .pipeline_binding_set(&actor, &binding, 2, true, None)
+                .unwrap();
+            let due = claim().unwrap();
+            let held = store.schedule_finish_run_due(due, Some(&stop)).unwrap();
+            assert_eq!(held.state, "admitted");
+            assert!(held.reason.is_none());
+            assert!(claim().is_none());
+            drop(store);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

@@ -785,7 +785,7 @@ impl LocalAgentStartup {
         }
         let writer = workspace_writer::require_workspace_writer_for_session(c, &session)?;
         let viewer = crate::session_owner_user(c, &session)?;
-        if crate::session_archived_in(c, actor, &session, &viewer)? {
+        if crate::session_archived_in(c, &session, &viewer)? {
             return Err(Error::Denied(
                 "restore the archived history before Agent startup",
             ));
@@ -2679,7 +2679,7 @@ mod tests {
             .agent_get(&actor, &root_ref)
             .unwrap()
             .sandbox_ref
-            .expect("v41 root Agent must have a Sandbox");
+            .expect("root Agent must have a Sandbox");
         let context = AgentCreateContext {
             current_project_ref: project_ref.clone(),
             current_agent_ref: Some(root_ref.clone()),

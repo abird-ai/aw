@@ -926,7 +926,6 @@ mod tests {
         AgentAdmission, AgentHistoryForkAccess, AgentPermissions, CheckpointRestoreRequest,
         SessionBinding,
     };
-    use rusqlite::Connection;
     use std::path::PathBuf;
 
     struct Temp(PathBuf);
@@ -1379,23 +1378,6 @@ mod tests {
             store.agent_get(&owner, &other_ref).unwrap().sandbox_ref
         );
         drop(store);
-        // Populated v58 -> v59. No legacy Agent or shared Sandbox is
-        // assigned any implicit Vault grant during migration.
-        let database = state.join("sessions.sqlite3");
-        let connection = Connection::open(&database).unwrap();
-        crate::remove_post_v62_fixture_objects(&connection);
-        connection
-            .execute_batch(
-                "DROP TABLE node_context_disclosure;
-             DROP TABLE context_plan_disclosure;
-             DROP TABLE agent_vault_grants_current;
-             UPDATE store_meta SET value='58' WHERE key='schema_epoch';
-             UPDATE schema_meta SET schema_epoch=58,activation_epoch=58 WHERE singleton=1;
-             UPDATE migration_lease SET current_epoch=58 WHERE singleton=1;
-             PRAGMA user_version=58;",
-            )
-            .unwrap();
-        drop(connection);
         let store = SessionStore::open(&state).unwrap();
         assert_eq!(store.agent_get(&owner, &reference).unwrap(), original);
         assert!(store

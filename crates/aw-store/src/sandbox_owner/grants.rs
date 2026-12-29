@@ -855,23 +855,6 @@ mod tests {
         drop(connection);
         drop(store);
 
-        // Populated v57 migration; no implicit grants are seeded.
-        {
-            let connection = Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
-            crate::remove_post_v62_fixture_objects(&connection);
-            connection
-                .execute_batch(
-                    "DROP TABLE node_context_disclosure;
-                 DROP TABLE context_plan_disclosure;
-                 DROP TABLE agent_vault_grants_current;
-                 DROP TABLE agent_sandbox_grants_current;
-                 UPDATE store_meta SET value='57' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=57,activation_epoch=57 WHERE singleton=1;
-                 UPDATE migration_lease SET current_epoch=57 WHERE singleton=1;
-                 PRAGMA user_version=57;",
-                )
-                .unwrap();
-        }
         let registry = SourceDriverRegistry::new();
         let probe = Arc::new(Mutex::new(None));
         let driver = DriverKey::builtin("fixture-grant").unwrap();
@@ -950,11 +933,6 @@ mod tests {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
-            assert_eq!(
-                tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                crate::LATEST_SCHEMA_VERSION
-            );
             source_bindings::insert(&tx, &sandbox, &sources).unwrap();
             tx.execute(
                 "UPDATE agent_state_current SET admission='held' WHERE sandbox_id=?1",

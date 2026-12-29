@@ -102,18 +102,6 @@ fn store_current(
     Ok(())
 }
 
-pub(crate) fn backfill_current(connection: &rusqlite::Connection) -> Result<()> {
-    let mut query =
-        db(connection.prepare("SELECT data_json FROM audit WHERE action=?1 ORDER BY seq"))?;
-    let rows = db(query.query_map([ACTION], |row| row.get::<_, String>(0)))?;
-    for row in rows {
-        let encoded = db(row)?;
-        let authorization: RemoteStartAuthorization = crate::decode(&encoded)?;
-        store_current(connection, &authorization)?;
-    }
-    Ok(())
-}
-
 fn session_action(
     action: RemoteSessionAction,
 ) -> session_participation::SessionParticipationAction {
@@ -697,15 +685,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn v35_open_migrates_legacy_remote_start_and_agent_exposure_indexes() {
+    fn reopen_preserves_exact_remote_start_without_issuer_evidence() {
         let temp = Temp::new();
         let actor = PrincipalId::new("internal:fixture:legacy-start").unwrap();
-        let database = temp.0.join("sessions.sqlite3");
-        drop(aw_platform::open_private_rw_create(&database).unwrap());
-        let mut connection = rusqlite::Connection::open(database).unwrap();
-        let ids = crate::seed_v1_session(&mut connection, &actor, &binding());
-        let session = ids.session;
-        crate::initialize_through(&mut connection, 35).unwrap();
+        let store = SessionStore::open(&temp.0).unwrap();
+        let (session, branch) = store.create(&actor, "remote", binding()).unwrap();
+        let session = session.id;
         let legacy = RemoteStartAuthorization::new(
             intent([2; 32]),
             RemoteStartProvenance {
@@ -715,60 +700,31 @@ mod tests {
                 policy_revision_sha256: [4; 32],
                 policy_admission_id: "legacy-policy".into(),
                 session_id: session.clone(),
-                branch_id: ids.branch,
+                branch_id: branch.id,
                 writer_epoch: 1,
                 membership_epoch: 1,
                 audience_epoch: 1,
             },
         )
         .unwrap();
-        audit(
-            &connection,
-            &session,
-            &actor,
-            ACTION,
-            serde_json::to_value(&legacy).unwrap(),
-        )
-        .unwrap();
-        connection
-            .execute(
-                "INSERT INTO branches(id,session_id,name,head,created_at)
-             SELECT 'b_legacy_missing',id,'legacy-missing',root_node,created_at+1
-             FROM sessions WHERE id=?1",
-                [&session],
+        {
+            let mut connection = store.connection().unwrap();
+            let tx = connection.transaction().unwrap();
+            store_current(&tx, &legacy).unwrap();
+            audit(
+                &tx,
+                &session,
+                &actor,
+                ACTION,
+                serde_json::to_value(&legacy).unwrap(),
             )
             .unwrap();
-        drop(connection);
+            tx.commit().unwrap();
+        }
+        drop(store);
 
-        let migrated = SessionStore::open(&temp.0).unwrap();
-        let connection = migrated.connection().unwrap();
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        let projected_agents: u64 = connection
-            .query_row(
-                "SELECT count(*) FROM job_exposure_current WHERE kind='agent'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let repaired_missing: u64 = connection
-            .query_row(
-                "SELECT count(*) FROM job_exposure_current
-                 WHERE kind='agent' AND session_id=?1 AND branch_id='b_legacy_missing'",
-                [&session],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(version, crate::LATEST_SCHEMA_VERSION);
-        assert!(projected_agents >= 2);
-        assert_eq!(
-            repaired_missing, 1,
-            "v37 must repair authoritative branches that never emitted v36 creation evidence"
-        );
-        drop(connection);
-
-        let replay = migrated
+        let reopened = SessionStore::open(&temp.0).unwrap();
+        let replay = reopened
             .remote_start_lookup_attempt(
                 &actor,
                 &session,
@@ -778,7 +734,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(replay, legacy);
-        assert!(migrated
+        assert!(reopened
             .remote_start_authorize(
                 &actor,
                 &session,
@@ -788,10 +744,7 @@ mod tests {
                 issuer(),
             )
             .is_err());
-        assert!(
-            replay.provenance.issuer.is_none(),
-            "v35 historical Start must remain exact rather than minting v36 issuer evidence"
-        );
+        assert!(replay.provenance.issuer.is_none());
     }
 
     #[cfg(unix)]

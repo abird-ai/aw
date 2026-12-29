@@ -148,7 +148,7 @@ impl AuthoritySteerFact {
 struct SteeringProof {
     target: String,
     epoch: u64,
-    segments: Vec<AuthoritySegment>,
+    receipts: aw_agent_core::journal::OriginalRunReceipts,
 }
 
 impl SteeringProof {
@@ -177,7 +177,7 @@ impl SteeringProof {
         Ok(Self {
             target: format!("{}/t:{turn}", crate::agent_owner::canonical_ref(c, agent)?),
             epoch,
-            segments: crate::journal::original_run_receipts(c, &run)?.authority_segments,
+            receipts: crate::journal::original_run_receipts(c, &run)?,
         })
     }
 
@@ -189,11 +189,109 @@ impl SteeringProof {
         let Some(segment) = fact
             .segment_ordinal
             .and_then(|n| n.checked_sub(1))
-            .and_then(|index| self.segments.get(index as usize))
+            .and_then(|index| self.receipts.authority_segments.get(index as usize))
         else {
             return Ok(None);
         };
         Ok(fact.matches_segment(segment)?.then_some(segment.boundary))
+    }
+}
+
+/// Model counts refer only to this exact segment, not the whole Turn.
+/// A provider response does not establish that the control was answered.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ControlProgress {
+    pub status: crate::TurnStatus,
+    pub boundary: Option<AuthorityBoundaryKind>,
+    pub model_admissions: usize,
+    pub model_starts: usize,
+    pub not_dispatched: usize,
+    pub responses: usize,
+}
+
+impl crate::SessionHandle {
+    /// The journal can witness a boundary before Applied is finalized. Neither
+    /// a boundary nor a terminal Turn proves that a model answered this Input.
+    pub fn control_progress(&self, fact: &AuthoritySteerFact) -> Result<Option<ControlProgress>> {
+        let request = &fact.request;
+        let branch = self.branch()?;
+        let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        self.store().read_agent_snapshot(|tx| {
+            if request.session_id != key.session
+                || request.branch_id != key.branch
+                || !principal_is_session_owner(tx, key.session, self.actor())?
+            {
+                return Err(Error::Denied("control belongs to another Agent or owner"));
+            }
+            crate::agent_owner::authorize_permission(
+                tx,
+                self.actor(),
+                key,
+                crate::AgentPermission::View,
+            )?;
+            if current(tx, key.session, &request.request_id)?.as_ref() != Some(fact) {
+                return Err(Error::Conflict(
+                    "control changed; inspect the current receipt",
+                ));
+            }
+            let Some(run) = crate::turn_observation::metadata_for_view_in(
+                tx,
+                self.actor(),
+                key,
+                request.turn_id,
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut progress = ControlProgress {
+                status: run.status,
+                boundary: None,
+                model_admissions: 0,
+                model_starts: 0,
+                not_dispatched: 0,
+                responses: 0,
+            };
+            if matches!(
+                fact.state,
+                AuthoritySteerState::Accepted | AuthoritySteerState::Applied
+            ) {
+                let proof =
+                    SteeringProof::load(tx, key.session, key.branch, request.turn_id, false)?;
+                progress.boundary = proof.boundary(fact)?;
+                if progress.boundary.is_some() {
+                    let admitted = |a: &aw_agent_core::ModelInvocationAdmission| {
+                        Some(a.authority_segment) == fact.segment_ordinal
+                            && Some(a.authority_fingerprint) == fact.segment_fingerprint
+                    };
+                    let receipts = &proof.receipts;
+                    progress.model_admissions =
+                        receipts.admissions.values().filter(|a| admitted(a)).count();
+                    for call in &receipts.invocations {
+                        let Some(a) = receipts
+                            .admissions
+                            .get(&call.ordinal)
+                            .filter(|a| admitted(a))
+                        else {
+                            continue;
+                        };
+                        if a.identity != call.identity
+                            || a.tool_declarations != call.tool_declarations
+                        {
+                            return Err(Error::Storage(
+                                "control invocation differs from its admission",
+                            ));
+                        }
+                        progress.model_starts += 1;
+                        match call.outcome.as_str() {
+                            "not_dispatched" => progress.not_dispatched += 1,
+                            "response_received" => progress.responses += 1,
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            Ok(Some(progress))
+        })
     }
 }
 

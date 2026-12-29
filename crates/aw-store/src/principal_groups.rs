@@ -287,31 +287,6 @@ pub(crate) fn ensure_user_principal_for_agent(
     ensure_user_principal(c, &domain, user)
 }
 
-pub(crate) fn backfill_user_principals(c: &Connection) -> Result<usize> {
-    let rows = {
-        let mut query = db(c.prepare(
-            "SELECT domain_id,user_id FROM domain_memberships
-             UNION
-             SELECT domain_handle,owner_handle FROM agent_state_current WHERE owner_kind='user'
-             UNION
-             SELECT a.domain_handle,x.principal_handle
-             FROM agent_acl_current x
-             JOIN agent_state_current a
-               ON a.session_id=x.session_id AND a.branch_id=x.branch_id
-             WHERE x.principal_kind='user'
-             ORDER BY 1,2",
-        ))?;
-        let rows = db(query.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }))?;
-        db(rows.collect::<rusqlite::Result<Vec<_>>>())?
-    };
-    for (domain, user) in &rows {
-        ensure_user_principal(c, domain, user)?;
-    }
-    Ok(rows.len())
-}
-
 fn normalized_members(
     c: &Connection,
     domain: &str,
@@ -1621,50 +1596,5 @@ mod tests {
             store.group_create_host(&owner, &domain, "Team", &members, "fresh"),
             Err(Error::Denied(_))
         ));
-    }
-
-    #[test]
-    fn v38_to_v39_backfills_domain_user_principals_without_changing_handles() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        let owner = PrincipalId::new("internal:fixture:v39-owner").unwrap();
-        let member = PrincipalId::new("internal:fixture:v39-member").unwrap();
-        let ids = crate::seed_v1_session(&mut connection, &owner, &binding());
-        crate::initialize_through(&mut connection, 38).unwrap();
-        let owner_user = user_for_principal(&connection, &owner).unwrap().unwrap();
-        let member_user = ensure_user_for_principal(&connection, &member).unwrap();
-        let domain: String = connection
-            .query_row(
-                "SELECT domain_handle FROM agent_state_current WHERE session_id=?1 AND branch_id=?2",
-                params![ids.session, ids.branch],
-                |r| r.get(0),
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO agent_acl_current(session_id,branch_id,principal_kind,principal_handle,
-                    can_view,can_contribute,can_submit,can_control,can_derive,can_share,can_manage,
-                    grant_rev,granted_by_handle,updated_at) VALUES(?1,?2,'user',?3,1,0,0,0,0,0,0,1,?4,1)",
-                params![ids.session, ids.branch, member_user, owner_user],
-            )
-            .unwrap();
-
-        crate::migrate_domain_principals(&mut connection).unwrap();
-        assert_eq!(
-            connection
-                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            39
-        );
-        for handle in [owner_user, member_user] {
-            let kind: String = connection
-                .query_row(
-                    "SELECT kind FROM domain_principals
-                     WHERE domain_id=?1 AND principal_handle=?2",
-                    params![domain, handle],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(kind, "user");
-        }
     }
 }

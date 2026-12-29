@@ -582,6 +582,7 @@ impl AuxiliaryJournalHandle {
         let mut c = self.store.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let source = self.authorize_in(&tx, input, identity, harness, None, None)?;
+        self.store.require_unmetered_model_allowed()?;
         let branch = &source.id;
         let operation_id = id("aux")?;
         let digest = input.digest()?;

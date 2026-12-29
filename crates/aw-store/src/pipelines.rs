@@ -143,6 +143,15 @@ pub enum PipelineDirective {
     },
 }
 
+/// Local preparation only. The host must wait for committed Agent intent
+/// before dispatch, even when the target was already known.
+pub struct PipelineAgentTarget {
+    pub session_id: String,
+    pub branch_id: String,
+    pub effective_prompt: String,
+    pub harness: Option<aw_agent_core::HarnessExecutionPin>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineAgentReceipt {
@@ -350,22 +359,17 @@ struct PipelineHarnessTarget {
     constraint: crate::harness_binding::HarnessConstraint,
 }
 
-fn harness_version_in(c: &Connection, run: &str) -> Result<u64> {
-    db(c.query_row(
-        "SELECT harness_constraint_version FROM pipeline_runs WHERE id=?1",
-        [run],
-        |row| row.get(0),
-    ))
-}
-
-fn harness_target_in(c: &Connection, run: &str) -> Result<Option<PipelineHarnessTarget>> {
+fn harness_target_in(
+    c: &Connection,
+    run: &PipelineRunInfo,
+) -> Result<Option<PipelineHarnessTarget>> {
     use crate::harness_binding::HarnessConstraint;
-    let row: Option<(String, String, Option<String>, Option<String>, u64)> = db(c
+    let row = db(c
         .query_row(
             "SELECT p.session_id,p.branch_id,p.revision,c.digest,p.binding_revision
-         FROM pipeline_harness_constraints p
-         LEFT JOIN harness_candidates c ON c.revision=p.revision WHERE p.pipeline_run_id=?1",
-            [run],
+             FROM pipeline_harness_constraints p
+             LEFT JOIN harness_candidates c ON c.revision=p.revision WHERE p.pipeline_run_id=?1",
+            [&run.id],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -377,27 +381,34 @@ fn harness_target_in(c: &Connection, run: &str) -> Result<Option<PipelineHarness
             },
         )
         .optional())?;
-    row.map(|(session, branch, revision, digest, binding_revision)| {
-        let constraint = match (revision, digest, binding_revision) {
-            (None, None, 0) => HarnessConstraint::Unbound,
-            (Some(revision), Some(digest), binding_revision) => {
-                let pin = aw_agent_core::HarnessExecutionPin {
-                    revision,
-                    digest,
-                    binding_revision,
-                };
-                pin.validate()?;
-                HarnessConstraint::Exact(pin)
-            }
-            _ => return Err(Error::Storage("invalid pipeline harness constraint")),
-        };
-        Ok(PipelineHarnessTarget {
-            session,
-            branch,
-            constraint,
-        })
-    })
-    .transpose()
+    let Some((session, branch, revision, digest, binding_revision)) = row else {
+        // Only an initially untargeted run before its first Agent target can
+        // capture today's default. Later steps must keep the original selection.
+        if run.session_id.is_some()
+            || run.branch_id.is_some()
+            || db(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pipeline_step_attempts
+                 WHERE run_id=?1 AND kind='agent'
+                   AND (state='completed' OR agent_session_id IS NOT NULL
+                     OR (state='started' AND receipt_json IS NOT NULL)))",
+                [&run.id],
+                |row| row.get(0),
+            ))?
+        {
+            return Err(Error::Storage("pipeline lost its original harness target"));
+        }
+        return Ok(None);
+    };
+    match (run.session_id.as_deref(), run.branch_id.as_deref()) {
+        (None, None) => {}
+        (Some(s), Some(b)) if s == session && b == branch => {}
+        _ => return Err(Error::Storage("inconsistent pipeline harness target")),
+    }
+    Ok(Some(PipelineHarnessTarget {
+        session,
+        branch,
+        constraint: HarnessConstraint::from_stored(revision, digest, binding_revision)?,
+    }))
 }
 
 fn capture_harness_target_in(
@@ -406,25 +417,16 @@ fn capture_harness_target_in(
     run: &str,
     session: &str,
     branch: &str,
-) -> Result<()> {
-    use crate::harness_binding::HarnessConstraint;
+) -> Result<crate::harness_binding::HarnessConstraint> {
     let constraint = crate::harness_binding::current_constraint_in(c, actor, session, branch)?;
-    let (revision, binding_revision) = match &constraint {
-        HarnessConstraint::Unbound => (None, 0),
-        HarnessConstraint::Exact(pin) => (Some(pin.revision.as_str()), pin.binding_revision),
-        HarnessConstraint::Legacy => {
-            return Err(Error::Storage(
-                "new pipeline cannot capture legacy provenance",
-            ))
-        }
-    };
+    let (revision, binding_revision) = constraint.stored_parts()?;
     db(c.execute(
         "INSERT INTO pipeline_harness_constraints(
             pipeline_run_id,session_id,branch_id,revision,binding_revision
          ) VALUES(?1,?2,?3,?4,?5)",
         params![run, session, branch, revision, binding_revision],
     ))?;
-    Ok(())
+    Ok(constraint)
 }
 
 fn constraint_for_target_in(
@@ -433,56 +435,20 @@ fn constraint_for_target_in(
     run: &PipelineRunInfo,
     session: &str,
     branch: &str,
-) -> Result<crate::harness_binding::HarnessConstraint> {
-    use crate::harness_binding::HarnessConstraint;
+) -> Result<Option<crate::harness_binding::HarnessConstraint>> {
     authorize(c, session, actor, false)?;
     let _ = branch_in(c, session, branch)?;
-    if run
-        .session_id
-        .as_deref()
-        .is_some_and(|original| original != session)
-        || run
-            .branch_id
-            .as_deref()
-            .is_some_and(|original| original != branch)
-    {
+    let Some(target) = harness_target_in(c, run)? else {
+        return Ok(None);
+    };
+    if target.session != session || target.branch != branch {
         return Err(Error::Conflict(
-            "pipeline Agent differs from its admitted target",
+            "pipeline Agent differs from its original harness target",
         ));
     }
-    let target = harness_target_in(c, &run.id)?;
-    let constraint = match (harness_version_in(c, &run.id)?, target) {
-        (0, None) => HarnessConstraint::Legacy,
-        (1, Some(target)) if target.session == session && target.branch == branch => {
-            target.constraint
-        }
-        (1, Some(_)) => {
-            return Err(Error::Conflict(
-                "pipeline Agent differs from its original harness target",
-            ))
-        }
-        (1, None) => return Err(Error::Storage("pipeline has no original harness target")),
-        _ => {
-            return Err(Error::Storage(
-                "pipeline harness provenance is inconsistent",
-            ))
-        }
-    };
-    let prepared = match &constraint {
-        HarnessConstraint::Exact(pin) => Some(pin),
-        HarnessConstraint::Legacy | HarnessConstraint::Unbound => None,
-    };
-    // This authorizes retained metadata; the journal separately checks the real
-    // native preparation before hooks and original admission.
-    crate::harness_binding::validate_constraint_in(
-        c,
-        actor,
-        session,
-        branch,
-        &constraint,
-        prepared,
-    )?;
-    Ok(constraint)
+    // The journal separately checks the real native preparation before dispatch.
+    crate::harness_binding::authorize_constraint_in(c, actor, session, branch, &target.constraint)?;
+    Ok(Some(target.constraint))
 }
 
 pub(crate) fn pipeline_harness_constraint_in(
@@ -510,22 +476,26 @@ pub(crate) fn pipeline_harness_constraint_in(
         "SELECT agent_session_id,agent_branch_id,native_run_id,agent_prompt_sha256 FROM pipeline_step_attempts WHERE id=?1",
         [attempt], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     ))?;
-    if target_session.as_deref() != Some(session)
-        || target_branch.as_deref() != Some(branch)
-        || native_run.is_some()
-    {
+    let (target_session, target_branch, prompt_digest) =
+        match (target_session, target_branch, prompt_digest, step.receipt) {
+            (None, None, None, None) if native_run.is_none() => {
+                return Err(Error::Conflict("pipeline Agent target not yet recorded"))
+            }
+            (Some(session), Some(branch), Some(digest), Some(_)) => (session, branch, digest),
+            _ => return Err(Error::Storage("incomplete pipeline Agent target")),
+        };
+    if target_session != session || target_branch != branch || native_run.is_some() {
         return Err(Error::Conflict(
-            "pipeline Agent target is absent, changed, or already consumed",
+            "pipeline Agent target changed or already consumed",
         ));
     }
-    if prompt_digest.is_none()
-        || prompt.is_some_and(|prompt| Some(text_sha256(prompt)) != prompt_digest)
-    {
+    if prompt.is_some_and(|prompt| text_sha256(prompt) != prompt_digest) {
         return Err(Error::Conflict(
             "pipeline prompt differs from its original step input",
         ));
     }
-    constraint_for_target_in(c, actor, &run, session, branch)
+    constraint_for_target_in(c, actor, &run, session, branch)?
+        .ok_or(Error::Storage("pipeline has no original harness target"))
 }
 
 pub(crate) fn record_pipeline_run_in(
@@ -574,35 +544,33 @@ pub(crate) fn record_pipeline_run_in(
     Ok(())
 }
 
-fn verify_agent_settlement_in(
+struct AgentSettlement {
+    receipt: PipelineAgentReceipt,
+    failure: Option<&'static str>,
+}
+
+fn agent_settlement_in(
     c: &Connection,
     run: &PipelineRunInfo,
     attempt: &PipelineStepAttemptInfo,
-    output: &str,
-    receipt: &PipelineAgentReceipt,
-) -> Result<()> {
+    submitted: Option<(&str, &PipelineAgentReceipt)>,
+) -> Result<Option<AgentSettlement>> {
     let native_run: Option<String> = db(c.query_row(
         "SELECT native_run_id FROM pipeline_step_attempts WHERE id=?1",
         [&attempt.id],
         |row| row.get(0),
     ))?;
     let Some(native_run) = native_run else {
-        return if harness_version_in(c, &run.id)? == 0 {
-            Ok(())
-        } else {
-            Err(Error::Conflict(
-                "pipeline has no original admitted Agent run",
-            ))
-        };
+        return Ok(None);
     };
     let row: Option<(String, String, u64, String, String, String, String)> = db(c
         .query_row(
-            "SELECT r.session_id,r.branch_id,r.turn_id,r.status,
-                json_extract(n.payload,'$.model'),json_extract(n.payload,'$.profile'),
-                json_extract(n.payload,'$.answer')
-         FROM runs r JOIN nodes n ON n.id=r.final_node
-         WHERE r.id=?1 AND r.status<>'running'",
-            [native_run],
+            "SELECT r.session_id,r.branch_id,r.turn_id,r.status,r.attach_status,
+                    a.dispatch_state,n.payload
+             FROM runs r JOIN nodes n ON n.id=r.final_node AND n.session_id=r.session_id
+             JOIN llm_attempts a ON a.run_id=r.id
+             WHERE r.id=?1 AND r.status<>'running' AND n.kind='turn'",
+            [&native_run],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -616,11 +584,20 @@ fn verify_agent_settlement_in(
             },
         )
         .optional())?;
-    let Some((session, branch, turn, status, model, profile, answer)) = row else {
+    let Some((session, branch, turn_id, status, attachment, dispatch, payload)) = row else {
         return Err(Error::Conflict(
             "pipeline Agent run has no settled original result",
         ));
     };
+    // Verify immutable provenance, not today's selection or candidate access.
+    let target = harness_target_in(c, run)?
+        .ok_or(Error::Storage("pipeline has no original harness target"))?;
+    if target.session != session
+        || target.branch != branch
+        || target.constraint != crate::harness_binding::constraint_from_run_in(c, &native_run)?
+    {
+        return Err(Error::Storage("inconsistent pipeline Agent provenance"));
+    }
     let (prompt, expected_prompt): (String, String) = db(c.query_row(
         "SELECT json_extract(n.payload,'$.prompt'),a.agent_prompt_sha256
          FROM pipeline_step_attempts a JOIN runs r ON r.id=a.native_run_id
@@ -628,20 +605,60 @@ fn verify_agent_settlement_in(
         [&attempt.id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
-    if text_sha256(&prompt) != expected_prompt
-        || receipt.session_id.as_deref() != Some(session.as_str())
-        || receipt.branch_id.as_deref() != Some(branch.as_str())
-        || receipt.turn_id != turn
-        || receipt.outcome != status
-        || receipt.model != model
-        || receipt.profile != profile
-        || output != answer
-    {
-        return Err(Error::Conflict(
-            "pipeline settlement differs from its original Agent result",
-        ));
+    let turn: aw_agent_core::Turn = decode(&payload)?;
+    if text_sha256(&prompt) != expected_prompt || turn.prompt != prompt || turn.id != turn_id {
+        return Err(Error::Storage("inconsistent pipeline Agent result"));
     }
-    Ok(())
+    if let Some((output, receipt)) = submitted {
+        if receipt.session_id.as_deref() != Some(session.as_str())
+            || receipt.branch_id.as_deref() != Some(branch.as_str())
+            || receipt.turn_id != turn_id
+            || receipt.outcome != status
+            || receipt.model != turn.model
+            || receipt.profile != turn.profile
+            || output != turn.answer
+        {
+            return Err(Error::Conflict(
+                "pipeline settlement differs from its original Agent result",
+            ));
+        }
+    }
+    // A returned Turn is a receipt, not proof of success or branch attachment.
+    let failure = match status.as_str() {
+        "failed" => Some("agent_failed"),
+        "cancelled" => Some("agent_cancelled"),
+        "incomplete" => Some("agent_incomplete"),
+        "interrupted" => Some("agent_interrupted"),
+        "completed" if attachment != "attached" => Some("agent_unattached"),
+        "completed" if dispatch != "provider_settled" || !turn.can_advance_queue() => {
+            Some("agent_needs_reconciliation")
+        }
+        "completed" if turn.answer.len() > aw_pipeline::MAX_PIPELINE_TEXT_BYTES => {
+            Some("text_limit")
+        }
+        "completed" => None,
+        _ => return Err(Error::Storage("invalid pipeline Agent run status")),
+    };
+    let actor = turn
+        .actor
+        .as_ref()
+        .ok_or(Error::Storage("missing pipeline Agent actor"))?;
+    let usage = aw_agent_core::conversation::usage_for(std::slice::from_ref(&turn), actor);
+    Ok(Some(AgentSettlement {
+        receipt: PipelineAgentReceipt {
+            turn_id,
+            outcome: status,
+            model: turn.model,
+            profile: turn.profile,
+            session_id: Some(session),
+            branch_id: Some(branch),
+            model_calls: usage.model_calls,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            calls_without_complete_usage: usage.calls_without_complete_usage,
+        },
+        failure,
+    }))
 }
 
 fn request_fingerprint(
@@ -1046,7 +1063,27 @@ impl SessionStore {
         let run_id = id("prun")?;
         let at = now();
         let deadline = at.saturating_add(def.definition.limits.max_wall_seconds as i64 * 1_000_000);
-        db(tx.execute("INSERT INTO pipeline_runs(id,pipeline_id,revision_id,binding_id,actor_user_id,session_id,branch_id,request_id,request_fingerprint,state,run_revision,next_step_index,input_utf8,current_utf8,deadline_at,created_at,updated_at,harness_constraint_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'admitted',1,0,?10,?10,?11,?12,?12,1)",params![run_id,def.pipeline_id,def.revision_id,selected_binding,user,session,target_branch,request_id,fp,input.as_bytes(),deadline,at]))?;
+        db(tx.execute(
+            "INSERT INTO pipeline_runs(
+                id,pipeline_id,revision_id,binding_id,actor_user_id,session_id,branch_id,
+                request_id,request_fingerprint,state,run_revision,next_step_index,
+                input_utf8,current_utf8,deadline_at,created_at,updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'admitted',1,0,?10,?10,?11,?12,?12)",
+            params![
+                run_id,
+                def.pipeline_id,
+                def.revision_id,
+                selected_binding,
+                user,
+                session,
+                target_branch,
+                request_id,
+                fp,
+                input.as_bytes(),
+                deadline,
+                at
+            ],
+        ))?;
         if let (Some(session), Some(branch)) = (session, target_branch.as_deref()) {
             capture_harness_target_in(&tx, actor, &run_id, session, branch)?;
         }
@@ -1060,7 +1097,7 @@ impl SessionStore {
         authorize_run(&c, actor, run_id).map(|(_, run)| run)
     }
 
-    fn check_agent_budget(
+    fn check_agent_ready(
         &self,
         c: &Connection,
         actor: &PrincipalId,
@@ -1069,13 +1106,25 @@ impl SessionStore {
         run: &str,
         attempt: &str,
     ) -> Result<()> {
-        if self.inner.chat_budgets.get().is_none() {
-            return Ok(());
+        authorize(c, session, actor, true)?;
+        let agent = crate::agent_owner::AgentKey::new(session, branch);
+        crate::agent_owner::authorize_permission(c, actor, agent, AgentPermission::Submit)?;
+        crate::agent_owner::require_open_admission(c, agent)?;
+        crate::model_agent_pause::require_future_admission(c, session, branch)?;
+        crate::workspace_writer::require_workspace_writer_for_session(c, session)?;
+        crate::resources::project::require_active_agent_project(c, agent)?;
+        let info = session_in(c, session)?;
+        if branch_in(c, session, branch)?.active_run.is_some()
+            || crate::context::needs_reconciliation_in(c, &info)?
+        {
+            return Err(Error::Conflict(
+                "pipeline Agent is busy or needs inspection",
+            ));
         }
         let step = crate::chat_budget::ChatStep {
             session,
             branch,
-            turn: session_in(c, session)?.next_turn,
+            turn: info.next_turn,
             actor,
             retry: None,
         };
@@ -1086,6 +1135,27 @@ impl SessionStore {
     }
 
     pub fn pipeline_next(&self, actor: &PrincipalId, run_id: &str) -> Result<PipelineDirective> {
+        self.pipeline_advance(actor, run_id, None)
+    }
+
+    /// Resolve the local Agent outside the writer lock, then commit its target,
+    /// rendered prompt digest and intent together. A blocked preparation leaves
+    /// the step pending. `Agent.input` is the prepared prompt on this path.
+    pub fn pipeline_next_prepared(
+        &self,
+        actor: &PrincipalId,
+        run_id: &str,
+        mut prepare: impl FnMut(&str, Option<(&str, &str)>) -> Result<PipelineAgentTarget>,
+    ) -> Result<PipelineDirective> {
+        self.pipeline_advance(actor, run_id, Some(&mut prepare))
+    }
+
+    fn pipeline_advance(
+        &self,
+        actor: &PrincipalId,
+        run_id: &str,
+        prepare: Option<&mut dyn FnMut(&str, Option<(&str, &str)>) -> Result<PipelineAgentTarget>>,
+    ) -> Result<PipelineDirective> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (_, mut run) = authorize_run(&tx, actor, run_id)?;
@@ -1211,12 +1281,28 @@ impl SessionStore {
                 }
                 PipelineStep::Agent { id: step_id, role } => {
                     let attempt_id = id("pstep")?;
-                    // Park a known target before writing external intent. On
-                    // renewal the same occurrence can try this step again.
-                    if self.inner.chat_budgets.get().is_some() {
-                        if let Some(target) = harness_target_in(&tx, run_id)? {
-                            authorize(&tx, &target.session, actor, false)?;
-                            self.check_agent_budget(
+                    let target = harness_target_in(&tx, &run)?;
+                    let mut writer;
+                    let (tx, prepared) = if let Some(prepare) = prepare {
+                        db(tx.commit())?;
+                        drop(c);
+                        let original = target
+                            .as_ref()
+                            .map(|t| (t.session.as_str(), t.branch.as_str()));
+                        let prepared = prepare(&input, original)?;
+                        writer = self.connection()?;
+                        let tx =
+                            db(writer.transaction_with_behavior(TransactionBehavior::Immediate))?;
+                        let (_, current) = authorize_run(&tx, actor, run_id)?;
+                        if current != run || now() > current.deadline_at {
+                            return Err(Error::Conflict(
+                                "pipeline changed during Agent preparation",
+                            ));
+                        }
+                        (tx, Some(prepared))
+                    } else {
+                        if let Some(target) = target {
+                            self.check_agent_ready(
                                 &tx,
                                 actor,
                                 &target.session,
@@ -1224,12 +1310,35 @@ impl SessionStore {
                                 run_id,
                                 &attempt_id,
                             )?;
+                            crate::harness_binding::authorize_constraint_in(
+                                &tx,
+                                actor,
+                                &target.session,
+                                &target.branch,
+                                &target.constraint,
+                            )?;
                         }
-                    }
+                        (tx, None)
+                    };
                     let at = now();
                     db(tx.execute("INSERT INTO pipeline_step_attempts(id,run_id,step_index,step_id,kind,state,input_sha256,started_at) VALUES(?1,?2,?3,?4,'agent','started',?5,?6)",params![attempt_id,run_id,run.next_step_index,step_id,input_digest,at]))?;
                     db(tx.execute("UPDATE pipeline_runs SET state='running_external',run_revision=run_revision+1,updated_at=?1 WHERE id=?2",params![at,run_id]))?;
                     run = run_row(&tx, run_id)?;
+                    let input = if let Some(prepared) = prepared {
+                        let constraint = self.note_agent_target_in(
+                            &tx,
+                            actor,
+                            &run,
+                            &attempt_id,
+                            &prepared.session_id,
+                            &prepared.branch_id,
+                            &prepared.effective_prompt,
+                        )?;
+                        constraint.require_prepared(prepared.harness.as_ref())?;
+                        prepared.effective_prompt
+                    } else {
+                        input
+                    };
                     let attempt = attempt_row(&tx, &attempt_id)?;
                     let role = role.clone();
                     db(tx.commit())?;
@@ -1263,11 +1372,6 @@ impl SessionStore {
         branch_id: &str,
         effective_prompt: &str,
     ) -> Result<PipelineStepAttemptInfo> {
-        if effective_prompt.trim().is_empty()
-            || effective_prompt.len() > aw_agent_core::limits::MAX_PROMPT_BYTES
-        {
-            return Err(Error::Limit("invalid pipeline Agent prompt size"));
-        }
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (_, run) = authorize_run(&tx, actor, run_id)?;
@@ -1280,18 +1384,40 @@ impl SessionStore {
         {
             return Err(Error::Conflict("pipeline agent attempt no longer current"));
         }
-        authorize(&tx, session_id, actor, false)?;
-        let _ = branch_in(&tx, session_id, branch_id)?;
-        if harness_version_in(&tx, run_id)? == 1 && harness_target_in(&tx, run_id)?.is_none() {
-            if run.session_id.is_some() || run.branch_id.is_some() {
-                return Err(Error::Storage(
-                    "targeted pipeline lost its original harness constraint",
-                ));
-            }
-            capture_harness_target_in(&tx, actor, run_id, session_id, branch_id)?;
+        self.note_agent_target_in(
+            &tx,
+            actor,
+            &run,
+            attempt_id,
+            session_id,
+            branch_id,
+            effective_prompt,
+        )?;
+        let out = attempt_row(&tx, attempt_id)?;
+        db(tx.commit())?;
+        Ok(out)
+    }
+
+    fn note_agent_target_in(
+        &self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        run: &PipelineRunInfo,
+        attempt_id: &str,
+        session_id: &str,
+        branch_id: &str,
+        effective_prompt: &str,
+    ) -> Result<crate::harness_binding::HarnessConstraint> {
+        if effective_prompt.trim().is_empty()
+            || effective_prompt.len() > aw_agent_core::limits::MAX_PROMPT_BYTES
+        {
+            return Err(Error::Limit("invalid pipeline Agent prompt size"));
         }
-        constraint_for_target_in(&tx, actor, &run, session_id, branch_id)?;
-        self.check_agent_budget(&tx, actor, session_id, branch_id, run_id, attempt_id)?;
+        let constraint = match constraint_for_target_in(tx, actor, run, session_id, branch_id)? {
+            Some(constraint) => constraint,
+            None => capture_harness_target_in(tx, actor, &run.id, session_id, branch_id)?,
+        };
+        self.check_agent_ready(tx, actor, session_id, branch_id, &run.id, attempt_id)?;
         let changed = db(tx.execute(
             "UPDATE pipeline_step_attempts
              SET receipt_json=?1,agent_session_id=?3,agent_branch_id=?4,agent_prompt_sha256=?5
@@ -1315,11 +1441,10 @@ impl SessionStore {
                 "pipeline agent target already recorded or attempt settled",
             ));
         }
-        let out = attempt_row(&tx, attempt_id)?;
-        db(tx.commit())?;
-        Ok(out)
+        Ok(constraint)
     }
 
+    /// A successful settlement transaction may return a failed pipeline.
     pub fn pipeline_settle_agent(
         &self,
         actor: &PrincipalId,
@@ -1328,44 +1453,11 @@ impl SessionStore {
         output: &str,
         receipt: &PipelineAgentReceipt,
     ) -> Result<PipelineRunInfo> {
-        let mut c = self.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (_, run) = authorize_run(&tx, actor, run_id)?;
-        if output.len() > aw_pipeline::MAX_PIPELINE_TEXT_BYTES {
-            return Err(Error::Limit("pipeline agent output exceeds bound"));
-        }
-        let attempt = attempt_row(&tx, attempt_id)?;
-        if attempt.run_id != run_id
-            || attempt.step_index != run.next_step_index
-            || attempt.state != "started"
-            || attempt.kind != "agent"
-        {
-            return Err(Error::Conflict("pipeline agent attempt no longer current"));
-        }
-        verify_agent_settlement_in(&tx, &run, &attempt, output, receipt)?;
-        let at = now();
-        let digest = text_sha256(output);
-        let changed=db(tx.execute("UPDATE pipeline_step_attempts SET state='completed',output_sha256=?1,receipt_json=?2,settled_at=?3 WHERE id=?4 AND state='started'",params![digest,json(receipt)?,at,attempt_id]))?;
-        if changed != 1 {
-            return Err(Error::Conflict("pipeline agent attempt already settled"));
-        }
-        let advanced = db(tx.execute(
-            "UPDATE pipeline_runs
-             SET state='admitted',current_utf8=?1,next_step_index=next_step_index+1,
-                 run_revision=run_revision+1,updated_at=?2
-             WHERE id=?3 AND state='running_external' AND next_step_index=?4",
-            params![output.as_bytes(), at, run_id, run.next_step_index],
-        ))?;
-        if advanced != 1 {
-            return Err(Error::Conflict(
-                "pipeline run changed before agent settlement",
-            ));
-        }
-        let out = run_row(&tx, run_id)?;
-        db(tx.commit())?;
-        Ok(out)
+        self.finish_pipeline_agent(actor, run_id, attempt_id, Ok((output, receipt)))
     }
 
+    /// Record a known pre-target failure or fail against a settled native Run.
+    /// A targeted intent alone cannot rule out external effects (e.g. routing).
     pub fn pipeline_fail_agent(
         &self,
         actor: &PrincipalId,
@@ -1381,47 +1473,87 @@ impl SessionStore {
         {
             return Err(Error::Config("invalid pipeline failure code".into()));
         }
+        self.finish_pipeline_agent(actor, run_id, attempt_id, Err(code))
+    }
+
+    fn finish_pipeline_agent(
+        &self,
+        actor: &PrincipalId,
+        run_id: &str,
+        attempt_id: &str,
+        result: std::result::Result<(&str, &PipelineAgentReceipt), &str>,
+    ) -> Result<PipelineRunInfo> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (_, run) = authorize_run(&tx, actor, run_id)?;
         let attempt = attempt_row(&tx, attempt_id)?;
-        if attempt.run_id != run_id
+        if run.state != "running_external"
+            || attempt.run_id != run_id
             || attempt.step_index != run.next_step_index
             || attempt.state != "started"
+            || attempt.kind != "agent"
         {
             return Err(Error::Conflict("pipeline agent attempt no longer current"));
         }
+        // Even a host error can follow a durable paid result. Never replace it
+        // with a preflight receipt or settle an in-flight native Run.
+        let (receipt, failure) = match agent_settlement_in(&tx, &run, &attempt, result.ok())? {
+            Some(original) => (json(&original.receipt)?, original.failure.or(result.err())),
+            None => {
+                let (Err(code), None) = (result, attempt.receipt) else {
+                    return Err(Error::Conflict(
+                        "pipeline has no original admitted Agent run",
+                    ));
+                };
+                (
+                    serde_json::json!({"failure_code":code}).to_string(),
+                    Some(code),
+                )
+            }
+        };
         let at = now();
-        let mut failure_receipt = attempt
-            .receipt
-            .clone()
-            .unwrap_or_else(|| serde_json::json!({}));
-        if let Some(object) = failure_receipt.as_object_mut() {
-            object.insert(
-                "failure_code".into(),
-                serde_json::Value::String(code.to_owned()),
-            );
-        } else {
-            failure_receipt = serde_json::json!({"failure_code":code});
-        }
+        let output = result
+            .ok()
+            .map(|(answer, _)| answer)
+            .filter(|_| failure.is_none());
         let settled = db(tx.execute(
             "UPDATE pipeline_step_attempts
-             SET state='failed',receipt_json=?1,settled_at=?2
-             WHERE id=?3 AND state='started'",
-            params![failure_receipt.to_string(), at, attempt_id],
+             SET state=?1,output_sha256=?2,receipt_json=?3,settled_at=?4
+             WHERE id=?5 AND state='started'",
+            params![
+                if output.is_some() {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                output.map(text_sha256),
+                receipt,
+                at,
+                attempt_id
+            ],
         ))?;
         if settled != 1 {
             return Err(Error::Conflict("pipeline agent attempt already settled"));
         }
-        let failed = db(tx.execute(
-            "UPDATE pipeline_runs
-             SET state='failed',failure_code=?1,run_revision=run_revision+1,updated_at=?2
-             WHERE id=?3 AND state='running_external' AND next_step_index=?4",
-            params![code, at, run_id, run.next_step_index],
-        ))?;
-        if failed != 1 {
+        let changed = if let Some(output) = output {
+            db(tx.execute(
+                "UPDATE pipeline_runs
+                 SET state='admitted',current_utf8=?1,next_step_index=next_step_index+1,
+                     run_revision=run_revision+1,updated_at=?2
+                 WHERE id=?3 AND state='running_external' AND next_step_index=?4",
+                params![output.as_bytes(), at, run_id, run.next_step_index],
+            ))?
+        } else {
+            db(tx.execute(
+                "UPDATE pipeline_runs
+                 SET state='failed',failure_code=?1,run_revision=run_revision+1,updated_at=?2
+                 WHERE id=?3 AND state='running_external' AND next_step_index=?4",
+                params![failure, at, run_id, run.next_step_index],
+            ))?
+        };
+        if changed != 1 {
             return Err(Error::Conflict(
-                "pipeline run changed before agent failure settlement",
+                "pipeline run changed before agent settlement",
             ));
         }
         let out = run_row(&tx, run_id)?;
@@ -1536,9 +1668,35 @@ mod tests {
         pipeline: Option<(&str, &str)>,
         pin: Option<&aw_agent_core::HarnessExecutionPin>,
     ) -> (String, PipelineAgentReceipt) {
+        finish_turn(
+            store,
+            actor,
+            session,
+            branch,
+            prompt,
+            answer,
+            pipeline,
+            pin,
+            Outcome::Completed,
+            false,
+        )
+    }
+
+    fn finish_turn(
+        store: &SessionStore,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+        prompt: &str,
+        answer: &str,
+        pipeline: Option<(&str, &str)>,
+        pin: Option<&aw_agent_core::HarnessExecutionPin>,
+        outcome: Outcome,
+        lose_attachment: bool,
+    ) -> (String, PipelineAgentReceipt) {
         use aw_agent_core::{
-            AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, Outcome, Turn,
-            TurnJournal, TurnStart,
+            AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, InvocationRecord,
+            JournalEntry, Turn, TurnJournal, TurnStart,
         };
         let (view, handle) = store.activate(actor, session, branch).unwrap();
         let identity = InvocationIdentity {
@@ -1578,18 +1736,61 @@ mod tests {
                 .await
                 .unwrap();
             handle
+                .append(
+                    turn_id,
+                    JournalEntry::InvocationStarted {
+                        ordinal: 1,
+                        identity: identity.clone(),
+                        tool_declarations: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut meta = aw_agent_core::CompletionMeta::default();
+            meta.usage.input_tokens = Some(17);
+            meta.usage.output_tokens = Some(3);
+            let record = InvocationRecord {
+                ordinal: 1,
+                identity: identity.clone(),
+                tool_declarations: None,
+                meta: Some(meta),
+                outcome: "response_received".into(),
+                usage_verified: true,
+            };
+            handle
+                .append(
+                    turn_id,
+                    JournalEntry::InvocationFinished {
+                        record: record.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            if lose_attachment {
+                // Lose the writer fence after the paid call, before attachment CAS.
+                store
+                    .connection()
+                    .unwrap()
+                    .execute(
+                        "UPDATE runs SET produced_from_writer_epoch=produced_from_writer_epoch+1
+                         WHERE session_id=?1 AND turn_id=?2",
+                        params![session, turn_id],
+                    )
+                    .unwrap();
+            }
+            handle
                 .finish(Turn {
                     id: turn_id,
                     prompt: prompt.into(),
                     answer: answer.into(),
                     model: identity.model.clone(),
                     profile: identity.account_id.clone(),
-                    outcome: Outcome::Completed,
+                    outcome,
                     meta: None,
                     error: None,
                     actor: Some(actor.clone()),
                     tool_records: vec![],
-                    invocations: vec![],
+                    invocations: vec![record],
                     context_messages: vec![],
                     needs_reconciliation: false,
                 })
@@ -1609,14 +1810,14 @@ mod tests {
             native_run,
             PipelineAgentReceipt {
                 turn_id,
-                outcome: "completed".into(),
+                outcome: format!("{outcome:?}").to_ascii_lowercase(),
                 model: identity.model,
                 profile: identity.account_id,
                 session_id: Some(session.into()),
                 branch_id: Some(branch.into()),
-                model_calls: 0,
-                input_tokens: None,
-                output_tokens: None,
+                model_calls: 1,
+                input_tokens: Some(17),
+                output_tokens: Some(3),
                 calls_without_complete_usage: 0,
             },
         )
@@ -1759,6 +1960,81 @@ mod tests {
     }
 
     #[test]
+    fn paid_non_success_never_advances_or_emits() {
+        let (store, actor) = setup();
+        let (session, branch) = store.create(&actor, "task", binding()).unwrap();
+        let mut task = def();
+        task.steps
+            .retain(|step| matches!(step, PipelineStep::Agent { .. } | PipelineStep::Emit { .. }));
+        let p = store.pipeline_define(&actor, task).unwrap();
+        for (outcome, lose_attachment, code) in [
+            (Outcome::Failed, false, "agent_failed"),
+            (Outcome::Incomplete, false, "agent_incomplete"),
+            (Outcome::Cancelled, false, "agent_cancelled"),
+            (Outcome::Completed, false, "agent_error"),
+            (Outcome::Completed, true, "agent_unattached"),
+        ] {
+            let run = store
+                .pipeline_admit_manual(&actor, &p.pipeline_id, None, None, code, "in", None, None)
+                .unwrap();
+            let directive = store
+                .pipeline_next_prepared(&actor, &run.id, |input, original| {
+                    assert!(original.is_none());
+                    Ok(PipelineAgentTarget {
+                        session_id: session.id.clone(),
+                        branch_id: branch.id.clone(),
+                        effective_prompt: format!("rendered {input}"),
+                        harness: None,
+                    })
+                })
+                .unwrap();
+            let PipelineDirective::Agent { attempt, input, .. } = directive else {
+                panic!("expected Agent")
+            };
+            assert_eq!(input, "rendered in");
+            let (_, receipt) = finish_turn(
+                &store,
+                &actor,
+                &session.id,
+                &branch.id,
+                &input,
+                "partial",
+                Some((&run.id, &attempt.id)),
+                None,
+                outcome,
+                lose_attachment,
+            );
+            let failed = if code == "agent_error" {
+                store.pipeline_fail_agent(&actor, &run.id, &attempt.id, code)
+            } else {
+                let mut submitted = receipt.clone();
+                // A presenter cannot erase the paid usage on failure.
+                submitted.model_calls = 0;
+                submitted.input_tokens = None;
+                store.pipeline_settle_agent(&actor, &run.id, &attempt.id, "partial", &submitted)
+            }
+            .unwrap();
+            assert_eq!(failed.state, "failed");
+            assert_eq!(failed.failure_code.as_deref(), Some(code));
+            assert_eq!(failed.next_step_index, 0);
+            assert_eq!(failed.current, "in");
+            assert!(failed.output.is_none());
+            assert!(matches!(
+                store.pipeline_next(&actor, &run.id).unwrap(),
+                PipelineDirective::Failed { .. }
+            ));
+            let steps = store.pipeline_steps(&actor, &run.id).unwrap();
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].state, "failed");
+            assert!(steps[0].output_sha256.is_none());
+            assert_eq!(
+                steps[0].receipt,
+                Some(serde_json::to_value(receipt).unwrap())
+            );
+        }
+    }
+
+    #[test]
     fn schedule_labels_only_sessions_it_starts() {
         for existing in [false, true] {
             let (store, actor) = setup();
@@ -1799,11 +2075,6 @@ mod tests {
                     claim.occurrence.claim_generation,
                 )
                 .unwrap();
-            let PipelineDirective::Agent { attempt, input, .. } =
-                store.pipeline_next(&actor, &run.id).unwrap()
-            else {
-                panic!("expected Agent")
-            };
             let (session, branch) = store.create(&actor, "daily", binding()).unwrap();
             if existing {
                 finish_original_turn(
@@ -1817,16 +2088,54 @@ mod tests {
                     None,
                 );
             }
-            store
-                .pipeline_note_agent_target(
-                    &actor,
-                    &run.id,
-                    &attempt.id,
-                    &session.id,
-                    &branch.id,
-                    &input,
-                )
+            let next = || {
+                store.pipeline_next_prepared(&actor, &run.id, |input, original| {
+                    assert!(original.is_none());
+                    Ok(PipelineAgentTarget {
+                        session_id: session.id.clone(),
+                        branch_id: branch.id.clone(),
+                        effective_prompt: input.into(),
+                        harness: None,
+                    })
+                })
+            };
+            // A schedule has no target at admission. A blocked first target
+            // must not consume its occurrence or create uncertain intent.
+            let reference = crate::agent_owner::canonical_ref(
+                &store.connection().unwrap(),
+                crate::agent_owner::AgentKey::new(&session.id, &branch.id),
+            )
+            .unwrap();
+            let held = store
+                .agent_admission(&actor, &reference, AgentAdmission::Held, None)
                 .unwrap();
+            assert!(matches!(
+                next(),
+                Err(Error::Denied("Agent admission is held"))
+            ));
+            assert_eq!(
+                store.pipeline_run(&actor, &run.id).unwrap().state,
+                "admitted"
+            );
+            assert!(store
+                .pipeline_steps(&actor, &run.id)
+                .unwrap()
+                .iter()
+                .all(|s| s.kind != "agent"));
+            let occurrence = store
+                .schedule_settle_occurrence(&actor, &claim.occurrence.id)
+                .unwrap();
+            assert_eq!(occurrence.state, "admitted");
+            store
+                .agent_admission(&actor, &reference, AgentAdmission::Open, Some(held.rev))
+                .unwrap();
+            let PipelineDirective::Agent { attempt, input, .. } = next().unwrap() else {
+                panic!("expected Agent")
+            };
+            assert!(matches!(
+                next().unwrap(),
+                PipelineDirective::UnknownExternal { .. }
+            ));
             assert!(!store.session_is_autonomous(&actor, &session.id).unwrap());
             finish_original_turn(
                 &store,
@@ -1844,6 +2153,33 @@ mod tests {
             );
             assert_eq!(store.list(&actor).unwrap()[0].id, session.id);
         }
+    }
+
+    #[test]
+    fn missing_target_constraint_blocks_external_intent() {
+        let (store, actor) = setup();
+        let (session, branch) = store.create(&actor, "target", binding()).unwrap();
+        let mut task = def();
+        task.steps
+            .retain(|step| matches!(step, PipelineStep::Agent { .. } | PipelineStep::Emit { .. }));
+        let p = store.pipeline_define(&actor, task).unwrap();
+        let run = store
+            .pipeline_admit_manual(&actor, &p.pipeline_id, None, None, "lost", "hi", None, None)
+            .unwrap();
+        // Model a targeted admission without its required immutable selection.
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE pipeline_runs SET session_id=?1,branch_id=?2 WHERE id=?3",
+                params![session.id, branch.id, run.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.pipeline_next(&actor, &run.id),
+            Err(Error::Storage(_))
+        ));
+        assert!(store.pipeline_steps(&actor, &run.id).unwrap().is_empty());
     }
 
     #[test]
@@ -1879,6 +2215,9 @@ mod tests {
             noted.receipt.as_ref().unwrap()["session_id"],
             serde_json::Value::String(session.id.clone())
         );
+        assert!(store
+            .pipeline_fail_agent(&a, &run.id, &attempt.id, "agent_error")
+            .is_err());
         let c = store.connection().unwrap();
         c.execute(
             "UPDATE pipeline_runs SET deadline_at=0 WHERE id=?1",
@@ -1902,7 +2241,7 @@ mod tests {
     }
 
     #[test]
-    fn harness_pipeline_constraints_survive_migration_and_new_defaults() {
+    fn harness_pipeline_constraints_survive_reopen_and_new_defaults() {
         use crate::harness_binding::{constraint_from_run_in, HarnessConstraint};
         use aw_agent_core::HarnessExecutionPin;
         use aw_control::{
@@ -1977,7 +2316,7 @@ mod tests {
         store
             .host_harness_bind_native(&actor, &reference, &reference, &pin.revision, &pin.digest)
             .unwrap();
-        let (exact_run, _) = finish_original_turn(
+        let (exact_run, prior_receipt) = finish_original_turn(
             &store,
             &actor,
             &session.id,
@@ -1987,65 +2326,28 @@ mod tests {
             None,
             Some(&pin),
         );
-        let (old_session, old_branch) = store.create(&actor, "legacy", binding()).unwrap();
-        let (legacy_run, _) = finish_original_turn(
+        let (old_session, old_branch) = store.create(&actor, "unbound", binding()).unwrap();
+        let (prior_unbound_run, _) = finish_original_turn(
             &store,
             &actor,
             &old_session.id,
             &old_branch.id,
-            "legacy old Turn",
+            "unbound old Turn",
             "done",
             None,
             None,
         );
-        {
-            let c = store.connection().unwrap();
-            // Reconstruct the actual predecessor shape, preserving its exact rows only.
-            crate::remove_post_v66_fixture_objects(&c);
-            c.execute_batch(
-                "DROP TABLE routing_harness_constraints;
-                 DROP TABLE pipeline_harness_constraints;
-                 DROP TRIGGER pipeline_step_agent_target_immutable;
-                 DROP TRIGGER pipeline_step_native_run_immutable;
-                 DROP INDEX pipeline_step_native_run;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN native_run_id;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_prompt_sha256;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_branch_id;
-                 ALTER TABLE pipeline_step_attempts DROP COLUMN agent_session_id;
-                 ALTER TABLE pipeline_runs DROP COLUMN harness_constraint_version;
-                 CREATE TABLE run_harness_64(
-                   run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE RESTRICT,
-                   revision TEXT NOT NULL REFERENCES harness_candidates(revision) ON DELETE RESTRICT,
-                   binding_revision INTEGER NOT NULL CHECK(binding_revision>0));
-                 INSERT INTO run_harness_64 SELECT * FROM run_harness WHERE revision IS NOT NULL;
-                 DROP TABLE run_harness;
-                 ALTER TABLE run_harness_64 RENAME TO run_harness;
-                 CREATE TRIGGER run_harness_immutable_update BEFORE UPDATE ON run_harness BEGIN
-                   SELECT RAISE(ABORT,'admitted harness identity is immutable'); END;
-                 CREATE TRIGGER run_harness_immutable_delete BEFORE DELETE ON run_harness BEGIN
-                   SELECT RAISE(ABORT,'admitted harness identity is immutable'); END;
-                 UPDATE store_meta SET value='64' WHERE key='schema_epoch';
-                 UPDATE schema_meta SET schema_epoch=64,activation_epoch=64,migration_phase='ready' WHERE singleton=1;
-                 UPDATE migration_lease SET holder_client_id=NULL,current_epoch=64,target_epoch=NULL,lease_expires_at=NULL WHERE singleton=1;
-                 PRAGMA user_version=64;"
-            ).unwrap();
-        }
         drop(store);
         let store = SessionStore::open(&temp.0).unwrap();
         {
             let c = store.connection().unwrap();
             assert_eq!(
-                c.pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
-                    .unwrap(),
-                crate::LATEST_SCHEMA_VERSION as u64
-            );
-            assert_eq!(
                 constraint_from_run_in(&c, &exact_run).unwrap(),
                 HarnessConstraint::Exact(pin.clone())
             );
             assert_eq!(
-                constraint_from_run_in(&c, &legacy_run).unwrap(),
-                HarnessConstraint::Legacy
+                constraint_from_run_in(&c, &prior_unbound_run).unwrap(),
+                HarnessConstraint::Unbound
             );
             assert!(c
                 .execute("UPDATE run_harness SET binding_revision=9", [])
@@ -2176,6 +2478,10 @@ mod tests {
                 )
                 .is_err());
         }
+        // A prior result for this exact Agent is not an admitted run for this step.
+        assert!(store
+            .pipeline_settle_agent(&actor, &run.id, &attempt.id, "done", &prior_receipt)
+            .is_err());
         let (native_run, receipt) = finish_original_turn(
             &store,
             &actor,
@@ -2326,8 +2632,8 @@ mod tests {
             HarnessConstraint::Exact(pin)
         );
         assert_eq!(
-            constraint_from_run_in(&store.connection().unwrap(), &legacy_run).unwrap(),
-            HarnessConstraint::Legacy
+            constraint_from_run_in(&store.connection().unwrap(), &prior_unbound_run).unwrap(),
+            HarnessConstraint::Unbound
         );
         assert_eq!(
             constraint_from_run_in(&store.connection().unwrap(), &unbound_run).unwrap(),
