@@ -230,6 +230,8 @@ async fn bounded_bytes(response: reqwest::Response) -> Result<Zeroizing<Vec<u8>>
         return Err(Error::Http {
             status: response.status().as_u16(),
             hint: "identity/OAuth endpoint rejected request",
+            limit: None,
+            retry_after: None,
         });
     }
     if response

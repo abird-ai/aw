@@ -44,7 +44,7 @@ const ACTIONS: &[(Action, char, &str, &str)] = &[
         Action::Edit,
         'e',
         "Edit connection",
-        "Endpoint, key reference and model",
+        "Endpoint, key source and model",
     ),
     (
         Action::Models,
@@ -198,7 +198,7 @@ impl Manager {
             let (title, note) = match action {
                 Action::Use => ("Use connection?", "Start a new conversation. Old messages will not be sent. Unsaved history will be left behind."),
                 Action::Remove if profile.oauth_connector.is_some() => ("Disconnect ChatGPT?", "Remove the profile and revoke its OAuth connection. Saved history stays on disk."),
-                Action::Remove if profile.api_key_id.is_some() => ("Remove connection?", "Remove this profile and its stored API key. History stays on disk. This does not revoke the key at the provider."),
+                Action::Remove if profile.api_key_id.is_some() => ("Remove connection?", "Remove this profile and delete its key from the local SecretStore. History stays on disk. This does not revoke the key at the provider."),
                 Action::Remove => ("Remove connection?", "Remove the saved profile and its default selection. History and environment variables are not deleted."),
                 Action::Test => ("Test connection?", "Request the model catalog. This does not send a prompt or verify inference access."),
                 Action::Models => ("Refresh models?", "Request a fresh catalog. Only an explicitly selected model will be saved."),
@@ -368,10 +368,12 @@ impl Manager {
             let auth = if profile.oauth_connector.is_some() {
                 "ChatGPT · SecretStore".to_owned()
             } else if profile.api_key_id.is_some() {
-                if aw::connection_keys::available(name, profile) {
-                    "API key · saved locally".into()
+                if !cfg!(feature = "durable") {
+                    "Stored API key · full build required".into()
+                } else if aw::connection_keys::available(name, profile) {
+                    "API key · local SecretStore".into()
                 } else {
-                    "API key unavailable · E to replace".into()
+                    "Local key unavailable · E to replace".into()
                 }
             } else if let Some(key) = &profile.api_key_env {
                 let status = if aw::connection_keys::available(name, profile) {
@@ -379,7 +381,7 @@ impl Manager {
                 } else {
                     "not set"
                 };
-                format!("{key} · {status}")
+                format!("Env only · {key} · {status}")
             } else {
                 "No credential".into()
             };

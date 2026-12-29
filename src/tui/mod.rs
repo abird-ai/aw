@@ -19,6 +19,8 @@ pub(crate) mod prompts;
 pub(crate) mod picker;
 pub mod settings;
 pub(crate) mod shell_return;
+#[cfg(feature = "oidc")]
+pub(crate) mod sign_in;
 pub mod status;
 #[cfg(feature = "workspace")]
 pub mod syntax;

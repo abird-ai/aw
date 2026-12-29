@@ -294,8 +294,13 @@ impl SessionStore {
     }
     pub fn oauth_connectors(&self, actor: &PrincipalId) -> Result<Vec<OAuthConnectorInfo>> {
         let c = self.connection()?;
-        let user =
-            user_for_principal(&c, actor)?.ok_or(Error::Denied("OAuth connectors unavailable"))?;
+        let user = match user_binding_for_principal(&c, actor)? {
+            Some((user, true)) => user,
+            // Before first setup there is nothing to clean up. Only creation
+            // may bind a new local principal; listing stays read-only.
+            None if !actor.as_str().starts_with("user:") => return Ok(Vec::new()),
+            _ => return Err(Error::Denied("OAuth connectors unavailable")),
+        };
         let mut q=db(c.prepare("SELECT connector_id FROM oauth_connector_accounts WHERE owner_user_id=?1 ORDER BY connector_id LIMIT 256"))?;
         let ids = db(db(q.query_map([user], |r| r.get::<_, String>(0)))?
             .collect::<rusqlite::Result<Vec<_>>>())?;
@@ -666,6 +671,15 @@ mod tests {
         let store = SessionStore::in_memory().unwrap();
         let secrets = MemorySecretStore::default();
         let actor = PrincipalId::new("unix:1000").unwrap();
+        assert!(store.oauth_connectors(&actor).unwrap().is_empty());
+        assert!(
+            user_binding_for_principal(&store.connection().unwrap(), &actor)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store
+            .oauth_connectors(&PrincipalId::new("user:usr_absent").unwrap())
+            .is_err());
         store
             .create_oauth_connector(
                 &actor,

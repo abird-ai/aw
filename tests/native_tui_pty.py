@@ -965,6 +965,48 @@ class NativeTerminal(unittest.TestCase):
             self.expect(LEAVE, b"/quit\r")
             self.finished(0)
 
+    def test_subscription_handoff_is_private_and_cancellable_without_a_browser(self):
+        # Never start a desktop browser. No OAuth callback or token exchange.
+        self.launch(unconfigured=True, env={"PATH": "/nonexistent"})
+        self.expect(b"skip")
+        start = len(self.output)
+        self.expect(b"unavailable", b"chatgpt\r")
+        self.assertIn(b"Open", self.output[start:])
+        self.assertNotIn(b"code_challenge", self.output)
+        self.assertNotIn(b"auth.openai.com", self.output)
+        self.expect(b"Ask", b"\x1b")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+        self.assertEqual(self.output.count(ENTER), 1)
+        self.assertEqual(self.output.count(LEAVE), 1)
+        self.assertFalse(tomllib.loads(self.config.read_text()).get("profiles"))
+
+    def test_cloud_key_source_is_explicit_and_offline_in_connections(self):
+        self.launch(env={"OLLAMA_API_KEY": "fixture-environment-value"})
+        self.expect(b"Ask")
+        self.expect(b"saved", b"/connections\r")
+        self.expect(b"choices", b"a")
+        self.expect(b"offline.", b"ollama cloud\r\r")
+        self.expect(b"Paste", b"\t")
+        secret = b"fixture-private-cloud-key"
+        self.expect(b"Saved", b"\x1b[200~" + secret + b"\x1b[201~\rfixture\r\r")
+        saved = tomllib.loads(self.config.read_text())["profiles"]["ollama-cloud"]
+        self.assertIn("api_key_id", saved)
+        self.assertNotIn("api_key_env", saved)
+        self.assertNotIn(secret, self.config.read_bytes())
+        self.expect(b"Stored", b"e\r")
+        self.expect(b"Variable", b"\t")
+        self.expect(b"Saved", b"OLLAMA_API_KEY\r\r\r")
+        saved = tomllib.loads(self.config.read_text())["profiles"]["ollama-cloud"]
+        self.assertEqual(saved.get("api_key_env"), "OLLAMA_API_KEY")
+        self.assertNotIn("api_key_id", saved)
+        self.assertNotIn(b"fixture-environment-value", self.config.read_bytes())
+        self.assertNotIn(b"fixture-environment-value", self.output)
+        self.assertNotIn(secret, self.output)
+        self.expect(b"Ask", b"\x1b")
+        self.expect(LEAVE, b"/quit\r")
+        self.finished(0)
+
     def test_connections_keep_startup_default_and_current_context_separate(self):
         requests = []
         credentials = []

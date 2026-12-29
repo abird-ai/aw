@@ -2322,9 +2322,17 @@ Bare interactive `aw` may start with no configured model. On a TTY, when there i
   custom Chat Completions or Responses, Azure OpenAI, ChatGPT subscription or skip.
 - Name the connection. Confirm the URL for custom or local inference servers.
   Ollama Cloud is a separate preset from Ollama local.
-- In the full build, paste a key in **API key** (masked), or press `Tab`
-  for an environment variable **name**. Presets with a populated variable
-  start in variable mode. Leave optional credentials blank for local servers.
+- **ChatGPT subscription** opens a dedicated sign-in screen. Click **Open
+  ChatGPT in your browser** or press `Enter` to reopen it. If the browser
+  is unavailable, `L` shows the private one-time link; Shift+drag to select it.
+  `L` hides it again. `Esc` cancels the wait. Return after approval to pick a model.
+- For API providers, choose **Save API key** or **Environment variable** by
+  clicking, using ↑/↓ or pressing `Tab`. Switching clears an unsaved key.
+  The full build masks direct input and encrypts the key in the local
+  SecretStore; the master key lives alongside it. For external custody,
+  enter only a variable **name**. Populated preset variables start selected.
+  Reduced builds support environment variables only. Local servers can
+  leave optional credentials blank.
 - Enter at the first-run key step can contact the selected catalog. Pick a
   model or type its ID. Azure takes a deployment name without discovery.
   Saving sets the default and allows only the confirmed model.

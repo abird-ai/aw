@@ -10,7 +10,9 @@ use aw::{
     Error, Result,
 };
 use aw_editor::Editor;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::{
     backend::CrosstermBackend,
     layout::Rect,
@@ -78,11 +80,32 @@ impl ProviderChoice {
             Self::Builtin(p) if p.adapter().tools == aw::config::ToolSupport::Disabled => {
                 "Text chat · no tool calling"
             }
-            Self::Builtin(p) => p.api_key_env.unwrap_or(p.base_url),
+            Self::Builtin(p) => p.base_url,
             Self::Azure => "Resource origin + deployment name",
             Self::CustomChatCompletions => "OpenAI-compatible · /chat/completions",
             Self::CustomResponses => "OpenAI-compatible · /responses",
             Self::Skip => "Configure later in Settings",
+        }
+    }
+
+    fn list_hint(self, width: u16) -> String {
+        let Some(setup) = self.preset() else {
+            return self.description().into();
+        };
+        let width = usize::from(width);
+        let (hint, compact, prefix) = if cfg!(feature = "durable") {
+            ("Save API key or env", "Save key / env", "Key / env ")
+        } else {
+            ("Environment only", "Env only", "Env only: ")
+        };
+        match setup.api_key_env {
+            Some(name) if hint.len() + 3 + name.len() <= width => format!("{hint} · {name}"),
+            Some(name) if prefix.len() + name.len() <= width => format!("{prefix}{name}"),
+            None if hint.len() + " (optional)".len() <= width => format!("{hint} (optional)"),
+            None if cfg!(feature = "durable") => "Key/env optional".into(),
+            None => "Env optional".into(),
+            _ if hint.len() <= width => hint.into(),
+            _ => compact.into(),
         }
     }
 
@@ -159,6 +182,7 @@ struct Wizard {
     endpoint: String,
     api_key_env: String,
     key_entry: bool,
+    switch_target: Rect,
     input: Zeroizing<String>,
     key: Option<ApiKey>,
     model: String,
@@ -181,6 +205,7 @@ impl Default for Wizard {
             endpoint: String::new(),
             api_key_env: String::new(),
             key_entry: false,
+            switch_target: Rect::default(),
             input: Zeroizing::new(String::new()),
             key: None,
             model: String::new(),
@@ -220,6 +245,9 @@ impl Wizard {
                 return Err(Error::Denied(
                     "Choose a saved ChatGPT model or disconnect to change accounts",
                 ));
+            }
+            if !cfg!(feature = "durable") && profile.api_key_id.is_some() {
+                return Err(Error::Denied("manage stored API keys in the full build"));
             }
             wizard.editing = Some(profile.clone());
             wizard.profile_name = name.into();
@@ -312,6 +340,58 @@ impl Wizard {
         self.notice.clear();
     }
 
+    fn switch_source(&mut self, event: &Event) -> bool {
+        if self.step != Step::Credentials || !cfg!(feature = "durable") {
+            return false;
+        }
+        let switch = match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Tab | KeyCode::BackTab => true,
+                KeyCode::Up => !self.key_entry,
+                KeyCode::Down => self.key_entry,
+                _ => false,
+            },
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => self
+                .switch_target
+                .contains((mouse.column, mouse.row).into()),
+            _ => false,
+        };
+        if !switch {
+            return false;
+        }
+        self.clear_input();
+        self.key_entry = !self.key_entry;
+        self.back_to_credentials();
+        true
+    }
+
+    fn paste(&mut self, text: String) {
+        let text = Zeroizing::new(text);
+        if self.step == Step::Credentials {
+            if self.key_entry {
+                self.append_secret(&text);
+                return;
+            }
+            // Keep non-name pastes out of the visible editor and its undo history.
+            if !text.bytes().enumerate().all(|(i, b)| {
+                b == b'_'
+                    || b.is_ascii_alphabetic()
+                    || ((i > 0 || self.editor.cursor() > 0) && b.is_ascii_digit())
+            }) {
+                self.notice = "Variable name only. Do not paste a key here.".into();
+                return;
+            }
+            self.notice.clear();
+        }
+        if !matches!(self.step, Step::Confirm | Step::Discovering) {
+            if text.chars().any(char::is_control) || self.editor.insert(&text).is_err() {
+                self.notice = "Paste a single line within the input limit.".into();
+            }
+            self.selected = 0;
+            self.model_selected = 0;
+        }
+    }
+
     fn append_secret(&mut self, text: &str) {
         if self.input.len() + text.len() > ApiKey::MAX_LEN
             || !text.bytes().all(|c| c.is_ascii_graphic())
@@ -400,10 +480,11 @@ impl Wizard {
             }
             Step::Credentials => {
                 let manual = self.manage || self.kind() == Some(ProviderKind::Azure);
+                // A rejected paste must not submit the previous credential on Enter.
+                if !self.notice.is_empty() {
+                    return Ok(());
+                }
                 if self.key_entry {
-                    if self.input.is_empty() && !self.notice.is_empty() {
-                        return Ok(());
-                    }
                     if !self.input.is_empty() {
                         self.key = Some(ApiKey::new(std::mem::take(&mut self.input))?);
                     }
@@ -565,6 +646,7 @@ impl Wizard {
     }
 
     fn back_to_credentials(&mut self) {
+        self.switch_target = Rect::default();
         self.editor.clear();
         if !self.key_entry {
             let _ = self.editor.set(self.api_key_env.clone());
@@ -744,11 +826,9 @@ fn draw_providers(frame: &mut Frame<'_>, wizard: &Wizard, colors: Palette) {
         "Choose a provider"
     };
     let note = match wizard.choices().nth(selected) {
-        Some(ProviderChoice::Builtin(p)) if area.width >= 40 && p.api_key_env.is_some() => {
-            p.base_url
-        }
-        Some(choice) => choice.description(),
-        None => "",
+        Some(choice) if area.width < 40 => choice.list_hint(area.width),
+        Some(choice) => choice.description().to_owned(),
+        None => String::new(),
     };
     let list = menu::search_page(
         frame,
@@ -759,7 +839,7 @@ fn draw_providers(frame: &mut Frame<'_>, wizard: &Wizard, colors: Palette) {
             &format!("{count} choices"),
         ),
         (&wizard.editor, "Search providers or APIs…"),
-        note,
+        &note,
         &[
             ("↑↓", "move"),
             ("Enter", "continue"),
@@ -784,7 +864,7 @@ fn draw_providers(frame: &mut Frame<'_>, wizard: &Wizard, colors: Palette) {
             index == selected,
             choice.title(),
             column,
-            Span::styled(choice.description(), colors.muted),
+            Span::styled(choice.list_hint(rect.width - column), colors.muted),
         );
     }
     if count == 0 {
@@ -795,23 +875,21 @@ fn draw_providers(frame: &mut Frame<'_>, wizard: &Wizard, colors: Palette) {
 fn draw_review(frame: &mut Frame<'_>, area: Rect, wizard: &mut Wizard, colors: Palette) -> bool {
     let mut lines = Vec::new();
     let kind = wizard.kind().expect("provider selected");
+    let auth = if wizard.key.is_some() {
+        ("Auth", "Save API key · local SecretStore")
+    } else if wizard.stored_key().is_some() {
+        ("Auth", "Keep API key · local SecretStore")
+    } else if wizard.key_entry || wizard.api_key_env.is_empty() {
+        ("Auth", "None")
+    } else {
+        ("Env only", wizard.api_key_env.as_str())
+    };
     for (label, value) in [
         ("Profile", wizard.profile_name.as_str()),
         ("Provider", kind.label()),
         ("Endpoint", wizard.endpoint.as_str()),
         ("Model", wizard.model.as_str()),
-        (
-            "Auth",
-            if wizard.key.is_some() {
-                "New API key · SecretStore"
-            } else if wizard.stored_key().is_some() {
-                "Keep stored key"
-            } else if wizard.key_entry || wizard.api_key_env.is_empty() {
-                "None"
-            } else {
-                wizard.api_key_env.as_str()
-            },
-        ),
+        auth,
     ] {
         let mut prefix = vec![Span::styled(format!("{label:<10}"), colors.muted)];
         if area.width < 20 {
@@ -838,7 +916,48 @@ fn draw_review(frame: &mut Frame<'_>, area: Rect, wizard: &mut Wizard, colors: P
     max > 0
 }
 
+fn draw_sources(frame: &mut Frame<'_>, area: Rect, wizard: &Wizard, colors: Palette) -> Rect {
+    let variable = wizard
+        .choice
+        .and_then(ProviderChoice::preset)
+        .and_then(|preset| preset.api_key_env);
+    let env = match variable {
+        Some(name) => format!("Save name only · e.g. {name}"),
+        None => "Save name only".into(),
+    };
+    let save = if area.width < 40 {
+        "Save API key locally"
+    } else {
+        "Save API key"
+    };
+    let mut target = Rect::default();
+    for (index, (direct, label, detail)) in [
+        (true, save, "Local SecretStore · masked input"),
+        (false, "Environment variable", env.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = menu::row(area, index as u16);
+        let selected = wizard.key_entry == direct;
+        menu::choice(
+            frame,
+            row,
+            colors,
+            selected,
+            label,
+            if row.width >= 40 { 25 } else { 0 },
+            Span::styled(detail, colors.muted),
+        );
+        if !selected {
+            target = row;
+        }
+    }
+    target
+}
+
 fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
+    wizard.switch_target = Rect::default();
     let provider = if wizard.editing.is_some() {
         wizard.profile_name.as_str()
     } else {
@@ -871,12 +990,17 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
     let area = menu::page(
         frame,
         colors,
-        if wizard.step == Step::Confirm { 15 } else { 11 },
+        match wizard.step {
+            Step::Confirm => 15,
+            Step::Credentials => 13,
+            _ => 11,
+        },
     );
     if area.is_empty() {
         return;
     }
-    let gap = u16::from(area.height >= 9);
+    let gap =
+        u16::from(area.height >= 9 && (wizard.step != Step::Credentials || area.height >= 12));
     let header = u16::from(area.height >= 2 || wizard.step == Step::Discovering);
     let notice = !wizard.notice.is_empty();
     let footer =
@@ -896,15 +1020,22 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
         height: area.height - top - footer - gap,
         ..area
     };
+    if wizard.step == Step::Credentials && cfg!(feature = "durable") && body.height >= 4 {
+        wizard.switch_target = draw_sources(frame, body, wizard, colors);
+        body.y += 2 + gap;
+        body.height -= 2 + gap;
+    }
     let mut scroll = false;
     match wizard.step {
         Step::Discovering => {
-            let key = if wizard.stored_key().is_some() {
-                "Using API key"
+            let key = if wizard.key.is_some() {
+                "API key draft · not saved yet"
+            } else if wizard.stored_key().is_some() {
+                "API key · local SecretStore"
             } else if wizard.key_entry || wizard.api_key_env.is_empty() {
                 "No credential"
             } else {
-                "Credential via environment"
+                "Environment variable only"
             };
             frame.render_widget(
                 Paragraph::new(format!("{}\n{key}", aw_editor::display(&wizard.endpoint)))
@@ -948,7 +1079,19 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
             body.height = body.height.saturating_sub(1 + gap);
         }
         _ => {
-            menu::field(frame, menu::row(body, 0), colors, &wizard.editor, "", None);
+            let placeholder = if wizard.step == Step::Credentials {
+                "Variable name, not a key"
+            } else {
+                ""
+            };
+            menu::field(
+                frame,
+                menu::row(body, 0),
+                colors,
+                &wizard.editor,
+                placeholder,
+                None,
+            );
             body.y += 1 + gap;
             body.height -= 1 + gap;
         }
@@ -957,26 +1100,27 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
         aw_editor::display(&wizard.notice)
     } else {
         match wizard.step {
-            Step::Credentials if wizard.key_entry => {
-                let action = if wizard.manage || wizard.kind() == Some(ProviderKind::Azure) {
-                    "Stored locally on save. No request while editing.".to_owned()
-                } else {
-                    format!(
-                        "Enter loads models from {}. Stored locally only on save.",
-                        aw_editor::display(&wizard.endpoint)
-                    )
-                };
-                format!("Tab: environment variable · Ctrl+U: clear\n{action}")
-            }
-            Step::Credentials if wizard.manage || wizard.kind() == Some(ProviderKind::Azure) => {
-                if wizard
+            Step::Credentials => {
+                let source = if wizard.key_entry {
+                    "Encrypted on save. Master key stored alongside. Ctrl+U clears the draft."
+                } else if !cfg!(feature = "durable") {
+                    "Environment only in this build. Enter the variable name, not the key."
+                } else if wizard
                     .editing
                     .as_ref()
                     .is_some_and(|p| p.api_key_id.is_some())
                 {
-                    "Enter a variable name or leave blank for no authentication. Saving removes the stored key.".to_owned()
+                    "Name only, or blank for no auth. Saving removes the stored key."
                 } else {
-                    "Variable name only, not the key. No request while editing.".to_owned()
+                    "Enter the variable name, not the key. Only the name is saved."
+                };
+                if wizard.manage || wizard.kind() == Some(ProviderKind::Azure) {
+                    format!("{source}\nEnter continues offline.")
+                } else {
+                    format!(
+                        "Enter may load models from {}.\n{source}",
+                        aw_editor::display(&wizard.endpoint)
+                    )
                 }
             }
             Step::Endpoint if wizard.editing.is_some() => {
@@ -991,10 +1135,6 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
             Step::Confirm if wizard.manage => {
                 "Saves this connection only. Use it or make it default separately.".to_owned()
             }
-            Step::Credentials => format!(
-                "Variable name only, not the key.\nEnter loads models and may contact {}.",
-                aw_editor::display(&wizard.endpoint)
-            ),
             Step::Confirm => {
                 "Saving sets the default. No provider request is made while saving.".to_owned()
             }
@@ -1027,17 +1167,12 @@ fn draw(frame: &mut Frame<'_>, wizard: &mut Wizard, colors: Palette) {
             ("Ctrl+C", if wizard.manage { "cancel" } else { "skip" }),
         ];
         if wizard.step == Step::Credentials && cfg!(feature = "durable") {
-            keys.insert(
-                0,
-                (
-                    "Tab",
-                    if wizard.key_entry {
-                        "use env"
-                    } else {
-                        "use key"
-                    },
-                ),
-            );
+            let action = if wizard.key_entry {
+                "use env"
+            } else {
+                "use key"
+            };
+            keys.insert(0, ("Tab", action));
         }
         if scroll {
             keys.insert(0, ("↑↓", "review"));
@@ -1130,7 +1265,9 @@ fn run(
 ) -> Result<OnboardingOutcome> {
     // The invoking presenter has released input. Drop the terminal before the
     // guard returns the alternate buffer to its owner, including on OAuth handoff.
-    let _session = TerminalSession::enter(Surface::Alternate { mouse: false })?;
+    let _session = TerminalSession::enter(Surface::Alternate {
+        mouse: cfg!(feature = "durable"),
+    })?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let colors = palette_for(&config.ui);
 
@@ -1151,16 +1288,11 @@ fn run(
         }
 
         let event = event::read()?;
+        if wizard.switch_source(&event) {
+            continue;
+        }
         if let Event::Paste(text) = event {
-            if wizard.step == Step::Credentials && wizard.key_entry {
-                wizard.append_secret(&Zeroizing::new(text));
-            } else if !matches!(wizard.step, Step::Confirm | Step::Discovering) {
-                if text.chars().any(char::is_control) || wizard.editor.insert(&text).is_err() {
-                    wizard.notice = "Paste a single line within the input limit.".into();
-                }
-                wizard.selected = 0;
-                wizard.model_selected = 0;
-            }
+            wizard.paste(text);
             continue;
         }
         let Event::Key(key) = event else {
@@ -1203,13 +1335,6 @@ fn run(
                     if let Err(error) = wizard.submit_input(config) {
                         wizard.notice = crate::terminal::safe_text(&error.to_string());
                     }
-                }
-                KeyCode::Tab | KeyCode::BackTab
-                    if wizard.step == Step::Credentials && cfg!(feature = "durable") =>
-                {
-                    wizard.clear_input();
-                    wizard.key_entry = !wizard.key_entry;
-                    wizard.back_to_credentials();
                 }
                 code if wizard.step == Step::Credentials && wizard.key_entry => match code {
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1347,10 +1472,137 @@ mod tests {
         assert_eq!(moved.model.as_deref(), Some("new"));
     }
 
+    fn render(
+        terminal: &mut Terminal<ratatui::backend::TestBackend>,
+        wizard: &mut Wizard,
+    ) -> String {
+        let colors = super::super::theme::palette(aw::config::ThemeMode::Dark);
+        terminal.draw(|frame| draw(frame, wizard, colors)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn key_provider_hints_match_build_capabilities() {
+        for choice in ProviderChoice::all() {
+            let Some(name) = choice.preset().and_then(|p| p.api_key_env) else {
+                continue;
+            };
+            let hint = choice.list_hint(66);
+            assert!(hint.contains(name));
+            assert_eq!(
+                hint.contains("Save API key or env"),
+                cfg!(feature = "durable")
+            );
+            assert_eq!(
+                hint.contains("Environment only"),
+                !cfg!(feature = "durable")
+            );
+        }
+    }
+
+    #[test]
+    fn stored_key_edits_keep_the_reference_or_require_the_full_build() {
+        let config = FileConfig::default();
+        let mut profile = config.connection("openai").unwrap();
+        profile.model = Some("fixture".into());
+        profile.api_key_env = None;
+        profile.api_key_id = Some(aw::config::StoredKey::fresh().unwrap());
+        let edit = Wizard::manage(Some(("desk", &profile)));
+        if !cfg!(feature = "durable") {
+            assert!(edit.is_err());
+            return;
+        }
+        let mut wizard = edit.unwrap();
+        for _ in 0..3 {
+            wizard.submit_input(&config).unwrap();
+        }
+        assert_eq!(wizard.step, Step::Confirm);
+        let update = wizard.update();
+        assert_eq!(update.api_key_id, profile.api_key_id);
+        assert!(update.api_key_env.is_none());
+        assert!(wizard.key.is_none());
+    }
+
+    #[cfg(feature = "durable")]
+    #[test]
+    fn source_switch_masks_and_discards_drafts_without_falling_back() {
+        let config = FileConfig::default();
+        let mut profile = config.connection("anthropic").unwrap();
+        profile.model = Some("fixture".into());
+        let mut wizard = Wizard::manage(Some(("desk", &profile))).unwrap();
+        wizard.submit_input(&config).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+        let screen = render(&mut terminal, &mut wizard);
+        assert!(screen.contains("› Environment variable"));
+        assert!(screen.contains("Save API key"));
+        assert!(screen.contains("Local SecretStore"));
+        assert!(screen.contains("ANTHROPIC_API_KEY"));
+
+        let target = wizard.switch_target;
+        let click = |row| {
+            Event::Mouse(event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: target.x + 2,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert!(!wizard.switch_source(&click(target.y + 1)));
+        assert!(wizard.switch_source(&click(target.y)));
+        let secret = "fixture-private-key";
+        wizard.paste(secret.into());
+        assert!(wizard.editor.is_empty());
+        let screen = render(&mut terminal, &mut wizard);
+        assert!(screen.contains("› Save API key"));
+        assert!(screen.contains("••••••••"));
+        assert!(!screen.contains(secret));
+        wizard.submit_input(&config).unwrap();
+        assert_eq!(wizard.step, Step::Model);
+        let preview = wizard.discovery_profile().unwrap();
+        assert!(preview.api_key_env.is_none());
+        assert_eq!(
+            preview.api_key_id,
+            Some(wizard.key.as_ref().unwrap().id("desk"))
+        );
+        wizard.submit_input(&config).unwrap();
+        let review = render(&mut terminal, &mut wizard);
+        assert!(review.contains("local SecretStore"));
+        assert!(!review.contains(secret));
+        let update = wizard.update();
+        assert_eq!(update.api_key_id, preview.api_key_id);
+        assert!(update.api_key_env.is_none());
+
+        wizard.back();
+        wizard.back();
+        let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(wizard.switch_source(&tab));
+        assert!(wizard.key.is_none() && wizard.input.is_empty());
+        assert_eq!(wizard.editor.text(), "ANTHROPIC_API_KEY");
+        wizard.paste(secret.into());
+        assert!(!render(&mut terminal, &mut wizard).contains(secret));
+        wizard.submit_input(&config).unwrap();
+        assert_eq!(wizard.step, Step::Credentials);
+        wizard.editor.clear();
+        wizard.paste("FIXTURE_NAME".into());
+        wizard.submit_input(&config).unwrap();
+        wizard.submit_input(&config).unwrap();
+        let review = render(&mut terminal, &mut wizard);
+        assert!(review.contains("Env only"));
+        assert!(!review.contains("SecretStore"));
+        let update = wizard.update();
+        assert_eq!(update.api_key_env.as_deref(), Some("FIXTURE_NAME"));
+        assert!(update.api_key_id.is_none());
+    }
+
     #[test]
     fn compact_setup_filters_locally_and_confirms_the_exact_catalog_id() {
         let config = FileConfig::default();
-        let colors = super::super::theme::palette(aw::config::ThemeMode::Dark);
         let mut wizard = Wizard {
             selected: ProviderChoice::all()
                 .position(|choice| choice.title() == "Ollama Cloud")
@@ -1358,23 +1610,24 @@ mod tests {
             ..Default::default()
         };
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(26, 7)).unwrap();
-        let render = |terminal: &mut Terminal<ratatui::backend::TestBackend>,
-                      wizard: &mut Wizard| {
-            terminal.draw(|frame| draw(frame, wizard, colors)).unwrap();
-            terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>()
-        };
         let providers = render(&mut terminal, &mut wizard);
         assert!(providers.contains("› Ollama Cloud"));
         assert!(providers.contains("OLLAMA_API_KEY"));
         wizard.select(&config);
-        wizard.key_entry = false; // Existing environment-variable flow.
+        wizard.key_entry = false; // Simulate a preset with a populated variable.
         wizard.submit_input(&config).unwrap();
+        let screen = render(&mut terminal, &mut wizard);
+        assert!(screen.contains("OLLAMA_API_KEY"));
+        assert_eq!(screen.contains("Save API key"), cfg!(feature = "durable"));
+        let tab = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(wizard.switch_source(&tab), cfg!(feature = "durable"));
+        if cfg!(feature = "durable") {
+            wizard.submit_input(&config).unwrap();
+            assert_eq!(wizard.step, Step::Credentials); // No fallback to the preset variable.
+            wizard.paste("discarded-draft".into());
+            assert!(wizard.switch_source(&tab));
+            assert!(wizard.input.is_empty());
+        }
         wizard.submit_input(&config).unwrap();
         assert_eq!(wizard.step, Step::Discovering);
         wizard.apply_discovery(Ok(vec!["first".into(), "second".into()]));

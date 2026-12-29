@@ -9715,22 +9715,6 @@ fn remember_interactive_input(history: &mut Vec<String>, line: &str) {
 }
 
 #[cfg(feature = "oidc")]
-fn show_chatgpt_authorization_url(url: &str) {
-    eprintln!(
-        "Continue with ChatGPT in your browser. If it does not open, use this one-time URL:\n{url}"
-    );
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("rundll32")
-        .arg("url.dll,FileProtocolHandler")
-        .arg(url)
-        .spawn();
-}
-
-#[cfg(feature = "oidc")]
 fn ensure_chatgpt_host_id(
     config_path: Option<&Path>,
     file_config: &mut config::FileConfig,
@@ -9760,6 +9744,7 @@ fn chatgpt_plan_profile_update(
     host_id: String,
     profile_name: String,
 ) -> Result<Option<config::ProfileUpdate>> {
+    let mut screen = tui::sign_in::Screen::enter(&file_config.ui)?;
     let referenced = file_config
         .profiles
         .values()
@@ -9771,20 +9756,30 @@ fn chatgpt_plan_profile_update(
         &referenced,
     ))?;
     let connector_id = aw::oidc_flow::new_chatgpt_connector_id()?;
-    runtime()?.block_on(aw::oidc_flow::chatgpt_plan_authorize(
+    let (send, link) = tokio::sync::oneshot::channel();
+    let authorize = aw::oidc_flow::chatgpt_plan_authorize(
         &store,
         actor,
         &connector_id,
         &host_id,
         SocketAddr::from(([127, 0, 0, 1], 0)),
         Duration::from_secs(300),
-        show_chatgpt_authorization_url,
-    ))?;
-    let models = match runtime()?.block_on(aw::oidc_flow::chatgpt_plan_models(
-        &store,
-        actor,
-        &connector_id,
-    )) {
+        move |url| {
+            let _ = send.send(zeroize::Zeroizing::new(url.to_owned()));
+        },
+    );
+    if !runtime()?.block_on(screen.wait(authorize, link))? {
+        return Ok(None);
+    }
+    let models = screen.loading_models().and_then(|()| {
+        runtime()?.block_on(aw::oidc_flow::chatgpt_plan_models(
+            &store,
+            actor,
+            &connector_id,
+        ))
+    });
+    drop(screen);
+    let models = match models {
         Ok(models) => models,
         Err(error) => {
             let remote = runtime()?.block_on(aw::oidc_flow::chatgpt_plan_disconnect(
