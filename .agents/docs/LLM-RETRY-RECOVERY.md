@@ -12,6 +12,12 @@ checks for startup dispatch. It looks only for the selected actor's wait
 at the current Agent head, not the oldest due operation. No polling,
 Queue drain, continuation after Tools or fallback to a fresh prompt.
 
+With `--agent-recover-due=wait`, the terminal can arm one wake for that
+Turn. Check consent and request evidence before waiting. Use the later
+of the recorded due time and a known budget reset, within the original
+and current deadlines. Release the reader before the terminal waits. Any
+terminal input disarms the wake. Expiry only triggers a fresh claim check.
+
 - **Consent.** At original admission the effective [scoped policy](CLI.md#scheduled-opening-step-retries)
   must freeze `autonomous = true` and `restart = "retry-last"`. The native
   host sets `retry_unknown = false`. Each launch also needs `--agent-recover-due`.

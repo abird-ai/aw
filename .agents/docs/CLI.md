@@ -867,9 +867,15 @@ and `--tui-mode`. No prompt, provider override, other action or grant.
 
 - AW checks only this actor's wait at the selected Agent's **current head**,
   not the earliest due wait in `/pending`. A blocked, expired or unknown-usage
-  wait is refused. If the wait is absent or otherwise valid but not yet
-  due, the composer opens without a timer. AW never tries another wait,
-  falls back to `/pending retry` or treats saved text as a command or draft.
+  wait is refused. By default, if nothing is due, the composer opens
+  without a timer. AW never tries another wait, falls back to
+  `/pending retry` or treats saved text as a command or draft.
+- **Wait once:** use `--agent-recover-due=wait` to leave the empty
+  composer armed until backoff and any known budget reset have passed.
+  The first terminal event cancels this wake; typing still edits the draft.
+  This does not stop the durable wait. Use `/pending stop TURN` for that.
+  AW holds no claim while waiting and rechecks the same Turn at wake.
+  A reset beyond the retry deadline cannot extend it.
 - **Both retry paths** require the latest Turn on the selected Agent to
   belong to this actor and have failed at the opening step. AW rechecks
   the original prompt and destination, Submit and holds on the original

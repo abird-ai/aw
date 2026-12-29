@@ -260,6 +260,43 @@ impl PendingRetry {
     }
 }
 
+struct ScheduledAttempt {
+    operation: String,
+    attempts: u32,
+    due: i64,
+}
+
+// The same Turn can be inspected or stopped until the next attempt is admitted.
+fn scheduled_attempt_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    key: crate::agent_owner::AgentKey<'_>,
+    turn: u64,
+) -> Result<ScheduledAttempt> {
+    crate::agent_owner::authorize_permission(c, actor, key, AgentPermission::View)?;
+    crate::turn_observation::metadata_for_view_in(c, actor, key, turn)?
+        .ok_or(Error::Conflict("original Turn unavailable"))?;
+    db(c.query_row(
+        "SELECT o.id,r.attempt_no,s.due_at FROM runs r
+         JOIN llm_operations o ON o.id=r.operation_id AND o.session_id=r.session_id
+         JOIN retry_schedules s ON s.operation_id=o.id AND s.next_attempt_no=r.attempt_no+1
+         WHERE r.session_id=?1 AND r.turn_id=?2 AND o.actor=?3 AND r.branch_id=?4
+           AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')",
+        params![key.session, turn, actor.as_str(), key.branch],
+        |r| {
+            Ok(ScheduledAttempt {
+                operation: r.get(0)?,
+                attempts: r.get(1)?,
+                due: r.get(2)?,
+            })
+        },
+    )
+    .optional())?
+    .ok_or(Error::Conflict(
+        "Turn has no pending autonomous retry for this actor",
+    ))
+}
+
 impl SessionHandle {
     /// Earliest outstanding autonomous retries for this actor and branch, blocked last.
     /// Never acquire a claim or read private prompt text to display status.
@@ -385,6 +422,35 @@ impl SessionHandle {
         at: i64,
     ) -> Result<Option<RetryClaim>> {
         self.claim_opening(turn, client_id, at, None)
+    }
+
+    /// One startup check in Unix microseconds, not a reservation. A known
+    /// budget reset can postpone it, never shorten backoff or extend consent.
+    /// Discard the wake on user activity; the eventual claim checks again.
+    pub fn startup_retry_at(&self, turn: u64, projection: [u8; 32]) -> Result<i64> {
+        let store = self.store();
+        if store.inner.mode != StoreMode::OwnerLock {
+            return Err(Error::Denied("startup retry requires the exclusive owner"));
+        }
+        let branch = self.branch()?;
+        let actor = self.actor();
+        let limits = self.retry_ceilings();
+        store.read_agent_snapshot(|tx| {
+            let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+            let ScheduledAttempt {
+                operation,
+                attempts,
+                due,
+            } = scheduled_attempt_in(tx, actor, key, turn)?;
+            let (policy, block) =
+                store.review_retry_in(tx, actor, &operation, limits, Some(&projection))?;
+            let at = match block {
+                Some(block) => due.max(block.renews_at.ok_or(block.reason)?),
+                None => due,
+            };
+            policy.require_retry_in(tx, &operation, attempts, limits, at.max(now()))?;
+            Ok(at)
+        })
     }
 
     /// One explicit owner startup check, not a timer or a Store-open callback.
@@ -2094,6 +2160,46 @@ impl SessionStore {
         self.claim_retry(actor, client_id, at, None, RetryCeilings::default(), None)
     }
 
+    // Shared by the read-only wake calculation and the actual claim writer.
+    fn review_retry_in(
+        &self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        operation: &str,
+        ceilings: RetryCeilings,
+        startup: Option<&[u8; 32]>,
+    ) -> Result<(RetryPolicy, Option<ChatBudgetBlock>)> {
+        let (session, _, policy, original) = retryable_operation_in(tx, actor, operation)?;
+        require_retry_actor(actor, &original)?;
+        policy.validate()?;
+        if !policy.permits_claim_in(tx, operation)? {
+            return Err(Error::Denied("operation has no autonomous retry authority"));
+        }
+        crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
+        let branch = require_retry_admission_in(tx, actor, &session, operation)?;
+        let info = session_in(tx, &session)?;
+        if context::needs_reconciliation_in(tx, &info)? {
+            return Err(Error::Denied(
+                "inspect unresolved effects before claiming an autonomous retry",
+            ));
+        }
+        if let Some(proof) = startup {
+            require_startup_in(tx, operation, &policy, ceilings, proof)?;
+        }
+        let block = self.chat_budget_block(
+            tx,
+            crate::chat_budget::ChatStep {
+                session: &session,
+                branch: &branch,
+                turn: info.next_turn,
+                actor,
+                retry: Some(operation),
+            },
+            now(),
+        )?;
+        Ok((policy, block))
+    }
+
     fn claim_retry(
         &self,
         actor: &PrincipalId,
@@ -2171,38 +2277,13 @@ impl SessionStore {
         if changed != 1 {
             return Ok(None);
         }
-        let (session, _, policy, original) = retryable_operation_in(&tx, actor, &operation)?;
-        require_retry_actor(actor, &original)?;
-        policy.validate()?;
-        if !policy.permits_claim_in(&tx, &operation)? {
-            return Err(Error::Denied("operation has no autonomous retry authority"));
-        }
-        crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
-        let branch = require_retry_admission_in(&tx, actor, &session, &operation)?;
-        let info = session_in(&tx, &session)?;
-        if context::needs_reconciliation_in(&tx, &info)? {
-            return Err(Error::Denied(
-                "inspect unresolved effects before claiming an autonomous retry",
-            ));
-        }
-        if let Some(block) = self.chat_budget_block(
-            &tx,
-            crate::chat_budget::ChatStep {
-                session: &session,
-                branch: &branch,
-                turn: info.next_turn,
-                actor,
-                retry: Some(&operation),
-            },
-            now(),
-        )? {
+        let (policy, block) =
+            self.review_retry_in(&tx, actor, &operation, ceilings, startup.as_ref())?;
+        if let Some(block) = block {
             return Err(block.reason);
         }
         // Read in the claim transaction. A failed projection must not strand the claim.
         let operation = Self::durable_operation_in(&tx, actor, &operation)?;
-        if let Some(proof) = startup {
-            require_startup_in(&tx, &operation.id, &policy, ceilings, &proof)?;
-        }
         let next = operation
             .attempts
             .checked_add(1)
@@ -2225,7 +2306,7 @@ impl SessionStore {
             "llm_operation",
             &operation.id,
             Some(actor),
-            serde_json::json!({"session_id":session,"client_id":client_id,"generation":generation}),
+            serde_json::json!({"session_id":operation.session_id,"client_id":client_id,"generation":generation}),
         )?;
         db(tx.commit())?;
         Ok(Some(RetryClaim {

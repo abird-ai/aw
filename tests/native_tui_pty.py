@@ -19,6 +19,7 @@ import termios
 from threading import Event, Thread
 import time
 import tomllib
+import tty
 import unittest
 
 
@@ -28,7 +29,7 @@ LEAVE = b"\x1b[?1049l"
 
 
 class NativeTerminal(unittest.TestCase):
-    def launch(self, *args, unconfigured=False, env=None, cwd=None, config=None):
+    def launch(self, *args, unconfigured=False, env=None, cwd=None, config=None, buffered=b""):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
@@ -44,6 +45,11 @@ class NativeTerminal(unittest.TestCase):
         self.addCleanup(os.close, self.master)
         self.addCleanup(os.close, self.slave)
         termios.tcsetwinsize(self.slave, (32, 105))
+        if buffered:
+            # Make the partial line readable without echo before the child can poll.
+            tty.setcbreak(self.slave)
+            os.write(self.master, buffered)
+            self.assertTrue(select.select([self.slave], [], [], 6)[0])
         self.original = termios.tcgetattr(self.slave)
         self.output = bytearray()
         self.child = subprocess.Popen(
@@ -59,11 +65,11 @@ class NativeTerminal(unittest.TestCase):
             self.child.kill()
             self.child.wait()
 
-    def expect(self, marker, keys=b""):
+    def expect(self, marker, keys=b"", *, timeout=6):
         start = len(self.output)
         if keys:
             os.write(self.master, keys)
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + timeout
         while self.output.find(marker, start) < 0:
             if not select.select([self.master], [], [], max(0, deadline - time.monotonic()))[0]:
                 self.fail(f"missing {marker!r}: {self.output[-300:]!r}")
@@ -1404,13 +1410,13 @@ class NativeTerminal(unittest.TestCase):
         command(b"StartHere", b"OfflineAnswer")
         return command, queue, reopen
 
-    def start_refused_opening(self, url, *args, retry_last=False):
+    def start_refused_opening(self, url, *args, retry_last=False, initial_ms=1):
         # Bound, not listening: an actual refusal at the same destination.
         self.launch(*args, unconfigured=True, config=(
             'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
             f'base_url="{url.decode()}"\nmodel="fixture"\n'
             '[model_policy.organization.scheduled_retry]\nautonomous=true\n'
-            'initial_ms=1\nmax_attempts=2\nmax_elapsed_ms=60000\n'
+            f'initial_ms={initial_ms}\nmax_attempts=2\nmax_elapsed_ms=60000\n'
             + ('restart="retry-last"\n' if retry_last else '')
         ))
         prompt = "› ".encode()
@@ -1447,13 +1453,12 @@ class NativeTerminal(unittest.TestCase):
         self.finished(0)
         self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
 
-    def test_cold_startup_recovers_due_opening_only_when_armed(self):
-        requests = []
+    def start_cold_retry(self, requests, *, initial_ms=1):
         args = ("--tui-mode", "compat", "--tools-mode", "off")
         prompt = "› ".encode()
 
         def refused(url):
-            self.start_refused_opening(url, *args, retry_last=True)
+            self.start_refused_opening(url, *args, retry_last=True, initial_ms=initial_ms)
             self.expect(prompt, b"/status\r")
             os.write(self.master, b"/quit\r")
             self.finished(0)
@@ -1462,9 +1467,42 @@ class NativeTerminal(unittest.TestCase):
         home = self.home.resolve()
         reference, = re.findall(rb"Agent (/d:\S+)", self.output)
 
-        def reopen(*extra):
+        def reopen(*extra, buffered=b""):
             self.launch(*args, "--agent-ref", reference.decode(), *extra, unconfigured=True,
-                        cwd=home, env={"HOME": str(home)})
+                        cwd=home, env={"HOME": str(home)}, buffered=buffered)
+
+        database = home / ".local/state/abird/aw/sessions.sqlite3"
+        return reopen, database.as_uri() + "?mode=ro"
+
+    def test_cold_startup_wait_disarms_on_input_and_retries_once_when_idle(self):
+        requests = []
+        reopen, database = self.start_cold_retry(requests, initial_ms=6000)
+        with closing(sqlite3.connect(database, uri=True)) as db:
+            due_at, = db.execute("SELECT due_at FROM retry_schedules WHERE state='scheduled'").fetchone()
+
+        waiting = b"Waiting for retry of Turn 1"
+        reopen("--agent-recover-due=wait")
+        self.expect(waiting)
+        # The first key must reach the composer, not just cancel the timer.
+        self.expect(b"/pend", b"/pend")
+        self.expect("› ".encode(), b"ing\r")
+        self.assertIn(b"attempt 2 scheduled", self.output)
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual(self.output.count(waiting), 1)
+        self.assertEqual(requests, [])
+
+        # Both launches must reach the same future wait. No input until the answer.
+        self.assertLess(time.time_ns() // 1_000, due_at)
+        reopen("--agent-recover-due=wait")
+        self.expect(waiting)
+        self.expect(b"OfflineAnswer", timeout=12)
+        self.finish_cold_retry(requests, database, due_at=due_at)
+
+    def test_cold_startup_recovers_due_opening_only_when_armed(self):
+        requests = []
+        reopen, database = self.start_cold_retry(requests)
+        prompt = "› ".encode()
 
         # Refusing a changed destination must leave the only retry available.
         elsewhere = []
@@ -1486,6 +1524,13 @@ class NativeTerminal(unittest.TestCase):
         saved_config.write_text(original)
         self.assertEqual(requests, [])
 
+        # Already due: buffered input must disarm even a zero-delay wait.
+        reopen("--agent-recover-due=wait", buffered=b"UnsentDraft")
+        self.expect(prompt + b"UnsentDraft")
+        os.write(self.master, b"\x15/quit\r")
+        self.finished(0)
+        self.assertEqual(requests, [])
+
         reopen()
         self.expect(prompt)
         self.expect(prompt, b"/pending\r")
@@ -1497,14 +1542,19 @@ class NativeTerminal(unittest.TestCase):
         reopen("--agent-recover-due")
         self.expect(prompt)
         self.assertIn(b"OfflineAnswer", self.output)
+        self.finish_cold_retry(requests, database)
+
+    def finish_cold_retry(self, requests, database, *, due_at=None):
         os.write(self.master, b"/quit\r")
         self.finished(0)
         self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
-        database = home / ".local/state/abird/aw/sessions.sqlite3"
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(database, uri=True)) as db:
             self.assertEqual(db.execute(
                 "SELECT count(DISTINCT operation_id),count(*),max(attempt_no),sum(startup_retry) FROM runs"
             ).fetchone(), (1, 2, 2, 1))
+            if due_at is not None:
+                started_at, = db.execute("SELECT started_at FROM runs WHERE startup_retry=1").fetchone()
+                self.assertGreaterEqual(started_at, due_at)
 
     def test_queue_uses_exact_original_input_across_reopen(self):
         requests = []

@@ -33,7 +33,7 @@ use ratatui::{
 use std::{
     io::{self, IsTerminal, Write},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 mod fullscreen;
@@ -55,6 +55,24 @@ pub enum ReadOutcome {
         draft: Editor,
         ui: aw::config::UiConfig,
     },
+}
+
+// Disarm before filtering even a resize, key release or ignored event.
+pub(super) fn prompt_event(deadline: &mut Option<SystemTime>) -> Result<Option<Event>> {
+    if let Some(end) = deadline.take() {
+        // Keep the persisted wall-clock deadline across suspend. Poll once
+        // even if it passed during startup: buffered input wins.
+        loop {
+            let left = end.duration_since(SystemTime::now()).unwrap_or_default();
+            if event::poll(left.min(Duration::from_secs(5)))? {
+                break;
+            }
+            if left.is_zero() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(event::read()?))
 }
 
 /// Restore an invoking editor only when the host kept that exact draft. A
@@ -1204,7 +1222,8 @@ impl OwnedPresenter {
         context: ComposerContext<'_>,
         turns: &[aw::conversation::Turn],
         mut ui: aw::config::UiConfig,
-    ) -> Result<ReadOutcome> {
+        mut deadline: Option<SystemTime>,
+    ) -> Result<Option<ReadOutcome>> {
         let initial_ui = ui.clone();
         let mut editor = initial;
         let mut interaction = ComposerInteraction::default();
@@ -1251,7 +1270,13 @@ impl OwnedPresenter {
                 )
             })?;
             self._session.set_primary_exit_row(exit_row);
-            let event = event::read()?;
+            let armed = deadline.is_some();
+            let Some(event) = prompt_event(&mut deadline)? else {
+                return Ok(None);
+            };
+            if armed {
+                self.notice.clear();
+            }
             if self
                 .fullscreen
                 .as_mut()
@@ -1288,11 +1313,11 @@ impl OwnedPresenter {
                         command_palette::MinimalInput::Pass => {}
                         command_palette::MinimalInput::Handled => continue,
                         command_palette::MinimalInput::Command(command) => {
-                            return Ok(ReadOutcome::PaletteCommand {
+                            return Ok(Some(ReadOutcome::PaletteCommand {
                                 command,
                                 draft: editor,
                                 ui,
-                            });
+                            }));
                         }
                     }
                     if let Some(active) = settings.as_mut() {
@@ -1300,17 +1325,17 @@ impl OwnedPresenter {
                             SettingsInput::Close => {
                                 if ui != initial_ui {
                                     let draft = editor;
-                                    return Ok(ReadOutcome::UiChanged { draft, ui });
+                                    return Ok(Some(ReadOutcome::UiChanged { draft, ui }));
                                 }
                                 settings = None;
                                 self.notice.clear();
                             }
                             SettingsInput::ProviderSetup => {
-                                return Ok(ReadOutcome::PaletteCommand {
+                                return Ok(Some(ReadOutcome::PaletteCommand {
                                     command: "/connections".into(),
                                     draft: editor,
                                     ui,
-                                });
+                                }));
                             }
                             SettingsInput::Handled => {}
                         }
@@ -1350,7 +1375,7 @@ impl OwnedPresenter {
                         if editor.is_empty()
                             && quit_armed_until.is_some_and(|deadline| now <= deadline)
                         {
-                            return Ok(ReadOutcome::Quit { ui });
+                            return Ok(Some(ReadOutcome::Quit { ui }));
                         }
                         editor.clear();
                         quit_armed_until = Some(now + DOUBLE_CTRL_C_WINDOW);
@@ -1381,7 +1406,7 @@ impl OwnedPresenter {
                             continue;
                         }
                         ComposerAction::Submit(value) => {
-                            return Ok(ReadOutcome::Submit { text: value, ui });
+                            return Ok(Some(ReadOutcome::Submit { text: value, ui }));
                         }
                         ComposerAction::SubmitWhileBusy => {
                             unreachable!("idle composer reducer cannot return SubmitWhileBusy")
@@ -1874,7 +1899,8 @@ impl ScrollbackPresenter {
         history: &[String],
         context: ComposerContext<'_>,
         mut ui: aw::config::UiConfig,
-    ) -> Result<ReadOutcome> {
+        mut deadline: Option<SystemTime>,
+    ) -> Result<Option<ReadOutcome>> {
         let initial_ui = ui.clone();
         let mut editor = initial;
         let mut interaction = ComposerInteraction::default();
@@ -1919,7 +1945,14 @@ impl ScrollbackPresenter {
                     None,
                 ))
             })?;
-            match event::read()? {
+            let armed = deadline.is_some();
+            let Some(event) = prompt_event(&mut deadline)? else {
+                return Ok(None);
+            };
+            if armed {
+                self.notice.clear();
+            }
+            match event {
                 Event::Paste(text) => {
                     if paste_overlay(&mut menu, &mut settings, &text)? {
                         continue;
@@ -1947,11 +1980,11 @@ impl ScrollbackPresenter {
                         command_palette::MinimalInput::Pass => {}
                         command_palette::MinimalInput::Handled => continue,
                         command_palette::MinimalInput::Command(command) => {
-                            return Ok(ReadOutcome::PaletteCommand {
+                            return Ok(Some(ReadOutcome::PaletteCommand {
                                 command,
                                 draft: editor,
                                 ui,
-                            });
+                            }));
                         }
                     }
                     if let Some(active) = settings.as_mut() {
@@ -1959,17 +1992,17 @@ impl ScrollbackPresenter {
                             SettingsInput::Close => {
                                 if ui != initial_ui {
                                     let draft = editor;
-                                    return Ok(ReadOutcome::UiChanged { draft, ui });
+                                    return Ok(Some(ReadOutcome::UiChanged { draft, ui }));
                                 }
                                 settings = None;
                                 self.notice.clear();
                             }
                             SettingsInput::ProviderSetup => {
-                                return Ok(ReadOutcome::PaletteCommand {
+                                return Ok(Some(ReadOutcome::PaletteCommand {
                                     command: "/connections".into(),
                                     draft: editor,
                                     ui,
-                                });
+                                }));
                             }
                             SettingsInput::Handled => {}
                         }
@@ -2010,7 +2043,7 @@ impl ScrollbackPresenter {
                             && quit_armed_until.is_some_and(|deadline| now <= deadline)
                         {
                             self.release_scratch()?;
-                            return Ok(ReadOutcome::Quit { ui });
+                            return Ok(Some(ReadOutcome::Quit { ui }));
                         }
                         editor.clear();
                         quit_armed_until = Some(now + DOUBLE_CTRL_C_WINDOW);
@@ -2043,9 +2076,9 @@ impl ScrollbackPresenter {
                         ComposerAction::Submit(value) => {
                             if value.trim() == "/quit" {
                                 self.commit_quit_and_release(&value, &ui)?;
-                                return Ok(ReadOutcome::Quit { ui });
+                                return Ok(Some(ReadOutcome::Quit { ui }));
                             }
-                            return Ok(ReadOutcome::Submit { text: value, ui });
+                            return Ok(Some(ReadOutcome::Submit { text: value, ui }));
                         }
                         ComposerAction::SubmitWhileBusy => {
                             unreachable!("idle composer reducer cannot return SubmitWhileBusy")
@@ -2330,6 +2363,7 @@ impl AgentPresenter {
         }
     }
 
+    #[cfg(not(feature = "durable"))]
     pub fn read_prompt(
         &mut self,
         initial: Editor,
@@ -2338,10 +2372,26 @@ impl AgentPresenter {
         turns: &[aw::conversation::Turn],
         ui: aw::config::UiConfig,
     ) -> Result<ReadOutcome> {
+        self.read_prompt_until(initial, history, context, turns, ui, None)?
+            .ok_or(Error::Protocol("unarmed prompt timed out"))
+    }
+
+    /// `Ok(None)` only if no terminal event was ready by the first wait's deadline.
+    pub fn read_prompt_until(
+        &mut self,
+        initial: Editor,
+        history: &[String],
+        context: ComposerContext<'_>,
+        turns: &[aw::conversation::Turn],
+        ui: aw::config::UiConfig,
+        deadline: Option<SystemTime>,
+    ) -> Result<Option<ReadOutcome>> {
         match self {
-            Self::Compat(compat) => compat.read_prompt(initial, context, ui),
-            Self::Scrollback(scrollback) => scrollback.read_prompt(initial, history, context, ui),
-            Self::Owned(owned) => owned.read_prompt(initial, history, context, turns, ui),
+            Self::Compat(compat) => compat.read_prompt(initial, context, ui, deadline),
+            Self::Scrollback(scrollback) => {
+                scrollback.read_prompt(initial, history, context, ui, deadline)
+            }
+            Self::Owned(owned) => owned.read_prompt(initial, history, context, turns, ui, deadline),
         }
     }
 

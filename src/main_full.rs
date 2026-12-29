@@ -1132,6 +1132,12 @@ enum AppModeArg {
     Workspace,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum RecoveryCheck {
+    Now,
+    Wait,
+}
+
 #[derive(clap::Args, Debug)]
 struct RootRunCliArgs {
     /// Owner-private SSH terminal profile for the selected MCP execution site.
@@ -1147,8 +1153,9 @@ struct RootRunCliArgs {
     startup: AgentStartupArgs,
     /// Try one due opening-step retry in the saved Agent terminal. May incur a charge.
     /// Requires --agent-ref and explicit --tools-mode off; no prompt or other actions.
-    #[arg(long, requires = "agent_ref")]
-    agent_recover_due: bool,
+    /// Use =wait to wait once for backoff or budget renewal. Input disarms the wait.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "now", requires = "agent_ref")]
+    agent_recover_due: Option<RecoveryCheck>,
     #[command(flatten)]
     turn_options: PromptOptionsArgs,
     /// Immediate prompt. Remaining positional words are joined with spaces.
@@ -1617,7 +1624,7 @@ pub(crate) struct RunArgs {
     state_dir: Option<PathBuf>,
     store_backend: resources_cli::SessionStoreBackendArg,
     agent_ref: Option<aw_control::wire::AgentRef>,
-    agent_recover_due: bool,
+    agent_recover_due: Option<RecoveryCheck>,
     session: Option<String>,
     resume: bool,
     branch: String,
@@ -1936,7 +1943,7 @@ impl RunArgs {
             state_dir: target.state_dir,
             store_backend: target.store_backend,
             agent_ref: None,
-            agent_recover_due: false,
+            agent_recover_due: None,
             session: target.session,
             resume: target.resume,
             branch: target.branch,
@@ -2575,7 +2582,7 @@ fn check_cli_matches(
 
     #[cfg(target_os = "linux")]
     bash_sandbox::check_matches(matches)?;
-    if matches.subcommand().is_some() || !matches.get_flag("agent_recover_due") {
+    if matches.subcommand().is_some() || !matches.contains_id("agent_recover_due") {
         return Ok(());
     }
     if matches.value_source("tools") != Some(ValueSource::CommandLine)
@@ -2657,7 +2664,7 @@ fn run_agent_with_shell_containment(
     opening_owner: Option<(SessionStore, aw_agent_core::ExtensionRegistry)>,
 ) -> Result<u8> {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    if args.agent_recover_due && !tty {
+    if args.agent_recover_due.is_some() && !tty {
         return Err(Error::Config(
             "--agent-recover-due requires a terminal on stdin and stdout".into(),
         ));
@@ -4635,13 +4642,13 @@ fn run_agent_with_shell_containment(
         )
         .map(|()| 0);
     }
-    if args.agent_recover_due {
+    if let Some(mode) = args.agent_recover_due {
         host.stored()?;
         #[cfg(feature = "routing")]
         if host.uses_routed_prompt()? {
             return Err(Error::Denied("--agent-recover-due requires an unrouted Agent"));
         }
-        return interactive(host, profiles, Some(AgentStart::RecoverDue), String::new(), screen);
+        return interactive(host, profiles, Some(AgentStart::RecoverDue(mode)), String::new(), screen);
     }
     #[cfg(feature = "workspace")]
     if wants_workspace {
@@ -10040,7 +10047,8 @@ fn run_workspace_with_provider_setup(
 
 enum AgentStart {
     Line(String),
-    RecoverDue,
+    RecoverDue(RecoveryCheck),
+    Retry(u64),
 }
 
 fn interactive(
@@ -10061,6 +10069,7 @@ fn interactive(
     let mut history = Vec::new();
     let mut history_target = None;
     let mut next = initial;
+    let mut retry_wake = None;
     let mut preserved_editor: Option<aw_editor::Editor> = None;
     let mut presenter = None;
     let mut feedback = tui::feedback::Feedback::default();
@@ -10074,11 +10083,29 @@ fn interactive(
         let interactive = next.is_none();
         let line = match next.take() {
             Some(AgentStart::Line(s)) => s,
-            Some(AgentStart::RecoverDue) => {
-                // A claimed retry is never command input, recall or a fallback draft.
-                let Some((prompt, source)) = host.terminal_input(Host::prepare_startup_retry)? else {
-                    continue;
-                };
+            Some(AgentStart::RecoverDue(mode)) => {
+                let check = host.terminal_input(|host| host.startup_retry_check(mode))?;
+                if let Some((turn, at)) = check {
+                    if mode == RecoveryCheck::Now {
+                        next = Some(AgentStart::Retry(turn));
+                    } else {
+                        // Even if already due, let buffered input disarm the wake first.
+                        let deadline = std::time::UNIX_EPOCH
+                            .checked_add(std::time::Duration::from_micros(at.max(0) as u64))
+                            .ok_or(Error::Limit("retry deadline out of range"))?;
+                        retry_wake = Some((turn, deadline));
+                        presenter.as_mut().ok_or(Error::Storage("Agent presenter missing"))?
+                            .set_notice(format!(
+                                "Waiting for retry of Turn {turn} · {} · any input cancels this wake",
+                                Host::relative_deadline(at),
+                            ));
+                    }
+                }
+                continue;
+            }
+            Some(AgentStart::Retry(turn)) => {
+                // Never command input, recall or a fallback draft. Recheck this Turn only.
+                let (prompt, source) = host.terminal_input(|host| host.prepare_opening_retry(turn, true))?;
                 let PromptSource::DueRetry(due) = &source else {
                     return Err(Error::Protocol("startup retry requires a due claim"));
                 };
@@ -10149,10 +10176,11 @@ fn interactive(
                 };
                 let filtered = (prompt_filter != tui::prompts::Prompts::All)
                     .then(|| recall(&host, &prompt_filter));
-                let outcome = presenter
+                let wake = retry_wake.take();
+                let Some(outcome) = presenter
                     .as_mut()
                     .ok_or(Error::Storage("Agent presenter missing"))?
-                    .read_prompt(
+                    .read_prompt_until(
                         tui::inline::prompt_editor(
                             std::mem::take(&mut draft),
                             preserved_editor.take(),
@@ -10161,7 +10189,12 @@ fn interactive(
                         context,
                         &turns,
                         current_ui.clone(),
-                    )?;
+                        wake.map(|(_, at)| at),
+                    )? else {
+                        let (turn, _) = wake.ok_or(Error::Protocol("unarmed retry wake"))?;
+                        next = Some(AgentStart::Retry(turn));
+                        continue;
+                    };
                 match outcome {
                     tui::inline::ReadOutcome::Quit { ui } => {
                         if ui != current_ui {

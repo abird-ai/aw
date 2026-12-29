@@ -3930,7 +3930,10 @@ This requests evidence, not consent. On the exclusive owner, inspect
 `handle.pending_head_retry()?`, not the first wait in `pending_retries`.
 Recheck the latest Turn and live authority. Pass the result of
 `agent.opening_retry_projection(&selected, prompt)?` to
-`handle.claim_startup_retry(turn, projection)?`. On the fork, compare the
+`handle.claim_startup_retry(turn, projection)?`. For one deferred check,
+`handle.startup_retry_at(turn, projection)?` returns a Unix timestamp in
+microseconds accounting for known budget renewal. It holds no claim.
+Revalidate the same Turn and selection when due. On the fork, compare the
 fresh projection with `claim.startup_projection()`. Use the fork journal's
 `guard = fork.bind_claimed_retry(&claim)?` for
 `fork.record_opening_retry(Some(&guard), drive).await`. Never substitute

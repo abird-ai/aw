@@ -1,6 +1,6 @@
 //! Line-oriented Agent. No viewport, cursor-position queries or history replay.
 use super::{
-    inline::{ComposerContext, ReadOutcome, StreamOutcome},
+    inline::{prompt_event, ComposerContext, ReadOutcome, StreamOutcome},
     terminal_session::{Surface, TerminalSession},
 };
 use aw::{config::UiConfig, presentation::safe_text, Error, Result};
@@ -9,7 +9,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::{
     io::{self, Write},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -48,9 +48,10 @@ impl Presenter {
         mut editor: Editor,
         context: ComposerContext<'_>,
         ui: UiConfig,
-    ) -> Result<ReadOutcome> {
+        mut deadline: Option<SystemTime>,
+    ) -> Result<Option<ReadOutcome>> {
         self.start(&context)?;
-        // Never hold StdoutLock over event::read: signal cleanup needs stdout.
+        // Never hold StdoutLock over poll or read: signal cleanup needs stdout.
         let mut out = io::stdout();
         if !self.notice.is_empty() {
             write!(out, "{}\r\n", echo(&std::mem::take(&mut self.notice)))?;
@@ -58,7 +59,19 @@ impl Presenter {
         write!(out, "› {}", echo(editor.text()))?;
         loop {
             out.flush()?;
-            match edit(&mut editor, event::read()?, &mut out)? {
+            let armed = deadline.is_some();
+            let Some(event) = prompt_event(&mut deadline)? else {
+                write!(out, "\r\n")?;
+                return Ok(None);
+            };
+            if armed {
+                write!(
+                    out,
+                    "\r\nRetry wake cancelled · wait still saved.\r\n› {}",
+                    echo(editor.text())
+                )?;
+            }
+            match edit(&mut editor, event, &mut out)? {
                 Input::Enter
                     if matches!(editor.text().trim_end(), "/settings" | "/connections") =>
                 {
@@ -70,14 +83,14 @@ impl Presenter {
                 }
                 Input::Enter => {
                     write!(out, "\r\n")?;
-                    return Ok(ReadOutcome::Submit {
+                    return Ok(Some(ReadOutcome::Submit {
                         text: editor.text().to_owned(),
                         ui,
-                    });
+                    }));
                 }
                 Input::Quit => {
                     write!(out, "\r\n")?;
-                    return Ok(ReadOutcome::Quit { ui });
+                    return Ok(Some(ReadOutcome::Quit { ui }));
                 }
                 Input::Cancel => {
                     editor.clear();

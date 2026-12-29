@@ -11393,6 +11393,7 @@ impl Provider for Rejected {
 #[cfg(unix)]
 #[tokio::test]
 async fn startup_claim_requires_original_consent_request_proof_and_live_ceiling() -> Result<()> {
+    use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
     use aw_agent_core::retry::Restart;
 
     let temp = Temp::new();
@@ -11457,7 +11458,33 @@ async fn startup_claim_requires_original_consent_request_proof_and_live_ceiling(
         Err(Error::Denied(_))
     ));
     assert_eq!(limited.pending_retries(3)?, waits);
-    assert_eq!(source.pending_head_retry()?.unwrap().turn, armed.id);
+    let head = source.pending_head_retry()?.unwrap();
+    assert_eq!(head.turn, armed.id);
+    // All three earlier starts still count. Checking a future reset never
+    // takes the claim, and a live amount change never rewrites its due time.
+    let mut rule = ChatBudget {
+        scope: ChatScope::Session,
+        limit: ChatLimit::Attempts(3),
+        period: Period::Interval {
+            seconds: 86_400,
+            anchor_seconds: ((head.due_at / 1_000_000 + 3600) % 86_400) as u32,
+        },
+        default: false,
+        id: None,
+        workspace: None,
+    };
+    let owner =
+        store.install_bounded_chat_budgets(std::slice::from_ref(&rule), Default::default())?;
+    assert_eq!(
+        source.startup_retry_at(armed.id, proof)?,
+        (head.due_at / 1_000_000 + 3600) * 1_000_000
+    );
+    assert!(limited.startup_retry_at(armed.id, proof).is_err());
+    assert!(source.claim_startup_retry(armed.id, proof).is_err());
+    rule.limit = ChatLimit::Attempts(4);
+    owner.update_limits(&owner.rules()?, &[rule])?;
+    assert_eq!(source.startup_retry_at(armed.id, proof)?, head.due_at);
+    assert_eq!(source.pending_retries(3)?, waits);
     let claim = source.claim_startup_retry(armed.id, proof)?.unwrap();
     assert_eq!(claim.startup_projection(), Some(proof));
     let guard = source.bind_claimed_retry(&claim)?;
