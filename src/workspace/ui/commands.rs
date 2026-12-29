@@ -14,41 +14,44 @@ impl Ui {
                 "Resize/focus the visible Agent composer before Send; draft preserved".into();
             return;
         }
-        let text = self.draft.text().to_owned();
-        if text.trim().is_empty() {
+        if self.draft.text().trim().is_empty() || !self.can_submit_input() {
             return;
         }
-        if self.input_pending {
-            self.notice = "Waiting for Input receipt · draft kept".into();
-            return;
-        }
-        let live = crate::tui::live_input::split(&text).is_some();
+        let text = self.draft.text();
+        let escaped = match crate::terminal::escaped_prompt(text) {
+            Ok(escaped) => escaped,
+            Err(message) => {
+                self.notice = message.into();
+                return;
+            }
+        };
+        let live = crate::tui::live_input::split(text).is_some();
         if live || text.split_whitespace().next() == Some("/pending") {
             if origin != aw::input_history::Origin::Human {
                 self.notice = "Review this Input command and submit it from the composer".into();
                 return;
             }
             if live && self.snapshot.busy {
-                self.publish_input(text);
+                self.publish_input(text.to_owned());
                 return;
             }
             if text.contains('\n') {
-                self.notice = "Use one line for Input commands or // for literal text".into();
+                self.notice =
+                    "Start Input commands with / on one line or use // for literal text".into();
                 return;
             }
         }
-        if text.starts_with('/') && !text.starts_with("//") && !text.contains('\n') {
-            if exact_slash_command(&text, true).is_none() {
+        if text.starts_with('/') && escaped.is_none() && !text.contains('\n') {
+            if exact_slash_command(text, true).is_none() {
                 self.notice =
                     "Unknown slash command. Type / to search agent/session commands; use F1 for workspace actions."
                         .into();
                 return;
             }
-            self.draft.clear();
+            let draft = std::mem::take(&mut self.draft);
             self.composer.reset_after_external_edit();
-            if !self.command(text.trim_start_matches('/'), worker, browser) {
-                let _ = self.draft.set(text);
-                self.composer.reset_after_external_edit();
+            if !self.command(&draft.text()[1..], worker, browser) {
+                self.draft = draft;
             }
             return;
         }
@@ -57,22 +60,11 @@ impl Ui {
             self.settings_input(SettingsInput::ProviderSetup);
             return;
         }
-        let text = if let Some(t) = text.strip_prefix("//") {
-            format!("/{t}")
-        } else {
-            text
-        };
+        let text = escaped.map_or_else(|| text.to_owned(), |prompt| prompt.into_owned());
         let reader = self.snapshot.observation_reader(&self.file_scopes);
-        match worker.send(Command::Prompt(text, reader, origin)) {
-            Ok(()) => {
-                self.draft.clear();
-                self.composer.reset_after_external_edit();
-                self.set_snapshot(worker.projection.snapshot());
-                self.notice.clear();
-            }
-            Err(e) => self.notice = e.to_string(),
-        }
+        self.owner(worker, Command::Prompt(text, reader, origin), false);
     }
+
     fn publish_input(&mut self, line: String) {
         let Some(live) = self.snapshot.live_input.clone() else {
             self.notice = "No live Agent Turn · draft kept".into();
@@ -104,7 +96,7 @@ impl Ui {
         );
         match task {
             Ok(()) => {
-                self.input_pending = true;
+                self.input_pending = Some(PendingInput::Publication);
                 self.notice = "Publishing Input · waiting for receipt".into();
             }
             Err(e) => self.notice = e.to_string(),
@@ -117,7 +109,7 @@ impl Ui {
         }
         if !self.recovery.is_empty() {
             self.notice =
-                "Recover or discard the rejected-input buffer before leaving; current draft preserved"
+                "Recover or discard the unsent recovery buffer before leaving; current draft preserved"
                     .into();
             return false;
         }
@@ -211,12 +203,23 @@ impl Ui {
                 accepted = false;
             }
             "queue" | "pending" => {
-                if self.input_pending {
-                    self.notice = "Waiting for Input receipt · draft kept".into();
+                if !self.can_submit_input() {
                     return false;
                 }
                 let command = match (verb, rest.split_whitespace().next()) {
-                    ("pending", Some("run")) => Command::RunQueued(
+                    ("pending", Some("pull" | "recover")) => {
+                        if !self.draft.is_empty()
+                            || !self.recovery.is_empty()
+                            || self.exit.is_some()
+                        {
+                            self.notice = "Pull needs an empty composer and recovery buffer · Queue unchanged".into();
+                            return false;
+                        }
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        self.input_pending = Some(PendingInput::Pull(rx));
+                        Command::Inputs(line.trim().into(), Some(tx))
+                    }
+                    ("pending", Some("run" | "run-id")) => Command::RunQueued(
                         rest.into(),
                         self.snapshot.observation_reader(&self.file_scopes),
                     ),
@@ -224,9 +227,13 @@ impl Ui {
                         self.notice = "Use the Agent terminal to fork for a due retry".into();
                         return false;
                     }
-                    _ => Command::Inputs(line.trim().into()),
+                    ("pending", _) => Command::Inputs(line.trim_start().into(), None),
+                    _ => Command::Inputs(line.trim().into(), None),
                 };
                 accepted = self.owner(worker, command, false);
+                if !accepted {
+                    self.input_pending = None;
+                }
             }
             "btw" => {
                 if rest.is_empty() {
@@ -674,23 +681,25 @@ impl Ui {
             }
             "recover-draft" => {
                 if !self.draft.is_empty() {
-                    self.notice="Your newer draft is preserved; clear it first to recover the rejected prompt".into();
+                    self.notice =
+                        "Newer draft preserved · clear it first to recover the unsent text".into();
                     accepted = false;
                 } else {
-                    let recovered = std::mem::take(&mut self.recovery);
-                    if let Err(e) = self.draft.set(recovered) {
-                        self.notice = e.to_string();
-                    }
-                    self.composer.reset_after_external_edit();
                     self.open(Target::Conversation);
+                    self.recover_draft();
                 }
             }
             "discard-recovery" => {
                 self.recovery.clear();
-                self.notice = "Discarded the unsent rejected-input recovery buffer only".into();
+                self.notice = "Discarded the unsent recovery buffer only".into();
+                self.receive_owner_draft();
             }
             "minimal" => accepted = self.return_to_agent(),
             "quit" | "quit-discard" | "quit-terminals" | "quit-all" => {
+                if matches!(self.input_pending, Some(PendingInput::Pull(_))) {
+                    self.notice = "Wait for the pulled draft before quitting".into();
+                    return false;
+                }
                 if self.terminal_pending {
                     self.notice = "Wait for terminal launch before quitting".into();
                     return false;

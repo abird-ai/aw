@@ -297,15 +297,23 @@ struct State {
     input: Option<ActorInputAdmission>,
     input_sender: Option<ActorKey>,
     source: Source,
-    queued_sources: std::collections::BTreeMap<String, Source>,
     busy: bool,
     poisoned: bool,
     claiming: bool,
 }
 enum Submission<'a> {
     Direct(Source),
-    Queue(&'a mut ActorQueueFact),
+    Queue(&'a mut ActorQueueFact, Source),
 }
+
+enum Continuation<'a> {
+    Parent(&'a aw_agent_core::AgentExecutionBinding, u64),
+    JobEvent(&'a str),
+}
+
+// Only this live receiver witnessed the authenticated projection. Neither a
+// shared jc_ ID nor an audit sender string proves which path submitted it.
+type ContinuationOrigins = std::collections::BTreeMap<String, (String, Origin)>;
 
 #[derive(Clone)]
 pub struct ParticipantControlAuthority {
@@ -350,7 +358,7 @@ pub struct Service {
     source_execution: Option<aw_store::SandboxExecution>,
     // Queue append and claim/ACK share this gate: a normal in-flight claim
     // must finish before send checks the original uncertainty flags.
-    queue_admission: Arc<Mutex<()>>,
+    queue_admission: Arc<Mutex<ContinuationOrigins>>,
     state: Arc<Mutex<State>>,
     change: Arc<tokio::sync::Notify>,
 }
@@ -448,7 +456,7 @@ impl aw_host::service::InputOwner for Service {
                         labels.retain(|(turn, _), _| *turn == control.turn);
                         labels.insert(
                             (control.turn, segment.fingerprint),
-                            self.control_source.clone(),
+                            self.control_source.clone().native_control(),
                         );
                     }
                 }
@@ -568,7 +576,7 @@ impl Service {
             update_sources,
             agent_tools: None,
             source_execution: None,
-            queue_admission: Arc::new(Mutex::new(())),
+            queue_admission: Arc::default(),
             state,
             change,
         })
@@ -1287,18 +1295,7 @@ impl Service {
     ) -> Result<(ActorInputFact, T)> {
         let (queue, source) = match submission {
             Submission::Direct(source) => (None, source),
-            Submission::Queue(fact) => {
-                // Only Store-verified projection IDs. A pending edit loses
-                // attribution. Ordinary mailbox senders are not origin proof.
-                let id = &fact.request.request_id;
-                let source =
-                    if fact.revision == 2 && (id.starts_with("edi_") || id.starts_with("jc_")) {
-                        Source::new(Origin::Automation)
-                    } else {
-                        Source::default()
-                    };
-                (Some(fact), source)
-            }
+            Submission::Queue(fact, source) => (Some(fact), source),
         };
         let from_queue = queue.is_some();
         let input_sender = message.from;
@@ -1380,14 +1377,7 @@ impl Service {
                 // immutable acceptance ACK commits, it MUST NOT dispatch.
                 state.input = Some(admission.clone());
                 state.input_sender = Some(input_sender);
-                state.source = match queue.as_deref() {
-                    Some(claim) => state
-                        .queued_sources
-                        .remove(&claim.request.request_id)
-                        .filter(|_| claim.revision == 2)
-                        .unwrap_or(source),
-                    None => source,
-                };
+                state.source = source;
                 let accepted = match queue {
                     Some(claim) => self
                         .store
@@ -1561,7 +1551,6 @@ impl Service {
                     &request_id,
                     self.epoch.get(),
                 )?;
-                self.forget_followup_source(&request_id);
                 Ok(ActorOperationResult::Queue {
                     fact: (&deleted).into(),
                 })
@@ -1972,6 +1961,10 @@ impl Service {
             || ctx.effect != aw_agent_core::ToolEffect::Control
             || caller.session_id() != scope.session_id
             || caller.branch_id() != scope.branch_id
+            || self
+                .store
+                .agent_execution_binding(&self.owner, caller.canonical_ref())?
+                != *caller
         {
             return Err(Error::Denied(
                 "cross-Agent jobs_send caller identity/source/scope is invalid",
@@ -2030,24 +2023,14 @@ impl Service {
             id_hash.update(part);
         }
         let request_id = format!("jc_{:x}", id_hash.finalize());
-        let sender = format!(
-            "agent:{:x}",
-            Sha256::digest(caller.canonical_ref().as_bytes())
-        );
-        let (fact, newly_admitted) =
-            self.admit_continuation(request_id, sender, text, expected_revision)?;
-        if newly_admitted
-            && self.store.active_turn_for_branch(
-                &self.owner,
-                &scope.session_id,
-                &scope.branch_id,
-            )? != Some(ctx.turn_id)
-        {
-            return Err(Error::Conflict(
-                "cross-Agent jobs_send caller changed after factual queue custody; inspect receipt",
-            ));
-        }
-        Ok((&fact).into())
+        self.admit_continuation(
+            request_id,
+            canonical_target,
+            Continuation::Parent(caller, ctx.turn_id),
+            text,
+            expected_revision,
+        )
+        .map(|(view, _)| view)
     }
 
     pub fn admit_ready_event_input(
@@ -2094,27 +2077,61 @@ impl Service {
             "job event source={} rev={}",
             delivery.source_ref, delivery.event_rev
         );
-        let sender = format!(
-            "job-event:{:x}",
-            Sha256::digest(delivery.source_ref.as_bytes())
-        );
-        let (fact, newly_admitted) = self.admit_continuation(request_id, sender, &payload, None)?;
-        Ok(((&fact).into(), newly_admitted))
+        self.admit_continuation(
+            request_id,
+            &delivery.recipient_ref,
+            Continuation::JobEvent(&delivery.source_ref),
+            &payload,
+            None,
+        )
     }
 
     fn admit_continuation(
         &self,
         request_id: String,
-        sender: String,
+        recipient: &str,
+        source: Continuation<'_>,
         payload: &str,
         expected_revision: Option<u64>,
-    ) -> Result<(ActorQueueFact, bool)> {
-        self.store.actor_queue_admit_continuation(
+    ) -> Result<(ActorQueueView, bool)> {
+        let target = self.store.agent_execution_binding(&self.owner, recipient)?;
+        if target.session_id() != self.session || target.branch_id() != self.branch {
+            return Err(Error::Denied("continuation targets another Agent"));
+        }
+        let (kind, reference, origin) = match source {
+            Continuation::Parent(caller, _) => ("agent", caller.canonical_ref(), Origin::Agent),
+            Continuation::JobEvent(job) => ("job-event", job, Origin::Automation),
+        };
+        let sender = format!("{kind}:{:x}", Sha256::digest(reference.as_bytes()));
+        let mut origins = self
+            .queue_admission
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner Queue admission lock poisoned"))?;
+        let (fact, fresh) = self.store.actor_queue_admit_continuation(
             &self.owner,
             self.projected_queue_request(request_id, sender),
             payload,
             expected_revision,
-        )
+        )?;
+        let view = ActorQueueView::from(&fact);
+        if !fresh {
+            return Ok((view, false));
+        }
+        if let Continuation::Parent(caller, turn) = source {
+            let active = self.store.active_turn_for_branch(
+                &self.owner,
+                caller.session_id(),
+                caller.branch_id(),
+            )?;
+            if active != Some(turn) {
+                return Err(Error::Conflict(
+                    "cross-Agent jobs_send caller changed after factual queue custody; inspect receipt",
+                ));
+            }
+        }
+        // Publish under the claim gate. A replay must never label older custody.
+        origins.insert(fact.request.request_id, (fact.payload_ref, origin));
+        Ok((view, true))
     }
 
     fn projected_queue_request(&self, request_id: String, sender: String) -> ActorQueueRequest {
@@ -2673,7 +2690,7 @@ impl Service {
                 "queued message is bound to a different recipient",
             ));
         }
-        let updated = self.store.actor_queue_update(
+        self.store.actor_queue_update(
             &self.owner,
             &self.session,
             id,
@@ -2681,9 +2698,7 @@ impl Service {
             revision,
             payload,
             priority,
-        )?;
-        self.forget_followup_source(id);
-        Ok(updated)
+        )
     }
 
     /// One current writer claims and decrypts the next safely pending item,
@@ -2730,7 +2745,7 @@ impl Service {
         self.admit_for_driver(agent, identity, aw_store::QueueDriverInput::Direct(send))
     }
 
-    /// Claim this publication only if it is still the original next Input.
+    /// Claim only the authorized publication or explicit revision at the mailbox head.
     /// The permit must cover the complete run, including journal admission.
     pub fn admit_followup(
         &self,
@@ -2739,55 +2754,26 @@ impl Service {
         sent: &aw_store::PublishedFollowup,
     ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
         selection.revalidate()?;
+        if !selection.same_selection(&agent.default_selection()?)
+            || !agent.execution_binding().is_some_and(|binding| {
+                binding.canonical_ref() == sent.agent_ref()
+                    && binding.session_id() == self.session
+                    && binding.branch_id() == self.branch
+            })
+            || self
+                .agent_tools
+                .as_ref()
+                .is_some_and(|tools| !tools.belongs_to(&agent.tool_binding_authority()))
+        {
+            return Err(Error::Denied(
+                "Followup requires the bound Agent and current model",
+            ));
+        }
         self.admit_for_driver(
             agent,
             selection.identity(),
             aw_store::QueueDriverInput::Followup(sent),
         )
-    }
-
-    /// Attach a private label to a fresh local publication. No text or
-    /// authority is retained. Never apply it to an edit or another owner.
-    pub fn note_followup_source(
-        &self,
-        sent: &aw_store::PublishedFollowup,
-        source: Source,
-    ) -> Result<()> {
-        let queue = sent.queue();
-        if source == Source::default()
-            || queue.state != aw_store::QueueState::Pending
-            || queue.revision != 1
-        {
-            return Ok(());
-        }
-        let _gate = self
-            .queue_admission
-            .lock()
-            .map_err(|_| Error::Storage("Actor owner Queue admission lock poisoned"))?;
-        let fact = self.queue_fact(&queue.request_id)?;
-        if fact.request.branch_id != self.branch
-            || fact.request.recipient_site != self.site
-            || fact.request.writer_epoch != self.epoch.get()
-            || ActorQueueView::from(&fact) != *queue
-        {
-            return Err(Error::Conflict(
-                "queued Input changed before live attribution",
-            ));
-        }
-        self.state
-            .lock()
-            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?
-            .queued_sources
-            .entry(queue.request_id.clone())
-            .or_insert(source);
-        Ok(())
-    }
-
-    /// A discarded or replaced revision no longer owns the live label.
-    pub fn forget_followup_source(&self, id: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            state.queued_sources.remove(id);
-        }
     }
 
     pub(crate) fn admit_for_driver(
@@ -2819,7 +2805,7 @@ impl Service {
         )
             -> Result<aw_store::QueueAdmission<(aw_store::ClaimedQueueInput, R)>>,
     ) -> Result<aw_store::QueueAdmission<(ActorQueueFact, R)>> {
-        let _queue_admission = self
+        let mut origins = self
             .queue_admission
             .lock()
             .map_err(|_| Error::Storage("Actor owner Queue admission lock poisoned"))?;
@@ -2854,7 +2840,7 @@ impl Service {
             Err(error) => aw_store::QueueAdmission::preclaim_error(error),
             Ok(scope) => claim(&scope).and_then(|claim| {
                 claim.try_map(|(claimed, reservation)| {
-                    let accepted = self.accept_queue_claim(agent, claimed);
+                    let accepted = self.accept_queue_claim(agent, claimed, &mut origins);
                     if accepted.is_err() {
                         self.state
                             .lock()
@@ -2876,6 +2862,7 @@ impl Service {
         &self,
         agent: &Agent,
         claimed: aw_store::ClaimedQueueInput,
+        origins: &mut ContinuationOrigins,
     ) -> Result<ActorQueueFact> {
         let mut fact = claimed.fact;
         let receipt = fact
@@ -2883,8 +2870,18 @@ impl Service {
             .as_ref()
             .ok_or(Error::Storage("queue lost claim identity"))?;
         let event = fact.request.request_id.starts_with("edi_");
+        let mut source = claimed.source;
         if event {
+            // Store claim rechecks the exact unconsumed EventInput, sender and payload.
             agent.bind_event_input(&fact.request.request_id)?;
+            if fact.revision == 2 {
+                source = Source::new(Origin::Automation);
+            }
+        } else if let Some((original, origin)) = origins.remove(&fact.request.request_id) {
+            // An edit (even to identical bytes) replaces the write-once payload.
+            if fact.revision == 2 && fact.payload_ref == original {
+                source = Source::new(origin);
+            }
         }
         let result = self.submit_prepared(
             agent,
@@ -2900,7 +2897,7 @@ impl Service {
                 payload: claimed.payload.to_string(),
                 content_type: aw_agent_kernel::message::ContentType::Text,
             },
-            Submission::Queue(&mut fact),
+            Submission::Queue(&mut fact, source),
             None,
             |admission| self.prepare_input(admission).map(|_| ()),
         );
@@ -3191,7 +3188,6 @@ impl Service {
                 &fact.request.request_id,
                 self.epoch.get(),
             )?;
-            self.forget_followup_source(&fact.request.request_id);
         }
         Ok(())
     }
@@ -7074,6 +7070,7 @@ mod tests {
             for (add, send, text) in [
                 ("add-first", "send-first", "original first"),
                 ("add-second", "send-second", "original second"),
+                ("add-third", "send-third", "original third"),
             ] {
                 let rev = f
                     .store
@@ -7108,7 +7105,7 @@ mod tests {
                     .store
                     .agent_inputs_bind_send_runtime(
                         &principal,
-                        *prepared,
+                        (*prepared).with_followup_source(Source::new(Origin::Human)),
                         principal.clone(),
                         &f.owner.site,
                         f.owner.epoch.get(),
@@ -7136,8 +7133,23 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let identity = f.agent.default_identity().unwrap();
+        let selection = f.agent.default_selection().unwrap();
+        let identity = selection.identity().clone();
         let second = read("send-second");
+        let id = &second.queue().request_id;
+        let activate = || {
+            store
+                .activate(&principal, &f.owner.session, &f.owner.branch)
+                .unwrap()
+                .1
+        };
+        let later = activate().pending_followup_revision(id, 1).unwrap();
+        assert!(matches!(
+            f.owner
+                .admit_followup(&f.agent, &selection, &later)
+                .unwrap(),
+            QueueAdmission::Idle
+        ));
         assert!(
             matches!(
                 f.owner
@@ -7180,14 +7192,71 @@ mod tests {
                 aw_store::TurnAttachment::Attached
             ))
         );
-        f.owner
-            .update_queued(
-                &second.queue().request_id,
-                second.queue().revision,
+        // This revision is still pending and now first, but the branch advanced.
+        assert!(f
+            .owner
+            .admit_followup(&f.agent, &selection, &later)
+            .is_err());
+        let handle = activate();
+        let epoch = f.owner.epoch.get();
+        let third = read("send-third");
+        let moved_id = &third.queue().request_id;
+        handle
+            .move_pending_input(moved_id, 1, epoch, id, 1, true)
+            .unwrap();
+        assert!(f
+            .owner
+            .admit_followup(&f.agent, &selection, &third)
+            .is_err());
+        let moved = handle.pending_followup_revision(moved_id, 2).unwrap();
+        let QueueAdmission::Claimed(permit) = f
+            .owner
+            .admit_followup(&f.agent, &selection, &moved)
+            .unwrap()
+        else {
+            panic!("moved revision is the new head");
+        };
+        let turn = permit
+            .run(f.owner.run_once(&mut f.agent, |_| Ok(())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.prompt, "original third");
+        assert_eq!(
+            f.agent
+                .input_history()
+                .select(f.agent.turns(), aw_agent_core::input_history::View::All)
+                .next_back()
+                .unwrap()
+                .source
+                .origin(),
+            Origin::Human
+        );
+        assert_eq!(
+            read("send-third").queue().turn_id,
+            None,
+            "a move kept the bytes, not the original revision"
+        );
+
+        let handle = activate();
+        let stale = handle.pending_followup_revision(id, 1).unwrap();
+        // An independent edit must not inherit the publication label.
+        store
+            .actor_queue_update(
+                &principal,
+                &f.owner.session,
+                id,
+                epoch,
+                1,
                 "edited second",
                 0,
             )
             .unwrap();
+        assert!(handle.pending_followup_revision(id, 1).is_err());
+        assert!(f
+            .owner
+            .admit_followup(&f.agent, &selection, &stale)
+            .is_err());
         let edited = read("send-second");
         assert!(f
             .owner
@@ -7195,7 +7264,37 @@ mod tests {
             .is_err());
         assert_eq!(edited.queue().state, QueueState::Pending);
         assert_eq!(edited.queue().turn_id, None);
-        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        let current = handle.pending_followup_revision(id, 2).unwrap();
+        let duplicate = handle.pending_followup_revision(id, 2).unwrap();
+        let QueueAdmission::Claimed(permit) = f
+            .owner
+            .admit_followup(&f.agent, &selection, &current)
+            .unwrap()
+        else {
+            panic!("exact edited revision is claimable");
+        };
+        let turn = permit
+            .run(f.owner.run_once(&mut f.agent, |_| Ok(())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.prompt, "edited second");
+        assert_eq!(
+            f.agent
+                .input_history()
+                .select(f.agent.turns(), aw_agent_core::input_history::View::All)
+                .next_back()
+                .unwrap()
+                .source
+                .origin(),
+            Origin::Unknown
+        );
+        assert!(f
+            .owner
+            .admit_followup(&f.agent, &selection, &duplicate)
+            .is_err());
+        assert_eq!(read("send-second").execution(), None);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 3);
     }
 
     #[cfg(unix)]
@@ -8057,6 +8156,138 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn continuation_origin_requires_the_original_authenticated_projection() -> Result<()> {
+        use aw_agent_core::{input_history::View, TurnJournal, TurnStart};
+        use aw_tools::job_event::{JobEventDelivery, JobEventKind, JobWakeMode};
+
+        let temp = PrivateTemp::new();
+        let store = SessionStore::open(&temp.0)?;
+        let parent = setup_with_store(None, store.clone());
+        let (actor, session, branch, _, _) = parent.owner.bound_peer_scope();
+        let identity = parent.agent.default_identity()?;
+        let (_, journal) = store.activate(actor, session, branch)?;
+        journal
+            .begin(TurnStart {
+                turn_id: 1,
+                prompt: "delegate".into(),
+                identity: identity.clone(),
+            })
+            .await?;
+        let (root, allocation) = store.reserve_delegation_child(
+            actor,
+            session,
+            branch,
+            1,
+            aw_store::DelegationLimits {
+                max_children_created: 1,
+                max_active_children: 1,
+                max_model_attempts: 4,
+                max_depth: 1,
+                deadline_seconds: 60,
+            },
+            None,
+            1,
+        )?;
+        let (relation, child, main) = store.create_subagent_session(
+            actor,
+            session,
+            branch,
+            1,
+            "receiver",
+            &format!("{:x}", Sha256::digest(b"initial")),
+            &identity,
+            &root.id,
+            &allocation.id,
+            1,
+            "off",
+            None,
+            aw_store::SubagentMode::Background,
+        )?;
+        store.mark_subagent_running(actor, &relation.id)?;
+        let mut f = setup_bound(None, store.clone(), child, main, 3);
+        let (view, journal) = store.activate(actor, &f.owner.session, &f.owner.branch)?;
+        f.agent.load_history(
+            view.history,
+            Some(Arc::new(journal.with_delegation_budget(root.id))),
+        )?;
+        let target = f.agent.execution_binding().unwrap().canonical_ref();
+        let caller = parent.agent.execution_binding().unwrap();
+        let mut ctx = ToolContext {
+            actor: actor.clone(),
+            turn_id: 1,
+            call_id: "send".into(),
+            source: aw_agent_core::ToolSource::trusted_host(),
+            effect: ToolEffect::Control,
+            execution_site: "local".into(),
+            cancellation: Default::default(),
+            result_budget_bytes: aw_agent_core::tool::MAX_TOOL_RESULT_BYTES,
+            identity,
+            scope: parent.agent.journal_scope()?,
+            execution_owner: Some(aw_agent_core::AgentExecutionBinding::from_trusted_host(
+                target, session, branch,
+            )?),
+            execution_scope: None,
+            live_step_gate: None,
+        };
+        let wake = JobEventDelivery {
+            source_ref: format!("{}/t:1/j:fixture", caller.canonical_ref()),
+            event: JobEventKind::Settled,
+            event_rev: 1,
+            recipient_ref: target.into(),
+            recipient_authority_ref: "fixture".into(),
+            subscription_generation: 1,
+            mode: JobWakeMode::Queue,
+        };
+        // Identical text, including a copy of the real wake body, is not evidence.
+        let text = format!("job event source={} rev=1", wake.source_ref);
+        let send = |ctx: &ToolContext| {
+            f.owner
+                .jobs_queue_text_from_parent(ctx, target, None, &text)
+        };
+        assert!(send(&ctx).is_err(), "wrong canonical parent");
+        ctx.execution_owner = Some(caller.clone());
+        assert!(f
+            .owner
+            .jobs_queue_text_from_parent(&ctx, caller.canonical_ref(), None, &text)
+            .is_err());
+        let sent = send(&ctx)?;
+        assert_eq!(send(&ctx)?, sent);
+        assert!(f.owner.admit_job_event(&wake)?.1);
+        ctx.call_id = "edit".into();
+        let edited = send(&ctx)?;
+        f.owner.update_queued(&edited.request_id, 1, &text, 0)?;
+        assert_eq!(send(&ctx)?.revision, 2);
+        let mut copy = f.owner.queue_fact(&sent.request_id)?.request;
+        copy.request_id = format!("jc_{}", "a".repeat(64));
+        copy.message_id = 0;
+        store.actor_queue_admit_continuation(actor, copy, &text, None)?;
+
+        for _ in 0..4 {
+            f.owner.admit_next_queued(&f.agent)?.unwrap();
+            let turn = f.owner.run_once(&mut f.agent, |_| Ok(())).await?.unwrap();
+            assert_eq!(turn.prompt, text);
+            assert_eq!(turn.actor.as_ref(), Some(actor));
+        }
+        let origins: Vec<_> = f
+            .agent
+            .input_history()
+            .select(f.agent.turns(), View::All)
+            .map(|input| input.source.origin())
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                Origin::Agent,
+                Origin::Automation,
+                Origin::Unknown,
+                Origin::Unknown,
+            ]
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

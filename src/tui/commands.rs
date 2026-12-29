@@ -83,6 +83,8 @@ impl TuiTarget {
     }
 }
 pub const TUI_USAGE: &str = "/tui fullscreen|compat|workspace";
+#[cfg(feature = "durable")]
+pub const PENDING_USAGE: &str = "/pending [show KEY|run KEY ID|run-id ID REV|edit ID REV TEXT|move ID REV before|after ANCHOR ANCHOR_REV|pull ID REV|recover ID REV|drop ID REV|discard ID REV|hold|resume|steer TURN KEY|interrupt TURN KEY|retry TURN|stop TURN]";
 pub fn tui_request(line: &str) -> Option<Result<TuiRequest, &'static str>> {
     let trimmed = line.trim();
     let view = match trimmed {
@@ -348,8 +350,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     #[cfg(feature = "durable")]
     SlashCommand {
         name: "pending",
-        usage: "/pending [show KEY|run KEY ID|steer TURN KEY|interrupt TURN KEY|hold|resume|discard ID REV|retry TURN|stop TURN]",
-        description: "inspect queued inputs and retries; control future admission",
+        usage: PENDING_USAGE,
+        description:
+            "inspect, edit, move or pull queued inputs; run one revision or manage retries",
         surface: CommandSurface::Both,
         supports_inline_args: true,
     },
@@ -1009,14 +1012,14 @@ pub const WORKSPACE_COMMANDS: &[WorkspaceCommand] = &[
     },
     WorkspaceCommand {
         command: "recover-draft",
-        label: "Recover Rejected Draft",
-        description: "restore a preserved preflight-rejected input explicitly",
+        label: "Recover Rejected or Pulled Draft",
+        description: "restore unsent text to an empty composer without sending it",
         shortcut: "",
     },
     WorkspaceCommand {
         command: "discard-recovery",
-        label: "Discard Rejected Draft",
-        description: "discard only the preserved rejected-input recovery buffer",
+        label: "Discard Rejected or Pulled Draft",
+        description: "discard only the unsent text in the recovery buffer",
         shortcut: "",
     },
     WorkspaceCommand {

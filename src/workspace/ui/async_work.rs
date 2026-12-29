@@ -705,7 +705,7 @@ impl Ui {
     pub(super) fn apply_background_result(&mut self, result: UiBackgroundResult) {
         match result {
             UiBackgroundResult::InputReceipt(result) => {
-                self.input_pending = false;
+                self.input_pending = None;
                 self.notice = match result {
                     Ok((line, message)) => {
                         if self.draft.text() == line {

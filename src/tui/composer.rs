@@ -319,9 +319,7 @@ pub enum Action {
 
 impl Interaction {
     pub fn reset_after_external_edit(&mut self) {
-        self.selected = 0;
-        self.navigated = false;
-        self.history_at = None;
+        *self = Self::default();
     }
 
     #[cfg(feature = "workspace")]
@@ -420,7 +418,7 @@ impl Interaction {
             }
         }
 
-        if is_plain_enter(&key) && editor.text().trim() == "/settings" {
+        if is_plain_enter(&key) && editor.text().trim_end() == "/settings" {
             editor.clear();
             self.selected = 0;
             self.history_at = None;

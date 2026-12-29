@@ -151,7 +151,13 @@ fn control_intent(action: &str, turn: u64) -> Result<AgentInputIntent> {
     }
 }
 
-fn control_status(saved: &PersistentSession, action: &str, key: &str, turn: u64) -> Result<String> {
+fn control_status(
+    saved: &PersistentSession,
+    action: &str,
+    key: &str,
+    turn: u64,
+    inspect: bool,
+) -> Result<String> {
     let current = saved.agent_snapshot()?.canonical_ref;
     let sent = publication(saved, &current, action, key)?;
     let fact = sent.control_fact(
@@ -160,10 +166,34 @@ fn control_status(saved: &PersistentSession, action: &str, key: &str, turn: u64)
         saved.handle.session_id(),
         &control_intent(action, turn)?,
     )?;
-    Ok(format!(
+    let mut status = format!(
         "Turn {turn} · {action} {key} · {:?} · not a new Turn",
         fact.state
-    ))
+    );
+    if inspect {
+        if let Some(progress) = saved.handle.control_progress(&fact)? {
+            let result = progress.status;
+            status.push_str(&format!(" · {result:?}{}", answer_status(result)));
+            if let Some(kind) = progress.boundary {
+                status.push_str(&format!(
+                    " · {kind:?} boundary recorded · model: admitted {}, started {}, responses {}",
+                    progress.model_admissions, progress.model_starts, progress.responses
+                ));
+                if progress.not_dispatched != 0 {
+                    status.push_str(&format!(", {} not dispatched", progress.not_dispatched));
+                }
+            } else if result != aw_store::TurnStatus::Running
+                && matches!(
+                    fact.state,
+                    aw_store::AuthoritySteerState::Accepted
+                        | aw_store::AuthoritySteerState::Unknown
+                )
+            {
+                status.push_str(" · application unconfirmed; inspect before resending");
+            }
+        }
+    }
+    Ok(status)
 }
 
 fn publish(
@@ -173,7 +203,8 @@ fn publish(
     key: &str,
     text: String,
     intent: AgentInputIntent,
-) -> Result<bool> {
+    source: Source,
+) -> Result<()> {
     let (add_key, send_key) = keys(action, key)?;
     let snapshot = saved.agent_snapshot()?;
     let current = snapshot.canonical_ref.as_str();
@@ -182,7 +213,7 @@ fn publish(
         owner,
     };
     let service = aw_host::Service::from_store(saved.store.clone());
-    let inputs = service.inputs(&receiver);
+    let inputs = service.inputs(&receiver).with_followup_source(source);
     let context =
         aw_host::CallContext::from_trusted_host(&saved.actor, current, &snapshot.project_ref)?
             .with_agent_state_writer_epoch(owner.bound_peer_scope().4);
@@ -240,7 +271,7 @@ fn publish(
         )?;
     }
 
-    Ok(prior.is_none())
+    Ok(())
 }
 
 fn enqueue(
@@ -249,21 +280,35 @@ fn enqueue(
     key: &str,
     text: String,
     source: Source,
-) -> Result<(PublishedFollowup, bool)> {
-    let fresh = publish(
+) -> Result<PublishedFollowup> {
+    publish(
         saved,
         owner,
         "queue",
         key,
         text,
         AgentInputIntent::Followup { after: None },
+        source,
     )?;
-    let sent = queued_prompt(saved, key)?;
-    let missing_source = fresh && owner.note_followup_source(&sent, source).is_err();
-    Ok((sent, missing_source))
+    queued_prompt(saved, key)
 }
 
 impl Host {
+    // The standalone presenter has yielded the composer. Keep vault and
+    // SQLite work off its thread, just as Workspace does on its owner.
+    pub(super) fn terminal_input<T: Send>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T> + Send,
+    ) -> Result<T> {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("aw-terminal-input".into())
+                .spawn_scoped(scope, move || work(self))?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     pub(super) fn live_publisher(&self) -> Option<tui::live_input::Publisher> {
         let saved = self.persistent.clone()?;
         let turn = self.agent.as_ref()?.next_turn_id();
@@ -290,30 +335,36 @@ impl Host {
                 .transpose()?;
             if action == "queue" {
                 let text = resources.render_prompt(current.as_ref(), text.to_owned())?;
-                let (sent, missing_source) = enqueue(&saved, &owner, key, text, source.clone())?;
-                let note = if missing_source {
-                    " · source unknown"
-                } else {
-                    ""
-                };
+                let sent = enqueue(&saved, &owner, key, text, source.clone())?;
                 Ok(format!(
-                    "Queue {key} · {:?}{note} · /pending show {key}",
-                    sent.queue().state
+                    "Queue {key} · {:?} · /pending show {key} · {} rev {}",
+                    sent.queue().state,
+                    terminal::safe_text(&sent.queue().request_id),
+                    sent.queue().revision
                 ))
             } else {
                 let intent = control_intent(action, turn)?;
-                publish(&saved, &owner, action, key, text.to_owned(), intent)?;
-                control_status(&saved, action, key, turn)
+                publish(
+                    &saved,
+                    &owner,
+                    action,
+                    key,
+                    text.to_owned(),
+                    intent,
+                    source.clone(),
+                )?;
+                control_status(&saved, action, key, turn, false)
             }
         }))
     }
 
     fn prepare_due_retry(&mut self, turn: u64) -> Result<(String, PromptSource)> {
+        // A resumed terminal may have only a saved handle. Never create a
+        // Session here or require a separate /history to load the original.
+        self.stored()?;
+        self.ensure(false, "Resumed session")?;
         let saved = self.stored()?;
-        let agent = self
-            .agent
-            .as_ref()
-            .ok_or(Error::Denied("open the original Agent first"))?;
+        let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
         let last = agent
             .turns()
             .last()
@@ -326,7 +377,11 @@ impl Host {
             || last.actor.as_ref() != Some(&saved.actor)
             || !last.tool_records.is_empty()
             || !last.answer.is_empty()
-            || last.invocations.len() > 1
+            || (last.invocations.len() > 1
+                && last
+                    .invocations
+                    .iter()
+                    .any(|i| i.outcome != "not_dispatched"))
             || last.context_messages.len() > 1
         {
             return Err(Error::Denied(
@@ -362,7 +417,7 @@ impl Host {
         key: &str,
         feedback: &mut tui::feedback::Feedback,
     ) -> Result<()> {
-        let status = control_status(self.stored()?, action, key, turn)?;
+        let status = control_status(self.stored()?, action, key, turn, true)?;
         feedback.line(format_args!("{status}"));
         Ok(())
     }
@@ -381,12 +436,7 @@ impl Host {
             .agent_jobs_owner
             .as_ref()
             .ok_or(Error::Denied("queue requires a saved local Agent"))?;
-        let (sent, missing_source) = enqueue(self.stored()?, owner, key, text, source)?;
-        if missing_source {
-            feedback.line(format_args!(
-                "Live source unavailable; queue receipt retained."
-            ));
-        }
+        let sent = enqueue(self.stored()?, owner, key, text, source)?;
         show(key, &sent, feedback);
         Ok(())
     }
@@ -400,38 +450,136 @@ impl Host {
         Ok(())
     }
 
+    pub(super) fn pending_writer_epoch(&self) -> Result<u64> {
+        let saved = self.stored()?;
+        // A live Actor cannot adopt a newer writer epoch. A dormant Agent
+        // needs no runtime or model selection to manage its mailbox.
+        if let Some(owner) = &self.agent_jobs_owner {
+            let (actor, session, branch, _, epoch) = owner.bound_peer_scope();
+            if actor != &saved.actor
+                || session != saved.handle.session_id()
+                || branch != saved.handle.branch()?.id
+            {
+                return Err(Error::Conflict("Queue owner differs from the saved Agent"));
+            }
+            return Ok(epoch);
+        }
+        let workspace = saved
+            .store
+            .session(&saved.actor, saved.handle.session_id())?
+            .workspace_id;
+        Ok(saved
+            .store
+            .workspace_writer(&saved.actor, None, &workspace)?
+            .writer_epoch)
+    }
+
+    pub(super) fn pull_pending_prompt(
+        &self,
+        args: &str,
+        feedback: &mut tui::feedback::Feedback,
+    ) -> Result<String> {
+        let mut parts = args.split_whitespace();
+        let (Some(action @ ("pull" | "recover")), Some(id), Some(revision), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Error::Config(
+                "/pending pull ID REV or /pending recover ID REV".into(),
+            ));
+        };
+        let revision = number(revision)?;
+        let handle = &self.stored()?.handle;
+        let epoch = self.pending_writer_epoch()?;
+        let text = if action == "recover" {
+            handle.recover_unstarted_input(id, revision, epoch)?
+        } else {
+            handle.pull_pending_input(id, revision, epoch)?
+        };
+        feedback.line(format_args!(
+            "Pulled {} rev {revision} · unsent draft",
+            terminal::safe_text(id)
+        ));
+        Ok(text)
+    }
+
     pub(super) fn prepare_pending_prompt(&mut self, args: &str) -> Result<(String, PromptSource)> {
         let mut parts = args.split_whitespace();
-        match parts.next() {
-            Some("retry") => {
-                let turn = parts
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .filter(|&t| t != 0 && parts.next().is_none())
-                    .ok_or_else(|| Error::Config("/pending retry TURN".into()))?;
-                return self.prepare_due_retry(turn);
+        let (label, sent) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("retry"), Some(turn), None, None) => {
+                return self.prepare_due_retry(number(turn)?)
             }
-            Some("run") => {}
+            (Some("run"), Some(key), Some(id), None) => {
+                let sent = queued_prompt(self.stored()?, key)?;
+                let queue = sent.queue();
+                if queue.state != QueueState::Pending
+                    || queue.revision != 1
+                    || queue.request_id != id
+                {
+                    return Err(Error::Conflict(
+                        "expected the original unedited pending Input; check /pending show KEY",
+                    ));
+                }
+                (format!("Queued input · {key}"), sent)
+            }
+            (Some("run-id"), Some(id), Some(revision), None) => {
+                let revision = number(revision)?;
+                let sent = self
+                    .stored()?
+                    .handle
+                    .pending_followup_revision(id, revision)?;
+                (
+                    format!("Queued input · {} rev {revision}", terminal::safe_text(id)),
+                    sent,
+                )
+            }
             _ => {
                 return Err(Error::Config(
-                    "/pending run KEY ID or /pending retry TURN".into(),
+                    "/pending run KEY ID, /pending run-id ID REV or /pending retry TURN".into(),
                 ))
             }
-        }
-        let (Some(key), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(Error::Config("/pending run KEY ID".into()));
         };
-        let sent = queued_prompt(self.stored()?, key)?;
-        let queue = sent.queue();
-        if queue.state != QueueState::Pending || queue.revision != 1 || queue.request_id != id {
-            return Err(Error::Conflict(
-                "expected the original unedited pending Input; check /pending show KEY",
-            ));
-        }
-        Ok((
-            format!("Queued input · {key}"),
-            PromptSource::Queued(Box::new(sent)),
-        ))
+        Ok((label, PromptSource::Queued(Box::new(sent))))
+    }
+}
+
+pub(super) fn number(s: &str) -> Result<u64> {
+    s.parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| Error::Config("Expected a positive revision or Turn number".into()))
+}
+
+pub(super) fn show_changed_revision(
+    id: &str,
+    revision: u64,
+    feedback: &mut tui::feedback::Feedback,
+) {
+    feedback.line(format_args!(
+        "The original key cannot run an edited or moved input. Check order with /pending."
+    ));
+    feedback.line(format_args!(
+        "Run once with the current model if eligible: /pending run-id {} {revision}",
+        terminal::safe_text(id)
+    ));
+}
+
+pub(super) fn describe_execution(run: aw_store::InputExecution) -> String {
+    let mut description = format!(
+        "Turn {} · {:?} · {:?}",
+        run.turn, run.status, run.attachment
+    );
+    if run.provider_dispatch_unknown {
+        description.push_str(" · provider usage unknown");
+    }
+    description.push_str(answer_status(run.status));
+    description
+}
+
+fn answer_status(status: aw_store::TurnStatus) -> &'static str {
+    use aw_store::TurnStatus::*;
+    match status {
+        Running | Completed => "",
+        Failed | Incomplete | Interrupted | Cancelled => " · no confirmed answer",
     }
 }
 
@@ -444,15 +592,20 @@ fn show(key: &str, sent: &PublishedFollowup, feedback: &mut tui::feedback::Feedb
         item.revision
     ));
     if let (Some(turn), Some((status, attachment))) = (item.turn_id, sent.execution()) {
-        feedback.line(format_args!("Turn {turn} · {status:?} · {attachment:?}"));
+        feedback.line(format_args!(
+            "Turn {turn} · {status:?} · {attachment:?}{}",
+            answer_status(status)
+        ));
     } else if item.state == QueueState::Pending && item.revision == 1 {
         feedback.line(format_args!(
             "Run once with the current model: /pending run {key} {}",
-            item.request_id
+            terminal::safe_text(&item.request_id)
         ));
+    } else if item.state == QueueState::Pending {
+        show_changed_revision(&item.request_id, item.revision, feedback);
     } else {
         feedback.line(format_args!(
-            "No confirmed execution result for the original Input."
+            "No confirmed execution result for the original Input. Check /pending for delivery by ID."
         ));
     }
 }

@@ -349,7 +349,9 @@ impl Projection {
 #[derive(Debug)]
 pub enum Command {
     Prompt(String, Option<Access>, aw::input_history::Origin),
-    Inputs(String),
+    // Only a pull has a private return path. Its text must not be copied
+    // into the shared projection, activity log or command receipt.
+    Inputs(String, Option<tokio::sync::oneshot::Sender<String>>),
     RunQueued(String, Option<Access>),
     Context(aw::context_flow::Command),
     Refresh,
@@ -450,7 +452,7 @@ impl Worker {
                     continue;
                 }
                 let inspection = matches!(command, Command::TurnJobs(_));
-                let inputs = matches!(command, Command::Inputs(_));
+                let inputs = matches!(command, Command::Inputs(..));
                 let outcome=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||execute(&mut host,&view,command)));
                 let confirmed = inputs && matches!(outcome, Ok(Ok(())));
                 match outcome {
@@ -810,21 +812,35 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
 
 fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
     match command {
-        Command::Inputs(line) => {
+        Command::Inputs(line, draft) => {
             let mut feedback = crate::tui::feedback::Feedback::default();
             feedback.set_fullscreen(true);
-            let (verb, args) = line.split_once(' ').unwrap_or((&line, ""));
-            let status = match verb {
-                "queue" => host.queue_prompt(
+            let (verb, args) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
+            let status = match (verb, draft) {
+                ("queue", None) => host.queue_prompt(
                     args,
                     crate::PromptSource::Interactive.attribution(),
                     &mut feedback,
                 ),
-                "pending" => host.pending_command(args, &mut feedback),
+                ("pending", Some(draft)) if draft.is_closed() => {
+                    Err(Error::Conflict("composer unavailable; Queue unchanged"))
+                }
+                ("pending", Some(draft)) => {
+                    host.pull_pending_prompt(args, &mut feedback)
+                        .and_then(|text| {
+                            draft
+                                .send(text)
+                                .map_err(|_| Error::Storage("pulled draft receiver closed"))
+                        })
+                }
+                ("pending", None) => host.pending_command(args, &mut feedback),
                 _ => Err(Error::Config("expected queue or pending".into())),
             };
             if let Err(error) = &status {
-                view.change(|s| s.reject_input(format!("/{line}"), error));
+                view.change(|s| {
+                    s.auxiliary_output = None;
+                    s.reject_input(format!("/{line}"), error);
+                });
             }
             status?;
             view.change(|s| {
@@ -840,7 +856,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     (text.clone(), reader, source, text)
                 }
                 Command::RunQueued(args, reader) => {
-                    if args.split_whitespace().next() != Some("run") {
+                    if !matches!(args.split_whitespace().next(), Some("run" | "run-id")) {
                         return Err(Error::Denied("expected an exact queued Input"));
                     }
                     let mut prepare = || {
@@ -854,7 +870,10 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                         host.prepare_pending_prompt(&args)
                     };
                     let (text, source) = prepare().inspect_err(|error| {
-                        view.change(|s| s.reject_input(format!("/pending {args}"), error));
+                        view.change(|s| {
+                            s.auxiliary_output = None;
+                            s.reject_input(format!("/pending {args}"), error);
+                        });
                     })?;
                     (text, reader, source, format!("/pending {args}"))
                 }
@@ -2081,6 +2100,8 @@ mod branch_reader_tests {
         assert_eq!(saved.handle.pending_retries(1)?, [due]);
         assert_eq!(saved.branches()?.len(), 1);
         host.select_runtime_model("fixture")?;
+        // A resumed terminal can have the saved handle but no loaded Agent.
+        host.agent = None;
         let (text, source) = host.prepare_pending_prompt("retry 1")?;
         assert_eq!(text, "keep input");
         assert!(saved.handle.pending_retries(1)?[0].claimed);

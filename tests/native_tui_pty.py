@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -68,6 +69,11 @@ class NativeTerminal(unittest.TestCase):
                 self.fail(f"missing {marker!r}: {self.output[-300:]!r}")
             self.output.extend(os.read(self.master, 65536))
 
+    def start_here(self):
+        # The focused composer shows its cursor when it can submit. A long
+        # working directory can clip “Nothing sent” from the footer.
+        self.expect(b"\x1b[?25h", b"s")
+
     def finished(self, expected):
         self.assertEqual(self.child.wait(timeout=5), expected)
         while select.select([self.master], [], [], 0)[0]:
@@ -75,14 +81,19 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(self.slave), self.original)
         self.assertNotIn(b"\x1b[3J", self.output)
 
-    def serve_fixture(self, handler):
-        server = HTTPServer(("127.0.0.1", 0), handler)
+    def serve_fixture(self, handler, before_listen=None):
+        server = HTTPServer(("127.0.0.1", 0), handler, bind_and_activate=False)
         self.addCleanup(server.server_close)
+        server.server_bind()
+        url = f"http://127.0.0.1:{server.server_port}".encode()
+        if before_listen:
+            before_listen(url)
+        server.server_activate()
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
-        return f"http://127.0.0.1:{server.server_port}".encode()
+        return url
 
     def test_one_screen_across_workspace_resize_and_empty_exit(self):
         self.check_screen_resize({}, "↑↓".encode())
@@ -322,7 +333,7 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"Main")
         self.expect(b"PreviewOnly", b"\r")
         self.expect(b"Start here", b"\x1b")
-        self.expect(b"Nothing", b"s")  # differential repaint can split “Nothing sent”
+        self.start_here()
         # Wait for the empty manager's body, not a Connections shortcut or title.
         self.expect(b"endpoint.", b"UnsentDraft\r")
         self.assertIn(b"Connections", self.output)
@@ -346,7 +357,7 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse((self.home / ".local/state/abird/aw/connections").exists())
 
-    def serve_ollama(self, requests, first_call=None, *, copies=1, before_reply=None):
+    def serve_ollama(self, requests, first_call=None, *, copies=1, before_reply=None, before_listen=None):
         class Ollama(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -370,7 +381,7 @@ class NativeTerminal(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        return self.serve_fixture(Ollama)
+        return self.serve_fixture(Ollama, before_listen)
 
     def test_touched_files_open_only_observed_paths_and_keep_the_draft(self):
         requests = []
@@ -385,7 +396,7 @@ class NativeTerminal(unittest.TestCase):
                             f'base_url="{url.decode()}"\nmodel="fixture"\n'
                         ))
             self.expect(b"other.txt")
-            self.expect(b"Nothing", b"s")
+            self.start_here()
             # Finished status; the outcome can be a differential repaint.
             self.expect(b"Turn 1:", b"inspect\r")
             self.assertEqual(len(requests), 2)
@@ -431,7 +442,7 @@ class NativeTerminal(unittest.TestCase):
                                 f'base_url="{url.decode()}"\nmodel="fixture"\n'
                             ))
                 self.expect(b"note.txt")
-                self.expect(b"Nothing", b"s")
+                self.start_here()
                 self.expect(b"\x1b[32;1HTurn 1:", b"launch\r")  # idle, not just history publication
                 self.expect(b"published", b"\x1bOP!Activity\r")
                 receipt = next(m["content"] for m in requests[1][1]["messages"] if m["role"] == "tool")
@@ -472,7 +483,7 @@ class NativeTerminal(unittest.TestCase):
                         f'base_url="{url.decode()}"\nmodel="fixture"\n'
                     ))
         self.expect(b"note.txt")
-        self.expect(b"Nothing", b"s")
+        self.start_here()
         # History and Touched may publish while the owner is still busy.
         # Only the idle footer loses the “Now” prefix and starts at column 1.
         start = len(self.output)
@@ -605,7 +616,7 @@ class NativeTerminal(unittest.TestCase):
                         f'base_url="{url.decode()}"\nmodel="fixture"\n'
                     ))
         self.expect(b"note.txt")
-        self.expect(b"Nothing", b"s")
+        self.start_here()
         self.expect(b"\x1b[32;1HTurn 1:" if saved else b"Turn 1:", b"revise\r")
 
     def test_changed_recheck_reaches_the_selected_edit_past_the_read_limit(self):
@@ -824,6 +835,7 @@ class NativeTerminal(unittest.TestCase):
         (folder / "beta.txt").write_text("BETA_PAGE")
         self.launch("w", unconfigured=True, cwd=folder, config=(
             '[model_policy.workspaces."another".all.defaults]\nmax_tokens=1200\n'
+            '[ui]\nstatus_lines=[{region="fullscreen-status",items=["state"]}]\n'
         ))
         self.expect(b"beta.txt")
         termios.tcsetwinsize(self.slave, (24, 80))
@@ -831,7 +843,7 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"Main")
         self.expect(b"PinnedOnly", b"\r")
         self.expect(b"Start here", b"\x1bOP>pin\r\x1be")
-        self.expect(b"Nothing", b"s")
+        self.start_here()
         self.expect(b"endpoint.", b"FirstDraft\r")
         self.expect(b"FirstDraft", b"\x1b")
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
@@ -840,7 +852,11 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"Paste or type", b"ollama local\r\x15desk\r\x15" + url + b"\r")
         self.expect(b"Saved", b"\rfixture\r\r")
         self.expect(b"confirm", b"u")
-        self.expect(b"FirstDraft", b"y")
+        # The draft can paint before the owner refresh settles. The custom
+        # footer shows “ready” even if both arrive in the same PTY read.
+        start = len(self.output)
+        self.expect(b"ready", b"y")
+        self.assertIn(b"FirstDraft", self.output[start:])
         self.assertEqual(requests, [])
         # Completion and saved title can both precede idle. Only the idle
         # footer drops “Now” and starts at column 1, as in start_read_graphs.
@@ -1207,6 +1223,8 @@ class NativeTerminal(unittest.TestCase):
             start = len(self.output)
             self.expect(prompt, line + b"\r")
             self.assertIn(marker, self.output[start:])
+            if marker == b"Applied":
+                self.assertIn(b"model: admitted 1, started 1, responses 1", self.output[start:])
         for line, marker in [(f"/{action} stale NoFallback".encode(), b"require a live saved Turn"),
                              (b"/pending show stale", b"no confirmed Input publication")]:
             start = len(self.output)
@@ -1306,16 +1324,27 @@ class NativeTerminal(unittest.TestCase):
                         f'base_url="{url.decode()}"\nmodel="fixture"\n'
                     ))
         self.expect(b"example.txt")
-        self.expect(b"\x1b[?25h", b"s")  # focused composer
+        # Fit the full Queue ID and revision in each live receipt.
+        termios.tcsetwinsize(self.slave, (32, 160))
+        self.child.send_signal(signal.SIGWINCH)
+        self.expect(b"example.txt")
+        self.start_here()
         os.write(self.master, b"StartWork\r")
 
         def submit(line):
             return b"\x1b[200~" + line + b"\x1b[201~\r"
 
+        def queue(key, text):
+            start = len(self.output)
+            self.expect(b"rev", submit(b"/queue " + key + b" " + text))
+            request_id, = re.findall(rb"hi_\w+", self.output[start:])
+            return request_id
+
         try:
             self.assertTrue(started.wait(6))
-            self.expect(b"/pending show later", submit(b"/queue later ReviewLater"))
+            later = queue(b"later", b"ReviewLater")
             self.expect(b"Accepted", submit(b"/steer focus ChangeFocus"))
+            manual = queue(b"draft", b"OriginalDraft")
             self.assertEqual(len(requests), 1)
         finally:
             release.set()
@@ -1325,19 +1354,21 @@ class NativeTerminal(unittest.TestCase):
         self.assertIn("ChangeFocus", json.dumps(requests[1][1]))
         self.assertNotIn("ReviewLater", json.dumps(requests))
         self.assertNotIn("PreviewOnly", json.dumps(requests))
-        start = len(self.output)
-        self.expect(b"see Conversation", submit(b"/pending show later"))
-        receipt = self.output[start:]
-        self.assertIn(b"Pending", receipt)
-        request_id = receipt[receipt.index(b"hi_"):].split(b"\x1b")[0].split()[0]
-        self.expect(b"\x1b[32;1HTurn 2:", submit(b"/pending run later " + request_id))
+        self.expect(b"see Conversation", submit(b"/pending edit " + manual + b" 1 LocalDraft"))
+        self.expect(b"LocalDraft", submit(b"/pending pull " + manual + b" 2"))
+        # A second pull from F1 must not overwrite the draft or consume the head.
+        self.expect(b"empty composer", b"\x1bOP" + submit(b"/pending pull " + later + b" 1"))
+        self.expect(b"recall", b"\x15")  # clear the still-unsent draft
+        self.assertEqual(len(requests), 2)
+        self.expect(b"\x1b[32;1HTurn 2:", submit(b"/pending run later " + later))
         self.assertEqual(len(requests), 3)
         self.assertEqual(requests[-1][1]["messages"][-1]["content"], "ReviewLater")
+        self.assertNotIn("OriginalDraft", json.dumps(requests))
+        self.assertNotIn("LocalDraft", json.dumps(requests))
         self.expect(LEAVE, b"\x1bOP/quit\r")
         self.finished(0)
 
-    def test_queue_uses_exact_original_input_across_reopen(self):
-        requests = []
+    def start_saved_queue(self, requests):
         url = self.serve_ollama(requests)
         args = ("--tui-mode", "compat", "--tools-mode", "off")
         self.launch(*args, unconfigured=True, config=(
@@ -1347,11 +1378,14 @@ class NativeTerminal(unittest.TestCase):
         prompt = "› ".encode()
         self.expect(prompt)
 
-        def command(line, marker):
+        def command(line, marker=None):
             start = len(self.output)
             self.expect(prompt, line + b"\r")
             reply = bytes(self.output[start:])
-            self.assertIn(marker, reply)
+            if marker is None:
+                self.assertNotIn(b"aw: ", reply)
+            else:
+                self.assertIn(marker, reply)
             return reply
 
         def queue(key, text):
@@ -1359,7 +1393,58 @@ class NativeTerminal(unittest.TestCase):
             receipt = command(b"/queue " + key + b" " + text, run)
             return run + receipt.split(run)[-1].split()[0]
 
+        home = self.home  # launch() allocates a new fixture directory on each reopen
+
+        def reopen():
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+            self.launch(*args, "--session-resume", unconfigured=True, cwd=home, env={"HOME": str(home)})
+            self.expect(prompt)
+
         command(b"StartHere", b"OfflineAnswer")
+        return command, queue, reopen
+
+    def test_retry_refused_opening_after_restart_keeps_the_original_queue(self):
+        requests = []
+        args = ("--tui-mode", "compat", "--tools-mode", "off")
+        prompt = "› ".encode()
+
+        def refused(url):
+            # Bound, not listening: an actual refusal at the same destination.
+            self.launch(*args, unconfigured=True, config=(
+                'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                '[model_policy.organization.scheduled_retry]\nautonomous=true\n'
+                'initial_ms=1\nmax_attempts=2\nmax_elapsed_ms=60000\n'
+            ))
+            self.expect(prompt)
+            self.expect(prompt, b"RetryMe\r")
+            self.expect(prompt, b"/pending\r")
+            self.assertIn(b"attempt 2 scheduled", self.output)
+            self.expect(prompt, b"/queue later OnlyAfterReview\r")
+            self.assertIn(b"/pending run later ", self.output)
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+
+        self.serve_ollama(requests, before_listen=refused)
+        home = self.home
+        self.launch(*args, "--session-resume", unconfigured=True, cwd=home, env={"HOME": str(home)})
+        self.expect(prompt)
+        self.assertEqual(requests, [])
+        self.expect(prompt, b"/pending retry 1\r")  # no prior /history or prompt
+        self.assertIn(b"OfflineAnswer", self.output)
+        self.expect(prompt, b"/prompts human RetryMe\r")
+        self.assertIn("Human · RetryMe".encode(), self.output)
+        self.expect(prompt, b"/switch main\r")
+        self.expect(prompt, b"/pending show later\r")
+        self.assertIn(b"/pending run later ", self.output)
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
+
+    def test_queue_uses_exact_original_input_across_reopen(self):
+        requests = []
+        command, queue, reopen = self.start_saved_queue(requests)
         command(b"/fork side", b"sqlite")
         command(b"/prompts human Start", "Human · StartHere".encode())
         command(b"/switch main", b"sqlite")
@@ -1367,37 +1452,93 @@ class NativeTerminal(unittest.TestCase):
         second = queue(b"review", b"ReviewOnce")
         self.assertEqual(first, queue(b"check", b"RunTestsOnce"))
         command(b"/queue check DifferentText", b"key was reused with changed semantics")
-        self.expect(prompt, b"\x15")  # clear the deliberately preserved conflicting draft
+        self.expect("› ".encode(), b"\x15")  # clear the deliberately preserved conflicting draft
         command(b"/pending hold", b"Held")
         command(first, b"admission is held")
         command(b"/pending show check", first)
         command(b"/pending resume", b"Open")
+        command(second, b"not the next eligible")
         extra = queue(b"optional", b"NeverDispatch").split()[-1]
+        review = second.split()[-1]
+        command(b"/pending move " + review + b" 1 after " + extra + b" 1", b"Moved pending input")
         command(b"/pending discard " + extra + b" 1", b"Discarded pending input")
         command(b"/pending show optional", b"Deleted")
-        command(second, b"not the next eligible")
+        reopen()
+        command(b"/prompts human Start", "Human · StartHere".encode())
         self.assertEqual(len(requests), 1)
         command(first, b"OfflineAnswer")
         command(b"/pending show check", b"Completed")
         command(b"/prompts human RunTests", "Human · RunTestsOnce".encode())
         self.assertEqual(len(requests), 2)
-        os.write(self.master, b"/quit\r")
-        self.finished(0)
-
-        home = self.home
-        self.launch(*args, "--session-resume", unconfigured=True, cwd=home, env={"HOME": str(home)})
-        self.expect(prompt)
-        command(b"/pending show review", second)
-        command(second, b"OfflineAnswer")
+        reopen()
+        moved = b"/pending run-id " + review + b" 2"
+        command(b"/pending show review", moved)
+        command(moved, b"OfflineAnswer")
         deliveries = command(b"/pending", b"No outstanding queued inputs")
         self.assertIn(b"Recent deliveries", deliveries)
-        self.assertLess(deliveries.index(second.split()[-1]), deliveries.index(first.split()[-1]))
+        self.assertLess(deliveries.index(review), deliveries.index(first.split()[-1]))
         self.assertEqual(deliveries.count(b"Settled"), 2)
-        command(b"/prompts unknown Review", "Unknown · ReviewOnce".encode())
+        command(b"/prompts human Review", "Human · ReviewOnce".encode())
         os.write(self.master, b"/quit\r")
         self.finished(0)
         self.assertEqual([body["messages"][-1]["content"] for _, body in requests],
                          ["StartHere", "RunTestsOnce", "ReviewOnce"])
+
+    def test_pending_management_across_reopen_runs_only_the_edited_input(self):
+        requests = []
+        command, queue, reopen = self.start_saved_queue(requests)
+        prompt = "› ".encode()
+        draft = b"Review this by hand"
+        edited = b"Run  only the edited check."
+        drop = queue(b"optional", b"NeverDispatch").split()[-1]
+        pull = queue(b"review", draft).split()[-1]
+        run = queue(b"check", b"Original check").split()[-1]
+
+        def pending(*expected):
+            rows = re.findall(rb"(hi_\w+) rev (\d+)", command(b"/pending"))
+            self.assertEqual([item for item, _ in rows], list(expected))
+            return {item: item + b" " + rev for item, rev in rows}
+
+        command(b"/pending edit " + run + b" 1 " + edited)
+        command(b"/pending edit " + run + b" 1 Stale overwrite", b"aw: ")
+        self.expect(prompt, b"\x15")
+        current = pending(drop, pull, run)
+        self.assertEqual(current[run], run + b" 2")
+        command(b"/pending move " + current[run] + b" before " + current[drop])
+        current = pending(run, drop, pull)
+        command(b"/pending move " + current[pull] + b" after " + current[run])
+        reopen()
+        current = pending(run, pull, drop)
+        self.assertEqual(len(requests), 1)
+
+        # Pull the middle item into the composer, then clear it without submitting.
+        self.expect(prompt + draft, b"/pending pull " + current[pull] + b"\r")
+        self.expect(prompt, b"\x15")
+        current = pending(run, drop)
+        command(b"/pending run-id " + run + b" 1", b"aw: ")
+        self.expect(prompt, b"\x15")
+        # The original head is still pending at its current revision, but
+        # only the moved head can run while both compete.
+        command(b"/pending run-id " + current[drop], b"not the next eligible")
+        self.assertEqual(len(requests), 1)
+        command(b"/pending run-id " + current[run], b"OfflineAnswer")
+        command(b"/prompts unknown Run", "Unknown · ".encode() + edited)
+        pending(drop)
+        command(b"/pending drop " + current[drop])
+        self.assertIn(run, command(b"/pending", b"No outstanding queued inputs"))
+
+        # Enter on a pulled draft sends the text, not the admission command.
+        slash = b"/pending hold"
+        literal = queue(b"literal", slash).split()[-1]
+        self.expect(prompt + b"/" + slash, b"/pending pull " + literal + b" 1\r")
+        self.assertEqual(len(requests), 2)
+        command(b"", b"OfflineAnswer")
+        status = command(b"/pending", b"No outstanding queued inputs")
+        self.assertIn("Future admission · Open".encode(), status)
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests],
+                         ["StartHere", edited.decode(), slash.decode()])
 
     def test_compaction_override_stays_with_the_selected_model(self):
         prompt = "› ".encode()

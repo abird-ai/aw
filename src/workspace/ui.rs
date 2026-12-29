@@ -106,6 +106,7 @@ Dashboard: /dashboard shows the latest Agent report. In Activity press w for Now
 Files: f Touched / All files · c check edits (Linux, matching Agent folder) · / filter · t list/tree. Local prompts only. In an observed File: a Activity · Esc Back.
 Sessions: / search · t list/tree · o inspect branch · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
 F1 → & searches relatives. Ctrl+O inspects; Enter focuses or resumes. In a local read-only tab, & follows its family and Esc goes back.
+Saved Agent: /queue KEY TEXT saves without sending. /pending lists IDs and revisions for edit, move, pull, drop and run-id. Pull returns unsent text; // quotes a literal leading slash. F1 → Recover Draft if a newer draft exists.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,6 +731,11 @@ struct ConversationPending {
     key: ConversationRenderKey,
 }
 
+enum PendingInput {
+    Publication,
+    Pull(tokio::sync::oneshot::Receiver<String>),
+}
+
 enum UiBackgroundResult {
     InputReceipt(std::result::Result<(String, String), String>),
     #[cfg(target_os = "linux")]
@@ -898,10 +904,11 @@ pub struct Ui {
     last_tab_click: Option<(Id, Id, Instant)>,
     exit: Option<Exit>,
     recovery_seen: u64,
+    rejection_is_command: bool,
     recovery: String,
     can_submit: bool,
     pub(crate) ui_config: aw::config::UiConfig,
-    input_pending: bool,
+    input_pending: Option<PendingInput>,
     background: BackgroundExecutor,
     background_tx: tokio::sync::mpsc::Sender<UiBackgroundResult>,
     background_rx: tokio::sync::mpsc::Receiver<UiBackgroundResult>,
@@ -1056,10 +1063,11 @@ impl Ui {
             last_tab_click: None,
             exit: None,
             recovery_seen: 0,
+            rejection_is_command: false,
             recovery: String::new(),
             can_submit: false,
             ui_config,
-            input_pending: false,
+            input_pending: None,
             background,
             background_tx,
             background_rx,
@@ -2324,6 +2332,7 @@ impl Ui {
         }
         self.switching &= snapshot.state_pending;
         self.snapshot = snapshot;
+        self.receive_owner_draft();
         self.reconcile_activity_link();
     }
 
@@ -2335,10 +2344,26 @@ impl Ui {
         if changes_target && !self.can_change_branch(&command) {
             return false;
         }
+        let prompt = matches!(command, Command::Prompt(..));
+        let management = matches!(command, Command::Inputs(..) | Command::RunQueued(..));
+        if prompt || management {
+            // Observe the prior receipt before changing how a rejection is restored.
+            if let Err(error) = self.snapshot.check_owner_idle() {
+                self.notice = error.to_string();
+                return false;
+            }
+        }
         if let Err(e) = worker.send(command) {
             self.notice = e.to_string();
             false
         } else {
+            if prompt {
+                self.rejection_is_command = false;
+                self.draft.clear();
+                self.composer.reset_after_external_edit();
+            } else if management {
+                self.rejection_is_command = true;
+            }
             self.notice.clear();
             self.switching = changes_target;
             self.set_snapshot(worker.projection.snapshot());
@@ -2645,7 +2670,7 @@ pub async fn event_loop(
             if !ui.snapshot.busy
                 && !ui.snapshot.state_pending
                 && !ui.layout_pending
-                && !ui.input_pending
+                && ui.input_pending.is_none()
                 && !ui.terminal_pending
             {
                 return Ok((ui, exit));
@@ -2700,14 +2725,6 @@ pub async fn event_loop(
                 else if ui.input&&matches!(ui.layout.active(ui.layout.focused).map(|t|&t.target),Some(Target::Conversation)){if let Err(e)=ui.draft.insert(&text){ui.notice=e.to_string();}else{ui.composer.reset_after_external_edit();}}
             },Some(Ok(Event::Mouse(mouse)))=>ui.mouse(mouse,worker,browser),Some(Ok(Event::Resize(..)))=>{ui.can_submit=false;ui.resize_drag=None;ui.hit_regions.clear();ui.center.invalidate_hits();if let Some(c)=&mut ui.terminal_confirmation{c.visible=false;}},Some(Ok(_))=>{},Some(Err(e))=>return Err(e.into()),None=>return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"terminal event stream closed")))}dirty=true;},
             changed=watch.changed()=>{if changed.is_err(){return Err(Error::Storage("workspace owner disconnected"));}ui.set_snapshot(worker.projection.snapshot());ui.expire_agent_views();
-                if ui.snapshot.rejected_revision!=ui.recovery_seen{
-                    ui.recovery_seen=ui.snapshot.rejected_revision;
-                    if ui.exit == Some(Exit::ConfigureProvider) {
-                        ui.exit = None;
-                    }
-                    if ui.draft.is_empty(){let _=ui.draft.set(ui.snapshot.rejected_prompt.clone());ui.composer.reset_after_external_edit();ui.notice="Preflight failed; rejected input returned to your composer. No automatic retry.".into();}
-                    else{ui.recovery=ui.snapshot.rejected_prompt.clone();ui.notice="Preflight failed. Newer draft retained; recover-draft can restore the older input explicitly.".into();}
-                }
                 dirty=true;},
             Some(reply)=browser.replies.recv()=>{ui.response(reply);dirty=true;},
             Some(reply)=ui.git.next()=>{ui.git_response(reply);dirty=true;},

@@ -8510,19 +8510,28 @@ impl Host {
 
     fn pending_command(&self, args: &str, feedback: &mut tui::feedback::Feedback) -> Result<()> {
         use aw_store::AgentAdmission;
+        use queued_prompt::number;
         let saved = self.stored()?;
         let handle = &saved.handle;
         let snapshot = saved.agent_snapshot()?;
-        let usage = || Error::Config("/pending [show KEY|run KEY ID|steer TURN KEY|interrupt TURN KEY|hold|resume|discard ID REV|retry TURN|stop TURN]".into());
-        let number = |s: &str| s.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(usage);
-        match args.split_whitespace().collect::<Vec<_>>().as_slice() {
+        let usage = || Error::Config(tui::commands::PENDING_USAGE.into());
+        // Only the first three fields are syntax. Never tokenize, render or
+        // dispatch the replacement text as a new prompt or slash command.
+        if let Some(("edit", rest)) = args.trim_start().split_once(char::is_whitespace) {
+            let (id, rest) = rest.trim_start().split_once(char::is_whitespace).ok_or_else(usage)?;
+            let (revision, text) = rest.trim_start().split_once(char::is_whitespace)
+                .filter(|(_, text)| !text.trim().is_empty()).ok_or_else(usage)?;
+            let revision = number(revision)?;
+            handle.edit_pending_input(id, revision, self.pending_writer_epoch()?, text)?;
+            feedback.line(format_args!("Edited pending input {} rev {} · not sent.", terminal::safe_text(id), revision + 1));
+            queued_prompt::show_changed_revision(id, revision + 1, feedback);
+            return Ok(());
+        }
+        match args.split_whitespace().take(7).collect::<Vec<_>>().as_slice() {
             [] => {
                 feedback.line(format_args!("Future admission · {:?}", snapshot.admission));
                 let activity = handle.input_activity()?;
-                let describe = |run: aw_store::InputExecution| {
-                    let usage = if run.provider_dispatch_unknown { " · provider usage unknown" } else { "" };
-                    format!("Turn {} · {:?} · {:?}{usage}", run.turn, run.status, run.attachment)
-                };
+                let describe = queued_prompt::describe_execution;
                 if let Some(last) = activity.latest_run {
                     feedback.line(format_args!("Latest local run · {}", describe(last)));
                 }
@@ -8534,13 +8543,22 @@ impl Host {
                 if queue.is_empty() {
                     feedback.line(format_args!("No outstanding queued inputs."));
                 } else {
-                    feedback.line(format_args!("Enqueue order · delivery is not an answer"));
+                    feedback.line(format_args!("Mailbox order before priority and fairness · delivery is not an answer"));
+                    if queue.iter().any(|i| matches!(i.state, aw_store::QueueState::Claimed | aw_store::QueueState::Accepted)
+                        && !activity.accepted_executions.contains_key(&i.request_id)) {
+                        feedback.line(format_args!("Interrupted delivery before a Run? /pending recover ID REV → unsent draft only"));
+                    }
                     for item in queue {
                         feedback.line(format_args!("  {:?} · {} rev {} · {:?} · priority {}",
                             item.state, terminal::safe_text(&item.request_id), item.revision,
                             item.target, item.priority));
+                        if let Some(&run) = activity.accepted_executions.get(&item.request_id) {
+                            feedback.line(format_args!("    {} · delivery not finalized", describe(run)));
+                        }
                     }
-                    feedback.line(format_args!("Discard only Pending inputs: /pending discard ID REV"));
+                    feedback.line(format_args!("Pending only: /pending edit ID REV TEXT · /pending move ID REV before|after ANCHOR ANCHOR_REV"));
+                    feedback.line(format_args!("Remove to unsent draft: /pending pull ID REV · discard: /pending drop ID REV or /pending discard ID REV"));
+                    feedback.line(format_args!("Run one eligible follow-up: /pending run-id ID REV · original: /pending show KEY → /pending run KEY ID"));
                 }
                 if !activity.recent.is_empty() {
                     feedback.line(format_args!("Recent deliveries · newest first"));
@@ -8551,15 +8569,25 @@ impl Host {
                     }
                 }
                 let waits = handle.pending_retries(33)?;
+                let mut has_wait = false;
                 for wait in waits.iter().take(32) {
-                    let state = if wait.claimed { "claimed, not started" } else { "scheduled" };
+                    let state = if wait.is_expired() {
+                        "expired · no retry".to_owned()
+                    } else {
+                        has_wait = true;
+                        let status = if wait.claimed { "claimed, not started" } else { "scheduled" };
+                        let mut timing = format!("{status} · {}", Self::relative_deadline(wait.due_at));
+                        if let Some(end) = wait.deadline_at {
+                            timing.push_str(&format!(" · expires {}", Self::relative_deadline(end)));
+                        }
+                        timing
+                    };
                     feedback.line(format_args!(
-                        "Turn {} · attempt {} {state} · {} · unknown usage: {} · /pending stop {}",
-                        wait.turn, wait.next_attempt, Self::relative_deadline(wait.due_at),
-                        wait.unknown_attempts, wait.turn,
+                        "Turn {} · attempt {} {state} · unknown usage: {} · /pending stop {}",
+                        wait.turn, wait.next_attempt, wait.unknown_attempts, wait.turn,
                     ));
                 }
-                if !waits.is_empty() {
+                if has_wait {
                     feedback.line(format_args!("Latest due Turn only: /pending retry TURN · new attempt may be billed; queued inputs stay here."));
                 }
                 if waits.len() > 32 {
@@ -8577,14 +8605,17 @@ impl Host {
                 )?;
                 feedback.line(format_args!("Future admission · {:?} · no inputs dispatched or discarded", updated.admission));
             }
-            ["discard", id, revision] => {
+            ["move", id, revision, side @ ("before" | "after"), anchor, anchor_revision] => {
                 let revision = number(revision)?;
-                let workspace = saved.store.session(&saved.actor, handle.session_id())?.workspace_id;
-                let writer = saved.store.workspace_writer(&saved.actor, None, &workspace)?;
-                handle.discard_pending_input(id, revision, writer.writer_epoch)?;
-                if let Some(owner) = &self.agent_jobs_owner {
-                    owner.forget_followup_source(id);
-                }
+                let anchor_revision = number(anchor_revision)?;
+                handle.move_pending_input(id, revision, self.pending_writer_epoch()?, anchor, anchor_revision, *side == "before")?;
+                feedback.line(format_args!("Moved pending input {} rev {} {side} {} rev {anchor_revision} · not sent.",
+                    terminal::safe_text(id), revision + 1, terminal::safe_text(anchor)));
+                queued_prompt::show_changed_revision(id, revision + 1, feedback);
+            }
+            ["discard" | "drop", id, revision] => {
+                let revision = number(revision)?;
+                handle.discard_pending_input(id, revision, self.pending_writer_epoch()?)?;
                 feedback.line(format_args!("Discarded pending input {} rev {revision}.", terminal::safe_text(id)));
             }
             ["stop", turn] => {
@@ -8749,12 +8780,12 @@ impl Host {
     }
 
     fn command_with(&mut self, line: &str, feedback: &mut tui::feedback::Feedback) -> Result<bool> {
-        let (raw_verb, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+        let (raw_verb, rest) = line.trim_start().split_once(' ').unwrap_or((line.trim(), ""));
         let canonical =
             crate::tui::commands::canonical_slash_name(raw_verb.trim_start_matches('/'))
                 .map(|name| format!("/{name}"));
         let verb = canonical.as_deref().unwrap_or(raw_verb);
-        let rest = rest.trim();
+        let rest = if verb == "/pending" { rest.trim_start() } else { rest.trim() };
         match verb {
             "/prompt" | "/skill" => {
                 self.verify_project()?;
@@ -8793,8 +8824,8 @@ impl Host {
                 result?;
             }
             "/status" => self.describe(feedback)?,
-            "/pending" if matches!(rest.split_whitespace().next(), Some("run" | "retry")) => return Ok(false),
-            "/pending" => self.pending_command(rest, feedback)?,
+            "/pending" if matches!(rest.split_whitespace().next(), Some("run" | "run-id" | "retry" | "pull" | "recover")) => return Ok(false),
+            "/pending" => self.terminal_input(|host| host.pending_command(rest, feedback))?,
             "/steer" | "/interrupt" => return Err(Error::Denied(
                 "steer and interrupt require a live saved Turn; no follow-up queued",
             )),
@@ -9745,13 +9776,32 @@ fn report(turn: &aw::conversation::Turn) -> u8 {
     }
 }
 fn remember_interactive_input(history: &mut Vec<String>, line: &str) {
-    if history.last().is_some_and(|last| last == line) {
+    // Never keep a second, recallable copy of a managed Input.
+    if matches!(
+        line.split_whitespace().next(),
+        Some("/queue" | "/pending" | "/steer" | "/interrupt")
+    ) || history.last().is_some_and(|last| last == line)
+    {
         return;
     }
     if history.len() >= 128 {
         history.remove(0);
     }
     history.push(line.to_owned());
+}
+
+#[test]
+fn interactive_recall_omits_input_management_but_keeps_literal_prompts() {
+    let mut history = Vec::new();
+    for line in [
+        "//pending hold",
+        "/queue key original",
+        "/pending edit id 1 new",
+        "/pending drop id 2",
+    ] {
+        remember_interactive_input(&mut history, line);
+    }
+    assert_eq!(history, ["//pending hold"]);
 }
 
 #[cfg(feature = "oidc")]
@@ -9898,8 +9948,13 @@ fn interactive(
     // Input recall belongs to this exact authorized Session, including
     // after a Workspace handoff. Never persist a second plaintext history.
     let mut prompt_filter = tui::prompts::Prompts::All;
-    let recall = |host: &Host| tui::prompts::Prompts::All.recall(host.agent.as_ref());
-    let mut history = recall(&host);
+    let recall = |host: &Host, filter: &tui::prompts::Prompts| {
+        let mut prompts = filter.recall(host.agent.as_ref());
+        prompts.iter_mut().for_each(terminal::escape_prompt);
+        prompts
+    };
+    let mut history = Vec::new();
+    let mut history_target = None;
     let mut next = initial;
     let mut preserved_editor: Option<aw_editor::Editor> = None;
     let mut presenter = None;
@@ -9923,8 +9978,13 @@ fn interactive(
                     .model
                     .clone()
                     .unwrap_or_else(|| "model not set".into());
-                let (session, branch) = host
-                    .current_agent_label()?
+                // A saved target can be selected before its Agent is loaded.
+                let target = (host.current_agent_label()?, host.agent.is_some());
+                if history_target.as_ref() != Some(&target) {
+                    history = recall(&host, &tui::prompts::Prompts::All);
+                    history_target = Some(target.clone());
+                }
+                let (session, branch) = target.0
                     .unwrap_or_else(|| ("memory".to_owned(), "main".to_owned()));
                 let tools = host.tools.mode.to_string();
                 let state = if host
@@ -9962,7 +10022,7 @@ fn interactive(
                     session_tps: host.session_performance.average_output_tps(),
                 };
                 let filtered = (prompt_filter != tui::prompts::Prompts::All)
-                    .then(|| prompt_filter.recall(host.agent.as_ref()));
+                    .then(|| recall(&host, &prompt_filter));
                 let outcome = presenter
                     .as_mut()
                     .ok_or(Error::Storage("Agent presenter missing"))?
@@ -10017,6 +10077,17 @@ fn interactive(
         if line.trim().is_empty() {
             continue;
         }
+        let escaped = match terminal::escaped_prompt(&line) {
+            Ok(escaped) => escaped,
+            Err(message) => {
+                presenter = None;
+                feedback.line(format_args!("aw: {message}"));
+                if !palette_command {
+                    draft = line;
+                }
+                continue;
+            }
+        };
         if line.trim() == "/connections" {
             presenter = None;
             if host.ui.tui_mode == config::TuiMode::Compat {
@@ -10069,7 +10140,7 @@ fn interactive(
                     },
                 )?;
                 host = returned.host;
-                history = recall(&host);
+                history_target = None;
                 draft = returned.draft;
                 if returned.quit {
                     break;
@@ -10082,14 +10153,15 @@ fn interactive(
                 continue;
             }
         }
-        if line.trim_start().starts_with('/') && !line.trim_start().starts_with("//") {
+        if line.starts_with('/') && escaped.is_none() {
             // Pickers and diagnostics borrow the same alternate buffer.
             presenter = None;
             match host.command_with(&line, &mut feedback) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(e) => {
-                    feedback.line(format_args!("aw: {}", terminal::safe_text(&e.to_string())));
+                    let hint = if line.split_whitespace().next() == Some("/pending") { " · check /pending before retrying" } else { "" };
+                    feedback.line(format_args!("aw: {}{hint}", terminal::safe_text(&e.to_string())));
                     if !palette_command {
                         draft = line.clone();
                     }
@@ -10097,7 +10169,19 @@ fn interactive(
                 }
             }
         }
-        let (prompt, source) = match terminal::parse_input(&line) {
+        let input = match escaped.as_deref() {
+            Some(prompt) => Input::Prompt(prompt),
+            None => terminal::parse_input(&line),
+        };
+        if matches!(input, Input::History | Input::Prompts(_) | Input::Retry)
+            && host.agent.is_none() && host.has_persistence()
+        {
+            if let Err(e) = host.ensure(false, "Resumed session") {
+                feedback.line(format_args!("aw: {e}"));
+                continue;
+            }
+        }
+        let (prompt, source) = match input {
             Input::Help => {
                 feedback.help(&host.ui, &tui::commands::slash_help(false))?;
                 feedback.line(format_args!("{HELP_FOOTER}"));
@@ -10147,16 +10231,35 @@ fn interactive(
             }
             Input::Queue(args) => {
                 let source = if interactive { PromptSource::Interactive } else { PromptSource::Input };
-                if let Err(error) = host.queue_prompt(args, source.attribution(), &mut feedback) {
+                let attribution = source.attribution();
+                if let Err(error) = host.terminal_input(|host| host.queue_prompt(args, attribution, &mut feedback)) {
                     feedback.line(format_args!("aw: {} · check /pending before resubmitting", terminal::safe_text(&error.to_string())));
                     if !palette_command { draft = line; }
                 }
                 continue;
             }
-            Input::RunPending(args) => match host.prepare_pending_prompt(args) {
+            Input::PullPending(args) => {
+                if !interactive || !draft.is_empty() {
+                    feedback.line(format_args!("Pull needs an empty interactive composer · Queue unchanged."));
+                    continue;
+                }
+                match host.terminal_input(|host| host.pull_pending_prompt(args, &mut feedback)) {
+                    Ok(mut text) => {
+                        terminal::escape_prompt(&mut text);
+                        draft = text;
+                        preserved_editor = None;
+                    }
+                    Err(error) => {
+                        feedback.line(format_args!("aw: {} · check /pending before retrying", terminal::safe_text(&error.to_string())));
+                        if !palette_command { draft = line; }
+                    }
+                }
+                continue;
+            }
+            Input::RunPending(args) => match host.terminal_input(|host| host.prepare_pending_prompt(args)) {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
+                    feedback.line(format_args!("aw: {} · check /pending before retrying", terminal::safe_text(&error.to_string())));
                     if !palette_command { draft = line; }
                     continue;
                 }
@@ -10166,12 +10269,6 @@ fn interactive(
                 continue;
             }
             Input::History => {
-                if host.agent.is_none() && host.has_persistence() {
-                    if let Err(e) = host.ensure(false, "Resumed session") {
-                        feedback.line(format_args!("aw: {e}"));
-                        continue;
-                    }
-                }
                 if let Some(a) = &host.agent {
                     for t in a.turns() {
                         feedback.line(format_args!(
@@ -10249,12 +10346,6 @@ fn interactive(
                 continue;
             }
             Input::Retry => {
-                if host.agent.is_none() && host.has_persistence() {
-                    if let Err(e) = host.ensure(false, "Resumed session") {
-                        feedback.line(format_args!("aw: {e}"));
-                        continue;
-                    }
-                }
                 let original = host.last_prompt_source();
                 match host.prepare_durable_retry() {
                     Ok(Some(op)) => {

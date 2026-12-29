@@ -2134,9 +2134,12 @@ impl Ui {
     }
 
     pub(super) fn prompt_history(&self) -> Vec<String> {
-        self.snapshot
-            .inputs
-            .recall(&self.snapshot.turns, self.prompt_view(), 128)
+        let mut history =
+            self.snapshot
+                .inputs
+                .recall(&self.snapshot.turns, self.prompt_view(), 128);
+        history.iter_mut().for_each(crate::terminal::escape_prompt);
+        history
     }
 
     pub(super) fn configure_active_viewport(&mut self, tab: Id, target: &Target) -> &mut Viewport {

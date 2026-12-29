@@ -5,7 +5,10 @@ use crossterm::{
     queue,
     style::{Color, ResetColor, SetBackgroundColor, SetForegroundColor},
 };
-use std::io::{self, IsTerminal, Write};
+use std::{
+    borrow::Cow,
+    io::{self, IsTerminal, Write},
+};
 
 pub fn delta(text: &str) -> Result<()> {
     let mut out = io::stdout().lock();
@@ -162,6 +165,8 @@ pub enum Input<'a> {
     Queue(&'a str),
     #[cfg(feature = "durable")]
     RunPending(&'a str),
+    #[cfg(feature = "durable")]
+    PullPending(&'a str),
     Quit,
     Retry,
     Title(Option<&'a str>),
@@ -172,12 +177,44 @@ pub enum Input<'a> {
     Profile(Option<&'a str>),
     Unknown,
 }
+
+/// Quote prompt data before putting it back in an editable command line.
+/// Add one slash even when the message itself starts with `//`.
+pub fn escape_prompt(text: &mut String) {
+    let body = text.trim_start();
+    if body.starts_with('/') {
+        text.insert(text.len() - body.len(), '/');
+    }
+}
+
+/// Commands start in column one. Decode an explicit `//` only for submission,
+/// keeping any indentation and the original editable line intact.
+pub fn escaped_prompt(line: &str) -> std::result::Result<Option<Cow<'_, str>>, &'static str> {
+    let body = line.trim_start();
+    if line.starts_with("//") {
+        return Ok(Some(Cow::Borrowed(&line[1..])));
+    }
+    if body.starts_with("//") {
+        let mut prompt = line.to_owned();
+        prompt.remove(line.len() - body.len());
+        return Ok(Some(Cow::Owned(prompt)));
+    }
+    if body.starts_with('/') && !line.starts_with('/') {
+        return Err("Start commands with / in column one or use // for literal text");
+    }
+    Ok(None)
+}
+
 pub fn parse_input(line: &str) -> Input<'_> {
     if line.starts_with("//") {
         return Input::Prompt(&line[1..]);
     }
     if !line.starts_with('/') {
-        return Input::Prompt(line);
+        return if line.trim_start().starts_with('/') {
+            Input::Unknown
+        } else {
+            Input::Prompt(line)
+        };
     }
     let mut parts = line.splitn(2, char::is_whitespace);
     let command = parts.next().unwrap_or("");
@@ -191,7 +228,16 @@ pub fn parse_input(line: &str) -> Input<'_> {
         ("/queue", v) => Input::Queue(v.unwrap_or("")),
         #[cfg(feature = "durable")]
         ("/pending", Some(args))
-            if matches!(args.split_whitespace().next(), Some("run" | "retry")) =>
+            if matches!(args.split_whitespace().next(), Some("pull" | "recover")) =>
+        {
+            Input::PullPending(args)
+        }
+        #[cfg(feature = "durable")]
+        ("/pending", Some(args))
+            if matches!(
+                args.split_whitespace().next(),
+                Some("run" | "run-id" | "retry")
+            ) =>
         {
             Input::RunPending(args)
         }
@@ -227,6 +273,20 @@ mod tests {
         assert_eq!(parse_input("/whatever"), Input::Unknown);
         assert_eq!(parse_input("/new"), Input::New);
         assert_eq!(parse_input("/title bird"), Input::Title(Some("bird")));
+    }
+    #[test]
+    fn returned_prompts_quote_exactly_one_slash() {
+        for text in [
+            "/pending hold",
+            "//quit\n  literal text  ",
+            " \t/queue k text",
+        ] {
+            let mut draft = text.to_owned();
+            escape_prompt(&mut draft);
+            assert_eq!(escaped_prompt(&draft).unwrap().as_deref(), Some(text));
+        }
+        assert!(escaped_prompt("  /queue k text").is_err());
+        assert_eq!(parse_input("\t/steer k text"), Input::Unknown);
     }
     #[test]
     fn embedded_command_is_only_text() {

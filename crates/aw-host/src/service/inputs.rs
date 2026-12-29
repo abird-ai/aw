@@ -6,7 +6,7 @@
 //! controller, queue, runtime registry or retry ledger.
 
 use super::{ScopedCall, Service};
-use aw_agent_core::{AuthoritySegment, Error, PrincipalId, Result};
+use aw_agent_core::{input_history::Source, AuthoritySegment, Error, PrincipalId, Result};
 use aw_store::{
     AgentInputAdd, AgentInputEdit, AgentInputMutationReceipt, AgentInputPlanSnapshot,
     AgentInputPlanView, AgentInputSendControl, AgentInputSendStart, AgentInputText,
@@ -89,6 +89,7 @@ pub trait InputRuntime {
 pub struct Inputs<'a, R: ?Sized> {
     store: &'a SessionStore,
     runtime: &'a R,
+    source: Source,
 }
 
 impl Service {
@@ -98,6 +99,7 @@ impl Service {
         Inputs {
             store: &self.store,
             runtime: &(),
+            source: Source::default(),
         }
     }
 
@@ -110,6 +112,7 @@ impl Service {
         Inputs {
             store: &self.store,
             runtime,
+            source: Source::default(),
         }
     }
 }
@@ -294,6 +297,13 @@ impl<R: ?Sized> Inputs<'_, R> {
 }
 
 impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
+    /// Trusted host evidence for a new self-authored follow-up, not a grant.
+    /// Replaying a prior Send never changes its source.
+    pub fn with_followup_source(mut self, source: Source) -> Self {
+        self.source = source;
+        self
+    }
+
     /// Send once through original custody; replay never resolves or wakes a route.
     pub fn send_keyed<'c>(
         &self,
@@ -315,7 +325,9 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
             expected_rev,
         )? {
             HostAgentInputSendStart::Replay(receipt) => return Ok(receipt),
-            HostAgentInputSendStart::Prepared(prepared) => *prepared,
+            HostAgentInputSendStart::Prepared(prepared) => {
+                (*prepared).with_followup_source(self.source.clone())
+            }
         };
         self.publish_send(
             call,

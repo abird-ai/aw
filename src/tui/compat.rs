@@ -59,7 +59,9 @@ impl Presenter {
         loop {
             out.flush()?;
             match edit(&mut editor, event::read()?, &mut out)? {
-                Input::Enter if matches!(editor.text().trim(), "/settings" | "/connections") => {
+                Input::Enter
+                    if matches!(editor.text().trim_end(), "/settings" | "/connections") =>
+                {
                     write!(
                         out,
                         "\r\nCompat · /model, /profile, /theme or /tui fullscreen for interactive settings.\r\n› "
