@@ -1,6 +1,7 @@
 use super::*;
 use crate::store_scope::{StoreId, StorePos};
 use aw_agent_core::retry::{Backoff, Restart};
+use aw_agent_core::TurnJournal;
 use serde::{Deserialize, Serialize};
 
 // Semantic commit-log envelope version. This is intentionally independent of
@@ -260,6 +261,11 @@ impl PendingRetry {
     }
 }
 
+enum RetryStop<'a> {
+    Native(Option<&'a str>),
+    Web(&'a SessionHandle, &'a BranchInfo),
+}
+
 struct ScheduledAttempt {
     operation: String,
     attempts: u32,
@@ -490,7 +496,18 @@ impl SessionHandle {
             self.actor(),
             self.session_id(),
             turn,
-            Some(&self.branch()?.id),
+            RetryStop::Native(Some(&self.branch()?.id)),
+        )
+    }
+
+    /// Disarm one retry wait on the private browser's current idle Agent.
+    pub fn stop_web_retry(&self, turn: u64) -> Result<()> {
+        let branch = self.branch()?;
+        self.store().stop_retry(
+            self.actor(),
+            self.session_id(),
+            turn,
+            RetryStop::Web(self, &branch),
         )
     }
 }
@@ -2092,7 +2109,7 @@ impl SessionStore {
         session: &str,
         turn: u64,
     ) -> Result<()> {
-        self.stop_retry(actor, session, turn, None)
+        self.stop_retry(actor, session, turn, RetryStop::Native(None))
     }
 
     fn stop_retry(
@@ -2100,32 +2117,46 @@ impl SessionStore {
         actor: &PrincipalId,
         session: &str,
         turn: u64,
-        expected_branch: Option<&str>,
+        target: RetryStop<'_>,
     ) -> Result<()> {
         let mut connection = self.connection()?;
-        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let tx = db(connection
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         authorize(&tx, session, actor, true)?;
-        crate::workspace_writer::require_workspace_writer_for_session(&tx, session)?;
-        let (operation, branch): (String, String) = db(tx
-            .query_row(
-                "SELECT o.id,r.branch_id FROM runs r JOIN llm_operations o ON o.id=r.operation_id
-             JOIN retry_schedules s ON s.operation_id=o.id AND s.next_attempt_no=r.attempt_no+1
-             WHERE r.session_id=?1 AND r.turn_id=?2 AND o.session_id=?1 AND o.actor=?3
-              AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')",
-                params![session, turn, actor.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional())?
-        .ok_or(Error::Conflict(
-            "Turn has no pending autonomous retry for this actor",
-        ))?;
-        if expected_branch.is_some_and(|expected| expected != branch) {
-            return Err(Error::Conflict("Turn belongs to a different Agent"));
-        }
-        let key = crate::agent_owner::AgentKey::new(session, &branch);
-        crate::agent_owner::authorize_permission(&tx, actor, key, AgentPermission::View)?;
-        crate::turn_observation::metadata_for_view_in(&tx, actor, key, turn)?
-            .ok_or(Error::Denied("original Turn unavailable"))?;
+        let expected = match target {
+            RetryStop::Web(editor, branch) => {
+                crate::coordination::require_journal_owner(
+                    connection.process.as_ref(),
+                    editor.owner_incarnation(),
+                )?;
+                editor.require_web_editor_in(&tx, branch)?;
+                Some(branch.id.as_str())
+            }
+            RetryStop::Native(expected) => {
+                crate::workspace_writer::require_workspace_writer_for_session(&tx, session)?;
+                expected
+            }
+        };
+        // Session-wide Stop has no pinned branch. Resolve the original Run,
+        // then check Agent and Turn visibility before looking up any schedule.
+        let run_branch;
+        let branch = match expected {
+            Some(branch) => branch,
+            None => {
+                run_branch = db(tx
+                    .query_row(
+                        "SELECT branch_id FROM runs WHERE session_id=?1 AND turn_id=?2",
+                        params![session, turn],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional())?
+                .ok_or(Error::Conflict("original Turn unavailable"))?;
+                &run_branch
+            }
+        };
+        let key = crate::agent_owner::AgentKey::new(session, branch);
+        let ScheduledAttempt { operation, .. } = scheduled_attempt_in(&tx, actor, key, turn)?;
         if db(tx.execute(
             "UPDATE retry_schedules SET state='cancelled',generation=generation+1,
             claimed_by_client=NULL,claim_generation=NULL,updated_at=?2
@@ -2144,7 +2175,7 @@ impl SessionStore {
             WHERE operation_id=?1 AND kind='retry_scheduled' AND state='open'",
             params![operation, now()],
         ))?;
-        crate::agent_owner::changed(&tx, crate::agent_owner::AgentKey::new(session, &branch))?;
+        crate::agent_owner::changed(&tx, key)?;
         self.commit_and_wake(tx)
     }
 

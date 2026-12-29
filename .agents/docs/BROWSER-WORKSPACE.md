@@ -308,6 +308,8 @@ controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound ite
 - **Check limits and retries** shows any budget hold for the next ordinary
   Turn and up to 16 retry waits. Times are local. A due time is not permission
   to run. The check neither claims work nor reveals shared balances.
+  **Stop retry** disarms that Turn’s wait, not a running Turn or the Queue.
+  If the reply is lost, check again instead of resending the change.
 - Select a row by original Turn and revision to preview its text. Opening
   the list alone does not fetch the text.
 - **Move up** / **Move down** change the order. **Edit → Save** replaces

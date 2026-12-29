@@ -46,10 +46,11 @@ function queueStatus({ budget, retries }) {
     const state = deadline_at !== null && deadline_at <= now ? "Expired" : policy_blocked ? "Held by policy"
       : due_at > now ? "Waiting" : "Due";
     const deadline = deadline_at === null ? "No deadline reported" : `Deadline ${time(deadline_at)}`;
-    const usage = unknown_attempts ? ` · Prior attempts with unknown usage: ${unknown_attempts}` : "";
+    const dispatch = unknown_attempts ? ` · Prior attempts with unconfirmed dispatch: ${unknown_attempts}` : "";
     return {
+      turn,
       label: `Turn ${turn} · Attempt ${next_attempt} · ${state}${claimed ? " · Claimed, not started" : ""}`,
-      detail: `Due ${time(due_at)} · ${deadline}${usage}`,
+      detail: `Due ${time(due_at)} · ${deadline}${dispatch}`,
     };
   });
   const summary = waits.length ? `Retry waits shown: ${waits.length}. Due times don’t guarantee availability.`
@@ -198,7 +199,12 @@ function QueuePanel(props) {
     if (props.recall(preview().text) === true) close();
     else setNotice("Draft unchanged. Copy needs an empty private draft.");
   }
-  async function mutate(action, step) {
+  function stopRetry(wait) {
+    const ready = () => canCheck() && status()?.waits.includes(wait);
+    if (!ready() || !confirm(`Stop retry for Turn ${wait.turn}? This won’t cancel a running Turn.`) || !ready()) return;
+    return sendChange("stop_retry", { turn: wait.turn });
+  }
+  function mutate(action, step) {
     const item = preview()?.item;
     if (!current() || busy() || !item || position() < 0 || editing() !== (action === "edit")) return;
     const fields = { id: item.id, revision: item.revision };
@@ -214,17 +220,27 @@ function QueuePanel(props) {
     } else if (action === "drop") {
       if (!confirm(`Drop follow-up ${position() + 1} after Turn ${item.after}? This removes it from the queue. Your draft won’t change.`)) return;
     } else if (action !== "run" || !runnable()) return;
+    return sendChange(action, fields, item);
+  }
 
-    // Consume this view once. A lost reply is not permission to send again.
+  async function sendChange(action, fields, item) {
+    // Consume only the affected view. A lost reply is not permission to send again.
     const at = listed;
-    listed = null;
-    setChanging(true);
-    setDelivery(null);
-    setStatus(null);
+    const stopping = action === "stop_retry";
+    const retryNotice = summary => setStatus({ summary, waits: [] });
     const attempt = action === "run" ? { scope: props.scope, ...fields, after: item.after } : null;
-    if (attempt) props.setRun(attempt);
+    setChanging(true);
+    if (stopping) {
+      retryNotice(`Stopping retry for Turn ${fields.turn}…`);
+      focus(".queue-limits button");
+    } else {
+      listed = null;
+      setDelivery(null);
+      setStatus(null);
+      if (attempt) props.setRun(attempt);
+      setNotice(attempt ? "Starting follow-up…" : "Updating queue…");
+    }
     let uncertain = false;
-    setNotice(attempt ? "Starting follow-up…" : "Updating queue…");
     const fresh = () => live() && version() === at;
     try {
       // Strict JSON: api's default fallback for a truncated body is also {}.
@@ -233,6 +249,10 @@ function QueuePanel(props) {
     } catch (error) {
       uncertain = !error.status || error.status === 408 || error.status >= 500;
       if (!fresh()) return;
+      if (stopping && ![401, 403].includes(error.status)) {
+        const result = uncertain ? "not confirmed" : "refused";
+        return retryNotice(`Stop retry was ${result} for Turn ${fields.turn}. Check limits and retries again.`);
+      }
       failure(error, attempt && uncertain ? "Refresh to see what’s still queued."
         : "Change not confirmed. Check the queue and conversation before trying again.");
       if (uncertain && attempt) focus(".queue-inspect");
@@ -244,6 +264,7 @@ function QueuePanel(props) {
       if (live()) setChanging(false);
     }
     if (!fresh()) return;
+    if (stopping) return retryNotice(`Retry stopped for Turn ${fields.turn}.`);
     props.changed();
     if (action === "run") { close(); return; }
     setDraft(null);
@@ -294,8 +315,16 @@ function QueuePanel(props) {
         </div>
         <p role="status" aria-label="Limits and retries">{status()?.summary}</p>
         <Show when={status()?.waits.length}>
+          <p>Stopping a retry won’t cancel a running Turn.</p>
           <ol role="list" aria-label="Retry waits" tabindex="0">
-            <For each={status()?.waits}>{wait => <li>{wait.label}<p>{wait.detail}</p></li>}</For>
+            <For each={status()?.waits}>{wait => <li>
+              <div class="queue-actions">
+                <h2>{wait.label}</h2>
+                <button type="button" class="quiet" disabled={!canCheck()} aria-label={`Stop retry for Turn ${wait.turn}`}
+                  onClick={() => stopRetry(wait)}>Stop retry</button>
+              </div>
+              <p>{wait.detail}</p>
+            </li>}</For>
           </ol>
         </Show>
       </div>

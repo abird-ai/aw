@@ -21,6 +21,11 @@ pub(super) enum Command {
         #[serde(flatten)]
         target: Target,
     },
+    StopRetry {
+        #[serde(flatten)]
+        target: Target,
+        turn: u64,
+    },
     Inspect {
         #[serde(flatten)]
         target: Target,
@@ -157,6 +162,7 @@ impl Command {
         match self {
             Self::List { target }
             | Self::Status { target }
+            | Self::StopRetry { target, .. }
             | Self::Inspect { target, .. }
             | Self::Preview { target, .. }
             | Self::Move { target, .. }
@@ -207,6 +213,7 @@ impl Command {
                 target.current(app)?;
                 return status(block, retries);
             }
+            Self::StopRetry { turn, .. } => handle.stop_web_retry(*turn)?,
             Self::Inspect { id, revision, .. } => {
                 return Ok(Reply::Inspect {
                     queue: handle.inspect_web_followup(id, *revision)?,
@@ -282,6 +289,19 @@ fn queue_requires_a_named_action_and_only_its_fields() {
     assert!(valid(&body));
     body["action"] = "status".into();
     assert!(valid(&body));
+
+    let mut stop = body.clone();
+    stop["action"] = "stop_retry".into();
+    assert!(!valid(&stop));
+    stop["turn"] = "7".into();
+    assert!(!valid(&stop));
+    stop["turn"] = (-1).into();
+    assert!(!valid(&stop));
+    stop["turn"] = 7.into();
+    assert!(valid(&stop));
+    stop["run_id"] = 7.into();
+    assert!(!valid(&stop));
+
     body["action"] = "stop".into();
     assert!(!valid(&body));
     body["action"] = 0.into();

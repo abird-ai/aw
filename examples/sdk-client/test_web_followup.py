@@ -396,20 +396,69 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
           f"two ordered Inputs, one follow-up Process, {provider.calls} provider requests, matching MCP result.")
 
 
+def exercise_retry_wait(root, aw, provider):
+    env = owner_env(root)
+    config = Path(env["XDG_CONFIG_HOME"]) / "abird/aw/config.toml"
+    config.parent.mkdir(mode=0o700, parents=True)
+    config.write_text("[model_policy.organization.scheduled_retry]\nautonomous = true\n"
+                      "max_attempts = 2\ninitial_ms = 30000\nmax_elapsed_ms = 120000\n")
+    config.chmod(0o600)
+    with BrowserOwner(root, aw, provider, env) as client:
+        before = client.api("session")
+        target = {key: before["saved"][key] for key in ("session_id", "branch_id")}
+        start_ms = time.time_ns() // 1_000_000
+        client.api("prompts", {**target, "request_id": str(uuid4()), "expected_revision": before["revision"],
+                               "prompt": "Reply once."}, status=202)
+        until(lambda: not client.api("session")["busy"], "refused opening Turn to settle")
+        snap = client.api("session")
+        turn, = snap["turns"]
+        invocation, = turn["invocations"]
+        assert turn["outcome"] == "failed" and not turn["tool_records"]
+        assert invocation["outcome"] == "not_dispatched" and invocation["meta"] is None
+
+        path = "prompts/queue"
+        status = {**target, "expected_instance": snap["instance"], "expected_revision": snap["revision"],
+                  "action": "status"}
+        report = client.api(path, status)
+        retry, = report["retries"]
+        assert report["budget"] is None and retry["turn"] == turn["id"] and retry["next_attempt"] == 2, report
+        assert not retry["claimed"] and not retry["policy_blocked"] and retry["unknown_attempts"] == 0, report
+        assert start_ms < retry["due_at"] < retry["deadline_at"] <= time.time_ns() // 1_000_000 + 120_000, report
+
+        stop = {**status, "action": "stop_retry", "turn": retry["turn"]}
+        for wrong in ({"expected_instance": "old-owner"}, {"expected_revision": before["revision"]},
+                      {"session_id": str(uuid4())}, {"branch_id": str(uuid4())}, {"turn": turn["id"] + 1}):
+            assert client.api(path, {**stop, **wrong}, status=409).keys() == {"error"}
+        assert client.api(path, status) == report
+        assert client.api(path, stop) == {}
+        after = client.api("session")
+        assert not after["busy"] and after["turns"] == [turn]
+        status["expected_revision"] = after["revision"]
+        assert client.api(path, status) == {"budget": None, "retries": []}
+    print("PASS: one refused opening Turn, retry wait inspected and explicitly stopped.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aw", required=True, type=Path)
     parser.add_argument("--restart", action="store_true", help="Restart and explicitly run pending follow-ups.")
     parser.add_argument("--owner-loss", action="store_true", help="Kill the fixture web owner mid-request.")
+    parser.add_argument("--retry-wait", action="store_true", help="Inspect and stop a refused opening Turn's retry.")
     parser.add_argument("--native", action="store_true", help="Exercise the stock native composer command")
     parser.add_argument("--vscode", type=Path, help="Optional real desktop workflow")
     parser.add_argument("--vscode-arg", action="append", default=[])
     args = parser.parse_args()
+    if args.retry_wait and (args.restart or args.owner_loss or args.native or args.vscode or args.vscode_arg):
+        parser.error("--retry-wait is a separate browser-only scenario")
     if args.owner_loss and (args.restart or args.native or args.vscode):
         parser.error("--owner-loss is a separate browser-only scenario")
     if args.vscode and args.restart:
         parser.error("Use the native restart fixture separately from the desktop workflow")
-    with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), FollowupProvider) as provider:
+    with tempfile.TemporaryDirectory() as tmp, HTTPServer(
+            ("127.0.0.1", 0), FollowupProvider, bind_and_activate=not args.retry_wait) as provider:
+        if args.retry_wait:
+            provider.server_bind()  # Reserve the loopback port without listening: positive connection refusal.
+            return exercise_retry_wait(Path(tmp), args.aw.resolve(), provider)
         provider.calls, provider.transcript = 0, []
         provider.release = threading.Event()
         thread = threading.Thread(target=provider.serve_forever, daemon=True)
