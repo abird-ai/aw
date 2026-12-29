@@ -88,6 +88,19 @@ With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control ver
 
 `Method::result_schema()` describes the serialized success payload. For `jobs.read`, the attached client decodes a `StreamPage` and checks its target, stream and byte range against the request.
 
+## Open a local SQLite Store
+
+`SessionStore::open` takes `owner.lock` exclusively. It initializes a fresh
+Store from [schema.sql](../../crates/aw-store/schema.sql) or reopens a Store
+with AW's unchanged `application_id` and `user_version = 81`. All older
+schemas are refused, not migrated. Preserve the old State and supply a new
+private directory to start fresh.
+
+`SessionStore::open_trusted_local_direct` requires an existing v81 Store on
+a supported local filesystem. Direct peers share `owner.lock` with one
+another, never with the owner/service. They cannot create or restore a
+Store. See [State](STATE.md) for backup and recovery boundaries.
+
 ## Discover local Agents
 
 For an already-open trusted Store, `store.project_list(&caller, None, 64)?`
@@ -267,26 +280,66 @@ for input in history.select(agent.turns(), View::Tag("plugin:ralph")) {
   exclusively human inputs. `Mine(actor)` also requires an exact human actor.
 - Tags are optional, at most 16 ASCII `namespace:value` strings of 96 bytes
   each. They cannot set origin, approve a request or change permissions.
-- Source metadata stays outside the provider request, public message digest,
-  serialized history and compaction. A live SQLite fork can use
-  `agent.inherit_input_sources(&previous)` for shared Turns with unchanged
-  inputs, the same actor, owner incarnation and Session. A cold load lacks
-  that provenance: missing sources are Unknown.
+- The opening Input uses `turn.actor`. An incorporated steer or interrupt
+  has its own source and optional actor, never the opener's by default.
+  A SQLite retry uses the original opening attribution both live and on
+  reload. Labels stay outside provider requests, public digests, `HistoryState`,
+  compaction and JSONL.
+- On reopen, pass the matching SQLite `SessionHandle` to
+  `agent.load_history(view.history, Some(Arc::new(handle)))?`. This cannot
+  retarget an already-bound Agent. For a fork, use a fresh execution
+  identity or `PersistentSession::apply_with_retry` with host-selected scope.
+  The [private journal](STATE.md#private-input-attribution) restores sources
+  only for the authorized idle branch and exact ordered Inputs. Inherited
+  labels also require current View on the original Agent and source access. A stale,
+  busy or mismatched projection supplies no labels. Missing evidence,
+  including a cold load of serialized history alone, means `Origin::Unknown`.
+  `inherit_input_sources` cannot override even an empty journal projection.
 
 ## Inspect the current Agent's mailbox
 
 For a SQLite Session owner with Agent View, `handle.input_activity()?`
-returns outstanding entries in enqueue order, up to eight recent terminal
+returns outstanding entries in mailbox order before priority and fairness,
+up to eight recent terminal
 deliveries and the latest native Run on this branch. None of these reads
 open Queue ciphertext or acquire execution custody.
 
-- `delivery.execution` requires a matching journal admission and current
-  source disclosure. Missing evidence is **unconfirmed**, not failure or
+- `accepted_executions` maps accepted, unfinalized request IDs to their
+  witnessed Runs. Like `delivery.execution` on a terminal receipt, a match
+  requires original journal admission and current source disclosure. Missing evidence is **unconfirmed**, not failure or
   permission to retry. Check status, attachment and dispatch uncertainty
   separately. Never assign `latest_run` to an Input by position.
+- `handle.control_progress(&fact)?` checks the exact current steer or
+  interrupt and the authorized original Turn. `ControlProgress` separates
+  the Turn status from the exact boundary's model admissions, starts,
+  confirmed non-dispatches and responses. None proves a model answered
+  the control. No boundary on a terminal Turn leaves an
+  accepted control unconfirmed, never a new prompt.
 - `needs_reconciliation` reports an inspection requirement; reading the
   flag doesn't acknowledge anything. Check `handle.pending_retries(32)?`
   for due times and `handle.next_chat_budget_block()?` for a current limit.
+  Neither read reserves work.
+
+For a new keyed Send, use `service.inputs(&receiver).with_followup_source(source)`
+before `send_keyed`. Only a single self-authored `Followup { after: None }`
+from the same Agent qualifies. Replay cannot relabel it. Turn-bound browser
+follow-ups do not qualify, even as move anchors.
+
+- The Session owner can edit, move, pull or discard an eligible unclaimed
+  local follow-up with its Queue ID, exact revision, Manage and current
+  writer epoch. `pull_pending_input` returns unsent text only after durable
+  deletion. A move retains the label; an edit replaces the payload and
+  loses the label even for identical text. `discard_pending_input` can also
+  retire an unclaimed, unprotected local `Exact` blocker after its Turn
+  has passed. This grants no right to read, edit or resubmit its text.
+- `recover_unstarted_input` returns a draft only after inspecting the exact
+  [abandoned pre-Run delivery](CLI.md#recover-an-interrupted-queue-delivery).
+  Keep the returned string literal, not executable as an editor command.
+- `store.published_followup(&caller, origin, key)?` can show a newer Queue
+  revision but cannot claim it or attribute its result to the original key.
+  Use `handle.pending_followup_revision(id, revision)?` to select that exact
+  revision. Selection neither runs it nor skips earlier eligible work.
+  Claim rechecks the idle branch, next Turn, writer, Submit and bound model.
 
 ## Page the bound Agent's Turn history
 
@@ -607,43 +660,8 @@ old grants onto new names.
   `jobs_ack` with an offset requires contiguous delivery to this owner.
   Omitting the offset requests Finish: it can discard unread terminal
   output. Use it only when you no longer need the remaining bytes.
-- A migrated Agent or Turn wake applies only to its original Event
-  subscription. Repeating the same active subscription preserves it.
-  Unsubscribing, changing one-shot behavior or establishing a new baseline
-  retires that wake. The new generation starts at the current tail and
-  needs its own authority. Previously accepted Inputs keep their identities;
-  inspect those receipts rather than replaying the Job.
-- A pending copy cannot restore a rule removed before migration. Even an
-  older native cursor skips revisions owned by the pre-cutover source book.
-  This fences delivery, not inspection of retained Events.
-- Adding a viewer checks disclosure for accepted Inputs even before they
-  start a Turn. Managing the recipient alone does not authorize sharing
-  another Agent’s content. Queued Inputs are not part of a fork’s history.
-- A migrated wake and an existing exact Event subscription each need
-  their own authorization. For coalesced Result and Settled wakes, the
-  original translated rule names the canonical Event regardless of scan
-  order. The same recipient, Event, subject and generation get one Input
-  and one causal charge. Distinct generations keep separate receipts.
-- Each live or translated rule catches up only to the Event tail observed
-  for that wake. Later publications wait for another pass. The live
-  driver rechecks its registration and grant before each scan and Queue
-  projection. Native and translated readiness both check the attached
-  recipient's writer epoch in the same read snapshot as the accepted Inputs.
-  Offline translation catch-up accepts Inputs but does not return Queue
-  payloads. Fresh Queue custody requires the original, still-unbound
-  EventInput for that Agent and its exact sender and payload. Event wake
-  text is not editable; discard a Pending wake instead. An older mismatched
-  projection cannot start a Turn. Concurrent exact projections reuse the
-  original Queue fact. Each pass visits an
-  eligible Input at most once, even when self-delivery skips leave a partial
-  page. A later wake can still signal a Pending ID after a lost notification;
-  that signal is not an ACK.
-- For translated wakes, the original owner recovers up to one ActorQueue
-  window on attachment, source transitions and the live driver's existing
-  reconciliation pass. Recovery projects accepted Inputs only, through
-  the same Queue owner as native Events, keeping the translated payload.
-  A claim or later disposition is not another enqueue. Historical steer
-  and interrupt hints remain provenance, not automatic controls.
+- For a missed wake, [recover the original EventInput](#recover-native-event-delivery)
+  rather than replaying the Job or publishing another Event.
 - Use host `agent.inputs` operations for staged text, edits, deletion and
   explicit steer/interrupt. Use the plan's `inputs_rev` as `rev`, not the
   Agent revision. Only a blind append on the native or stdio plan API
@@ -672,26 +690,38 @@ old grants onto new names.
   exact interactive nodes, are separate. Use `jobs_cancel` for supported
   exact targets. Neither operation grants arbitrary OS signals.
 
-The Store upgrades Agent/Turn subscriptions on exclusive open. A pending
-notification is **not** proof that the recipient lacks the Input: a lost
-ACK can leave both records. If an older bridge overlaps an original
-`jc_` queue item, inspect its original queue/Input facts. Do not resubmit
-under the `edi_` ID. Closing a recipient disables live subscriptions
-without rewriting historical rules or deleting accepted Inputs.
+### Recover native Event delivery
 
-The Runtime sender on a queue-derived Input is an Actor address, not a login.
-Cutover checks the original delivery and freezes the stable user recorded
-by the matching security audit. Missing or ambiguous evidence, or an older
-sidecar naming another user, stops activation. Preserve the Store and
-inspect the original Queue, Input and audit records. Do not rename a user,
-grant View or replay the Input to work around the refusal.
+On [reopening a v81 Store](#open-a-local-sqlite-store), the owner can
+rebuild the Event index from the commit log. An authorized driver resumes
+scanning from the subscription's own position, not an `events_read` checkpoint.
 
-The same disclosure checks now govern reads, delivery, sharing and forks.
-A recorded source only counts when its exact Agent dependency is present
-in the manifest. A reader still needs current View there. For a wider
-audience, the original source must cover that audience or the caller must
-have Share. Without that exact dependency the fact stays private to its
-audited user, even in a union with other readable sources.
+- New Agent and Turn subscriptions start at the current Event tail.
+  Enabling an active rule with unchanged placement and `once` preserves
+  its generation, scan position and any wake grant. Changing `once` or
+  re-enabling a disabled or lagged rule starts a new generation at the
+  current tail under current authority.
+- The Store accepts one immutable EventInput and charges the causal budget
+  once per recipient, Event ID, subscription subject and generation. A
+  one-shot is fulfilled at acceptance, not when a Turn starts. Even after
+  rearming, `SessionStore::event_wake_rules` can return the fulfilled
+  generation. Recover only its original unbound Input under its own grant.
+- Each [live reconciliation](#event-mutations-after-a-writer-transfer)
+  scans only up to the tail observed on entry and visits each eligible
+  Input at most once. The driver rechecks its registration and grant before
+  each scan and Queue projection. The Store checks the recipient's original
+  writer epoch, source access and audience in the same snapshot as the Inputs.
+- Pass the `EventReadyInput` to `actor_owner::Service::admit_ready_event_input`.
+  Fresh Queue admission and claim require that Agent's unbound EventInput,
+  exact sender and original payload. Repeating the projection returns the
+  existing Queue fact. A later pass can signal a Pending ID again; the
+  signal is not an ACK. A Pending wake can be discarded, not edited.
+  [Closing the recipient](#close-an-agent-with-waiting-source-jobs) disables
+  delivery without deleting accepted Inputs.
+- Adding a viewer checks disclosure even before a Turn starts. Readers need
+  current View on each source Agent. Sharing beyond a source's audience
+  requires Share there, not just Manage on the recipient. A queued Input
+  joins a fork's history only through a committed prompt in its ancestry.
 
 ## Wait for a source
 
@@ -729,6 +759,16 @@ For an authorized reader, `EventFact.data` carries one observed change, such as 
 For a new Histate index, register the watch first, scan the directory, then replay from the registration checkpoint. Treat changes as candidates to reconcile against current files so that duplicate observations are safe. If the checkpoint expires, capture a new `after:"now"` checkpoint on the same subject before starting the replacement scan. The Store’s logical replay window covers the last seven days and at least the newest 65,536 Events across the Store. The underlying SQLite journal and file-change detail grow with recorded activity. The [durable changes example](../../examples/sdk-client/README.md#drain-a-directory-watch-into-sqlite) demonstrates the application transaction, process restart, and explicit recovery after retention expires.
 
 **Schedules and external runs.** Use the producer’s Event subject. A pipeline schedule defined with `aw schedule define --event-agent <canonical-agent>` returns an `event_subject`. The `aw schedule run-due` driver records a marker for each occurrence, including overlap skips. For a CI run, the integration publishes its own completion Event after verifying the run and attempt.
+
+### Drive a scheduled pipeline
+
+With `pipelines`, keep the exclusive SQLite owner open. Call
+`store.schedule_claim_run_due(&actor, at_micros)?` once. For `Some(due)`,
+drive `due.run_id()` with `pipeline_next_prepared` and return the one-use
+handoff with `store.schedule_finish_run_due(due, result.as_ref().err())?`,
+even on failure. Pass the actual error: only a [verified pre-intent limit](STATE.md#scheduled-pipeline-handoff)
+allows another explicit handoff for this run. Neither `schedule_admit_claim`
+nor `schedule_settle_occurrence` grants one.
 
 ### Close an Agent with waiting source Jobs
 
@@ -1786,6 +1826,61 @@ let options = TurnOptions::default().with_generation(admitted);
 - Keep this process-local. The selection and key verifier are not request
   JSON, history or durable configuration. A cache edit cannot change the
   selected evidence. For a new selection call `admit_request` again.
+
+## Bound chat spend in SQLite
+
+Use `aw_agent_core::budget::{ChatBudget, ChatLimit}`. Set each rule's
+`limit` to `ChatLimit::Attempts(u32)`, `ChatLimit::Tokens(u64)` or
+`ChatLimit::UsdMicros(u64)` (millionths of USD). Token and USD amounts
+must fit `i64`. Install once before sharing the Store; reinstall on reopen.
+[Scopes and renewal](STATE.md#chat-attempt-budgets)
+
+- `store.install_chat_budgets(&rules)?` is for attempts only. The stock CLI
+  has no trusted per-attempt bounds and must refuse `tokens` or `usd_micros`.
+- `store.ensure_chat_budgets(&rules)?` installs attempt rules if absent or
+  checks an exact match with the owner's rules. Empty input clears nothing.
+- Bounded installation requires `Some(bound)` for each limited spend unit.
+  The **executor** must enforce those maxima on every chat invocation,
+  including hidden provider work, retries and delegated calls. An output
+  cap, price estimate or [HTTP meter](#meter-http-attempts) is not proof.
+
+```rust,ignore
+use aw_store::ChatSpend;
+
+let maximum = ChatSpend { tokens: Some(token_bound), usd_micros: Some(cost_bound) };
+let owner = store.install_bounded_chat_budgets(&rules, maximum)?;
+// After this invocation is terminal, with authoritative token evidence only:
+owner.settle(session_id, turn_id, ordinal, ChatSpend {
+    tokens: Some(actual_tokens), usd_micros: None,
+})?;
+```
+
+Keep `aw_store::ChatBudgetOwner` private to the execution owner, not the
+Agent. It is bound to this open Store and restore generation. For attempt-only
+balances, use `install_bounded_chat_budgets` with `ChatSpend::default()`.
+
+- `owner.status(&handle)?` returns `ChatBudgetStatus` for the next ordinary
+  Turn: an optional block and matching `ChatBalance` rows (spent, held,
+  available, renewal). Held includes live Queue execution permits and
+  first-call reservations before `InvocationStarted`. `available: None` means missing accounting evidence.
+  Both status reads require View and Submit. For participants use
+  `handle.next_chat_budget_block()?`, never shared totals. Neither read
+  reserves capacity.
+- For `QueueAdmission::Deferred(wait)`, use `wait.renewal_delay()` and
+  `wait.blocked()?` before retrying the original claim. Budget waits track
+  `renews_at` (UTC Unix microseconds) and, when `awaiting_settlement`,
+  Store changes that may release holds. Recheck admission even after a wake.
+- Settle the original Session, Turn and one-based invocation ordinal. Supply
+  authoritative actuals for at least one reserved unit. `None` leaves the
+  other hold intact. Exact repeats are idempotent. Active, missing or
+  conflicting reservations are refused. Report overruns in full. The Store
+  refuses new starts under the disproven bound even after renewal; reopen
+  with a corrected bound. Settlement doesn't make an unknown result safe
+  to retry.
+
+With any token or USD rule, the SQLite journals refuse unbounded side/title,
+summary and routing classifier attempts, including child routing. This is
+[chat accounting](STATE.md#bounded-chat-spend), not a general billing limit.
 
 ## Meter HTTP attempts
 
@@ -3176,16 +3271,15 @@ the current Workspace writer.
   pass the attached recipient's original writer epoch to
   `SessionStore::reconcile_event_wake`. A native scheduler that only needs
   acceptance can use `SessionStore::deliver_event_wake_window` with the same
-  selected rule and epoch; it does not queue work or wake a worker. The
-  offline v54 catch-up path accepts only live translated rules. Source and
-  finite Job constructors retain their own wake authority paths.
+  selected rule and epoch; it does not queue work or wake a worker.
+  Source and finite Job constructors retain their own wake authority paths.
 - For Host calls, retry the same key under current disclosure. For a
   Process offer, inspect the original operation instead of invoking
   again. Receipt replay skips selection and notification. An old enable
   cannot rearm a fulfilled or disabled rule. Use a fresh key and current
   authority to rearm. Directory watches still require the original watch
-  writer and file grant. Recover accepted Inputs through the recipient,
-  not by republishing the Event.
+  writer and file grant. [Recover accepted Inputs](#recover-native-event-delivery)
+  through the recipient, not by republishing the Event.
 
 ### Publish a typed Event from a bound Agent
 
@@ -3797,6 +3891,10 @@ confirmation. Admission requires both the schedule and the original actor's
 `handle.bind_claimed_retry(&claim)?` through admission. Use
 `abandon_retry_claim(&actor, &claim)` on a proven pre-admission refusal.
 An operation ID or matching client name alone cannot authorize admission.
+`RetryPolicy.max_elapsed_ms` bounds new attempts from original admission,
+including time offline. `PendingRetry.deadline_at` is exclusive (Unix
+microseconds); `is_expired()` checks the current time. Expired waits can
+still be inspected and stopped. The window never cancels a running call.
 The [Agent terminal](CLI.md#inspect-and-queue-work-on-the-current-agent)
 uses this exact claim for `/pending retry TURN`, not `authorize_retry`.
 See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
@@ -3872,7 +3970,7 @@ Historical model-backed policy facts retain their original state for inspection.
 
 ## Phase 11 — same API shape, tighter boundaries
 
-Current code preserves the same headless Agent/provider/tool/journal architecture and wire/schema versions. The [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md) adds sticky sink errors, post-intent account/source revalidation, summary invocation consistency checks and post-hook publication revalidation. A callback rejection now remains a failure even if a custom Provider incorrectly ignores it. Chat invocation records can report `stream_rejected`; do not interpret that as completion or verified billing. Summary failures expose no partial candidate.
+Phase 11 preserved the then-current headless Agent/provider/tool/journal architecture and wire/schema versions. The [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md) adds sticky sink errors, post-intent account/source revalidation, summary invocation consistency checks and post-hook publication revalidation. A callback rejection now remains a failure even if a custom Provider incorrectly ignores it. Chat invocation records can report `stream_rejected`; do not interpret that as completion or verified billing. Summary failures expose no partial candidate.
 
 Standalone SummaryExecutor registrations now obey the same extension name/count/uniqueness rules as AgentBuilder. Invalid/duplicate names that previously slipped through the standalone path now fail at construction. Compiled hooks/providers/journals remain trusted code, not a sandbox; denying output cannot undo external effects.
 
@@ -3993,7 +4091,7 @@ Consult the release-readiness TODO for executed and unfinished gates. [Device co
 
 `aw-identity` adds validated `Roster`/`Participant` names and `internal:<realm>:<id>`. It depends only on Serde/thiserror; no Tokio, Agent, authentication transport, HTTP, filesystem, subprocess or database. `Roster::principal` maps a trusted directory entry; it does NOT authenticate a user. The independent `aw-identity-example` prints a labeled fixture and opens nothing.
 
-The optional application API `aw::web::team::serve(roster, Vec<ParticipantRuntime>, address, stop)` owns the actual invite/cookie gateway. Each supplied runtime must match its roster principal and owned persistent session and have no exposed tools. The stock CLI factory supplies no arbitrary extensions or surfaces. Native embedding code remains trusted and is not sandboxed by a roster type.
+The optional application API `aw::web::team::serve(roster, Vec<ParticipantRuntime>, address, stop)` owns the actual invite/cookie gateway. Each supplied runtime must match its roster principal and owned persistent session and have no exposed tools. Set `ParticipantRuntime.model_policy` to trusted host layers for scoped retry settings or `None` to retain the supplied policies. The stock CLI factory supplies no arbitrary extensions or surfaces. Native embedding code remains trusted and is not sandboxed by a roster type.
 
 The core now supports `AgentBuilder::delegated_account(descriptor, actor, owner_executor)` for an explicitly nonlocal personal default. It uses `register_delegated` validation, not an arbitrary execution-location label or fallback provider. `set_model` on that path selects only pregranted models and cannot widen or revive a revoked account. Configured local personal accounts can add models under their original grant; shared accounts cannot. Both use the same model/tool loop.
 

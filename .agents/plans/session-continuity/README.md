@@ -6,8 +6,9 @@ Owner: @pvl
 [Work and checks](TODO.md) · [Recovery contract](../../docs/LLM-RETRY-RECOVERY.md) · [Current SQLite behavior](../../docs/STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
 
 **Target behavior.** See [implemented scope and open work](TODO.md#uncommitted)
-for the current boundary. In particular, live labels are not persisted,
-chat starts are not monetary reservations, and reopening never dispatches.
+for the current boundary. [SQLite](../../docs/STATE.md) persists private
+Input evidence and can reserve bounded spend for trusted executors. The
+stock CLI caps chat starts. Reopening never dispatches.
 
 Restart the execution owner
 and account for every in-flight item it owned, including unattended work and

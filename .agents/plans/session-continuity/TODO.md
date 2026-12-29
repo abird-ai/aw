@@ -61,32 +61,56 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
 
 - Separate browser delivery and exact visible result.
 
+### `f33e2be8` — private journal sources
+
+- Bind opening and update attribution to admission and settlement. Verify
+  delegated tasks after claim. Separate model admission from start.
+
+### `225e0695` — scheduled retry preferences
+
+- Resolve scoped attempt, elapsed and delay limits independently of
+  in-Turn retry policy. Periodic waits require explicit configuration.
+
+### `c5f7e80c` — fresh SQLite v81
+
+- Initialize one private [schema](../../../crates/aw-store/schema.sql).
+  Refuse older or malformed State. Retain backup, ownership and quarantine.
+- Persist authorized Input origins and tags across reloads, retries and forks.
+  Keep Queue custody, control boundaries and Run disposition distinct.
+- Reserve recurring [bounded spend](../../docs/SDK.md#bound-chat-spend-in-sqlite)
+  before invocation. Exchange Queue and Run holds; settle once or retain
+  uncertainty. Refuse units the executor cannot bound.
+
+### `e948cad6` — execution-owner policy
+
+- Propagate scoped durable retries to web, Team, RPC, child and local
+  journals. Rebind on context changes. Keep a single SQLite owner through
+  explicit resumption of an occurrence parked before Agent intent.
+
+### `f2d387a3` — native Queue management
+
+- Edit, reorder, drop, pull or run one exact revision. Recover proven
+  unstarted deliveries as unsent drafts. Preserve newer edits; never
+  interpret returned text as a command. Show exact application, provider
+  and answer evidence. Load cold retry and prompt history on demand.
+
 ## Uncommitted
 
-- [ ] **A1 · Failure and policy.** Carry per-work restart preferences, failure
-  classes, periodic timing and elapsed ceilings through durable admission.
-  The SDK timer is not an automatic retry driver.
-- [ ] **A2 · Budgets.** Extend the existing defaults and shared caps to
-  supported money and token bounds. After compatibility review,
-  reserve before dispatch and settle once per attempt across direct and derived
-  calls. Preserve unresolved holds and reject unenforceable hard limits.
+- [ ] **A1 · Failure and policy.** Recheck tightened limits before retry.
+  Add restart choices and failure eligibility for each class of work.
+- [ ] **A2 · Budgets.** Recheck after authorized changes, including
+  parked work. Stock hard spend requires enforceable executor bounds;
+  estimates and output limits aren't sufficient.
 - [ ] **B · Recovery.** Retain the exact model-round checkpoint after a
   Tool, steer or earlier output. Recover the saved result first; never
   reconstruct a private continuation from transcript text.
-- [ ] **C1 · Queue and controls.** Close remaining owner-loss windows after
-  claim and before Run. Preserve unanswered text and disposition through
-  failed delivery. Align browser backlog, Stop and successor controls.
-  Never retarget stale work.
+- [ ] **C1 · Queue and controls.** Reconcile post-admission owner loss
+  and unanswered Inputs. Align browser backlog, Stop and successor
+  controls without retargeting stale work or losing a pulled draft.
 - [ ] **C2 · [Input origin and history filters](README.md#input-origin-and-history-filters).**
-  Persist trusted per-Input provenance with privacy and retention controls.
-  Extend the same authorized view to browser history and remote clients.
-- [ ] **D · Clients.** Expose effective policy/source and a single view of
-  pending work, due time, reason, attempts, blocked items and available
-  actions in CLI, SDK, native and web. Show budget source, spent, held,
-  available and next renewal. Start with existing receipt reads.
-- [ ] **Fresh SQLite baseline approved.** Replace the migration chain,
-  refuse older databases without modifying them and keep authority and
-  restore checks. Support pending edits, reordering, pull-back and drop.
+  Extend the authorized native history view to browser and remote clients.
+- [ ] **D · Clients.** Unify policy, budget, blocked work, due time and
+  permitted actions across CLI, SDK, native and browser views.
 - [ ] **E · Drive recovery.** After A–C, integrate startup and next-due wake
   into the [existing driver](../../../src/agent_lifecycle/driver.rs), not
   Store open. Revalidate claimant and authority at admission. Handle
@@ -99,7 +123,21 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
 
 ## Tests and verification
 
-- [x] Local development check: `cargo fmt --all -- --check`, strict
+- [x] `f2d387a3` local integration: formatting, strict all-feature Clippy
+  (core, providers, Store, host, CLI), reduced Store and Workspace checks,
+  Full build. `cargo test`: Store 528, selected CLI 532, Minimal 18,
+  host Inputs 3, isolated native-source RPC opt-in 1 (three ignored in
+  the combined selection). Separate core and provider tests: 350 passed,
+  one ignored. Unix-only budget fixture passed again after cfg correction.
+- [x] Full refused a real v80 fixture with unchanged database bytes and
+  no SQLite sidecars. `python3 tests/native_tui_pty.py -v`: 38 passed
+  after correcting readiness checks and schedule owner handoff. Includes
+  genuine connection refusal → reopen → explicit retry, preserved Queue,
+  literal slash draft, reordered delivery, and same-occurrence resumption.
+  Four offline browser/native follow-up and steer journeys passed.
+- [x] Earlier `c67ce0a4` [hosted CI](https://github.com/abird-ai/aw/actions/runs/52425542170)
+  passed. That run does **not** cover SQLite v81.
+- [x] Earlier local development check: `cargo fmt --all -- --check`, strict
   all-feature Clippy on core, providers, Store and CLI, reduced Store and
   Workspace checks, selected `cargo test` suites including Minimal
   (873 passed, two ignored), Full build and `python3 tests/native_tui_pty.py -v`
@@ -112,14 +150,11 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   refusal, changed key, Hold, Discard, exact order and cold Unknown.
 - [x] Browser model tests: delivery without a visible authorized matching
   Turn never implies success. Embedded Vite build matches the checked output.
-- [ ] Extend existing provider/Store fixtures with a controlled clock: backoff
-  into periodic wait, server reset, credit pause, policy inheritance, limits
-  and restart without resetting elapsed time, counters or original identity.
-- [ ] Race two Agents for one remaining allowance. Include a delegated call,
-  unknown hold and late settlement across midnight. Reopen after missed days;
-  verify one renewal, no duplicate charge or catch-up, no monthly-cap bypass
-  and ordered continuation only when allowed. Cover a local clock change and
-  a request with no enforceable upper bound.
+- [x] Store/provider coverage: periodic wait, elapsed limit from original
+  admission, server wait, competing roots, held unknown spend, late
+  settlement in the original windows, overrun and unsupported bounds.
+- [ ] Join missed renewals, credit pause and ordered continuation under a
+  monthly parent ceiling in the recovery journey.
 - [ ] Send identical human and loop prompts. Compare captured model requests
   with origin alone varied. After a long loop, mixed steer and restart,
   recover the human prompt in Previous/Next and previews, exclude mixed

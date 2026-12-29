@@ -4,8 +4,13 @@
 
 **Current boundary:** [SQLite operations and claims](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
 retain attempt history, due times and Stop. The [Agent terminal](CLI.md#inspect-and-queue-work-on-the-current-agent)
-can run one due opening-step retry explicitly. The SDK's exponential-to-periodic
-timer is not a resident scheduler. No general unattended startup driver or
+can run one due opening-step retry explicitly. [Scheduled retries](CLI.md#scheduled-opening-step-retries)
+can persist a periodic wait after the exponential phase. An optional
+elapsed limit includes time offline, measured from original admission.
+The native policy requires positive non-dispatch evidence; a lost response
+isn't enough.
+[Bounded chat spend](SDK.md#bound-chat-spend-in-sqlite) requires a trusted
+executor maximum. A timer or renewed allowance isn't a resident scheduler. No general unattended startup driver or
 automatic continuation after Tools is implied by this design.
 
 ## 1. Requirement
@@ -379,18 +384,12 @@ RunNeedsAttention
 
 `commit_log` is for state refresh/sync. Security/audit records separately capture sensitive policy/account use such as manual retry approval, autonomous retry policy, shared credential use and administrative retry/cancel actions according to deployment audit policy. Neither log stores provider secrets.
 
-## 15. Migration/compatibility
+## 15. Storage boundary
 
-The retry model should be introduced additively under the rolling storage architecture:
-
-1. expand tables/columns/event kinds while existing readers remain compatible;
-2. new writers record logical-operation/attempt identities;
-3. old receipts can be interpreted as one-operation/one-attempt legacy records where that mapping is unambiguous;
-4. do **not** invent a retry chain for historical unknown entries;
-5. activate automatic autonomous retry only after all active writers preserve the new semantics;
-6. old write-incompatible clients become read-only/refuse before activation.
-
-A model operation admitted under one DB epoch may settle under a later compatible epoch. Migration must not cause provider replay.
+The fresh SQLite schema requires each native Run's operation, attempt,
+starting head and revision. Older databases are refused, not upgraded.
+Never infer a retry chain from historical receipts or enable dispatch
+by opening, restoring or inspecting State.
 
 ## 16. Recovery algorithm
 

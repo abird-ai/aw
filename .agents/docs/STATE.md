@@ -1,18 +1,32 @@
-# Phase 13 / schema 4 amendment — Domains, Workspaces, Machines and Fleets
+# Durable State
 
-> **Current storage: SQLite v80.** The [Store](../../crates/aw-store/src/lib.rs)
-> owns the schema version. [v78](../../crates/aw-store/migrations/078_agent_extension_state.sql)
-> introduced the empty, local [Agent extension State log](SDK.md#keep-durable-state-for-one-agent-in-a-native-host).
-> [v79](../../crates/aw-store/migrations/079_event_handler_metadata_placement.sql)
-> and [v80](../../crates/aw-store/migrations/080_event_subscription_metadata_placement.sql)
-> extend metadata placement for Handlers and subscriptions respectively.
-> The numbered phase sections below are historical.
->
-> Back up before migrating. Only the exclusive `owner.lock` holder migrates
-> the database. Explicit trusted-local direct peers require the exact current
-> schema on a supported local filesystem, share `owner.lock`, and use heartbeat
-> and Store-generation fencing. They never migrate or restore. See
-> [database architecture](DATABASE-ARCHITECTURE.md).
+**SQLite schema v81 is a fresh baseline.** The [Store](../../crates/aw-store/src/lib.rs)
+initializes new databases from [schema.sql](../../crates/aw-store/schema.sql)
+alone. Existing Stores require AW's unchanged `application_id` and
+`user_version = 81`. AW refuses every older schema, including v80. There is
+no in-place migration. Keep older State intact and start in a separate,
+empty private directory. A backup is not an upgrade path.
+
+Creation publishes a verified, closed private image without replacing an
+existing file. An existing empty database or orphaned SQLite sidecars block
+creation. Reopening checks the catalog and required Store identities before
+registration. Missing keys and altered tables, indexes or triggers are errors,
+not permission to initialize a replacement.
+
+Owner/service holds `owner.lock` exclusively for creation, ordinary owner
+access and same-Store restore. Explicit trusted-local direct peers require
+an existing v81 Store on a supported local filesystem. They share the lock
+with one another, use heartbeat and Store-generation fencing, and cannot
+create or restore a Store. See [database architecture](DATABASE-ARCHITECTURE.md),
+[private Input attribution](#private-input-attribution) and
+[chat budgets](#chat-attempt-budgets).
+
+> **Historical context.** Schema versions, migrations and validation results
+> in the phase notes below refer to those revisions only. v78 introduced the
+> local [Agent extension State log](SDK.md#keep-durable-state-for-one-agent-in-a-native-host);
+> v79 and v80 extended metadata placement for Handlers and subscriptions.
+
+## Phase 13 / schema 4 amendment — Domains, Workspaces, Machines and Fleets
 
 Schema4 adds durable Domain/Workspace/Machine/Fleet/AwNet-peer metadata while retaining the Phase12 owner lock and local SQLite ownership model. Every Session now has one `workspace_id`; existing Sessions are backfilled into the reserved `local` Workspace of their legacy-realm Domain and local Machine target. New FleetWorkspaces are virtual control-plane objects and new Sessions created in one pin its Fleet membership revision. No remote transport executes from these records yet.
 
@@ -20,19 +34,19 @@ The migration does not rewrite historical principal strings, provider provenance
 
 ---
 
-# Durable state contract — Phase 10 / source 0.11.0
+## Durable state contract — Phase 10 / source 0.11.0
 
-**Implemented Rust/SQL source; Rust build not executed here.** Python tests execute the exact migration and representative SQLite transactions; browser tests use fake transport. [Build status](BUILD-STATUS.md) separates those checks from authored Rust and actual-binary fixtures.
+**Historical validation:** The Phase 10 authoring checks covered Python migration and transaction tests and fake browser transport, not a Rust build. See [Build status](BUILD-STATUS.md) for current validation boundaries.
 
-**Current extension:** schema2 adds immutable context imports/compactions, source/release dependencies, plans, artifacts and summary-operation receipts. [Context-flow implementation](CONTEXT-FLOW-IMPLEMENTATION.md) specifies those operations. The original local/single-owner journal rules below still apply where not refined by the explicit Phase10 section. Back up existing state before migration; no downgrade is supplied.
+Schema 2 introduced immutable context imports/compactions, source/release dependencies, plans, artifacts and summary-operation receipts. [Context-flow implementation](CONTEXT-FLOW-IMPLEMENTATION.md) specifies those operations.
 
 ## 1. Package and durable storage boundary
 
 `aw-agent-core` defines `TurnJournal`, `TurnStart`, `JournalEntry` and `HistoryState`. It contains no SQLite, filesystem, PTY, HTTP or subprocess implementation. `aw-store` implements the journal with private local SQLite. `src/sessions.rs` composes current trusted config with an authorized stored projection for both CLI and web.
 
-A single cooperative process holds an exclusive `owner.lock` in an owned real 0700 directory. State files are 0600, non-symlink/non-hardlink, checked before SQLite opens them. SQLite uses foreign keys, WAL, `synchronous=FULL`, `trusted_schema=OFF`, an application ID and `user_version=2`. Known schema1 is upgraded through the explicit checked context migration; unknown/incompatible databases are refused. Bootstrap quick_check is integrity screening, not a malicious-file sandbox.
+In owner mode a single cooperative process holds an exclusive `owner.lock` in an owned real 0700 directory. State files are 0600, non-symlink/non-hardlink, checked before SQLite opens them. SQLite uses foreign keys, WAL, `synchronous=FULL` and `trusted_schema=OFF`. Bootstrap quick_check is integrity screening, not a malicious-file sandbox.
 
-The current store is local filesystem/single-owner. It is not secure against hostile same-UID code, root/kernel compromise, arbitrary network filesystems, or a malicious trusted SDK extension. There is no database encryption. A backup must include a consistent WAL-aware snapshot; copying only an active `sessions.sqlite3` file is not the backup procedure.
+The Store requires a local filesystem. It is not secure against hostile same-UID code, root/kernel compromise, arbitrary network filesystems, or a malicious trusted SDK extension. There is no database encryption. A backup must include a consistent WAL-aware snapshot; copying only an active `sessions.sqlite3` file is not the backup procedure.
 
 ## 2. Data model
 
@@ -184,17 +198,17 @@ The existing `checkpoint` node and `HistoryState v1` remain manual, single-path 
 
 ## Phase 10 / schema 2 amendment — ordered context and source restrictions
 
-The earlier schema1-only description is historical. A new controlled migration [002_context_flow.sql](../../crates/aw-store/migrations/002_context_flow.sql) upgrades the existing store to user_version2, rebuilding the nodes constraint for context_import/context_compaction while preserving IDs/parents/sequence and immutable triggers. It adds plans, operations/artifacts/source links, application receipts, pending/consumed one-prompt associations, transitive node dependencies, read-release epochs and imported-private fences. Foreign keys are checked before commit and reenabled; errors do not reset the store. Make a consistent backup first; no downgrade is supplied.
+The historical schema 1→2 migration rebuilt the nodes constraint for context_import/context_compaction while preserving IDs/parents/sequence and immutable triggers. It added plans, operations/artifacts/source links, application receipts, pending/consumed one-prompt associations, transitive node dependencies, read-release epochs and imported-private fences. Foreign keys were checked before commit and reenabled; errors did not reset the store.
 
 Human checkpoints still replace older active context. Additive imports preserve ordering; compaction retains its first-kept projection suffix. Derivation dependencies remain even when raw source text is later omitted by a checkpoint. Current access and account disclosure must pass at each new provider boundary; revoked derived sessions can be denied conservatively instead of exposing their later answers.
 
 Summary operations reserve IDs without adding fake prompts or branch locks spanning model I/O. Exact Generate/Apply receipts differ. Recovery marks incomplete generation interrupted without repeating a provider. The schema does not promise atomicity with vendor billing. Existing tool/root hazards remain unchanged by import, fork or compact.
 
-JSONL v1 remains importable; v2 includes artifact/dependency and one-prompt structure. Cross-owner derived export is refused without an independent release. Allowed imports are new owned-private/unverified/review-gated histories; original account grants, memberships and native billing receipts are never restored. The fuller [implementation guide](CONTEXT-FLOW-IMPLEMENTATION.md) is authoritative for Phase10 details. Python tests execute the exact SQL migration but do not validate rusqlite or the Rust projection.
+JSONL v1 remains importable; v2 includes artifact/dependency and one-prompt structure. Cross-owner derived export is refused without an independent release. Allowed imports are new owned-private/unverified/review-gated histories; original account grants, memberships and native billing receipts are never restored. The fuller [implementation guide](CONTEXT-FLOW-IMPLEMENTATION.md) is authoritative for Phase10 details. Phase 10 Python tests exercised that migration, not rusqlite or the Rust projection.
 
 ## Database architecture v2 target — design amendment
 
-The current Phase 11 runtime still uses the Phase 10 schema-2 single-owner SQLite contract above. The adopted long-term database/sync/auth direction is now [DATABASE-ARCHITECTURE](DATABASE-ARCHITECTURE.md): semantic `commit_log` rather than raw-WAL events; stable opaque users with Unix/internal/OIDC bindings; separate operational and security-audit logs; shared provider credentials behind `SecretStore`; personal provider credentials remaining local; resumable migration coordination; and eventual trusted local direct clients only after CAS/leases/recovery are durable.
+The Phase 11 runtime used the Phase 10 schema-2 single-owner SQLite contract above. The [database architecture](DATABASE-ARCHITECTURE.md) proposed a long-term direction: semantic `commit_log` rather than raw-WAL events; stable opaque users with Unix/internal/OIDC bindings; separate operational and security-audit logs; shared provider credentials behind `SecretStore`; personal provider credentials remaining local; resumable migration coordination; and eventual trusted local direct clients only after CAS/leases/recovery are durable.
 
 **No schema, owner-lock or current recovery behavior changes merely because this design is adopted.** The status matrix is [DATABASE-ADAPTATION-MATRIX](DATABASE-ADAPTATION-MATRIX.md).
 
@@ -206,7 +220,7 @@ A process restart classifies an admitted-but-unsettled provider attempt as unkno
 
 A durable completed provider result wins over retry: recover/attach it if possible, or retain it as an unattached branch conflict. Branch movement never causes automatic regeneration. Unknown tool/external effects remain hazards and block automatic continuation even when the model step itself is retryable. Personal-account unavailability remains an explicit wait/failure; retry never silently falls back to a shared provider account.
 
-Autonomous retry state must itself be durable (`due_at`, attempt count, backoff/budget, policy snapshot and eventually a generation-fenced claim) so a second crash neither loses nor duplicates the scheduled attempt. Schedule-occurrence identity and model-attempt identity remain separate.
+Each native Run records a unique operation/attempt pair plus the starting head, revision and writer epoch. Retry schedules retain the due time and a generation-fenced claim. The original policy snapshot bounds the attempt count and, optionally, elapsed time from `llm_operations.created_at` including offline time. An expired wait can be inspected and stopped, never claimed or admitted. Schedule occurrences and model attempts remain separate.
 
 
 ## Phase 12 / schema 3 amendment — first-class durable operations and retries
@@ -243,8 +257,9 @@ release advances the generation even if the same client reclaims. Live
 failure evidence can delay an authorized retry until a provider's
 `Retry-After`, or suppress scheduling (including cancellation, payment,
 access, invalid requests and ambiguous 429s even with a deadline).
-Only a recognized rate-limit code and a valid deadline make a 429 eligible.
-It never establishes zero cost or permission to dispatch.
+Only a recognized rate-limit code and a valid deadline make a 429 eligible
+under an SDK policy permitting unknown dispatch. Stock scheduling requires
+positive non-dispatch evidence. A 429 never proves zero cost.
 
 Acknowledgement alone does not schedule a retry or remove the old
 `effects_unknown` hint. After scheduling, both hints can remain visible
@@ -271,13 +286,55 @@ due time. A claim is not Run admission or provider dispatch.
 
 `owner.lock` remains authoritative in this phase. The new records are prerequisites for later direct local multi-process mode; recovery still runs only after exclusive owner acquisition. Raw WAL is not used as an application event feed. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
+## Private Input attribution
+
+- `run_input_attribution` stores immutable, sparse host evidence by native
+  Run and message index. Index 0 records the opening origin and tags at
+  admission; the actor comes from the Turn. A retry inherits only the
+  original attempt's opening evidence, never conflicting caller labels.
+  At finalization, incorporated
+  steer/interrupt Inputs use their own `context_messages` User positions
+  and optional participant or verified self-Send authorship. Acceptance
+  alone records no update
+  in the trace. Recovery cannot infer missing labels.
+- On [history load](SDK.md#filter-private-inputs-in-a-live-agent), SQLite
+  checks Agent View, source access, idle branch head and revision, then all
+  ordered Turn IDs, actors, prompts and User message positions, IDs and text.
+  Only exact native prompt/final-node pairs supply labels, including inherited
+  history. Imports have no such Run. Labels grant no authority and stay out
+  of model context and JSONL.
+- `self_followups` links the Queue ID and original payload ref to the
+  sending user's applied host Send. Origin and target must be the same
+  Agent. The sole selected item must be a `Followup { after: None }`
+  created and last edited by that user. A sender token, `hi_` prefix or
+  `Auto` target is not proof. A move preserves the payload and source;
+  an edit replaces the payload and loses the source. Both advance the
+  revision beyond the [original Send](SDK.md#inspect-the-current-agents-mailbox).
+
+## Scheduled pipeline handoff
+
+- Only the writer that links a claimed occurrence to its pipeline run by
+  compare-and-swap can receive the initial [run-due](CLI.md#phase-67-governed-schedules)
+  handoff, at step zero. Dispatch requires the claimant's Store and restore
+  generation, active schedule at the claimed generation, caller's active
+  user task binding and pipeline, exact revision, request and input, and
+  an unexpired run. Reading an admission grants no handoff.
+- Only the returning [driver](SDK.md#drive-a-scheduled-pipeline) reporting
+  `Error::Limit` with the same binding revision can mark an `admitted`
+  occurrence `limit before first Agent intent`. The cursor must point to the first
+  Agent after zero or more completed checks/transforms, with no approval,
+  target, harness constraint or Agent intent. A later explicit `run-due`
+  rechecks authority and cursor and atomically consumes one such marker.
+  Pause/resume changes the schedule generation; it cannot revive that marker.
+
 ## Chat attempt budgets
 
-[Configuration example](CLI.md#limit-chat-starts-in-a-saved-session). The
-exclusive SQLite owner installs up to 64 optional `[[chat_budget]]` rules
-once per open via `SessionStore::install_chat_budgets`. Reinstall on reopen.
-The policy is not saved with the Session. Configured memory-only, JSONL,
-Minimal and trusted-direct execution cannot enforce it and are refused.
+The exclusive SQLite owner installs up to 64 `[[chat_budget]]` rules once
+per open. Reinstall on reopen: receipts persist, policy does not. The
+[stock CLI](CLI.md#limit-chat-starts-in-a-saved-session) supports **attempts
+only**. Without trusted executor bounds it must refuse token or USD rules,
+not estimate or ignore them. Minimal, `--state-memory-only`, JSONL and trusted-direct
+execution refuse configured budgets.
 
 - `scope`: `store`, `organization` (Domain ID), `workspace`, `project` (saved
   working directory), `user` (stable user of the invocation actor, including
@@ -286,26 +343,62 @@ Minimal and trusted-direct execution cannot enforce it and are refused.
   ID) or `turn`. No cross-Store pooling. Omit `id` for a separate allowance
   per member. Store and Turn do not take an ID. `workspace` can narrow
   user-in-Workspace, Session, Agent, task, step and Turn rules.
-- `attempts` counts durable chat invocation starts. Every ceiling applies.
-  `default = true` makes a rule replaceable within the same scope and period:
-  exact ID first, then a Workspace selector. Ties intersect. Store ceilings
-  cannot be defaults.
+- `sessions.project_key` is the lexical path of the saved working directory.
+  It and project selectors require absolute UTF-8 paths without `..`. Path
+  components normalize `.` and redundant separators without filesystem
+  lookup or changing the binding. A delegated worktree also charges its
+  delegating projects.
+- One integer limit per rule: `attempts`, `tokens` or `usd_micros`.
+  All matching ceilings apply. Only `default = true` rules can replace other
+  defaults of the same scope, period and unit: exact ID first, then a
+  Workspace selector. Ties intersect. Store ceilings cannot be defaults.
 - `period`: `"total"` (default), `"daily"`, `"monthly"` (UTC), or
   `{ interval = { seconds = 3600, anchor_seconds = 900 } }` (every hour at
   :15 UTC). Anchor defaults to zero and must be smaller than the interval.
-  Starts in later windows still count on clock rollback; missed renewals
-  do not accumulate. A zero or total block never clears on a timer.
-- Admission checks and the writer transaction recording `InvocationStarted`
-  use the same rules. New Tool work also stops at exhaustion. Results,
-  cleanup and inspection can still settle. Retry forks charge their original
-  Agent too; linked delegated work counts toward its ancestors. A known
-  pipeline target can block before external intent. Queue drivers can wait
-  before claim, without spending or taking the payload.
-- No general monetary, token or all-inference cap: this counts neither
-  standalone classifiers, compaction, titles nor other side requests. No
-  claimed budget reservation for an entire Turn or automatic continuation
-  after a partially completed Turn. `SessionHandle::next_chat_budget_block`
-  is a point-in-time check, not a promise of admission.
+  A recorded start in a later window blocks timed admission on clock
+  rollback. Missed renewals don't accumulate. No timer clears a total or
+  zero limit, or makes an invocation larger than the entire allowance fit.
+- A bound Queue driver holds the opening allowance with its execution-root
+  lease. The hold is local to the exclusive owner and ends with the lease.
+  Admission transfers it to the Run atomically. Pending text and unreserved
+  claims hold nothing.
+- Every Run provisionally holds one attempt and the executor maxima
+  for the first call, even across renewal. Only `InvocationStarted` can
+  replace that Run's hold with a start. It rechecks all limits without
+  double counting the hold. Settlement without a start releases it. Later
+  rounds have no advance reservation. Retries and failed starts count.
+- Retry forks also charge their original Agent; linked delegation counts
+  toward ancestors. A prepared pipeline target can block before Agent intent.
+  Exhaustion stops new Tool work, not settlement, cleanup or inspection.
+- Before claim, [Queue drivers](SDK.md#bound-chat-spend-in-sqlite) leave the
+  Input pending. A permanent block wins, then the latest mandatory renewal.
+  If only holds block admission, drivers watch for release even on total
+  limits. Run settlement, proven non-dispatch and owner settlement can wake
+  them, as can release or expiry of a Queue reservation. Every wake or
+  renewal requires a fresh claim check.
+
+### Bounded chat spend
+
+- With [trusted executor bounds](SDK.md#bound-chat-spend-in-sqlite), the
+  `InvocationStarted` transaction reserves the maximum on `invocation_receipts`
+  once per Run and ordinal, shared by all matching rules. Each unit counts
+  its settled amount or outstanding reservation in the original start
+  window. A matching start with neither blocks that unit; it is not free.
+- Only proven `not_dispatched` automatically settles spend at zero. The
+  attempt still counts. A response, cancellation or crash does not release
+  the hold. Owner settlement changes accounting, not dispatch uncertainty,
+  retry authority or branch attachment.
+- Settlement records an overrun in full. Across renewals and reopens,
+  matching rules refuse starts if the executor bound is below the largest
+  actual that exceeded its reservation anywhere in this Store for that unit.
+- Attempt-only rules do not count side questions, generated titles, model
+  summaries/compaction or routing classifiers. **Any** token or USD rule
+  makes the Store refuse those journaled calls before dispatch, including
+  delegated classification. Paid Tools and calls outside the Store journals
+  are not covered. Renewal does not resume a partial Turn.
+
+> **Historical checkpoints.** The schema numbers and upgrade paths below
+> describe earlier revisions, not databases accepted by v81.
 
 ## Phase 38 / schema 21 — shared prompt draft state
 

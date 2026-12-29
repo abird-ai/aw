@@ -34,14 +34,17 @@ repeated edit. Another Session must remain usable.
 [Dependencies and checks](../plans/session-continuity/TODO.md).
 
 Current local scope: [saved-Agent controls](CLI.md#inspect-and-queue-work-on-the-current-agent)
-in the terminal and Workspace, scoped pre-dispatch retries,
-[chat-start caps](STATE.md#chat-attempt-budgets) and live-only origin filters.
+in the terminal and Workspace include revision-checked edit, move, pull,
+drop and explicit pre-Run recovery. [SQLite v81](STATE.md) is fresh-only:
+no in-place upgrade. Private Input labels survive authorized reloads.
+[Chat budgets](STATE.md#chat-attempt-budgets) cover starts, plus tokens
+and USD with trusted executor bounds. Stock execution supports starts only.
 After a forced exit during an unknown call following a file edit, two
 queued messages survived two reopens. The affected Agent required inspection;
 another Session on an independent root continued. Store open never dispatches.
-Automatic resumption after a Tool, durable input dispositions and labels,
-and hard money/token reservations remain open.
-Review durable compatibility before changing SQLite v80 or persisted records.
+[Scheduled opening retries](CLI.md#scheduled-opening-step-retries) and
+budget-parked scheduled tasks require explicit execution. Unattended
+resumption, post-Tool checkpoints and browser backlog mutation remain open.
 
 Run these outcomes concurrently; the existing plans retain their checklists:
 

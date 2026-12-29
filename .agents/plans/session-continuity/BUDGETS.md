@@ -5,7 +5,12 @@ Owner: @pvl
 
 [Session continuity](README.md) · [Work and checks](TODO.md) · [Accounting contract](../../docs/LLM-RETRY-RECOVERY.md#12-accounting-and-budgets)
 
-**Proposal, not current configuration.** Give a Session $5 a day. At the
+**Target behavior.** The [current contract](../../docs/STATE.md#chat-attempt-budgets)
+supports UTC and anchored windows, with monetary limits only for
+[bounded executors](../../docs/SDK.md#bound-chat-spend-in-sqlite).
+Unattended resumption and local time zones remain proposals.
+
+Give a Session $5 a day. At the
 limit, stop advancing the Agent, keep its work and follow-ups, and show when
 it can continue. At renewal, resume eligible work without a new prompt or
 an open client. Without a budget, keep existing behavior and limits.

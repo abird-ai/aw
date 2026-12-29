@@ -1,6 +1,14 @@
 # aw database, synchronization, identity and credential-storage architecture
 
-**Status:** adopted design amendment on top of Phase 11 / source 0.12.0. This document is architecture, not a claim that the new database/sync/auth features compile or run. Phase 11's full Rust/Nix gate remains the first implementation acceptance step.
+**Current SQLite contract:** v81 is a fresh baseline. The exclusive owner
+initializes a new database from [schema.sql](../../crates/aw-store/schema.sql).
+Existing Stores require the unchanged AW `application_id` and `user_version = 81`.
+All older databases are refused. Neither owner nor direct mode performs an
+in-place migration. See [State](STATE.md) for backup and restore boundaries.
+
+**Historical design:** the Phase 11 / source 0.12.0 amendment, roadmap and
+phase checkpoints below describe their respective revisions. Migration
+proposals and earlier schema transitions are not supported upgrade paths.
 
 **Source input:** [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md). The uploaded v2 handoff extends the earlier storage handoff with semantic subscriptions/sync, durable identity/authentication/OIDC/OAuth2/SSO, security audit and provider-credential custody. This document adapts those requirements to the current aw implementation rather than replacing the existing Phase 10/11 store contracts.
 
@@ -307,9 +315,13 @@ SQLite writer serialization is never the filesystem/external-effect lock.
 
 ## 14. Direct local multi-process mode
 
-The current source still intentionally uses `owner.lock` and one in-process SQLite owner. **Do not delete that lock yet.**
+Owner/service holds `owner.lock` exclusively. Do not delete the lock.
+Explicit trusted-local direct peers share it only for an existing v81 Store
+on a supported local filesystem. They cannot coexist with the owner,
+initialize a database or restore a backup. Heartbeat and Store-generation
+fences still apply.
 
-Enable direct local database clients only after:
+The original design set these prerequisites for direct clients:
 
 - every branch mutation uses explicit head+revision CAS;
 - completed conflicting results survive unattached;
@@ -325,7 +337,8 @@ Remote clients remain behind the application protocol. Do not use network-mounte
 
 ## 15. Migration protocol
 
-The current schema 1→2 migration remains a valid historical migration, but future multi-client evolution requires a coordinated protocol:
+**Historical proposal, not a v81 feature.** After the schema 1→2 transition,
+the design proposed this protocol for future multi-client upgrades:
 
 - distinct database schema epoch, object schema versions, native/browser wire versions and migration recipe versions;
 - client read/write capability negotiation;
@@ -510,6 +523,9 @@ The operation pins the exact source head/revision/context digest it was generate
 Durable retry scheduling belongs in SQLite/ReceiptStore + CommitLog; no mandatory external queue is required. Direct multi-process mode later adds generation-fenced retry claims so only one process dispatches the next attempt. While `owner.lock` remains, use the same durable representation to make owner crashes/restarts deterministic.
 
 Focused refinement: [DATABASE-DESIGN-REFINEMENT-V2.2](DATABASE-DESIGN-REFINEMENT-V2.2.md).
+
+> **Historical checkpoints.** Each schema requirement and migration result
+> below applies only to the named revision, not to the current v81 Store.
 
 ## Phase 12 implementation checkpoint — schema 3 / source 0.13.0
 

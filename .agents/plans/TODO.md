@@ -2,7 +2,7 @@
 
 ## Active
 
-- [~] P1 session-continuity — @pvl — chat-start budgets, fenced retries, keyed follow-ups and live input filters; restart checkpoints and hard spend caps open — [TODO](session-continuity/TODO.md)
+- [~] P1 session-continuity — @pvl — fresh SQLite, bounded chat spend, editable native Queue and private provenance; unattended recovery open — [TODO](session-continuity/TODO.md)
 - [~] P1 provider-contracts-2026-12-20 — @pvl — live HTTP controls, snapshots, five strict answer codecs, Ollama images and OpenRouter prompt media; further operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
 - [!] P1 session-workspace-ux — @pvl — foreground waits, file and descendant inspection checked; owner review, wider journeys and authority contracts open — [TODO](session-workspace-ux/TODO.md)
 - [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1 local build ready; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)

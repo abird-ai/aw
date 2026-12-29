@@ -607,11 +607,15 @@ This phase deliberately admits project files only in the local single-user Agent
 
 Canonical options, full and JSONL-minimal unless noted:
 
-- `--provider-pre-dispatch-retries 0..2` overrides the [scoped preference](../../crates/aw-providers/README.md#retry-before-dispatch)
-  (built-in 0). Requires a trusted adapter's positive no-dispatch evidence.
+- `--provider-pre-dispatch-retries 0..2` sets **extra attempts per model
+  round** within the original deadline (built-in 0), subject to the
+  [scoped ceiling](../../crates/aw-providers/README.md#retry-before-dispatch).
+  This is separate from [scheduled opening-step retries](#scheduled-opening-step-retries).
+  Requires a trusted adapter's positive no-dispatch evidence.
   A direct connection refusal can qualify. An HTTP response, timeout,
   uncertain private Responses round or partial stream never qualifies.
-  `/status` shows the effective count, ceiling and first delay when enabled.
+  For a configured preference or ceiling, the full Agent terminal's `/status`
+  shows the effective count and ceiling, plus the first delay when enabled.
 - `/compaction` shows the current method, default, revision and installed
   choices. Use `/compaction recent`, `/compaction off` or `/compaction default`
   between Turns. `--context-compact-method METHOD` starts with a Session
@@ -650,12 +654,17 @@ In the Agent terminal or Workspace, `/prompts human` restricts recall to human
 messages, including human updates in mixed Turns. `/prompts turns` requires
 every contributor to be human and includes reply and Tool previews.
 Other filters: `mine`, `automation`, `agent`, `unknown`, a tag such as
-`plugin:ralph`, or `all` to reset. Add search text after the selector to
-narrow the displayed list. Previews show up to 64 matching inputs; Ctrl+P
-and Ctrl+N recall up to 128. Origin and tags are private **live** metadata.
-Saved history without that metadata is Unknown, not presumed human.
+`plugin:ralph`, or `all` to reset. Previews show up to 64 matching inputs;
+Ctrl+P and Ctrl+N recall up to 128. Search text after the selector narrows
+previews, not recall.
 
-On a saved SQLite Agent, queue a separate Turn **without running it**:
+SQLite restores [private origin and tags](STATE.md#private-input-attribution)
+on reopen or fork only for the exact authorized history of an idle branch.
+The opening prompt and each incorporated steer or interrupt have separate
+attribution. Missing evidence, including imports and reloaded JSONL, means
+`Unknown`, not human. Labels stay out of model requests and JSONL exports.
+
+On a saved local SQLite Agent, queue a separate Turn **without running it**:
 
 ```text
 /queue checks Run the tests
@@ -668,6 +677,10 @@ On a saved SQLite Agent, queue a separate Turn **without running it**:
   The same key and rendered text recover the original publication. If
   publication is uncertain, check its key and `/agent-inputs-list` before
   resubmitting. An Add without a Send is staged, not queued.
+- Keep rendered text and replacements within 64 KiB of UTF-8. Only tabs
+  and newlines are allowed as control characters. `Pending` and `Claimed`
+  items share 32 slots per branch per recipient site. A full Queue refuses
+  new work rather than evicting older messages.
 - While the model runs, ordinary Enter keeps an unsent draft. Explicit
   `/queue KEY TEXT` publishes a future Input. `/steer KEY TEXT` and
   `/interrupt KEY TEXT` target only the live Turn, never the next one.
@@ -675,34 +688,134 @@ On a saved SQLite Agent, queue a separate Turn **without running it**:
   completed work. Ctrl+C asks to cancel the running Turn.
 - Check `/pending steer TURN KEY` or `/pending interrupt TURN KEY` on
   the original Agent. **Accepted** means the owner received the update;
-  **Applied** means it reached a Turn boundary. Neither confirms that
-  a later model request included it. A stale control never becomes a
+  **Applied** means it reached a Turn boundary. Check the model admissions,
+  starts, responses and confirmed non-dispatches for that boundary, not
+  the whole Turn. A response doesn't prove the model answered the update.
+  A stale control never becomes a
   queued message. Wait for the receipt before entering another command.
-- Copy the displayed `/pending run KEY ID` to explicitly run **one** pristine
-  next Input with the current bound model. This can incur charges. Reopen
-  the original Session and Agent to do this after an owner restart. A
-  different Queue head, edit, routing strategy, hold or unresolved hazard
-  blocks execution. Delivery alone is not an answer; `/pending show KEY` reports
-  the original Turn's status and attachment when verified.
-- `/pending hold` and `/pending resume` change future admission. Neither
-  dispatches nor discards anything. `/pending discard ID REV` removes only
-  that pending revision. Enqueue order is not priority or execution order.
-- `/pending retry TURN` runs **one** already authorized, due retry of the
-  latest failed opening step on this Agent. It can incur a second charge.
-  This forks at the pinned original head; the old Queue stays on its Agent.
-  It won't replay a Tool loop or create permission for an unscheduled retry.
-- `/pending stop TURN` disarms an autonomous retry wait, not a running Turn.
-  It does not erase usage or queued work. `/pending` also shows scheduled
-  and claimed waits for the current actor and branch. Inspection never claims.
-- `/pending` separates the latest run from up to eight recent deliveries.
-  A delivery gets a Turn result only if the journal links that exact Input
-  and you can still read the Turn. Unknown provider usage, inspection
-  requirements and the current chat-start limit are shown separately.
 - In Workspace use the visible **Conversation** composer for live commands.
   Keep Input commands on one line. Idle receipts appear in Conversation,
-  outside model history. Use the standalone Agent terminal for
-  `/pending retry TURN` (it changes branches) or `/agent-inputs-list`.
-  Neither entering Workspace nor reopening a Session starts delivery.
+  outside model history. `/agent-inputs-list` is standalone only.
+
+### Manage a pending follow-up
+
+When idle, use `/pending` for **Queue IDs** and revisions, not the short
+publication key or staged Input ID. In `hi_… rev 2`, copy the full ID and
+use `2` for `REV`. Check again after a conflict or uncertain outcome.
+`/pending` separates the latest Run from up to eight recent deliveries.
+A delivery shows a Turn only if the journal links that exact Input and you
+can still read the Turn, including when delivery hasn't finalized. Check
+unknown usage and inspection separately. A failed, interrupted, incomplete
+or cancelled Turn has no confirmed answer.
+
+For revision controls, the Session owner must have authored and sent the
+follow-up individually to this same local Agent (`Auto`, priority 0),
+without a Turn target or separate execution owner. Turn-bound browser
+inputs don't qualify, even as move anchors. Editing, moving or removing
+an item requires Manage, an active Project and the original writer epoch.
+Use unclaimed `Pending` items:
+
+- `/pending edit ID REV TEXT` replaces the text of your pending follow-up
+  in place. The replacement is literal, not another command or template.
+  Even an identical edit makes the new payload's origin `Unknown`; a move
+  preserves attribution.
+- `/pending move ID REV before|after ANCHOR ANCHOR_REV` moves it relative
+  to another pending follow-up. Choose `before` or `after` and supply the
+  other Queue ID and revision. Both need the same site, target and priority.
+  Edit and move advance only the changed item's revision. Mailbox order is
+  shown before priority and fairness; neither command runs anything.
+- `/pending pull ID REV` marks the item `Deleted` and returns its text as
+  an **unsent draft**. `/pending drop ID REV` (alias `/pending discard ID REV`)
+  deletes it without returning the text. Drop can also remove a local,
+  unclaimed `Exact` item whose Turn has already passed. This exception
+  doesn't allow editing, pulling or running it, or removing protected
+  items or items with a separate execution owner.
+- `/pending show KEY` checks the original publication and any confirmed
+  Turn status and attachment. It can show a changed revision but never
+  attributes that revision's execution to the original key.
+- `/pending run KEY ID` runs **only the original**, still-pristine next
+  Input (revision 1). After an edit or move, use `/pending run-id ID REV`
+  to run **one** exact pending follow-up. Check delivery by ID in `/pending`.
+  Both run commands require Submit and can incur charges on the bound model.
+  Reopen the same Session and Agent after a restart. A different eligible
+  head, routing strategy, hold, budget block or unresolved hazard prevents
+  execution.
+
+`/pending hold` and `/pending resume` change future admission. Neither
+runs nor discards anything. A hold permits edits and moves; closing the
+Agent blocks both.
+
+### Recover an interrupted Queue delivery
+
+If the owner died **after claim but before a Run**, reopen the original
+private SQLite Session and Agent. Check `/pending` **before closing that
+process**. Use `/pending recover ID REV` with the current `Claimed` or
+`Accepted` revision, not the earlier `Pending` revision. The hint in
+`/pending` is not proof of eligibility.
+
+- Only the next exclusive owner that fenced the lost claimant can recover.
+  Recovery excludes live or cleanly stopped claimants, intervening owners,
+  direct opens, restored Stores and imported Sessions.
+- The same self-sent follow-up, Manage and writer checks apply. The original
+  context must still be idle and the reserved Turn still next across the
+  Session. Even a sibling Run can consume it. Competing deliveries, unsettled
+  Jobs or controls, and unresolved effects can block recovery.
+- `Claimed` requires no Actor Input yet or only its matching `Prepared` Input;
+  `Accepted` requires the matching `Accepted` Input. A `Dispatching` or
+  `Unknown` Input or an admitted Run requires separate inspection, even
+  without a visible answer.
+- Recovery marks the Queue and any matching Input `Inspected` together.
+  It doesn't retry, requeue or advance later messages.
+
+Both **pull** and **recover** need the matching SecretStore key, encrypted
+item and an otherwise empty interactive composer. They return the actual
+text **unsent** only after commit. If the handoff is lost or you exit, the
+Queue cannot supply a second copy. The composer quotes a leading slash
+automatically: `//pending hold` sends the literal text `/pending hold` on
+Enter, subject to ordinary prompt templates. The extra slash escapes
+commands only; omit it in the text argument to `/pending edit` or `/queue`.
+Commands must start in column one. Queue and control commands aren't
+saved in recall. To queue again, use a fresh key. See
+[Workspace draft handling](WORKSPACE.md#queue-and-recover-follow-ups).
+
+### Scheduled opening-step retries
+
+Set [scoped preferences](../../crates/aw-providers/README.md#scheduled-opening-step-retry-preferences)
+in trusted host configuration for new native SQLite operations.
+`[model_policy.organization.scheduled_retry]` is the shared baseline;
+use `[model_policy.organizations."<DOMAIN_ID>".scheduled_retry]` for one
+Domain. Resolve against the selected actor, Workspace and project. The
+last matching preference wins per field, subject to every matching
+`scheduled_retry_limits` ceiling. Limits and delays alone never opt in.
+Existing operations keep their original policy.
+
+- Default: ask (`autonomous = false`), `max_attempts = 16` (**1–16 total**,
+  including the original). These are operation attempts, not individual
+  provider calls. One attempt can start several billable requests.
+  With `autonomous = true`, waits double from
+  `initial_ms` (default 1000) to `maximum_ms` (60000), then repeat at that
+  cap unless `periodic_ms` selects a longer interval. `0` clears that
+  interval. Optional `max_elapsed_ms` bounds new retries from the original
+  operation's admission, including time offline. It never cancels in-flight
+  work or moves a server deadline earlier. Standalone `/status` shows the
+  current settings and their sources and ceilings, not a saved operation's
+  frozen policy. Enabled scheduling also shows the delays.
+- **Scheduling is not execution.** The native policy can schedule a failed
+  opening text step only with proof of non-dispatch throughout. A timeout,
+  HTTP response, partial answer, Tool step or incorporated update doesn't
+  qualify. Neither reopening, reaching the deadline nor viewing `/pending`
+  starts a retry or drains the Queue.
+- `/pending` shows up to 32 scheduled or claimed waits for this actor and
+  branch, with due time, expiry if set, next attempt and unknown usage
+  count. A claim isn't a Run. Expired waits are listed last and cannot
+  run. `/pending stop TURN` disarms a wait, including an expired one;
+  it doesn't cancel a running Turn, erase usage or remove queued work.
+- In the **standalone Agent terminal**, `/pending retry TURN` requests one
+  already authorized, due attempt. The Turn must be the latest on this Agent
+  and have failed at its opening step. AW rechecks the original destination,
+  grants, holds and budget. The retry can incur a charge and forks at the
+  pinned original head; the Queue stays on the old Agent. This is separate
+  from interactive `/retry`.
 
 ## Limit chat starts in a saved Session
 
@@ -718,11 +831,31 @@ attempts = 100
 period = "monthly"
 ```
 
-These are **counts of journaled chat starts**, not currency, tokens or a
-cap on other provider activity. A failed, interrupted or retried start counts.
-The example applies separately to each Session and each Workspace. All hard
-ceilings apply together. A zero limit blocks immediately. `/status` shows
-a current block and its renewal, if any. See [budget scope and limits](STATE.md#chat-attempt-budgets).
+The stock CLI supports **`attempts` only**, with an exclusive SQLite owner.
+Count each journaled chat start, not each Turn or Queue entry. Later model
+rounds, retries, failures, interruptions and even proven non-dispatch count.
+Queuing text doesn't spend a start. A bound delivery reserves a slot
+when it claims the Input. Run admission holds one slot until the first
+start or settlement without one. This isn't a cap on auxiliary
+calls or paid Tools.
+
+The example limits each Session per UTC day and each Workspace per UTC
+month. All matching hard ceilings apply together; zero blocks immediately.
+For `scope = "project"`, use the saved absolute working directory as `id`,
+not the Tool root. Accounting ignores redundant separators and `.` but
+rejects `..` and doesn't resolve symlinks.
+
+Mailbox inspection (`/pending`) requires Session ownership and Agent View.
+Budget status also requires Submit. Check there or in standalone `/status`
+for blocks and renewal. Only the execution owner sees starts used, held and available per
+matching cap or default. A waiting Queue driver can recheck admission on
+release or renewal. Neither resumes a partial Turn. See
+[budget scope and limits](STATE.md#chat-attempt-budgets).
+
+Each rule has one integer unit. Hard `tokens` or `usd_micros` (millionths
+of a US dollar) limits require a [bounded SDK executor](SDK.md#bound-chat-spend-in-sqlite)
+that can enforce and reserve a maximum per invocation. The CLI refuses
+those rules rather than treating estimates or output caps as guarantees.
 
 ## Local tool grants and scheduling
 
@@ -1207,7 +1340,15 @@ aw schedule occurrences SCHEDULE
 aw schedule run-due [normal provider/tool/target options]
 ```
 
-Schedules are bounded interval triggers over an already-authorized **active caller-owned user-scoped task pipeline binding**. `run-due` claims/admit/runs at most one occurrence per invocation and reuses the existing pipeline executor. Claims use durable store-process identities, survive owner restart, and reconcile an already-committed run by the reserved deterministic `sched:<schedule>:<occurrence>` request ID. Manual pipeline runs cannot use the `sched:` namespace. Pause prevents an unadmitted orphan claim from running; resume restarts cadence when its due time was missed. Long active downtime coalesces to at most one catch-up occurrence, so there is no silent burst backfill. No cron parser, arbitrary scheduled prompt, shell/webhook trigger, model-authored schedule, Session-scoped schedule or hidden scheduler/provider loop exists.
+Schedules are bounded interval triggers over an already-authorized **active caller-owned user-scoped task pipeline binding**. `run-due` drives at most one occurrence through the pipeline executor, holding SQLite's exclusive `owner.lock` from claim through settlement. Claims use durable store-process identities, survive owner restart, and reconcile an already-committed run by the reserved deterministic `sched:<schedule>:<occurrence>` request ID. Manual pipeline runs cannot use the `sched:` namespace. Pause prevents an unadmitted orphan claim from running; resume restarts cadence when its due time was missed. Long active downtime coalesces to at most one catch-up occurrence, so there is no silent burst backfill. No cron parser, arbitrary scheduled prompt, shell/webhook trigger, model-authored schedule, Session-scoped schedule or hidden scheduler/provider loop exists.
+
+If `aw schedule occurrences SCHEDULE` shows `admitted` with reason
+`limit before first Agent intent`, address the limit and invoke
+`aw schedule run-due` again. It checks [eligible runs](STATE.md#scheduled-pipeline-handoff)
+before new intervals, preserving the occurrence, run, completed checks and
+transforms, and cadence. A bare `admitted` row, owner loss, hold or
+cancellation doesn't authorize another dispatch. Neither reopening nor
+budget renewal runs it.
 
 ## Phase 60 explicit named skills
 
@@ -1426,8 +1567,9 @@ blocks new Inputs across the Session. Native SQLite checks it before
 routing, forking a retry or authorizing another attempt. Reopening,
 `/history` and acknowledging journal hazards do not settle that Input.
 
-Use [bound Actor RPC](SDK.md#inspect-a-bound-actor-receipt) on the
-original branch (`aw rpc --agent-stdio --agent-actor-owner`, tools off).
+For a claimed or accepted Queue item, first check [pre-Run recovery](#recover-an-interrupted-queue-delivery)
+without switching owners. For a direct Input, use [bound Actor RPC](SDK.md#inspect-a-bound-actor-receipt)
+on the original branch (`aw rpc --agent-stdio --agent-actor-owner`, tools off).
 Query the exact request ID with `actor_query` → `query_input`. For
 direct text, a trusted host can derive it with
 `Service::bound_text_request_id` from the original Session, branch,

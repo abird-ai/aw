@@ -490,21 +490,65 @@ the composer. Use `/prompts human TEXT` to search before limiting the
 preview page. Text narrows results, not recall. In Activity, **f** clears
 the filter.
 
-Attribution is live only. Workspace composer submissions are human;
-command-line startup text and reloaded inputs without private evidence
-are Unknown. Filtering never edits history, changes context or grants access.
+Workspace composer submissions are human. On reopen or fork, SQLite
+restores [private origin and tags](STATE.md#private-input-attribution) only
+when the authorized history matches the idle branch exactly, including
+inherited Turns. An incorporated steer or interrupt has its own source.
+Missing evidence means **Unknown**. This includes command-line startup
+text, imports and reloaded JSONL. Filtering never edits history, changes
+model context or grants access.
 
-In the **Conversation** composer of a saved local Agent:
+### Queue and recover follow-ups
 
-- Ordinary Enter during a Turn keeps the unsent draft. Explicit
-  [Queue, Steer and Interrupt](CLI.md#inspect-and-queue-work-on-the-current-agent)
-  use the same Actor as the standalone terminal. Only Queue publishes a
-  future message. Wait for the receipt; a failed command or newer edit stays
-  in the composer. An update cannot follow a switch to another Turn.
-- When idle, use `/pending` to check delivery and inspection status,
-  `/pending show KEY` for the exact receipt and `/pending run KEY ID` to
-  run **one** follow-up. Hold, resume, discard and stop-wait controls don't
-  run anything. Use the standalone terminal to fork for a due retry.
+Use the visible **Conversation** composer of the saved local SQLite Agent.
+Enter Input commands on one line. Receipts appear outside model history.
+
+- Ordinary Enter during a Turn keeps the unsent draft. `/queue KEY TEXT`
+  publishes a future Input without running it. `/steer KEY TEXT` and
+  `/interrupt KEY TEXT` target only the live Turn. Wait for the receipt;
+  a failed command or newer edit stays in the composer. See [keys, limits
+  and control receipts](CLI.md#inspect-and-queue-work-on-the-current-agent).
+- When idle, `/pending` lists Queue IDs and revisions in mailbox order,
+  plus delivery and inspection status. Use the full ID and current revision,
+  not the key. [Revision controls](CLI.md#manage-a-pending-follow-up) apply
+  to your own follow-ups sent individually to this Agent, not Turn-bound
+  browser inputs.
+- On `Pending` items, `/pending edit ID REV TEXT` replaces text literally;
+  `/pending move ID REV before|after ANCHOR ANCHOR_REV` moves an item
+  relative to another eligible one. Both advance only the changed item's
+  revision. After a conflict, recheck both revisions. Moving preserves
+  attribution; editing loses it, even for identical text.
+- `/pending pull ID REV` removes an unclaimed `Pending` item and returns
+  its text to the composer. `/pending drop ID REV` (or `/pending discard ID REV`)
+  deletes it without returning text.
+- After owner loss, `/pending recover ID REV` requires a `Claimed` or
+  `Accepted` follow-up that provably never reached dispatch or a Run.
+  Check the [pre-Run requirements](CLI.md#recover-an-interrupted-queue-delivery)
+  in the next exclusive owner that fenced the claimant, before closing it.
+  Recovery marks the Queue and any matching Input `Inspected` together.
+  It never retries, requeues or advances later work.
+- **Pull and recover** require an otherwise empty composer and recovery
+  buffer. Both return the actual text **unsent** after commit, not a saved
+  draft. If you type while waiting, your newer draft stays in place. Clear
+  it, then choose **F1 → Recover Rejected or Pulled Draft**. This restores
+  the local copy without reading the Queue again. The composer automatically
+  quotes a leading slash as `//` to prevent command execution. Ordinary
+  prompt templates still apply. Omit the extra slash in `/pending edit`
+  or `/queue` text. Commands start in column one. Requeue with a fresh key.
+- `/pending show KEY` checks the original publication. `/pending run KEY ID`
+  cannot run an edit or move. Use `/pending run-id ID REV` to run **one**
+  exact eligible revision on the bound model. Neither skips earlier eligible
+  work. Check delivery by ID in `/pending`; delivery alone isn't an answer.
+- `/pending hold` and `/pending resume` change future admission only.
+  `/pending stop TURN` disarms a retry wait, not a running Turn. Check
+  `/pending` for waits and [budget blocks](CLI.md#limit-chat-starts-in-a-saved-session).
+  The native CLI limits journaled chat starts, not tokens or dollars.
+  Neither a due time nor budget renewal starts work. In the standalone Agent
+  terminal, use `/status` for effective settings and `/pending retry TURN`
+  to [fork for one due retry](CLI.md#scheduled-opening-step-retries).
+  Each retry attempt can start multiple billable requests.
+
+### View and terminal controls
 
 Inline and Scrollback grow from the first row they own, scrolling shell output up rather than overwriting it. They reuse cleared rows when the menu reopens. Inserting permanent output resets that boundary.
 
