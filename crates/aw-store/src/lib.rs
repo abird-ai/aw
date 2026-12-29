@@ -2983,6 +2983,9 @@ impl SessionStore {
                 .lock()
                 .map_err(|_| Error::Storage("store lock poisoned; restart and inspect"))?;
             copy_sqlite_backup(&staged, &mut destination, "restore")?;
+            if let Some(policy) = self.inner.chat_budgets.get() {
+                policy.freeze();
+            }
             Ok(())
         })();
         if let Err(error) = copy_result {

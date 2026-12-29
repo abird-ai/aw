@@ -374,8 +374,10 @@ execution refuse configured budgets.
   Input pending. A permanent block wins, then the latest mandatory renewal.
   If only holds block admission, drivers watch for release even on total
   limits. Run settlement, proven non-dispatch and owner settlement can wake
-  them, as can release or expiry of a Queue reservation. Every wake or
-  renewal requires a fresh claim check.
+  them, as can release or expiry of a Queue reservation. The installing
+  owner may change rule amounts without resetting spent or held usage.
+  Adjustable waits, including total caps, also observe those changes.
+  Every wake or renewal requires a fresh claim check.
 
 ### Bounded chat spend
 

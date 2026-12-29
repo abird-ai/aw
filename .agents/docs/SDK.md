@@ -1866,10 +1866,18 @@ balances, use `install_bounded_chat_budgets` with `ChatSpend::default()`.
   Both status reads require View and Submit. For participants use
   `handle.next_chat_budget_block()?`, never shared totals. Neither read
   reserves capacity.
+- To change amounts while the Store is open, retain `let prior = owner.rules()?`,
+  edit a separate `prior.to_vec()`, then call `owner.update_limits(&prior, &edited)?`.
+  This returns the next snapshot. A stale or reconstructed snapshot fails,
+  even after a change back to equal values. Keep rule order, units, periods,
+  defaults and scope selectors fixed. Updating amounts doesn't clear holds,
+  reset usage, revoke an in-flight call or write your configuration file.
 - For `QueueAdmission::Deferred(wait)`, use `wait.renewal_delay()` and
   `wait.blocked()?` before retrying the original claim. Budget waits track
   `renews_at` (UTC Unix microseconds) and, when `awaiting_settlement`,
-  Store changes that may release holds. Recheck admission even after a wake.
+  Store changes that may release holds. While the installing owner retains
+  its capability, adjustable limits also wake parked work on a policy change,
+  including a lifetime cap without a reset. Always recheck admission.
 - Settle the original Session, Turn and one-based invocation ordinal. Supply
   authoritative actuals for at least one reserved unit. `None` leaves the
   other hold intact. Exact repeats are idempotent. Active, missing or

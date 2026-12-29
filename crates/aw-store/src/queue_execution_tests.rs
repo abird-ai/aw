@@ -458,7 +458,10 @@ fn hard_chat_budgets_refuse_missing_or_oversized_bounds() -> aw_agent_core::Resu
 #[tokio::test]
 async fn crash_releases_pre_intent_hold_but_overrun_survives_reset() -> aw_agent_core::Result<()> {
     let store = SessionStore::in_memory()?;
-    let rules = [store_budget(ChatLimit::Tokens(100), Period::Monthly)];
+    let mut rules = [
+        store_budget(ChatLimit::Attempts(2), Period::Total),
+        store_budget(ChatLimit::Tokens(100), Period::Monthly),
+    ];
     let owner = store.install_bounded_chat_budgets(&rules, spend(60, 600_000))?;
     let actor = PrincipalId::new("local")?;
     let (session, branch) = store.create(&actor, "recovery", binding(Path::new("/project")))?;
@@ -466,13 +469,13 @@ async fn crash_releases_pre_intent_hold_but_overrun_survives_reset() -> aw_agent
     let mut turn = crate::harness_binding::tests::turn_start(&actor);
     journal.begin(turn.clone()).await?;
     let pending = owner.status(&journal)?;
-    assert_eq!(pending.balances[0].held, 60);
+    assert_eq!(pending.balances[1].held, 60);
     assert!(pending.block.unwrap().awaiting_settlement);
     drop(journal);
     store.recover()?;
 
     let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
-    assert_eq!(owner.status(&journal)?.balances[0].available, Some(100));
+    assert_eq!(owner.status(&journal)?.balances[1].available, Some(100));
     turn.turn_id = 2;
     let intent = JournalEntry::InvocationStarted {
         ordinal: 1,
@@ -498,6 +501,10 @@ async fn crash_releases_pre_intent_hold_but_overrun_survives_reset() -> aw_agent
         store.chat_budget_block(&c, step, next_month)
     };
     assert!(after_reset()?.is_none());
+    // The permanent overrun must outrank an earlier adjustable lifetime cap.
+    rules[0].limit = ChatLimit::Attempts(1);
+    owner.update_limits(&owner.rules()?, &rules)?;
+    assert!(after_reset()?.unwrap().adjustable);
     owner.settle(&session.id, 2, 1, spend(61, 150_000))?;
     let block = after_reset()?.unwrap();
     assert!(matches!(
@@ -506,6 +513,79 @@ async fn crash_releases_pre_intent_hold_but_overrun_survives_reset() -> aw_agent
     ));
     assert_eq!(block.renews_at, None);
     assert!(!block.awaiting_settlement);
+    assert!(!block.adjustable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_bound_cannot_hide_missing_lifetime_spend() -> aw_agent_core::Result<()> {
+    use aw_agent_core::Error;
+
+    let state = StateDir::new();
+    let actor = PrincipalId::new("local")?;
+    let mut turn = crate::harness_binding::tests::turn_start(&actor);
+    let intent = JournalEntry::InvocationStarted {
+        ordinal: 1,
+        identity: turn.identity.clone(),
+        tool_declarations: None,
+    };
+    let original = [store_budget(ChatLimit::Tokens(60), Period::Total)];
+    let (session, branch) = {
+        let store = SessionStore::open(&state.0)?;
+        let _owner = store.install_bounded_chat_budgets(&original, spend(60, 0))?;
+        let (session, branch) = store.create(&actor, "history", binding(&state.0))?;
+        let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        journal.begin(turn.clone()).await?;
+        journal.append(1, intent.clone()).await?;
+        (session, branch)
+    };
+    {
+        // Reopen recovers the receipt as terminal but unsettled.
+        let store = SessionStore::open(&state.0)?;
+        let owner = store.install_bounded_chat_budgets(&original, spend(60, 0))?;
+        let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        let wait = || {
+            let block = journal.next_chat_budget_block()?.unwrap();
+            QueueRootWait::budget(&store, &*store.connection()?, block, crate::now())
+        };
+        let parked = wait()?;
+        assert!(parked.blocked()?);
+        drop(owner);
+        assert!(!parked.blocked()?);
+        assert!(matches!(wait(), Err(Error::Limit(_))));
+    }
+    {
+        // A later owner dispatched without a token reservation.
+        let store = SessionStore::open(&state.0)?;
+        let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        turn.turn_id = 2;
+        journal.begin(turn).await?;
+        journal.append(2, intent).await?;
+    }
+    let store = SessionStore::open(&state.0)?;
+    let mut rules = [
+        store_budget(ChatLimit::Attempts(3), Period::Total),
+        store_budget(ChatLimit::Tokens(100), Period::Total),
+    ];
+    let owner = store.install_bounded_chat_budgets(&rules, spend(0, 0))?;
+    owner.settle(&session.id, 1, 1, spend(40, 0))?;
+    let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
+    // The first debit reaches the lowered cap. Admission still needs the
+    // second receipt, even though the next request costs at most zero.
+    rules[1].limit = ChatLimit::Tokens(40);
+    let revision = owner.update_limits(&owner.rules()?, &rules)?;
+    let report = owner.status(&journal)?;
+    assert_eq!(report.balances[1].spent, 40);
+    assert_eq!(report.balances[1].available, None);
+    assert!(!journal.next_chat_budget_block()?.unwrap().adjustable);
+
+    rules[0].limit = ChatLimit::Attempts(2);
+    owner.update_limits(&revision, &rules)?;
+    let block = journal.next_chat_budget_block()?.unwrap();
+    assert!(matches!(
+        QueueRootWait::budget(&store, &*store.connection()?, block, crate::now()),
+        Err(Error::Limit("chat token budget exhausted or reserved"))
+    ));
     Ok(())
 }
 
@@ -551,6 +631,37 @@ async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_cor
         (0, 600_000)
     );
     winner.append(1, start(1)).await?;
+
+    // The other root is parked behind the live invocation's $0.60 hold.
+    let block = waiting.next_chat_budget_block()?.unwrap();
+    let wait = QueueRootWait::budget(&store, &*store.connection()?, block, crate::now())?;
+    let original = owner.rules()?;
+    let mut raised = original.to_vec();
+    raised[0].limit = ChatLimit::UsdMicros(1_200_000);
+    raised[1].period = Period::Daily;
+    assert!(matches!(
+        owner.update_limits(&original, &raised),
+        Err(Error::Denied(_))
+    ));
+    store.ensure_chat_budgets(&rules)?;
+    assert!(wait.blocked()?);
+    raised[1].period = Period::Total;
+    let updated = owner.update_limits(&original, &raised)?;
+    assert!(!wait.blocked()?);
+    assert!(waiting.next_chat_budget_block()?.is_none());
+    store.ensure_chat_budgets(&raised)?;
+    assert!(matches!(
+        store.ensure_chat_budgets(&rules),
+        Err(Error::Conflict(_))
+    ));
+
+    // Lowering fences the next admission, not the running request. A stale
+    // writer cannot raise it again even though the amounts match its snapshot.
+    let restored = owner.update_limits(&updated, &rules)?;
+    assert!(matches!(
+        owner.update_limits(&original, &raised),
+        Err(Error::Conflict(_))
+    ));
     let unknown = JournalEntry::InvocationFinished {
         record: aw_agent_core::InvocationRecord {
             ordinal: 1,
@@ -602,6 +713,21 @@ async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_cor
     assert!(!report.block.unwrap().awaiting_settlement);
     assert_eq!(report.balances[0].available, Some(700_000));
     assert_eq!(report.balances[1].available, Some(40));
+    // A fully spent lifetime ceiling cannot clear by settlement or time.
+    // Wait only for the installing owner, not unrelated Store traffic.
+    let block = waiting.next_chat_budget_block()?.unwrap();
+    let wait = QueueRootWait::budget(&store, &*store.connection()?, block, crate::now())?;
+    store.signal_event_wake();
+    assert!(wait.blocked()?);
+    let updated = owner.update_limits(&restored, &raised)?;
+    assert!(!wait.blocked()?);
+    assert!(matches!(
+        waiting.next_chat_budget_block()?.unwrap().reason,
+        Error::Limit("chat token budget exhausted or reserved")
+    ));
+    raised[1].limit = ChatLimit::Tokens(200);
+    owner.update_limits(&updated, &raised)?;
+    assert!(waiting.next_chat_budget_block()?.is_none());
     Ok(())
 }
 

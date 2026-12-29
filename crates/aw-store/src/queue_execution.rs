@@ -66,6 +66,7 @@ enum WaitFor {
     Budget {
         renews_at: Option<i64>,
         settlement_wake: Option<tokio::sync::watch::Receiver<u64>>,
+        limits: Option<tokio::sync::watch::Receiver<crate::chat_budget::Limits>>,
     },
 }
 
@@ -90,7 +91,15 @@ impl QueueRootWait {
         block: crate::ChatBudgetBlock,
         checked_at: i64,
     ) -> Result<Self> {
-        if block.renews_at.is_none() && !block.awaiting_settlement {
+        // Policy changes also wake reset-only waits, without rechecking
+        // admission on unrelated Store traffic.
+        let limits = store
+            .inner
+            .chat_budgets
+            .get()
+            .filter(|_| block.adjustable)
+            .map(|policy| policy.changes());
+        if block.renews_at.is_none() && !block.awaiting_settlement && limits.is_none() {
             return Err(block.reason);
         }
         // An abandoned permit can expire without a settlement wake.
@@ -108,6 +117,7 @@ impl QueueRootWait {
         // Subscribe under the claim writer, before any release can commit.
         Ok(Self(WaitFor::Budget {
             renews_at,
+            limits,
             settlement_wake: block
                 .awaiting_settlement
                 .then(|| store.event_wake_receiver()),
@@ -120,17 +130,25 @@ impl QueueRootWait {
         let WaitFor::Budget {
             renews_at,
             settlement_wake,
+            limits,
         } = &self.0
         else {
             return None;
         };
         let remaining = renews_at.map(|due| due.saturating_sub(now()));
-        let micros = match settlement_wake {
-            Some(wake) if wake.has_changed().unwrap_or(true) => return None,
-            // Both blocking drivers can check the in-memory generation once
-            // a second, even for total limits. No Store read while unchanged.
-            Some(_) => remaining.unwrap_or(i64::MAX).min(1_000_000),
-            None => remaining?,
+        if settlement_wake
+            .as_ref()
+            .is_some_and(|w| w.has_changed().unwrap_or(true))
+            || limits
+                .as_ref()
+                .is_some_and(|w| w.has_changed().unwrap_or(true))
+        {
+            return None;
+        }
+        let micros = if settlement_wake.is_some() || limits.is_some() {
+            remaining.unwrap_or(i64::MAX).min(1_000_000)
+        } else {
+            remaining?
         };
         (micros > 0).then(|| std::time::Duration::from_micros(micros as u64))
     }
