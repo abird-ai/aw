@@ -112,6 +112,11 @@ pub(crate) fn read_in(
         if record.owner != *actor {
             return Err(Error::Denied("prompt history requires the Session owner"));
         }
+        history_owner::source::require_private_audience(
+            c,
+            &branch.session_id,
+            &crate::session_owner_user(c, &branch.session_id)?,
+        )?;
         record.into_info(c, &branch.session_id)?
     };
     let mut nodes = Vec::with_capacity(supplied.map_or(0, |h| h.turns.len()));
@@ -347,8 +352,19 @@ pub(crate) mod tests {
             assert_eq!(input.source.tags(), original.tags());
         };
         check_retry(&resumed);
-        resumed.load_history(resumed.history_state(), Some(handle))?;
+        resumed.load_history(resumed.history_state(), Some(handle.clone()))?;
         check_retry(&resumed);
+        handle.read_owned_input_history()?;
+        store.grant(
+            &actor,
+            &session.id,
+            &PrincipalId::new("guest")?,
+            Some(false),
+        )?;
+        assert!(matches!(
+            handle.read_owned_input_history(),
+            Err(Error::Denied(_))
+        ));
         Ok(())
     }
 }

@@ -385,6 +385,7 @@ impl<'a> InputOwnerBinding<'a> {
 
 pub struct PreparedAgentInputSend {
     source: aw_agent_core::input_history::Source,
+    web_receipt: Option<u64>,
     store: SessionStore,
     caller: PrincipalId,
     host: Option<HostInputOperation>,
@@ -409,6 +410,23 @@ impl PreparedAgentInputSend {
     pub fn with_followup_source(mut self, source: aw_agent_core::input_history::Source) -> Self {
         self.source = source;
         self
+    }
+
+    /// Trusted host registration for a fresh private browser Followup, not a grant.
+    pub fn with_web_followup_receipt(mut self, receipt: u64) -> Self {
+        self.web_receipt = Some(receipt);
+        self
+    }
+
+    fn self_authored_input(&self) -> Option<&StoredItem> {
+        let [item] = self.selected.as_slice() else {
+            return None;
+        };
+        (self.host.is_some()
+            && self.bound_origin.as_deref() == Some(self.canonical_ref.as_str())
+            && item.creator == self.actor_user
+            && item.last_editor == self.actor_user)
+            .then_some(item)
     }
 
     fn require_scope(
@@ -488,6 +506,31 @@ impl PreparedAgentInputSend {
         crate::actor_admission::require_owner_epoch_in(connection, owner, &session, epoch)?;
         self.writers.require_live_in(connection, epoch)?;
         let turns = PlanTurns::read(connection, &session, &branch)?;
+        // Ordinary Followups may target a past Turn. Browser delivery requires its live Run.
+        if let Some(seq) = self.web_receipt {
+            let Some(AgentInputIntent::Followup { after: Some(after) }) =
+                self.self_authored_input().map(|item| &item.intent)
+            else {
+                return Err(Error::Denied(
+                    "browser delivery requires a single Turn-bound self Followup",
+                ));
+            };
+            if actor != &self.caller || actor != owner || turns.active != Some(*after) {
+                return Err(Error::Conflict("original browser Turn or owner changed"));
+            }
+            let linked: bool = db(connection.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM web_requests w JOIN runs r ON r.id=w.native_run_id
+                    WHERE w.seq=?1 AND w.actor=?2 AND w.session_id=?3 AND w.branch_id=?4
+                      AND w.state='accepted' AND r.session_id=w.session_id AND r.branch_id=w.branch_id
+                      AND r.turn_id=?5 AND r.status='running' AND r.produced_from_writer_epoch=?6)",
+                params![seq, actor.as_str(), session, branch, after, epoch],
+                |row| row.get(0),
+            ))?;
+            if !linked {
+                return Err(Error::Conflict("original browser receipt no longer active"));
+            }
+        }
         let mut current = load_items(connection, &session, &branch)?.into_iter();
         for item in &self.selected {
             if !current.any(|candidate| &candidate == item) {
@@ -1502,6 +1545,7 @@ impl SessionStore {
         Ok(InputSendPreparation::Prepared(Box::new(
             PreparedAgentInputSend {
                 source: Default::default(),
+                web_receipt: None,
                 store: self.clone(),
                 caller: actor.clone(),
                 host,
@@ -1735,17 +1779,20 @@ impl SessionStore {
                     &item.id,
                     "followup",
                 );
-                if prepared.host.is_some()
-                    && prepared.bound_origin.as_deref() == Some(prepared.canonical_ref.as_str())
-                    && item.creator == prepared.actor_user
-                    && item.last_editor == prepared.actor_user
-                    && prepared.selected.len() == 1
-                {
+                if prepared.self_authored_input().is_some() {
                     db(tx.execute(
-                        "INSERT INTO self_followups(queue_id,actor_user_id,send_id,payload_ref,origin,tags_json)
-                         VALUES(?1,?2,?3,?4,?5,?6)",
-                        params![queue_id, prepared.actor_user, prepared.request_id, item.payload_ref,
-                                prepared.source.origin().as_str(),crate::json(&prepared.source.tags())?],
+                        "INSERT INTO self_followups(
+                            queue_id,actor_user_id,send_id,payload_ref,origin,tags_json,web_receipt
+                         ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                        params![
+                            queue_id,
+                            prepared.actor_user,
+                            prepared.request_id,
+                            item.payload_ref,
+                            prepared.source.origin().as_str(),
+                            crate::json(&prepared.source.tags())?,
+                            prepared.web_receipt,
+                        ],
                     ))?;
                 }
                 actor_queue::publish_prepared_queue_in(

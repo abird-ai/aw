@@ -278,42 +278,71 @@ impl SessionHandle {
         }
         let branch = self.branch()?;
         let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        self.store()
+            .read_agent_snapshot(|tx| self.pending_retries_in(tx, key, limit, head_only))
+    }
+
+    pub(crate) fn pending_retries_in(
+        &self,
+        tx: &Connection,
+        key: crate::agent_owner::AgentKey<'_>,
+        limit: usize,
+        head_only: bool,
+    ) -> Result<Vec<PendingRetry>> {
+        let actor = self.actor();
         let limits = self.retry_ceilings();
-        self.store().read_agent_snapshot(|tx| {
-            crate::agent_owner::authorize_permission(tx, self.actor(), key, AgentPermission::View)?;
-            let mut q = db(tx.prepare(&format!(
-                "SELECT r.turn_id,s.next_attempt_no,s.state='claimed',s.due_at,
-                 (SELECT count(*) FROM llm_attempts a WHERE a.operation_id=o.id AND a.dispatch_state='unknown'),
-                 CASE WHEN ?6 IS NULL THEN {RETRY_DEADLINE}
-                      ELSE min(coalesce({RETRY_DEADLINE},9223372036854775807),
-                               CAST(o.created_at + 1000 * ?6 AS INTEGER)) END AS deadline_at,
-                 (?7 OR s.next_attempt_no > ?8) AS restricted
-                 FROM retry_schedules s JOIN llm_operations o ON o.id=s.operation_id
-                 JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
-                 WHERE r.session_id=?1 AND r.branch_id=?2 AND o.session_id=?1 AND o.actor=?3
-                   AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')
-                   AND (NOT ?9 OR (r.attach_status='attached' AND r.final_node=
-                       (SELECT head FROM branches WHERE id=r.branch_id AND session_id=r.session_id)))
-                 ORDER BY restricted OR coalesce(deadline_at<=max(?5,s.due_at),0),
-                          s.due_at,s.operation_id LIMIT ?4",
-            )))?;
-            let rows = db(q.query_map(params![key.session, key.branch, self.actor().as_str(), limit,
-                now(), limits.max_elapsed_ms, limits.autonomous == Some(false), limits.max_attempts.unwrap_or(16),head_only], |r| {
+        crate::agent_owner::authorize_permission(tx, actor, key, AgentPermission::View)?;
+        let mut q = db(tx.prepare(&format!(
+            "SELECT r.turn_id,s.next_attempt_no,s.state='claimed',s.due_at,
+             (SELECT count(*) FROM llm_attempts a WHERE a.operation_id=o.id AND a.dispatch_state='unknown'),
+             CASE WHEN ?6 IS NULL THEN {RETRY_DEADLINE}
+                  ELSE min(coalesce({RETRY_DEADLINE},9223372036854775807),
+                           CAST(o.created_at + 1000 * ?6 AS INTEGER)) END AS deadline_at,
+             (?7 OR s.next_attempt_no > ?8) AS restricted
+             FROM retry_schedules s JOIN llm_operations o ON o.id=s.operation_id
+             JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
+             WHERE r.session_id=?1 AND r.branch_id=?2 AND o.session_id=?1 AND o.actor=?3
+               AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')
+               AND (NOT ?9 OR (r.attach_status='attached' AND r.final_node=
+                   (SELECT head FROM branches WHERE id=r.branch_id AND session_id=r.session_id)))
+             ORDER BY restricted OR coalesce(deadline_at<=max(?5,s.due_at),0),
+                      s.due_at,s.operation_id LIMIT ?4",
+        )))?;
+        let rows = db(q.query_map(
+            params![
+                key.session,
+                key.branch,
+                actor.as_str(),
+                limit,
+                now(),
+                limits.max_elapsed_ms,
+                limits.autonomous == Some(false),
+                limits.max_attempts.unwrap_or(16),
+                head_only
+            ],
+            |r| {
                 let due_at = r.get(3)?;
                 let deadline_at: Option<i64> = r.get(5)?;
-                Ok(PendingRetry { turn:r.get(0)?, next_attempt:r.get(1)?, claimed:r.get(2)?,
-                    due_at, unknown_attempts:r.get(4)?, deadline_at,
-                    policy_blocked: r.get::<_, bool>(6)? || deadline_at.is_some_and(|end| end <= due_at) })
-            }))?;
-            let mut pending = Vec::new();
-            for row in rows {
-                let retry = db(row)?;
-                if crate::turn_observation::metadata_for_view_in(tx,self.actor(),key,retry.turn)?.is_some() {
-                    pending.push(retry);
-                }
+                Ok(PendingRetry {
+                    turn: r.get(0)?,
+                    next_attempt: r.get(1)?,
+                    claimed: r.get(2)?,
+                    due_at,
+                    unknown_attempts: r.get(4)?,
+                    deadline_at,
+                    policy_blocked: r.get::<_, bool>(6)?
+                        || deadline_at.is_some_and(|end| end <= due_at),
+                })
+            },
+        ))?;
+        let mut pending = Vec::new();
+        for row in rows {
+            let retry = db(row)?;
+            if turn_observation::metadata_for_view_in(tx, actor, key, retry.turn)?.is_some() {
+                pending.push(retry);
             }
-            Ok(pending)
-        })
+        }
+        Ok(pending)
     }
 
     /// Preview an offer under this binding's current ceilings, not authority to retry.

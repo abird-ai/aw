@@ -183,6 +183,19 @@ pub struct WebInputBinding {
 }
 
 impl WebInputBinding {
+    /// A restarted local host can register an unchanged personal profile in
+    /// a different order. This comparison alone never authorizes delivery.
+    pub fn matches_local_registration(&self, current: &InvocationIdentity) -> bool {
+        use aw_agent_core::{AccountOwner, BillingOwner, CredentialCustody};
+        let mut original = self.identity.clone();
+        original.grant_revision = current.grant_revision;
+        original == *current
+            && matches!(&current.account_owner, AccountOwner::User(owner) if owner == &current.actor)
+            && matches!(&current.payer, BillingOwner::User(payer) if payer == &current.actor)
+            && matches!(&current.credential_custody, CredentialCustody::UserDevice(site) if site == "local")
+            && current.inference_executor == "local"
+    }
+
     pub fn has_turn_options(&self) -> bool {
         !self.parts.is_empty() || self.output_schema_sha256.is_some()
     }
@@ -742,6 +755,84 @@ pub(super) fn settle_completed_queue_in(
         append_transition_in(c, actor, fact, Settled)?;
     }
     Ok(())
+}
+
+/// Only the journal acknowledgement transaction supplies the Runs it just inspected.
+/// Input custody is independent of whether any Followup still exists.
+pub(super) fn settle_inspected_web_in(
+    c: &rusqlite::Connection,
+    handle: &crate::SessionHandle,
+    branch: &crate::BranchInfo,
+    process: Option<&crate::coordination::ProcessIdentity>,
+    inspected: &[String],
+) -> Result<bool> {
+    use aw_agent_core::TurnJournal;
+    use InputAdmissionState::{Dispatching, Settled};
+
+    let Some(fact) =
+        one_unsettled_in(c, handle.session_id(), None)?.filter(|f| f.state == Dispatching)
+    else {
+        return Ok(false);
+    };
+    let Some(web) = &fact.web else {
+        return Ok(false);
+    };
+    let input = &fact.admission;
+    let original: Option<(String, String, String)> = db(c.query_row(
+        "SELECT r.id,w.request_id,json_extract(p.payload,'$.prompt')
+         FROM web_requests w JOIN runs r ON r.id=w.native_run_id
+         JOIN nodes p ON p.session_id=r.session_id AND p.id=r.prompt_node AND p.kind='prompt'
+         JOIN nodes t ON t.session_id=r.session_id AND t.id=r.final_node AND t.kind='turn'
+         JOIN llm_attempts a ON a.run_id=r.id AND a.operation_id=r.operation_id AND a.attempt_no=r.attempt_no
+         WHERE w.seq=?1 AND w.state='settled' AND w.actor=?2 AND w.session_id=?3 AND w.branch_id=?4
+           AND r.session_id=w.session_id AND r.branch_id=w.branch_id AND r.turn_id=?5
+           AND r.owner_process_id=w.owner_process_id AND r.owner_store_generation=w.owner_store_generation
+           AND r.produced_from_head=?6 AND r.produced_from_revision=?7 AND r.produced_from_writer_epoch=?8
+           AND r.identity_json=?9 AND r.owner_store_generation=?10 AND r.attempt_no=1
+           AND r.ended_at IS NOT NULL AND r.attach_status='attached'
+           AND p.actor=w.actor AND p.parent_id=?6 AND json_extract(p.payload,'$.turn_id')=r.turn_id
+           AND t.actor=w.actor AND t.parent_id=p.id
+           AND json_extract(t.payload,'$.id')=r.turn_id AND json_extract(t.payload,'$.outcome')=r.status
+           AND a.outcome=r.status AND a.dispatch_state='provider_settled'
+           AND NOT EXISTS(SELECT 1 FROM invocation_receipts i WHERE i.run_id=r.id AND i.state<>'received')",
+        params![
+            web.run_id,
+            web.identity.actor.as_str(),
+            input.session_id,
+            input.branch_id,
+            input.turn_id,
+            input.branch_head,
+            input.branch_revision,
+            input.writer_epoch,
+            crate::json(&web.identity)?,
+            process.map(|p| p.store_generation),
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional())?;
+    let Some((_, request, prompt)) = original.filter(|(run, _, _)| inspected.contains(run)) else {
+        return Ok(false);
+    };
+
+    let actor = handle.actor();
+    crate::coordination::require_journal_owner(process, handle.owner_incarnation())?;
+    input.validate()?;
+    if web.identity.actor != *actor
+        || input.session_id != handle.session_id()
+        || input.branch_id != branch.id
+        || crate::session_imported_in(c, handle.session_id())?
+        || input.participant.is_some()
+        || fact.sponsorship.is_some()
+        || (input.request_id != crate::types::web_input_id(actor, &request)
+            && input.request_id != crate::types::web_resume_input_id(actor, &request))
+        || input.payload_sha256 != crate::actor_queue::hash_payload(prompt.as_bytes())
+        || handle.require_web_editor_in(c, branch)? != input.writer_epoch
+    {
+        return Err(Error::Conflict(
+            "inspect the original web Input as its owner",
+        ));
+    }
+    append_transition_in(c, actor, fact, Settled)?;
+    Ok(true)
 }
 
 fn inspect_fact_in(

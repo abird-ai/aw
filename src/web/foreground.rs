@@ -155,10 +155,10 @@ fn prepare_followup(
         .is_none_or(|binding| binding.canonical_ref() != publication.agent_ref())
         || publication.after() != Some(after)
         || publication.queue().state != aw_store::QueueState::Pending
-        || publication.queue().revision != 1
+        || (publication.queue().revision != 1 && !publication.revision_selected())
     {
         return Err(Error::Conflict(
-            "original Followup is no longer pristine and pending",
+            "expected the original pending Followup or explicitly selected revision",
         ));
     }
     let default = agent.default_selection()?;
@@ -287,41 +287,38 @@ pub(super) fn resume_followup(
             ));
         }
     }
-    let actor_input = receipt
-        .input_id
-        .as_deref()
-        .ok_or(Error::Denied("original web Actor Input unavailable"))?;
     let turn = receipt
         .turn_id
         .filter(|_| receipt.state == "settled")
         .ok_or(Error::Conflict("original web Turn is not settled"))?;
-    if persistence.handle.session_id() != receipt.session_id
-        || persistence.handle.branch()?.id != receipt.branch_id
-    {
-        return Err(Error::Conflict("original Agent is not active"));
-    }
-    let fact =
-        persistence
-            .store
-            .actor_input_fact(&persistence.actor, &receipt.session_id, actor_input)?;
-    let binding = fact
-        .web
-        .ok_or(Error::Denied("original web Input binding unavailable"))?;
+    // Run and Resume select a successor; neither acknowledges its predecessor.
+    let (binding, same_process) = persistence.handle.web_followup_predecessor(receipt)?;
     let agent = session
         .agent
         .clone()
         .try_lock_owned()
         .map_err(|_| Error::Conflict("foreground Agent is busy"))?;
-    if binding.run_id != receipt.run_id
-        || fact.admission.turn_id != turn
-        || fact.admission.session_id != receipt.session_id
-        || fact.admission.branch_id != receipt.branch_id
-    {
-        return Err(Error::Denied("original web Turn binding changed"));
+    let selected = agent.default_selection()?;
+    if selected.identity() != &binding.identity && !publication.revision_selected() {
+        return Err(Error::Conflict(
+            "provider registration changed; review the original Input in Open Queue",
+        ));
     }
-    let selected = agent
-        .provider_accounts()
-        .select_exact(&persistence.actor, &binding.identity)?;
+    let authorized = if same_process {
+        selected.identity() == &binding.identity
+    } else {
+        !persistence.allow_transfer
+            && session
+                .opening_account
+                .as_ref()
+                .is_some_and(|start| start.same_selection(&selected))
+            && persistence.binding.profile_hint == binding.identity.account_id
+            && persistence.binding.model_hint == binding.identity.model
+            && binding.matches_local_registration(selected.identity())
+    };
+    if !authorized {
+        return Err(Error::Denied("original provider selection changed"));
+    }
     let owner = super::prompt_input::bound_owner(&app.0, &agent, &persistence, &receipt.branch_id)?
         .ok_or(Error::Conflict(
             "original Agent has no eligible foreground owner",
@@ -329,21 +326,6 @@ pub(super) fn resume_followup(
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|_| Error::Unavailable("foreground executor unavailable"))?;
     let input = prepare_followup(app, agent, Arc::new(owner), selected, publication, turn)?;
-    // A terminal Turn with an unresolved effect cannot settle its original Actor
-    // Input until inspection. Close only that exact fact, on deliberate Resume.
-    use aw_store::InputAdmissionState::{Dispatching, Settled};
-    match fact.state {
-        Settled => {}
-        Dispatching => {
-            persistence.store.actor_input_transition(
-                &persistence.actor,
-                &fact.admission,
-                Dispatching,
-                Settled,
-            )?;
-        }
-        _ => return Err(Error::Conflict("original Actor Input is not settled")),
-    }
     let running = input.start(&app.0)?;
     let session = session.clone();
     runtime.spawn(async move {

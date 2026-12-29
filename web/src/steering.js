@@ -98,6 +98,10 @@ export function createTurnInput(kind, { current, expire, clearDraft, resumeTarge
       }
     } catch (error) {
       if (token === epoch) {
+        // The Queue may have changed since the last successful read. Keep
+        // the gesture key, not permission to Resume or retry a stale receipt.
+        setReceipt(null);
+        setState(null);
         if (error.status === 401) expire();
         else setMessage(error.message);
       }
@@ -125,7 +129,10 @@ export function createTurnInput(kind, { current, expire, clearDraft, resumeTarge
     }
   }
 
-  const canStart = () => !saved() || replaceable.includes(state());
+  // A confirmed Pending item has its own durable identity in Open Queue.
+  // Never displace the only key for an unconfirmed Send.
+  const canStart = () => !saved() || replaceable.includes(state())
+    || (followup && state() === "pending" && snapshot()?.followup_queue);
   const canRetry = () => Boolean(original() && current(original().target) && ["missing", "staged"].includes(state()));
 
   async function send(target, draft, retry = false) {

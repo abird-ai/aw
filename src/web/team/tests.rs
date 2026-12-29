@@ -843,11 +843,24 @@ async fn distinct_current_views() {
         "filter": "all", "search": ""
     });
     assert_eq!(
-        send(&r, "POST", "/api/prompts/history", query, Some(&a))
+        send(&r, "POST", "/api/prompts/history", query.clone(), Some(&a))
             .await
             .status(),
         StatusCode::FORBIDDEN
     );
+    #[cfg(target_os = "linux")]
+    {
+        let mut queue = query;
+        queue.as_object_mut().unwrap().remove("filter");
+        queue.as_object_mut().unwrap().remove("search");
+        queue["action"] = "list".into();
+        assert_eq!(
+            send(&r, "POST", "/api/prompts/queue", queue, Some(&a))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
 }
 #[tokio::test]
 async fn own_inventory_omits_peer() {

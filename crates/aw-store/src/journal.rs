@@ -2740,8 +2740,12 @@ impl SessionHandle {
         if note.trim().is_empty() || note.len() > 4096 {
             return Err(Error::Config("inspection note needs 1..4096 bytes".into()));
         }
+        let branch = self.branch()?;
         let mut c = self.store.connection()?;
-        let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let process = &c.process;
+        let tx = db(c
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
         authorize(&tx, &self.session, &self.actor, true)?;
         // A generic note is not complete original source-effect proof.
         // Source-bearing Turns have their exact Run reconciliation owner.
@@ -2754,7 +2758,16 @@ impl SessionHandle {
         if n > 0 {
             return Err(Error::Conflict("a run is still active; restart/recover its owner before inspection acknowledgement"));
         }
-        db(tx.execute("UPDATE hazards SET state='settled',note=?1,updated_at=?2 WHERE session_id=?3 AND state='needs_inspection'",params![note,now(),self.session]))?;
+        let inspected = {
+            let mut update = db(tx.prepare(
+                "UPDATE hazards SET state='settled',note=?1,updated_at=?2
+                 WHERE session_id=?3 AND state='needs_inspection' RETURNING run_id",
+            ))?;
+            let rows = db(update.query_map(params![note, now(), self.session], |row| {
+                row.get::<_, String>(0)
+            }))?;
+            db(rows.collect::<rusqlite::Result<Vec<_>>>())?
+        };
         db(tx.execute(
             "UPDATE sessions SET import_review_needed=0 WHERE id=?1",
             [&self.session],
@@ -2766,8 +2779,18 @@ impl SessionHandle {
             "effects.inspected",
             serde_json::json!({"note":note}),
         )?;
-        db(tx.commit())?;
-        Ok(())
+        if !inspected.is_empty()
+            && crate::actor_admission::settle_inspected_web_in(
+                &tx,
+                self,
+                &branch,
+                process.as_ref(),
+                &inspected,
+            )?
+        {
+            return self.store.commit_and_wake(tx);
+        }
+        db(tx.commit())
     }
 }
 impl TurnJournal for SessionHandle {
@@ -4798,7 +4821,7 @@ impl SessionStore {
         Self::authorized_web_receipt_in(&c, actor, request, fingerprint)
     }
 
-    fn authorized_web_receipt_in(
+    pub(crate) fn authorized_web_receipt_in(
         c: &Connection,
         actor: &PrincipalId,
         request: &str,

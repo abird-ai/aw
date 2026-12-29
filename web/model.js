@@ -102,18 +102,23 @@ export function followupSettlement(snapshot, receipt) {
 }
 function pendingFollowupView(snapshot, receipt) {
   const queue = receipt?.queue;
-  if (!snapshot?.instance || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0
+  if (typeof snapshot?.instance !== 'string' || !snapshot.instance
+      || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0
       || sessionBusy(snapshot) || !snapshot.saved
-      || queue?.state !== 'pending' || queue.revision !== 1 || queue.turn_id != null
-      || !receipt.session_id || !receipt.branch_id
+      || queue?.state !== 'pending' || queue.turn_id != null
+      || !Number.isSafeInteger(queue.revision) || queue.revision < 1
+      || typeof receipt.session_id !== 'string' || !receipt.session_id
+      || typeof receipt.branch_id !== 'string' || !receipt.branch_id
       || snapshot.saved.session_id !== receipt.session_id || snapshot.saved.branch_id !== receipt.branch_id) return null;
   return { expected_instance: snapshot.instance, expected_revision: snapshot.revision };
 }
+// Inspection covers the Session. An edit or move invalidates only original-key Resume.
 export function followupResumeTarget(snapshot, receipt) {
-  return snapshot?.needs_reconciliation ? null : pendingFollowupView(snapshot, receipt);
+  if (snapshot?.needs_reconciliation || receipt?.queue?.revision !== 1) return null;
+  return pendingFollowupView(snapshot, receipt);
 }
 export function followupInspectionTarget(snapshot, receipt) {
-  if (!snapshot?.needs_reconciliation) return null;
+  if (snapshot?.needs_reconciliation !== true) return null;
   const target = pendingFollowupView(snapshot, receipt);
   return target && {...target, session_id: receipt.session_id, branch_id: receipt.branch_id};
 }

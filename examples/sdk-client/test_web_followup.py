@@ -4,8 +4,10 @@ from http.server import HTTPServer
 from pathlib import Path
 import re
 import secrets
+import signal
 import tempfile
 import threading
+import time
 from uuid import uuid4
 
 from test_owner_copy import mcp_connection, owner_env
@@ -18,6 +20,10 @@ REVIEW = "Review the previous answer without running another command."
 
 class FollowupProvider(CodingProvider):
     def respond(self, request, number):
+        if self.server.owner_loss:
+            # Hold the request before proposing a Process that could outlive the owner.
+            self.server.release.wait(30)
+            return
         messages = request["messages"]
         user = max(i for i, message in enumerate(messages) if message["role"] == "user")
         if messages[user]["content"] == REVIEW:
@@ -35,8 +41,17 @@ class FollowupProvider(CodingProvider):
         self.completion(answer=marker.group() if marker else "Follow-up marker missing.")
 
 
-def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
+def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *, owner_loss=False):
+    provider.owner_loss = owner_loss
     env = owner_env(root)
+    if owner_loss:
+        # Both owners must load the policy; only the journaled attempt survives restart.
+        config = Path(env["XDG_CONFIG_HOME"]) / "abird/aw/config.toml"
+        config.parent.mkdir(mode=0o700, parents=True)
+        reset = int(time.time()) + 3_600
+        config.write_text('[[chat_budget]]\nscope = "session"\nattempts = 1\n'
+                          f'period = {{ interval = {{ seconds = 86400, anchor_seconds = {reset % 86400} }} }}\n')
+        config.chmod(0o600)
     action = composer_api(root, aw, env, native)
     first_marker = workspace(root)
     second_marker = "AW-FOLLOW-" + secrets.token_hex(12)
@@ -64,6 +79,7 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
     request_id = str(uuid4())
     inspect = {"action": "inspect", "request_id": request_id, "key": str(uuid4())}
     review = {**inspect, "key": str(uuid4())}
+    web_queue = (restart or owner_loss) and not native
     path = "prompts/followup"
 
     def queue(client):
@@ -83,25 +99,78 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
             assert observed["execution_ref"] == turn_ref
             return observed["observation"]
 
-    def verify(client):
+    def control(client, operation, item=None, *, status=200, drop_reply=False, **fields):
+        snap = client.api("session")
+        if item is not None:
+            fields.update(id=item["id"], revision=item["revision"])
+        result = client.api("prompts/queue", {
+            "expected_instance": snap["instance"], "expected_revision": snap["revision"],
+            "session_id": saved["session_id"], "branch_id": saved["branch_id"],
+            "action": operation, **fields,
+        }, status=status, drop_reply=drop_reply)
+        if status == 200 and not drop_reply and operation not in ("list", "status", "preview", "inspect"):
+            assert result == {}
+        return result
+
+    def ordered(client, *receipts):
+        page = control(client, "list")
+        assert page.keys() == {"items"}
+        items = page["items"]
+        assert [i["id"] for i in items] == [r["request_id"] for r in receipts], items
+        assert all(i.keys() == {"id", "revision", "after", "next"} and i["after"] == first_turn
+                   and i["next"] == (n == 0 and not owner_loss) for n, i in enumerate(items))
+        return items
+
+    def arrange(client):
+        followup, original, _ = ordered(client, pending, review_pending, discard)
+        control(client, "move", original, anchor=followup["id"], anchor_revision=followup["revision"], before=True)
+        moved, followup, _ = ordered(client, review_pending, pending, discard)
+        assert moved["revision"] > original["revision"]
+        control(client, "inspect", original, status=409)  # Same ciphertext, different selection.
+        control(client, "edit", original, text="Stale replacement.", status=409)
+        assert control(client, "preview", moved) == {"text": another["text"]}
+        control(client, "run", followup, status=409)  # No longer first.
+        control(client, "move", moved, anchor=followup["id"], anchor_revision=followup["revision"], before=False)
+        _, draft, extra = ordered(client, pending, review_pending, discard)
+        assert draft["revision"] > moved["revision"]
+        control(client, "edit", draft, text=REVIEW)
+        control(client, "drop", extra)
+        head, edited = ordered(client, pending, review_pending)
+        assert edited["revision"] > draft["revision"]
+        assert control(client, "preview", edited) == {"text": REVIEW}
+        assert provider.calls == 1 and not (root / "followup-started").exists()
+        return head, edited
+
+    def verify(client, edited=None):
+        expected = {**review_pending, "revision": edited["revision"]} if edited else review_pending
         try:
             until(lambda: (root / "followup-started").exists(), "second Process to start")
             running = queue(client)
             assert running["state"] == "accepted" and running["request_id"] == pending["request_id"], running
             assert running["turn_id"] is not None and running["turn_id"] != first_turn, running
             assert observe(running["turn_id"])["status"] == "running"
-            assert action(client, path, review)["queue"] == review_pending
+            assert action(client, path, review)["queue"] == expected
+            if edited:
+                control(client, "inspect", edited, status=409)  # Busy foreground Agent.
             action(client, path, send, status=409)
         finally:
             (root / "release-followup").touch()
         item = until(lambda: completed(client), "original follow-up to settle")
         assert item["request_id"] == running["request_id"] and item["turn_id"] == running["turn_id"]
         if restart:
-            # Resuming one exact publication isn't authority for the rest.
-            snap = until(lambda: ready_snapshot(client, 2), "the explicitly resumed Turn")
-            assert action(client, path, review)["queue"] == review_pending
-            action(client, path, {**review, "action": "resume", "expected_instance": snap["instance"],
-                                  "expected_revision": snap["revision"]})
+            # Running one exact Input isn't authority for the rest.
+            snap = until(lambda: ready_snapshot(client, 2), "the explicitly requested Turn")
+            assert action(client, path, review)["queue"] == expected
+            resume = {**review, "action": "resume", "expected_instance": snap["instance"],
+                      "expected_revision": snap["revision"]}
+            if edited:
+                # Even at the head, the original Send cannot resume a revised Input.
+                action(client, path, resume, status=409)
+                assert ordered(client, review_pending) == [{**edited, "next": True}] and provider.calls == 3
+                assert control(client, "inspect", edited) == {"queue": expected}
+                control(client, "run", edited, drop_reply=True)
+            else:
+                action(client, path, resume)
         snapshot = until(lambda: ready_snapshot(client, 3), "three settled foreground Turns")
         first, second, third = snapshot["turns"]
         history = client.api("prompts/history", {
@@ -110,12 +179,22 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
             "filter": "all", "search": "",
         })
         queued_origin = "unknown" if native else "human"
+        origins = ("human", queued_origin, "unknown" if edited else queued_origin)
         assert history == {"matches": [
-            {"turn_index": i, "message_index": 0, "origin": queued_origin if i else "human"}
-            for i in (2, 1, 0)
+            {"turn_index": i, "message_index": 0, "origin": origins[i]} for i in (2, 1, 0)
         ], "more": False}, history
-        final = action(client, path, review)["queue"]
-        assert final["state"] == "settled" and final["turn_id"] == third["id"]
+        final = action(client, path, review)
+        assert final["queue"]["state"] == "settled"
+        if edited:
+            # Inspect retains publication, not a Turn witness for the replacement.
+            assert final["send"] == review_sent["send"] and final["queue"]["request_id"] == edited["id"]
+            assert final["queue"]["turn_id"] is None
+            ordered(client)
+            assert third["id"] not in (first["id"], second["id"])
+            result = observe(third["id"])
+            assert result["status"] == "completed" and result["result"]["answer"] == third["answer"]
+        else:
+            assert final["queue"]["turn_id"] == third["id"]
         assert third["prompt"] == REVIEW and third["answer"] == "Review complete."
         assert [m["content"] for m in provider.transcript[-1] if m["role"] == "user"][-2:] == [FOLLOWUP, REVIEW]
         assert first["id"] == first_turn and second["id"] == item["turn_id"], item
@@ -131,19 +210,47 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
                   "expected_revision": snapshot["revision"]}
         action(client, path, resume, status=409)
         assert queue(client) == item and provider.calls == calls
+        return third["id"]
 
     def ready_snapshot(client, count):
         snap = client.api("session")
         return snap if not snap["busy"] and len(snap["turns"]) == count else None
 
-    with BrowserOwner(root, aw, provider, env) as client:
+    owners = []
+    web_restart = restart and web_queue
+    tools = ("--web-allow-tools", "--tools-mode", "full", "--tools-allow", "bash") if web_restart else ()
+    with BrowserOwner(root, aw, provider, env, single_user=web_restart, extra_args=tools,
+                      on_start=owners.append if owner_loss else None) as client:
+        if web_restart:
+            # Bind the first Input to the second personal profile, not the Settings default.
+            connection = {"kind": "openai", "base_url": f"http://127.0.0.1:{provider.server_port}/v1",
+                          "auth": "none", "default_model": "fixture", "models": ["fixture"]}
+            client.api("settings/profile", {**connection, "name": "primary", "make_default": True})
+            client.api("settings/profile", {**connection, "name": "llama", "make_default": False})
         snap = client.api("session")
         saved = snap["saved"]
+        if web_restart:
+            assert saved is None and snap["identity"]["account_id"] == "primary"
+            target = {"account_id": "llama", "model": "fixture"}
+        else:
+            target = {"session_id": saved["session_id"], "branch_id": saved["branch_id"]}
+        if owner_loss:
+            assert control(client, "status") == {"budget": None, "retries": []}
         first = client.api("prompts", {"request_id": request_id, "expected_revision": snap["revision"],
-                           "session_id": saved["session_id"], "branch_id": saved["branch_id"],
-                           "prompt": PROMPT}, status=202)
-        until(lambda: (root / "tool-started").exists(), "first foreground Process")
-        first_turn = client.api("session")["pending"]["steer"]["turn_id"]
+                           **target, "prompt": PROMPT}, status=202)
+        if owner_loss:
+            until(lambda: provider.calls == 1, "original model request in flight")
+        else:
+            until(lambda: (root / "tool-started").exists(), "first foreground Process")
+        active = client.api("session")
+        first_turn = active["pending"]["steer"]["turn_id"]
+        if web_restart:
+            saved = active["saved"]
+            selected = active["pending"]["identity"]
+            assert selected["account_id"] == "llama" and selected["model"] == "fixture"
+            assert selected["account_owner"] == selected["payer"] == {"kind": "user", "id": selected["actor"]}
+            assert selected["credential_custody"] == {"kind": "user_device", "id": "local"}
+            assert selected["grant_revision"] > snap["identity"]["grant_revision"] > 0
         status = action(client, path, inspect)
         assert status["queue"] is None and status["add"] is None and status["send"] is None
         send = {**inspect, "action": "send", "expected_instance": snap["instance"], "turn_id": first_turn,
@@ -159,11 +266,30 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
         assert action(client, "prompts/steer", inspect)["send"] is None
         assert action(client, path, send)["queue"] == pending
         action(client, path, {**send, "text": "replace the queued instruction"}, status=409)
-        another = {**send, "key": review["key"], "text": REVIEW, "inputs_revision": status["inputs_revision"]}
-        review_pending = action(client, path, another)["queue"]
+        another = {**send, "key": review["key"], "text": "Draft a review." if web_queue else REVIEW,
+                   "inputs_revision": status["inputs_revision"]}
+        review_sent = action(client, path, another)
+        review_pending = review_sent["queue"]
         assert review_pending["state"] == "pending" and review_pending["request_id"] != pending["request_id"]
+        if web_queue:
+            spare = action(client, path, {**send, "key": str(uuid4()), "text": "Discard this follow-up.",
+                                          "inputs_revision": review_sent["inputs_revision"]})
+            assert spare["send"]["agent_ref"] == review_sent["send"]["agent_ref"] == origin
+            discard = spare["queue"]
+            assert discard["state"] == "pending"
         assert provider.calls == 1 and not (root / "followup-started").exists()
-        if restart:
+        if owner_loss:
+            lookup = {"request_id": request_id}
+            live = client.api("prompts/receipt", lookup)["receipt"]
+            assert live["state"] == "accepted" and live["run_id"] == first["run_id"]
+            assert live["input_id"] and live["turn_id"] == first_turn and queue(client) == pending
+            assert client.api("session")["pending"]["run_id"] == first["run_id"]
+            owner, = owners
+            owner.kill()
+            code = owner.wait(timeout=5)
+            assert code == -signal.SIGKILL
+            provider.release.set()
+        elif restart:
             client.api("cancel", {"expected_instance": snap["instance"], "run_id": first["run_id"]})
             until(lambda: not client.api("session")["busy"], "cancelled original Turn")
             assert queue(client) == pending and provider.calls == 1
@@ -171,19 +297,62 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
             # All browser connections are closed. The owner must drive the second Input itself.
             (root / "release-tool").touch()
             verify(client)
+    if owner_loss:
+        with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"],
+                          socket_path=root / "recovered.sock") as reopened:
+            snap = ready_snapshot(reopened, 1)
+            assert snap and not snap["needs_reconciliation"] and snap["turns"][0]["id"] == first_turn
+            assert reopened.api("prompts/receipt", lookup)["receipt"] == {**live, "state": "interrupted"}
+            assert queue(reopened) == pending and provider.calls == 1
+            report = control(reopened, "status")
+            assert report == {
+                "budget": {"reason": "Session chat attempt budget exhausted", "reset_at": reset * 1_000},
+                "retries": [],
+            }, report
+            for field in ("session_id", "branch_id"):
+                refused = control(reopened, "status", status=409, **{field: str(uuid4())})
+                assert refused.keys() == {"error"}
+            action(reopened, path, {**inspect, "action": "resume", "expected_instance": snap["instance"],
+                                    "expected_revision": snap["revision"]}, status=409)
+            head, edited = arrange(reopened)
+            assert control(reopened, "inspect", head) == {"queue": pending}
+            assert control(reopened, "preview", head) == {"text": FOLLOWUP}
+            control(reopened, "run", head, status=409)
+            control(reopened, "drop", head)
+            assert ordered(reopened, review_pending) == [edited]
+            control(reopened, "run", edited, status=409)
+            control(reopened, "drop", edited)
+            ordered(reopened)
+            assert ready_snapshot(reopened, 1) and queue(reopened)["state"] == "deleted"
+        assert provider.calls == 1, provider.calls
+        assert not (root / "tool-started").exists() and not (root / "followup-started").exists()
+        print("PASS: interrupted browser Queue remained editable but not runnable; one model request, no tools.")
+        return
     if restart:
         with BrowserOwner(root, aw, provider, env) as other:
             view = other.api("session")
             assert view["saved"]["session_id"] != saved["session_id"]
             assert queue(other) == pending
+            control(other, "list", status=409)
             action(other, path, {**inspect, "action": "resume", "expected_instance": view["instance"],
                              "expected_revision": view["revision"]}, status=409)
             assert provider.calls == 1
         with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"]) as reopened:
             snap = reopened.api("session")
+            if web_restart:
+                # BrowserOwner starts the socket owner with llama first, overriding the saved default.
+                assert snap["identity"] == {**selected, "grant_revision": 1}
             assert queue(reopened) == pending and provider.calls == 1
             assert action(reopened, path, review)["queue"] == review_pending
             assert snap["needs_reconciliation"], "a stopped Process must retain its inspection gate"
+            if native:
+                ordered(reopened)  # A native Send grants no browser editor access.
+                item = {"id": pending["request_id"], "revision": pending["revision"]}
+                control(reopened, "preview", item, status=409)
+                control(reopened, "inspect", item, status=409)
+            else:
+                original, *_ = ordered(reopened, pending, review_pending, discard)
+                control(reopened, "run", original, status=409)
             blocked = {**inspect, "action": "resume", "expected_instance": snap["instance"],
                        "expected_revision": snap["revision"]}
             action(reopened, path, blocked, status=409)
@@ -207,30 +376,49 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
             assert queue(reopened) == pending and provider.calls == 1
             action(reopened, path, {**resume, "key": review["key"]}, status=409)
             assert action(reopened, path, review)["queue"] == review_pending
-            action(reopened, path, resume, drop_reply=True)
-            verify(reopened)
-    print(f"PASS ({'cold resume' if restart else 'browser disconnect'}): three separate Turns, "
+            if web_queue:
+                head, edited = arrange(reopened)
+                control(reopened, "run", head)
+                review_turn = verify(reopened, edited)
+            else:
+                action(reopened, path, resume, drop_reply=True)
+                verify(reopened)
+        if web_queue:
+            # Recover the lost Run reply after another cold open, without replaying it.
+            with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"]) as recovered:
+                publication = action(recovered, path, review)["queue"]
+                assert publication["turn_id"] is None and publication["state"] == "settled"
+                assert control(recovered, "inspect", edited) == {"queue": {**publication, "turn_id": review_turn}}
+                control(recovered, "inspect", {**edited, "revision": edited["revision"] - 1}, status=409)
+                assert provider.calls == 4
+    mode = "browser queue restart" if web_queue else "cold resume" if restart else "browser disconnect"
+    print(f"PASS ({mode}): three separate Turns, "
           f"two ordered Inputs, one follow-up Process, {provider.calls} provider requests, matching MCP result.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aw", required=True, type=Path)
-    parser.add_argument("--restart", action="store_true", help="Stop the parent, restart, then resume the original queue entry.")
+    parser.add_argument("--restart", action="store_true", help="Restart and explicitly run pending follow-ups.")
+    parser.add_argument("--owner-loss", action="store_true", help="Kill the fixture web owner mid-request.")
     parser.add_argument("--native", action="store_true", help="Exercise the stock native composer command")
     parser.add_argument("--vscode", type=Path, help="Optional real desktop workflow")
     parser.add_argument("--vscode-arg", action="append", default=[])
     args = parser.parse_args()
+    if args.owner_loss and (args.restart or args.native or args.vscode):
+        parser.error("--owner-loss is a separate browser-only scenario")
     if args.vscode and args.restart:
         parser.error("Use the native restart fixture separately from the desktop workflow")
     with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), FollowupProvider) as provider:
         provider.calls, provider.transcript = 0, []
+        provider.release = threading.Event()
         thread = threading.Thread(target=provider.serve_forever, daemon=True)
         thread.start()
         try:
             exercise(Path(tmp), args.aw.resolve(), provider, args.restart, args.native or bool(args.vscode),
-                     args.vscode.resolve() if args.vscode else None, args.vscode_arg)
+                     args.vscode.resolve() if args.vscode else None, args.vscode_arg, owner_loss=args.owner_loss)
         finally:
+            provider.release.set()
             provider.shutdown()
             thread.join()
 

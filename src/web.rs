@@ -60,6 +60,8 @@ mod delegation;
 #[cfg(feature = "surfaces")]
 mod dock;
 #[cfg(target_os = "linux")]
+mod followup_queue;
+#[cfg(target_os = "linux")]
 mod foreground;
 #[cfg(target_os = "linux")]
 mod native;
@@ -316,6 +318,9 @@ struct Auth {
 }
 struct Session {
     agent: Arc<tokio::sync::Mutex<Agent>>,
+    // Never substitute mutable view labels for the original local registration.
+    #[cfg(target_os = "linux")]
+    opening_account: Option<aw_agent_core::ProviderSelection>,
     persistence: Mutex<Option<PersistentSession>>,
     web_actor: Mutex<Option<crate::actor_owner::Service>>,
     #[cfg(target_os = "linux")]
@@ -523,6 +528,8 @@ pub struct Snapshot {
     pub prompt_attachments: bool,
     #[serde(default)]
     pub structured_answers: bool,
+    #[serde(default)]
+    pub followup_queue: bool,
     pub last_error: Option<String>,
     #[serde(default)]
     pub identity: Option<InvocationIdentity>,
@@ -1492,6 +1499,7 @@ where
         let mut state = lock(&app.0.session.state);
         state.snapshot.prompt_attachments = cfg!(feature = "prompt-media");
         state.snapshot.structured_answers = cfg!(feature = "structured-output");
+        state.snapshot.followup_queue = true;
     }
     *lock(&app.0.session.web_actor) = actor_owner;
     if let Some(control) = control {
@@ -1981,6 +1989,15 @@ fn application_with_trust(
             trust,
             auth: Mutex::new(auth),
             session: Arc::new(Session {
+                #[cfg(target_os = "linux")]
+                opening_account: if !owned_sessions_only
+                    && persistence.is_some()
+                    && (local_owner_uid.is_some() || local_settings.is_some())
+                {
+                    agent.default_selection().ok()
+                } else {
+                    None
+                },
                 agent: Arc::new(tokio::sync::Mutex::new(agent)),
                 persistence: Mutex::new(persistence),
                 web_actor: Mutex::new(None),
@@ -2011,6 +2028,7 @@ fn application_with_trust(
                         busy: false,
                         prompt_attachments: private_actor && cfg!(feature = "prompt-media"),
                         structured_answers: private_actor && cfg!(feature = "structured-output"),
+                        followup_queue: private_actor,
                         last_error: None,
                         identity,
                         accounts: visible,
@@ -2128,6 +2146,7 @@ fn application_with_trust(
         .route("/api/prompts/approval", post(approval::handle))
         .route("/api/prompts/steer", post(composer_input::steer))
         .route("/api/prompts/followup", post(composer_input::followup))
+        .route("/api/prompts/queue", post(followup_queue::handle))
         .route(
             "/api/prompts/question",
             post(composer_input::question::handle),
@@ -3684,6 +3703,16 @@ fn wire(snapshot: &mut Snapshot, kind: &'static str, data: serde_json::Value) ->
     }
 }
 impl Session {
+    // Inspection can settle a receipt, not restore the retained Runtime.
+    fn require_live_input_owner(&self) -> ApiResult<()> {
+        if let Some(owner) = lock(&self.web_actor).as_ref() {
+            owner.require_live_input_owner().map_err(|_| {
+                ApiError(StatusCode::CONFLICT, crate::actor_owner::RESTART_REQUIRED)
+            })?;
+        }
+        Ok(())
+    }
+
     fn changed(&self, snapshot: &mut Snapshot) {
         snapshot.revision += 1;
         let revision = snapshot.revision;
@@ -3764,6 +3793,7 @@ impl Session {
         let _ = self.events.send(event);
     }
     fn settle(&self, receipt: Option<u64>, result: Result<Turn>, saved: Option<SavedSelection>) {
+        let owner = self.require_live_input_owner();
         let mut state = lock(&self.state);
         if state
             .running
@@ -3805,6 +3835,10 @@ impl Session {
                     state.snapshot.needs_reconciliation = true;
                 }
             }
+        }
+        if let Err(reason) = owner {
+            state.snapshot.needs_reconciliation = true;
+            state.snapshot.last_error = Some(reason.1.into());
         }
         if saved.is_some() {
             state.snapshot.saved = saved;
@@ -4161,6 +4195,8 @@ async fn admit_prompt(
             "request ID reused for different input",
         ));
     }
+    // Existing receipts stay readable. Even a direct prompt must not bypass a failed Actor.
+    app.0.session.require_live_input_owner()?;
     if lock(&app.0.context_job)
         .as_ref()
         .is_some_and(|j| j.result.is_none())
@@ -4624,10 +4660,12 @@ fn update_projection(
             && (app.0.local_settings.is_some() || lock(&app.0.session.web_actor).is_some()),
         saved.as_ref(),
     );
+    let restart = app.0.session.require_live_input_owner().err();
     let mut state = lock(&app.0.session.state);
     let prior = state.snapshot.needs_reconciliation;
     state.snapshot.prompt_attachments = private_actor && cfg!(feature = "prompt-media");
     state.snapshot.structured_answers = private_actor && cfg!(feature = "structured-output");
+    state.snapshot.followup_queue = private_actor;
     #[cfg(all(feature = "surfaces", target_os = "linux"))]
     {
         state.files = Default::default();
@@ -4636,9 +4674,11 @@ fn update_projection(
     state.snapshot.saved = saved;
     state.snapshot.context_checkpoint = agent.history_state().summary.is_some();
     state.snapshot.context_blocks = agent.history_state().context_blocks;
-    state.snapshot.needs_reconciliation = agent.needs_reconciliation() || (preserve_gate && prior);
+    // The browser gates Send, Run and Resume on this projection, including after acknowledgement.
+    state.snapshot.needs_reconciliation =
+        restart.is_some() || agent.needs_reconciliation() || (preserve_gate && prior);
     state.snapshot.pending = None;
-    state.snapshot.last_error = None;
+    state.snapshot.last_error = restart.map(|reason| reason.1.into());
     state.snapshot.revision += 1;
     let revision = state.snapshot.revision;
     let event = wire(
@@ -4676,6 +4716,8 @@ async fn change_view_with_membership(
         return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
     }
     idle_revision(app, revision)?;
+    // Rebinding would drop the poisoned owner and allow a fresh attachment without a restart.
+    app.0.session.require_live_input_owner()?;
     let mut agent = app
         .0
         .session
@@ -4802,6 +4844,7 @@ async fn change_view_with_membership(
         state.snapshot.turns = history.turns;
         state.snapshot.prompt_attachments = false;
         state.snapshot.structured_answers = false;
+        state.snapshot.followup_queue = false;
         state.snapshot.saved = Some(saved);
         state.snapshot.context_checkpoint = history.summary.is_some();
         state.snapshot.context_blocks = history.context_blocks;
@@ -6890,6 +6933,63 @@ mod tests {
                 .unwrap();
         (r, s, persistent)
     }
+    #[tokio::test]
+    async fn acknowledgement_does_not_reactivate_a_poisoned_web_owner() -> Result<()> {
+        use crate::actor_owner::{ActorOperation, Service, RESTART_REQUIRED};
+        use agent_views::json_response;
+
+        let (router, app, calls, p) = persistent_app();
+        let cookie = paired(&router).await;
+        let mut agent = app.0.session.agent.lock().await;
+        let owner = Service::attach_for_agent(
+            p.store.clone(),
+            p.handle.session_id(),
+            &p.handle.branch()?.id,
+            &agent,
+        )?;
+        *lock(&app.0.session.web_actor) = Some(owner.clone());
+        // Fail the Runtime claim before dispatch, then dispose of its durable fact.
+        let input = owner.submit_bound_text(&agent, "original")?.admission;
+        owner.bound_tool_controller().update_pending(
+            owner.bound_actor_key(),
+            input.message_id,
+            "changed".into(),
+            0,
+            input.turn_id,
+        )?;
+        assert!(owner.run_once(&mut agent, |_| Ok(())).await.is_err());
+        drop(agent);
+        owner.operate_bound(ActorOperation::InspectInput {
+            request_id: input.request_id,
+            note: "inspected failed claim".into(),
+        })?;
+        lock(&app.0.session.state).snapshot.needs_reconciliation = true;
+        let (status, inspected, _) = json_response(
+            &router,
+            "POST",
+            "/api/acknowledge",
+            serde_json::json!({"expected_revision":0,"confirmed_inspected":true}),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{inspected}");
+        assert!(!p.view()?.history.needs_reconciliation);
+        assert_eq!(inspected["needs_reconciliation"], true);
+        assert_eq!(inspected["last_error"], RESTART_REQUIRED);
+        let (status, refused, _) = json_response(
+            &router,
+            "POST",
+            "/api/prompts",
+            saved_prompt(&app, "after-inspection"),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"], RESTART_REQUIRED);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn paired_budgets_require_state_and_retry_limits_survive_new_session() -> Result<()> {
         let config = config::parse(

@@ -50,6 +50,7 @@ function CodeDiff(props) {
     onPresentationReady={props.onPresentationReady} /> : null;
 }
 import { createTurnInput } from "./steering.js";
+import { FollowupQueue } from "./followup-queue.jsx";
 import { TurnQuestions } from "./questions.jsx";
 import { createSideQuestion, sideCommand, SideQuestion } from "./side-question.jsx";
 import { createToolApproval, ToolApproval } from "./tool-approval.jsx";
@@ -3298,6 +3299,7 @@ function App() {
     }
     steering.reset();
     followup.reset();
+    setQueueRun(null);
     sideQuestion.clear();
     toolApproval.clear();
     if (!withheld) setDraftFiles({ media: [], schema: null });
@@ -5191,6 +5193,8 @@ function App() {
     ...composerInput, current: target => !waitingQuestion() && composerInput.current(target),
   });
   const followup = createTurnInput("followup", composerInput);
+  // The queue can unmount before Run next gets a reply.
+  const [queueRun, setQueueRun] = createSignal(null);
   const inspection = () => idleComposer() && !acknowledging() && !followup.busy()
     ? followupInspectionTarget(snapshot(), followup.receipt()) : null;
 
@@ -5841,6 +5845,9 @@ function App() {
           <Show when={fileReview()}>{review =>
             <FileQuestion review={review()} cancel={cancelFileReview} send={sendFileQuestion} />
           }</Show>
+          <Show when={!teamInfo() && snapshot()?.needs_reconciliation && snapshot()?.last_error}>
+            <div class="notice" role="status">{snapshot().last_error}</div>
+          </Show>
           <InputReceiptNotice action={steering} label="Steering status" />
           <InputReceiptNotice action={followup} label="Follow-up status" inspection={inspection} acknowledge={acknowledgeFollowupEffects} />
 
@@ -6063,6 +6070,10 @@ function App() {
                       >
                         {sharedActive() ? "Shared" : currentSession()?.shared ? "Collaborate" : "Share"}
                       </button>
+                    </Show>
+                    <Show when={idleComposer() && online() && !teamInfo() && snapshot()?.followup_queue && !switching() && !acknowledging()}>
+                      <FollowupQueue snapshot={snapshot()} recall={recallPrompt} expire={expireBrowserAccess}
+                        run={queueRun()} setRun={setQueueRun} jump={jumpToTurn} changed={() => { void followup.inspect(); }} />
                     </Show>
                     <span class="composer-hint">{steerTarget() ? "Shift+Enter newline" : "Enter send · Shift+Enter newline"}</span>
                     <PromptAction side={sideQuestion} target={cancelTarget()} cancel={cancel} disabled={sendDisabled()}

@@ -306,12 +306,46 @@ due time. A claim is not Run admission or provider dispatch.
 - `self_followups` links the Queue ID and original payload ref to the
   sending user's applied host Send. Origin and target must be the same
   Agent. The sole selected item must be a Followup created and last
-  edited by that user. Turn-bound browser Sends also retain attribution
-  but only an explicit `after: null` in the original applied Send permits
-  native revision management. A sender token, `hi_` prefix or `Auto`
+  edited by that user. Native revision management requires an explicit
+  `after: null` in the applied Send. A sender token, `hi_` prefix or `Auto`
   target is not proof. A move preserves the payload and source;
   an edit replaces the payload and loses the source. Both advance the
   revision beyond the [original Send](SDK.md#inspect-the-current-agents-mailbox).
+
+### Private browser Queue
+
+- Only a fresh private browser follow-up registers `self_followups.web_receipt`
+  at publication. It links the self-Send’s `after` Turn to the same owner’s
+  live web Run, Session, branch and writer epoch. Replaying a Send cannot
+  register an older draft. Neither attribution nor a Turn ID grants access
+  to arbitrary mailbox entries.
+- After settlement or interruption, [Open Queue](BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
+  lists registered local Pending IDs, revisions and original Turn numbers
+  in mailbox order. Only explicit preview returns text. Interrupted origins
+  remain editable but cannot be next. A filtered list cannot promote an
+  item past the actual mailbox head.
+- The authenticated browser must match the current owner instance, view
+  revision and saved, idle branch. The exclusive owner rechecks the private
+  audience, source access, Manage and writer epoch. Mutations check the
+  item revision and, for moves, the anchor revision too.
+- **Run next** selects one exact pending revision for normal foreground
+  admission. The owner rechecks mailbox order, branch and next Turn,
+  current grants including Submit, original account/model and outstanding
+  effects. Live handoff and receipt **Resume follow-up** still require the
+  pristine original. Neither explicit action nor restart drains the mailbox.
+- Every claim of a registered Input requires a bound model selection.
+  Only explicit revision selection can renew a process-local grant revision
+  for the same personal local account at startup. Require a different
+  exclusive Process, original Store generation, no context transfer, the
+  current startup registration and every other identity field unchanged.
+- An explicit inspection can atomically settle the matching web Input
+  when it closes a proven terminal Run’s hazard. Claiming never does this.
+  An interrupted or uncertain Run is not proof. An interrupted Runtime
+  claim still requires owner restart, even after durable inspection.
+- Delivery checks walk back from the current custody to the selected
+  Pending revision. A later edit or move supersedes it. Only witnessed Run
+  admission can disclose a Turn; neither a reservation nor settlement
+  proves a completed answer.
 
 ## Scheduled pipeline handoff
 

@@ -9813,6 +9813,92 @@ async fn journal_tool_intent(h: &SessionHandle, call: ToolCall, effect: ToolEffe
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn cold_inspection_settles_only_a_terminal_web_input_without_a_successor() -> Result<()> {
+    use InputAdmissionState::{Accepted, Dispatching, Prepared, Settled};
+
+    for interrupted in [false, true] {
+        let temp = Temp::new();
+        let store = SessionStore::open(&temp.0)?;
+        let identity = agent().0.default_identity()?;
+        let actor = &identity.actor;
+        let (session, branch) = store.create(actor, "web inspection", binding())?;
+        let sibling = store.fork(actor, &session.id, "sibling", &branch.head)?;
+        let web = WebInputRequest {
+            request_id: "original",
+            fingerprint: &"a".repeat(64),
+            view_revision: 1,
+        };
+        let input = ActorInputAdmission {
+            request_id: web.input_id(actor),
+            session_id: session.id.clone(),
+            branch_id: branch.id.clone(),
+            branch_head: branch.head,
+            branch_revision: branch.revision,
+            writer_epoch: store
+                .workspace_writer(actor, None, &session.workspace_id)?
+                .writer_epoch,
+            turn_id: 1,
+            sender: "r9g1a1g1".into(),
+            target: "r9g1a1g1".into(),
+            message_id: 1,
+            payload_sha256: format!("{:x}", Sha256::digest(b"write")),
+            priority: 0,
+            participant: None,
+        };
+        let receipt = store.prepare_web_input(actor, input.clone(), &identity, &web)?;
+        store.actor_input_transition(actor, &input, Prepared, Accepted)?;
+        store.actor_input_transition(actor, &input, Accepted, Dispatching)?;
+        let (_, journal) = store.activate(actor, &session.id, &branch.id)?;
+        store
+            .run_web_input(
+                &session.id,
+                &branch.id,
+                receipt.run_id,
+                journal_write_intent(&journal, identity.clone()),
+            )
+            .await;
+        if !interrupted {
+            let mut cancelled = delegated_turn("write", &identity, Outcome::Cancelled, vec![]);
+            cancelled.needs_reconciliation = true;
+            cancelled.tool_records.push(ToolRecord {
+                authored: None,
+                call: ToolCall {
+                    id: "call1".into(),
+                    name: "write".into(),
+                    arguments: serde_json::json!({"path":"file.txt","content":"x"}),
+                },
+                effect: ToolEffect::Write,
+                execution_site: "local".into(),
+                status: ToolStatus::Interrupted,
+                output: None,
+            });
+            journal.finish(cancelled).await?;
+        }
+        drop(journal);
+        drop(store);
+
+        let store = SessionStore::open(&temp.0)?;
+        let (view, journal) = store.activate(actor, &session.id, &branch.id)?;
+        let fact = || store.actor_input_fact(actor, &session.id, &input.request_id);
+        assert!(view.history.needs_reconciliation);
+        assert_eq!(fact()?.state, Dispatching);
+        if !interrupted {
+            let (_, other) = store.activate(actor, &session.id, &sibling.id)?;
+            assert!(other.acknowledge("wrong branch".into()).await.is_err());
+            assert!(journal.view()?.history.needs_reconciliation);
+        }
+        journal.acknowledge("inspected write".into()).await?;
+        assert_eq!(
+            fact()?.state,
+            if interrupted { Dispatching } else { Settled }
+        );
+        assert!(!journal.view()?.history.needs_reconciliation);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn autonomous_retry_policy() -> RetryPolicy {
     RetryPolicy {
         mode: RetryMode::Autonomous,

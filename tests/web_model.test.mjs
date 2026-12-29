@@ -81,16 +81,39 @@ test('settled delivery needs its own visible Turn to confirm completion', () => 
   assert.match(followupSettlement(view,receipt), /Inspect Turn 4/);
   assert.equal(followupSettlement(view,{...receipt,queue:{state:'accepted'}}), null);
 });
+test('editing or moving a pending follow-up preserves Session inspection, never original-key Resume', () => {
+  const saved = {session_id:'s', branch_id:'b'};
+  const interrupted = snapshot({instance:'reopened', revision:9, saved, needs_reconciliation:true});
+  const reviewed = {...interrupted, revision:10, needs_reconciliation:false};
+  for (const revision of [1, 2, 3]) {
+    const receipt = {...saved, queue:{state:'pending', revision, turn_id:null}};
+    assert.deepEqual(followupInspectionTarget(interrupted, receipt),
+      {expected_instance:'reopened', expected_revision:9, ...saved});
+    assert.equal(followupResumeTarget(interrupted, receipt), null);
+    assert.equal(followupInspectionTarget(reviewed, receipt), null);
+    if (revision > 1) assert.equal(followupResumeTarget(reviewed, receipt), null);
+  }
+});
+test('follow-up inspection requires a valid pending receipt on the visible idle branch', () => {
+  const saved = {session_id:'s', branch_id:'b'};
+  const view = snapshot({saved, needs_reconciliation:true});
+  const queue = {state:'pending', revision:2, turn_id:null};
+  const receipt = {...saved, queue};
+  for (const changed of [{busy:true}, {pending:{run_id:2}}, {instance:''}, {revision:-1},
+      {saved:null}, {saved:{...saved, branch_id:'other'}}, {saved:{...saved, session_id:'other'}}]) {
+    assert.equal(followupInspectionTarget({...view, ...changed}, receipt), null);
+  }
+  for (const revision of [undefined, 0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(followupInspectionTarget(view, {...receipt, queue:{...queue, revision}}), null);
+  }
+  for (const invalid of [null, {...queue, state:'claimed'}, {...queue, turn_id:4}]) {
+    assert.equal(followupInspectionTarget(view, {...receipt, queue:invalid}), null);
+  }
+});
 test('explicit Resume requires an unedited pending receipt on the visible idle branch', () => {
   const original = {session_id:'s', branch_id:'b'};
   const pending = {...original, queue:{state:'pending', revision:1, turn_id:null}};
   const view = snapshot({saved:original});
-  assert.equal(followupInspectionTarget(view, pending), null);
-  const interrupted = {...view, needs_reconciliation:true};
-  assert.deepEqual(followupInspectionTarget(interrupted, pending),
-    {expected_instance:'i', expected_revision:0, session_id:'s', branch_id:'b'});
-  assert.equal(followupInspectionTarget({...interrupted, busy:true}, pending), null);
-  assert.equal(followupInspectionTarget({...interrupted, saved:{...original, branch_id:'other'}}, pending), null);
   assert.deepEqual(followupResumeTarget(view, pending), {expected_instance:'i', expected_revision:0});
   for (const changed of [{busy:true}, {pending:{run_id:2}}, {needs_reconciliation:true},
       {saved:null}, {saved:{...original,branch_id:'other'}}, {saved:{...original,session_id:'other'}}]) {

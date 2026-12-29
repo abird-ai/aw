@@ -49,6 +49,12 @@ impl PublishedFollowup {
         self.after
     }
 
+    /// True only for an explicit selection of this exact current revision.
+    /// A lookup by the original Send key never confirms replacement text.
+    pub fn revision_selected(&self) -> bool {
+        matches!(self.selection, Selection::Pending { .. })
+    }
+
     pub(crate) fn require_receiver(
         &self,
         store: &SessionStore,
@@ -86,11 +92,21 @@ impl PublishedFollowup {
                 }
                 op.require_revision_in(connection)?;
                 let next = pending_turn_in(connection, owner, branch)?;
+                if self.after.is_some() {
+                    op.authorize_in(connection, AgentPermission::Manage)?;
+                    crate::context::authorize_tree(connection, session, owner)?;
+                    crate::history_owner::source::require_private_audience(
+                        connection,
+                        session,
+                        &crate::session_owner_user(connection, session)?,
+                    )?;
+                }
                 let (current, send) = actor_queue::pending_followup_in(
                     connection,
                     agent_owner::AgentKey::new(&branch.session_id, &branch.id),
                     &self.queue.request_id,
                     self.queue.revision,
+                    self.after.map(|_| owner),
                 )?;
                 if send != op.locator.request_id || current != self.expected || next != *turn {
                     return Err(Error::Conflict("pending Followup or next Turn changed"));
@@ -224,6 +240,30 @@ impl crate::SessionHandle {
         id: &str,
         revision: u64,
     ) -> Result<crate::PublishedFollowup> {
+        self.select_followup(id, revision, false)
+            .map(|(item, _)| item)
+    }
+
+    /// Select a private browser publication and its own original web Turn.
+    /// Explicit execution still requires that Turn's exact account and grants.
+    pub fn web_followup_revision(
+        &self,
+        id: &str,
+        revision: u64,
+    ) -> Result<(crate::WebReceipt, PublishedFollowup)> {
+        let (item, receipt) = self.select_followup(id, revision, true)?;
+        Ok((
+            receipt.ok_or(Error::Conflict("browser receipt unavailable"))?,
+            item,
+        ))
+    }
+
+    fn select_followup(
+        &self,
+        id: &str,
+        revision: u64,
+        browser: bool,
+    ) -> Result<(PublishedFollowup, Option<crate::WebReceipt>)> {
         if revision == 0 || !crate::is_sha256_id(id, "hi_") {
             return Err(Error::Denied(
                 "expected a published Followup ID and revision",
@@ -248,7 +288,24 @@ impl crate::SessionHandle {
         let tx = db(connection.transaction())?;
         actor_queue::require_metadata_owner_in(&tx, caller, agent.session)?;
         agent_owner::authorize_permission(&tx, caller, agent, AgentPermission::View)?;
-        let (expected, send) = actor_queue::pending_followup_in(&tx, agent, id, revision)?;
+        let receipt = if browser {
+            self.require_web_editor_in(&tx, &branch)?;
+            let original = actor_queue::web::registered_in(&tx, caller, agent, id)?;
+            let receipt =
+                SessionStore::authorized_web_receipt_in(&tx, caller, &original.request, None)?
+                    .filter(|r| {
+                        r.turn_id == Some(original.after)
+                            && r.session_id == agent.session
+                            && r.branch_id == agent.branch
+                            && r.input_id.is_some()
+                    })
+                    .ok_or(Error::Conflict("original browser receipt changed"))?;
+            Some(receipt)
+        } else {
+            None
+        };
+        let (expected, send) =
+            actor_queue::pending_followup_in(&tx, agent, id, revision, browser.then_some(caller))?;
         let locator = locator_in(&tx, agent.session, &send)?
             .filter(|l| {
                 l.kind == HostOperationKind::InputsSend
@@ -276,16 +333,19 @@ impl crate::SessionHandle {
         agent_owner::require_future_admission(&tx, agent)?;
         crate::model_agent_pause::require_future_admission(&tx, agent.session, agent.branch)?;
         db(tx.commit())?;
-        Ok(PublishedFollowup {
-            operation,
-            selection: Selection::Pending { branch, turn },
-            queue: ActorQueueView::from(&expected),
-            expected,
-            execution: None,
-            after: None,
-            access,
-            generation,
-        })
+        Ok((
+            PublishedFollowup {
+                operation,
+                selection: Selection::Pending { branch, turn },
+                queue: ActorQueueView::from(&expected),
+                expected,
+                execution: None,
+                after: receipt.as_ref().and_then(|r| r.turn_id),
+                access,
+                generation,
+            },
+            receipt,
+        ))
     }
 }
 

@@ -118,7 +118,7 @@ pub use actor_queue::{
     job_event_queue_id, model_queue_disposition_id, model_queue_request_id,
     queued_input_request_id, ActorQueueFact, ActorQueueRequest, ActorQueueView, AgentSendAdmission,
     ClaimedQueueInput, InputActivity, InputDelivery, InputExecution, QueueAdmission, QueueClaim,
-    QueueDriverInput, QueueState, QueueTarget,
+    QueueDriverInput, QueueState, QueueTarget, WebFollowup,
 };
 pub use agent_extension_state::{AgentExtensionState, StateSnapshot};
 pub use agent_host::{

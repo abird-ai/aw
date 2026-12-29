@@ -3392,7 +3392,7 @@ CREATE TABLE agent_input_mutation_replay (
 CREATE INDEX agent_input_mutation_replay_target
     ON agent_input_mutation_replay(session_id,branch_id,updated_at,request_id);
 
--- Exact reverse lookup for untargeted, self-authored host Sends. Never
+-- Exact reverse lookup for singleton, self-authored host Sends. Never
 -- infer authorship from a Queue ID or copy a label to replacement ciphertext.
 CREATE TABLE self_followups (
     queue_id TEXT PRIMARY KEY,
@@ -3402,10 +3402,20 @@ CREATE TABLE self_followups (
     origin TEXT NOT NULL CHECK(origin IN ('unknown','human','automation','agent')),
     tags_json TEXT NOT NULL CHECK(length(tags_json)<=1585 AND json_valid(tags_json)
         AND json_type(tags_json)='array' AND json_array_length(tags_json)<=16),
+    -- Original private browser delivery, independent of text attribution.
+    web_receipt INTEGER REFERENCES web_requests(seq),
     FOREIGN KEY(actor_user_id,send_id)
         REFERENCES agent_input_mutation_replay(actor_user_id,request_id)
         ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
 ) WITHOUT ROWID;
+
+CREATE TRIGGER self_followups_web_immutable_update BEFORE UPDATE ON self_followups
+WHEN OLD.web_receipt IS NOT NULL OR NEW.web_receipt IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'browser delivery is immutable'); END;
+
+CREATE TRIGGER self_followups_web_immutable_delete BEFORE DELETE ON self_followups
+WHEN OLD.web_receipt IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'browser delivery is immutable'); END;
 
 -- Event delivery
 

@@ -243,40 +243,59 @@ impl crate::SessionHandle {
             return Ok(None);
         }
         let branch = self.branch()?;
-        let session = self.session_id();
-        let actor = self.actor();
-        store.read_agent_snapshot(|tx| {
-            crate::authorize(tx, session, actor, true)?;
-            let agent = crate::agent_owner::AgentKey::new(session, &branch.id);
-            for permission in [crate::AgentPermission::View, crate::AgentPermission::Submit] {
-                crate::agent_owner::authorize_permission(tx, actor, agent, permission)?;
-            }
-            let turn = crate::session_in(tx, session)?.next_turn;
-            let balances = if let Some((scope, balances)) = report {
-                require_owner_scope(tx, scope)?;
-                Some(balances)
-            } else {
-                None
-            };
-            store.evaluate_budget(
-                tx,
-                ChatStep {
-                    session,
-                    branch: &branch.id,
-                    turn,
-                    actor,
-                    retry: None,
-                },
-                crate::now(),
-                None,
-                None,
-                balances,
-            )
-        })
+        let agent = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        store.read_agent_snapshot(|tx| store.next_budget_in(tx, self.actor(), agent, report))
     }
 }
 
 impl SessionStore {
+    pub(crate) fn next_chat_budget_block_in(
+        &self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        agent: crate::agent_owner::AgentKey<'_>,
+    ) -> Result<Option<ChatBudgetBlock>> {
+        if self.inner.chat_budgets.get().is_none() {
+            return Ok(None);
+        }
+        self.next_budget_in(tx, actor, agent, None)
+    }
+
+    fn next_budget_in(
+        &self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        agent: crate::agent_owner::AgentKey<'_>,
+        report: Option<(&StoreScope, &mut Vec<ChatBalance>)>,
+    ) -> Result<Option<ChatBudgetBlock>> {
+        let session = agent.session;
+        crate::authorize(tx, session, actor, true)?;
+        for permission in [crate::AgentPermission::View, crate::AgentPermission::Submit] {
+            crate::agent_owner::authorize_permission(tx, actor, agent, permission)?;
+        }
+        let turn = crate::session_in(tx, session)?.next_turn;
+        let balances = if let Some((scope, balances)) = report {
+            require_owner_scope(tx, scope)?;
+            Some(balances)
+        } else {
+            None
+        };
+        self.evaluate_budget(
+            tx,
+            ChatStep {
+                session,
+                branch: agent.branch,
+                turn,
+                actor,
+                retry: None,
+            },
+            crate::now(),
+            None,
+            None,
+            balances,
+        )
+    }
+
     fn chat_budget_policy(&self) -> Result<&ChatBudgetPolicy> {
         self.inner
             .chat_budgets

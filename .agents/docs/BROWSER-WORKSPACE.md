@@ -251,8 +251,8 @@ matching inputs are available through **Previous** and **Next**.
   replaces a draft or reattaches files.
 - Human messages include human steers in mixed Turns. All-human Turns
   excludes a Turn with even one unknown or automated update. A fresh
-  private browser submission, incorporated answer, steer or queued
-  follow-up carries its source through restart. Replaying a receipt
+  private browser submission, incorporated answer, steer or unedited
+  queued follow-up carries its source through restart. Replaying a receipt
   can't relabel a Unix submission or previously staged draft.
 - Search uses the exact displayed saved history and current permissions.
   Results clear on a view change. Team, shared and read-only Agent views
@@ -269,7 +269,17 @@ A receipt miss describes what the owner can see at lookup time. Explicit retry u
 
 The single-user `aw web` workspace can use its owned disk Session. A paired `aw agent --web-serve` started with a Unix socket can use its shared foreground Actor. For an eligible private prompt on either Linux owner, Conversation offers **Steer** beside **Stop**. Type the change in the composer and click **Steer** while the original Turn is running. The owner stages that text for the exact Turn and applies it at an eligible boundary. **Check status** distinguishes acceptance from application. A lost response can be looked up after reload by the original prompt and gesture IDs. An explicit retry uses the original text and plan revision while they remain in the tab. A different draft stays in the composer.
 
-**Queue follow-up** sends the draft to the same Agent as a separate Input. The current Turn keeps working. After it completes successfully, the owner can claim the queued Input and start a new Turn even if the browser has disconnected. The follow-up receipt identifies the queued Input immediately and shows its Turn number once the journal records that exact Input. Each tab retains the latest follow-up key and steering key separately. **Check status** reads the original receipt.
+**Queue follow-up** sends the draft to the same Agent as a separate Input
+without interrupting the current Turn. Once the owner confirms the Input
+is pending, you can queue another. After success, the live owner can start
+that Turn’s unchanged follow-ups in order, even if the browser disconnects
+while access remains valid. Conversation shows the follow-up Turn’s busy
+state and result, but not live **Steer** or **Stop** controls for it.
+
+Each tab keeps the latest follow-up and steering keys separately.
+**Check status** reads the original receipt. It reports a Turn number only
+when the journal links that exact Input to a Run without an intervening
+move or edit.
 
 A settled delivery does not imply a successful answer. Status uses the
 exact visible Session, branch and Turn, never the most recent reply.
@@ -277,13 +287,51 @@ Cancelled, incomplete and failed Turns are distinct. Without matching Turn
 evidence, the result stays unconfirmed. A failed Turn or one requiring
 inspection does not automatically consume the next queued Input.
 
-Browser follow-ups are tied to their original Turn. They are not editable
-by [native pending controls](CLI.md#manage-a-pending-follow-up), including
-move, pull and drop. Editing a new draft doesn't change an accepted Send.
-
-**Stop** stops the original Turn. Its pending follow-up stays queued. After an owner restart, reopen the original saved Session and branch and check the receipt. When a stopped Process requires inspection, review its actual file and process effects and any other outstanding effects in the Session. **Acknowledge inspected effects** records that Session-wide review. **Resume follow-up** is a separate action that runs just the exact pending Input. A second pending Input needs its own explicit resume after restart. Resume requires the original model/account identity, current authorization and an idle Agent. A changed queue entry, an earlier entry at the head of the queue, or an unresolved execution hazard prevents that claim. The participant can see the second Turn’s busy state and its final answer in the conversation. Live browser steering and stopping of that successor are still open. [Stock queue check](../../examples/sdk-client/test_web_followup.py)
+**Stop** leaves pending follow-ups queued. After an owner restart, reopen
+the original saved Session and branch. Review any outstanding file, process
+and other effects across the Session before choosing **Acknowledge inspected
+effects**. This can close the preceding Actor Input only when the journal
+proves its terminal outcome. It never starts a successor. A failed Actor
+owner also requires a restart and a fresh check. The receipt’s **Resume
+follow-up** can run only the original pending revision (1). Even a move
+rules out Resume, not inspection. [Stock queue check](../../examples/sdk-client/test_web_followup.py)
 
 This path uses the Agent’s bound account and model. A paired HTTP-only owner without an attached Actor, memory-only Sessions, alternate accounts or models, imported Sessions, prompts above the 64 KiB Actor limit and retry operations keep their existing submit behavior. On restart, a receipt for an Actor-backed prompt identifies its original Input. It gains a Turn ID once the journal starts that Turn. A stopped pre-dispatch Input is interrupted and the branch can accept a new explicit prompt. Execution whose effects might have begun requires inspection. [Stock owner qualification](../../examples/sdk-client/test_web_steer.py)
+
+### Manage pending browser follow-ups
+
+In an authenticated browser, choose **Open Queue** beside the composer
+on the current saved, idle private Agent. It lists only pending follow-ups
+registered through that Agent’s private browser composer. [Native pending
+controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound items.
+
+- **Check limits and retries** shows any budget hold for the next ordinary
+  Turn and up to 16 retry waits. Times are local. A due time is not permission
+  to run. The check neither claims work nor reveals shared balances.
+- Select a row by original Turn and revision to preview its text. Opening
+  the list alone does not fetch the text.
+- **Move up** / **Move down** change the order. **Edit → Save** replaces
+  the queued text, not your draft. Both advance the item’s revision.
+- **Copy to draft** fills an empty private composer without sending or
+  removing the follow-up. Confirm **Drop…** to remove it without changing
+  your draft.
+- **Next** marks the actual mailbox head. If another Input blocks delivery,
+  even the first visible row won’t have this label. Preview **Next** and
+  choose **Run next** to request just that revision, including after a move
+  or edit. Like Resume, it requires the original account and model, current
+  permissions and no unresolved effects.
+
+An interrupted original request can leave editable follow-ups that aren't
+runnable. **Run next** never acknowledges an unresolved predecessor.
+After a local restart, use it rather than Resume if the same personal
+profile was registered in a different order. It can't transfer the prompt
+to a different account or model.
+
+If the Run reply is lost, use **Open Queue → Check delivery** while the
+page stays open. It checks the revision you selected, even if the row has
+left the Queue. **Show Turn** requires a journal link to the original Turn
+in this conversation. Neither checking nor running one item drains the rest.
+Refresh after a lost edit, move or drop reply; don't repeat it blindly.
 
 ## Attach media to a private prompt
 
@@ -303,7 +351,7 @@ On a private Actor-backed web Turn, an application can grant the native `ask_use
 
 In Conversation, choose a suggestion or type a free-text reply in the question card and select **Send answer**. The main composer keeps its own draft. Reconnecting recovers open questions from the original Turn. The owner binds one answer to each tool call and delivers it at the next eligible steering boundary. An unanswered optional question closes when that Turn ends. A reply carries text and grants no permission to execute an action. [Stock coding workflow](../../examples/sdk-client/test_web_question.py)
 
-For a required question, **Send answer** releases the waiting call. The next model decision receives the reply before selecting a dependent tool. **Skip and end Turn** stops that continuation. **Stop** also ends the Turn. While the required question is waiting, Queue and Stop remain available and the browser holds other steering drafts. A failed or cancelled Turn can still require effect inspection. The owner records the interrupted question as a Control call and retains any earlier Process records. By default the stock owner gives a tool up to 30 seconds, or the remaining Turn time if shorter. Refreshing the browser reconnects to the same live wait. After owner restart, the original request and call IDs can recover the recorded outcome. Resuming unanswered work across an owner restart is open.
+For a required question, **Send answer** releases the waiting call. The next model decision receives the reply before selecting a dependent tool. **Skip and end Turn** stops that continuation. **Stop** also ends the Turn. While the required question is waiting, **Queue follow-up** and **Stop** remain available and the browser holds other steering drafts. A failed or cancelled Turn can still require effect inspection. The owner records the interrupted question as a Control call and retains any earlier Process records. By default the stock owner gives a tool up to 30 seconds, or the remaining Turn time if shorter. Refreshing the browser reconnects to the same live wait. After owner restart, the original request and call IDs can recover the recorded outcome. Resuming unanswered work across an owner restart is open.
 
 ## Approve a native file write
 

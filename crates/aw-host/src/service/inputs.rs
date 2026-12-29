@@ -97,6 +97,7 @@ pub struct Inputs<'a, R: ?Sized> {
     store: &'a SessionStore,
     runtime: &'a R,
     source: Source,
+    web_receipt: Option<u64>,
 }
 
 impl Service {
@@ -107,6 +108,7 @@ impl Service {
             store: &self.store,
             runtime: &(),
             source: Source::default(),
+            web_receipt: None,
         }
     }
 
@@ -120,6 +122,7 @@ impl Service {
             store: &self.store,
             runtime,
             source: Source::default(),
+            web_receipt: None,
         }
     }
 }
@@ -330,6 +333,13 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         self
     }
 
+    /// Only for a trusted private browser's fresh Add and keyed Followup Send.
+    /// The original receipt sequence is not part of the operation identity.
+    pub fn with_web_followup_receipt(mut self, receipt: u64) -> Self {
+        self.web_receipt = Some(receipt);
+        self
+    }
+
     /// Send once through original custody; replay never resolves or wakes a route.
     pub fn send_keyed<'c>(
         &self,
@@ -342,7 +352,7 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let call = context.into().enter()?;
         let context = call.origin;
         let canonical = context.resolve_agent(reference)?;
-        let prepared = match self.store.host_inputs_prepare_send(
+        let mut prepared = match self.store.host_inputs_prepare_send(
             context.caller,
             context.state_origin(),
             canonical,
@@ -355,6 +365,9 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
                 (*prepared).with_followup_source(self.source.clone())
             }
         };
+        if let Some(receipt) = self.web_receipt {
+            prepared = prepared.with_web_followup_receipt(receipt);
+        }
         self.publish_send(
             call,
             canonical,

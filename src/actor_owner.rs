@@ -292,6 +292,10 @@ impl WriterEpochFence for DurableFence {
             .actor_input_writer_fence(&self.owner, &self.session, self.epoch)
     }
 }
+
+pub(crate) const RESTART_REQUIRED: &str = "Execution blocked: restart the Actor owner, then \
+    recheck the original Input and any outstanding effects. Do not replay.";
+
 #[derive(Default)]
 struct State {
     input: Option<ActorInputAdmission>,
@@ -1330,12 +1334,8 @@ impl Service {
                 "queue-derived Input IDs are reserved for owning Runtime",
             ));
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
-        if state.poisoned || state.busy || state.input.is_some() || (state.claiming && !from_queue)
-        {
+        let mut state = self.input_state()?;
+        if state.busy || state.input.is_some() || (state.claiming && !from_queue) {
             return Err(Error::Conflict("Actor owner has unsettled accepted Input"));
         }
         self.verify_rpc_agent(agent)?;
@@ -2362,9 +2362,27 @@ impl Service {
         self.controller.validate_agent_binding(agent)
     }
 
+    // Durable inspection cannot repair this Runtime's interrupted claim.
+    // Keep the check off metadata reads and inspection dispositions.
+    fn input_state(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Storage(RESTART_REQUIRED))?;
+        if state.poisoned {
+            return Err(Error::Conflict(RESTART_REQUIRED));
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn require_live_input_owner(&self) -> Result<()> {
+        self.input_state().map(drop)
+    }
+
     /// Refuse preparatory work for a new Input while any branch still
     /// holds an unsettled one. Submission rechecks in the writer transaction.
     pub fn preflight_bound_input(&self, agent: &Agent) -> Result<()> {
+        self.require_live_input_owner()?;
         self.verify_rpc_agent(agent)?;
         self.store
             .require_settled_actor_inputs(&self.owner, &self.session, self.epoch.get())
@@ -2413,6 +2431,7 @@ impl Service {
     /// Check a fresh prompt on the current Agent before routing. Unlike
     /// a retry fork, this requires admission on the current branch.
     pub fn preflight_bound_text(&self, agent: &Agent, text: &str) -> Result<()> {
+        self.require_live_input_owner()?;
         let id = self.checked_text_id(agent, text)?;
         if let Some(state) = self.store.preflight_actor_input_slot(
             &self.owner,
@@ -2843,11 +2862,8 @@ impl Service {
             .lock()
             .map_err(|_| Error::Storage("Actor owner Queue admission lock poisoned"))?;
         {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| Error::Storage("Actor owner lock poisoned"))?;
-            if state.poisoned || state.busy || state.input.is_some() || state.claiming {
+            let mut state = self.input_state()?;
+            if state.busy || state.input.is_some() || state.claiming {
                 return Err(Error::Conflict(
                     "another accepted Input or uncertain queue claim exists",
                 ));
@@ -3612,11 +3628,8 @@ impl Service {
         self.verify_rpc_agent(agent)?;
         let mut web_has_options = false;
         let admission = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?;
-            if state.poisoned || state.busy || state.claiming {
+            let mut state = self.input_state()?;
+            if state.busy || state.claiming {
                 return Err(Error::Conflict(
                     "Actor owner needs inspection or is already running",
                 ));
@@ -6477,6 +6490,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fact.state, InputAdmissionState::Inspected);
+        assert_eq!(f.owner.fact("paid_1").unwrap(), fact);
+        for check in [
+            f.owner.preflight_bound_input(&f.agent),
+            f.owner.preflight_bound_text(&f.agent, "new prompt"),
+        ] {
+            assert!(matches!(check, Err(Error::Conflict(RESTART_REQUIRED))));
+        }
         assert_eq!(f.calls.load(Ordering::SeqCst), 1);
         assert!(f.owner.run_once(&mut f.agent, |_| Ok(())).await.is_err());
     }

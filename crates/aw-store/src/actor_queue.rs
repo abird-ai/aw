@@ -22,6 +22,8 @@ use zeroize::Zeroizing;
 
 #[cfg(all(test, unix))]
 mod tests;
+pub(crate) mod web;
+pub use web::WebFollowup;
 
 pub(super) const ACTION: &str = "actor.queue";
 const MOVE_ACTION: &str = "actor.queue.move";
@@ -967,6 +969,12 @@ impl MailboxOrder {
         }
     }
 
+    fn ordered(&self) -> impl Iterator<Item = &ActorQueueFact> {
+        let mut pending: Vec<_> = self.live.values().collect();
+        pending.sort_unstable_by_key(|(position, _)| *position);
+        pending.into_iter().map(|(_, fact)| fact)
+    }
+
     fn next_pending(
         self,
         turn: u64,
@@ -1352,8 +1360,12 @@ pub(crate) fn pending_followup_in(
     agent: crate::agent_owner::AgentKey<'_>,
     id: &str,
     revision: u64,
+    browser: Option<&PrincipalId>,
 ) -> Result<(ActorQueueFact, String)> {
-    let (fact, send) = self_followup_in(c, agent, id, revision)?;
+    let after = browser
+        .map(|actor| web::registered_in(c, actor, agent, id).map(|r| r.after))
+        .transpose()?;
+    let (fact, send) = self_followup_in(c, agent, id, revision, after)?;
     if fact.state != QueueState::Pending || fact.claim.is_some() {
         return Err(Error::Conflict(
             "expected exact pending Input on this branch",
@@ -1370,6 +1382,7 @@ fn self_followup_in(
     agent: crate::agent_owner::AgentKey<'_>,
     id: &str,
     revision: u64,
+    after: Option<u64>,
 ) -> Result<(ActorQueueFact, String)> {
     let user = crate::session_owner_user(c, agent.session)?;
     // Turn-bound Sends also record private attribution and publish Auto.
@@ -1382,8 +1395,9 @@ fn self_followup_in(
            AND m.operation='send' AND m.state='applied'
            AND json_array_length(m.result_json,'$.sent')=1
            AND json_extract(m.result_json,'$.sent[0].intent.kind')='followup'
-           AND json_type(m.result_json,'$.sent[0].intent.after')='null'",
-            params![id, user, agent.session, agent.branch],
+           AND json_type(m.result_json,'$.sent[0].intent.after') IN ('null','integer')
+           AND json_extract(m.result_json,'$.sent[0].intent.after') IS ?5",
+            params![id, user, agent.session, agent.branch, after],
             |row| row.get::<_, String>(0),
         )
         .optional())?
@@ -1441,6 +1455,18 @@ fn local_input_in(
     Ok(custody)
 }
 
+#[derive(Clone, Copy)]
+enum Editor {
+    Native(u64),
+    Web,
+}
+
+impl Editor {
+    fn browser(self, handle: &crate::SessionHandle) -> Option<&PrincipalId> {
+        matches!(self, Self::Web).then(|| handle.actor())
+    }
+}
+
 enum PendingOp<'a> {
     Editor(&'a str),
     Discard(&'a str),
@@ -1459,7 +1485,7 @@ fn discardable_input_in(
         .filter(|fact| fact.request.recipient() == agent)
         .ok_or(Error::Denied("expected a Queue Input on this branch"))?;
     if old.request.target == QueueTarget::Auto {
-        return pending_followup_in(c, agent, id, revision).map(|(fact, _)| fact);
+        return pending_followup_in(c, agent, id, revision, None).map(|(fact, _)| fact);
     }
     require_projection_owner(id, None)?;
     let QueueCustody {
@@ -1481,6 +1507,18 @@ fn discardable_input_in(
         return Err(Error::Conflict("expected a stale pending Exact Input"));
     }
     Ok(fact)
+}
+
+fn editor_text<'a>(bytes: &'a [u8], old: &ActorQueueFact) -> Result<&'a str> {
+    if hash_payload(bytes) != old.payload_sha256 {
+        return Err(Error::Denied("queued private payload digest mismatch"));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Denied("queued private payload is not UTF-8"))?;
+    if !safe_editor_text(text) {
+        return Err(Error::Denied("queued Input is not safe editor text"));
+    }
+    Ok(text)
 }
 
 fn safe_editor_text(text: &str) -> bool {
@@ -1834,8 +1872,6 @@ impl crate::SessionHandle {
                     order.record(fact, outstanding);
                 }
             })?;
-            let mut pending: Vec<_> = order.live.into_values().collect();
-            pending.sort_unstable_by_key(|(position, _)| *position);
             let observe = |turn| {
                 match crate::turn_observation::metadata_for_view_in(tx, actor, key, turn) {
                     Ok(Some(run)) => Ok(Some(InputExecution {
@@ -1860,15 +1896,15 @@ impl crate::SessionHandle {
                 Some(turn) => observe(turn),
                 None => Ok(None),
             };
-            let mut outstanding = Vec::with_capacity(pending.len());
+            let mut outstanding = Vec::with_capacity(order.live.len());
             let mut accepted_executions = BTreeMap::new();
-            for (_, fact) in pending {
+            for fact in order.ordered() {
                 if fact.state == QueueState::Accepted {
-                    if let Some(run) = witnessed(&fact)? {
+                    if let Some(run) = witnessed(fact)? {
                         accepted_executions.insert(fact.request.request_id.clone(), run);
                     }
                 }
-                outstanding.push(ActorQueueView::from(&fact));
+                outstanding.push(ActorQueueView::from(fact));
             }
             let recent = recent
                 .into_iter()
@@ -1914,7 +1950,7 @@ impl crate::SessionHandle {
         &self,
         op: PendingOp<'_>,
         revision: u64,
-        writer_epoch: u64,
+        editor: Editor,
         apply: impl FnOnce(
             &SessionStore,
             rusqlite::Transaction<'_>,
@@ -1931,10 +1967,18 @@ impl crate::SessionHandle {
             self.owner_incarnation(),
         )?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        self.require_input_manager_in(&tx, agent, writer_epoch)?;
+        let writer_epoch = match editor {
+            Editor::Native(epoch) => {
+                self.require_input_manager_in(&tx, agent, epoch)?;
+                epoch
+            }
+            Editor::Web => self.require_web_editor_in(&tx, &branch)?,
+        };
         let all = events(&tx, agent.session)?;
         let old = match op {
-            PendingOp::Editor(id) => pending_followup_in(&tx, agent, id, revision)?.0,
+            PendingOp::Editor(id) => {
+                pending_followup_in(&tx, agent, id, revision, editor.browser(self))?.0
+            }
             PendingOp::Discard(id) => discardable_input_in(&tx, agent, &all, id, revision)?,
         };
         if old.request.writer_epoch != writer_epoch {
@@ -1953,13 +1997,17 @@ impl crate::SessionHandle {
         writer_epoch: u64,
         text: &str,
     ) -> Result<()> {
+        self.edit_followup(id, revision, Editor::Native(writer_epoch), text)
+    }
+
+    fn edit_followup(&self, id: &str, revision: u64, editor: Editor, text: &str) -> Result<()> {
         if !safe_editor_text(text) {
             return Err(Error::Limit("pending Input requires 1..65536 safe bytes"));
         }
         self.mutate_pending(
             PendingOp::Editor(id),
             revision,
-            writer_epoch,
+            editor,
             |store, tx, all, old| {
                 store.replace_pending_in(tx, self.actor(), all, old, text, old.request.priority)?;
                 Ok(())
@@ -1979,17 +2027,41 @@ impl crate::SessionHandle {
         anchor_revision: u64,
         before: bool,
     ) -> Result<()> {
+        self.move_followup(
+            id,
+            revision,
+            Editor::Native(writer_epoch),
+            anchor,
+            anchor_revision,
+            before,
+        )
+    }
+
+    fn move_followup(
+        &self,
+        id: &str,
+        revision: u64,
+        editor: Editor,
+        anchor: &str,
+        anchor_revision: u64,
+        before: bool,
+    ) -> Result<()> {
         if id == anchor {
             return Err(Error::Denied("pending Input cannot anchor itself"));
         }
         self.mutate_pending(
             PendingOp::Editor(id),
             revision,
-            writer_epoch,
+            editor,
             |store, tx, all, old| {
-                let (anchor_fact, _) =
-                    pending_followup_in(&tx, old.request.recipient(), anchor, anchor_revision)?;
-                if anchor_fact.request.writer_epoch != writer_epoch {
+                let (anchor_fact, _) = pending_followup_in(
+                    &tx,
+                    old.request.recipient(),
+                    anchor,
+                    anchor_revision,
+                    editor.browser(self),
+                )?;
+                if anchor_fact.request.writer_epoch != old.request.writer_epoch {
                     return Err(Error::Conflict("pending anchor writer changed"));
                 }
                 old.request.require_open_for_payload(&tx)?;
@@ -2021,7 +2093,7 @@ impl crate::SessionHandle {
         self.mutate_pending(
             PendingOp::Editor(id),
             revision,
-            writer_epoch,
+            Editor::Native(writer_epoch),
             |store, tx, _, old| {
                 store.retire_to_draft_in(tx, self.actor(), old, QueueState::Deleted, None)
             },
@@ -2110,7 +2182,7 @@ impl crate::SessionHandle {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
         self.require_input_manager_in(&tx, agent, writer_epoch)?;
-        let (old, _) = self_followup_in(&tx, agent, id, revision)?;
+        let (old, _) = self_followup_in(&tx, agent, id, revision, None)?;
         let claim = old
             .claim
             .as_ref()
@@ -2131,15 +2203,18 @@ impl crate::SessionHandle {
     /// Discard the displayed revision of a pending self-Followup or a local
     /// Exact Input that missed its Turn. Neither discloses nor retargets text.
     pub fn discard_pending_input(&self, id: &str, revision: u64, writer_epoch: u64) -> Result<()> {
-        self.mutate_pending(
+        self.discard_followup(
             PendingOp::Discard(id),
             revision,
-            writer_epoch,
-            |store, tx, _, old| {
-                let retired = revise_in(&tx, self.actor(), old.clone(), QueueState::Deleted, None)?;
-                store.commit_queue_retirement(tx, self.actor(), &retired)
-            },
+            Editor::Native(writer_epoch),
         )
+    }
+
+    fn discard_followup(&self, op: PendingOp<'_>, revision: u64, editor: Editor) -> Result<()> {
+        self.mutate_pending(op, revision, editor, |store, tx, _, old| {
+            let retired = revise_in(&tx, self.actor(), old.clone(), QueueState::Deleted, None)?;
+            store.commit_queue_retirement(tx, self.actor(), &retired)
+        })
     }
 }
 
@@ -2154,14 +2229,7 @@ impl SessionStore {
     ) -> Result<String> {
         let vault = self.existing_local_secret_store()?;
         let bytes = vault.get(&old.payload_ref)?;
-        if hash_payload(&bytes) != old.payload_sha256 {
-            return Err(Error::Denied("queued private payload digest mismatch"));
-        }
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| Error::Denied("queued private payload is not UTF-8"))?;
-        if !safe_editor_text(text) {
-            return Err(Error::Denied("queued Input is not safe editor text"));
-        }
+        let text = editor_text(&bytes, old)?;
         revise_in(&tx, owner, old.clone(), state, note)?;
         self.commit_and_wake(tx)?;
         // An unlink error must not lose the editor's only copy after commit.
@@ -2819,6 +2887,7 @@ impl SessionStore {
             Some(agent),
             input,
             |tx, process, turn, selected| {
+                web::require_selection_in(tx, selected, Some(identity), process, input)?;
                 if let QueueDriverInput::Followup(send) = input {
                     send.require_driver_in(tx, agent, identity, source)?;
                 }
@@ -2858,7 +2927,8 @@ impl SessionStore {
             source,
             receiver,
             QueueDriverInput::Next,
-            |tx, _, turn, _| {
+            |tx, process, turn, selected| {
+                web::require_selection_in(tx, selected, None, process, QueueDriverInput::Next)?;
                 if let Some(block) = self.chat_budget_block(
                     tx,
                     crate::chat_budget::ChatStep {

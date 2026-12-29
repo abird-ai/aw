@@ -1,6 +1,7 @@
 //! Private composer actions over the original Actor's staged Input plan.
 use super::*;
 pub(super) mod question;
+use aw_host::service::inputs::AddDisposition;
 use aw_store::{
     ActorQueueView, AgentInputAdd, AgentInputIntent, AgentInputMutationOperation,
     AgentInputMutationReceipt, AgentInputMutationState, AuthoritySteerState, HostOperationReceipt,
@@ -239,10 +240,10 @@ fn execute_for_receipt(
                 if !auth_alive(app) {
                     return Err(Error::Denied("browser access expired before Send"));
                 }
-                let source = if lock(&app.0.session.web_actor)
+                let same_owner = lock(&app.0.session.web_actor)
                     .as_ref()
-                    .is_some_and(|live| live.same_instance(&owner))
-                {
+                    .is_some_and(|live| live.same_instance(&owner));
+                let source = if same_owner {
                     prompt_input::composer_source(app)
                 } else {
                     Default::default()
@@ -253,7 +254,18 @@ fn execute_for_receipt(
                     disposition,
                     source,
                 );
-                receiver.inputs(&service).send_keyed(
+                let mut inputs = receiver.inputs(&service);
+                if action == Action::Followup
+                    && disposition == AddDisposition::Added
+                    && prompt_input::private_browser(app)
+                {
+                    let live = active_owner(app, &expected_instance, receipt, run_id, turn_id)?;
+                    if !same_owner || !live.same_instance(&owner) {
+                        return Err(Error::Conflict("foreground Actor owner changed"));
+                    }
+                    inputs = inputs.with_web_followup_receipt(receipt.run_id);
+                }
+                inputs.send_keyed(
                     &context,
                     &send_key,
                     canonical,
