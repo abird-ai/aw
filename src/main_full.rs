@@ -8551,6 +8551,12 @@ impl Host {
                             item.target, item.priority));
                         if let Some(&run) = activity.accepted_executions.get(&item.request_id) {
                             feedback.line(format_args!("    {} · delivery not finalized", describe(run)));
+                            if item.revision == 3 && run.status == aw_store::TurnStatus::Completed
+                                && run.attachment == aw_store::TurnAttachment::Attached
+                                && !activity.needs_reconciliation
+                            {
+                                feedback.line(format_args!("    Lost owner after completion? /pending reconcile ID REV · verify and close delivery only"));
+                            }
                         }
                     }
                     feedback.line(format_args!("Pending only: /pending edit ID REV TEXT · /pending move ID REV before|after ANCHOR ANCHOR_REV"));
@@ -8611,6 +8617,10 @@ impl Host {
                 feedback.line(format_args!("Moved pending input {} rev {} {side} {} rev {anchor_revision} · not sent.",
                     terminal::safe_text(id), revision + 1, terminal::safe_text(anchor)));
                 queued_prompt::show_changed_revision(id, revision + 1, feedback);
+            }
+            ["reconcile", id, revision] => {
+                let turn = handle.reconcile_accepted_input(id, number(revision)?, self.pending_writer_epoch()?)?;
+                feedback.line(format_args!("Finalized delivery of {} for completed Turn {turn} · nothing rerun or sent.", terminal::safe_text(id)));
             }
             ["discard" | "drop", id, revision] => {
                 let revision = number(revision)?;

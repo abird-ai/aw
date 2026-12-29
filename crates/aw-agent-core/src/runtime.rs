@@ -1158,7 +1158,8 @@ impl HostRuntime {
         let decision = self.apply_hooks(class, msg, next, entry.next_index)?;
         self.finish_hook(principal, epoch, entry.current_turn, class, next, decision)
     }
-    fn initial_authority_segment(
+    /// Pure derivation of the initial authority segment; does not authorize the Input.
+    pub fn initial_authority_segment(
         principal: &PrincipalId,
         key: ActorKey,
         binding: &SessionBinding,

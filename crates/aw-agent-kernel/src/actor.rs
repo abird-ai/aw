@@ -2,7 +2,7 @@
 //! Neither an ActorKey nor a process ID is authority: hosted callers must also
 //! validate their authenticated Session, principal, site and Envelope.
 use alloc::{string::String, vec::Vec};
-use core::num::NonZeroU64;
+use core::{fmt, num::NonZeroU64, str::FromStr};
 
 pub const MAX_ACTORS: usize = 64;
 pub const MAX_ACTOR_DEPTH: u8 = 8;
@@ -18,6 +18,40 @@ pub struct ActorKey {
     pub runtime: RuntimeKey,
     pub id: NonZeroU64,
     pub generation: NonZeroU64,
+}
+impl fmt::Display for ActorKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "r{}g{}a{}g{}",
+            self.runtime.id, self.runtime.generation, self.id, self.generation
+        )
+    }
+}
+impl FromStr for ActorKey {
+    type Err = Error;
+
+    fn from_str(label: &str) -> Result<Self, Self::Err> {
+        fn component(value: &str) -> Result<NonZeroU64, Error> {
+            if value.starts_with(['+', '0']) {
+                return Err(Error::InvalidKey);
+            }
+            value.parse().map_err(|_| Error::InvalidKey)
+        }
+
+        let label = label.strip_prefix('r').ok_or(Error::InvalidKey)?;
+        let (runtime, actor) = label.split_once('a').ok_or(Error::InvalidKey)?;
+        let (runtime_id, runtime_generation) = runtime.split_once('g').ok_or(Error::InvalidKey)?;
+        let (id, generation) = actor.split_once('g').ok_or(Error::InvalidKey)?;
+        Ok(Self {
+            runtime: RuntimeKey {
+                id: component(runtime_id)?,
+                generation: component(runtime_generation)?,
+            },
+            id: component(id)?,
+            generation: component(generation)?,
+        })
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorKind {

@@ -395,10 +395,7 @@ impl Drop for RunGuard {
     }
 }
 fn label(key: ActorKey) -> String {
-    format!(
-        "r{}g{}a{}g{}",
-        key.runtime.id, key.runtime.generation, key.id, key.generation
-    )
+    key.to_string()
 }
 /// Stage against the attached Actor without waking a background driver.
 /// The foreground host must explicitly claim the exact published Input.

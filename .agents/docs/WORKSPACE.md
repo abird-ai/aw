@@ -521,12 +521,13 @@ Enter Input commands on one line. Receipts appear outside model history.
 - `/pending pull ID REV` removes an unclaimed `Pending` item and returns
   its text to the composer. `/pending drop ID REV` (or `/pending discard ID REV`)
   deletes it without returning text.
-- After owner loss, `/pending recover ID REV` requires a `Claimed` or
-  `Accepted` follow-up that provably never reached dispatch or a Run.
-  Check the [pre-Run requirements](CLI.md#recover-an-interrupted-queue-delivery)
+- After owner loss, check the [delivery requirements](CLI.md#recover-an-interrupted-queue-delivery)
   in the next exclusive owner that fenced the claimant, before closing it.
-  Recovery marks the Queue and any matching Input `Inspected` together.
-  It never retries, requeues or advances later work.
+  Use `/pending recover ID REV` only **before dispatch or a Run**.
+  For an `Accepted` item showing `Completed` · `Attached` · `delivery not finalized`,
+  `/pending reconcile ID REV` can close that delivery without returning a
+  draft or running anything. The hint alone isn't proof. Inspect uncertain
+  outcomes rather than retrying.
 - **Pull and recover** require an otherwise empty composer and recovery
   buffer. Both return the actual text **unsent** after commit, not a saved
   draft. If you type while waiting, your newer draft stays in place. Clear

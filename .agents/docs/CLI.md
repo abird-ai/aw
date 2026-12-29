@@ -747,25 +747,34 @@ Agent blocks both.
 
 ### Recover an interrupted Queue delivery
 
-If the owner died **after claim but before a Run**, reopen the original
-private SQLite Session and Agent. Check `/pending` **before closing that
-process**. Use `/pending recover ID REV` with the current `Claimed` or
-`Accepted` revision, not the earlier `Pending` revision. The hint in
-`/pending` is not proof of eligibility.
+After owner loss, reopen the original private SQLite Session and Agent.
+Check `/pending` **before closing that process**. Use the current Queue ID
+and revision, not the earlier `Pending` revision. Hints don't prove eligibility.
 
-- Only the next exclusive owner that fenced the lost claimant can recover.
-  Recovery excludes live or cleanly stopped claimants, intervening owners,
-  direct opens, restored Stores and imported Sessions.
-- The same self-sent follow-up, Manage and writer checks apply. The original
-  context must still be idle and the reserved Turn still next across the
-  Session. Even a sibling Run can consume it. Competing deliveries, unsettled
-  Jobs or controls, and unresolved effects can block recovery.
-- `Claimed` requires no Actor Input yet or only its matching `Prepared` Input;
-  `Accepted` requires the matching `Accepted` Input. A `Dispatching` or
-  `Unknown` Input or an admitted Run requires separate inspection, even
-  without a visible answer.
-- Recovery marks the Queue and any matching Input `Inspected` together.
-  It doesn't retry, requeue or advance later messages.
+Both commands require the next exclusive owner that fenced the lost claimant.
+Live or cleanly stopped claimants, intervening owners, direct opens, restored
+Stores and imported Sessions don't qualify. The same self-sent follow-up,
+Manage and writer checks apply. Competing deliveries, unsettled Jobs or
+controls, and unresolved effects can block either command.
+
+- **Before dispatch or Run admission**, `/pending recover ID REV` requires
+  the original idle context and the reserved Turn still next across the
+  Session. `Claimed` requires no Actor Input yet or only its matching
+  `Prepared` Input; `Accepted` requires the matching `Accepted` Input.
+  Recovery marks the Queue and any matching Input `Inspected` together.
+- **After completion**, `/pending reconcile ID REV` closes only an unedited,
+  unmoved `Accepted` delivery (rev `3`). The journal must link that exact
+  Input (`Dispatching` or `Settled`) to the Session's latest Run, `Completed`
+  and `Attached` at the current branch head. Only one direct text request
+  with a confirmed answer qualifies: no Tool calls, controls or retries.
+  Reconciliation marks the Queue `Settled`, settling the Input if needed,
+  without returning a draft. If vault cleanup fails, recheck `/pending`:
+  settlement may have committed.
+
+Neither command retries, requeues or advances later messages.
+[`/pending retry TURN`](#scheduled-opening-step-retries) requests a new attempt.
+If dispatch or effects are uncertain, or a Run lacks that completion proof,
+inspect the original receipts instead. Don't resend.
 
 Both **pull** and **recover** need the matching SecretStore key, encrypted
 item and an otherwise empty interactive composer. They return the actual

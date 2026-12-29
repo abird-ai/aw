@@ -159,6 +159,25 @@ fn moves_and_edit_survive_reopen_and_respect_claim_fairness() -> Result<()> {
     Ok(())
 }
 
+fn claimed_input(queue: &ActorQueueFact, branch: &crate::BranchInfo) -> crate::ActorInputAdmission {
+    let claim = queue.claim.as_ref().unwrap();
+    crate::ActorInputAdmission {
+        request_id: queued_input_request_id(&branch.session_id, &queue.request.request_id),
+        session_id: branch.session_id.clone(),
+        branch_id: branch.id.clone(),
+        branch_head: branch.head.clone(),
+        branch_revision: branch.revision,
+        writer_epoch: claim.writer_epoch,
+        turn_id: claim.turn_id,
+        sender: claim.recipient_actor.clone(),
+        target: claim.recipient_actor.clone(),
+        message_id: claim.message_id,
+        payload_sha256: queue.payload_sha256.clone(),
+        priority: queue.request.priority,
+        participant: None,
+    }
+}
+
 #[test]
 fn lost_owner_inspects_only_exact_pre_dispatch_admissions_once() -> Result<()> {
     use actor_admission::InputAdmissionState::{
@@ -179,22 +198,7 @@ fn lost_owner_inspects_only_exact_pre_dispatch_admissions_once() -> Result<()> {
             .actor_queue_claim_next(&owner, &session.id, &branch.id, "local", "receiver", epoch)?
             .unwrap()
             .fact;
-        let claim = queue.claim.as_ref().unwrap();
-        let input = crate::ActorInputAdmission {
-            request_id: queued_input_request_id(&session.id, &queue.request.request_id),
-            session_id: session.id.clone(),
-            branch_id: branch.id.clone(),
-            branch_head: branch.head.clone(),
-            branch_revision: branch.revision,
-            writer_epoch: epoch,
-            turn_id: claim.turn_id,
-            sender: claim.recipient_actor.clone(),
-            target: claim.recipient_actor.clone(),
-            message_id: claim.message_id,
-            payload_sha256: queue.payload_sha256.clone(),
-            priority: queue.request.priority,
-            participant: None,
-        };
+        let input = claimed_input(&queue, &branch);
         store.actor_input_prepare(&owner, input.clone())?;
         if state != Prepared {
             queue = store
@@ -258,6 +262,236 @@ fn lost_owner_inspects_only_exact_pre_dispatch_admissions_once() -> Result<()> {
         assert!(store.actor_input_prepare(&owner, input.clone()).is_err());
         let activity = handle.input_activity()?;
         assert!(activity.outstanding.is_empty() && activity.latest_run.is_none());
+    }
+    Ok(())
+}
+
+fn queue_receiver(
+    owner: &PrincipalId,
+    session: &str,
+    epoch: u64,
+) -> Result<(
+    aw_agent_core::control::AgentSessionController,
+    aw_agent_kernel::actor::ActorKey,
+)> {
+    use aw_agent_core::runtime::{HostRuntime, SessionBinding};
+    use aw_agent_kernel::{
+        actor::RuntimeKey,
+        envelope::{Access, Budget, EnvelopeSpec, Network},
+    };
+    use std::{
+        num::NonZeroU64,
+        sync::{Arc, Mutex},
+    };
+
+    let key = RuntimeKey {
+        id: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let mut runtime = HostRuntime::new(owner.clone(), "local", key, 2, 2)?;
+    let writer = NonZeroU64::new(epoch);
+    let actor = runtime.bind_agent(
+        owner,
+        SessionBinding::from_trusted_host(session, writer)?,
+        None,
+        EnvelopeSpec {
+            actor: owner.as_str().into(),
+            site: "local".into(),
+            revision: 1,
+            access: Access::ReadWrite,
+            network: Network::Deny,
+            process: false,
+            tty: false,
+            microphone: false,
+            speaker: false,
+            budget: Budget {
+                max_model_rounds: 8,
+                max_tool_calls: 128,
+                max_children: 0,
+                max_depth: 0,
+                max_output_bytes: 1024 * 1024,
+            },
+            grants: Vec::new(),
+        },
+        "receiver",
+    )?;
+    let controller = aw_agent_core::control::AgentSessionController::new(
+        Arc::new(Mutex::new(runtime)),
+        owner.clone(),
+        actor,
+        writer,
+    )?;
+    Ok((controller, actor))
+}
+
+#[tokio::test]
+async fn reconcile_accepted_input_requires_original_permit_and_settles_once() -> Result<()> {
+    use actor_admission::InputAdmissionState::{Accepted, Dispatching, Settled, Unknown};
+    use aw_agent_kernel::message::{ActorMessage, ContentType, Kind, TurnTarget};
+    use std::sync::Arc;
+
+    for (witnessed, exact, state) in [
+        (true, true, Dispatching),
+        (true, true, Settled),
+        (true, true, Unknown),
+        (false, true, Dispatching),
+        (true, false, Dispatching),
+    ] {
+        let temp = PrivateTemp::new();
+        let store = SessionStore::open(&temp.0)?;
+        let mut agent = crate::input_history::tests::new_agent()?;
+        let owner = agent.actor().clone();
+        let (session, branch, reference) = create(&store, &owner, &temp.0);
+        let epoch = store
+            .workspace_writer(&owner, None, &session.workspace_id)?
+            .writer_epoch;
+        let (view, handle) = store.activate(&owner, &session.id, &branch.id)?;
+        agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
+        publish(
+            &store,
+            &owner,
+            &reference,
+            epoch,
+            &[("same", None), ("same", None)],
+        )?;
+        let pending = handle.input_activity()?.outstanding;
+        let (controller, actor) = queue_receiver(&owner, &session.id, epoch)?;
+        let receiver = actor.to_string();
+        let QueueAdmission::Claimed((claimed, permit)) = store
+            .actor_queue_claim_selected_for_driver(
+                &agent,
+                &agent.journal_scope()?.unwrap(),
+                "local",
+                &receiver,
+                epoch,
+                None,
+                &agent.default_identity()?,
+                QueueDriverInput::Next,
+            )?
+        else {
+            panic!("expected original Queue reservation");
+        };
+        let input = claimed_input(&claimed.fact, &branch);
+        let controller = controller.with_input_sources(move |_, _| claimed.source.clone());
+        store.actor_input_prepare(&owner, input.clone())?;
+        controller.send(
+            ActorMessage {
+                id: input.message_id,
+                source_sequence: input.message_id,
+                from: actor,
+                to: actor,
+                kind: Kind::Input,
+                turn: if exact {
+                    TurnTarget::Exact(input.turn_id)
+                } else {
+                    TurnTarget::Auto
+                },
+                priority: input.priority,
+                payload: claimed.payload.to_string(),
+                content_type: ContentType::Text,
+            },
+            input.turn_id,
+        )?;
+        let (_, queue) = store.actor_queue_accept_input(&owner, None, &claimed.fact, &input)?;
+        let verify = |message: &ActorMessage, turn| {
+            assert_eq!((message.id, turn), (input.message_id, input.turn_id));
+            assert_eq!(
+                hash_payload(message.payload.as_bytes()),
+                input.payload_sha256
+            );
+            store.actor_input_transition(&owner, &input, Accepted, Dispatching)?;
+            Ok(())
+        };
+        let run = controller.run_once_verified(&mut agent, &verify, |_| Ok(()));
+        let turn = if witnessed {
+            permit.run(run).await?
+        } else {
+            // Identical original journal and answer, but no Queue admission witness.
+            drop(permit);
+            run.await?
+        }
+        .unwrap();
+        assert!(turn.can_advance_queue());
+        if state != Dispatching {
+            store.actor_input_transition(&owner, &input, Dispatching, state)?;
+        }
+        let id = &queue.request.request_id;
+        let rev = queue.revision;
+        assert_eq!(
+            handle
+                .input_activity()?
+                .accepted_executions
+                .contains_key(id),
+            witnessed
+        );
+        assert!(handle.reconcile_accepted_input(id, rev, epoch).is_err());
+        drop(agent);
+        drop(handle);
+        lose_owner(store);
+
+        let store = SessionStore::open(&temp.0)?;
+        let (_, handle) = store.activate(&owner, &session.id, &branch.id)?;
+        let admission = || store.actor_input_fact(&owner, &session.id, &input.request_id);
+        let reconcile = || handle.reconcile_accepted_input(id, rev, epoch);
+        let receipts = || {
+            db(store.connection()?.query_row(
+                "SELECT r.id,r.final_node,a.id,i.metadata_json,(SELECT count(*) FROM run_events)
+                 FROM runs r JOIN llm_attempts a ON a.run_id=r.id
+                 JOIN invocation_receipts i ON i.run_id=r.id WHERE r.turn_id=?1",
+                [turn.id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, u64>(4)?,
+                    ))
+                },
+            ))
+        };
+        let before = receipts()?;
+        let revision = || {
+            let c = store.connection()?;
+            crate::agent_owner::revision(&c, queue.request.recipient())
+        };
+        let initial = revision()?;
+        assert!(handle.reconcile_accepted_input(id, rev - 1, epoch).is_err());
+        assert!(handle.reconcile_accepted_input(id, rev, epoch + 1).is_err());
+        let eligible = witnessed && exact && state != Unknown;
+        if eligible {
+            db(store.connection()?.execute_batch(
+                "CREATE TEMP TRIGGER reject_settlement BEFORE INSERT ON audit WHEN NEW.action='actor.queue'
+                 BEGIN SELECT RAISE(ABORT,'settlement refused'); END;",
+            ))?;
+        }
+        assert!(reconcile().is_err());
+        assert_eq!(admission()?.state, state);
+        assert_eq!(store.actor_queue_fact(&owner, &session.id, id)?, queue);
+        assert!(store
+            .existing_local_secret_store()?
+            .exists(&queue.payload_ref)?);
+        assert_eq!(revision()?, initial);
+        if !eligible {
+            continue;
+        }
+        db(store
+            .connection()?
+            .execute_batch("DROP TRIGGER reject_settlement"))?;
+        assert_eq!(reconcile()?, turn.id);
+        assert!(reconcile().is_err());
+        assert_eq!(revision()?, initial + 1);
+        assert_eq!(receipts()?, before);
+        assert_eq!(admission()?.state, Settled);
+        let activity = handle.input_activity()?;
+        assert_eq!(activity.outstanding, pending[1..]);
+        assert_eq!(activity.recent[0].state, QueueState::Settled);
+        assert_eq!(activity.recent[0].execution.unwrap().turn, turn.id);
+        assert!(!store
+            .existing_local_secret_store()?
+            .exists(&queue.payload_ref)?);
+        let c = store.connection()?;
+        assert_eq!(actor_admission::events(&c, &session.id)?.len(), 4);
     }
     Ok(())
 }

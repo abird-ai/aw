@@ -84,7 +84,7 @@ impl TuiTarget {
 }
 pub const TUI_USAGE: &str = "/tui fullscreen|compat|workspace";
 #[cfg(feature = "durable")]
-pub const PENDING_USAGE: &str = "/pending [show KEY|run KEY ID|run-id ID REV|edit ID REV TEXT|move ID REV before|after ANCHOR ANCHOR_REV|pull ID REV|recover ID REV|drop ID REV|discard ID REV|hold|resume|steer TURN KEY|interrupt TURN KEY|retry TURN|stop TURN]";
+pub const PENDING_USAGE: &str = "/pending [show KEY|run KEY ID|run-id ID REV|edit ID REV TEXT|move ID REV before|after ANCHOR ANCHOR_REV|pull ID REV|recover ID REV|reconcile ID REV|drop ID REV|discard ID REV|hold|resume|steer TURN KEY|interrupt TURN KEY|retry TURN|stop TURN]";
 pub fn tui_request(line: &str) -> Option<Result<TuiRequest, &'static str>> {
     let trimmed = line.trim();
     let view = match trimmed {

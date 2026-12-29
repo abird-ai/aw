@@ -642,23 +642,22 @@ pub(crate) fn inspect_recovered_in(
     }
 }
 
-/// The Queue owner has fenced the claimant and excluded Run admission.
-/// Check the entire proposal/ACK chain, not just its last visible state.
-pub(super) fn inspect_unstarted_queue_in(
+/// Check the entire native proposal/ACK/dispatch chain, not just its last state.
+fn original_queue_input_in(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     queue: &crate::ActorQueueFact,
-    note: &str,
-) -> Result<()> {
-    use InputAdmissionState::{Accepted, Prepared};
+    require_branch_anchor: bool,
+) -> Result<(Option<ActorInputFact>, usize)> {
+    use InputAdmissionState::{Accepted, Dispatching, Prepared, Settled};
 
     let session = &queue.request.session_id;
     let request = crate::queued_input_request_id(session, &queue.request.request_id);
-    let conflict = || Error::Conflict("cannot prove unstarted original Queue admission");
+    let conflict = || Error::Conflict("cannot prove original Queue admission");
     let claim = queue.claim.as_ref().ok_or_else(conflict)?;
     let mut original: Option<ActorInputFact> = None;
     let mut other = BTreeMap::new();
-    let mut count = AUDIT.scan_indexed(c, session, |_, fact: ActorInputFact| {
+    let count = AUDIT.scan_indexed(c, session, |_, fact: ActorInputFact| {
         let input = &fact.admission;
         if input.request_id != request {
             if input.turn_id == claim.turn_id {
@@ -678,9 +677,14 @@ pub(super) fn inspect_unstarted_queue_in(
         match (&original, fact.state) {
             (None, Prepared) => {
                 input.validate()?;
-                writer_guard(c, actor, input, true)?;
+                writer_guard(c, actor, input, require_branch_anchor)?;
             }
-            (Some(first), Accepted) if first.state == Prepared && first.admission == *input => {}
+            (Some(last), next)
+                if last.admission == *input
+                    && matches!(
+                        (last.state, next),
+                        (Prepared, Accepted) | (Accepted, Dispatching) | (Dispatching, Settled)
+                    ) => {}
             _ => return Err(conflict()),
         }
         original = Some(fact);
@@ -689,14 +693,53 @@ pub(super) fn inspect_unstarted_queue_in(
     if !other.is_empty() {
         return Err(UNSETTLED_INPUT);
     }
+    Ok((original, count))
+}
+
+/// The Queue owner has fenced the claimant and excluded Run admission.
+pub(super) fn inspect_unstarted_queue_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    queue: &crate::ActorQueueFact,
+    note: &str,
+) -> Result<()> {
+    use InputAdmissionState::{Accepted, Prepared};
+
+    let (original, mut count) = original_queue_input_in(c, actor, queue, true)?;
     match (queue.state, original.as_ref().map(|fact| fact.state)) {
         (crate::QueueState::Claimed, None | Some(Prepared))
         | (crate::QueueState::Accepted, Some(Accepted)) => {}
-        _ => return Err(conflict()),
+        _ => {
+            return Err(Error::Conflict(
+                "cannot prove unstarted original Queue admission",
+            ))
+        }
     }
     if let Some(fact) = original {
         AUDIT.count_row(&mut count)?;
         inspect_fact_in(c, actor, fact, note)?;
+    }
+    Ok(())
+}
+
+/// The attached Run, not the current branch head, must prove the dispatch anchor.
+/// A missed Queue-only finalization must not append a second Input settlement.
+pub(super) fn settle_completed_queue_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    queue: &crate::ActorQueueFact,
+    require_completion: impl FnOnce(&ActorInputAdmission) -> Result<()>,
+) -> Result<()> {
+    use InputAdmissionState::{Dispatching, Settled};
+
+    let (original, mut count) = original_queue_input_in(c, actor, queue, false)?;
+    let fact = original
+        .filter(|fact| matches!(fact.state, Dispatching | Settled))
+        .ok_or(Error::Conflict("expected original dispatched Queue Input"))?;
+    require_completion(&fact.admission)?;
+    if fact.state == Dispatching {
+        AUDIT.count_row(&mut count)?;
+        append_transition_in(c, actor, fact, Settled)?;
     }
     Ok(())
 }
@@ -714,6 +757,53 @@ fn inspect_fact_in(
     };
     append(c, actor, &result)?;
     Ok(result)
+}
+
+// Callers check the current fact and transition under the same writer transaction.
+fn append_transition_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    old: ActorInputFact,
+    next: InputAdmissionState,
+) -> Result<ActorInputFact> {
+    if next == InputAdmissionState::Settled {
+        let admission = &old.admission;
+        let result: Option<(String, Option<String>)> = db(c
+            .query_row(
+                "SELECT r.status,h.state FROM runs r
+                 LEFT JOIN hazards h ON h.run_id=r.id
+                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
+                   AND (?4 IS NULL OR r.id=(
+                     SELECT native_run_id FROM web_requests WHERE seq=?4 AND actor=?5
+                       AND session_id=r.session_id AND branch_id=r.branch_id))
+                 ORDER BY r.started_at DESC LIMIT 1",
+                params![
+                    admission.session_id,
+                    admission.branch_id,
+                    admission.turn_id,
+                    old.web.as_ref().map(|web| web.run_id),
+                    actor.as_str()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional())?;
+        if !matches!(result.as_ref(),
+            Some((status,hazard))
+            if matches!(status.as_str(),"completed"|"failed"|"cancelled"|"incomplete")
+                && !matches!(hazard.as_deref(),Some("running"|"needs_inspection"))
+        ) {
+            return Err(Error::Denied(
+                "Actor Input cannot settle without final durable Turn and resolved external hazards",
+            ));
+        }
+    }
+    let fact = ActorInputFact {
+        state: next,
+        note: None,
+        ..old
+    };
+    append(c, actor, &fact)?;
+    Ok(fact)
 }
 
 fn append(c: &rusqlite::Connection, actor: &PrincipalId, fact: &ActorInputFact) -> Result<()> {
@@ -1371,42 +1461,7 @@ impl SessionStore {
                 }
             }
         }
-        if next == InputAdmissionState::Settled {
-            let result: Option<(String, Option<String>)> = db(tx
-                .query_row(
-                    "SELECT r.status,h.state FROM runs r
-                 LEFT JOIN hazards h ON h.run_id=r.id
-                 WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
-                   AND (?4 IS NULL OR r.id=(
-                     SELECT native_run_id FROM web_requests WHERE seq=?4 AND actor=?5
-                       AND session_id=r.session_id AND branch_id=r.branch_id))
-                 ORDER BY r.started_at DESC LIMIT 1",
-                    params![
-                        admission.session_id,
-                        admission.branch_id,
-                        admission.turn_id,
-                        old.web.as_ref().map(|web| web.run_id),
-                        actor.as_str()
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional())?;
-            if !matches!(result.as_ref(),
-                Some((status,hazard))
-                if matches!(status.as_str(),"completed"|"failed"|"cancelled"|"incomplete")
-                    && !matches!(hazard.as_deref(),Some("running"|"needs_inspection"))
-            ) {
-                return Err(Error::Denied(
-                    "Actor Input cannot settle without final durable Turn and resolved external hazards"
-                ));
-            }
-        }
-        let fact = ActorInputFact {
-            state: next,
-            note: None,
-            ..old
-        };
-        append(&tx, actor, &fact)?;
+        let fact = append_transition_in(&tx, actor, old, next)?;
         if let Some(web) = &fact.web {
             if matches!(
                 next,
