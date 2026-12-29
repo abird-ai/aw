@@ -135,6 +135,7 @@ pub struct ChildRoutingConfig;
 #[derive(Clone)]
 pub struct ServiceConfig {
     retry: aw::retry::RetryPolicy,
+    scheduled_retry: aw_store::RetryPolicy,
     child_tool_mode: ToolMode,
     child_tool_concurrency: LocalToolConcurrency,
     child_tool_limits: LocalToolLimits,
@@ -154,6 +155,7 @@ impl ServiceConfig {
     ) -> Self {
         Self {
             retry: Default::default(),
+            scheduled_retry: Default::default(),
             child_tool_mode,
             child_tool_concurrency: LocalToolConcurrency::default(),
             child_tool_limits: LocalToolLimits::default(),
@@ -168,6 +170,12 @@ impl ServiceConfig {
 
     pub fn with_child_retry(mut self, retry: aw::retry::RetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Host-resolved policy for new durable operations across all descendants.
+    pub fn with_scheduled_retry(mut self, policy: aw_store::RetryPolicy) -> Self {
+        self.scheduled_retry = policy;
         self
     }
 
@@ -216,6 +224,7 @@ struct Inner {
     accounts: ProviderAccounts,
     settings: Settings,
     retry: aw::retry::RetryPolicy,
+    scheduled_retry: aw_store::RetryPolicy,
     select_harness: bool,
     child_tool_mode: ToolMode,
     child_tool_concurrency: LocalToolConcurrency,
@@ -1427,6 +1436,7 @@ impl Service {
     ) -> Result<Self> {
         let ServiceConfig {
             retry,
+            scheduled_retry,
             child_tool_mode,
             child_tool_concurrency,
             child_tool_limits,
@@ -1487,6 +1497,7 @@ impl Service {
                 accounts,
                 settings,
                 retry,
+                scheduled_retry,
                 select_harness,
                 child_tool_mode,
                 child_tool_concurrency,
@@ -2460,8 +2471,10 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 inner
                     .store
                     .activate(&resource_owner, &child.id, &child_branch.id)?;
-            let journal = Arc::new(handle.with_delegation_budget(root.id.clone()));
-            agent.load_history(view.history, Some(journal))?;
+            let journal = handle
+                .with_retry_policy(inner.scheduled_retry.clone())?
+                .with_delegation_budget(root.id.clone());
+            agent.load_history(view.history, Some(Arc::new(journal)))?;
             let execution =
                 inner
                     .store
@@ -7557,6 +7570,11 @@ mod tests {
             .await
             .unwrap();
         let actor_service = actor_owner(&store, &actor, &parent.id, 2);
+        let scheduled_retry = aw_store::RetryPolicy {
+            max_attempts: 3,
+            max_elapsed_ms: Some(60_000),
+            ..Default::default()
+        };
         let service = Service::new(
             store.clone(),
             accounts,
@@ -7567,6 +7585,7 @@ mod tests {
                 PathBuf::from("/tmp"),
                 None,
             )
+            .with_scheduled_retry(scheduled_retry.clone())
             .with_child_actors(actor_service.clone()),
         )
         .unwrap();
@@ -7624,6 +7643,20 @@ mod tests {
         assert_eq!(second.depth, Some(2));
         assert_eq!(second.state, "running");
         assert_eq!(second.parent_session_id, first.child_session_id);
+        let events = store.commit_events_after(&actor, 0, 512).unwrap();
+        for child in [&first, &second] {
+            let admission = events
+                .iter()
+                .find(|event| {
+                    event.kind == "llm.attempt_admitted"
+                        && event.payload["session_id"] == child.child_session_id
+                })
+                .unwrap();
+            let operation = store
+                .durable_operation(&actor, &admission.entity_id)
+                .unwrap();
+            assert_eq!(operation.retry_policy, scheduled_retry);
+        }
         assert_eq!(store.subagent(&actor, &first.id).unwrap().state, "running");
         assert_eq!(store.subagent(&actor, &second.id).unwrap().state, "running");
 

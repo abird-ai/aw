@@ -23,6 +23,8 @@ pub struct ParticipantRuntime {
     pub participant_id: String,
     pub agent: Agent,
     pub persistence: PersistentSession,
+    /// Trusted host retry layers only. No credentials or browser Settings access.
+    pub model_policy: Option<config::ModelPolicies>,
 }
 
 /// Explicit trusted owner source for delegated read-only File/Review views.
@@ -332,7 +334,15 @@ fn application_configured(
             .transpose()?;
         let (router, app) = application_scoped(
             member.agent,
-            Some(member.persistence),
+            WebSession {
+                persistence: Some(member.persistence),
+                config: member.model_policy.map(|model_policy| {
+                    Arc::new(config::FileConfig {
+                        model_policy,
+                        ..Default::default()
+                    })
+                }),
+            },
             super::ApplicationScope {
                 workspace_options: None,
                 browser: BrowserOrigins::pinned(origin::http_authority(address)),

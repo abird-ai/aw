@@ -1975,9 +1975,18 @@ mod branch_reader_tests {
     }
 
     fn lose_response(host: &mut Host, prompt: String, source: PromptSource) -> Result<()> {
+        fail_opening(host, prompt, source, false)
+    }
+
+    fn fail_opening(
+        host: &mut Host,
+        prompt: String,
+        source: PromptSource,
+        refused: bool,
+    ) -> Result<()> {
         use aw_agent_core::{CompletionFuture, DeltaSink, Message, Provider};
 
-        struct Lost;
+        struct Lost(bool);
         impl Provider for Lost {
             fn stream<'a>(
                 &'a self,
@@ -1985,7 +1994,13 @@ mod branch_reader_tests {
                 _: &'a str,
                 _: &'a mut DeltaSink<'_>,
             ) -> CompletionFuture<'a> {
-                Box::pin(async { Err(Error::Transport("lost response")) })
+                Box::pin(async move {
+                    Err(if self.0 {
+                        Error::BeforeDispatch("refused")
+                    } else {
+                        Error::Transport("lost response")
+                    })
+                })
             }
         }
 
@@ -1997,10 +2012,46 @@ mod branch_reader_tests {
                 "local",
                 ["fixture".into(), "small".into()],
             ),
-            Arc::new(Lost),
+            Arc::new(Lost(refused)),
         )?;
         let turn = host.prompt_with(prompt, source, CancellationToken::new(), |_| Ok(()))?;
         assert_eq!(turn.outcome, aw::conversation::Outcome::Failed);
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_retry_binds_new_operations_without_retrying_uncertain_calls() -> Result<()> {
+        let root = crate::test_support::temp_dir("scheduled-opening");
+        let (mut host, _) = prompt_host(&root, true)?;
+        let retry = &mut host.file_config.model_policy.organization.scheduled_retry;
+        retry.autonomous = Some(true);
+        retry.max_attempts = Some(3);
+        retry.max_elapsed_ms = Some(60_000);
+        retry.initial_ms = Some(1200);
+        retry.maximum_ms = Some(2400);
+        retry.periodic_ms = Some(4000);
+        let saved = host.stored()?.clone();
+        saved.apply_with_retry(host.agent.as_mut().unwrap(), &host.file_config)?;
+        fail_opening(&mut host, "refused".into(), PromptSource::Interactive, true)?;
+        let due = saved.handle.pending_retries(1)?.remove(0);
+        assert_eq!((due.next_attempt, due.unknown_attempts), (2, 0));
+        assert!(saved
+            .handle
+            .claim_pending_retry(1, "early", due.due_at - 1)?
+            .is_none());
+        let claim = saved
+            .handle
+            .claim_pending_retry(1, "ready", due.due_at)?
+            .unwrap();
+        let op = claim.operation();
+        assert_eq!(op.retry_policy.periodic_ms, Some(4000));
+        assert_eq!(op.retry_policy.max_attempts, 3);
+        assert_eq!(op.retry_policy.max_elapsed_ms, Some(60_000));
+        assert!(!op.retry_policy.retry_unknown);
+        saved.store.abandon_retry_claim(&saved.actor, &claim)?;
+        saved.handle.stop_pending_retry(1)?;
+        lose_response(&mut host, "uncertain".into(), PromptSource::Interactive)?;
+        assert!(saved.handle.pending_retries(1)?.is_empty());
         Ok(())
     }
 

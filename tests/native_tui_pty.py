@@ -160,7 +160,7 @@ class NativeTerminal(unittest.TestCase):
         self.expect(LEAVE, b"\x1bOP/quit\r")
         self.finished(0)
 
-    def test_rules_review_pause_and_resume_without_starting_a_run(self):
+    def schedule_fixture(self, steps):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         env = {"HOME": home.name}
@@ -171,12 +171,16 @@ class NativeTerminal(unittest.TestCase):
             ))
 
         path = Path(home.name) / "pipeline.json"
-        path.write_text('{"name":"demo","steps":[{"kind":"emit","id":"out"}]}')
+        path.write_text(json.dumps(dict(name="demo", steps=steps)))
         pipeline = cli("pipeline", "define", path)
         binding = cli("pipeline", "bind", pipeline["pipeline_id"],
                       "--pipeline-scope", "user", "--pipeline-scope-id", "self")
         rule = cli("schedule", "define", "DailyHealth", "--schedule-binding", binding["id"],
                    "--schedule-every-seconds", "3600", "--schedule-overlap", "skip", "PrivateFixture")
+        return env, cli, rule
+
+    def test_rules_review_pause_and_resume_without_starting_a_run(self):
+        env, cli, rule = self.schedule_fixture([dict(kind="emit", id="out")])
         self.launch("--model-id", "fixture", unconfigured=True, env=env)
         self.expect(b"Ask")
         self.expect(b"draft", b"/workspace\r")
@@ -209,6 +213,52 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual((saved["state"], saved["generation"]), ("active", 3))
         self.assertGreater(saved["next_due_at"], rule["next_due_at"])
         self.assertEqual(cli("schedule", "occurrences", rule["id"]), [])
+
+    def test_schedule_run_due_resumes_once_after_chat_budget_is_restored(self):
+        env, cli, rule = self.schedule_fixture([
+            dict(kind="transform", id="prefix", transform=dict(builtin="prefix", text="Scheduled: ")),
+            dict(kind="agent", id="ask", role="main"),
+        ])
+        requests = []
+        url = self.serve_ollama(requests)
+        config = Path(env["HOME"]) / ".config/abird/aw/config.toml"
+        config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        def budget(attempts):
+            config.write_text(
+                'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                f'[[chat_budget]]\nscope="task"\nattempts={attempts}\n'
+            )
+            config.chmod(0o600)
+
+        def run_due(expected=0):
+            result = subprocess.run([AW, "schedule", "run-due", "--tools-mode", "off"],
+                                    cwd=env["HOME"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, expected, result.stderr or result.stdout)
+            return result.stderr if expected else json.loads(result.stdout)
+
+        budget(0)
+        self.assertIn("Task chat attempt budget exhausted", run_due(expected=2))
+        parked, = cli("schedule", "occurrences", rule["id"])
+        self.assertEqual((parked["state"], parked["reason"]), ("admitted", "limit before first Agent intent"))
+        self.assertEqual((parked["occurrence_no"], parked["request_id"]), (1, f"sched:{rule['id']}:1"))
+
+        budget(2)  # Leave room for a duplicate so the cap cannot mask a replay.
+        prefix, = cli("pipeline", "status", parked["pipeline_run_id"])["steps"]
+        self.assertEqual((prefix["kind"], prefix["state"]), ("transform", "completed"))
+        self.assertEqual(requests, [])
+
+        done = run_due()
+        run = done["run"]
+        self.assertEqual((run["id"], run["request_id"]), (parked["pipeline_run_id"], parked["request_id"]))
+        self.assertEqual((run["state"], run["output"]), ("completed", "OfflineAnswer"))
+        self.assertEqual(done["steps"][0], prefix)
+        self.assertEqual(run_due(), {"due": False})
+        self.assertEqual(cli("schedule", "occurrences", rule["id"]), [dict(parked, state="completed", reason=None)])
+        self.assertEqual([path for path, _ in requests], ["/api/chat"])
+        self.assertEqual([m["content"] for m in requests[0][1]["messages"] if m["role"] == "user"],
+                         ["Scheduled: PrivateFixture"])
 
     def test_watch_remembers_a_fork_without_resuming_it(self):
         home = tempfile.TemporaryDirectory()

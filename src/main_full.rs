@@ -2589,13 +2589,26 @@ fn policy_workspace(
     store.workspace(actor, domain.as_ref().map(|d| d.id.as_str()), workspace)
 }
 
+// Keep aggregate usage with the installing local host. A participant's
+// SessionHandle can check admission but cannot read shared balances.
+fn install_owner_budgets(
+    store: &SessionStore,
+    config: &config::FileConfig,
+) -> Result<Option<aw_store::ChatBudgetOwner>> {
+    if config.chat_budget.is_empty() {
+        return Ok(None);
+    }
+    store.install_bounded_chat_budgets(&config.chat_budget, Default::default()).map(Some)
+}
+
 fn run_agent(args: RunArgs) -> Result<u8> {
-    run_agent_with_shell_containment(args, aw::context::local_shell_containment_from_env()?)
+    run_agent_with_shell_containment(args, aw::context::local_shell_containment_from_env()?, None)
 }
 
 fn run_agent_with_shell_containment(
     mut args: RunArgs,
     local_shell_containment: aw_tools_adapter::process::ContainmentRequirement,
+    opening_owner: Option<(SessionStore, aw_agent_core::ExtensionRegistry)>,
 ) -> Result<u8> {
     #[cfg(feature = "mcp-server")]
     let mcp_stdio = args.mcp_profile.is_some();
@@ -3200,8 +3213,9 @@ fn run_agent_with_shell_containment(
         && args.prompt.is_empty();
     #[cfg(not(feature = "workspace"))]
     let browse_workspace = false;
+    let mut budget_owner = None;
     let mut store = if !using_jsonl
-        && (managing
+        && (opening_owner.is_some() || managing
             || (owner_settings_web && directory.is_some())
             || exact_target
             || args.resume
@@ -3217,8 +3231,16 @@ fn run_agent_with_shell_containment(
         let path = directory
             .as_deref()
             .ok_or(Error::Denied("state disabled"))?;
-        let (store, definitions) = sessions::open_sqlite_owner_with_definitions(path)?;
-        store.install_chat_budgets(&file_config.chat_budget)?;
+        let (store, definitions) = match opening_owner {
+            Some((store, definitions)) => {
+                if store.directory() != Some(path.canonicalize()?.as_path()) {
+                    return Err(Error::Conflict("schedule SQLite authority changed"));
+                }
+                (store, definitions)
+            }
+            None => sessions::open_sqlite_owner_with_definitions(path)?,
+        };
+        budget_owner = install_owner_budgets(&store, &file_config)?;
         #[cfg(feature = "workspace")]
         {
             native_sandbox_definitions = args
@@ -3638,83 +3660,78 @@ fn run_agent_with_shell_containment(
     let mut persistent = None;
     #[cfg(feature = "workspace")]
     let mut native_actor = None;
-    // Browsing keeps an existing owner, not a provider or Session binding.
-    if let Some(s) = store.take_if(|_| !wants_workspace || saved.is_some()) {
-        // Never create a durable binding for a browser's placeholder account.
-        let defer_web_session = standalone_web
-            && settings.profile.model.is_none()
-            && saved.is_none()
-            && args.import.is_none();
-        if !defer_web_session {
-            let binding = sessions::binding(&settings, &ctx, &tool_options)?;
-            if let Some(file) = &args.import {
-                let bytes = read_bounded(file, aw_store::MAX_EXPORT_BYTES)?;
-                let (info, b) = s.import_jsonl(&actor, &bytes, binding)?;
-                print_json(&serde_json::json!({"session":info,"branch":b,"review_required":true}))?;
-                return Ok(0);
+    // Only an import or a saved Session consumes the opening owner here.
+    // New work (including run-due) must keep that owner through lazy binding.
+    if let Some(s) = store.take_if(|_| saved.is_some() || args.import.is_some()) {
+        let binding = sessions::binding(&settings, &ctx, &tool_options)?;
+        if let Some(file) = &args.import {
+            let bytes = read_bounded(file, aw_store::MAX_EXPORT_BYTES)?;
+            let (info, b) = s.import_jsonl(&actor, &bytes, binding)?;
+            print_json(&serde_json::json!({"session":info,"branch":b,"review_required":true}))?;
+            return Ok(0);
+        }
+        if let Some(info) = saved.as_ref() {
+            #[cfg(feature = "mcp-server")]
+            if let (Some(pin), Some(aw_mcp::server::ExportProfile::Inspect)) =
+                (startup.as_ref(), args.mcp_profile)
+            {
+                return mcp_cli::serve_agent_inspect(
+                    s,
+                    actor,
+                    pin,
+                    &binding,
+                    tool_options.limits.jobs.max_retained_jobs,
+                );
             }
-            if let Some(info) = saved.as_ref() {
-                #[cfg(feature = "mcp-server")]
-                if let (Some(pin), Some(aw_mcp::server::ExportProfile::Inspect)) =
-                    (startup.as_ref(), args.mcp_profile)
-                {
-                    return mcp_cli::serve_agent_inspect(
-                        s,
-                        actor,
-                        pin,
-                        &binding,
-                        tool_options.limits.jobs.max_retained_jobs,
-                    );
-                }
-                #[cfg(feature = "workspace")]
-                let s = if let Some(selection) = args.rpc_native_source.as_ref() {
-                    let activated = selection.activate(
-                        s,
-                        native_source_root::Activation {
-                            sandbox_definitions: native_sandbox_definitions.take().ok_or(
-                                Error::Unavailable("native source startup definitions missing"),
-                            )?,
-                            manager: &actor,
-                            session: info,
-                            branch: startup
-                                .as_ref()
-                                .map_or(&args.branch, |pin| pin.binding().branch_id()),
-                            startup: startup.as_ref(),
-                            binding: binding.clone(),
-                            settings: &settings,
-                            tools: &tool_options,
-                            account: args.account.as_deref(),
-                            retry: file_config.retry_settings(args.pre_dispatch_retries)?.policy,
-                        },
-                    )?;
-                    native_actor = Some((
-                        activated.agent,
-                        activated.owner,
-                        activated.jobs,
-                        activated.withdrawal,
-                    ));
-                    persistent = Some(activated.persistent);
-                    None
-                } else {
-                    Some(s)
-                };
-                #[cfg(not(feature = "workspace"))]
-                let s = Some(s);
-                if let Some(s) = s {
-                    persistent = Some(match startup.as_ref() {
-                        Some(pin) => {
-                            PersistentSession::open_local_agent(s, actor.clone(), binding, pin)?
-                        }
-                        None => PersistentSession::open(
-                            s,
-                            actor.clone(),
-                            binding,
-                            &info.id,
-                            &args.branch,
-                            args.allow_context_transfer,
+            #[cfg(feature = "workspace")]
+            let s = if let Some(selection) = args.rpc_native_source.as_ref() {
+                let activated = selection.activate(
+                    s,
+                    native_source_root::Activation {
+                        sandbox_definitions: native_sandbox_definitions.take().ok_or(
+                            Error::Unavailable("native source startup definitions missing"),
                         )?,
-                    });
-                }
+                        manager: &actor,
+                        session: info,
+                        branch: startup
+                            .as_ref()
+                            .map_or(&args.branch, |pin| pin.binding().branch_id()),
+                        startup: startup.as_ref(),
+                        binding: binding.clone(),
+                        settings: &settings,
+                        tools: &tool_options,
+                        account: args.account.as_deref(),
+                        retry: file_config.retry_settings(args.pre_dispatch_retries)?.policy,
+                        scheduled_retry: sessions::scheduled_retry_policy(&file_config)?,
+                    },
+                )?;
+                native_actor = Some((
+                    activated.agent,
+                    activated.owner,
+                    activated.jobs,
+                    activated.withdrawal,
+                ));
+                persistent = Some(activated.persistent);
+                None
+            } else {
+                Some(s)
+            };
+            #[cfg(not(feature = "workspace"))]
+            let s = Some(s);
+            if let Some(s) = s {
+                persistent = Some(match startup.as_ref() {
+                    Some(pin) => {
+                        PersistentSession::open_local_agent(s, actor.clone(), binding, pin)?
+                    }
+                    None => PersistentSession::open(
+                        s,
+                        actor.clone(),
+                        binding,
+                        &info.id,
+                        &args.branch,
+                        args.allow_context_transfer,
+                    )?,
+                });
             }
         }
     }
@@ -3964,6 +3981,10 @@ fn run_agent_with_shell_containment(
                 args.workspace.clone(),
                 args.account.clone(),
             );
+            host.budget_owner = budget_owner;
+            if let Some(owner) = store {
+                host.sqlite_store = Some(owner);
+            }
             host.pre_dispatch_retries = args.pre_dispatch_retries;
             #[cfg(target_os = "linux")]
             {
@@ -3989,6 +4010,7 @@ fn run_agent_with_shell_containment(
                     "Web conversation"
                 },
             )?;
+            let web_session = aw::web::WebSession::configured(host.persistent.clone(), &host.file_config)?;
             let agent = host
                 .agent
                 .take()
@@ -4224,7 +4246,7 @@ fn run_agent_with_shell_containment(
                         }
                         let result = aw::web::serve_local_owner_with_actor(
                             agent,
-                            host.persistent,
+                            web_session,
                             owner_options,
                             control_selection,
                             host.agent_jobs_owner,
@@ -4256,7 +4278,7 @@ fn run_agent_with_shell_containment(
                     {
                         let result = aw::web::serve_local_owner_with_actor(
                             agent,
-                            host.persistent,
+                            web_session,
                             owner_options,
                             control_selection,
                             host.agent_jobs_owner,
@@ -4279,7 +4301,7 @@ fn run_agent_with_shell_containment(
             }
             runtime()?.block_on(args.web_launch.serve_paired(
                 agent,
-                host.persistent,
+                web_session,
                 workspace,
                 web_listen,
                 args.browser_origin,
@@ -4319,6 +4341,7 @@ fn run_agent_with_shell_containment(
         args.workspace.clone(),
         args.account.clone(),
     );
+    host.budget_owner = budget_owner;
     if let Some(owner) = store {
         host.sqlite_store = Some(owner);
     }
@@ -4622,25 +4645,19 @@ fn run_schedule_due(args: ScheduleRunDueCliArgs) -> Result<u8> {
         .map_err(|_| Error::Storage("system clock precedes Unix epoch"))?
         .as_micros()
         .min(i64::MAX as u128) as i64;
-    let store = sessions::open_sqlite_owner(&state)?;
-    let client = store.local_process_info()?.process_id;
-    let Some(claim) = store.schedule_claim_due(&actor, &client, at)? else {
+    let (store, definitions) = sessions::open_sqlite_owner_with_definitions(&state)?;
+    let Some(due) = store.schedule_claim_run_due(&actor, at)? else {
         print_json(&serde_json::json!({"due":false}))?;
         return Ok(0);
     };
-    let occurrence_id = claim.occurrence.id.clone();
-    let run = store.schedule_admit_claim(
-        &actor,
-        &occurrence_id,
-        &client,
-        claim.occurrence.claim_generation,
-    )?;
-    let run_id = run.id.clone();
-    drop(store);
-
-    let result = run_agent_with_shell_containment(args.into_run(run_id), local_shell_containment);
-    let settle = sessions::open_sqlite_owner(&state)
-        .and_then(|store| store.schedule_settle_occurrence(&actor, &occurrence_id));
+    // Do not release owner.lock between the occurrence claim, dispatch and
+    // factual settlement. A reopened Store is not the claiming owner.
+    let result = run_agent_with_shell_containment(
+        args.into_run(due.run_id().to_owned()),
+        local_shell_containment,
+        Some((store.clone(), definitions)),
+    );
+    let settle = store.schedule_finish_run_due(due, result.as_ref().err());
     match result {
         Ok(code) => {
             settle?;
@@ -4666,9 +4683,9 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
             "Phase 39 pipelines require the SQLite authority backend",
         ));
     }
-    let mut store = host.sqlite_store()?;
+    let store = host.sqlite_store()?;
     let actor = sessions::actor(&host.context, false)?;
-    let mut run = match invocation {
+    let run = match invocation {
         PipelineInvocation::Start {
             pipeline,
             revision,
@@ -4714,7 +4731,33 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
         }
     };
     loop {
-        match store.pipeline_next(&actor, &run.id)? {
+        let directive = store.pipeline_next_prepared(&actor, &run.id, |input, original| {
+            if let Some((session, branch)) = original {
+                let saved = host.stored()?;
+                if saved.handle.session_id() != session || saved.handle.branch()?.id != branch {
+                    return Err(Error::Conflict(
+                        "pipeline Agent requires its original Session/branch",
+                    ));
+                }
+            }
+            host.ensure(false, input)?;
+            let saved = host.stored()?;
+            if !store.shares_owner(&saved.store) {
+                return Err(Error::Conflict("pipeline Agent changed SQLite owner"));
+            }
+            Ok(aw_store::PipelineAgentTarget {
+                session_id: saved.handle.session_id().to_owned(),
+                branch_id: saved.handle.branch()?.id,
+                effective_prompt: host.prepare_prompt_text(input.to_owned(), &PromptSource::Input)?,
+                harness: host
+                    .agent
+                    .as_ref()
+                    .ok_or(Error::Storage("pipeline Agent missing"))?
+                    .harness_execution_pin()
+                    .cloned(),
+            })
+        })?;
+        match directive {
             aw_store::PipelineDirective::Completed { run: completed } => {
                 print_json(
                     &serde_json::json!({"run":completed,"steps":store.pipeline_steps(&actor,&run.id)?}),
@@ -4746,71 +4789,17 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
             aw_store::PipelineDirective::Agent {
                 run: current,
                 attempt,
-                role,
                 input,
+                ..
             } => {
-                if host.persistent.is_none() {
-                    drop(store);
-                    if let Err(error) = host.ensure(false, &input) {
-                        let recovery = host.sqlite_store()?;
-                        let _ = recovery.pipeline_fail_agent(
-                            &actor,
-                            &current.id,
-                            &attempt.id,
-                            "preflight_error",
-                        );
-                        return Err(error);
-                    }
-                    store = host
-                        .persistent
-                        .as_ref()
-                        .map(|saved| saved.store.clone())
-                        .ok_or(Error::Storage(
-                            "durable pipeline agent did not create a Session",
-                        ))?;
-                } else {
-                    host.ensure(false, &input)?;
-                }
-                let preflight = (|| -> Result<_> {
-                    let effective_prompt = host.prepare_prompt_text(input, &PromptSource::Input)?;
-                    let saved = host.persistent.as_ref().ok_or(Error::Storage(
-                        "durable pipeline agent is missing its Session",
-                    ))?;
-                    let execution_session = saved.handle.session_id().to_owned();
-                    let execution_branch = saved.handle.branch()?.id;
-                    store.pipeline_note_agent_target(
-                        &actor,
-                        &current.id,
-                        &attempt.id,
-                        &execution_session,
-                        &execution_branch,
-                        &effective_prompt,
-                    )?;
-                    let binding = saved
-                        .handle
-                        .bind_pipeline_attempt_scoped(&current.id, &attempt.id)?;
-                    Ok((
-                        effective_prompt,
-                        execution_session,
-                        execution_branch,
-                        binding,
-                    ))
-                })();
-                let (effective_prompt, execution_session, execution_branch, _pipeline_binding) =
-                    match preflight {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            let _ = store.pipeline_fail_agent(
-                                &actor,
-                                &current.id,
-                                &attempt.id,
-                                "preflight_error",
-                            );
-                            return Err(error);
-                        }
-                    };
+                let saved = host.stored()?;
+                let execution_session = saved.handle.session_id().to_owned();
+                let execution_branch = saved.handle.branch()?.id;
+                let _pipeline_binding = saved
+                    .handle
+                    .bind_pipeline_attempt_scoped(&current.id, &attempt.id)?;
                 let result = host.prompt_prepared_with(
-                    effective_prompt,
+                    input,
                     PromptSource::Automation,
                     aw::CancellationToken::new(),
                     |_| Ok(()),
@@ -4831,14 +4820,15 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                             output_tokens: usage.output_tokens,
                             calls_without_complete_usage: usage.calls_without_complete_usage,
                         };
-                        run = store.pipeline_settle_agent(
+                        // Ok(Turn) also carries failures. The Store verifies the
+                        // original result and attachment before the next directive.
+                        store.pipeline_settle_agent(
                             &actor,
                             &current.id,
                             &attempt.id,
                             &turn.answer,
                             &receipt,
                         )?;
-                        let _ = role;
                     }
                     Err(error) => {
                         let _ = store.pipeline_fail_agent(
@@ -4885,6 +4875,7 @@ struct Host {
     state_dir: Option<PathBuf>,
     store_backend: resources_cli::SessionStoreBackendArg,
     sqlite_store: Option<SessionStore>,
+    budget_owner: Option<aw_store::ChatBudgetOwner>,
     persistent: Option<PersistentSession>,
     #[cfg(feature = "jsonl")]
     jsonl_store: Option<aw_store_jsonl::JsonlStore>,
@@ -4966,6 +4957,7 @@ struct StdioAgentCreatePort {
     execution_site: String,
     settings: aw::config::Settings,
     retry: aw::retry::RetryPolicy,
+    scheduled_retry: aw_store::RetryPolicy,
     account_selector: Option<String>,
     tools: aw::LocalToolOptions,
     router: std::sync::Arc<aw::agent_jobs::Router>,
@@ -6024,7 +6016,7 @@ impl StdioAgentCreatePort {
             configured.options,
             self.tools.clone(),
             self.router.clone(),
-        )?;
+        )?.with_scheduled_retry(self.scheduled_retry.clone());
         if let Some(workers) = &self.child_workers {
             if let Some(key) = creation_key {
                 if let Some(tools) = workers.mcp_tools_for(key)? {
@@ -6927,6 +6919,7 @@ impl Host {
             state_dir,
             store_backend,
             sqlite_store: persistent.as_ref().map(|saved| saved.store.clone()),
+            budget_owner: None,
             persistent,
             #[cfg(feature = "jsonl")]
             jsonl_store,
@@ -7050,7 +7043,7 @@ impl Host {
 
     fn apply_persistence(&self, agent: &mut Agent) -> Result<()> {
         if let Some(p) = &self.persistent {
-            return p.apply(agent);
+            return p.apply_with_retry(agent, &self.file_config);
         }
         #[cfg(feature = "jsonl")]
         if let Some(p) = &self.jsonl_persistent {
@@ -7239,7 +7232,7 @@ impl Host {
             .as_deref()
             .ok_or(Error::Denied("state disabled"))?;
         let store = sessions::open_sqlite_owner(path)?;
-        store.install_chat_budgets(&self.file_config.chat_budget)?;
+        self.budget_owner = install_owner_budgets(&store, &self.file_config)?;
         self.sqlite_store = Some(store.clone());
         Ok(store)
     }
@@ -7613,6 +7606,7 @@ impl Host {
                 trusted_git,
             )
             .with_child_retry(agent.options().retry)
+            .with_scheduled_retry(sessions::scheduled_retry_policy(&self.file_config)?)
             .with_child_routing(child_routing)
             .with_harness_selection(
                 self.tools
@@ -7818,6 +7812,7 @@ impl Host {
                     execution_site: self.tools.execution_site.clone(),
                     settings: self.settings.clone(),
                     retry: agent.options().retry,
+                    scheduled_retry: sessions::scheduled_retry_policy(&self.file_config)?,
                     account_selector: self.account_selector.clone(),
                     tools: child_tools,
                     router: router.clone(),
@@ -7919,6 +7914,7 @@ impl Host {
 
     fn fork_for_retry(&mut self, op: &aw_store::DurableOperation) -> Result<()> {
         let saved = self.stored()?;
+        saved.handle.require_retry_fork_context(&op.id)?;
         // Don't switch away from the failed Turn if its project or grant
         // already fails preflight. Recheck both on the new Agent at submission.
         self.verify_project()?;
@@ -8212,7 +8208,7 @@ impl Host {
         });
         if !rebind && same_binding {
             if let Some(agent) = &mut self.agent {
-                p.apply(agent)?;
+                p.apply_with_retry(agent, &self.file_config)?;
             }
             self.sqlite_store = Some(p.store.clone());
             self.persistent = Some(p);
@@ -8393,15 +8389,15 @@ impl Host {
         }
     }
     fn describe(&self, feedback: &mut tui::feedback::Feedback) -> Result<()> {
+        let source = |value| match value {
+            Some(config::PolicySource::UserProject) => "User in project".into(),
+            Some(config::PolicySource::UserWorkspace) => "User in Workspace".into(),
+            Some(config::PolicySource::Request) => "Command line".into(),
+            Some(source) => format!("{source:?}"),
+            None => "Built-in".into(),
+        };
         let retries = self.file_config.retry_settings(self.pre_dispatch_retries)?;
         if retries.source.is_some() || retries.limited_by.is_some() {
-            let source = |value| match value {
-                Some(config::PolicySource::UserProject) => "User in project".into(),
-                Some(config::PolicySource::UserWorkspace) => "User in Workspace".into(),
-                Some(config::PolicySource::Request) => "Command line".into(),
-                Some(source) => format!("{source:?}"),
-                None => "Built-in".into(),
-            };
             feedback.line(format_args!(
                 "Pre-dispatch retries · {} ({}) · ceiling {} ({})",
                 retries.policy.pre_dispatch_retries, source(retries.source), retries.ceiling, source(retries.limited_by),
@@ -8413,6 +8409,31 @@ impl Host {
             }
         }
         if let Some(p) = &self.persistent {
+            let retries = self.file_config.scheduled_retry_settings()?;
+            if retries.autonomous_source != Default::default()
+                || retries.attempts_source != Default::default()
+                || retries.max_elapsed_ms.is_some()
+            {
+                let provenance = |field: config::ScheduledRetrySource| {
+                    let mut scope = source(field.preference);
+                    if let Some(limit) = field.limited_by {
+                        scope.push_str(&format!("; ceiling: {}", source(Some(limit))));
+                    }
+                    scope
+                };
+                let mode = if retries.autonomous { "schedule proven non-dispatch only" } else { "ask" };
+                feedback.line(format_args!("Opening retries · {mode} ({}) · {} attempts total ({})",
+                    provenance(retries.autonomous_source), retries.max_attempts, provenance(retries.attempts_source)));
+                if let Some(ms) = retries.max_elapsed_ms {
+                    feedback.line(format_args!("Retry window · {ms} ms from original admission ({})",
+                        provenance(retries.elapsed_source)));
+                }
+                if retries.autonomous {
+                    let delay = retries.backoff;
+                    feedback.line(format_args!("Backoff · {}–{} ms · then every {} ms · use /pending retry when due",
+                        delay.initial_ms, delay.maximum_ms, delay.periodic_ms.unwrap_or(delay.maximum_ms)));
+                }
+            }
             let snapshot = p.agent_snapshot()?;
             feedback.line(format_args!(
                 "Agent {} · sqlite · {} · rev {}",
@@ -8445,7 +8466,25 @@ impl Host {
         feedback: &mut tui::feedback::Feedback,
     ) -> Result<()> {
         if snapshot.caller_permissions.submit && !self.file_config.chat_budget.is_empty() {
-            if let Some(block) = saved.handle.next_chat_budget_block()? {
+            let block = if let Some(owner) = &self.budget_owner {
+                let status = owner.status(&saved.handle)?;
+                for balance in status.balances {
+                    let aw_agent_core::budget::ChatLimit::Attempts(limit) = balance.limit else { continue };
+                    let source = if balance.default { "default" } else { "cap" };
+                    let reset = balance.renews_at.map_or_else(
+                        || "lifetime".to_owned(),
+                        |due| format!("renews {}", Self::relative_deadline(due)),
+                    );
+                    feedback.line(format_args!(
+                        "{:?} chat {source} · {} of {limit} starts · {} held · {} available · {reset}",
+                        balance.scope, balance.spent, balance.held, balance.available.unwrap_or_default(),
+                    ));
+                }
+                status.block
+            } else {
+                saved.handle.next_chat_budget_block()?
+            };
+            if let Some(block) = block {
                 let wait = block.renews_at.map_or_else(
                     || "no automatic renewal".into(),
                     |due| format!("renewal {}", Self::relative_deadline(due)),
@@ -8578,13 +8617,14 @@ impl Host {
             .runtime
             .as_ref()
             .ok_or(Error::Storage("runtime missing"))?;
-        runtime.block_on(aw::context_flow::execute(
+        runtime.block_on(aw::context_flow::execute_with_retry(
             self.agent.as_mut().ok_or(Error::Storage("agent missing"))?,
             self.persistent.as_mut().ok_or(Error::Denied(
                 "context flow requires the SQLite context-flow capability",
             ))?,
             command,
             cancel,
+            sessions::scheduled_retry_policy(&self.file_config)?,
         ))
     }
     fn resume_session(&mut self, id: &str, branch: &str) -> Result<()> {
@@ -9144,7 +9184,7 @@ impl Host {
                 }
                 if let Some(a) = &mut self.agent {
                     if let Some(p) = &self.persistent {
-                        p.apply(a)?;
+                        p.apply_with_retry(a, &self.file_config)?;
                     }
                     #[cfg(feature = "jsonl")]
                     if let Some(p) = &self.jsonl_persistent {

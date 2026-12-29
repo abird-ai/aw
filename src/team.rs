@@ -4,11 +4,12 @@
 //! trusted config may separately opt a participant into human read-only
 //! File/Review delegation without granting that authority to the Agent.
 use aw::{
+    config::ModelPolicies,
+    sessions::{scheduled_retry_policy, PersistentSession},
     AccountDescriptor, AccountOwner, Agent, AgentOptions, BillingOwner, CredentialCustody, Error,
     PrincipalId, Result,
 };
-use aw_agent_core::CancellationToken;
-use aw_agent_core::Provider;
+use aw_agent_core::{budget::ChatBudget, CancellationToken, Provider};
 use aw_identity::{Participant, Roster};
 use aw_inference::{private, Bridge, LinkConfig};
 use aw_store::{SessionBinding, SessionStore};
@@ -95,6 +96,8 @@ struct Prepared {
     config: TeamConfig,
     roster: Roster,
     profiles: BTreeMap<String, aw::config::Profile>,
+    chat_budget: Vec<ChatBudget>,
+    model_policy: ModelPolicies,
     links: BTreeMap<String, Vec<LinkConfig>>,
     fingerprint: String,
 }
@@ -126,6 +129,13 @@ fn absolute(path: &Path) -> bool {
                 std::path::Component::ParentDir | std::path::Component::CurDir
             )
         })
+}
+fn participant_actor(roster: &Roster, member: &MemberConfig) -> Result<PrincipalId> {
+    PrincipalId::new(
+        roster
+            .principal(&member.id)
+            .map_err(|_| Error::Denied("invalid participant"))?,
+    )
 }
 fn prepare(path: &Path, provider_config: Option<&Path>) -> Result<Prepared> {
     let bytes = private::read(path, MAX_CONFIG)?;
@@ -166,14 +176,26 @@ fn prepare(path: &Path, provider_config: Option<&Path>) -> Result<Prepared> {
     )
     .map_err(|_| Error::Config("invalid team participant IDs, labels or count".into()))?;
     let mut profiles = BTreeMap::new();
+    let mut chat_budget = Vec::new();
+    let mut model_policy = ModelPolicies::default();
     // Device-only configurations do not load owner provider config at all.
     if cfg
         .participants
         .iter()
         .any(|p| !p.shared_profiles.is_empty())
     {
-        let available = aw::config::load(provider_config)?.connections();
+        let mut file_config = aw::config::load(provider_config)?;
+        let available = file_config.connections();
+        // Check cannot open State. Defer inherited bounds that depend on the
+        // actual Domain/Workspace until the participant's Session is selected.
+        let needs_workspace = file_config.model_policy.needs_workspace();
+        file_config.model_scope.project = Some(cfg.directory.clone());
         for member in &cfg.participants {
+            if !needs_workspace && !member.shared_profiles.is_empty() {
+                file_config.model_scope.user = Some(participant_actor(&roster, member)?);
+                file_config.retry_settings(None)?;
+                scheduled_retry_policy(&file_config)?;
+            }
             for name in &member.shared_profiles {
                 PrincipalId::new(name.clone())?;
                 if name.len() > 64 {
@@ -193,6 +215,8 @@ fn prepare(path: &Path, provider_config: Option<&Path>) -> Result<Prepared> {
                 profiles.insert(name.clone(), p.clone());
             }
         }
+        chat_budget = file_config.chat_budget;
+        model_policy = file_config.model_policy;
     }
     if profiles.len() > 16 {
         return Err(Error::Limit(
@@ -277,11 +301,15 @@ fn prepare(path: &Path, provider_config: Option<&Path>) -> Result<Prepared> {
             )
         })
         .collect();
-    let fingerprint = digest(&(&cfg, &profiles, public_links))?;
+    // Watch the layers, not just the current Workspace's resolved values.
+    // Policy changes stop the owner but do not change disclosure destinations.
+    let fingerprint = digest(&(&cfg, &profiles, &chat_budget, &model_policy, public_links))?;
     Ok(Prepared {
         config: cfg,
         roster,
         profiles,
+        chat_budget,
+        model_policy,
         links,
         fingerprint,
     })
@@ -307,7 +335,8 @@ fn binding(prepared: &Prepared, member: &MemberConfig) -> Result<SessionBinding>
         destination_fingerprint: digest(&(prepared.roster.realm(), common, devices))?,
     })
 }
-fn open_store(cfg: &TeamConfig) -> Result<SessionStore> {
+fn open_store(prepared: &Prepared) -> Result<SessionStore> {
+    let cfg = &prepared.config;
     let stamp_path = cfg.state_dir.join("team-realm.json");
     if !stamp_path.exists() && cfg.state_dir.join("sessions.sqlite3").exists() {
         return Err(Error::Denied(
@@ -340,6 +369,7 @@ fn open_store(cfg: &TeamConfig) -> Result<SessionStore> {
             .map_err(|_| Error::Storage("cannot encode realm stamp"))?,
         )?;
     }
+    store.install_chat_budgets(&prepared.chat_budget)?;
     Ok(store)
 }
 fn common_descriptor(id: &str, model: &str, realm: &str, actor: &PrincipalId) -> AccountDescriptor {
@@ -360,7 +390,7 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
         Command::Check { team_file, config } => {
             let prepared = prepare(&team_file, config.as_deref())?;
             let members=prepared.config.participants.iter().map(|m| Ok(serde_json::json!({
-                "id":m.id,"principal":prepared.roster.principal(&m.id).map_err(|_|Error::Denied("invalid roster"))?,
+                "id":m.id,"principal":participant_actor(&prepared.roster, m)?.as_str(),
                 "default_account":m.default_account,"default_model":m.default_model,
                 "delegate_workspace_views":m.delegate_workspace_views,
                 "shared_accounts":m.shared_profiles,"personal_accounts":prepared.links[&m.id].iter().map(|l|&l.account_id).collect::<Vec<_>>()
@@ -378,7 +408,7 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                 return Err(Error::Denied("team listener must be numeric loopback"));
             }
             let prepared = prepare(&team_file, config.as_deref())?;
-            let store = open_store(&prepared.config)?;
+            let store = open_store(&prepared)?;
             super::runtime()?.block_on(async move {
                 let mut runtimes=Vec::new();let mut listeners=Vec::new();
                 #[cfg(feature = "surfaces")]
@@ -388,7 +418,7 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                     common_providers.insert(id.clone(),Arc::new(aw::provider::LazyHttpProvider::new(p.clone(),Duration::from_secs(prepared.config.timeout_seconds))?));
                 }
                 for member in &prepared.config.participants {
-                    let actor=PrincipalId::new(prepared.roster.principal(&member.id).map_err(|_|Error::Denied("invalid participant"))?)?;
+                    let actor = participant_actor(&prepared.roster, member)?;
                     let mut providers: BTreeMap<String,(AccountDescriptor,Arc<dyn Provider>,bool)>=BTreeMap::new();
                     for id in &member.shared_profiles {
                         let model=prepared.profiles[id].model.as_deref().ok_or(Error::Denied("common model missing"))?;
@@ -402,15 +432,28 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                     let mut options=AgentOptions::new(member.default_account.clone(),member.default_model.clone());
                     options.system_prompt=SYSTEM.into();options.request_timeout=Duration::from_secs(prepared.config.timeout_seconds);
                     let builder=Agent::builder(provider,options);
-                    let agent=if delegated {builder.delegated_account(descriptor,actor.clone(),"local")} else {builder.account(descriptor,actor.clone(),"local")}.build()?;
+                    let agent = if delegated {
+                        builder.delegated_account(descriptor, actor.clone(), "local")
+                    } else {
+                        builder.account(descriptor, actor.clone(), "local")
+                    }.build()?;
                     for (_, (d,p,delegated)) in providers {
                         if delegated {agent.provider_accounts().register_delegated(d,p)?;}else{agent.register_provider_account(d,p)?;}
                     }
-                    let binding=binding(&prepared,member)?;
-                    let persistence=if let Some(resume)=&member.resume {
-                        if store.session(&actor,&resume.session_id)?.owner!=actor {return Err(Error::Denied("participant can resume only its own private sessions"));}
-                        aw::sessions::PersistentSession::open(store.clone(),actor.clone(),binding,&resume.session_id,&resume.branch,resume.allow_context_transfer)?
-                    }else{aw::sessions::PersistentSession::create(store.clone(),actor.clone(),binding,"Private participant conversation")?};
+                    let binding = binding(&prepared, member)?;
+                    let persistence = if let Some(resume) = &member.resume {
+                        if store.session(&actor, &resume.session_id)?.owner != actor {
+                            return Err(Error::Denied("participant can resume only its own private sessions"));
+                        }
+                        PersistentSession::open(
+                            store.clone(), actor.clone(), binding, &resume.session_id,
+                            &resume.branch, resume.allow_context_transfer,
+                        )?
+                    } else {
+                        PersistentSession::create(
+                            store.clone(), actor.clone(), binding, "Private participant conversation",
+                        )?
+                    };
                     #[cfg(feature = "surfaces")]
                     if member.delegate_workspace_views {
                         delegated_surfaces.push(aw::web::team::DelegatedSurfaceSource {
@@ -431,7 +474,13 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                             },
                         });
                     }
-                    runtimes.push(aw::web::team::ParticipantRuntime{participant_id:member.id.clone(),agent,persistence});
+                    runtimes.push(aw::web::team::ParticipantRuntime {
+                        participant_id: member.id.clone(),
+                        agent,
+                        persistence,
+                        model_policy: (!member.shared_profiles.is_empty())
+                            .then(|| prepared.model_policy.clone()),
+                    });
                 }
                 let stop=CancellationToken::new();let watcher_stop=stop.clone();
                 let expected=prepared.fingerprint.clone();let watched_path=team_file.clone();let watched_profiles=config.clone();
@@ -556,6 +605,84 @@ mod tests {
         let mut delegated = base.clone();
         delegated.participants[0].delegate_workspace_views = true;
         assert_ne!(digest(&base).unwrap(), digest(&delegated).unwrap());
+    }
+    #[test]
+    fn shared_chat_budget_changes_watcher_and_blocks_participant_starts() -> Result<()> {
+        let root = crate::test_support::temp_dir("team-budget");
+        let team = root.join("team.json");
+        let profiles = root.join("profiles.toml");
+        let mut cfg = config();
+        cfg.directory = root.clone();
+        cfg.state_dir = root.join("state");
+        private::create(&team, &serde_json::to_vec(&cfg).unwrap())?;
+        let profile = "[profiles.team-local]\nkind='ollama'\n\
+                       base_url='http://127.0.0.1:11434'\nmodel='fixture'";
+        std::fs::write(&profiles, profile)?;
+        let before = prepare(&team, Some(&profiles))?;
+        // Valid layers in isolation, incompatible for the roster principal.
+        std::fs::write(
+            &profiles,
+            format!(
+                "{profile}\n[model_policy.organization.scheduled_retry]\ninitial_ms=2000\n\
+                 [model_policy.users.'internal:engineering:alice'.scheduled_retry]\nmaximum_ms=1000"
+            ),
+        )?;
+        assert!(matches!(
+            prepare(&team, Some(&profiles)),
+            Err(Error::Config(_))
+        ));
+        let budget = format!("{profile}\n[[chat_budget]]\nscope='store'\nattempts=0");
+        std::fs::write(&profiles, &budget)?;
+        let after = prepare(&team, Some(&profiles))?;
+        assert_ne!(before.fingerprint, after.fingerprint);
+        assert!(!cfg.state_dir.exists());
+
+        let member = &cfg.participants[0];
+        let actor = participant_actor(&after.roster, member)?;
+        let saved = PersistentSession::create(
+            open_store(&after)?,
+            actor,
+            binding(&after, member)?,
+            "fixture",
+        )?;
+        assert!(saved.handle.next_chat_budget_block()?.is_some());
+
+        let info = saved
+            .store
+            .session(&saved.actor, saved.handle.session_id())?;
+        let workspace = saved
+            .store
+            .workspace(&saved.actor, None, &info.workspace_id)?;
+        let in_turn = format!(
+            "{budget}\n[model_policy.users.'internal:engineering:alice']\npre_dispatch_retries=2\n\
+             [model_policy.projects.{:?}]\npre_dispatch_delay_ms=25\n\
+             [model_policy.workspaces.'{}']\nmax_pre_dispatch_retries=1",
+            after.config.directory, workspace.id
+        );
+        std::fs::write(&profiles, &in_turn)?;
+        let immediate = prepare(&team, Some(&profiles))?;
+        assert_ne!(after.fingerprint, immediate.fingerprint);
+        std::fs::write(
+            &profiles,
+            format!(
+                "{in_turn}\n[model_policy.users.'internal:engineering:alice'.scheduled_retry]\n\
+                 autonomous=true\n[model_policy.organizations.'{}'.scheduled_retry_limits]\n\
+                 max_attempts=3",
+                workspace.domain_id
+            ),
+        )?;
+        let scheduled = prepare(&team, Some(&profiles))?;
+        assert_ne!(immediate.fingerprint, scheduled.fingerprint);
+        assert_eq!(binding(&scheduled, member)?, saved.binding);
+        let (pre_dispatch, durable) = saved.retry_settings(&scheduled.model_policy)?;
+        assert_eq!(pre_dispatch.pre_dispatch_retries, 1);
+        assert_eq!(pre_dispatch.initial_delay_ms, 25);
+        assert_eq!(durable.mode, aw_store::RetryMode::Autonomous);
+        assert_eq!(durable.max_attempts, 3);
+        assert!(!durable.retry_unknown);
+        drop(saved);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
     #[test]
     fn configuration_fingerprint_changes_when_member_removed() {

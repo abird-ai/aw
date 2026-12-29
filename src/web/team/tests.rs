@@ -106,6 +106,7 @@ fn setup_at(address: SocketAddr) -> (Router, TeamState, SessionStore, Arc<Atomic
             participant_id: id.into(),
             agent,
             persistence,
+            model_policy: None,
         });
     }
     let (router, team) =
@@ -195,6 +196,7 @@ fn setup_with_delegated_surface() -> (
             participant_id: id.into(),
             agent,
             persistence,
+            model_policy: None,
         });
     }
     let options = WorkspaceOptions {

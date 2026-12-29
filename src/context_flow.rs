@@ -83,6 +83,26 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 fn value<T: Serialize>(v: T) -> Result<Value> {
     serde_json::to_value(v).map_err(|_| Error::Storage("context response serialization failed"))
 }
+async fn reload(
+    agent: &mut Agent,
+    current: &mut PersistentSession,
+    session: String,
+    branch: String,
+    retry_policy: aw_store::RetryPolicy,
+) -> Result<()> {
+    let prior = current.clone();
+    let (next, history) = blocking(move || {
+        let mut next = prior.open_session(&session, &branch)?;
+        next.handle = next.handle.with_retry_policy(retry_policy)?;
+        let history = next.view()?.history;
+        Ok((next, history))
+    })
+    .await?;
+    agent.load_history(history, Some(std::sync::Arc::new(next.handle.clone())))?;
+    *current = next;
+    Ok(())
+}
+
 fn compatible_target(p: &PersistentSession, t: &TargetHead) -> Result<()> {
     // Selection is explicit, but cannot silently rebind this executor. Merely
     // preparing another branch leaves the currently viewed branch unchanged.
@@ -103,6 +123,20 @@ pub async fn execute<C: Future<Output = ()> + Send>(
     command: Command,
     cancel: C,
 ) -> Result<Value> {
+    let policy = p.handle.retry_policy().clone();
+    execute_with_retry(agent, p, command, cancel, policy).await
+}
+
+/// Preserve the host's admission limits when applying or generating context
+/// replaces the active journal. An existing operation retains its own policy.
+pub async fn execute_with_retry<C: Future<Output = ()> + Send>(
+    agent: &mut Agent,
+    p: &mut PersistentSession,
+    command: Command,
+    cancel: C,
+    retry_policy: aw_store::RetryPolicy,
+) -> Result<Value> {
+    retry_policy.validate()?;
     let store = p.store.clone();
     let actor = p.actor.clone();
     match command {
@@ -127,10 +161,7 @@ pub async fn execute<C: Future<Output = ()> + Send>(
         Command::Apply{request}=>{
             compatible_target(p,&request.target)?;
             let result=blocking(move||store.context_apply(&actor,request)).await?;
-            let prior=p.clone();let session=result.session.id.clone();let branch=result.branch.id.clone();
-            let new=blocking(move||prior.open_session(&session,&branch)).await?;
-            let load=new.clone();let (history,journal)=blocking(move||Ok((load.view()?.history,load.handle))).await?;
-            agent.load_history(history,Some(std::sync::Arc::new(journal)))?;*p=new;
+            reload(agent, p, result.session.id.clone(), result.branch.id.clone(), retry_policy).await?;
             value(result)
         },
         Command::Application{request_id}=>blocking(move||value(store.context_application(&actor,&request_id)?)).await,
@@ -155,13 +186,8 @@ pub async fn execute<C: Future<Output = ()> + Send>(
             let result=executor.execute(&selected,&plan.input()?,&journal,cancel).await;
             // A summary consumes a global invocation ID, not a chat turn. Always
             // reload the next ID after settlement or failure; no stale local IDs.
-            let prior=p.clone();let session=p.handle.session_id().to_owned();let branch=p.handle.branch()?.id;
-            let fresh=blocking(move||prior.open_session(&session,&branch)).await;
-            match fresh {
-                Ok(new)=>{let load=new.clone();let (history,handle)=blocking(move||Ok((load.view()?.history,load.handle))).await?;
-                    agent.load_history(history,Some(std::sync::Arc::new(handle)))?;*p=new;},
-                Err(e)=>return Err(e), // denied derived history must not be returned
-            }
+            let session=p.handle.session_id().to_owned();let branch=p.handle.branch()?.id;
+            reload(agent, p, session, branch, retry_policy).await?;
             result?;
             blocking(move||value(store.context_operation(&actor,&request_id)?)).await
         },

@@ -18,6 +18,24 @@ use std::{
     sync::Arc,
 };
 
+/// Host-resolved bounds for new SQLite operations, never replay permission.
+pub fn scheduled_retry_policy(config: &crate::config::FileConfig) -> Result<aw_store::RetryPolicy> {
+    let retry = config.scheduled_retry_settings()?;
+    Ok(aw_store::RetryPolicy {
+        mode: if retry.autonomous {
+            aw_store::RetryMode::Autonomous
+        } else {
+            aw_store::RetryMode::Interactive
+        },
+        retry_unknown: false,
+        max_attempts: retry.max_attempts,
+        max_elapsed_ms: retry.max_elapsed_ms,
+        initial_backoff_ms: retry.backoff.initial_ms,
+        max_backoff_ms: retry.backoff.maximum_ms,
+        periodic_ms: retry.backoff.periodic_ms,
+    })
+}
+
 pub fn default_directory() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("AW_STATE_DIR") {
         return Ok(PathBuf::from(p));
@@ -155,6 +173,38 @@ pub struct PersistentSession {
     pub allow_transfer: bool,
 }
 impl PersistentSession {
+    /// Bind retry settings to the selected owner, never to the viewer or launch directory.
+    pub fn retry_settings(
+        &self,
+        policy: &crate::config::ModelPolicies,
+    ) -> Result<(crate::retry::RetryPolicy, aw_store::RetryPolicy)> {
+        let mut scope = crate::config::ModelScope {
+            user: Some(self.actor.clone()),
+            project: Some(self.binding.working_directory.clone()),
+            ..Default::default()
+        };
+        if policy.needs_workspace() {
+            let info = self.store.session(&self.actor, self.handle.session_id())?;
+            let workspace = self
+                .store
+                .workspace(&self.actor, None, &info.workspace_id)?;
+            if workspace.id != info.workspace_id {
+                return Err(Error::Denied("Session Workspace identity changed"));
+            }
+            scope.organization = Some(workspace.domain_id);
+            scope.workspace = Some(workspace.id);
+        }
+        let config = crate::config::FileConfig {
+            model_policy: policy.clone(),
+            model_scope: scope,
+            ..Default::default()
+        };
+        Ok((
+            config.retry_settings(None)?.policy,
+            scheduled_retry_policy(&config)?,
+        ))
+    }
+
     pub fn create(
         store: SessionStore,
         actor: PrincipalId,
@@ -237,6 +287,23 @@ impl PersistentSession {
         self.handle.view()
     }
     pub fn apply(&self, agent: &mut Agent) -> Result<()> {
+        self.apply_with_journal(agent, self.handle.clone())
+    }
+
+    /// Scope comes from the execution host, never the saved Session transcript.
+    pub fn apply_with_retry(
+        &self,
+        agent: &mut Agent,
+        config: &crate::config::FileConfig,
+    ) -> Result<()> {
+        let journal = self
+            .handle
+            .clone()
+            .with_retry_policy(scheduled_retry_policy(config)?)?;
+        self.apply_with_journal(agent, journal)
+    }
+
+    fn apply_with_journal(&self, agent: &mut Agent, journal: SessionHandle) -> Result<()> {
         let view = self.view()?;
         let binding = self
             .store
@@ -248,7 +315,7 @@ impl PersistentSession {
         {
             *agent = agent.fresh_execution_identity()?;
         }
-        agent.load_history(view.history, Some(Arc::new(self.handle.clone())))?;
+        agent.load_history(view.history, Some(Arc::new(journal)))?;
         agent.bind_execution_owner(target)
     }
     pub fn new_session(&self, title: &str) -> Result<Self> {

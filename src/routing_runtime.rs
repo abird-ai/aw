@@ -222,6 +222,10 @@ where
         .handle
         .validate_harness(default.identity(), prompt, agent.harness_execution_pin())
         .await?;
+    // Don't admit a route or pay a classifier for a known-blocked Turn.
+    if let Some(block) = persistent.handle.next_chat_budget_block()? {
+        return Err(block.reason);
+    }
     let strategy = &resolved.strategy.definition;
     let profiles = preflight_strategy(environment.file_config, strategy)?;
     let input = routing_input(

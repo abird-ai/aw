@@ -255,15 +255,18 @@ pub(super) fn reserve(
     if !options.is_empty() {
         return Ok(Reservation::OptionsUnavailable);
     }
-    let receipt = p.store.reserve_web(
+    let (receipt, new) = p.store.reserve_web_prompt(
         &p.actor,
-        web.request_id,
-        web.fingerprint,
+        &web,
         session,
         &branch,
-        web.view_revision,
+        command.retry_operation_id.as_deref(),
     )?;
-    Ok(Reservation::New(receipt, None))
+    Ok(if new {
+        Reservation::New(receipt, None)
+    } else {
+        Reservation::Observed(receipt)
+    })
 }
 
 /// Resolve the retained attached controller, or the single-user host's lazy original Agent.

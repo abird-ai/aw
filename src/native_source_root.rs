@@ -41,6 +41,7 @@ pub(crate) struct Activation<'a> {
     pub tools: &'a LocalToolOptions,
     pub account: Option<&'a str>,
     pub retry: aw::retry::RetryPolicy,
+    pub scheduled_retry: aw_store::RetryPolicy,
 }
 
 pub(crate) struct Activated {
@@ -113,6 +114,7 @@ impl Selection {
             tools,
             account,
             retry,
+            scheduled_retry,
         } = input;
         if self.grant_rev > i64::MAX as u64
             || self
@@ -261,7 +263,8 @@ impl Selection {
             store.agent_open_with_source(manager, rev, &source)?;
         }
         let (view, handle) = store.activate_with_source(&source)?;
-        agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
+        let journal = handle.clone().with_retry_policy(scheduled_retry)?;
+        agent.load_history(view.history, Some(Arc::new(journal)))?;
         let owner =
             aw::actor_owner::Service::attach_for_agent_with_source(store.clone(), &agent, source)?;
         let persistent = PersistentSession {

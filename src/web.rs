@@ -204,6 +204,7 @@ struct AppInner {
     context_job: Mutex<Option<context_flow::Job>>,
     context_recipients: Mutex<BTreeMap<String, String>>,
     local_settings: Option<Mutex<LocalSettingsState>>,
+    retry_config: Option<Arc<config::FileConfig>>,
     chatgpt_setup: Mutex<Option<ChatGptSetupState>>,
     delegation: Mutex<delegation::Registry>,
     #[cfg(feature = "surfaces")]
@@ -838,6 +839,48 @@ where
         .await
 }
 
+/// Execution policy for an existing owner, independent of browser Settings access.
+pub struct WebSession {
+    persistence: Option<PersistentSession>,
+    config: Option<Arc<config::FileConfig>>,
+}
+
+impl From<Option<PersistentSession>> for WebSession {
+    fn from(persistence: Option<PersistentSession>) -> Self {
+        Self {
+            persistence,
+            config: None,
+        }
+    }
+}
+
+impl WebSession {
+    pub fn configured(
+        persistence: Option<PersistentSession>,
+        config: &config::FileConfig,
+    ) -> Result<Self> {
+        // Paired browsers cannot lazily bind State, even with a shared account.
+        if persistence.is_none() && !config.chat_budget.is_empty() {
+            return Err(Error::Denied(
+                "chat budgets require the SQLite Session owner",
+            ));
+        }
+        Ok(Self {
+            persistence,
+            config: Some(Self::policy(config)),
+        })
+    }
+
+    fn policy(config: &config::FileConfig) -> Arc<config::FileConfig> {
+        Arc::new(config::FileConfig {
+            model_policy: config.model_policy.clone(),
+            model_scope: config.model_scope.clone(),
+            chat_budget: config.chat_budget.clone(),
+            ..Default::default()
+        })
+    }
+}
+
 /// Foreground by default, even when a parent process is itself supervised.
 #[derive(Debug, Default)]
 pub struct WebLaunch {
@@ -860,7 +903,7 @@ impl WebLaunch {
     pub async fn serve_paired<C>(
         self,
         agent: Agent,
-        persistence: Option<PersistentSession>,
+        persistence: impl Into<WebSession>,
         options: Option<WorkspaceOptions>,
         listen: SocketAddr,
         configured_browser_origin: impl IntoIterator<Item = String>,
@@ -873,10 +916,11 @@ impl WebLaunch {
         let address = listener.local_addr()?;
         let browser = resolve_browser_origin(address, configured_browser_origin)?;
         let pairing_code = random_token()?;
-        let durable = persistence.is_some();
+        let session = persistence.into();
+        let durable = session.persistence.is_some();
         let (router, app) = application_with_workspace_origin(
             agent,
-            persistence,
+            session,
             options,
             address,
             &pairing_code,
@@ -1375,7 +1419,7 @@ where
 #[cfg(target_os = "linux")]
 pub async fn serve_local_owner_with_actor<C>(
     agent: Agent,
-    persistence: Option<PersistentSession>,
+    persistence: impl Into<WebSession>,
     options: LocalOwnerOptions<'_, impl IntoIterator<Item = String>>,
     selection: LocalControlOptions,
     actor_owner: Option<crate::actor_owner::Service>,
@@ -1384,8 +1428,10 @@ pub async fn serve_local_owner_with_actor<C>(
 where
     C: Future<Output = ()> + Send + 'static,
 {
+    let session = persistence.into();
     if let Some(owner) = &actor_owner {
-        let target = persistence
+        let target = session
+            .persistence
             .as_ref()
             .ok_or(Error::Denied("web Actor requires a saved Session"))?;
         let (_, session, branch, _, _) = owner.bound_peer_scope();
@@ -1434,7 +1480,7 @@ where
     let code = random_token()?;
     let (router, app) = application_configured_origin(
         agent,
-        persistence,
+        session,
         options,
         address,
         &code,
@@ -1651,7 +1697,7 @@ fn application_with_workspace(
 }
 fn application_with_workspace_origin(
     agent: Agent,
-    persistence: Option<PersistentSession>,
+    persistence: impl Into<WebSession>,
     workspace_options: Option<WorkspaceOptions>,
     address: SocketAddr,
     pairing_code: &str,
@@ -1688,7 +1734,7 @@ fn application_configured(
 }
 fn application_configured_origin(
     agent: Agent,
-    persistence: Option<PersistentSession>,
+    persistence: impl Into<WebSession>,
     workspace_options: Option<WorkspaceOptions>,
     address: SocketAddr,
     pairing_code: &str,
@@ -1714,7 +1760,7 @@ fn application_configured_origin(
 }
 fn application_scoped(
     agent: Agent,
-    persistence: Option<PersistentSession>,
+    persistence: impl Into<WebSession>,
     scope: ApplicationScope,
 ) -> Result<(Router, AppState)> {
     application_with_trust(agent, persistence, scope, None)
@@ -1722,10 +1768,14 @@ fn application_scoped(
 
 fn application_with_trust(
     mut agent: Agent,
-    persistence: Option<PersistentSession>,
+    persistence: impl Into<WebSession>,
     scope: ApplicationScope,
     trust: Option<(trusted::Trust, bool)>,
 ) -> Result<(Router, AppState)> {
+    let WebSession {
+        mut persistence,
+        config,
+    } = persistence.into();
     // The listener determines browser origins, not which principal serves requests.
     let valid_authority = match scope.authority {
         Authority::LocalWeb => scope.local_settings.is_some() && trust.is_none(),
@@ -1789,7 +1839,47 @@ fn application_with_trust(
             ));
         }
     }
-    if let Some(p) = &persistence {
+    let retry_config = config.or_else(|| {
+        local_settings
+            .as_ref()
+            .map(|local| WebSession::policy(&local.file_config))
+    });
+    if let Some(config) = retry_config
+        .as_deref()
+        .filter(|c| !c.chat_budget.is_empty())
+    {
+        // Without a selected Session, only enabled State journals the first prompt.
+        let store = store
+            .as_ref()
+            .filter(|_| {
+                persistence.is_some()
+                    || local_settings
+                        .as_ref()
+                        .is_some_and(|l| l.state_dir.is_some())
+            })
+            .ok_or(Error::Denied(
+                "chat budgets require the SQLite Session owner",
+            ))?;
+        // Policy belongs to the live owner, not just the durable Store ID.
+        if local_settings
+            .as_ref()
+            .and_then(|l| l.store.as_ref())
+            .is_some_and(|s| !store.shares_owner(s))
+            || persistence.as_ref().is_some_and(|p| {
+                p.actor != *agent.actor() || !store.shares_owner(&p.handle.store())
+            })
+        {
+            return Err(Error::Denied(
+                "chat budgets require the same Session owner and principal",
+            ));
+        }
+        store.ensure_chat_budgets(&config.chat_budget)?;
+    }
+    if let Some(p) = &mut persistence {
+        let pre_dispatch = bind_web_retry(p, retry_config.as_deref())?;
+        if let Some(policy) = pre_dispatch.filter(|_| owned_sessions_only) {
+            agent.set_pre_dispatch_policy(policy)?;
+        }
         p.apply(&mut agent)?;
     }
     let saved = persistence.as_ref().map(saved_selection).transpose()?;
@@ -1951,6 +2041,7 @@ fn application_with_trust(
             context_job: Mutex::new(None),
             context_recipients: Mutex::new(BTreeMap::new()),
             local_settings: local_settings.map(|value| Mutex::new(value.into())),
+            retry_config,
             chatgpt_setup: Mutex::new(None),
             delegation: Mutex::new(delegation::Registry::default()),
             #[cfg(feature = "surfaces")]
@@ -3728,6 +3819,19 @@ impl Session {
         self.changed(&mut state.snapshot);
     }
 }
+// Keep the configured journal on the Session too: acknowledgement reloads it directly.
+fn bind_web_retry(
+    p: &mut PersistentSession,
+    config: Option<&config::FileConfig>,
+) -> Result<Option<crate::retry::RetryPolicy>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let (pre_dispatch, scheduled) = p.retry_settings(&config.model_policy)?;
+    p.handle = p.handle.clone().with_retry_policy(scheduled)?;
+    Ok(Some(pre_dispatch))
+}
+
 async fn ensure_local_persistence(
     app: &AppState,
     selected: &aw_agent_core::ProviderSelection,
@@ -3793,9 +3897,10 @@ async fn ensure_local_persistence(
     } else {
         None
     };
+    let retry_config = app.0.retry_config.clone();
     let created = store_work(move || {
         let binding = sessions::binding(&setup.1, &setup.2, &setup.3)?;
-        PersistentSession::create_in_workspace(
+        let mut created = PersistentSession::create_in_workspace(
             store,
             actor,
             binding,
@@ -3807,7 +3912,9 @@ async fn ensure_local_persistence(
             setup.5.as_deref(),
             setup.6.as_deref(),
             None,
-        )
+        )?;
+        let _ = bind_web_retry(&mut created, retry_config.as_deref())?;
+        Ok(created)
     })
     .await?;
     created
@@ -4569,7 +4676,8 @@ async fn change_view_with_membership(
     // Serialize changes to the execution binding with original-owner socket calls.
     #[cfg(target_os = "linux")]
     let local_control = app.0.local_control.clone().write_owned().await;
-    let (next, view, saved) = store_work(move || {
+    let retry_config = app.0.retry_config.clone();
+    let (next, view, saved, pre_dispatch) = store_work(move || {
         if let ViewChange::Open(ref session, _) = change {
             if owned && !allow_explicit_member && store.session(&actor, session)?.owner != actor {
                 return Err(Error::Denied(
@@ -4582,7 +4690,8 @@ async fn change_view_with_membership(
                 setup.ok_or(Error::Denied("local Session binding unavailable"))?;
             sessions::binding(&settings, &context, &tools)
         };
-        let next = match (p, change) {
+        let inherited = p.as_ref().map(|p| p.handle.retry_policy().clone());
+        let mut next = match (p, change) {
             (Some(p), ViewChange::New) => p.new_session("New owner conversation")?,
             (Some(p), ViewChange::Open(s, b)) => {
                 if allow_explicit_member {
@@ -4608,8 +4717,17 @@ async fn change_view_with_membership(
             _ => return Err(Error::Denied("no saved Session selected")),
         };
         let view = next.view()?;
+        let mut pre_dispatch = None;
+        if retry_config.is_none() {
+            // An SDK host can supply a resolved policy without Settings.
+            if let Some(policy) = inherited {
+                next.handle = next.handle.with_retry_policy(policy)?;
+            }
+        } else if !allow_explicit_member || view.session.owner == next.actor {
+            pre_dispatch = bind_web_retry(&mut next, retry_config.as_deref())?;
+        }
         let saved = saved_selection(&next)?;
-        Ok((next, view, saved))
+        Ok((next, view, saved, pre_dispatch))
     })
     .await?;
     let shared_read_only = allow_explicit_member && view.session.owner != next.actor;
@@ -4629,6 +4747,11 @@ async fn change_view_with_membership(
             }
         }
         applied.map_err(api_error)?;
+        // Team uses the selected participant's scope. Other launchers own
+        // their in-Turn settings (including explicit CLI overrides).
+        if let Some(policy) = pre_dispatch.filter(|_| owned) {
+            agent.set_pre_dispatch_policy(policy).map_err(api_error)?;
+        }
     }
     *lock(&app.0.session.persistence) = Some(next);
     let snapshot = if let Some(history) = shared_history {
@@ -5244,6 +5367,29 @@ mod tests {
         #[cfg(not(feature = "surfaces"))]
         let _ = remote_workspace_targets;
         (agent, local)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_web_binds_chat_budgets_before_first_session() -> Result<()> {
+        let root = crate::test_support::temp_dir("web-budget");
+        let store = SessionStore::open(&root)?;
+        let start = |attempts| {
+            let (agent, mut local) = local_fixture(root.clone(), Vec::new());
+            local.state_dir = Some(root.clone());
+            local.store = Some(store.clone());
+            local.file_config = config::parse(
+                &format!("[[chat_budget]]\nscope='store'\nattempts={attempts}"),
+                None,
+            )?;
+            trusted::application(agent, None, None, local, HOST.parse().unwrap(), None, false)
+        };
+        drop(start(0)?);
+        drop(start(0)?);
+        assert!(matches!(start(1), Err(Error::Conflict(_))));
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -6684,7 +6830,7 @@ mod tests {
         (r, s, calls, persistent)
     }
 
-    fn persistent_agent_app(agent: Agent) -> (Router, AppState, PersistentSession) {
+    fn persistent_fixture(agent: &Agent) -> PersistentSession {
         let store = aw_store::SessionStore::in_memory().unwrap();
         let binding = aw_store::SessionBinding {
             working_directory: "/fixture".into(),
@@ -6694,18 +6840,74 @@ mod tests {
             model_hint: "test-model".into(),
             destination_fingerprint: "0".repeat(64),
         };
-        let persistent = PersistentSession::create(
+        PersistentSession::create(
             store,
             agent.actor().clone(),
             binding,
             "saved browser fixture",
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn persistent_agent_app(agent: Agent) -> (Router, AppState, PersistentSession) {
+        let persistent = persistent_fixture(&agent);
         let (r, s) =
             application_with_state(agent, Some(persistent.clone()), HOST.parse().unwrap(), CODE)
                 .unwrap();
         (r, s, persistent)
     }
+    #[tokio::test]
+    async fn paired_budgets_require_state_and_retry_limits_survive_new_session() -> Result<()> {
+        let config = config::parse(
+            "[[chat_budget]]\nscope='store'\nattempts=2\n\
+             [model_policy.organization.scheduled_retry_limits]\nmax_attempts=1",
+            None,
+        )?;
+        assert!(matches!(
+            WebSession::configured(None, &config),
+            Err(Error::Denied(_))
+        ));
+        let agent = Agent::builder(
+            Arc::new(Echo(Arc::default())),
+            AgentOptions::new("fixture", "test-model"),
+        )
+        .build()?;
+        let p = persistent_fixture(&agent);
+        let session = WebSession::configured(Some(p.clone()), &config)?;
+        let (router, app) = application_with_workspace_origin(
+            agent,
+            session,
+            None,
+            HOST.parse().unwrap(),
+            CODE,
+            None,
+        )?;
+        let cookie = paired(&router).await;
+        for id in ["first", "second"] {
+            if id == "second" {
+                let revision = lock(&app.0.session.state).snapshot.revision;
+                let _ = change_view(&app, revision, ViewChange::New).await.unwrap();
+            }
+            let body = saved_prompt(&app, id);
+            let response = router
+                .clone()
+                .oneshot(request("POST", "/api/prompts", body, Some(&cookie)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            wait_settled(&app).await;
+        }
+        let events = p.store.commit_events_after(&p.actor, 0, 128)?;
+        let mut count = 0;
+        for event in events.iter().filter(|e| e.kind == "llm.attempt_admitted") {
+            let op = p.store.durable_operation(&p.actor, &event.entity_id)?;
+            assert_eq!(op.retry_policy.max_attempts, 1);
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn logout_revokes_delegated_browser_authority() {
         let (router, state, _, persistent) = persistent_app();

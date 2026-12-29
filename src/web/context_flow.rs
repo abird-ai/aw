@@ -172,10 +172,20 @@ pub(super) async fn action(
         tokio::spawn(async move {
             let mut agent = owner.0.session.agent.lock().await;
             let mut current = p;
-            let task=std::panic::AssertUnwindSafe(context_flow::execute(&mut agent,&mut current,command,async {
-                loop {tokio::select!{_=token.cancelled()=>break,_=owner.0.shutdown.cancelled()=>break,
-                    _=tokio::time::sleep(Duration::from_millis(500))=>{if !auth_alive(&owner){break;}}}}
-            })).catch_unwind().await;
+            let cancel = async {
+                loop {
+                    tokio::select! {_=token.cancelled()=>break,_=owner.0.shutdown.cancelled()=>break,
+                    _=tokio::time::sleep(Duration::from_millis(500))=>{if !auth_alive(&owner){break;}}}
+                }
+            };
+            let task = std::panic::AssertUnwindSafe(context_flow::execute(
+                &mut agent,
+                &mut current,
+                command,
+                cancel,
+            ))
+            .catch_unwind()
+            .await;
             let result = match task {
                 Ok(r) => r,
                 Err(_) => Err(Error::Storage(

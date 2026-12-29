@@ -671,6 +671,7 @@ pub struct HostAgentActivation {
     actor: PrincipalId,
     selection: ProviderSelection,
     options: AgentOptions,
+    scheduled_retry: aw_store::RetryPolicy,
     tools: aw_tools_adapter::LocalToolOptions,
     mcp_tools: Option<aw_mcp::PreparedTools>,
     router: Arc<agent_jobs::Router>,
@@ -713,6 +714,7 @@ impl HostAgentActivation {
             actor,
             selection,
             options,
+            scheduled_retry: Default::default(),
             tools,
             mcp_tools: None,
             router,
@@ -720,6 +722,12 @@ impl HostAgentActivation {
             #[cfg(feature = "workspace")]
             source_host: None,
         })
+    }
+
+    /// Host-resolved policy for new durable operations, not a retry wake.
+    pub fn with_scheduled_retry(mut self, policy: aw_store::RetryPolicy) -> Self {
+        self.scheduled_retry = policy;
+        self
     }
 
     /// Install the host's live MCP grants on this source-free receiver at startup.
@@ -903,7 +911,8 @@ impl HostAgentActivation {
             if let Some((manager, rev)) = source_open {
                 self.store.agent_open_with_source(manager, rev, &source)?;
             }
-            let (view, journal) = self.store.activate_with_source(&source)?;
+            let (view, handle) = self.store.activate_with_source(&source)?;
+            let journal = handle.with_retry_policy(self.scheduled_retry.clone())?;
             agent.load_history(view.history, Some(Arc::new(journal)))?;
             agent.bind_execution_owner(execution)?;
             let owner = actor_owner::Service::attach_for_agent_with_source(
@@ -920,9 +929,10 @@ impl HostAgentActivation {
         }
 
         // Store verifies the branch is source-free before we open a local root.
-        let (view, journal) =
+        let (view, handle) =
             self.store
                 .activate(&self.actor, &binding.session_id, &binding.branch_id)?;
+        let journal = handle.with_retry_policy(self.scheduled_retry.clone())?;
         let (builder, tools) = prepare(view.session.binding);
         let ceiling = builder.tool_policy_snapshot();
         let configured = self.configure_ambient(builder, tools)?;
@@ -4391,6 +4401,11 @@ mod tests {
             .select(&child_owner, "fixture", "model")
             .unwrap();
         let router = Arc::new(agent_jobs::Router::new(store.clone(), actor.clone(), 8).unwrap());
+        let scheduled_retry = aw_store::RetryPolicy {
+            max_attempts: 2,
+            max_elapsed_ms: Some(30_000),
+            ..Default::default()
+        };
         let activation = HostAgentActivation::new(
             store.clone(),
             child_owner.clone(),
@@ -4402,7 +4417,8 @@ mod tests {
             ),
             router.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_scheduled_retry(scheduled_retry.clone());
         let service = aw_host::Service::from_store(store.clone());
         let root_project = format!(
             "/d:{}/i:{}/p:{}",
@@ -4613,6 +4629,16 @@ mod tests {
         .expect("activated host Agent must dispatch its committed initial task");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(settled.lifecycle, AgentLifecycle::Open);
+        let admission = store
+            .commit_events_after(&child_owner, 0, 512)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.kind == "llm.attempt_admitted")
+            .unwrap();
+        let operation = store
+            .durable_operation(&child_owner, &admission.entity_id)
+            .unwrap();
+        assert_eq!(operation.retry_policy, scheduled_retry);
 
         aw_host::service::ChildWorkerOwner::retire(&*waiting).unwrap();
         let fact = |id: &str| store.actor_queue_fact(&child_owner, session, id).unwrap();
