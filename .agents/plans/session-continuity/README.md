@@ -5,7 +5,11 @@ Owner: @pvl
 
 [Work and checks](TODO.md) · [Recovery contract](../../docs/LLM-RETRY-RECOVERY.md) · [Current SQLite behavior](../../docs/STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
 
-**Proposed behavior, not a current guarantee.** Restart the execution owner
+**Target behavior.** See [implemented scope and open work](TODO.md#uncommitted)
+for the current boundary. In particular, live labels are not persisted,
+chat starts are not monetary reservations, and reopening never dispatches.
+
+Restart the execution owner
 and account for every in-flight item it owned, including unattended work and
 Sessions with no open tab. Continue from the last proven safe point. Keep
 later messages intact. If something cannot continue, say why and what would

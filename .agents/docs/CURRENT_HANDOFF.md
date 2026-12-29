@@ -33,6 +33,16 @@ repeated edit. Another Session must remain usable.
 [Session continuity](../plans/session-continuity/README.md) ·
 [Dependencies and checks](../plans/session-continuity/TODO.md).
 
+Current local scope: [saved-Agent controls](CLI.md#inspect-and-queue-work-on-the-current-agent)
+in the terminal and Workspace, scoped pre-dispatch retries,
+[chat-start caps](STATE.md#chat-attempt-budgets) and live-only origin filters.
+After a forced exit during an unknown call following a file edit, two
+queued messages survived two reopens. The affected Agent required inspection;
+another Session on an independent root continued. Store open never dispatches.
+Automatic resumption after a Tool, durable input dispositions and labels,
+and hard money/token reservations remain open.
+Review durable compatibility before changing SQLite v80 or persisted records.
+
 Run these outcomes concurrently; the existing plans retain their checklists:
 
 | Track | Independent work | Integration point |
