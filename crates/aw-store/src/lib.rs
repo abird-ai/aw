@@ -177,9 +177,10 @@ pub use coordination::{
     LocalCoordinationLease, LocalLeaseKind, LocalMaintenanceLease, LocalProcessInfo,
 };
 pub use durability::{
-    CommitEvent, CommitEventPage, DurableOperation, PendingRetry, RecoveryHint, RetryClaim,
-    RetryMode, RetryPolicy, SemanticMaterializationPolicy, SemanticMaterializationPolicyResult,
-    SemanticMaterializeResult, SemanticMaterializedFact, SemanticSyncApply, SemanticSyncBatch,
+    CommitEvent, CommitEventPage, DurableOperation, PendingRetry, RecoveryHint, RetryCeilings,
+    RetryClaim, RetryMode, RetryPolicy, SemanticMaterializationPolicy,
+    SemanticMaterializationPolicyResult, SemanticMaterializeResult, SemanticMaterializedFact,
+    SemanticSyncApply, SemanticSyncBatch,
 };
 pub use event_handler::{
     EventHandlerAck, EventHandlerActivation, EventHandlerAuthority, EventHandlerDelivery,

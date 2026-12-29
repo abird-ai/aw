@@ -2091,6 +2091,30 @@ mod branch_reader_tests {
         lose_response(&mut host, "keep input".into(), PromptSource::Interactive)?;
         let due = saved.handle.pending_retries(1)?.remove(0);
         assert_eq!(due.next_attempt, 2);
+        for (max_attempts, autonomous) in [(Some(1), None), (None, Some(false))] {
+            let limits = &mut host
+                .file_config
+                .model_policy
+                .organization
+                .scheduled_retry_limits;
+            limits.max_attempts = max_attempts;
+            limits.autonomous = autonomous;
+            assert!(host.prepare_pending_prompt("retry 1").is_err());
+            assert_eq!(saved.handle.pending_retries(1)?, std::slice::from_ref(&due));
+            assert_eq!(saved.branches()?.len(), 1);
+        }
+        // A released claim would restore the wait but leave a claim event.
+        assert!(!saved
+            .store
+            .commit_events_after(&saved.actor, 0, 128)?
+            .iter()
+            .any(|event| event.kind == "llm.retry_claimed"));
+        host.file_config
+            .model_policy
+            .organization
+            .scheduled_retry_limits = Default::default();
+        // The default preference alone must not veto the SDK's autonomous policy.
+        assert!(!host.file_config.scheduled_retry_settings()?.autonomous);
         assert!(host.prepare_pending_prompt("retry 2").is_err());
         host.select_runtime_model("small")?;
         assert!(matches!(

@@ -394,7 +394,7 @@ impl Host {
             .and_then(|d| i64::try_from(d.as_micros()).ok())
             .ok_or(Error::Storage("invalid retry clock"))?;
         let claim = saved
-            .handle
+            .retry_handle(&self.file_config)?
             .claim_pending_retry(turn, "native-foreground", now)?
             .ok_or(Error::Conflict("no available due retry for this Turn"))?;
         let due = Box::new(DueRetry {

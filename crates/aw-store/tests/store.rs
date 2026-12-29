@@ -10974,6 +10974,69 @@ async fn interactive_retry_requires_the_original_actor_before_authorization() ->
 
 #[cfg(unix)]
 #[tokio::test]
+async fn interactive_retry_ceilings_follow_binding_and_latest_attempt() -> Result<()> {
+    let temp = Temp::new();
+    let policy = RetryPolicy::default();
+    let (store, actor, hint) = recover_unknown_attempt(&temp, policy.clone()).await;
+    let session = &hint.session_id;
+    let id = &hint.operation_id;
+    let two = RetryCeilings {
+        max_attempts: Some(2),
+        autonomous: Some(false),
+        ..Default::default()
+    };
+    let op = store.durable_operation(&actor, id)?;
+    let fork = store.fork(&actor, session, "retry", &op.origin_head)?;
+    let turn = {
+        let (view, journal) = store.activate(&actor, session, &fork.id)?;
+        let handle = journal.clone().with_retry_ceilings(two)?;
+        assert_eq!(handle.authorize_retry(id)?.retry_policy, policy);
+        let start = TurnStart {
+            turn_id: view.session.next_turn,
+            prompt: op.prompt,
+            identity: op.identity,
+        };
+        // A tighter binding must constrain the already-loaded journal clone.
+        let limited = handle.clone().with_retry_ceilings(RetryCeilings {
+            max_attempts: Some(1),
+            ..two
+        })?;
+        let _binding = limited.bind_retry_operation_scoped(id)?;
+        assert!(matches!(
+            journal
+                .validate_harness(&start.identity, &start.prompt, None)
+                .await,
+            Err(Error::Limit(_))
+        ));
+        assert!(matches!(
+            journal.begin(start.clone()).await,
+            Err(Error::Limit(_))
+        ));
+        let _binding = handle.bind_retry_operation_scoped(id)?;
+        journal.begin(start).await?;
+        view.session.next_turn
+    };
+    drop(store);
+    let store = SessionStore::open(&temp.0)?;
+    let (_, latest) = store.activate(&actor, session, &fork.id)?;
+    let offer = latest.interactive_retry_for_turn(turn)?.unwrap();
+    assert_eq!((offer.attempts, offer.retry_policy), (2, policy));
+    let limited = latest.with_retry_ceilings(two)?;
+    // Ok(None) would let the caller submit the same prompt as a fresh operation.
+    assert!(matches!(
+        limited.interactive_retry_for_turn(turn),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        limited.require_retry_fork_context(id),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(limited.authorize_retry(id), Err(Error::Limit(_))));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unknown_attempt_without_retry_authority_offers_no_retry() {
     for policy in [
         RetryPolicy {
@@ -11144,6 +11207,68 @@ async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
     let admitted = store.durable_operation(&actor, &opid).unwrap();
     assert_eq!((admitted.attempts, admitted.unknown_attempts), (2, 1));
     assert!(store.abandon_retry_claim(&actor, &reclaimed).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn current_ceilings_block_due_claim_and_recheck_before_admission() -> Result<()> {
+    let temp = Temp::new();
+    let policy = autonomous_retry_policy();
+    let (store, actor, hint) = recover_unknown_attempt(&temp, policy.clone()).await;
+    let session = &hint.session_id;
+    let (_, source) = store.activate(&actor, session, &hint.branch_id)?;
+    let wait = source.pending_retries(1)?.remove(0);
+    let due = wait.due_at;
+    let disabled = RetryCeilings {
+        autonomous: Some(false),
+        ..Default::default()
+    };
+    let limited = source.clone().with_retry_ceilings(disabled)?;
+    assert_eq!(limited.retry_ceilings(), disabled);
+    assert!(limited.pending_retries(1)?[0].policy_blocked);
+    assert!(matches!(
+        limited.claim_pending_retry(1, "blocked", due),
+        Err(Error::Denied(_))
+    ));
+    let exhausted = source.clone().with_retry_ceilings(RetryCeilings {
+        max_attempts: Some(1),
+        ..Default::default()
+    })?;
+    assert!(matches!(
+        exhausted.claim_pending_retry(1, "exhausted", due),
+        Err(Error::Limit(_))
+    ));
+    // The original window was unbounded. Its first delay alone exceeds 1 ms.
+    let expired = source.clone().with_retry_ceilings(RetryCeilings {
+        max_elapsed_ms: Some(1),
+        ..Default::default()
+    })?;
+    let blocked = &expired.pending_retries(1)?[0];
+    assert!(blocked.policy_blocked && blocked.deadline_at.is_some_and(|end| end <= due));
+    assert!(matches!(
+        expired.claim_pending_retry(1, "late", due),
+        Err(Error::Limit(_))
+    ));
+    assert_eq!(source.pending_retries(1)?, [wait]);
+    let claim = source.claim_pending_retry(1, "owner", due)?.unwrap();
+    let op = claim.operation();
+    let fork = store.fork(&actor, session, "retry", &op.origin_head)?;
+    let (view, handle) = store.activate(&actor, session, &fork.id)?;
+    let _binding = handle.bind_claimed_retry(&claim)?;
+    handle
+        .validate_harness(&op.identity, &op.prompt, None)
+        .await?;
+    let journal = handle.with_retry_ceilings(disabled)?;
+    let start = TurnStart {
+        turn_id: view.session.next_turn,
+        prompt: op.prompt.clone(),
+        identity: op.identity.clone(),
+    };
+    assert!(matches!(journal.begin(start).await, Err(Error::Denied(_))));
+    store.abandon_retry_claim(&actor, &claim)?;
+    let unchanged = store.durable_operation(&actor, &op.id)?;
+    assert_eq!((unchanged.attempts, unchanged.retry_policy), (1, policy));
+    Ok(())
 }
 
 #[cfg(unix)]

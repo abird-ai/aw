@@ -3827,9 +3827,7 @@ fn bind_web_retry(
     let Some(config) = config else {
         return Ok(None);
     };
-    let (pre_dispatch, scheduled) = p.retry_settings(&config.model_policy)?;
-    p.handle = p.handle.clone().with_retry_policy(scheduled)?;
-    Ok(Some(pre_dispatch))
+    p.bind_scoped_retries(&config.model_policy).map(Some)
 }
 
 async fn ensure_local_persistence(
@@ -4385,7 +4383,7 @@ async fn admit_prompt(
                     p.handle.bind_web_receipt(run_id)?;
                 }
                 if let Some(operation) = &command.retry_operation_id {
-                    let op = p.store.authorize_retry(&p.actor, operation)?;
+                    let op = p.handle.authorize_retry(operation)?;
                     if op.prompt != command.prompt {
                         return Err(Error::Conflict("retry prompt differs from durable original; choose a new operation instead"));
                     }
@@ -4690,7 +4688,9 @@ async fn change_view_with_membership(
                 setup.ok_or(Error::Denied("local Session binding unavailable"))?;
             sessions::binding(&settings, &context, &tools)
         };
-        let inherited = p.as_ref().map(|p| p.handle.retry_policy().clone());
+        let inherited = p
+            .as_ref()
+            .map(|p| (p.handle.retry_policy().clone(), p.handle.retry_ceilings()));
         let mut next = match (p, change) {
             (Some(p), ViewChange::New) => p.new_session("New owner conversation")?,
             (Some(p), ViewChange::Open(s, b)) => {
@@ -4720,8 +4720,11 @@ async fn change_view_with_membership(
         let mut pre_dispatch = None;
         if retry_config.is_none() {
             // An SDK host can supply a resolved policy without Settings.
-            if let Some(policy) = inherited {
-                next.handle = next.handle.with_retry_policy(policy)?;
+            if let Some((policy, limits)) = inherited {
+                next.handle = next
+                    .handle
+                    .with_retry_policy(policy)?
+                    .with_retry_ceilings(limits)?;
             }
         } else if !allow_explicit_member || view.session.owner == next.actor {
             pre_dispatch = bind_web_retry(&mut next, retry_config.as_deref())?;

@@ -71,6 +71,9 @@ pub struct ScheduledRetrySettings {
     /// From operation creation to any retry, not a timeout on in-flight work.
     pub max_elapsed_ms: Option<u64>,
     pub backoff: Backoff,
+    /// Intersected ceilings only, without defaults or preferences.
+    /// For autonomy, `Some(false)` vetoes retries; `Some(true)` does not opt in.
+    pub limits: ScheduledRetry,
     pub autonomous_source: ScheduledRetrySource,
     pub attempts_source: ScheduledRetrySource,
     pub elapsed_source: ScheduledRetrySource,
@@ -133,6 +136,14 @@ impl FileConfig {
             maximum.apply(source, p.maximum_ms, cap.maximum_ms);
             periodic.apply(source, p.periodic_ms, cap.periodic_ms);
         }
+        let limits = ScheduledRetry {
+            autonomous: autonomous.ceiling,
+            max_attempts: attempts.ceiling,
+            max_elapsed_ms: elapsed.ceiling,
+            initial_ms: initial.ceiling,
+            maximum_ms: maximum.ceiling,
+            periodic_ms: periodic.ceiling,
+        };
         let backoff = Backoff {
             initial_ms: initial.value(),
             maximum_ms: maximum.value(),
@@ -144,6 +155,7 @@ impl FileConfig {
             max_attempts: attempts.value(),
             max_elapsed_ms: Some(elapsed.value()).filter(|&ms| ms != u64::MAX),
             backoff,
+            limits,
             autonomous_source: autonomous.source,
             attempts_source: attempts.source,
             elapsed_source: elapsed.source,

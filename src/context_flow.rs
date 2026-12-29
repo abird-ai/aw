@@ -88,12 +88,14 @@ async fn reload(
     current: &mut PersistentSession,
     session: String,
     branch: String,
-    retry_policy: aw_store::RetryPolicy,
 ) -> Result<()> {
     let prior = current.clone();
     let (next, history) = blocking(move || {
         let mut next = prior.open_session(&session, &branch)?;
-        next.handle = next.handle.with_retry_policy(retry_policy)?;
+        next.handle = next
+            .handle
+            .with_retry_policy(prior.handle.retry_policy().clone())?
+            .with_retry_ceilings(prior.handle.retry_ceilings())?;
         let history = next.view()?.history;
         Ok((next, history))
     })
@@ -123,20 +125,6 @@ pub async fn execute<C: Future<Output = ()> + Send>(
     command: Command,
     cancel: C,
 ) -> Result<Value> {
-    let policy = p.handle.retry_policy().clone();
-    execute_with_retry(agent, p, command, cancel, policy).await
-}
-
-/// Preserve the host's admission limits when applying or generating context
-/// replaces the active journal. An existing operation retains its own policy.
-pub async fn execute_with_retry<C: Future<Output = ()> + Send>(
-    agent: &mut Agent,
-    p: &mut PersistentSession,
-    command: Command,
-    cancel: C,
-    retry_policy: aw_store::RetryPolicy,
-) -> Result<Value> {
-    retry_policy.validate()?;
     let store = p.store.clone();
     let actor = p.actor.clone();
     match command {
@@ -161,7 +149,7 @@ pub async fn execute_with_retry<C: Future<Output = ()> + Send>(
         Command::Apply{request}=>{
             compatible_target(p,&request.target)?;
             let result=blocking(move||store.context_apply(&actor,request)).await?;
-            reload(agent, p, result.session.id.clone(), result.branch.id.clone(), retry_policy).await?;
+            reload(agent, p, result.session.id.clone(), result.branch.id.clone()).await?;
             value(result)
         },
         Command::Application{request_id}=>blocking(move||value(store.context_application(&actor,&request_id)?)).await,
@@ -187,7 +175,7 @@ pub async fn execute_with_retry<C: Future<Output = ()> + Send>(
             // A summary consumes a global invocation ID, not a chat turn. Always
             // reload the next ID after settlement or failure; no stale local IDs.
             let session=p.handle.session_id().to_owned();let branch=p.handle.branch()?.id;
-            reload(agent, p, session, branch, retry_policy).await?;
+            reload(agent, p, session, branch).await?;
             result?;
             blocking(move||value(store.context_operation(&actor,&request_id)?)).await
         },

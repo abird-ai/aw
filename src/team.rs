@@ -639,7 +639,7 @@ mod tests {
 
         let member = &cfg.participants[0];
         let actor = participant_actor(&after.roster, member)?;
-        let saved = PersistentSession::create(
+        let mut saved = PersistentSession::create(
             open_store(&after)?,
             actor,
             binding(&after, member)?,
@@ -674,7 +674,8 @@ mod tests {
         let scheduled = prepare(&team, Some(&profiles))?;
         assert_ne!(immediate.fingerprint, scheduled.fingerprint);
         assert_eq!(binding(&scheduled, member)?, saved.binding);
-        let (pre_dispatch, durable) = saved.retry_settings(&scheduled.model_policy)?;
+        let pre_dispatch = saved.bind_scoped_retries(&scheduled.model_policy)?;
+        let durable = saved.handle.retry_policy();
         assert_eq!(pre_dispatch.pre_dispatch_retries, 1);
         assert_eq!(pre_dispatch.initial_delay_ms, 25);
         assert_eq!(durable.mode, aw_store::RetryMode::Autonomous);

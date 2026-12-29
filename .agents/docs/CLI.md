@@ -787,7 +787,11 @@ use `[model_policy.organizations."<DOMAIN_ID>".scheduled_retry]` for one
 Domain. Resolve against the selected actor, Workspace and project. The
 last matching preference wins per field, subject to every matching
 `scheduled_retry_limits` ceiling. Limits and delays alone never opt in.
-Existing operations keep their original policy.
+Existing operations keep the original preferences and due time. Tighter
+`max_attempts` and `max_elapsed_ms` limits also apply to pending work.
+To block an existing autonomous retry, set `autonomous = false` under
+`scheduled_retry_limits`, not just under `scheduled_retry`. Removing a
+limit cannot grant a retry the original policy disallowed.
 
 - Default: ask (`autonomous = false`), `max_attempts = 16` (**1–16 total**,
   including the original). These are operation attempts, not individual
@@ -807,8 +811,8 @@ Existing operations keep their original policy.
   starts a retry or drains the Queue.
 - `/pending` shows up to 32 scheduled or claimed waits for this actor and
   branch, with due time, expiry if set, next attempt and unknown usage
-  count. A claim isn't a Run. Expired waits are listed last and cannot
-  run. `/pending stop TURN` disarms a wait, including an expired one;
+  count. A claim isn't a Run. Blocked and expired waits are listed last
+  and cannot run. `/pending stop TURN` disarms either kind of wait;
   it doesn't cancel a running Turn, erase usage or remove queued work.
 - In the **standalone Agent terminal**, `/pending retry TURN` requests one
   already authorized, due attempt. The Turn must be the latest on this Agent

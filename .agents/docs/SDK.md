@@ -3873,9 +3873,16 @@ original deadline cover these waits. An adapter can classify a service 429
 with `Error::provider_limit` without including provider error text. This
 never authorizes a pre-dispatch retry.
 
-For SQLite recovery, `SessionStore::interactive_retry_for_turn` checks
-an exact Session and Turn ID, not the prompt text or a page of open
-hints. `Ok(None)` means no matching hint; an error must not trigger a
+For SQLite recovery, bind the trusted host's current `RetryCeilings` with
+`SessionHandle::with_retry_ceilings`. Use that handle for preview, claim,
+authorization, binding and execution. The Store-level methods don't know
+host-specific limits. Claim, binding and journal restrictions intersect
+with the operation's original policy at admission. Only an explicit
+`autonomous: Some(false)` vetoes automatic retry; it doesn't convert the
+operation to an interactive offer.
+
+`handle.interactive_retry_for_turn(turn)` checks the exact Session and
+Turn ID, not the prompt text or a page of open hints. `Ok(None)` means no matching hint; an error must not trigger a
 fresh submission. Only the original actor can preview an interactive
 retry or call `authorize_retry`. Session append permission is not enough.
 
@@ -3893,8 +3900,9 @@ confirmation. Admission requires both the schedule and the original actor's
 An operation ID or matching client name alone cannot authorize admission.
 `RetryPolicy.max_elapsed_ms` bounds new attempts from original admission,
 including time offline. `PendingRetry.deadline_at` is exclusive (Unix
-microseconds); `is_expired()` checks the current time. Expired waits can
-still be inspected and stopped. The window never cancels a running call.
+microseconds); `is_expired()` checks the current time. `policy_blocked`
+also identifies a veto, exhausted attempt limit or due time outside
+the permitted window. Blocked waits can still be inspected and stopped. The window never cancels a running call.
 The [Agent terminal](CLI.md#inspect-and-queue-work-on-the-current-agent)
 uses this exact claim for `/pending retry TURN`, not `authorize_retry`.
 See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).

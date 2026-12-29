@@ -909,6 +909,7 @@ pub(crate) fn retry_constraint_in(
     caller: &PrincipalId,
     operation: &str,
     claim: Option<&crate::durability::RetryFence>,
+    ceilings: crate::RetryCeilings,
 ) -> Result<HarnessConstraint> {
     let row: Option<(String, String, String, String, String)> = db(connection
         .query_row(
@@ -940,16 +941,12 @@ pub(crate) fn retry_constraint_in(
         return Err(Error::Conflict("operation is not awaiting retry"));
     }
     let policy: crate::RetryPolicy = crate::decode(&policy)?;
-    policy.validate()?;
-    policy.require_time_in(connection, operation, crate::now())?;
     let attempts: u32 = db(connection.query_row(
         "SELECT count(*) FROM llm_attempts WHERE operation_id=?1",
         [operation],
         |row| row.get(0),
     ))?;
-    if attempts >= policy.max_attempts {
-        return Err(Error::Conflict("retry policy exhausted before dispatch"));
-    }
+    policy.require_retry_in(connection, operation, attempts, ceilings, crate::now())?;
     let authorized: bool = match (&policy.mode, claim) {
         // Recovery can offer an interactive retry. Only authorize_retry
         // records the original actor's confirmation for this exact attempt.

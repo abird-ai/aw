@@ -20,8 +20,11 @@ use std::{
 
 /// Host-resolved bounds for new SQLite operations, never replay permission.
 pub fn scheduled_retry_policy(config: &crate::config::FileConfig) -> Result<aw_store::RetryPolicy> {
-    let retry = config.scheduled_retry_settings()?;
-    Ok(aw_store::RetryPolicy {
+    Ok(operation_policy(config.scheduled_retry_settings()?))
+}
+
+fn operation_policy(retry: crate::config::ScheduledRetrySettings) -> aw_store::RetryPolicy {
+    aw_store::RetryPolicy {
         mode: if retry.autonomous {
             aw_store::RetryMode::Autonomous
         } else {
@@ -33,7 +36,7 @@ pub fn scheduled_retry_policy(config: &crate::config::FileConfig) -> Result<aw_s
         initial_backoff_ms: retry.backoff.initial_ms,
         max_backoff_ms: retry.backoff.maximum_ms,
         periodic_ms: retry.backoff.periodic_ms,
-    })
+    }
 }
 
 pub fn default_directory() -> Result<PathBuf> {
@@ -174,10 +177,10 @@ pub struct PersistentSession {
 }
 impl PersistentSession {
     /// Bind retry settings to the selected owner, never to the viewer or launch directory.
-    pub fn retry_settings(
-        &self,
+    pub fn bind_scoped_retries(
+        &mut self,
         policy: &crate::config::ModelPolicies,
-    ) -> Result<(crate::retry::RetryPolicy, aw_store::RetryPolicy)> {
+    ) -> Result<crate::retry::RetryPolicy> {
         let mut scope = crate::config::ModelScope {
             user: Some(self.actor.clone()),
             project: Some(self.binding.working_directory.clone()),
@@ -199,10 +202,24 @@ impl PersistentSession {
             model_scope: scope,
             ..Default::default()
         };
-        Ok((
-            config.retry_settings(None)?.policy,
-            scheduled_retry_policy(&config)?,
-        ))
+        let pre_dispatch = config.retry_settings(None)?.policy;
+        self.handle = self.retry_handle(&config)?;
+        Ok(pre_dispatch)
+    }
+
+    /// Preferences only govern new operations. Only explicit limits can
+    /// further constrain a previously authorized retry.
+    pub fn retry_handle(&self, config: &crate::config::FileConfig) -> Result<SessionHandle> {
+        let retry = config.scheduled_retry_settings()?;
+        let limits = retry.limits;
+        self.handle
+            .clone()
+            .with_retry_policy(operation_policy(retry))?
+            .with_retry_ceilings(aw_store::RetryCeilings {
+                max_attempts: limits.max_attempts,
+                max_elapsed_ms: limits.max_elapsed_ms,
+                autonomous: limits.autonomous,
+            })
     }
 
     pub fn create(
@@ -296,11 +313,7 @@ impl PersistentSession {
         agent: &mut Agent,
         config: &crate::config::FileConfig,
     ) -> Result<()> {
-        let journal = self
-            .handle
-            .clone()
-            .with_retry_policy(scheduled_retry_policy(config)?)?;
-        self.apply_with_journal(agent, journal)
+        self.apply_with_journal(agent, self.retry_handle(config)?)
     }
 
     fn apply_with_journal(&self, agent: &mut Agent, journal: SessionHandle) -> Result<()> {

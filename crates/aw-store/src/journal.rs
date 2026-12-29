@@ -23,6 +23,7 @@ enum InvocationFunding<'a> {
 
 struct PendingOperation {
     claim: Option<crate::durability::RetryFence>,
+    retry_ceilings: crate::RetryCeilings,
     operation: String,
     #[cfg(feature = "pipelines")]
     step: Option<String>,
@@ -141,6 +142,7 @@ pub struct SessionHandle {
     #[cfg(feature = "pipelines")]
     pending_pipeline_operation: PendingOperationSlot,
     default_retry_policy: crate::RetryPolicy,
+    retry_ceilings: crate::RetryCeilings,
     pending_retry_policy: Arc<Mutex<Option<crate::RetryPolicy>>>,
     source_execution: Option<crate::SandboxExecution>,
     #[cfg(feature = "routing")]
@@ -597,6 +599,7 @@ impl SessionHandle {
             #[cfg(feature = "pipelines")]
             pending_pipeline_operation: Arc::new(Mutex::new(None)),
             default_retry_policy: crate::RetryPolicy::default(),
+            retry_ceilings: crate::RetryCeilings::default(),
             pending_retry_policy: Arc::new(Mutex::new(None)),
             source_execution: None,
             #[cfg(feature = "routing")]
@@ -694,6 +697,18 @@ impl SessionHandle {
         Ok(self)
     }
 
+    /// Additional restrictions on retries, independent of new-operation defaults.
+    pub fn retry_ceilings(&self) -> crate::RetryCeilings {
+        self.retry_ceilings
+    }
+
+    /// Bind current host ceilings without changing an operation's admitted policy.
+    pub fn with_retry_ceilings(mut self, ceilings: crate::RetryCeilings) -> Result<Self> {
+        ceilings.validate()?;
+        self.retry_ceilings = ceilings;
+        Ok(self)
+    }
+
     /// Host-only: select retry semantics for the next newly admitted logical operation.
     /// The policy is persisted by begin_sync before any provider call can occur.
     pub fn configure_next_retry(&self, policy: crate::RetryPolicy) -> Result<()> {
@@ -765,8 +780,14 @@ impl SessionHandle {
                 "a retry operation is already awaiting admission",
             ));
         }
+        // The claimant, binding handle and executing journal can be distinct clones.
+        let retry_ceilings = match &claim {
+            Some(fence) => self.retry_ceilings.intersect(fence.ceilings),
+            None => self.retry_ceilings,
+        };
         let binding = Arc::new(PendingOperation {
             claim,
+            retry_ceilings,
             operation,
             #[cfg(feature = "pipelines")]
             step: None,
@@ -811,6 +832,7 @@ impl SessionHandle {
         }
         let binding = Arc::new(PendingOperation {
             claim: None,
+            retry_ceilings: Default::default(),
             operation: run.to_owned(),
             step: Some(attempt.to_owned()),
         });
@@ -854,6 +876,7 @@ impl SessionHandle {
         }
         let binding = Arc::new(PendingOperation {
             claim: None,
+            retry_ceilings: Default::default(),
             operation,
             #[cfg(feature = "pipelines")]
             step: None,
@@ -1006,6 +1029,7 @@ impl SessionHandle {
                 &identity.actor,
                 &retry.operation,
                 retry.claim.as_ref(),
+                self.retry_ceilings.intersect(retry.retry_ceilings),
             )?;
             require_retry_context_in(
                 connection,
@@ -3685,6 +3709,7 @@ fn persist_finish_in(
             });
         // Expiry withholds a retry, never settlement or effect inspection.
         let in_time = policy
+            .bounds()
             .deadline_in(c, &operation)?
             .is_none_or(|end| due < end);
         let interactive =

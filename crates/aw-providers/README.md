@@ -284,7 +284,10 @@ recovery, or authorize retrying an unknown outcome.
 - At the same scopes as pre-dispatch retries, omit to inherit. The last
   preference wins per field. `scheduled_retry_limits` takes the same keys;
   every matching ceiling binds (smallest number, `false` beats `true`).
-  A ceiling cannot opt in.
+  A ceiling cannot opt in. `ScheduledRetrySettings.limits` exposes these
+  ceilings separately from preferences and defaults. Use the current
+  attempt, elapsed and autonomy limits when admitting existing retries;
+  keep the original backoff and absolute due time.
 - Defaults: `autonomous = false` (interactive), `max_attempts = 16` (1–16),
   `initial_ms = 1000`, `maximum_ms = 60000`, no periodic interval.
 - `max_elapsed_ms` (1–9,223,372,036,854,775) bounds the wait from the

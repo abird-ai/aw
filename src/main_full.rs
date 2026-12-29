@@ -7901,11 +7901,7 @@ impl Host {
                 "inspect and acknowledge uncertain effects before switching Agents",
             ));
         }
-        let Some(op) = saved.store.interactive_retry_for_turn(
-            &saved.actor,
-            saved.handle.session_id(),
-            turn.id,
-        )? else {
+        let Some(op) = saved.retry_handle(&self.file_config)?.interactive_retry_for_turn(turn.id)? else {
             return Ok(None);
         };
         self.fork_for_retry(&op)?;
@@ -7914,7 +7910,7 @@ impl Host {
 
     fn fork_for_retry(&mut self, op: &aw_store::DurableOperation) -> Result<()> {
         let saved = self.stored()?;
-        saved.handle.require_retry_fork_context(&op.id)?;
+        saved.retry_handle(&self.file_config)?.require_retry_fork_context(&op.id)?;
         // Don't switch away from the failed Turn if its project or grant
         // already fails preflight. Recheck both on the new Agent at submission.
         self.verify_project()?;
@@ -8038,7 +8034,7 @@ impl Host {
                 return Err(Error::Conflict("due retry cancelled or original prompt changed"));
             }
             let selected = self.retry_selection(saved, &op.identity, op.routing_operation_id.as_deref())?;
-            _retry_binding = Some(saved.handle.bind_claimed_retry(&due.claim)?);
+            _retry_binding = Some(saved.retry_handle(&self.file_config)?.bind_claimed_retry(&due.claim)?);
             Some(selected)
         } else if let PromptSource::DurableRetry(ref operation, _) = source {
             let p = self
@@ -8049,10 +8045,11 @@ impl Host {
             // again before arming the retry. Unbound registration still needs
             // prior authorization.
             let bound = self.agent_jobs_owner.is_some();
+            let handle = p.retry_handle(&self.file_config)?;
             let op = if bound {
                 p.store.durable_operation(&p.actor, operation)?
             } else {
-                p.store.authorize_retry(&p.actor, operation)?
+                handle.authorize_retry(operation)?
             };
             if op.prompt != text {
                 return Err(Error::Conflict(
@@ -8061,9 +8058,9 @@ impl Host {
             }
             let selected = self.retry_selection(p, &op.identity, op.routing_operation_id.as_deref())?;
             if bound {
-                p.store.authorize_retry(&p.actor, operation)?;
+                handle.authorize_retry(operation)?;
             }
-            _retry_binding = Some(p.handle.bind_retry_operation_scoped(operation.clone())?);
+            _retry_binding = Some(handle.bind_retry_operation_scoped(operation.clone())?);
             Some(selected)
         } else if self.account_selector.is_some() {
             Some(self.direct_prompt_selection()?)
@@ -8568,11 +8565,13 @@ impl Host {
                         feedback.line(format_args!("  {:?} · {} · {result}", item.state, terminal::safe_text(&item.request_id)));
                     }
                 }
-                let waits = handle.pending_retries(33)?;
+                let waits = saved.retry_handle(&self.file_config)?.pending_retries(33)?;
                 let mut has_wait = false;
                 for wait in waits.iter().take(32) {
                     let state = if wait.is_expired() {
                         "expired · no retry".to_owned()
+                    } else if wait.policy_blocked {
+                        "blocked by current retry limits".to_owned()
                     } else {
                         has_wait = true;
                         let status = if wait.claimed { "claimed, not started" } else { "scheduled" };
@@ -8648,14 +8647,15 @@ impl Host {
             .runtime
             .as_ref()
             .ok_or(Error::Storage("runtime missing"))?;
-        runtime.block_on(aw::context_flow::execute_with_retry(
+        let saved = self.persistent.as_mut().ok_or(Error::Denied(
+            "context flow requires the SQLite context-flow capability",
+        ))?;
+        saved.handle = saved.retry_handle(&self.file_config)?;
+        runtime.block_on(aw::context_flow::execute(
             self.agent.as_mut().ok_or(Error::Storage("agent missing"))?,
-            self.persistent.as_mut().ok_or(Error::Denied(
-                "context flow requires the SQLite context-flow capability",
-            ))?,
+            saved,
             command,
             cancel,
-            sessions::scheduled_retry_policy(&self.file_config)?,
         ))
     }
     fn resume_session(&mut self, id: &str, branch: &str) -> Result<()> {

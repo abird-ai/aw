@@ -46,6 +46,7 @@ max_pre_dispatch_retries = 2
 #[test]
 fn scheduled_retry_requires_opt_in_and_intersects_each_scoped_limit() -> Result<()> {
     let defaults = FileConfig::default().scheduled_retry_settings()?;
+    assert_eq!(defaults.limits, ScheduledRetry::default());
     assert!(!defaults.autonomous);
     assert_eq!(defaults.max_attempts, 16);
     assert_eq!(defaults.max_elapsed_ms, None);
@@ -58,6 +59,7 @@ fn scheduled_retry_requires_opt_in_and_intersects_each_scoped_limit() -> Result<
         .scheduled_retry_settings()?;
     assert!(!timing.autonomous);
     assert_eq!(timing.max_elapsed_ms, Some(1));
+    assert_eq!(timing.limits, ScheduledRetry::default());
 
     let mut file = parse(
         r#"
@@ -102,6 +104,18 @@ periodic_ms = 0
     file.model_scope.workspace = Some("lab".into());
     let capped = file.scheduled_retry_settings()?;
     assert!(!capped.autonomous);
+    assert_eq!(capped.autonomous_source.preference, None);
+    assert_eq!(
+        capped.limits,
+        ScheduledRetry {
+            autonomous: Some(true),
+            max_attempts: Some(8),
+            max_elapsed_ms: Some(120_000),
+            initial_ms: Some(500),
+            maximum_ms: Some(4_000),
+            periodic_ms: Some(1_800_000),
+        }
+    );
     assert_eq!(capped.max_elapsed_ms, Some(120_000));
     assert_eq!(capped.elapsed_source.preference, None);
     assert_eq!(
@@ -111,6 +125,7 @@ periodic_ms = 0
     file.model_scope.user = Some(aw_agent_core::PrincipalId::new("alice")?);
     let settings = file.scheduled_retry_settings()?;
     assert!(settings.autonomous);
+    assert_eq!(settings.limits, capped.limits);
     assert_eq!(settings.max_attempts, 8);
     assert_eq!(settings.max_elapsed_ms, Some(120_000));
     assert_eq!(
@@ -136,6 +151,14 @@ periodic_ms = 0
     file.model_scope.project = Some("/repo".into());
     let restricted = file.scheduled_retry_settings()?;
     assert!(!restricted.autonomous);
+    assert_eq!(
+        restricted.limits,
+        ScheduledRetry {
+            autonomous: Some(false),
+            max_attempts: Some(1),
+            ..settings.limits
+        }
+    );
     assert_eq!(restricted.max_attempts, 1);
     assert_eq!(restricted.max_elapsed_ms, Some(1));
     assert_eq!(
