@@ -1843,11 +1843,126 @@ fn require_delivery_history_in(c: &rusqlite::Connection, old: &ActorQueueFact) -
     Ok(())
 }
 
+impl SessionStore {
+    /// One idle local pin, without a journal. The first recorded wait is
+    /// not admission under the host's current settings or a reason to wake work.
+    pub fn inspect_idle_branch_inputs(
+        &self,
+        actor: &PrincipalId,
+        store_id: &str,
+        session: &str,
+        branch: &str,
+        revision: u64,
+    ) -> Result<(InputActivity, Option<crate::PendingRetry>)> {
+        self.read_agent_snapshot(|tx| {
+            if crate::store_scope::StoreId::load(tx)?.as_str() != store_id {
+                return Err(Error::Denied("Input view belongs to a different Store"));
+            }
+            require_metadata_owner_in(tx, actor, session)?;
+            let pin = crate::idle_agent_branch_in(tx, actor, session, branch)?;
+            if pin.revision != revision
+                || !matches!(
+                    crate::resources::session_target_in(tx, session)?,
+                    crate::SessionExecutionTarget::Local { .. }
+                )
+            {
+                return Err(Error::Denied("expected the same local Agent revision"));
+            }
+            crate::context::authorize_tree(tx, session, actor)?;
+            let key = crate::agent_owner::AgentKey::new(session, branch);
+            let activity = input_activity_in(tx, actor, key)?;
+            let mut waits = Self::pending_retries_in(tx, actor, key, Default::default(), 1, false)?;
+            Ok((activity, waits.pop()))
+        })
+    }
+}
+
+// Requires Session ownership and exact Agent View in this read snapshot.
+fn input_activity_in(
+    tx: &rusqlite::Connection,
+    actor: &PrincipalId,
+    key: crate::agent_owner::AgentKey<'_>,
+) -> Result<InputActivity> {
+    const RECENT: usize = 8;
+    let session = key.session;
+    let mut order = MailboxOrder::default();
+    let mut recent = std::collections::VecDeque::new();
+    order.scan_in(tx, session, |order, fact| {
+        let outstanding = fact.outstanding_on(session, key.branch);
+        if fact.request.session_id == session
+            && fact.request.branch_id == key.branch
+            && matches!(fact.state, QueueState::Settled | QueueState::Inspected)
+        {
+            order.live.remove(&fact.request.request_id);
+            if recent.len() == RECENT {
+                recent.pop_back();
+            }
+            recent.push_front(fact);
+        } else {
+            order.record(fact, outstanding);
+        }
+    })?;
+    let observe = |turn| {
+        match crate::turn_observation::metadata_for_view_in(tx, actor, key, turn) {
+            Ok(Some(run)) => Ok(Some(InputExecution {
+                turn,
+                status: run.status,
+                attachment: run.attachment,
+                provider_dispatch_unknown: run.provider_dispatch_unknown,
+            })),
+            // Losing a source must not hide unrelated mailbox entries.
+            Ok(None) | Err(Error::Denied(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    let latest: Option<u64> = db(tx.query_row(
+        "SELECT max(turn_id) FROM runs WHERE session_id=?1 AND branch_id=?2",
+        params![session, key.branch],
+        |r| r.get(0),
+    ))?;
+    let latest_run = latest.map(observe).transpose()?.flatten();
+    let witnessed = |fact: &ActorQueueFact| match fact.witnessed_turn_in(tx)? {
+        Some(turn) if Some(turn) == latest => Ok(latest_run),
+        Some(turn) => observe(turn),
+        None => Ok(None),
+    };
+    let mut outstanding = Vec::with_capacity(order.live.len());
+    let mut accepted_executions = BTreeMap::new();
+    for fact in order.ordered() {
+        if fact.state == QueueState::Accepted {
+            if let Some(run) = witnessed(fact)? {
+                accepted_executions.insert(fact.request.request_id.clone(), run);
+            }
+        }
+        outstanding.push(ActorQueueView::from(fact));
+    }
+    let recent = recent
+        .into_iter()
+        .map(|fact| {
+            let execution = witnessed(&fact)?;
+            Ok(InputDelivery {
+                request_id: fact.request.request_id,
+                state: fact.state,
+                execution,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(InputActivity {
+        outstanding,
+        accepted_executions,
+        recent,
+        latest_run,
+        needs_reconciliation: crate::context::needs_reconciliation_in(
+            tx,
+            &session_in(tx, session)?,
+        )?,
+    })
+}
+
 impl crate::SessionHandle {
     /// Branch-local observation. Never open ciphertext, claim work or infer
     /// an answer from mailbox settlement, the latest Turn or prompt equality.
     pub fn input_activity(&self) -> Result<InputActivity> {
-        const RECENT: usize = 8;
         let branch = self.branch()?;
         let session = self.session_id();
         let actor = self.actor();
@@ -1855,78 +1970,7 @@ impl crate::SessionHandle {
             require_metadata_owner_in(tx, actor, session)?;
             let key = crate::agent_owner::AgentKey::new(session, &branch.id);
             crate::agent_owner::authorize_permission(tx, actor, key, crate::AgentPermission::View)?;
-            let mut order = MailboxOrder::default();
-            let mut recent = std::collections::VecDeque::new();
-            order.scan_in(tx, session, |order, fact| {
-                let outstanding = fact.outstanding_on(session, &branch.id);
-                if fact.request.session_id == session
-                    && fact.request.branch_id == branch.id
-                    && matches!(fact.state, QueueState::Settled | QueueState::Inspected)
-                {
-                    order.live.remove(&fact.request.request_id);
-                    if recent.len() == RECENT {
-                        recent.pop_back();
-                    }
-                    recent.push_front(fact);
-                } else {
-                    order.record(fact, outstanding);
-                }
-            })?;
-            let observe = |turn| {
-                match crate::turn_observation::metadata_for_view_in(tx, actor, key, turn) {
-                    Ok(Some(run)) => Ok(Some(InputExecution {
-                        turn,
-                        status: run.status,
-                        attachment: run.attachment,
-                        provider_dispatch_unknown: run.provider_dispatch_unknown,
-                    })),
-                    // Losing a source must not hide unrelated mailbox entries.
-                    Ok(None) | Err(Error::Denied(_)) => Ok(None),
-                    Err(error) => Err(error),
-                }
-            };
-            let latest: Option<u64> = db(tx.query_row(
-                "SELECT max(turn_id) FROM runs WHERE session_id=?1 AND branch_id=?2",
-                params![session, branch.id],
-                |r| r.get(0),
-            ))?;
-            let latest_run = latest.map(observe).transpose()?.flatten();
-            let witnessed = |fact: &ActorQueueFact| match fact.witnessed_turn_in(tx)? {
-                Some(turn) if Some(turn) == latest => Ok(latest_run),
-                Some(turn) => observe(turn),
-                None => Ok(None),
-            };
-            let mut outstanding = Vec::with_capacity(order.live.len());
-            let mut accepted_executions = BTreeMap::new();
-            for fact in order.ordered() {
-                if fact.state == QueueState::Accepted {
-                    if let Some(run) = witnessed(fact)? {
-                        accepted_executions.insert(fact.request.request_id.clone(), run);
-                    }
-                }
-                outstanding.push(ActorQueueView::from(fact));
-            }
-            let recent = recent
-                .into_iter()
-                .map(|fact| {
-                    let execution = witnessed(&fact)?;
-                    Ok(InputDelivery {
-                        request_id: fact.request.request_id,
-                        state: fact.state,
-                        execution,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            Ok(InputActivity {
-                outstanding,
-                accepted_executions,
-                recent,
-                latest_run,
-                needs_reconciliation: crate::context::needs_reconciliation_in(
-                    tx,
-                    &session_in(tx, session)?,
-                )?,
-            })
+            input_activity_in(tx, actor, key)
         })
     }
 

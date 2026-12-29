@@ -52,6 +52,29 @@ impl Reader {
         &self.store_id
     }
 
+    pub fn actor(&self) -> &PrincipalId {
+        &self.actor
+    }
+
+    /// Explicit metadata-only check for an idle local pin. The Store checks
+    /// the pin, disclosure and both projections in one read transaction.
+    pub fn inspect_inputs(
+        &self,
+        target: &Target,
+        revision: u64,
+    ) -> Result<(aw_store::InputActivity, Option<aw_store::PendingRetry>)> {
+        if target.store_id != self.store_id {
+            return Err(Error::Denied("Input view belongs to a different Store"));
+        }
+        self.store.inspect_idle_branch_inputs(
+            &self.actor,
+            &target.store_id,
+            &target.session_id,
+            &target.branch_id,
+            revision,
+        )
+    }
+
     fn check_store(&self, target: &Target) -> Result<()> {
         if target.store_id != self.store_id || self.store.store_id()? != self.store_id {
             return Err(Error::Denied(

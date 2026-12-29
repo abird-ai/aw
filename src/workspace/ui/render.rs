@@ -2094,6 +2094,15 @@ impl Ui {
                 self.activity_bar(frame, tab.id, &mut text_area);
                 None
             }
+            Target::AgentView { remote: None, .. } if text_area.height >= 3 => {
+                if let Some(status) = self.agent_input_status(tab.id) {
+                    frame.render_widget(
+                        Paragraph::new(status).style(Style::default().fg(palette.muted)),
+                        chrome::take_rows(&mut text_area, 1),
+                    );
+                }
+                None
+            }
             Target::File { .. } if text_area.height >= 3 => {
                 if let Some(note) = self.file_check_note(id, tab.id) {
                     let mut line = Line::raw(note);

@@ -278,19 +278,28 @@ impl SessionHandle {
         }
         let branch = self.branch()?;
         let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
-        self.store()
-            .read_agent_snapshot(|tx| self.pending_retries_in(tx, key, limit, head_only))
+        self.store().read_agent_snapshot(|tx| {
+            SessionStore::pending_retries_in(
+                tx,
+                self.actor(),
+                key,
+                self.retry_ceilings(),
+                limit,
+                head_only,
+            )
+        })
     }
+}
 
+impl SessionStore {
     pub(crate) fn pending_retries_in(
-        &self,
         tx: &Connection,
+        actor: &PrincipalId,
         key: crate::agent_owner::AgentKey<'_>,
+        limits: RetryCeilings,
         limit: usize,
         head_only: bool,
     ) -> Result<Vec<PendingRetry>> {
-        let actor = self.actor();
-        let limits = self.retry_ceilings();
         crate::agent_owner::authorize_permission(tx, actor, key, AgentPermission::View)?;
         let mut q = db(tx.prepare(&format!(
             "SELECT r.turn_id,s.next_attempt_no,s.state='claimed',s.due_at,
@@ -344,7 +353,9 @@ impl SessionHandle {
         }
         Ok(pending)
     }
+}
 
+impl SessionHandle {
     /// Preview an offer under this binding's current ceilings, not authority to retry.
     pub fn interactive_retry_for_turn(&self, turn: u64) -> Result<Option<DurableOperation>> {
         self.store().interactive_retry_for_turn_with_ceilings(

@@ -1856,6 +1856,7 @@ impl Ui {
                 {
                     self.picker("&");
                 }
+                KeyCode::Char('p') if key.modifiers.is_empty() => self.check_agent_inputs(),
                 KeyCode::Char('a') if key.modifiers.is_empty() => self.show_file_activity(),
                 KeyCode::Char('i') if conversation => {
                     self.input = true;

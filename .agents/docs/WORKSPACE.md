@@ -308,6 +308,13 @@ access check. Other pins use the strict Store transcript reader and respect
 active/unreconciled owner-run fences. Readable uncertain committed history stays
 labelled for inspection; viewing never acknowledges or replays it.
 
+Press **p** in an inactive local Agent tab to check Inputs and retries.
+The Session owner can see pending or unfinished deliveries, recent
+unanswered deliveries and the first recorded retry wait. These are
+short-lived observations, not current execution permission. The check
+neither activates the Agent nor changes the writer or draft. It never
+reads queued text or adds the result to Find, copy or the transcript.
+
 Views show a bounded recent transcript, with explicit markers when older or
 oversized content is omitted. Complete immutable records remain available through
 Session history/export. Background reads use the bounded UI executor, independently

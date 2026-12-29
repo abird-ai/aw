@@ -279,7 +279,14 @@ impl crate::SessionHandle {
     pub fn web_queue_status(&self) -> Result<(Option<ChatBudgetBlock>, Vec<PendingRetry>)> {
         self.read_web_queue(|store, c, agent, _| {
             let budget = store.next_chat_budget_block_in(c, self.actor(), agent)?;
-            let retries = self.pending_retries_in(c, agent, 16, false)?;
+            let retries = SessionStore::pending_retries_in(
+                c,
+                self.actor(),
+                agent,
+                self.retry_ceilings(),
+                16,
+                false,
+            )?;
             Ok((budget, retries))
         })
     }

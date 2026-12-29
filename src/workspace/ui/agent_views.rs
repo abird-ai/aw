@@ -17,6 +17,7 @@ const MAX_ROWS: usize = 8192;
 pub(super) enum ReadMode {
     Snapshot,
     Live,
+    Inputs(u64),
 }
 
 pub(super) struct ViewCache {
@@ -24,6 +25,79 @@ pub(super) struct ViewCache {
     pub lines: Arc<Vec<Line<'static>>>,
     pub plain: Arc<Vec<String>>,
     bytes: usize,
+    revision: Option<u64>,
+}
+
+enum Projection {
+    Transcript(ViewCache),
+    Inputs(InputCheck),
+}
+
+// Never enter transcript, Find or copy. Transcript revalidation does not
+// repeat the mailbox scan or renew this check's disclosure window.
+struct InputCheck {
+    started: Instant,
+    actor: aw_agent_core::PrincipalId,
+    revision: u64,
+    label: String,
+}
+
+fn input_label(
+    activity: &aw_store::InputActivity,
+    retry: Option<&aw_store::PendingRetry>,
+) -> String {
+    use aw_store::{QueueState, TurnStatus};
+    let mut labels = Vec::new();
+    let has = |state| activity.outstanding.iter().any(|item| item.state == state);
+    if has(QueueState::Pending) {
+        labels.push("Pending");
+    }
+    if has(QueueState::Claimed) {
+        labels.push("Claimed · inspect");
+    }
+    if has(QueueState::Accepted) {
+        let unconfirmed = activity.outstanding.iter().any(|item| {
+            item.state == QueueState::Accepted
+                && activity
+                    .accepted_executions
+                    .get(&item.request_id)
+                    .is_none_or(|run| run.status != TurnStatus::Completed)
+        });
+        labels.push(if unconfirmed {
+            "Accepted · no confirmed answer"
+        } else {
+            "Accepted · delivery not finalized"
+        });
+    }
+    let wait;
+    if let Some(retry) = retry {
+        labels.push(if retry.is_expired() {
+            "Retry expired"
+        } else if retry.policy_blocked {
+            "Retry blocked"
+        } else if retry.claimed {
+            "Retry claimed"
+        } else {
+            wait = format!(
+                "Retry scheduled · {}",
+                crate::Host::relative_deadline(retry.due_at)
+            );
+            &wait
+        });
+    }
+    if activity.recent.iter().any(|item| {
+        item.state == QueueState::Settled
+            && item.execution.is_some_and(|run| {
+                !matches!(run.status, TurnStatus::Completed | TurnStatus::Running)
+            })
+    }) {
+        labels.push("Recent delivery · no confirmed answer");
+    }
+    if labels.is_empty() {
+        "Inputs and retries checked".into()
+    } else {
+        labels.join(" · ")
+    }
 }
 
 pub(super) struct Pending {
@@ -88,6 +162,7 @@ pub(super) struct View {
     pending: Option<Pending>,
     pub(super) cache: Option<ViewCache>,
     checked: Option<Instant>,
+    inputs: Option<InputCheck>,
     attempted: Option<Instant>,
     live: bool,
     owner_generation: u64,
@@ -114,7 +189,7 @@ pub(super) struct Reply {
     pub generation: u64,
     pub mode: ReadMode,
     pub owner_generation: u64,
-    pub result: std::result::Result<ViewCache, ViewError>,
+    result: std::result::Result<Projection, ViewError>,
 }
 
 pub(super) fn resource(target: &Target) -> Option<Resource> {
@@ -249,6 +324,7 @@ fn cache(title: String, mut lines: Vec<Line<'static>>) -> ViewCache {
         lines: Arc::new(lines),
         plain: Arc::new(plain),
         bytes,
+        revision: None,
     }
 }
 
@@ -295,7 +371,7 @@ fn render_snapshot(
     lines.extend(super::super::agent_view::settled_lines(
         &turns, &resources, ui, None, width, false,
     ));
-    Ok(cache(
+    let mut view = cache(
         format!(
             "{}{} · {}",
             if remote_omitted.is_some() {
@@ -307,7 +383,9 @@ fn render_snapshot(
             snapshot.branch_name
         ),
         lines,
-    ))
+    );
+    view.revision = remote_omitted.is_none().then_some(snapshot.revision);
+    Ok(view)
 }
 
 impl Ui {
@@ -703,6 +781,7 @@ impl Ui {
     fn clear_agent_view_content(&mut self, tab: Id) {
         if let Some(view) = self.agent_views.get_mut(&tab) {
             view.cache = None;
+            view.inputs = None;
             view.checked = None;
             view.live = false;
         }
@@ -919,7 +998,51 @@ impl Ui {
         }
     }
 
+    pub(super) fn agent_input_status(&self, tab: Id) -> Option<&str> {
+        let view = self.agent_views.get(&tab)?;
+        let reader = self.branch_reader.as_ref()?;
+        let revision = view.cache.as_ref()?.revision?;
+        if self.current_resource(&view.target)
+            || !self.agent_view_fresh(tab)
+            || reader.actor().as_str() != self.snapshot.actor
+        {
+            return None;
+        }
+        if matches!(
+            view.pending.as_ref().map(|p| p.mode),
+            Some(ReadMode::Inputs(_))
+        ) {
+            return Some("Checking Inputs and retries…");
+        }
+        let check = view.inputs.as_ref().filter(|check| {
+            check.started.elapsed() < FRESH_FOR
+                && check.revision == revision
+                && &check.actor == reader.actor()
+        });
+        Some(check.map_or("p · Check Inputs and retries", |c| c.label.as_str()))
+    }
+
+    pub(super) fn check_agent_inputs(&mut self) {
+        let Some(tab) = self.layout.active(self.layout.focused).map(|t| t.id) else {
+            return;
+        };
+        if self.agent_input_status(tab).is_none() {
+            return;
+        }
+        self.schedule_agent_reads(Some(tab));
+        if !matches!(
+            self.agent_views[&tab].pending.as_ref().map(|p| p.mode),
+            Some(ReadMode::Inputs(_))
+        ) {
+            self.notice = "View busy or changed · press p to check again".into();
+        }
+    }
+
     pub(super) fn schedule_agent_views(&mut self) {
+        self.schedule_agent_reads(None);
+    }
+
+    fn schedule_agent_reads(&mut self, inputs: Option<Id>) {
         self.expire_agent_views();
         let visible = self
             .selectable_views
@@ -933,6 +1056,9 @@ impl Ui {
             })
             .collect::<Vec<_>>();
         for (tab, target, width) in visible {
+            if inputs.is_some_and(|id| id != tab) {
+                continue;
+            }
             if self
                 .agent_views
                 .values()
@@ -950,6 +1076,7 @@ impl Ui {
                 pending: None,
                 cache: None,
                 checked: None,
+                inputs: None,
                 attempted: None,
                 live: false,
                 owner_generation: 0,
@@ -968,7 +1095,8 @@ impl Ui {
             }
             let geometry_changed = state.width != width || state.config != self.ui_config;
             // Resizing may reflow a Local view, but cannot accelerate remote reads.
-            if (!geometry_changed || target.remote.is_some())
+            if inputs.is_none()
+                && (!geometry_changed || target.remote.is_some())
                 && state
                     .attempted
                     .is_some_and(|at| at.elapsed() < target.refresh_interval())
@@ -997,6 +1125,20 @@ impl Ui {
                 };
                 continue;
             }
+            let mode = if inputs.is_some() {
+                let Some(revision) = state.cache.as_ref().and_then(|cache| cache.revision) else {
+                    continue;
+                };
+                if live || geometry_changed || reader.is_none() || state.target != target {
+                    continue;
+                }
+                state.inputs = None;
+                ReadMode::Inputs(revision)
+            } else if live {
+                ReadMode::Live
+            } else {
+                ReadMode::Snapshot
+            };
             if geometry_changed {
                 self.clear_agent_view_content(tab);
             }
@@ -1012,13 +1154,10 @@ impl Ui {
             state.width = width;
             state.config = self.ui_config.clone();
             let started = Instant::now();
-            state.attempted = Some(started);
+            if inputs.is_none() {
+                state.attempted = Some(started);
+            }
             let generation = state.generation;
-            let mode = if live {
-                ReadMode::Live
-            } else {
-                ReadMode::Snapshot
-            };
             let cancel = Arc::new(AtomicBool::new(false));
             state.pending = Some(Pending {
                 generation,
@@ -1049,8 +1188,16 @@ impl Ui {
                 let remote_result = remote_reader.map(|reader| reader.read_agent(&branch_target).map_err(ViewError::Remote).and_then(|(snapshot, omitted)| render_snapshot(snapshot, &ui, width, Some(omitted)).map_err(ViewError::Other)));
                 #[cfg(not(all(feature = "net", feature = "surfaces")))]
                 let remote_result: Option<std::result::Result<ViewCache, ViewError>> = None;
-                let result = if let Some(result) = remote_result {
-                    result
+                let result = if let (ReadMode::Inputs(revision), Some(reader)) = (mode, reader.as_ref()) {
+                    let label = match reader.inspect_inputs(&branch_target, revision) {
+                        Ok((activity, retry)) => input_label(&activity, retry.as_ref()),
+                        Err(_) => "Inputs and retries unavailable".into(),
+                    };
+                    Ok(Projection::Inputs(InputCheck {
+                        started, revision, actor: reader.actor().clone(), label,
+                    }))
+                } else if let Some(result) = remote_result {
+                    result.map(Projection::Transcript)
                 } else if let (Some(reader), Some((turns, resources, pending, answer, tools, branch))) = (reader.as_ref(), live_data) {
                     reader.authorized_title(&branch_target).map_err(|error| ViewError::Other(error.to_string())).map(|title| {
                         let (turns, limited, report) = bounded_turns(&turns);
@@ -1069,10 +1216,10 @@ impl Ui {
                             lines.extend(crate::tui::agent_chrome::live_lines(&crate::tui::agent_chrome::LiveProjection { answer, tools }, &ui, inner));
                         }
                         if tools_size > MAX_RENDER_INPUT { lines.push(Line::raw("[Live tool details bounded; inspect the current Agent for complete details.]")); }
-                        cache(format!("{title} · {branch}"), lines)
+                        Projection::Transcript(cache(format!("{title} · {branch}"), lines))
                     })
                 } else if let Some(reader) = reader {
-                    reader.read(&branch_target).map_err(|error| error.to_string()).and_then(|snapshot| render_snapshot(snapshot, &ui, width, None)).map_err(ViewError::Other)
+                    reader.read(&branch_target).map_err(|error| error.to_string()).and_then(|snapshot| render_snapshot(snapshot, &ui, width, None)).map(Projection::Transcript).map_err(ViewError::Other)
                 } else {
                     Err("Exact Agent reader unavailable".into())
                 };
@@ -1158,6 +1305,20 @@ impl Ui {
             .get_mut(&reply.tab)
             .expect("validated view")
             .pending = None;
+        let result = match reply.result {
+            Ok(Projection::Inputs(check)) => {
+                // Never refresh the transcript's authorization from a metadata read.
+                if self.agent_input_status(reply.tab).is_some() {
+                    self.agent_views
+                        .get_mut(&reply.tab)
+                        .expect("validated view")
+                        .inputs = Some(check);
+                }
+                return;
+            }
+            Ok(Projection::Transcript(cache)) => Ok(cache),
+            Err(error) => Err(error),
+        };
         let other_bytes: usize = self
             .agent_views
             .iter()
@@ -1165,7 +1326,7 @@ impl Ui {
             .filter_map(|(_, view)| view.cache.as_ref())
             .map(|cache| cache.bytes)
             .sum();
-        let result = reply.result.and_then(|cache| {
+        let result = result.and_then(|cache| {
             if other_bytes + cache.bytes <= MAX_CACHE_BYTES {
                 Ok(cache)
             } else {
@@ -1380,6 +1541,7 @@ mod tests {
         let a = seed(&store, &owner, &member, "ALPHA");
         let b = seed(&store, &owner, &member, "BETA");
         let mut ui = super::super::render_tests::model();
+        ui.snapshot.actor = member.as_str().into();
         ui.branch_reader = Some(branch_view::Reader::new(store.clone(), member.clone()).unwrap());
         ui.snapshot.store_id = Some(store.store_id().unwrap());
         ui.snapshot.session = Some("paused-current-owner".into());
@@ -1743,6 +1905,15 @@ mod tests {
             .map(|session| store.branches(&owner, &session.id).unwrap())
             .collect::<Vec<_>>();
         let (ta, tb) = read_two(&mut ui, a, b);
+        // View permits the transcript, not the Session owner's mailbox.
+        let checked = ui.agent_views[&tb].checked;
+        ui.check_agent_inputs();
+        replies(&mut ui, 1);
+        assert_eq!(ui.agent_views[&tb].checked, checked);
+        assert_eq!(
+            ui.agent_input_status(tb),
+            Some("Inputs and retries unavailable")
+        );
         assert!(ui.agent_view_plain(ta).join("\n").contains("ALPHA"));
         assert!(!ui.agent_view_plain(ta).join("\n").contains("BETA"));
         let rows = ui.agent_view_plain(ta);
@@ -1804,6 +1975,72 @@ mod tests {
             assert!(after[0].active_run.is_none());
             assert_eq!(store.usage(&owner, &session.id).unwrap().model_calls, 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inactive_inputs_are_an_explicit_check_not_a_transcript_subscription() -> Result<()> {
+        let root = crate::test_support::temp_dir("inactive-inputs");
+        let store = SessionStore::open(&root)?;
+        let owner = PrincipalId::new("fixture-owner")?;
+        let member = PrincipalId::new("fixture-reader")?;
+        let target = seed(&store, &owner, &member, "ALPHA");
+        let pin = resource(&target).unwrap();
+        let session = store.session(&owner, &pin.session_id)?;
+        let mut ui = super::super::render_tests::model();
+        ui.snapshot.store_id = Some(pin.store_id);
+        ui.snapshot.actor = owner.as_str().into();
+        ui.branch_reader = Some(branch_view::Reader::new(store.clone(), owner.clone())?);
+        let draft = ui.draft.clone();
+        let writer = ui.snapshot.session.clone();
+        ui.open(target);
+        let tab = ui.layout.active(ui.layout.focused).unwrap().id;
+        draw(&mut ui);
+        ui.schedule_agent_views();
+        replies(&mut ui, 1);
+        assert!(ui.agent_views[&tab].inputs.is_none());
+
+        let fact = store.actor_queue_enqueue(
+            &owner,
+            aw_store::ActorQueueRequest {
+                request_id: "private-id".into(),
+                session_id: pin.session_id.clone(),
+                branch_id: pin.branch_id,
+                recipient_site: "local".into(),
+                sender: "private-sender".into(),
+                message_id: 1,
+                writer_epoch: store
+                    .workspace_writer(&owner, None, &session.workspace_id)?
+                    .writer_epoch,
+                target: aw_store::QueueTarget::Auto,
+                priority: 0,
+            },
+            "private-body",
+        )?;
+        draw(&mut ui);
+        ui.agent_views.get_mut(&tab).unwrap().attempted = None;
+        ui.schedule_agent_views(); // ordinary transcript revalidation
+        replies(&mut ui, 1);
+        assert!(ui.agent_views[&tab].inputs.is_none());
+        draw(&mut ui);
+        let checked = ui.agent_views[&tab].checked;
+        ui.check_agent_inputs();
+        replies(&mut ui, 1);
+        assert_eq!(ui.agent_input_status(tab), Some("Pending"));
+        assert_eq!(ui.agent_views[&tab].checked, checked);
+        assert!(!ui.agent_view_plain(tab).join("\n").contains("private-"));
+        assert_eq!(ui.snapshot.session, writer);
+        assert_eq!(ui.draft, draft);
+        assert_eq!(
+            store.actor_queue_fact(&owner, &pin.session_id, "private-id")?,
+            fact
+        );
+        ui.snapshot.actor = member.as_str().into();
+        assert!(ui.agent_input_status(tab).is_none());
+        drop(ui);
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -1890,7 +2127,10 @@ mod tests {
             generation,
             mode: ReadMode::Snapshot,
             owner_generation: ui.snapshot.generation,
-            result: Ok(cache("wrong".into(), vec![Line::raw("WRONG CONTENT")])),
+            result: Ok(Projection::Transcript(cache(
+                "wrong".into(),
+                vec![Line::raw("WRONG CONTENT")],
+            ))),
         });
         assert!(ui.agent_views[&tab].cache.is_none());
         let target = ui.agent_views[&tab].target.clone();
@@ -1905,7 +2145,10 @@ mod tests {
             generation,
             mode: ReadMode::Snapshot,
             owner_generation: 0,
-            result: Ok(cache("closed".into(), vec![Line::raw("CLOSED CONTENT")])),
+            result: Ok(Projection::Transcript(cache(
+                "closed".into(),
+                vec![Line::raw("CLOSED CONTENT")],
+            ))),
         });
         assert!(!ui.agent_views.contains_key(&tab));
         assert_eq!(ui.layout.focused, focus);
