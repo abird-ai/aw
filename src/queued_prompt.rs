@@ -208,12 +208,8 @@ fn publish(
     let (add_key, send_key) = keys(action, key)?;
     let snapshot = saved.agent_snapshot()?;
     let current = snapshot.canonical_ref.as_str();
-    let receiver = aw::actor_owner::ForegroundReceiver {
-        canonical: current,
-        owner,
-    };
     let service = aw_host::Service::from_store(saved.store.clone());
-    let inputs = service.inputs(&receiver).with_followup_source(source);
+    let inputs = service.drafts();
     let context =
         aw_host::CallContext::from_trusted_host(&saved.actor, current, &snapshot.project_ref)?
             .with_agent_state_writer_epoch(owner.bound_peer_scope().4);
@@ -239,7 +235,7 @@ fn publish(
         before: None,
         after: None,
     };
-    let added = inputs.add_keyed(
+    let (added, disposition) = inputs.add_keyed_with_disposition(
         &context,
         &add_key,
         current,
@@ -262,7 +258,9 @@ fn publish(
             &item.intent,
             &item.text,
         )?;
-        inputs.send_keyed(
+        let receiver =
+            aw::actor_owner::ForegroundReceiver::new(current, owner, disposition, source);
+        receiver.inputs(&service).send_keyed(
             &context,
             &send_key,
             current,
@@ -313,10 +311,7 @@ impl Host {
         let saved = self.persistent.clone()?;
         let turn = self.agent.as_ref()?.next_turn_id();
         let source = Source::new(Origin::Human);
-        let owner = self
-            .agent_jobs_owner
-            .clone()?
-            .with_control_source(source.clone());
+        let owner = self.agent_jobs_owner.clone()?;
         let project = self
             .project
             .as_ref()

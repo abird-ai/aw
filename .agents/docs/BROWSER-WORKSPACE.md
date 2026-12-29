@@ -238,6 +238,27 @@ daily
   Reopening history is not resuming a live wait. Inspect unknown effects
   before doing more work. Do not resend an uncertain approval.
 
+## Find and reuse a prompt
+
+In a saved, idle, single-owner Conversation, open **Find → Prompts**.
+Choose **Human messages**, **My messages**, **All-human Turns**, another
+origin or a namespaced tag such as `plugin:ralph`. Enter optional text and
+select **Search**. Matching is literal and case-sensitive. The newest 64
+matching inputs are available through **Previous** and **Next**.
+
+- **Show Turn** focuses the original exchange. **Use as draft** copies
+  only the selected text into an empty private composer. It never sends,
+  replaces a draft or reattaches files.
+- Human messages include human steers in mixed Turns. All-human Turns
+  excludes a Turn with even one unknown or automated update. A fresh
+  private browser submission, incorporated answer, steer or queued
+  follow-up carries its source through restart. Replaying a receipt
+  can't relabel a Unix submission or previously staged draft.
+- Search uses the exact displayed saved history and current permissions.
+  Results clear on a view change. Team, shared and read-only Agent views
+  don't offer private origin search. Ordinary Find still searches the
+  displayed conversation.
+
 ## Recover a prompt, steer it, queue a follow-up or stop its run
 
 For ordinary private prompts the composer saves one opaque request UUID in tab storage before sending. If acceptance is uncertain, **Check receipt** looks up the original under the current actor's access to its Session. A settled receipt can open its original Session and branch from a different active Agent. Opening the original is explicit. A lookup does not run the model.

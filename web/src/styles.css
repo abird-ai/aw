@@ -1477,6 +1477,7 @@ body.resizing-sidebar {
 .notice-close:hover { background: rgba(0,0,0,.05); }
 
 .transcript-viewport {
+  container: transcript / inline-size;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -3149,8 +3150,58 @@ html.aw-theme-resolved .command-menu {
 .agent-delegate-link input { flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--fg); font: 10px/1.25 Geist Mono, ui-monospace, monospace; }
 .agent-view-find { display: flex; flex: none; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
 .agent-view-find .mini-icon { flex: none; color: var(--fg); width: 28px; height: 28px; }
-.agent-view-find input { flex: 1; max-width: 300px; min-width: 0; color: var(--fg); padding: 5px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
-.agent-view-find [role=status] { white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 65px; color: var(--muted); font-size: 10px; }
+.agent-view-find :is(input, select) { min-width: 0; color: var(--fg); padding: 5px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
+.agent-view-find > input { flex: 1; max-width: 300px; }
+.agent-view-find > [role=status] { white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 65px; color: var(--muted); font-size: 10px; }
+.agent-view-find:has(.prompt-toggle) { flex-wrap: wrap; max-block-size: 85%; overflow: auto; scroll-padding-block: 6px; }
+.prompt-toggle, .prompt-fields, .prompt-results { display: flex; align-items: center; gap: 6px; }
+.prompt-toggle, .prompt-history .quiet { color: var(--primary); font-size: 12px; font-weight: 550; }
+.prompt-toggle, .prompt-history .quiet:last-child { border-color: var(--border-strong); }
+.prompt-toggle[aria-expanded=true] { background: var(--selected); border-color: var(--primary); }
+.prompt-history {
+  flex: 0 0 100%;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  padding-block-start: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.prompt-fields, .prompt-results { flex-wrap: wrap; max-inline-size: 55rem; }
+.prompt-fields { align-items: end; gap: 8px; }
+.prompt-fields label { display: grid; gap: 3px; min-width: 0; flex: 1 1 10rem; }
+.prompt-fields label:last-of-type { flex-grow: 3; }
+.prompt-fields :is(input, select, button) { min-block-size: 32px; font-size: 13px; }
+.prompt-fields button { padding: 5px 12px; border-radius: 5px; }
+.prompt-history button[aria-disabled=true] { cursor: default; opacity: .5; }
+.prompt-results { margin-block-start: 6px; font-variant-numeric: tabular-nums; }
+.prompt-results span { margin-inline-end: auto; }
+.prompt-preview {
+  max-inline-size: 55rem;
+  margin-block: 6px 2px;
+  padding: 8px 10px;
+  border-inline-start: 3px solid var(--purple);
+  border-radius: 4px;
+  background: var(--prompt-user-bg);
+  color: var(--prompt-user-fg);
+  font-size: .875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.prompt-preview mark { background: var(--notice-bg); color: var(--fg); text-decoration: underline; }
+@container transcript (max-width: 30rem) {
+  .agent-view-find:has(.prompt-toggle) { gap: 4px; padding-inline: 8px; }
+  .agent-view-find:has(.prompt-toggle) > input { flex-basis: 100%; max-width: none; }
+  .agent-view-find > [role=status] { margin-inline-end: auto; }
+  .prompt-fields label:not(:last-of-type), .prompt-results span { flex-basis: 100%; }
+  .prompt-results { gap: 4px; }
+  .prompt-results .quiet { min-inline-size: 44px; padding-inline: 4px; }
+  .prompt-results .quiet:last-child { margin-inline-start: auto; }
+}
+@media (pointer: coarse) {
+  .agent-view-find:has(.prompt-toggle) :is(input, select, button) { min-block-size: 44px; }
+  .agent-view-find:has(.prompt-toggle) .mini-icon { min-inline-size: 44px; }
+  .agent-view-find:has(.prompt-toggle) :is(input, select) { font-size: 1rem; }
+}
 .agent-view-state { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; padding: 5px 13px; color: var(--muted); font-size: 10px; }
 .agent-view-state button { font-size: 12px; color: var(--primary); border-color: var(--border); }
 @media (pointer: coarse) {

@@ -1,5 +1,7 @@
-import { createEffect, createMemo, createSignal, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onSettled, Show } from "solid-js";
+import { sessionBusy } from "../model.js";
 import { Icon } from "./icons.jsx";
+import { PromptHistory } from "./prompt-history.jsx";
 
 // Search the displayed projection, not raw messages or collapsed tool output.
 // Inline Markdown can split a phrase across nodes; unrelated blocks cannot.
@@ -65,6 +67,16 @@ export function TranscriptFind(props) {
   const query = createMemo(() => props.find?.query || "");
   const selected = createMemo(() => Math.min(props.find?.selected || 0, Math.max(0, count() - 1)));
   const active = createMemo(() => props.active && !props.disabled && open() && Boolean(query()));
+  const promptId = createUniqueId();
+  const promptScope = createMemo(() => {
+    if (!props.collapsible || !open() || !props.active || props.disabled || !props.recallPrompt) return null;
+    const s = props.snapshot;
+    if (!s?.saved || sessionBusy(s)) return null;
+    return JSON.stringify([props.scope, s.identity?.actor, s.revision, s.saved.branch_revision]);
+  });
+  const [review, setReview] = createSignal(null);
+  const reviewing = () => review() !== null && review() === promptScope();
+  createEffect(promptScope, () => setReview(null));
 
   function focus() {
     if (!props.active || props.disabled) return;
@@ -197,8 +209,18 @@ export function TranscriptFind(props) {
     <span role="status">{query() ? count() ? `${selected() + 1} of ${count()}${limited() ? "+" : ""}` : "No matches" : ""}</span>
     <button class="mini-icon" type="button" onClick={() => jump(-1)} disabled={!count()} aria-label={`Previous match in ${props.title}`}><Icon name="chevronDown" class="find-previous" size={13} /></button>
     <button class="mini-icon" type="button" onClick={() => jump(1)} disabled={!count()} aria-label={`Next match in ${props.title}`}><Icon name="chevronDown" size={13} /></button>
+    <Show when={promptScope()}>
+      <button class="quiet prompt-toggle" type="button" aria-expanded={String(reviewing())}
+        aria-controls={reviewing() ? promptId : undefined} onClick={() => setReview(reviewing() ? null : promptScope())}>
+        <Icon name="clock" size={14} />Prompts
+      </button>
+    </Show>
     <Show when={props.collapsible}>
       <button class="mini-icon" type="button" onClick={close} aria-label="Close conversation search"><Icon name="close" size={13} /></button>
+    </Show>
+    <Show when={reviewing()}>
+      <PromptHistory id={promptId} snapshot={props.snapshot} current={reviewing}
+        jump={props.jump} recallPrompt={props.recallPrompt} close={() => setReview(null)} />
     </Show>
   </div>;
 }

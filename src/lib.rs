@@ -59,6 +59,7 @@ pub mod oidc_flow;
 pub mod policy_runtime;
 pub mod presentation;
 pub mod project_resources;
+pub mod prompts;
 #[cfg(feature = "durable")]
 pub mod sessions;
 pub mod terminal;
@@ -373,6 +374,7 @@ pub struct ConfiguredProviderSelection {
     pub options: AgentOptions,
 }
 
+#[cfg(feature = "durable")]
 fn configured_agent_options(settings: &config::Settings) -> Result<AgentOptions> {
     let model = settings
         .profile
@@ -386,6 +388,7 @@ fn configured_agent_options(settings: &config::Settings) -> Result<AgentOptions>
     Ok(options)
 }
 
+#[cfg(feature = "durable")]
 fn local_provider_account(
     settings: &config::Settings,
     actor: &PrincipalId,

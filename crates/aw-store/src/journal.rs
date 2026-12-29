@@ -628,6 +628,18 @@ impl SessionHandle {
             .map(|g| g.clone())
             .map_err(|_| Error::Storage("branch cursor lock poisoned"))
     }
+    /// Read the idle owner's exact saved projection and its private sources
+    /// in a single snapshot. Never activate or change the selected Agent.
+    pub fn read_owned_input_history(
+        &self,
+    ) -> Result<(HistoryState, aw_agent_core::input_history::InputHistory)> {
+        let branch = self.branch()?;
+        let mut connection = self.execution_connection()?;
+        let tx = db(connection.transaction())?;
+        let (history, sources) = crate::input_history::read_in(&tx, &self.actor, &branch, None)?;
+        Ok((history, sources.into_history()))
+    }
+
     pub fn view(&self) -> Result<SessionView> {
         let b = self.branch()?;
         match &self.source_execution {
@@ -3123,7 +3135,8 @@ impl TurnJournal for SessionHandle {
         }
         let read = self.execution_connection().and_then(|mut connection| {
             let tx = db(connection.transaction())?;
-            crate::input_history::restore_in(&tx, &self.actor, &branch, history)
+            crate::input_history::read_in(&tx, &self.actor, &branch, Some(history))
+                .map(|(_, sources)| sources)
         });
         match read {
             // A Session reader need not have Agent View. Missing disclosure

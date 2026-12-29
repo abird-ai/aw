@@ -1495,7 +1495,7 @@ impl Ui {
 
         let mut items = self.chrome_choices(parsed.category, query);
         if include(PaletteCategory::Actions) {
-            activity::Prompts::offer(query, &mut items);
+            activity::offer_prompts(query, &mut items);
         }
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if include(PaletteCategory::Actions) && !query.is_empty() {

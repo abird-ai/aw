@@ -1,7 +1,10 @@
 //! Admit an ordinary browser prompt on its bound Actor when that Actor can carry it.
 use super::*;
 use crate::actor_owner::Service;
-use aw_agent_core::{ProviderSelection, TurnOptions};
+use aw_agent_core::{
+    input_history::{Origin, Source},
+    ProviderSelection, TurnOptions,
+};
 use aw_store::{WebInputRequest, WebReceipt};
 
 pub(super) const BODY_LIMIT: usize = {
@@ -20,6 +23,24 @@ pub(super) fn present_schema<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<Box<serde_json::value::RawValue>>, D::Error> {
     // A supplied null must fail schema validation, while omission selects plain text.
     Box::<serde_json::value::RawValue>::deserialize(de).map(Some)
+}
+
+pub(super) fn private_browser(app: &AppState) -> bool {
+    !app.0.owned_sessions_only
+        && matches!(
+            app.1,
+            Authority::Browser | Authority::LocalWeb | Authority::Trusted(_)
+        )
+}
+
+/// Only fresh gestures on the single-owner browser routes. Team drafts and
+/// Unix clients reuse these handlers without proving who wrote the text.
+pub(super) fn composer_source(app: &AppState) -> Source {
+    if private_browser(app) {
+        Source::new(Origin::Human)
+    } else {
+        Source::default()
+    }
 }
 
 /// Shared base identity for browser and same-user native prompt admission/lookup.
@@ -166,7 +187,7 @@ pub(super) fn reserve(
     agent: &Agent,
     p: &PersistentSession,
     selection: &ProviderSelection,
-    command: &PromptCommand,
+    (command, source): (&PromptCommand, Source),
     options: &aw_agent_core::TurnOptions,
     web: WebInputRequest<'_>,
 ) -> Result<Reservation> {
@@ -207,9 +228,10 @@ pub(super) fn reserve(
                         &command.prompt,
                         &web,
                         options,
+                        source,
                     );
                 }
-                owner.submit_web_text(agent, selection, &command.prompt, &web)
+                owner.submit_web_text(agent, selection, &command.prompt, &web, source)
             };
             let receipt = match submit() {
                 Ok(receipt) => receipt,

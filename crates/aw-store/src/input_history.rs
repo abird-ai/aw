@@ -5,18 +5,9 @@ use crate::{
 };
 use aw_agent_core::{
     input_history::{Origin, RestoredInputs, Source},
-    Error, HistoryState, PrincipalId, Result, Role, Turn,
+    Error, HistoryState, PrincipalId, Result, Role,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-
-pub(crate) fn origin_name(source: &Source) -> &'static str {
-    match source.origin() {
-        Origin::Unknown => "unknown",
-        Origin::Human => "human",
-        Origin::Automation => "automation",
-        Origin::Agent => "agent",
-    }
-}
 
 fn decode_source(origin: &str, tags: &str) -> Result<Source> {
     let origin = match origin {
@@ -93,7 +84,7 @@ pub(crate) fn record_in(
         params![
             run,
             index,
-            origin_name(source),
+            source.origin().as_str(),
             json(&source.tags())?,
             actor.map(PrincipalId::as_str)
         ],
@@ -101,35 +92,30 @@ pub(crate) fn record_in(
     Ok(())
 }
 
-fn same_inputs(actual: &Turn, supplied: &Turn) -> bool {
-    fn users(turn: &Turn) -> impl Iterator<Item = (usize, u64, &str)> {
-        turn.context_messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.role == Role::User)
-            .map(|(i, m)| (i, m.id, m.content.as_str()))
-    }
-    actual.id == supplied.id
-        && actual.actor == supplied.actor
-        && actual.prompt == supplied.prompt
-        && users(actual).eq(users(supplied))
-}
-
-pub(crate) fn restore_in(
+/// Read attribution only after checking the exact idle projection. An Agent
+/// load supplies its own history; a private owner read uses the saved one.
+pub(crate) fn read_in(
     c: &Connection,
     actor: &PrincipalId,
     expected: &BranchInfo,
-    history: &HistoryState,
-) -> Result<RestoredInputs> {
-    let mut inputs = RestoredInputs::default();
+    supplied: Option<&HistoryState>,
+) -> Result<(HistoryState, RestoredInputs)> {
     let branch = idle_agent_branch_in(c, actor, &expected.session_id, &expected.id)?;
     if branch.head != expected.head || branch.revision != expected.revision {
-        return Ok(inputs);
+        return Err(Error::Conflict("Agent input history changed"));
     }
-    context::authorize_node(c, &branch.session_id, &branch.head, actor)?;
-    let session = session_in(c, &branch.session_id)?;
-    let mut nodes = Vec::with_capacity(history.turns.len());
-    let actual = history_owner::effective_history(c, &session, &branch, |_, segment| {
+    let session = if supplied.is_some() {
+        context::authorize_node(c, &branch.session_id, &branch.head, actor)?;
+        session_in(c, &branch.session_id)?
+    } else {
+        let record = context::authorized_session_record(c, &branch.session_id, actor)?;
+        if record.owner != *actor {
+            return Err(Error::Denied("prompt history requires the Session owner"));
+        }
+        record.into_info(c, &branch.session_id)?
+    };
+    let mut nodes = Vec::with_capacity(supplied.map_or(0, |h| h.turns.len()));
+    let history = history_owner::effective_history(c, &session, &branch, |_, segment| {
         nodes.extend(
             segment
                 .iter()
@@ -138,17 +124,21 @@ pub(crate) fn restore_in(
         );
         Ok(())
     })?;
-    // A host can supply a different HistoryState with the same local Turn IDs.
-    // Check the entire ordered input projection before reading private labels.
-    if actual.turns.len() != history.turns.len()
-        || !actual
-            .turns
-            .iter()
-            .zip(&history.turns)
-            .all(|(a, b)| same_inputs(a, b))
-    {
-        return Ok(inputs);
+    if let Some(supplied) = supplied {
+        // Local Turn IDs alone are not proof of identical ordered inputs.
+        if history.turns.len() != supplied.turns.len()
+            || !history
+                .turns
+                .iter()
+                .zip(&supplied.turns)
+                .all(|(a, b)| a.same_inputs(b))
+        {
+            return Err(Error::Conflict("Agent input projection changed"));
+        }
+    } else {
+        crate::Conversation::validate_history(&session.binding.system_prompt, &history)?;
     }
+    let mut inputs = RestoredInputs::default();
     // Follow only verified effective nodes, including exact inherited spans.
     // The backing Session + Turn ID seeks one native Run; imports have none.
     let destination = AgentKey::new(&branch.session_id, &branch.id);
@@ -202,7 +192,7 @@ pub(crate) fn restore_in(
             inputs.record(turn.id, index, source, actor);
         }
     }
-    Ok(inputs)
+    Ok((history, inputs))
 }
 
 #[cfg(test)]

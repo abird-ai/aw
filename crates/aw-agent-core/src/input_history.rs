@@ -16,6 +16,18 @@ pub enum Origin {
     Unknown,
 }
 
+impl Origin {
+    /// Stable private journal and owner-view label, not a provider role.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Automation => "automation",
+            Self::Agent => "agent",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// The admitting host chooses the origin, independently of optional plugin labels.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Source {
@@ -139,12 +151,17 @@ pub struct InputHistory {
     pub(crate) journaled: bool,
 }
 
-/// Write-only projection from the trusted journal to the restoring Agent.
+/// Private projection from the trusted journal for an authorized history.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct RestoredInputs(pub(crate) InputHistory);
 
 impl RestoredInputs {
+    pub fn into_history(mut self) -> InputHistory {
+        self.0.journaled = true;
+        self.0
+    }
+
     pub fn record(&mut self, turn: u64, index: usize, source: Source, actor: Option<PrincipalId>) {
         self.0.record(turn, index, source, actor);
     }
@@ -195,12 +212,7 @@ impl InputHistory {
                 continue;
             };
             let prior = &before[i];
-            let same_inputs = || {
-                self.inputs(i, prior)
-                    .map(|input| (input.index, input.text))
-                    .eq(self.inputs(i, turn).map(|input| (input.index, input.text)))
-            };
-            if prior.actor == turn.actor && same_inputs() {
+            if prior.same_inputs(turn) {
                 let range = (turn.id, 0)..=(turn.id, usize::MAX);
                 retained.extend(self.facts.range(range).map(|(k, v)| (*k, v.clone())));
             }

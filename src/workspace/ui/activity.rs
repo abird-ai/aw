@@ -7,41 +7,37 @@ use aw_agent_core::{ToolRecord, ToolStatus};
 
 pub(super) use crate::tui::prompts::Prompts;
 
-impl Prompts {
-    pub(super) fn offer(query: &str, items: &mut Vec<PaletteItem>) {
-        if query.is_empty() {
-            return;
+pub(super) fn offer_prompts(query: &str, items: &mut Vec<PaletteItem>) {
+    if query.is_empty() {
+        return;
+    }
+    let mut add = |filter: Prompts, score| {
+        items.push(PaletteItem {
+            label: format!("Prompts · {}", filter.label()),
+            category: PaletteCategory::Actions,
+            description: "Filter Activity and prompt recall · type Prompts plugin:name for a tag"
+                .into(),
+            shortcut: "Ctrl+P / Ctrl+N".into(),
+            target: PaletteTarget::Prompts(filter),
+            score,
+        });
+    };
+    for filter in [
+        Prompts::All,
+        Prompts::UserMessages,
+        Prompts::Mine,
+        Prompts::UserTurns,
+        Prompts::Automation,
+        Prompts::Agent,
+        Prompts::Unknown,
+    ] {
+        if let Some(score) = palette_fuzzy_score(&format!("Prompts · {}", filter.label()), query) {
+            add(filter, score);
         }
-        let mut add = |filter: Self, score| {
-            items.push(PaletteItem {
-                label: format!("Prompts · {}", filter.label()),
-                category: PaletteCategory::Actions,
-                description:
-                    "Filter Activity and prompt recall · type Prompts plugin:name for a tag".into(),
-                shortcut: "Ctrl+P / Ctrl+N".into(),
-                target: PaletteTarget::Prompts(filter),
-                score,
-            });
-        };
-        for filter in [
-            Self::All,
-            Self::UserMessages,
-            Self::Mine,
-            Self::UserTurns,
-            Self::Automation,
-            Self::Agent,
-            Self::Unknown,
-        ] {
-            if let Some(score) =
-                palette_fuzzy_score(&format!("Prompts · {}", filter.label()), query)
-            {
-                add(filter, score);
-            }
-        }
-        if let Some((name, tag)) = query.split_once(' ') {
-            if name.eq_ignore_ascii_case("prompts") && aw::input_history::Source::valid_tag(tag) {
-                add(Self::Tag(tag.into()), 0);
-            }
+    }
+    if let Some((name, tag)) = query.split_once(' ') {
+        if name.eq_ignore_ascii_case("prompts") && aw::input_history::Source::valid_tag(tag) {
+            add(Prompts::Tag(tag.into()), 0);
         }
     }
 }

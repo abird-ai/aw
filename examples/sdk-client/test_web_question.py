@@ -40,6 +40,32 @@ class QuestionProvider(Provider):
             self.completion(answer=f"{marker.group()} {answer.group()}" if marker and answer else "Missing result or answer.")
 
 
+def check_history(client, saved, turn_id, native, answer=None):
+    snap = client.api("session")
+    turn, = snap["turns"]
+    assert turn["id"] == turn_id
+    query = {"expected_instance": snap["instance"], "expected_revision": snap["revision"],
+             "session_id": saved["session_id"], "branch_id": saved["branch_id"], "search": ""}
+
+    def check(name, matches):
+        page = client.api("prompts/history", {**query, "filter": name})
+        assert page == {"matches": matches, "more": False}, (name, page)
+
+    # The opening prompt always came from the browser, even with --native.
+    opening = {"turn_index": 0, "message_index": 0, "origin": "human"}
+    matches = [opening]
+    updates = [(i, m["content"]) for i, m in enumerate(turn["context_messages"]) if i > 0 and m["role"] == "user"]
+    if answer is not None:
+        (index, content), = updates
+        assert json.loads(content) == answer
+        matches.insert(0, {"turn_index": 0, "message_index": index, "origin": "unknown" if native else "human"})
+    else:
+        assert not updates, updates
+    check("all", matches)
+    check("mine", [opening] if native else matches)
+    check("turns", [] if native and answer is not None else matches)
+
+
 def exercise(root, aw, provider, native=False):
     env = owner_env(root)
     action = composer_api(root, aw, env, native)
@@ -97,12 +123,14 @@ def exercise(root, aw, provider, native=False):
         action(client, ENDPOINT, {**reply, "call_id": second}, status=409)
         users = [m["content"] for m in provider.transcript[-1] if m["role"] == "user"]
         assert len(users) == 2 and users[0] == PROMPT and users[1].count(answer) == 1
-        assert json.loads(users[1]) == {"question_call_id": first, "answer": answer}
+        expected_answer = {"question_call_id": first, "answer": answer}
+        assert json.loads(users[1]) == expected_answer
         assert (root / "tool-started").read_text() == "run" and provider.calls == 4
 
     with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"], tools_allow="ask_user,bash") as restored:
         assert lookup(restored, first)["status"] == "applied"
         assert lookup(restored, second)["status"] == "closed"
+        check_history(restored, saved, turn, native, expected_answer)
         origin = subprocess.check_output([aw, "attach", "--server-socket", root / "owner.sock", "--attach-control-origin"],
                                          cwd=root, env=env, text=True).strip()
         turn_ref = f"{origin}/t:{turn}"
@@ -221,6 +249,7 @@ def exercise_required(root, aw, provider, resolution="answer", native=False, vsc
         result, = until(settled, "the original dependent Turn to settle", 42)
         assert result["id"] == turn and not premature.exists()
         assert (root / "tool-started").read_text() == "run"
+        expected_answer = None
         if resolution == "answer":
             assert result["outcome"] == "completed" and result["answer"] == "Report written.", result
             assert report.read_text() == text and provider.calls == 4
@@ -229,7 +258,8 @@ def exercise_required(root, aw, provider, resolution="answer", native=False, vsc
             assert writes == [("premature.txt", "denied"), ("report.txt", "succeeded")], writes
             users = [m["content"] for m in provider.transcript[-1] if m["role"] == "user"]
             assert len(users) == 2 and users[0] == REQUIRED_PROMPT
-            assert json.loads(users[1]) == {"question_call_id": key["call_id"], "answer": text}
+            expected_answer = {"question_call_id": key["call_id"], "answer": text}
+            assert json.loads(users[1]) == expected_answer
             assert action(tab, ENDPOINT, reply)["status"] == "applied"
             action(tab, ENDPOINT, {**reply, "text": "Changed after settlement"}, status=409)
         else:
@@ -242,6 +272,7 @@ def exercise_required(root, aw, provider, resolution="answer", native=False, vsc
         assert final_status == {"answer": "applied", "skip": "skipped", "cancel": "closed", "expire": "expired"}[resolution], final_status
     with BrowserOwner(root, aw, provider, env, tools_allow=tool_grants, session_id=saved["session_id"]) as restored:
         assert action(restored, ENDPOINT, lookup)["status"] == final_status
+        check_history(restored, saved, turn, native, expected_answer)
         assert restored.api("prompts", original, status=202)["run_id"] == run_id
         assert provider.calls == (4 if resolution == "answer" else 2)
     print(f"PASS: required question {resolution}, independent Process finished during wait, "

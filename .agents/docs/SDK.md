@@ -295,6 +295,11 @@ for input in history.select(agent.turns(), View::Tag("plugin:ralph")) {
   busy or mismatched projection supplies no labels. Missing evidence,
   including a cold load of serialized history alone, means `Origin::Unknown`.
   `inherit_input_sources` cannot override even an empty journal projection.
+- `handle.read_owned_input_history()?` returns the current idle owner's
+  history and its private sources in one read snapshot, without activating
+  the Agent. Check `Turn::same_inputs` before using positions in an existing
+  transcript. [Browser search](BROWSER-WORKSPACE.md#find-and-reuse-a-prompt)
+  returns only matching positions and origins, not another transcript.
 
 ## Inspect the current Agent's mailbox
 
@@ -320,10 +325,12 @@ open Queue ciphertext or acquire execution custody.
   for due times and `handle.next_chat_budget_block()?` for a current limit.
   Neither read reserves work.
 
-For a new keyed Send, use `service.inputs(&receiver).with_followup_source(source)`
-before `send_keyed`. Only a single self-authored `Followup { after: None }`
-from the same Agent qualifies. Replay cannot relabel it. Turn-bound browser
-follow-ups do not qualify, even as move anchors.
+Use `add_keyed_with_disposition` to distinguish a fresh draft from a
+replayed receipt. Only attribute a fresh submission through
+`service.inputs(&receiver).with_followup_source(source)` before `send_keyed`.
+A singleton self-authored Followup from the same Agent retains its source,
+including one tied to a specific Turn. Replay cannot relabel it. Only
+`Followup { after: None }` qualifies for the native editor or move anchors.
 
 - The Session owner can edit, move, pull or discard an eligible unclaimed
   local follow-up with its Queue ID, exact revision, Manage and current

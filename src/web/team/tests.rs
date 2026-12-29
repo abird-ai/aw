@@ -837,6 +837,17 @@ async fn distinct_current_views() {
     assert_eq!(av["identity"]["actor"], "internal:fixture:alice");
     assert_eq!(bv["identity"]["actor"], "internal:fixture:bob");
     assert_ne!(saved(&team, 0).session_id, saved(&team, 1).session_id);
+    let query = serde_json::json!({
+        "expected_instance": av["instance"], "expected_revision": av["revision"],
+        "session_id": av["saved"]["session_id"], "branch_id": av["saved"]["branch_id"],
+        "filter": "all", "search": ""
+    });
+    assert_eq!(
+        send(&r, "POST", "/api/prompts/history", query, Some(&a))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 }
 #[tokio::test]
 async fn own_inventory_omits_peer() {

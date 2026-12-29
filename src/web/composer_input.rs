@@ -196,11 +196,6 @@ fn execute_for_receipt(
             let context =
                 aw_host::CallContext::from_trusted_host(actor, canonical, &target.project_ref)?;
             let service = aw_host::Service::from_store(store.clone());
-            let receiver = crate::actor_owner::ForegroundReceiver {
-                canonical,
-                owner: &owner,
-            };
-            let inputs = service.inputs(&receiver);
             let publish = || {
                 let item = AgentInputAdd {
                     text,
@@ -208,7 +203,7 @@ fn execute_for_receipt(
                     before: None,
                     after: None,
                 };
-                let add = inputs.add_keyed(
+                let (add, disposition) = service.drafts().add_keyed_with_disposition(
                     &context,
                     &add_key,
                     canonical,
@@ -244,7 +239,21 @@ fn execute_for_receipt(
                 if !auth_alive(app) {
                     return Err(Error::Denied("browser access expired before Send"));
                 }
-                inputs.send_keyed(
+                let source = if lock(&app.0.session.web_actor)
+                    .as_ref()
+                    .is_some_and(|live| live.same_instance(&owner))
+                {
+                    prompt_input::composer_source(app)
+                } else {
+                    Default::default()
+                };
+                let receiver = crate::actor_owner::ForegroundReceiver::new(
+                    canonical,
+                    &owner,
+                    disposition,
+                    source,
+                );
+                receiver.inputs(&service).send_keyed(
                     &context,
                     &send_key,
                     canonical,

@@ -305,9 +305,11 @@ due time. A claim is not Run admission or provider dispatch.
   of model context and JSONL.
 - `self_followups` links the Queue ID and original payload ref to the
   sending user's applied host Send. Origin and target must be the same
-  Agent. The sole selected item must be a `Followup { after: None }`
-  created and last edited by that user. A sender token, `hi_` prefix or
-  `Auto` target is not proof. A move preserves the payload and source;
+  Agent. The sole selected item must be a Followup created and last
+  edited by that user. Turn-bound browser Sends also retain attribution
+  but only an explicit `after: null` in the original applied Send permits
+  native revision management. A sender token, `hi_` prefix or `Auto`
+  target is not proof. A move preserves the payload and source;
   an edit replaces the payload and loses the source. Both advance the
   revision beyond the [original Send](SDK.md#inspect-the-current-agents-mailbox).
 

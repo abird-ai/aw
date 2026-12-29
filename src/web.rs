@@ -65,6 +65,7 @@ mod foreground;
 mod native;
 #[cfg(feature = "prompt-media")]
 mod prompt_attachments;
+mod prompt_history;
 mod prompt_input;
 #[cfg(target_os = "linux")]
 mod side;
@@ -2105,6 +2106,7 @@ fn application_with_trust(
         .route("/api/events",get(events))
         .route("/api/prompts",submit_route)
         .route("/api/prompts/receipt",post(prompt_receipt))
+        .route("/api/prompts/history",post(prompt_history::read))
         .route("/api/cancel",post(cancel))
         .route("/api/reset",post(reset))
         .route("/api/logout",post(logout));
@@ -4270,19 +4272,25 @@ async fn admit_prompt(
             "prompt options require a durable Session",
         ));
     }
-    let (receipt, actor_input, command) = if let Some(p) = &persistence {
+    // Retries use the journal's original opening, not the retrying client.
+    let source = if resume || command.retry_operation_id.is_some() {
+        Default::default()
+    } else {
+        prompt_input::composer_source(&app)
+    };
+    let (receipt, actor_input, command, source) = if let Some(p) = &persistence {
         let p = p.clone();
         let host = app.0.clone();
         let agent = host.session.agent.clone().lock_owned().await;
         let selected = selected.clone();
         let digest = digest.clone();
-        let (reservation, command) = store_work(move || {
+        let (reservation, command, source) = store_work(move || {
             let reservation = prompt_input::reserve(
                 &host,
                 &agent,
                 &p,
                 &selected,
-                &command,
+                (&command, source.clone()),
                 &options,
                 aw_store::WebInputRequest {
                     request_id: &command.request_id,
@@ -4290,7 +4298,20 @@ async fn admit_prompt(
                     view_revision: next_revision,
                 },
             )?;
-            Ok((reservation, command))
+            // The Actor path already checks ownership. A direct append can
+            // also target someone else's shared Session.
+            let source = if matches!(reservation, prompt_input::Reservation::New(_, None))
+                && source.origin() == aw_agent_core::input_history::Origin::Human
+                && !p
+                    .store
+                    .session(&p.actor, p.handle.session_id())
+                    .is_ok_and(|s| s.owner == p.actor)
+            {
+                Default::default()
+            } else {
+                source
+            };
+            Ok((reservation, command, source))
         })
         .await?;
         match reservation {
@@ -4306,7 +4327,9 @@ async fn admit_prompt(
                 }
                 return Ok((StatusCode::ACCEPTED, Json(receipt.into())));
             }
-            prompt_input::Reservation::New(receipt, input) => (receipt.into(), input, command),
+            prompt_input::Reservation::New(receipt, input) => {
+                (receipt.into(), input, command, source)
+            }
         }
     } else {
         (
@@ -4319,6 +4342,7 @@ async fn admit_prompt(
             },
             None,
             command,
+            source,
         )
     };
     if !auth_alive(&app) {
@@ -4435,7 +4459,14 @@ async fn admit_prompt(
                     .ok_or(Error::Storage("accepted web Input produced no Turn"))
             } else {
                 agent
-                    .prompt_as(&selected, command.prompt, token.cancelled(), publish)
+                    .prompt_from(
+                        &selected,
+                        command.prompt,
+                        source,
+                        &aw_agent_core::TurnOptions::default(),
+                        token.cancelled(),
+                        publish,
+                    )
                     .await
             }
         };
@@ -7252,7 +7283,33 @@ mod tests {
             .await
             .unwrap();
         wait_settled(&s).await;
-        let rev = lock(&s.0.session.state).snapshot.revision;
+        let (rev, instance) = {
+            let state = lock(&s.0.session.state);
+            (state.snapshot.revision, state.snapshot.instance.clone())
+        };
+        let query = serde_json::json!({
+            "expected_instance": instance, "expected_revision": rev,
+            "session_id": body["session_id"], "branch_id": body["branch_id"],
+            "filter": "mine", "search": "hello"
+        });
+        let path = "/api/prompts/history";
+        let (status, page, _) =
+            agent_views::json_response(&r, "POST", path, query.clone(), Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page,
+            serde_json::json!({
+                "matches": [{"turn_index": 0, "message_index": 0, "origin": "human"}], "more":false
+            })
+        );
+        // Matching revision and saved head alone do not prove the displayed inputs.
+        lock(&s.0.session.state).snapshot.turns[0].prompt.push('!');
+        let stale = r
+            .clone()
+            .oneshot(request("POST", path, query.clone(), Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
         assert_eq!(
             r.clone()
                 .oneshot(request(
@@ -7266,6 +7323,12 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
+        let stale = r
+            .clone()
+            .oneshot(request("POST", path, query, Some(&cookie)))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
         assert_eq!(p.store.list(&p.actor).unwrap().len(), 2);
         let (status, found) = agent_views::read_prompt_receipt(&r, "req1", Some(&cookie)).await;
         assert_eq!(status, StatusCode::OK);

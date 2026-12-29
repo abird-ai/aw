@@ -442,6 +442,18 @@ async fn first_prompt_admits_original_unsaved_target_and_retries_without_another
     assert_eq!(retry_receipt["run_id"], receipt["run_id"]);
     assert_eq!(retry_receipt["revision"], receipt["revision"]);
     assert_eq!(retry_receipt["state"], "settled");
+    {
+        let mut agent = f.state.0.session.agent.lock().await;
+        p.apply(&mut agent).unwrap();
+        assert_eq!(
+            agent.input_history().recall(
+                agent.turns(),
+                aw_agent_core::input_history::View::Mine(f.actor.as_str()),
+                2,
+            ),
+            ["hello"]
+        );
+    }
     let local = {
         let settings = lock(f.state.0.local_settings.as_ref().unwrap());
         LocalWebOptions {
@@ -458,7 +470,7 @@ async fn first_prompt_admits_original_unsaved_target_and_retries_without_another
             workspace_selector: None,
             resources: ResourceSummary::default(),
             #[cfg(feature = "surfaces")]
-        remote_workspace_router: None,
+            remote_workspace_router: None,
         }
     };
     let mut options = AgentOptions::new("ollama", "test-model");
@@ -532,6 +544,17 @@ async fn unsaved_memory_receipt_with_retained_store_survives_only_its_owner() {
         );
         wait_settled(&f.state).await;
     }
+    {
+        let agent = f.state.0.session.agent.lock().await;
+        assert_eq!(
+            agent.input_history().recall(
+                agent.turns(),
+                aw_agent_core::input_history::View::UserTurns,
+                2,
+            ),
+            ["once"]
+        );
+    }
     let (status, receipt) = read_prompt_receipt(&f.router, "memory", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -546,6 +569,35 @@ async fn unsaved_memory_receipt_with_retained_store_survives_only_its_owner() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(absent, serde_json::json!({"receipt":null}));
     assert_eq!(fresh.calls.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn browser_replay_cannot_relabel_a_unix_prompt() {
+    use aw_agent_core::input_history::{Origin, View};
+
+    let f = read_fixture();
+    let app = AppState(
+        f.state.0.clone(),
+        Authority::Local(f.state.0.local_owner_uid.unwrap()),
+    );
+    let body = serde_json::json!({"request_id":"unix","expected_revision":0,"prompt":"same"});
+    let command = serde_json::from_value(body.clone()).unwrap();
+    let (_, Json(first)) = prompt(Extension(app), Ok(Json(command))).await.unwrap();
+    wait_settled(&f.state).await;
+    let (status, replay, _) = json_response(&f.router, "POST", "/api/prompts", body, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(replay["run_id"], first.run_id);
+    let p = lock(&f.state.0.session.persistence).clone().unwrap();
+    let mut agent = f.state.0.session.agent.lock().await;
+    p.apply(&mut agent).unwrap();
+    assert_eq!(agent.turns().len(), 1);
+    assert_eq!(
+        agent
+            .input_history()
+            .recall(agent.turns(), View::Origin(Origin::Unknown), 2),
+        ["same"]
+    );
 }
 
 #[tokio::test]

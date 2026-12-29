@@ -104,6 +104,16 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
                                   "expected_revision": snap["revision"]})
         snapshot = until(lambda: ready_snapshot(client, 3), "three settled foreground Turns")
         first, second, third = snapshot["turns"]
+        history = client.api("prompts/history", {
+            "expected_instance": snapshot["instance"], "expected_revision": snapshot["revision"],
+            "session_id": saved["session_id"], "branch_id": saved["branch_id"],
+            "filter": "all", "search": "",
+        })
+        queued_origin = "unknown" if native else "human"
+        assert history == {"matches": [
+            {"turn_index": i, "message_index": 0, "origin": queued_origin if i else "human"}
+            for i in (2, 1, 0)
+        ], "more": False}, history
         final = action(client, path, review)["queue"]
         assert final["state"] == "settled" and final["turn_id"] == third["id"]
         assert third["prompt"] == REVIEW and third["answer"] == "Review complete."

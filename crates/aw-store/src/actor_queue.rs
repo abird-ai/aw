@@ -1372,14 +1372,17 @@ fn self_followup_in(
     revision: u64,
 ) -> Result<(ActorQueueFact, String)> {
     let user = crate::session_owner_user(c, agent.session)?;
-    // Only singleton, untargeted self-Sends create this proof. In particular,
-    // Auto alone doesn't distinguish a Turn-bound browser publication.
+    // Turn-bound Sends also record private attribution and publish Auto.
+    // Only an explicit null in the original Send proves no Turn target.
     let send = db(c
         .query_row(
             "SELECT f.send_id FROM self_followups f JOIN agent_input_mutation_replay m
          ON m.actor_user_id=f.actor_user_id AND m.request_id=f.send_id
          WHERE f.queue_id=?1 AND f.actor_user_id=?2 AND m.session_id=?3 AND m.branch_id=?4
-           AND m.operation='send' AND m.state='applied'",
+           AND m.operation='send' AND m.state='applied'
+           AND json_array_length(m.result_json,'$.sent')=1
+           AND json_extract(m.result_json,'$.sent[0].intent.kind')='followup'
+           AND json_type(m.result_json,'$.sent[0].intent.after')='null'",
             params![id, user, agent.session, agent.branch],
             |row| row.get::<_, String>(0),
         )

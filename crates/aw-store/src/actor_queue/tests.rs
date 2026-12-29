@@ -3,6 +3,7 @@ use crate::{
     harness_binding::tests::{completed, create, turn_start, PrivateTemp},
     AgentInputAdd, AgentInputIntent, HostAgentInputSendStart,
 };
+use aw_agent_core::input_history::{Origin, Source};
 
 fn publish(
     store: &SessionStore,
@@ -11,6 +12,7 @@ fn publish(
     epoch: u64,
     texts: &[(&str, Option<u64>)],
 ) -> Result<()> {
+    let source = Source::new(Origin::Human).with_tags(["private:test".into()])?;
     let mut revision = 1;
     for &(text, after) in texts {
         let draft = AgentInputAdd {
@@ -40,6 +42,7 @@ fn publish(
         };
         let send =
             store.agent_inputs_bind_send_runtime(owner, *send, owner.clone(), "local", epoch)?;
+        let send = send.with_followup_source(source.clone());
         let sent = store.host_inputs_commit_send(owner, &send, None)?;
         revision = sent.resulting_revision.unwrap();
     }
@@ -392,11 +395,31 @@ async fn turn_bound_followup_is_not_an_editor_input_or_move_anchor() -> Result<(
     assert!(handle.edit_pending_input(browser, 1, epoch, "no").is_err());
     assert!(handle.pull_pending_input(browser, 1, epoch).is_err());
     assert!(handle.discard_pending_input(browser, 1, epoch).is_err());
+    assert!(handle.pending_followup_revision(browser, 1).is_err());
+    assert!(handle
+        .move_pending_input(browser, 1, epoch, native, 1, false)
+        .is_err());
     assert!(handle
         .move_pending_input(native, 1, epoch, browser, 1, false)
         .is_err());
     assert_eq!(handle.input_activity()?.outstanding, items);
     assert_eq!(handle.pull_pending_input(native, 1, epoch)?, "native");
+
+    let claimed = store
+        .actor_queue_claim_next(&owner, &session.id, &branch.id, "local", "receiver", epoch)?
+        .unwrap();
+    assert_eq!(&claimed.fact.request.request_id, browser);
+    assert_eq!(claimed.payload.as_str(), "browser");
+    assert_eq!(claimed.source.origin(), Origin::Human);
+    assert_eq!(claimed.source.tags(), ["private:test"]);
+    drop(handle);
+    lose_owner(store);
+
+    let store = SessionStore::open(&temp.0)?;
+    let (_, handle) = store.activate(&owner, &session.id, &branch.id)?;
+    assert!(handle
+        .recover_unstarted_input(browser, claimed.fact.revision, epoch)
+        .is_err());
     Ok(())
 }
 

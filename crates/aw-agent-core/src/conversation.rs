@@ -168,6 +168,22 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// Match an ordered input projection without copying answers, tools or media.
+    /// Position and message identity matter even when the text is repeated.
+    pub fn same_inputs(&self, other: &Turn) -> bool {
+        fn users(turn: &Turn) -> impl Iterator<Item = (usize, u64, &str)> {
+            turn.context_messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| message.role == Role::User)
+                .map(|(index, message)| (index, message.id, message.content.as_str()))
+        }
+        self.id == other.id
+            && self.actor == other.actor
+            && self.prompt == other.prompt
+            && users(self).eq(users(other))
+    }
+
     /// Necessary, not sufficient: the owner must still recheck admission.
     pub fn can_advance_queue(&self) -> bool {
         self.outcome == Outcome::Completed && !self.needs_reconciliation
@@ -275,13 +291,10 @@ impl Conversation {
         journal: Option<&dyn crate::TurnJournal>,
     ) -> Result<Self> {
         Self::validate_history(&system, &state)?;
-        let inputs = match journal.map_or(Ok(None), |j| j.restore_input_sources(&state))? {
-            Some(mut restored) => {
-                restored.0.journaled = true;
-                restored.0
-            }
-            None => Default::default(),
-        };
+        let inputs = journal
+            .map_or(Ok(None), |j| j.restore_input_sources(&state))?
+            .map(|restored| restored.into_history())
+            .unwrap_or_default();
         let state = state.into_owned();
         Ok(Self {
             system,

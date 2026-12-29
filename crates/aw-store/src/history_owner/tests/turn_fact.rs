@@ -271,6 +271,11 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
         assert_eq!(input.source.origin(), expected.origin());
         assert_eq!(input.source.tags(), expected.tags());
     };
+    // Destination View isn't the private owner's search authority.
+    assert!(matches!(
+        handle.read_owned_input_history(),
+        Err(Error::Denied(_))
+    ));
     let unknown = Source::default();
     check_input(&unknown); // destination only
     store.grant(&owner, &s.id, &reader, Some(false)).unwrap();

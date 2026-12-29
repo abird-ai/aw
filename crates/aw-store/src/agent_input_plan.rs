@@ -1737,7 +1737,6 @@ impl SessionStore {
                 );
                 if prepared.host.is_some()
                     && prepared.bound_origin.as_deref() == Some(prepared.canonical_ref.as_str())
-                    && matches!(item.intent, AgentInputIntent::Followup { after: None })
                     && item.creator == prepared.actor_user
                     && item.last_editor == prepared.actor_user
                     && prepared.selected.len() == 1
@@ -1746,7 +1745,7 @@ impl SessionStore {
                         "INSERT INTO self_followups(queue_id,actor_user_id,send_id,payload_ref,origin,tags_json)
                          VALUES(?1,?2,?3,?4,?5,?6)",
                         params![queue_id, prepared.actor_user, prepared.request_id, item.payload_ref,
-                                crate::input_history::origin_name(&prepared.source),crate::json(&prepared.source.tags())?],
+                                prepared.source.origin().as_str(),crate::json(&prepared.source.tags())?],
                     ))?;
                 }
                 actor_queue::publish_prepared_queue_in(
@@ -2193,9 +2192,13 @@ mod tests {
                 before: None,
                 after: None,
             });
-        let added = store
-            .host_inputs_add(&actor, &target, &target, "shared-add", &additions, 1)
-            .unwrap();
+        let add = || {
+            store
+                .host_inputs_add_with_status(&actor, &target, &target, "shared-add", &additions, 1)
+                .unwrap()
+        };
+        let (added, fresh) = add();
+        assert!(fresh);
         assert_eq!(added.operation, AgentInputMutationOperation::Add);
         assert_eq!(added.state, AgentInputMutationState::Applied);
         assert_eq!(added.resulting_revision, Some(2));
@@ -2281,12 +2284,9 @@ mod tests {
             ));
         }
         // Old add facts survive edits/deletes and their removed encrypted payloads.
-        assert_eq!(
-            store
-                .host_inputs_add(&actor, &target, &target, "shared-add", &additions, 1)
-                .unwrap(),
-            added
-        );
+        let (replay, fresh) = add();
+        assert!(!fresh);
+        assert_eq!(replay, added);
 
         let epoch = store
             .workspace_writer(&actor, None, &shared_session.workspace_id)

@@ -1653,7 +1653,7 @@ fn interactive(
                 continue;
             }
             Input::Prompts(args) => {
-                prompt_filter.choose(host.agent.as_ref(), args, &mut feedback);
+                tui::prompts::choose(&mut prompt_filter, host.agent.as_ref(), args, &mut feedback);
                 continue;
             }
             Input::History => {

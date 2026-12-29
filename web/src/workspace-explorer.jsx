@@ -74,6 +74,11 @@ export function Transcript(props) {
     if (props.empty || !viewport.clientHeight || (!paused() && viewport.scrollTop === followTop)) return;
     setPaused(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop > 24);
   }
+  function jump(turn) {
+    props.jump(turn);
+    // Closing Prompts resizes the viewport. Track the jump before auto-follow runs.
+    onSettled(track);
+  }
   createEffect(() => [sessionTarget(props.snapshot), props.empty], ([target, empty], previous) => {
     if (!previous || target !== previous[0] || empty !== previous[1]) latest();
   });
@@ -89,6 +94,7 @@ export function Transcript(props) {
   onCleanup(() => observer?.disconnect());
   return <div class="transcript-viewport">
     <TranscriptFind collapsible title="conversation" active={props.active} scope={sessionTarget(props.snapshot)}
+      snapshot={props.snapshot} jump={props.jump && jump} recallPrompt={props.recallPrompt}
       viewport={() => viewport} register={props.registerFind} find={find()} onFind={setFind} onReveal={track} />
     <div class={props.class} ref={element => { viewport = element; }} tabindex="0"
       role="region" aria-label="Conversation" onScroll={track}>

@@ -403,8 +403,37 @@ fn label(key: ActorKey) -> String {
 /// Stage against the attached Actor without waking a background driver.
 /// The foreground host must explicitly claim the exact published Input.
 pub struct ForegroundReceiver<'a> {
-    pub canonical: &'a str,
-    pub owner: &'a Service,
+    canonical: &'a str,
+    owner: &'a Service,
+    source: Source,
+}
+impl<'a> ForegroundReceiver<'a> {
+    /// Attribute the original Add, never a client replaying prior staging.
+    pub fn new(
+        canonical: &'a str,
+        owner: &'a Service,
+        disposition: aw_host::service::inputs::AddDisposition,
+        source: Source,
+    ) -> Self {
+        use aw_host::service::inputs::AddDisposition;
+        Self {
+            canonical,
+            owner,
+            source: match disposition {
+                AddDisposition::Added => source,
+                AddDisposition::Replayed => Source::default(),
+            },
+        }
+    }
+
+    pub fn inputs<'b>(
+        &'b self,
+        service: &'b aw_host::Service,
+    ) -> aw_host::service::Inputs<'b, Self> {
+        service
+            .inputs(self)
+            .with_followup_source(self.source.clone())
+    }
 }
 impl aw_host::service::InputRuntime for ForegroundReceiver<'_> {
     type Owner = Service;
@@ -413,7 +442,7 @@ impl aw_host::service::InputRuntime for ForegroundReceiver<'_> {
         if canonical != self.canonical {
             return Err(Error::Conflict("foreground receiver changed"));
         }
-        Ok(self.owner.clone())
+        Ok(self.owner.clone().with_control_source(self.source.clone()))
     }
 
     fn wake(&self, _: &str) -> Result<()> {
@@ -478,7 +507,7 @@ impl aw_host::service::InputOwner for Service {
 impl Service {
     /// Attribute only controls committed through this host's clone.
     /// The Runtime must still accept the exact original Turn and segment.
-    pub fn with_control_source(mut self, source: Source) -> Self {
+    fn with_control_source(mut self, source: Source) -> Self {
         self.control_source = source;
         self
     }
@@ -2437,11 +2466,13 @@ impl Service {
         selected: &ProviderSelection,
         text: &str,
         web: &aw_store::WebInputRequest<'_>,
+        source: Source,
     ) -> Result<aw_store::WebReceipt> {
         self.submit_web_input(
             agent,
             selected,
             text,
+            source,
             web.input_id(&self.owner),
             |admission| {
                 self.store
@@ -2462,6 +2493,8 @@ impl Service {
             agent,
             selected,
             text,
+            // An unstarted web receipt has no proof of its original publisher.
+            Source::default(),
             web.resume_input_id(&self.owner),
             |admission| {
                 self.store
@@ -2481,11 +2514,13 @@ impl Service {
         text: &str,
         web: &aw_store::WebInputRequest<'_>,
         options: &aw_agent_core::TurnOptions,
+        source: Source,
     ) -> Result<aw_store::WebReceipt> {
         self.submit_web_input(
             agent,
             selected,
             text,
+            source,
             web.input_id(&self.owner),
             |admission| {
                 self.store.prepare_web_input_with_options(
@@ -2505,6 +2540,7 @@ impl Service {
         agent: &Agent,
         selected: &ProviderSelection,
         text: &str,
+        source: Source,
         request_id: String,
         prepare: impl FnOnce(ActorInputAdmission) -> Result<aw_store::WebReceipt>,
     ) -> Result<aw_store::WebReceipt> {
@@ -2530,7 +2566,7 @@ impl Service {
             agent,
             request_id,
             self.immediate_text_input(self.actor, agent.next_turn_id(), text)?,
-            Submission::Direct(Source::default()),
+            Submission::Direct(source),
             None,
             prepare,
         )
@@ -4751,7 +4787,7 @@ mod tests {
             view_revision: 1,
         };
         let accepted = owner
-            .submit_web_text(&f.agent, &selected, "first prompt", &web)
+            .submit_web_text(&f.agent, &selected, "first prompt", &web, Source::default())
             .unwrap();
         let input = accepted.input_id.as_deref().unwrap();
         assert_eq!(input, web.input_id(&owner.owner));
@@ -4812,7 +4848,13 @@ mod tests {
             view_revision: 2,
         };
         let accepted = owner
-            .submit_web_text(&f.agent, &selected, "cancel before start", &cancelled)
+            .submit_web_text(
+                &f.agent,
+                &selected,
+                "cancel before start",
+                &cancelled,
+                Source::default(),
+            )
             .unwrap();
         let token = aw_agent_core::CancellationToken::new();
         token.cancel();
@@ -4882,7 +4924,13 @@ mod tests {
             view_revision: 2,
         };
         let revoked = owner
-            .submit_web_text(&f.agent, &selected, "second prompt", &next)
+            .submit_web_text(
+                &f.agent,
+                &selected,
+                "second prompt",
+                &next,
+                Source::default(),
+            )
             .unwrap();
         let revoked_input = revoked.input_id.as_deref().unwrap();
         f.agent

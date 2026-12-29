@@ -81,6 +81,13 @@ pub trait InputRuntime {
     fn wake(&self, canonical_ref: &str) -> Result<()>;
 }
 
+/// What this call did, distinct from the original receipt's Applied state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddDisposition {
+    Added,
+    Replayed,
+}
+
 /// Borrowed staged Input operations. Only Send needs a live host route.
 ///
 /// Mutations preserve the existing Input request identities, revision checks,
@@ -164,15 +171,34 @@ impl<R: ?Sized> Inputs<'_, R> {
         items: &[AgentInputAdd],
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
+        self.add_keyed_with_disposition(context, operation_key, reference, items, expected_rev)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Distinguish new drafts from receipt replay in the Add transaction.
+    pub fn add_keyed_with_disposition<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        operation_key: &str,
+        reference: &str,
+        items: &[AgentInputAdd],
+        expected_rev: u64,
+    ) -> Result<(AgentInputMutationReceipt, AddDisposition)> {
         let context = context.into().enter()?.origin;
-        self.store.host_inputs_add(
+        let (receipt, fresh) = self.store.host_inputs_add_with_status(
             context.caller,
             context.state_origin(),
             context.resolve_agent(reference)?,
             operation_key,
             items,
             expected_rev,
-        )
+        )?;
+        let disposition = if fresh {
+            AddDisposition::Added
+        } else {
+            AddDisposition::Replayed
+        };
+        Ok((receipt, disposition))
     }
 
     pub fn edit_keyed<'c>(

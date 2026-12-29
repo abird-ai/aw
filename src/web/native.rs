@@ -1311,7 +1311,13 @@ mod tests {
                 view_revision: original.expected_revision + 1,
             };
             let receipt = owner
-                .submit_web_text(&agent, &selected, &original.prompt, &web)
+                .submit_web_text(
+                    &agent,
+                    &selected,
+                    &original.prompt,
+                    &web,
+                    Default::default(),
+                )
                 .unwrap();
             let original_input = receipt.input_id.clone().unwrap();
             assert_eq!(

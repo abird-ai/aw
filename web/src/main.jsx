@@ -5115,10 +5115,14 @@ function App() {
   const privateComposer = () => chatVisible() && !sharedActive() && !currentSession()?.shared;
   const canDraftReport = () => privateComposer() && !filesLocked()
     && !sessionBusy(snapshot()) && !prompt() && !hasDraftFiles() && !draftRetargetRequired();
-  function draftReport() {
-    if (!canDraftReport()) return;
-    setPrompt(dashboards.current()?.prompt || progressRequest.trim());
+  function recallPrompt(text) {
+    if (!canDraftReport() || parkedHere() || draftPlace() || !text) return false;
+    setPrompt(text, draftTarget());
     focusPaletteSurface("chat");
+    return true;
+  }
+  function draftReport() {
+    recallPrompt(dashboards.current()?.prompt || progressRequest.trim());
   }
   const attachmentsEnabled = () => Boolean(snapshot()?.prompt_attachments) && privateComposer() && !sessionBusy(snapshot());
   const schemaEnabled = () => Boolean(snapshot()?.structured_answers) && privateComposer() && !sessionBusy(snapshot());
@@ -5903,7 +5907,8 @@ function App() {
               <Show when={activityReturn()}>
                 <button class="quiet activity-back" type="button" onClick={() => returnToActivity()}>← Back to Activity</button>
               </Show>
-              <Transcript class="chat-scroll" contentClass="chat" snapshot={snapshot()} empty={emptyChat()} active={chatVisible()}
+              <Transcript class="chat-scroll" contentClass="chat" snapshot={snapshot()} empty={emptyChat()} active={chatVisible()} jump={jumpToTurn}
+                recallPrompt={!teamInfo() && privateComposer() && paired() && online() ? recallPrompt : null}
                 registerFind={open => { findChat = open; }}>
                 <ResourceHeader snapshot={snapshot()} />
                 <Show when={!emptyChat()} fallback={

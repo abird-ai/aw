@@ -102,7 +102,28 @@ impl SessionStore {
         additions: &[AgentInputAdd],
         expected_rev: u64,
     ) -> Result<AgentInputMutationReceipt> {
-        self.mutate_draft::<ReceiptProjection>(
+        self.host_inputs_add_with_status(
+            actor,
+            origin,
+            canonical_ref,
+            operation_key,
+            additions,
+            expected_rev,
+        )
+        .map(|(receipt, _)| receipt)
+    }
+
+    /// Returns the original receipt and `true` only if this call staged the drafts.
+    pub fn host_inputs_add_with_status<'a>(
+        &self,
+        actor: &PrincipalId,
+        origin: impl Into<crate::AgentStateOrigin<'a>>,
+        canonical_ref: &'a str,
+        operation_key: &str,
+        additions: &[AgentInputAdd],
+        expected_rev: u64,
+    ) -> Result<(AgentInputMutationReceipt, bool)> {
+        self.mutate_draft_with_status::<ReceiptProjection>(
             actor,
             AgentInputTarget::bound(origin, canonical_ref),
             Draft::Add(additions, Some(expected_rev)),
@@ -248,6 +269,17 @@ impl SessionStore {
         change: Draft<'_>,
         caller: Caller<'_>,
     ) -> Result<P::Output> {
+        self.mutate_draft_with_status::<P>(actor, target, change, caller)
+            .map(|(output, _)| output)
+    }
+
+    fn mutate_draft_with_status<P: MutationProjection>(
+        &self,
+        actor: &PrincipalId,
+        target: AgentInputTarget<'_>,
+        change: Draft<'_>,
+        caller: Caller<'_>,
+    ) -> Result<(P::Output, bool)> {
         let (operation, expected_rev) = change.validate()?;
         let control;
         let fingerprint;
@@ -301,7 +333,7 @@ impl SessionStore {
                 let captured = P::capture(&tx, self, actor, host)?;
                 drop(tx);
                 drop(connection);
-                return P::finish(self, actor, target, captured);
+                return Ok((P::finish(self, actor, target, captured)?, false));
             }
         }
         require_open(&tx, &session, &branch)?;
@@ -352,7 +384,7 @@ impl SessionStore {
                 }
             }
         }
-        P::finish(self, actor, target, captured)
+        Ok((P::finish(self, actor, target, captured)?, true))
     }
 
     fn apply_draft_in<'a>(
