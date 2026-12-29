@@ -722,7 +722,11 @@ impl Agent {
     /// Recover private labels on inherited Turns of an authorized live fork.
     /// Neither a matching prompt nor a Session ID alone establishes lineage.
     pub fn inherit_input_sources(&mut self, previous: &Agent) {
-        if self.actor() == previous.actor()
+        // A durable journal already selected the exact nodes. Never overlay
+        // its result (including an empty one) with a sibling's live labels.
+        if !self.input_history().journaled
+            && !previous.input_history().journaled
+            && self.actor() == previous.actor()
             && self.journal_owner_incarnation().is_some()
             && self.journal_owner_incarnation() == previous.journal_owner_incarnation()
             && self
@@ -1774,8 +1778,6 @@ impl Agent {
         journal: Option<Arc<dyn TurnJournal>>,
     ) -> Result<()> {
         let needs_reconciliation = state.needs_reconciliation;
-        let mut restored =
-            Conversation::restore(self.options.system_prompt.clone(), Cow::Owned(state))?;
         let previous_scope = self.journal_scope()?;
         let next_scope = journal
             .as_ref()
@@ -1800,6 +1802,11 @@ impl Agent {
                 ));
             }
         }
+        let mut restored = Conversation::restore(
+            self.options.system_prompt.clone(),
+            Cow::Owned(state),
+            journal.as_deref(),
+        )?;
         let replaced = previous_scope != next_scope
             || self.journal_owner_incarnation()
                 != journal.as_ref().and_then(|j| j.owner_incarnation())
@@ -1824,7 +1831,11 @@ impl Agent {
         }
         if replaced {
             self.compaction.clear()?;
-        } else if next_scope.is_some() && self.journal_owner_incarnation().is_some() {
+        } else if !restored.inputs.journaled
+            && !self.input_history().journaled
+            && next_scope.is_some()
+            && self.journal_owner_incarnation().is_some()
+        {
             restored.inputs = self
                 .input_history()
                 .inherited(self.turns(), restored.turns());
@@ -1976,7 +1987,7 @@ impl Agent {
     }
 
     /// Trusted submission path. Source labels never enter provider options
-    /// or messages; they describe the opening prompt of this exact Turn.
+    /// or messages. A same-context retry uses the journal's original source.
     pub async fn prompt_from<C, F>(
         &mut self,
         selected: &ProviderSelection,
@@ -1990,17 +2001,8 @@ impl Agent {
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        let turn = self
-            .prompt_as_with_options(selected, prompt, options, cancel, on_event)
-            .await?;
-        self.record_prompt_source(turn.id, source);
-        Ok(turn)
-    }
-
-    pub(crate) fn record_prompt_source(&mut self, id: u64, source: crate::input_history::Source) {
-        Arc::make_mut(&mut self.conversation)
-            .inputs
-            .record(id, 0, source, None);
+        Box::pin(self.prompt_as_inner(selected, (prompt, source), cancel, on_event, None, options))
+            .await
     }
 
     /// Supply options for this invocation of the ordinary Agent loop.
@@ -2032,14 +2034,23 @@ impl Agent {
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        Box::pin(self.prompt_as_inner(selected, prompt, cancel, on_event, None, options)).await
+        self.prompt_from(
+            selected,
+            prompt,
+            Default::default(),
+            options,
+            cancel,
+            on_event,
+        )
+        .await
     }
     /// One Actor admission adapter over the SAME Agent turn loop. The optional
     /// trusted host step gate only interrupts or parks at existing safe phases;
     /// it cannot change tool grants, inject unjournaled context or run models.
     pub(crate) async fn prompt_with_step_gate<C, F>(
         &mut self,
-        prompt: impl Into<String>,
+        selected: Option<&ProviderSelection>,
+        input: (impl Into<String>, crate::input_history::Source),
         cancel: C,
         on_event: F,
         gate: &dyn crate::control::AgentStepGate,
@@ -2048,35 +2059,20 @@ impl Agent {
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
-        let selection = self.default_selection()?;
-        Box::pin(self.prompt_as_inner(
-            &selection,
-            prompt,
-            cancel,
-            on_event,
-            Some(gate),
-            &crate::TurnOptions::default(),
-        ))
-        .await
-    }
-    /// Hosted Actor controller over the existing explicitly selected model
-    /// lease. This never clones the Agent loop or relaxes owner/account/route.
-    pub(crate) async fn prompt_with_step_gate_as<C, F>(
-        &mut self,
-        selected: &ProviderSelection,
-        prompt: impl Into<String>,
-        cancel: C,
-        on_event: F,
-        gate: &dyn crate::control::AgentStepGate,
-    ) -> Result<Turn>
-    where
-        C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-    {
-        selected.revalidate()?;
+        let default;
+        let selected = match selected {
+            Some(selected) => {
+                selected.revalidate()?;
+                selected
+            }
+            None => {
+                default = self.default_selection()?;
+                &default
+            }
+        };
         Box::pin(self.prompt_as_inner(
             selected,
-            prompt,
+            input,
             cancel,
             on_event,
             Some(gate),
@@ -2286,7 +2282,7 @@ impl Agent {
     async fn prompt_as_inner<C, F>(
         &mut self,
         selected: &ProviderSelection,
-        prompt: impl Into<String>,
+        (prompt, source): (impl Into<String>, crate::input_history::Source),
         cancel: C,
         mut on_event: F,
         step_gate: Option<&dyn crate::control::AgentStepGate>,
@@ -2422,23 +2418,29 @@ impl Agent {
             held.push(event.clone());
             Ok(())
         };
-        if let Some(journal) = &self.journal {
+        let source = if let Some(journal) = &self.journal {
             let start = TurnStart {
                 turn_id: id,
                 prompt: prompt.clone(),
                 identity: identity.clone(),
             };
-            let admission = journal.begin_with_context_projection(
+            let admission = journal.begin_with_input_source(
                 start,
                 self.harness_execution_pin().cloned(),
                 context_capture,
                 context_projection,
+                source,
             );
-            if let Err(e) = admission.await {
-                self.persistence_fault = matches!(e, Error::Storage(_));
-                return Err(e);
+            match admission.await {
+                Ok(admitted) => admitted.0,
+                Err(e) => {
+                    self.persistence_fault = matches!(e, Error::Storage(_));
+                    return Err(e);
+                }
             }
-        }
+        } else {
+            source
+        };
         let mut turn = Turn {
             id,
             prompt: prompt.clone(),
@@ -2469,7 +2471,7 @@ impl Agent {
         let mut sources = Vec::new();
         let mut note_input =
             |index, gate: &dyn crate::control::AgentStepGate, segment: &crate::AuthoritySegment| {
-                let source = gate.input_source(id, segment);
+                let source = gate.input_source(id, segment).for_update(segment);
                 let actor = segment.evidence.as_ref().map(|e| e.actor.clone());
                 sources.push((index, source, actor));
             };
@@ -4007,7 +4009,10 @@ impl Agent {
             message.provider_context = None;
         }
         if let Some(j) = &self.journal {
-            if let Err(e) = j.finish_with_failure(turn.clone(), failure).await {
+            if let Err(e) = j
+                .finish_with_input_sources(turn.clone(), failure, &sources)
+                .await
+            {
                 self.persistence_fault = true;
                 self.needs_reconciliation = true;
                 return Err(e);
@@ -4026,6 +4031,7 @@ impl Agent {
         }
         let conversation = Arc::make_mut(&mut self.conversation);
         let turn = conversation.record(turn)?;
+        conversation.inputs.record(id, 0, source, None);
         for (index, source, actor) in sources {
             conversation.inputs.record(id, index, source, actor);
         }

@@ -671,6 +671,8 @@ impl AuthoredToolIntent<'_> {
 /// Original, bounded receipt projection. Consume immutable journal entries
 /// without replaying them. The durable owner selects the exact run and snapshot.
 pub struct OriginalRunReceipts {
+    /// Admission alone does not establish an invocation start.
+    pub admissions: std::collections::BTreeMap<u32, ModelInvocationAdmission>,
     pub invocations: Vec<InvocationRecord>,
     pub tool_records: Vec<ToolRecord>,
     pub authority_segments: Vec<AuthoritySegment>,
@@ -807,6 +809,7 @@ pub fn project_run_receipts(
         unfinished = true;
     }
     Ok(OriginalRunReceipts {
+        admissions,
         invocations: invocations.into_values().collect(),
         tool_records,
         authority_segments,
@@ -839,6 +842,17 @@ pub fn entry_has_authored_tool(entry: &JournalEntry) -> bool {
         | JournalEntry::ToolFinished { record }
         | JournalEntry::ToolDenied { record } => record.authored.is_some(),
         _ => false,
+    }
+}
+
+/// Write-only for journal callers. Only the Agent projects the admitted
+/// opening into its private history after settlement.
+#[doc(hidden)]
+pub struct AdmittedInputSource(pub(crate) crate::input_history::Source);
+
+impl From<crate::input_history::Source> for AdmittedInputSource {
+    fn from(source: crate::input_history::Source) -> Self {
+        Self(source)
     }
 }
 
@@ -977,6 +991,34 @@ pub trait TurnJournal: Send + Sync {
         })
     }
 
+    /// Return the committed opening source, including Unknown when a retry
+    /// lacks original evidence. Non-attributing journals pass the host source through.
+    #[doc(hidden)]
+    fn begin_with_input_source<'a>(
+        &'a self,
+        start: TurnStart,
+        harness: Option<crate::HarnessExecutionPin>,
+        capture: Option<crate::PendingContextCapture>,
+        projection: Option<crate::ContextProjection>,
+        source: crate::input_history::Source,
+    ) -> JournalFuture<'a, AdmittedInputSource> {
+        let admission = self.begin_with_context_projection(start, harness, capture, projection);
+        Box::pin(async move {
+            admission.await?;
+            Ok(source.into())
+        })
+    }
+
+    /// Only the exact authorized projection. Some(empty) is authoritative;
+    /// None is reserved for journals without durable attribution.
+    #[doc(hidden)]
+    fn restore_input_sources(
+        &self,
+        _history: &HistoryState,
+    ) -> Result<Option<crate::input_history::RestoredInputs>> {
+        Ok(None)
+    }
+
     /// Current access/dependency gate before any host hook sees restored context.
     fn validate_context(&self) -> JournalFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -1073,6 +1115,17 @@ pub trait TurnJournal: Send + Sync {
                 "journal does not support authored Tool intents",
             ))
         })
+    }
+
+    /// Private sources of incorporated updates, indexed in the final trace.
+    #[doc(hidden)]
+    fn finish_with_input_sources<'a>(
+        &'a self,
+        turn: Turn,
+        failure: Option<crate::retry::FailureEvidence>,
+        _updates: &[(usize, crate::input_history::Source, Option<PrincipalId>)],
+    ) -> JournalFuture<'a, ()> {
+        self.finish_with_failure(turn, failure)
     }
 
     /// Settlement-only evidence, never a new effect or an authorization.

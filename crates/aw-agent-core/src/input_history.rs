@@ -1,7 +1,11 @@
 //! Private input attribution for the active conversation. Never part of a
 //! provider message, public digest, journal payload or authorization decision.
-use crate::{Error, PrincipalId, Result, Role, Turn};
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use crate::{AuthoritySegment, Error, PrincipalId, Result, Role, Turn};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Origin {
@@ -17,12 +21,78 @@ pub enum Origin {
 pub struct Source {
     origin: Origin,
     tags: Option<Arc<[String]>>,
+    control: ControlEditor,
+}
+
+// Only the journal can match a committed native control to its original Send.
+// Share its answer with the Agent across the finish worker, not across Inputs.
+#[derive(Clone, Default, PartialEq, Eq)]
+enum ControlEditor {
+    #[default]
+    None,
+    Native,
+    Pending(Arc<EditorCheck>),
+}
+
+#[derive(PartialEq, Eq)]
+struct EditorCheck {
+    fingerprint: [u8; 32],
+    actor: OnceLock<PrincipalId>,
 }
 
 impl Source {
     pub fn new(origin: Origin) -> Self {
-        Self { origin, tags: None }
+        Self {
+            origin,
+            ..Self::default()
+        }
     }
+
+    /// Trusted native publisher only, after commit. This is not actor evidence.
+    #[doc(hidden)]
+    pub fn native_control(mut self) -> Self {
+        self.control = ControlEditor::Native;
+        self
+    }
+
+    pub(crate) fn for_update(mut self, segment: &AuthoritySegment) -> Self {
+        self.control = if matches!(self.control, ControlEditor::Native)
+            && self.origin == Origin::Human
+            && segment.evidence.is_none()
+        {
+            ControlEditor::Pending(Arc::new(EditorCheck {
+                fingerprint: segment.fingerprint,
+                actor: OnceLock::new(),
+            }))
+        } else {
+            ControlEditor::None
+        };
+        self
+    }
+
+    /// Resolve only the incorporated boundary, never a generic human label.
+    #[doc(hidden)]
+    pub fn resolve_control_editor(
+        &self,
+        segment: &AuthoritySegment,
+        lookup: impl FnOnce() -> Result<Option<PrincipalId>>,
+    ) -> Result<Option<&PrincipalId>> {
+        let ControlEditor::Pending(check) = &self.control else {
+            return Ok(None);
+        };
+        if check.fingerprint != segment.fingerprint || segment.evidence.is_some() {
+            return Ok(None);
+        }
+        let Some(actor) = lookup()? else {
+            return Ok(None);
+        };
+        check
+            .actor
+            .set(actor)
+            .map_err(|_| Error::Conflict("control editor already resolved"))?;
+        Ok(check.actor.get())
+    }
+
     pub fn valid_tag(tag: &str) -> bool {
         let valid = |part: &str| {
             !part.is_empty()
@@ -64,7 +134,21 @@ impl Source {
 /// Sparse and scoped to one authorized history. A load or branch replacement
 /// without matching provenance must start empty, even if Turn IDs repeat.
 #[derive(Clone, Default)]
-pub struct InputHistory(Arc<BTreeMap<(u64, usize), Attribution>>);
+pub struct InputHistory {
+    facts: Arc<BTreeMap<(u64, usize), Attribution>>,
+    pub(crate) journaled: bool,
+}
+
+/// Write-only projection from the trusted journal to the restoring Agent.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RestoredInputs(pub(crate) InputHistory);
+
+impl RestoredInputs {
+    pub fn record(&mut self, turn: u64, index: usize, source: Source, actor: Option<PrincipalId>) {
+        self.0.record(turn, index, source, actor);
+    }
+}
 
 #[derive(Clone)]
 struct Attribution {
@@ -118,21 +202,30 @@ impl InputHistory {
             };
             if prior.actor == turn.actor && same_inputs() {
                 let range = (turn.id, 0)..=(turn.id, usize::MAX);
-                retained.extend(self.0.range(range).map(|(k, v)| (*k, v.clone())));
+                retained.extend(self.facts.range(range).map(|(k, v)| (*k, v.clone())));
             }
         }
-        Self(Arc::new(retained))
+        Self {
+            facts: Arc::new(retained),
+            journaled: false,
+        }
     }
 
     pub(crate) fn record(
         &mut self,
         turn: u64,
         index: usize,
-        source: Source,
+        mut source: Source,
         actor: Option<PrincipalId>,
     ) {
+        let actor = match std::mem::take(&mut source.control) {
+            ControlEditor::Pending(check) if index != 0 => {
+                actor.or_else(|| check.actor.get().cloned())
+            }
+            _ => actor,
+        };
         if source.origin != Origin::Unknown || source.tags.is_some() || actor.is_some() {
-            Arc::make_mut(&mut self.0).insert((turn, index), Attribution { source, actor });
+            Arc::make_mut(&mut self.facts).insert((turn, index), Attribution { source, actor });
         }
     }
 
@@ -144,6 +237,7 @@ impl InputHistory {
         static UNKNOWN: Source = Source {
             origin: Origin::Unknown,
             tags: None,
+            control: ControlEditor::None,
         };
         let updates = turn
             .context_messages
@@ -155,7 +249,7 @@ impl InputHistory {
         std::iter::once((0, turn.prompt.as_str()))
             .chain(updates)
             .map(move |(index, text)| {
-                let fact = self.0.get(&(turn.id, index));
+                let fact = self.facts.get(&(turn.id, index));
                 Input {
                     turn,
                     turn_index,

@@ -266,16 +266,27 @@ impl Conversation {
     }
     /// Restore a bounded, validated ancestry without contacting a provider.
     pub fn from_history(system: String, state: &crate::HistoryState) -> Result<Self> {
-        Self::restore(system, Cow::Borrowed(state))
+        Self::restore(system, Cow::Borrowed(state), None)
     }
 
-    pub(crate) fn restore(system: String, state: Cow<'_, crate::HistoryState>) -> Result<Self> {
+    pub(crate) fn restore(
+        system: String,
+        state: Cow<'_, crate::HistoryState>,
+        journal: Option<&dyn crate::TurnJournal>,
+    ) -> Result<Self> {
         Self::validate_history(&system, &state)?;
+        let inputs = match journal.map_or(Ok(None), |j| j.restore_input_sources(&state))? {
+            Some(mut restored) => {
+                restored.0.journaled = true;
+                restored.0
+            }
+            None => Default::default(),
+        };
         let state = state.into_owned();
         Ok(Self {
             system,
             turns: state.turns,
-            inputs: Default::default(),
+            inputs,
             next_id: state.next_turn_id,
             summary: state.summary,
             compacted_through: state.compacted_through,

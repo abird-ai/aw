@@ -980,24 +980,17 @@ impl AgentSessionController {
                 claimed.cancellation.cancelled().await;
             }
         };
-        let result = if let Some(selected) = selected {
-            agent
-                .prompt_with_step_gate_as(
-                    selected,
-                    claimed.message.payload,
-                    combined_cancel,
-                    on_event,
-                    self,
-                )
-                .await
-        } else {
-            agent
-                .prompt_with_step_gate(claimed.message.payload, combined_cancel, on_event, self)
-                .await
-        };
+        let result = agent
+            .prompt_with_step_gate(
+                selected,
+                (claimed.message.payload, source),
+                combined_cancel,
+                on_event,
+                self,
+            )
+            .await;
         match result {
             Ok(turn) if turn.id == turn_id => {
-                agent.record_prompt_source(turn_id, source);
                 self.verify_writer_fence()?;
                 self.with_runtime(|r| {
                     r.finish_claim(
@@ -1875,6 +1868,11 @@ mod tests {
             history.recall(agent.turns(), View::UserMessages, 8),
             ["replace"]
         );
+        // The controller principal and a human steer label do not name the editor.
+        assert!(history
+            .select(agent.turns(), View::Mine(agent.actor().as_str()))
+            .next()
+            .is_none());
         assert_eq!(
             history.recall(agent.turns(), View::Origin(Origin::Automation), 8),
             ["first"]

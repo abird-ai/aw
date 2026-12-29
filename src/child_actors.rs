@@ -5,9 +5,10 @@
 use aw::ToolMode;
 use aw_agent_core::{
     control::AgentSessionController,
+    input_history::{Origin, Source},
     runtime::{Delivery, HostRuntime, SessionBinding, SiteChildRequest, SiteTransferBinding},
-    Agent, CancellationToken, DecisionKind, Error, PrincipalId, ProviderSelection, Result,
-    ToolContext,
+    Agent, AuthorityBoundaryKind, CancellationToken, DecisionKind, Error, PrincipalId,
+    ProviderSelection, Result, ToolContext,
 };
 use aw_agent_kernel::{
     actor::{ActorDescriptor, ActorKey, ActorKind, ActorState},
@@ -71,9 +72,43 @@ pub struct ChildLease {
 }
 
 enum ChildDriver {
-    Owner(AgentSessionController),
+    Owner(AgentSessionController, DelegatedTask),
     Participant(Box<aw::actor_owner::Service>),
 }
+
+struct DelegatedTask {
+    turn: u64,
+    sha256: String,
+}
+
+impl DelegatedTask {
+    // Check the actual claim after Runtime hooks and pending mailbox edits.
+    fn verify(
+        &self,
+        parent: ActorKey,
+        child: ActorKey,
+        message: &ActorMessage,
+        turn: u64,
+    ) -> Result<()> {
+        if turn != self.turn
+            || message.turn != TurnTarget::Exact(self.turn)
+            || message.from != parent
+            || message.to != child
+            || message.kind != Kind::Input
+            || message.id != 1
+            || message.source_sequence != 1
+            || message.priority != 0
+            || !message.content_type.text_only()
+            || format!("{:x}", Sha256::digest(message.payload.as_bytes())) != self.sha256
+        {
+            return Err(Error::Denied(
+                "claimed child Input differs from delegated task",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Service {
     pub fn new(
         store: SessionStore,
@@ -573,12 +608,27 @@ impl Service {
                 binding.branch_id(),
             )?))
         } else {
-            ChildDriver::Owner(AgentSessionController::new(
+            let controller = AgentSessionController::new(
                 self.inner.runtime.clone(),
                 self.inner.owner.clone(),
                 key,
                 None,
-            )?)
+            )?
+            .with_input_sources(move |turn, segment| {
+                // Only the verified opening claim, never a later steer or interrupt.
+                if turn == next_turn && segment.boundary == AuthorityBoundaryKind::Input {
+                    Source::new(Origin::Agent)
+                } else {
+                    Source::default()
+                }
+            });
+            ChildDriver::Owner(
+                controller,
+                DelegatedTask {
+                    turn: next_turn,
+                    sha256: info.task_sha256,
+                },
+            )
         };
         let lease = ChildLease {
             host: self.clone(),
@@ -1034,14 +1084,63 @@ impl ChildLease {
                     .run_once_with_cancel(agent, cancel, |_| Ok(()))
                     .await?
             }
-            ChildDriver::Owner(controller) => {
+            ChildDriver::Owner(controller, task) => {
                 controller
-                    .run_once_selected_with_cancel(agent, selected, cancel, |_| Ok(()))
+                    .run_once_verified_selected_with_cancel(
+                        agent,
+                        selected,
+                        cancel,
+                        &|message, turn| task.verify(self.parent, self.key, message, turn),
+                        |_| Ok(()),
+                    )
                     .await?
             }
         }
         .ok_or(Error::Conflict(
             "child task was not admitted at its exact safe Turn boundary",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aw_agent_kernel::actor::RuntimeKey;
+
+    #[test]
+    fn delegated_claim_requires_the_exact_parent_and_unchanged_task() {
+        let one = NonZeroU64::MIN;
+        let two = NonZeroU64::new(2).unwrap();
+        let parent = ActorKey {
+            runtime: RuntimeKey {
+                id: one,
+                generation: one,
+            },
+            id: one,
+            generation: one,
+        };
+        let child = ActorKey { id: two, ..parent };
+        let task = DelegatedTask {
+            turn: 3,
+            sha256: format!("{:x}", Sha256::digest(b"delegate")),
+        };
+        let mut input = ActorMessage {
+            id: 1,
+            source_sequence: 1,
+            from: parent,
+            to: child,
+            kind: Kind::Input,
+            turn: TurnTarget::Exact(3),
+            priority: 0,
+            payload: "delegate".into(),
+            content_type: aw_agent_kernel::message::ContentType::Text,
+        };
+        task.verify(parent, child, &input, 3).unwrap();
+        assert!(task.verify(parent, child, &input, 4).is_err());
+        input.from.generation = two;
+        assert!(task.verify(parent, child, &input, 3).is_err());
+        input.from = parent;
+        input.payload.push('!');
+        assert!(task.verify(parent, child, &input, 3).is_err());
     }
 }
