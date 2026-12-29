@@ -81,9 +81,10 @@ impl TurnJournal for BudgetJournal {
         capture: Option<aw_agent_core::PendingContextCapture>,
         projection: Option<aw_agent_core::ContextProjection>,
         source: InputSource,
+        _retry_projection: Option<[u8; 32]>,
     ) -> JournalFuture<'a, AdmittedInputSource> {
         self.inner
-            .begin_with_input_source(start, harness, capture, projection, source)
+            .begin_with_input_source(start, harness, capture, projection, source, None)
     }
     fn restore_input_sources(
         &self,

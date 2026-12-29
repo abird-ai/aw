@@ -3892,9 +3892,10 @@ For SQLite recovery, bind the trusted host's current `RetryCeilings` with
 `SessionHandle::with_retry_ceilings`. Use that handle for preview, claim,
 authorization, binding and execution. The Store-level methods don't know
 host-specific limits. Claim, binding and journal restrictions intersect
-with the operation's original policy at admission. Only an explicit
-`autonomous: Some(false)` vetoes automatic retry; it doesn't convert the
-operation to an interactive offer.
+with the operation's original policy at admission. `autonomous: Some(false)`
+vetoes autonomous claims without converting them to interactive offers.
+`RetryCeilings.restart` restricts startup only, not `pending_retries` or
+explicit `claim_pending_retry`.
 
 `handle.interactive_retry_for_turn(turn)` checks the exact Session and
 Turn ID, not the prompt text or a page of open hints. `Ok(None)` means no matching hint; an error must not trigger a
@@ -3918,8 +3919,24 @@ including time offline. `PendingRetry.deadline_at` is exclusive (Unix
 microseconds); `is_expired()` checks the current time. `policy_blocked`
 also identifies a veto, exhausted attempt limit or due time outside
 the permitted window. Blocked waits can still be inspected and stopped. The window never cancels a running call.
-The [Agent terminal](CLI.md#inspect-and-queue-work-on-the-current-agent)
-uses this exact claim for `/pending retry TURN`, not `authorize_retry`.
+The [Agent terminal](CLI.md#scheduled-opening-step-retries) uses this exact
+claim for `/pending retry TURN`, not `authorize_retry`.
+
+### Bind a startup retry
+
+For [opt-in startup](LLM-RETRY-RECOVERY.md#native-startup-recovery), wrap
+original execution in `handle.record_opening_retry(None, drive).await`.
+This requests evidence, not consent. On the exclusive owner, inspect
+`handle.pending_head_retry()?`, not the first wait in `pending_retries`.
+Recheck the latest Turn and live authority. Pass the result of
+`agent.opening_retry_projection(&selected, prompt)?` to
+`handle.claim_startup_retry(turn, projection)?`. On the fork, compare the
+fresh projection with `claim.startup_projection()`. Use the fork journal's
+`guard = fork.bind_claimed_retry(&claim)?` for
+`fork.record_opening_retry(Some(&guard), drive).await`. Never substitute
+a general claim on refusal.
+`Provider::retry_projection` defaults to `None`; implementations must not
+resolve secrets, perform I/O or invoke inference to compute it.
 See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
 
 

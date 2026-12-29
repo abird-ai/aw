@@ -268,9 +268,11 @@ periodic_ms = 1800000
 
 [model_policy.workspaces.lab.scheduled_retry_limits]
 max_attempts = 8
+restart = "resume-safe"
 
 [model_policy.users.alice.workspaces.lab.scheduled_retry]
 autonomous = true
+restart = "retry-last"
 max_attempts = 10
 ```
 
@@ -288,6 +290,16 @@ recovery, or authorize retrying an unknown outcome.
   ceilings separately from preferences and defaults. Use the current
   attempt, elapsed and autonomy limits when admitting existing retries;
   keep the original backoff and absolute due time.
+- `scheduled_retry.restart` defaults to `ask`. From tightest to loosest:
+  `off` < `ask` < `resume-safe` < `retry-last`. Here the lab ceiling caps
+  Alice's preference at `resume-safe`. Only `scheduled_retry_limits.restart`
+  can further restrict an existing operation's frozen restart preference.
+- `off`, `ask` and `resume-safe` never authorize an automatic model repeat.
+  `retry-last` can permit a separately armed startup attempt only for a
+  supported opening step with frozen `Autonomous` mode, affirmative consent
+  and exact evidence of non-dispatch. It does not guarantee dispatch.
+  No restart setting changes autonomy or due time, or implies automatic
+  result reattachment.
 - Defaults: `autonomous = false` (interactive), `max_attempts = 16` (1–16),
   `initial_ms = 1000`, `maximum_ms = 60000`, no periodic interval.
 - `max_elapsed_ms` (1–9,223,372,036,854,775) bounds the wait from the

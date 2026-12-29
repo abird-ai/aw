@@ -1145,6 +1145,10 @@ struct RootRunCliArgs {
     ssh_terminal: Option<PathBuf>,
     #[command(flatten)]
     startup: AgentStartupArgs,
+    /// Try one due opening-step retry in the saved Agent terminal. May incur a charge.
+    /// Requires --agent-ref and explicit --tools-mode off; no prompt or other actions.
+    #[arg(long, requires = "agent_ref")]
+    agent_recover_due: bool,
     #[command(flatten)]
     turn_options: PromptOptionsArgs,
     /// Immediate prompt. Remaining positional words are joined with spaces.
@@ -1613,6 +1617,7 @@ pub(crate) struct RunArgs {
     state_dir: Option<PathBuf>,
     store_backend: resources_cli::SessionStoreBackendArg,
     agent_ref: Option<aw_control::wire::AgentRef>,
+    agent_recover_due: bool,
     session: Option<String>,
     resume: bool,
     branch: String,
@@ -1931,6 +1936,7 @@ impl RunArgs {
             state_dir: target.state_dir,
             store_backend: target.store_backend,
             agent_ref: None,
+            agent_recover_due: false,
             session: target.session,
             resume: target.resume,
             branch: target.branch,
@@ -1989,6 +1995,7 @@ impl RootRunCliArgs {
             false,
         );
         run.agent_ref = self.startup.agent_ref;
+        run.agent_recover_due = self.agent_recover_due;
         run.app_mode = self.mode;
         #[cfg(all(feature = "workspace", unix))]
         {
@@ -2559,13 +2566,52 @@ fn run_top_command(command: TopCommand) -> Result<u8> {
     }
 }
 
+fn check_cli_matches(
+    command: &clap::Command,
+    matches: &clap::ArgMatches,
+) -> std::result::Result<(), clap::Error> {
+    use clap::{error::ErrorKind, parser::ValueSource};
+    use resources_cli::SessionStoreBackendArg as Backend;
+
+    #[cfg(target_os = "linux")]
+    bash_sandbox::check_matches(matches)?;
+    if matches.subcommand().is_some() || !matches.get_flag("agent_recover_due") {
+        return Ok(());
+    }
+    if matches.value_source("tools") != Some(ValueSource::CommandLine)
+        || matches.get_one::<aw::ToolMode>("tools") != Some(&aw::ToolMode::Off)
+    {
+        return Err(clap::Error::raw(
+            ErrorKind::ArgumentConflict,
+            "--agent-recover-due requires explicit --tools-mode off",
+        ));
+    }
+    // Check actual root arguments, not implicit Clap groups. New actions and
+    // grants must not silently become available during startup recovery.
+    for arg in command.get_arguments() {
+        let id = arg.get_id().as_str();
+        if matches.value_source(id) != Some(ValueSource::CommandLine) {
+            continue;
+        }
+        match id {
+            "agent_recover_due" | "agent_ref" | "tools" | "state_dir" | "config" | "tui_mode" => {}
+            "mode" if matches.get_one::<AppModeArg>(id) == Some(&AppModeArg::Agent) => {}
+            "store_backend" if matches.get_one::<Backend>(id) == Some(&Backend::Sqlite) => {}
+            _ => {
+                return Err(clap::Error::raw(
+                    ErrorKind::ArgumentConflict,
+                    format!("--agent-recover-due cannot be combined with {arg}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<u8> {
     #[cfg(unix)]
     aw_platform::reset_child_signal().map_err(Error::Io)?;
-    #[cfg(target_os = "linux")]
-    let cli = cli_taxonomy::parse_checked::<Cli>(std::env::args_os(), bash_sandbox::check_matches);
-    #[cfg(not(target_os = "linux"))]
-    let cli = cli_taxonomy::parse::<Cli>(std::env::args_os());
+    let cli = cli_taxonomy::parse_checked::<Cli>(std::env::args_os(), check_cli_matches);
     if let Some(command) = cli.command {
         return run_top_command(command);
     }
@@ -2610,6 +2656,12 @@ fn run_agent_with_shell_containment(
     local_shell_containment: aw_tools_adapter::process::ContainmentRequirement,
     opening_owner: Option<(SessionStore, aw_agent_core::ExtensionRegistry)>,
 ) -> Result<u8> {
+    let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if args.agent_recover_due && !tty {
+        return Err(Error::Config(
+            "--agent-recover-due requires a terminal on stdin and stdout".into(),
+        ));
+    }
     #[cfg(feature = "mcp-server")]
     let mcp_stdio = args.mcp_profile.is_some();
     #[cfg(not(feature = "mcp-server"))]
@@ -2929,7 +2981,7 @@ fn run_agent_with_shell_containment(
             "this build disabled the workspace feature".into(),
         ));
     }
-    if wants_workspace && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+    if wants_workspace && !tty {
         return Err(Error::Config("aw workspace open requires a terminal; use aw --workspace-id NAME --output-print for one-shot runs".into()));
     }
     if !wants_web && (args.web_mode.is_some() || args.listen.is_some() || !args.browser_origin.is_empty()) {
@@ -4583,7 +4635,14 @@ fn run_agent_with_shell_containment(
         )
         .map(|()| 0);
     }
-    let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if args.agent_recover_due {
+        host.stored()?;
+        #[cfg(feature = "routing")]
+        if host.uses_routed_prompt()? {
+            return Err(Error::Denied("--agent-recover-due requires an unrouted Agent"));
+        }
+        return interactive(host, profiles, Some(AgentStart::RecoverDue), String::new(), screen);
+    }
     #[cfg(feature = "workspace")]
     if wants_workspace {
         screen.fullscreen(true)?;
@@ -4608,7 +4667,7 @@ fn run_agent_with_shell_containment(
         })?;
         return run.print_prompt(&mut host, prompt);
     }
-    interactive(host, profiles, initial, String::new(), screen)
+    interactive(host, profiles, initial.map(AgentStart::Line), String::new(), screen)
 }
 #[cfg(feature = "pipelines")]
 fn run_schedule_due(args: ScheduleRunDueCliArgs) -> Result<u8> {
@@ -8034,6 +8093,13 @@ impl Host {
                 return Err(Error::Conflict("due retry cancelled or original prompt changed"));
             }
             let selected = self.retry_selection(saved, &op.identity, op.routing_operation_id.as_deref())?;
+            if let Some(expected) = due.claim.startup_projection() {
+                let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
+                if selected.identity() != &op.identity || !options.is_empty()
+                    || agent.opening_retry_projection(&selected, &text)? != expected {
+                    return Err(Error::Denied("startup retry changed after selection"));
+                }
+            }
             _retry_binding = Some(saved.retry_handle(&self.file_config)?.bind_claimed_retry(&due.claim)?);
             Some(selected)
         } else if let PromptSource::DurableRetry(ref operation, _) = source {
@@ -8145,9 +8211,24 @@ impl Host {
                     )?
                 }
             };
-            runtime.block_on(queued_prompt::drive_bound(
+            let drive = queued_prompt::drive_bound(
                 &owner, agent, &selected, &text, &source, cancel.clone(), &mut event,
-            ))
+            );
+            let capture = match &source {
+                PromptSource::Interactive => {
+                    let policy = self.file_config.scheduled_retry_settings()?;
+                    policy.autonomous && policy.restart == aw_agent_core::retry::Restart::RetryLast
+                }
+                PromptSource::DueRetry(due) => {
+                    due.claim.operation().retry_policy.restart == aw_agent_core::retry::Restart::RetryLast
+                }
+                _ => false,
+            };
+            if let Some(saved) = self.persistent.as_ref().filter(|_| capture) {
+                runtime.block_on(saved.handle.record_opening_retry(_retry_binding.as_ref(), drive))
+            } else {
+                runtime.block_on(drive)
+            }
         } else {
             let selected = match selected {
                 Some(selected) => selected,
@@ -8408,6 +8489,7 @@ impl Host {
         if let Some(p) = &self.persistent {
             let retries = self.file_config.scheduled_retry_settings()?;
             if retries.autonomous_source != Default::default()
+                || retries.restart_source != Default::default()
                 || retries.attempts_source != Default::default()
                 || retries.max_elapsed_ms.is_some()
             {
@@ -8418,6 +8500,14 @@ impl Host {
                     }
                     scope
                 };
+                use aw_agent_core::retry::Restart;
+                let restart = match retries.restart {
+                    Restart::Off => "off",
+                    Restart::Ask => "ask",
+                    Restart::ResumeSafe => "resume-safe",
+                    Restart::RetryLast => "retry-last",
+                };
+                feedback.line(format_args!("Restart · {restart} ({}) · opening the Store never dispatches", provenance(retries.restart_source)));
                 let mode = if retries.autonomous { "schedule proven non-dispatch only" } else { "ask" };
                 feedback.line(format_args!("Opening retries · {mode} ({}) · {} attempts total ({})",
                     provenance(retries.autonomous_source), retries.max_attempts, provenance(retries.attempts_source)));
@@ -9948,10 +10038,15 @@ fn run_workspace_with_provider_setup(
     }
 }
 
+enum AgentStart {
+    Line(String),
+    RecoverDue,
+}
+
 fn interactive(
     mut host: Host,
     mut profiles: BTreeMap<String, Profile>,
-    initial: Option<String>,
+    initial: Option<AgentStart>,
     mut draft: String,
     mut screen: tui::terminal_session::AppScreen,
 ) -> Result<u8> {
@@ -9978,7 +10073,28 @@ fn interactive(
         let mut palette_command = false;
         let interactive = next.is_none();
         let line = match next.take() {
-            Some(s) => s,
+            Some(AgentStart::Line(s)) => s,
+            Some(AgentStart::RecoverDue) => {
+                // A claimed retry is never command input, recall or a fallback draft.
+                let Some((prompt, source)) = host.terminal_input(Host::prepare_startup_retry)? else {
+                    continue;
+                };
+                let PromptSource::DueRetry(due) = &source else {
+                    return Err(Error::Protocol("startup retry requires a due claim"));
+                };
+                if due.claim.operation().routing_operation_id.is_some()
+                    || host.agent_jobs_owner.is_none()
+                {
+                    return Err(Error::Denied("startup retry requires a direct, bound Agent"));
+                }
+                if prompt.len() > config::MAX_PROMPT_BYTES {
+                    return Err(Error::Limit("prompt exceeds 128 KiB"));
+                }
+                let editor = stream(&mut host, &profiles, &mut presenter, prompt, source)?;
+                draft = editor.text().to_owned();
+                preserved_editor = Some(editor);
+                continue;
+            }
             None => {
                 let cwd = host.context.working_directory.display().to_string();
                 let profile = host.settings.profile_name.clone();
@@ -10439,6 +10555,18 @@ fn interactive(
             }
             continue;
         }
+        let editor = stream(&mut host, &profiles, &mut presenter, prompt, source)?;
+        draft = editor.text().to_owned();
+        preserved_editor = Some(editor);
+    }
+
+    fn stream(
+        host: &mut Host,
+        profiles: &BTreeMap<String, Profile>,
+        presenter: &mut Option<tui::inline::AgentPresenter>,
+        prompt: String,
+        source: PromptSource,
+    ) -> Result<aw_editor::Editor> {
         let cwd = host.context.working_directory.display().to_string();
         let profile = host.settings.profile_name.clone();
         let model = host
@@ -10459,7 +10587,7 @@ fn interactive(
             .unwrap_or_default();
         let prompt_for_ui = prompt.clone();
         let context = tui::inline::ComposerContext {
-            choices: host.live_choices(&profiles),
+            choices: host.live_choices(profiles),
             resources: host.loaded_resource_summary(),
             cwd: &cwd,
             profile: &profile,
@@ -10497,14 +10625,13 @@ fn interactive(
         if stream.ui != current_ui {
             host.apply_ui(stream.ui)?;
         }
-        draft = stream.draft.text().to_owned();
-        preserved_editor = Some(stream.draft);
         if let Err(e) = stream.turn {
             presenter
                 .as_mut()
                 .ok_or(Error::Storage("Agent presenter missing"))?
                 .set_notice(format!("aw: {}", terminal::safe_text(&e.to_string())));
         }
+        Ok(stream.draft)
     }
     drop(presenter);
     host.finish_tui(screen)
@@ -13406,6 +13533,37 @@ fn persistent_terminal_cli_is_typed_and_explicit() {
 
 #[cfg(test)]
 #[test]
+fn startup_retry_requires_explicit_tools_off_and_no_other_action() {
+    let mut command = cli_taxonomy::normalize(cli_taxonomy::command_tree::<Cli>());
+    let mut check = |extra: &[&str]| {
+        let args = ["aw", "--agent-recover-due", "--agent-ref", "/d:d/i:i/p:p/a:a"];
+        let matches = command
+            .try_get_matches_from_mut(args.into_iter().chain(extra.iter().copied()))?;
+        check_cli_matches(&command, &matches)
+    };
+    assert!(check(&[]).is_err()); // The default off is not consent.
+    assert!(check(&["--tools-mode", "read-only"]).is_err());
+    check(&["--tools-mode=off", "--tui-mode", "compat", "--state-backend", "sqlite"]).unwrap();
+    for extra in [
+        "/new",
+        "--output-print",
+        "--ui-mode=workspace",
+        "--tools-allow=events_read",
+        "--mcp-stdio=fixture=/fixture",
+        "--resources-template=fixture",
+        "--web-open",
+        #[cfg(feature = "routing")]
+        "--route-lineage=main",
+    ] {
+        assert!(check(&["--tools-mode=off", extra]).is_err(), "{extra}");
+    }
+    assert!(command
+        .try_get_matches_from_mut(["aw", "--agent-recover-due", "--tools-mode", "off"])
+        .is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
     let output = std::thread::Builder::new()
         .stack_size(1024 * 1024)
@@ -13528,6 +13686,7 @@ fn r14_full_cli_parses_and_exports_from_small_outer_stack() {
                 .iter()
                 .any(|flag| flag.canonical == "--session-list"));
             for (name, enabled) in [
+                ("--agent-recover-due", true),
                 ("--agent-input-image", cfg!(feature = "prompt-image")),
                 ("--agent-input-media", cfg!(feature = "prompt-media")),
                 ("--agent-input-text", cfg!(feature = "prompt-media")),

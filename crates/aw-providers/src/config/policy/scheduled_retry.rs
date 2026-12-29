@@ -1,7 +1,7 @@
 //! Data for a new opening-step attempt, separate from in-Turn pre-dispatch retries.
 use super::{FileConfig, PolicySource};
 use crate::{Error, Result};
-use aw_agent_core::retry::Backoff;
+use aw_agent_core::retry::{Backoff, Restart};
 use serde::{Deserialize, Serialize};
 
 // Total attempts in a durable operation, including the original.
@@ -14,6 +14,7 @@ const MAX_ELAPSED_MS: u64 = i64::MAX as u64 / 1_000;
 #[serde(default, deny_unknown_fields)]
 pub struct ScheduledRetry {
     pub autonomous: Option<bool>,
+    pub restart: Option<Restart>,
     pub max_attempts: Option<u32>,
     /// Bound the wait to any retry from the original operation's creation.
     pub max_elapsed_ms: Option<u64>,
@@ -67,6 +68,7 @@ pub struct ScheduledRetrySource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScheduledRetrySettings {
     pub autonomous: bool,
+    pub restart: Restart,
     pub max_attempts: u32,
     /// From operation creation to any retry, not a timeout on in-flight work.
     pub max_elapsed_ms: Option<u64>,
@@ -75,6 +77,7 @@ pub struct ScheduledRetrySettings {
     /// For autonomy, `Some(false)` vetoes retries; `Some(true)` does not opt in.
     pub limits: ScheduledRetry,
     pub autonomous_source: ScheduledRetrySource,
+    pub restart_source: ScheduledRetrySource,
     pub attempts_source: ScheduledRetrySource,
     pub elapsed_source: ScheduledRetrySource,
     pub initial_source: ScheduledRetrySource,
@@ -118,6 +121,7 @@ impl FileConfig {
     /// Resolve only the host-selected scope. Neither timing nor limits opt in.
     pub fn scheduled_retry_settings(&self) -> Result<ScheduledRetrySettings> {
         let mut autonomous = Field::new(false);
+        let mut restart = Field::new(Restart::default());
         let mut attempts = Field::new(MAX_ATTEMPTS);
         // Unbounded sorts above every valid ceiling.
         let mut elapsed = Field::new(u64::MAX);
@@ -130,6 +134,7 @@ impl FileConfig {
             p.validate()?;
             cap.validate()?;
             autonomous.apply(source, p.autonomous, cap.autonomous);
+            restart.apply(source, p.restart, cap.restart);
             attempts.apply(source, p.max_attempts, cap.max_attempts);
             elapsed.apply(source, p.max_elapsed_ms, cap.max_elapsed_ms);
             initial.apply(source, p.initial_ms, cap.initial_ms);
@@ -138,6 +143,7 @@ impl FileConfig {
         }
         let limits = ScheduledRetry {
             autonomous: autonomous.ceiling,
+            restart: restart.ceiling,
             max_attempts: attempts.ceiling,
             max_elapsed_ms: elapsed.ceiling,
             initial_ms: initial.ceiling,
@@ -152,11 +158,13 @@ impl FileConfig {
         .validate()?;
         Ok(ScheduledRetrySettings {
             autonomous: autonomous.value(),
+            restart: restart.value(),
             max_attempts: attempts.value(),
             max_elapsed_ms: Some(elapsed.value()).filter(|&ms| ms != u64::MAX),
             backoff,
             limits,
             autonomous_source: autonomous.source,
+            restart_source: restart.source,
             attempts_source: attempts.source,
             elapsed_source: elapsed.source,
             initial_source: initial.source,

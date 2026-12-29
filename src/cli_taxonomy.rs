@@ -345,7 +345,7 @@ pub fn normalize(command: Command) -> Command {
 #[cfg(feature = "durable")]
 const FULL_SCHEMA_STACK: usize = 32 * 1024 * 1024;
 
-type CheckMatches = fn(&clap::ArgMatches) -> Result<(), clap::Error>;
+type CheckMatches = fn(&Command, &clap::ArgMatches) -> Result<(), clap::Error>;
 
 fn typed_parse<T: CommandFactory + FromArgMatches>(
     values: Vec<OsString>,
@@ -355,15 +355,15 @@ fn typed_parse<T: CommandFactory + FromArgMatches>(
     let mut matches = command
         .try_get_matches_from_mut(values)
         .unwrap_or_else(|error| error.exit());
-    check(&matches).unwrap_or_else(|error| error.format(&mut command).exit());
+    check(&command, &matches).unwrap_or_else(|error| error.format(&mut command).exit());
     T::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
 }
 
-#[cfg(any(test, not(all(target_os = "linux", feature = "durable"))))]
+#[cfg(any(test, not(feature = "durable")))]
 pub fn parse<T: CommandFactory + FromArgMatches + Send + 'static>(
     values: impl IntoIterator<Item = impl Into<OsString> + Clone>,
 ) -> T {
-    parse_checked::<T>(values, |_| Ok(()))
+    parse_checked::<T>(values, |_, _| Ok(()))
 }
 
 pub fn parse_checked<T: CommandFactory + FromArgMatches + Send + 'static>(

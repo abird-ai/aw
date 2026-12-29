@@ -587,7 +587,40 @@ impl HttpProvider {
     }
 }
 
+fn ollama_post_digest(endpoint: &reqwest::Url, mut body: Value) -> Option<[u8; 32]> {
+    // Independent of serde_json's preserve_order feature; keep message order.
+    body.sort_all_objects();
+    let mut hash = Sha256::new();
+    hash.update(b"aw-ollama-chat-v1\0");
+    serde_json::to_writer(&mut hash, &("POST", endpoint.as_str(), body)).ok()?;
+    Some(hash.finalize().into())
+}
+
 impl Profile {
+    fn ollama_retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
+        use crate::config::{Preset, RequestHeaders};
+
+        let adapter = self.adapter();
+        if adapter != Preset::named("ollama")?.adapter()
+            || adapter.endpoint.headers != RequestHeaders::Standard
+            || self.api_key_env.is_some()
+            || self.api_key_id.is_some()
+            || self.oauth_connector.is_some()
+            || self.ca_file.is_some()
+            || !ToolInputLimit::NoTools.accepts(messages, &[])
+            || messages
+                .iter()
+                .any(|m| m.provider_context.is_some() || m.name.is_some())
+        {
+            return None;
+        }
+        aw_agent_core::validate_messages(messages).ok()?;
+        let contract = self.validate_generation(model, messages, &[]).ok()?;
+        // With empty Turn options, no tools and no window this is the entire POST body.
+        let body = chat::body(self, contract, messages, model, None, None).ok()?;
+        ollama_post_digest(&self.inference_endpoint(model).ok()?, body)
+    }
+
     /// Check actual model restrictions before reading a credential or refreshing OAuth.
     pub fn validate_generation(
         &self,
@@ -751,6 +784,13 @@ impl Profile {
     }
 }
 impl Provider for HttpProvider {
+    fn retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
+        if self.credential.is_some() {
+            return None;
+        }
+        self.profile.ollama_retry_projection(model, messages)
+    }
+
     fn open_compaction(
         self: std::sync::Arc<Self>,
         config: &(dyn std::any::Any + Send + Sync),
@@ -900,6 +940,10 @@ impl LazyHttpProvider {
     }
 }
 impl Provider for LazyHttpProvider {
+    fn retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
+        self.profile.ollama_retry_projection(model, messages)
+    }
+
     fn invoke_admitted<'a>(
         &'a self,
         invocation: aw_agent_core::provider::AdmittedInvocation<'a>,
@@ -1567,6 +1611,40 @@ overrides.max_tokens = []
         let body = provider.body(std::slice::from_ref(&message), "m");
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["temperature"], 0.5);
+    }
+
+    #[test]
+    fn ollama_retry_projection_matches_the_encoded_post_not_message_ids() -> Result<()> {
+        let mut profile = crate::config::Preset::named("ollama").unwrap().profile();
+        profile.max_tokens = Some(128);
+        let timeout = Duration::from_secs(1);
+        let http = HttpProvider::new(profile.clone(), timeout)?;
+        let lazy = LazyHttpProvider::new(profile.clone(), timeout)?;
+        let mut messages = [
+            Message::text(1, Role::Assistant, "earlier"),
+            Message::text(2, Role::User, "next"),
+        ];
+        let expected = ollama_post_digest(
+            &profile.inference_endpoint("m")?,
+            http.request_body(&messages, "m", &[], None, None)?,
+        )
+        .unwrap();
+        assert_eq!(http.retry_projection("m", &messages), Some(expected));
+        messages[1].id += 1024;
+        assert_eq!(lazy.retry_projection("m", &messages), Some(expected));
+        assert!(lazy.client.get().is_none());
+
+        profile.base_url = "http://127.0.0.1:11435".into();
+        let other = LazyHttpProvider::new(profile.clone(), timeout)?;
+        assert_ne!(other.retry_projection("m", &messages).unwrap(), expected);
+        messages[1].content.push('!');
+        assert_ne!(lazy.retry_projection("m", &messages).unwrap(), expected);
+        messages[0].provider_context = Some("private".into());
+        assert!(lazy.retry_projection("m", &messages).is_none());
+        profile.api_key_env = Some("AW_FIXTURE_KEY".into());
+        let keyed = LazyHttpProvider::new(profile, timeout)?;
+        assert!(keyed.retry_projection("m", &messages[1..]).is_none());
+        Ok(())
     }
 
     #[test]

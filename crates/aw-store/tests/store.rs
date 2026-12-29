@@ -11272,29 +11272,143 @@ async fn current_ceilings_block_due_claim_and_recheck_before_admission() -> Resu
 }
 
 #[cfg(unix)]
+enum Rejected {
+    BeforeDispatch,
+    Http(u16, std::time::SystemTime),
+    Cancelled,
+}
+
+#[cfg(unix)]
+impl Provider for Rejected {
+    fn retry_projection(&self, _: &str, messages: &[Message]) -> Option<[u8; 32]> {
+        let [prompt] = messages else { return None };
+        Some(Sha256::digest(prompt.content.as_bytes()).into())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a mut DeltaSink<'_>,
+    ) -> CompletionFuture<'a> {
+        Box::pin(async move {
+            Err(match *self {
+                Self::BeforeDispatch => Error::BeforeDispatch("request not sent"),
+                Self::Http(429, until) => {
+                    Error::provider_limit(aw_agent_core::error::ProviderLimit::Rate, Some(until))
+                }
+                Self::Http(status, until) => Error::http_with_retry_after(status, Some(until)),
+                Self::Cancelled => Error::Cancelled,
+            })
+        })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_claim_requires_original_consent_request_proof_and_live_ceiling() -> Result<()> {
+    use aw_agent_core::retry::Restart;
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let mut agent = Agent::builder(
+        Arc::new(Rejected::BeforeDispatch),
+        AgentOptions::new("fixture", "m"),
+    )
+    .build()?;
+    let actor = agent.actor().clone();
+    let (session, branch) = store.create(&actor, "startup", binding())?;
+    let (view, handle) = store.activate(&actor, &session.id, &branch.id)?;
+    let policy = RetryPolicy {
+        mode: RetryMode::Autonomous,
+        restart: Restart::RetryLast,
+        initial_backoff_ms: 0,
+        ..Default::default()
+    };
+    let handle = handle.with_retry_policy(policy.clone())?;
+    agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
+    let proof = agent.opening_retry_projection(&agent.default_selection()?, "continue")?;
+
+    // Same opening request, but only the last Turn has both consent and evidence.
+    handle.configure_next_retry(RetryPolicy {
+        restart: Restart::Ask,
+        ..policy.clone()
+    })?;
+    let ask = handle
+        .record_opening_retry(None, agent.prompt("continue", pending(), |_| Ok(())))
+        .await?;
+    let unrecorded = agent.prompt("continue", pending(), |_| Ok(())).await?;
+    let armed = handle
+        .record_opening_retry(None, agent.prompt("continue", pending(), |_| Ok(())))
+        .await?;
+    let waits = handle.pending_retries(3)?;
+    assert_eq!(waits.len(), 3);
+    drop(agent);
+    drop(handle);
+    drop(store);
+
+    let store = SessionStore::open(&temp.0)?;
+    let (_, source) = store.activate(&actor, &session.id, &branch.id)?;
+    let source = source.with_retry_policy(policy)?;
+    assert!(matches!(
+        source.claim_startup_retry(ask.id, proof),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        source.claim_startup_retry(unrecorded.id, proof),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        source.claim_startup_retry(armed.id, [0; 32]),
+        Err(Error::Denied(_))
+    ));
+    let limited = source.clone().with_retry_ceilings(RetryCeilings {
+        restart: Some(Restart::ResumeSafe),
+        ..Default::default()
+    })?;
+    assert!(matches!(
+        limited.claim_startup_retry(armed.id, proof),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(limited.pending_retries(3)?, waits);
+    assert_eq!(source.pending_head_retry()?.unwrap().turn, armed.id);
+    let claim = source.claim_startup_retry(armed.id, proof)?.unwrap();
+    assert_eq!(claim.startup_projection(), Some(proof));
+    let guard = source.bind_claimed_retry(&claim)?;
+    let start = || TurnStart {
+        turn_id: armed.id + 1,
+        prompt: "continue".into(),
+        identity: claim.operation().identity.clone(),
+    };
+    // Neither a competing clone nor a cleared slot can silently start a fresh Turn.
+    assert!(matches!(
+        source.clone().begin(start()).await,
+        Err(Error::Denied(_))
+    ));
+    source.clear_retry_operation()?;
+    assert!(matches!(
+        source
+            .record_opening_retry(Some(&guard), source.begin(start()))
+            .await,
+        Err(Error::Denied(_))
+    ));
+    drop(guard);
+    store.abandon_retry_claim(&actor, &claim)?;
+
+    for wait in waits {
+        let explicit = limited
+            .claim_pending_retry(wait.turn, "owner", wait.due_at)?
+            .unwrap();
+        assert_eq!(explicit.startup_projection(), None);
+        assert_eq!(explicit.operation().attempts, 1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    struct Rejected(Option<u16>, SystemTime);
-    impl Provider for Rejected {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async move {
-                Err(match self.0 {
-                    Some(429) => Error::provider_limit(
-                        aw_agent_core::error::ProviderLimit::Rate,
-                        Some(self.1),
-                    ),
-                    Some(status) => Error::http_with_retry_after(status, Some(self.1)),
-                    None => Error::Cancelled,
-                })
-            })
-        }
-    }
     let temp = Temp::new();
     let store = SessionStore::open(&temp.0)?;
     let until = SystemTime::now() + Duration::from_secs(3600);
@@ -11304,17 +11418,14 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
         .as_nanos()
         .div_ceil(1000) as i64;
     let mut scheduled = None;
-    for (status, max_elapsed_ms) in [
-        (Some(429), Some(60_000)), // Server wait exceeds the original window.
-        (Some(429), Some(7_200_000)),
-        (Some(402), None),
-        (None, None),
+    for (rejection, max_elapsed_ms) in [
+        (Rejected::Http(429, until), Some(60_000)), // Server wait exceeds the original window.
+        (Rejected::Http(429, until), Some(7_200_000)),
+        (Rejected::Http(402, until), None),
+        (Rejected::Cancelled, None),
     ] {
-        let mut a = Agent::builder(
-            Arc::new(Rejected(status, until)),
-            AgentOptions::new("fixture", "m"),
-        )
-        .build()?;
+        let mut a =
+            Agent::builder(Arc::new(rejection), AgentOptions::new("fixture", "m")).build()?;
         let (session, branch) = store.create(a.actor(), "outage", binding())?;
         let (view, handle) = store.activate(a.actor(), &session.id, &branch.id)?;
         handle.configure_next_retry(RetryPolicy {

@@ -2081,6 +2081,7 @@ mod branch_reader_tests {
         let saved = host.stored()?.clone();
         saved.handle.configure_next_retry(aw_store::RetryPolicy {
             mode: aw_store::RetryMode::Autonomous,
+            restart: Default::default(),
             max_attempts: 2,
             max_elapsed_ms: None,
             retry_unknown: true,

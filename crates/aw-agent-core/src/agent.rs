@@ -1586,6 +1586,81 @@ impl Agent {
         Message::public_digest(&self.conversation.public_messages()?)
     }
 
+    /// Compare a plain opening before a retry fork, using only already loaded
+    /// history. Failed Turns are not provider context. The host still checks
+    /// the original Input, pending context, authority and eligibility to retry.
+    pub fn opening_retry_projection(
+        &self,
+        selected: &ProviderSelection,
+        prompt: &str,
+    ) -> Result<[u8; 32]> {
+        let messages = self.conversation.projected_prompt(prompt, 0, None)?;
+        validate_messages(&messages)?;
+        self.retry_projection_for_messages(selected, &messages)
+    }
+
+    fn retry_projection_for_messages(
+        &self,
+        selected: &ProviderSelection,
+        messages: &[Message],
+    ) -> Result<[u8; 32]> {
+        // Never consult a live compaction menu, Hook or Context program here.
+        if self.needs_reconciliation()
+            || self.execution_scope.is_some()
+            || self.frozen_harness.is_some()
+            || !self.compaction.empty()
+            || !self.tools.tools.is_empty()
+            || !self.turn_hooks().is_empty()
+            || self.turn_context_program().is_some()
+            || !self.context_blocks().is_empty()
+        {
+            return Err(Error::Unavailable(
+                "retry requires a plain model-only Agent",
+            ));
+        }
+
+        // Exactly one public pair per completed Turn. No checkpoint, extra
+        // Input, Tool history or private continuation, even on restored Turns.
+        let roles = (!self.options.system_prompt.is_empty())
+            .then_some(Role::System)
+            .into_iter()
+            .chain(
+                self.turns()
+                    .iter()
+                    .filter(|turn| turn.outcome == Outcome::Completed)
+                    .flat_map(|_| [Role::User, Role::Assistant]),
+            )
+            .chain([Role::User]);
+        if !roles.eq(messages.iter().map(|m| m.role))
+            || messages.iter().any(|m| {
+                !m.tool_calls.is_empty()
+                    || m.tool_call_id.is_some()
+                    || m.name.is_some()
+                    || m.provider_context.is_some()
+            })
+        {
+            return Err(Error::Unavailable("retry requires plain text history"));
+        }
+        let identity = selected.identity();
+        if &identity.actor != self.actor() || !selected.same_selection(&self.default_selection()?) {
+            return Err(Error::Denied("retry requires the live default selection"));
+        }
+        let request = selected
+            .provider()
+            .retry_projection(&identity.model, messages)
+            .ok_or(Error::Unavailable("provider cannot project this retry"))?;
+        selected.revalidate()?;
+
+        // Bind the full identity (including credential version and grant
+        // revision), not the local Turn/message IDs that change across forks.
+        let mut digest = Sha256::new();
+        digest.update(b"aw-opening-retry-projection-v1\0");
+        digest.update(request);
+        serde_json::to_writer(&mut digest, identity)
+            .map_err(|_| Error::Protocol("cannot encode retry identity"))?;
+        Ok(digest.finalize().into())
+    }
+
     pub fn history_state(&self) -> HistoryState {
         self.conversation.history_state(self.needs_reconciliation())
     }
@@ -2418,7 +2493,20 @@ impl Agent {
             held.push(event.clone());
             Ok(())
         };
-        let source = if let Some(journal) = &self.journal {
+        let (source, project_retry) = if let Some(journal) = &self.journal {
+            // An empty pending set can still have an admission capture.
+            let project_retry = journal.wants_retry_projection()
+                && options.is_empty()
+                && specs.is_empty()
+                && !guarded
+                && initial_context.is_empty()
+                && context_projection.is_none();
+            let retry_projection = if project_retry {
+                self.retry_projection_for_messages(&active_selection, &messages)
+                    .ok()
+            } else {
+                None
+            };
             let start = TurnStart {
                 turn_id: id,
                 prompt: prompt.clone(),
@@ -2430,16 +2518,17 @@ impl Agent {
                 context_capture,
                 context_projection,
                 source,
+                retry_projection,
             );
             match admission.await {
-                Ok(admitted) => admitted.0,
+                Ok(admitted) => (admitted.0, project_retry),
                 Err(e) => {
                     self.persistence_fault = matches!(e, Error::Storage(_));
                     return Err(e);
                 }
             }
         } else {
-            source
+            (source, false)
         };
         let mut turn = Turn {
             id,
@@ -2670,13 +2759,22 @@ impl Agent {
                             )
                             .await?;
                         }
-                        j.append(
+                        // Recompute after the checkpoint and for every pre-dispatch
+                        // attempt. Never carry an opening proof across a steer.
+                        let projection = if project_retry && turn.context_messages.len() == 1 {
+                            self.retry_projection_for_messages(&active_selection, &messages)
+                                .ok()
+                        } else {
+                            None
+                        };
+                        j.append_invocation_start(
                             id,
                             JournalEntry::InvocationStarted {
                                 ordinal: invocation_context.ordinal,
                                 identity: identity.clone(),
                                 tool_declarations: Some(tool_declarations),
                             },
+                            projection,
                         )
                         .await?;
                     }

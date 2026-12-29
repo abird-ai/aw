@@ -1404,23 +1404,28 @@ class NativeTerminal(unittest.TestCase):
         command(b"StartHere", b"OfflineAnswer")
         return command, queue, reopen
 
+    def start_refused_opening(self, url, *args, retry_last=False):
+        # Bound, not listening: an actual refusal at the same destination.
+        self.launch(*args, unconfigured=True, config=(
+            'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+            f'base_url="{url.decode()}"\nmodel="fixture"\n'
+            '[model_policy.organization.scheduled_retry]\nautonomous=true\n'
+            'initial_ms=1\nmax_attempts=2\nmax_elapsed_ms=60000\n'
+            + ('restart="retry-last"\n' if retry_last else '')
+        ))
+        prompt = "› ".encode()
+        self.expect(prompt)
+        self.expect(prompt, b"RetryMe\r")
+        self.expect(prompt, b"/pending\r")
+        self.assertIn(b"attempt 2 scheduled", self.output)
+
     def test_retry_refused_opening_after_restart_keeps_the_original_queue(self):
         requests = []
         args = ("--tui-mode", "compat", "--tools-mode", "off")
         prompt = "› ".encode()
 
         def refused(url):
-            # Bound, not listening: an actual refusal at the same destination.
-            self.launch(*args, unconfigured=True, config=(
-                'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
-                f'base_url="{url.decode()}"\nmodel="fixture"\n'
-                '[model_policy.organization.scheduled_retry]\nautonomous=true\n'
-                'initial_ms=1\nmax_attempts=2\nmax_elapsed_ms=60000\n'
-            ))
-            self.expect(prompt)
-            self.expect(prompt, b"RetryMe\r")
-            self.expect(prompt, b"/pending\r")
-            self.assertIn(b"attempt 2 scheduled", self.output)
+            self.start_refused_opening(url, *args)
             self.expect(prompt, b"/queue later OnlyAfterReview\r")
             self.assertIn(b"/pending run later ", self.output)
             os.write(self.master, b"/quit\r")
@@ -1441,6 +1446,65 @@ class NativeTerminal(unittest.TestCase):
         os.write(self.master, b"/quit\r")
         self.finished(0)
         self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
+
+    def test_cold_startup_recovers_due_opening_only_when_armed(self):
+        requests = []
+        args = ("--tui-mode", "compat", "--tools-mode", "off")
+        prompt = "› ".encode()
+
+        def refused(url):
+            self.start_refused_opening(url, *args, retry_last=True)
+            self.expect(prompt, b"/status\r")
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+
+        self.serve_ollama(requests, before_listen=refused)
+        home = self.home.resolve()
+        reference, = re.findall(rb"Agent (/d:\S+)", self.output)
+
+        def reopen(*extra):
+            self.launch(*args, "--agent-ref", reference.decode(), *extra, unconfigured=True,
+                        cwd=home, env={"HOME": str(home)})
+
+        # Refusing a changed destination must leave the only retry available.
+        elsewhere = []
+        saved_config = self.config
+        original = saved_config.read_text()
+        other_url = self.serve_ollama(elsewhere).decode()
+        saved_config.write_text(re.sub(r'base_url="[^"]+"', f'base_url="{other_url}"', original))
+        reopen("--agent-recover-due")
+        self.finished(2)
+        saved_config.write_text(original)
+        self.assertIn(b"destination/auth binding changed", self.output)
+        self.assertEqual(elsewhere, [])
+
+        # Same endpoint and account, different provider-visible request.
+        saved_config.write_text(original.replace('model="fixture"', 'model="fixture"\nmax_tokens=83'))
+        reopen("--agent-recover-due")
+        self.finished(2)
+        self.assertIn(b"original provider request and authority", self.output)
+        saved_config.write_text(original)
+        self.assertEqual(requests, [])
+
+        reopen()
+        self.expect(prompt)
+        self.expect(prompt, b"/pending\r")
+        self.assertIn(b"attempt 2 scheduled", self.output)
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual(requests, [])
+
+        reopen("--agent-recover-due")
+        self.expect(prompt)
+        self.assertIn(b"OfflineAnswer", self.output)
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
+        database = home / ".local/state/abird/aw/sessions.sqlite3"
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute(
+                "SELECT count(DISTINCT operation_id),count(*),max(attempt_no),sum(startup_retry) FROM runs"
+            ).fetchone(), (1, 2, 2, 1))
 
     def test_queue_uses_exact_original_input_across_reopen(self):
         requests = []

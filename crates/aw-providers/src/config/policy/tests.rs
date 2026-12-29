@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::{ModelInfo, ModelOrigin, ModelView};
 use crate::config::{parse, CompactMethod, ProviderKind, RouterReasoning};
+use aw_agent_core::retry::Restart;
 
 #[test]
 fn scoped_retry_preferences_respect_zero_and_intersect_shared_ceilings() -> Result<()> {
@@ -48,6 +49,7 @@ fn scheduled_retry_requires_opt_in_and_intersects_each_scoped_limit() -> Result<
     let defaults = FileConfig::default().scheduled_retry_settings()?;
     assert_eq!(defaults.limits, ScheduledRetry::default());
     assert!(!defaults.autonomous);
+    assert_eq!(defaults.restart, Restart::Ask);
     assert_eq!(defaults.max_attempts, 16);
     assert_eq!(defaults.max_elapsed_ms, None);
     assert_eq!(defaults.elapsed_source, ScheduledRetrySource::default());
@@ -64,6 +66,7 @@ fn scheduled_retry_requires_opt_in_and_intersects_each_scoped_limit() -> Result<
     let mut file = parse(
         r#"
 [model_policy.organization.scheduled_retry]
+restart = "retry-last"
 initial_ms = 2000
 maximum_ms = 8000
 periodic_ms = 3600000
@@ -73,11 +76,13 @@ max_elapsed_ms = 9_223_372_036_854_775
 maximum_ms = 4000
 [model_policy.workspaces.lab.scheduled_retry_limits]
 autonomous = true
+restart = "resume-safe"
 max_elapsed_ms = 120000
 initial_ms = 500
 periodic_ms = 1800000
 [model_policy.projects."/repo".scheduled_retry_limits]
 autonomous = false
+restart = "off"
 max_attempts = 1
 [model_policy.user.scheduled_retry]
 max_attempts = 12
@@ -87,20 +92,23 @@ max_elapsed_ms = 180000
 initial_ms = 1000
 [model_policy.users.alice.workspaces.lab.scheduled_retry_limits]
 autonomous = true
+restart = "retry-last"
 max_attempts = 16
 max_elapsed_ms = 120000
 maximum_ms = 10000
 [model_policy.users.alice.projects."/repo".scheduled_retry]
+restart = "ask"
 max_elapsed_ms = 1
 periodic_ms = 0
 "#,
         None,
     )?;
     file.model_scope.organization = Some("team".into());
-    assert_eq!(
-        file.scheduled_retry_settings()?.max_elapsed_ms,
-        Some(i64::MAX as u64 / 1_000)
-    );
+    let team = file.scheduled_retry_settings()?;
+    assert_eq!(team.max_elapsed_ms, Some(i64::MAX as u64 / 1_000));
+    assert_eq!(team.restart, Restart::RetryLast);
+    assert_eq!(team.limits.restart, None);
+    assert!(!team.autonomous);
     file.model_scope.workspace = Some("lab".into());
     let capped = file.scheduled_retry_settings()?;
     assert!(!capped.autonomous);
@@ -109,6 +117,7 @@ periodic_ms = 0
         capped.limits,
         ScheduledRetry {
             autonomous: Some(true),
+            restart: Some(Restart::ResumeSafe),
             max_attempts: Some(8),
             max_elapsed_ms: Some(120_000),
             initial_ms: Some(500),
@@ -126,6 +135,14 @@ periodic_ms = 0
     let settings = file.scheduled_retry_settings()?;
     assert!(settings.autonomous);
     assert_eq!(settings.limits, capped.limits);
+    assert_eq!(settings.restart, Restart::ResumeSafe);
+    assert_eq!(
+        settings.restart_source,
+        ScheduledRetrySource {
+            preference: Some(PolicySource::Organization),
+            limited_by: Some(PolicySource::Workspace),
+        }
+    );
     assert_eq!(settings.max_attempts, 8);
     assert_eq!(settings.max_elapsed_ms, Some(120_000));
     assert_eq!(
@@ -151,10 +168,16 @@ periodic_ms = 0
     file.model_scope.project = Some("/repo".into());
     let restricted = file.scheduled_retry_settings()?;
     assert!(!restricted.autonomous);
+    assert_eq!(restricted.restart, Restart::Off);
+    assert_eq!(
+        restricted.restart_source.preference,
+        Some(PolicySource::UserProject)
+    );
     assert_eq!(
         restricted.limits,
         ScheduledRetry {
             autonomous: Some(false),
+            restart: Some(Restart::Off),
             max_attempts: Some(1),
             ..settings.limits
         }

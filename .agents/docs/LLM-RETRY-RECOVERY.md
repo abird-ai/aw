@@ -1,17 +1,55 @@
 # Durable LLM call recovery and retry — design amendment
 
-**Status:** adopted design amendment on top of Phase 11 / source 0.12.0 and the database-storage v2.1 architecture. This document defines recovery semantics; it does not claim the retry scheduler or schema changes are implemented in the current Rust source.
+**Status:** adopted design amendment on top of Phase 11 / source 0.12.0 and the database-storage v2.1 architecture. The native path below is narrower than the general recovery design in the numbered sections.
 
-**Current boundary:** [SQLite operations and claims](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
-retain attempt history, due times and Stop. The [Agent terminal](CLI.md#inspect-and-queue-work-on-the-current-agent)
-can run one due opening-step retry explicitly. [Scheduled retries](CLI.md#scheduled-opening-step-retries)
-can persist a periodic wait after the exponential phase. An optional
-elapsed limit includes time offline, measured from original admission.
-The native policy requires positive non-dispatch evidence; a lost response
-isn't enough.
-[Bounded chat spend](SDK.md#bound-chat-spend-in-sqlite) requires a trusted
-executor maximum. A timer or renewed allowance isn't a resident scheduler. No general unattended startup driver or
-automatic continuation after Tools is implied by this design.
+## Native startup recovery
+
+[SQLite operations and claims](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
+retain attempts, due times and Stop. Opening the Store can reconcile a
+saved result, but never claims a retry or calls a provider. Only an
+[explicitly armed Agent terminal](CLI.md#try-one-due-retry-at-startup)
+checks for startup dispatch. It looks only for the selected actor's wait
+at the current Agent head, not the oldest due operation. No polling,
+Queue drain, continuation after Tools or fallback to a fresh prompt.
+
+- **Consent.** At original admission the effective [scoped policy](CLI.md#scheduled-opening-step-retries)
+  must freeze `autonomous = true` and `restart = "retry-last"`. The native
+  host sets `retry_unknown = false`. Each launch also needs `--agent-recover-due`.
+  New preferences don't rewrite consent or backoff. Current attempt,
+  elapsed and autonomy ceilings still bind; a restart ceiling of `off`,
+  `ask` or `resume-safe` vetoes startup, not explicit `/pending retry TURN`.
+  The elapsed window starts at original admission and includes time offline.
+- **Evidence.** The latest Turn must have failed at the opening text step.
+  Each prior Run must be attached and failed with no possible effect.
+  Every invocation needs a settled `not_dispatched` receipt without provider
+  metadata, including any in-Turn retries. Unknown usage, an interrupted
+  intent, HTTP response, partial output, incorporated control, Tool step,
+  inherited prefix or one-prompt context cannot qualify. A durable result
+  or attachment conflict is never a reason to regenerate.
+- **Request.** The native terminal requests evidence for ordinary interactive
+  prompts under that policy and for due retries of those operations. The
+  Agent needs its live default selection, optional system text, one public
+  user/assistant pair per completed Turn and the original prompt. No Tools,
+  Hooks, harness, compaction, Context blocks or program, private continuation,
+  output gate or Turn options. The stock credential-free native Ollama adapter
+  projects the POST endpoint and canonical JSON body without I/O. The Agent
+  binds the full invocation identity, including grant revision and credential
+  version. Local message IDs can change on a fork; the digest cannot.
+- **Authority.** Startup requires the exclusive owner, restore generation 1,
+  owner-only Session and Agent audiences, original writer epoch and no route.
+  At claim and Run admission the latest attempt must still be the idle
+  branch head. Every Run must start from the original head and match the
+  original identity, writer epoch and request digest down to each invocation.
+  The host checks the digest again on the fork; the journal requires it at
+  admission and before each provider intent. Missing evidence is a refusal,
+  not permission to select another account, payer, executor, model or provider.
+
+`/pending retry TURN` explicitly claims a due autonomous wait. It doesn't
+require restart consent or a matching request digest. Evidence from that
+attempt cannot replace missing or different evidence from prior attempts.
+Both paths make a **new, separately accounted attempt** on a fork, subject
+to current grants, holds, effect inspection and budget. [Bounded chat spend](SDK.md#bound-chat-spend-in-sqlite)
+requires a trusted executor maximum.
 
 ## 1. Requirement
 
@@ -391,9 +429,20 @@ starting head and revision. Older databases are refused, not upgraded.
 Never infer a retry chain from historical receipts or enable dispatch
 by opening, restoring or inspecting State.
 
+A due claim is bound to the open Store, client, generation and next attempt.
+Run admission consumes it atomically. Stop invalidates an unused claim;
+it cannot cancel an admitted Run. Only an exclusive owner on the original
+Store can replace a prior unused claim with matching pre-acquisition commit
+evidence. Neither elapsed time nor a client name proves abandonment.
+Direct and in-memory Stores cannot claim startup retries. Startup Run
+admission requires the journal's own actor and exact [scoped claim binding](SDK.md#bind-a-startup-retry).
+It excludes Queue execution, web receipts, Event Inputs, pipeline or route
+bindings, source execution and sponsorship. General Store claims don't
+enforce the terminal's selection or startup checks.
+
 ## 16. Recovery algorithm
 
-On owner/scheduler startup:
+General scheduler design, not a Store-open callback or the [native startup check](#native-startup-recovery):
 
 ```text
 for each unfinished logical operation:

@@ -78,6 +78,14 @@ pub(super) async fn drive_bound(
     })
 }
 
+fn retry_clock() -> Result<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_micros()).ok())
+        .ok_or(Error::Storage("invalid retry clock"))
+}
+
 fn keys(action: &str, key: &str) -> Result<(String, String)> {
     if key.is_empty()
         || key.len() > 48
@@ -353,7 +361,30 @@ impl Host {
         }))
     }
 
-    fn prepare_due_retry(&mut self, turn: u64) -> Result<(String, PromptSource)> {
+    /// Called only by the explicitly armed, exact standalone owner. An
+    /// ordinary open does not even inspect a prompt for automatic execution.
+    pub(super) fn prepare_startup_retry(&mut self) -> Result<Option<(String, PromptSource)>> {
+        let saved = self.stored()?;
+        let Some(wait) = saved
+            .retry_handle(&self.file_config)?
+            .pending_head_retry()?
+        else {
+            return Ok(None);
+        };
+        if wait.policy_blocked || wait.is_expired() || wait.unknown_attempts != 0 {
+            return Err(Error::Denied("startup retry is held; inspect /pending"));
+        }
+        if wait.due_at > retry_clock()? {
+            return Ok(None);
+        }
+        self.prepare_opening_retry(wait.turn, true).map(Some)
+    }
+
+    fn prepare_opening_retry(
+        &mut self,
+        turn: u64,
+        startup: bool,
+    ) -> Result<(String, PromptSource)> {
         // A resumed terminal may have only a saved handle. Never create a
         // Session here or require a separate /history to load the original.
         self.stored()?;
@@ -383,15 +414,36 @@ impl Host {
                 "retry requires an inspected, failed opening model step",
             ));
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_micros()).ok())
-            .ok_or(Error::Storage("invalid retry clock"))?;
-        let claim = saved
-            .retry_handle(&self.file_config)?
-            .claim_pending_retry(turn, "native-foreground", now)?
-            .ok_or(Error::Conflict("no available due retry for this Turn"))?;
+        let handle = saved.retry_handle(&self.file_config)?;
+        let claim = if startup {
+            self.verify_project()?;
+            self.agent_jobs_owner
+                .as_ref()
+                .ok_or(Error::Denied(
+                    "startup retry requires the original local Actor",
+                ))?
+                .preflight_bound_input(agent)?;
+            if self.tools.mode != aw::ToolMode::Off
+                || !self.next_turn_options.is_empty()
+                || super::compaction_cli::Command::Ensure
+                    .requested(&self.initial_compaction, &self.settings.profile)
+                || self.account_selector.is_some()
+            {
+                return Err(Error::Denied(
+                    "startup retry requires a direct model-only Agent",
+                ));
+            }
+            #[cfg(feature = "routing")]
+            if self.uses_routed_prompt()? {
+                return Err(Error::Denied("startup retry cannot select a route"));
+            }
+            let selected = agent.default_selection()?;
+            let projection = agent.opening_retry_projection(&selected, &last.prompt)?;
+            handle.claim_startup_retry(turn, projection)?
+        } else {
+            handle.claim_pending_retry(turn, "native-foreground", retry_clock()?)?
+        }
+        .ok_or(Error::Conflict("no available due retry for this Turn"))?;
         let due = Box::new(DueRetry {
             store: saved.store.clone(),
             claim,
@@ -501,7 +553,7 @@ impl Host {
         let mut parts = args.split_whitespace();
         let (label, sent) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some("retry"), Some(turn), None, None) => {
-                return self.prepare_due_retry(number(turn)?)
+                return self.prepare_opening_retry(number(turn)?, false)
             }
             (Some("run"), Some(key), Some(id), None) => {
                 let sent = queued_prompt(self.stored()?, key)?;

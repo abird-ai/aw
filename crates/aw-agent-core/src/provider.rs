@@ -240,6 +240,16 @@ pub fn missing_tool_continuation(messages: &[Message], tools: &[ToolSpec]) -> bo
 /// and be cancellation-safe when their future is dropped. Dropping does not
 /// guarantee that a remote vendor stops computing or billing.
 pub trait Provider: Send + Sync {
+    /// Effect-free commitment to the exact credential-free stock request for
+    /// `model` and `messages`: no tools, private window or Turn options
+    /// ([`TurnOptions::is_empty`]). Bind the destination and effective request
+    /// settings, not local message IDs. Never resolve credentials, perform I/O,
+    /// invoke inference or retain request bodies. Return `None` unless the
+    /// adapter can reproduce that exact projection without effects.
+    fn retry_projection(&self, _model: &str, _messages: &[crate::Message]) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Prepare a private, Session-owned window offline, never an effect.
     fn open_compaction(
         self: std::sync::Arc<Self>,

@@ -947,6 +947,15 @@ pub(crate) fn retry_constraint_in(
         |row| row.get(0),
     ))?;
     policy.require_retry_in(connection, operation, attempts, ceilings, crate::now())?;
+    if let Some(projection) = claim.and_then(|f| f.startup) {
+        crate::durability::require_startup_in(
+            connection,
+            operation,
+            &policy,
+            ceilings,
+            &projection,
+        )?;
+    }
     let authorized: bool = match (&policy.mode, claim) {
         // Recovery can offer an interactive retry. Only authorize_retry
         // records the original actor's confirmation for this exact attempt.

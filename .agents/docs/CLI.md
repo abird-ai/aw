@@ -793,16 +793,24 @@ Set [scoped preferences](../../crates/aw-providers/README.md#scheduled-opening-s
 in trusted host configuration for new native SQLite operations.
 `[model_policy.organization.scheduled_retry]` is the shared baseline;
 use `[model_policy.organizations."<DOMAIN_ID>".scheduled_retry]` for one
-Domain. Resolve against the selected actor, Workspace and project. The
-last matching preference wins per field, subject to every matching
+Domain. Then apply Workspace, project (saved working directory), user,
+user-Workspace and user-project settings for the selected actor. The last
+matching preference wins per field, subject to every matching
 `scheduled_retry_limits` ceiling. Limits and delays alone never opt in.
-Existing operations keep the original preferences and due time. Tighter
-`max_attempts` and `max_elapsed_ms` limits also apply to pending work.
-To block an existing autonomous retry, set `autonomous = false` under
-`scheduled_retry_limits`, not just under `scheduled_retry`. Removing a
-limit cannot grant a retry the original policy disallowed.
 
-- Default: ask (`autonomous = false`), `max_attempts = 16` (**1–16 total**,
+`restart` is independent of `autonomous`. From strictest to loosest:
+`off` < `ask` (default) < `resume-safe` < `retry-last`. Only `retry-last`
+can permit a [startup attempt](#try-one-due-retry-at-startup). None of
+these settings starts a model, resumes a Turn or changes a due time.
+
+Existing operations keep their original effective policy and due time.
+To restrict pending work, use **`scheduled_retry_limits`**, not a new
+preference. A `restart` ceiling below `retry-last` blocks startup only.
+An `autonomous = false` ceiling blocks both startup and `/pending retry`;
+tighter `max_attempts` and `max_elapsed_ms` also apply to both. Removing a limit
+cannot grant a retry the original policy disallowed.
+
+- Default: interactive (`autonomous = false`), `max_attempts = 16` (**1–16 total**,
   including the original). These are operation attempts, not individual
   provider calls. One attempt can start several billable requests.
   With `autonomous = true`, waits double from
@@ -813,22 +821,74 @@ limit cannot grant a retry the original policy disallowed.
   work or moves a server deadline earlier. Standalone `/status` shows the
   current settings and their sources and ceilings, not a saved operation's
   frozen policy. Enabled scheduling also shows the delays.
-- **Scheduling is not execution.** The native policy can schedule a failed
-  opening text step only with proof of non-dispatch throughout. A timeout,
-  HTTP response, partial answer, Tool step or incorporated update doesn't
-  qualify. Neither reopening, reaching the deadline nor viewing `/pending`
-  starts a retry or drains the Queue.
+- **Scheduling is not execution.** Native scheduling requires a failed
+  opening text step with positive proof of non-dispatch throughout, e.g.
+  a refused connection. No timeout, HTTP response (even 429), lost or
+  partial answer, Tool step, incorporated update, one-prompt attachment
+  or inherited history. Ordinary reopen, a due time and `/pending` never
+  start a retry or drain the Queue.
 - `/pending` shows up to 32 scheduled or claimed waits for this actor and
   branch, with due time, expiry if set, next attempt and unknown usage
   count. A claim isn't a Run. Blocked and expired waits are listed last
   and cannot run. `/pending stop TURN` disarms either kind of wait;
   it doesn't cancel a running Turn, erase usage or remove queued work.
-- In the **standalone Agent terminal**, `/pending retry TURN` requests one
-  already authorized, due attempt. The Turn must be the latest on this Agent
-  and have failed at its opening step. AW rechecks the original destination,
-  grants, holds and budget. The retry can incur a charge and forks at the
-  pinned original head; the Queue stays on the old Agent. This is separate
-  from interactive `/retry`.
+- In the **standalone Agent terminal**, `/pending retry TURN` selects one
+  due autonomous wait by Turn, not an interactive `/retry` offer. It needs
+  neither `retry-last` nor startup request evidence. The original provider
+  needn't be Ollama. A routed retry must reuse the original decision.
+  Under `retry-last` it can record evidence for its own attempt, never
+  supply missing evidence for an earlier one.
+
+### Try one due retry at startup
+
+Before the original prompt, opt in for the intended scope. For example:
+
+```toml
+[model_policy.workspaces."WORKSPACE_ID".scheduled_retry]
+autonomous = true
+restart = "retry-last"
+max_attempts = 3
+```
+
+Enter ordinary text in the standalone Agent composer with Tools off. If
+it fails at the opening step, check `/pending` and save the canonical Agent
+ref from `/status`. To permit **one potentially billable attempt** on a
+later launch:
+
+```sh
+aw --state-dir STATE --agent-ref AGENT_REF --tools-mode off --agent-recover-due
+```
+
+Use the full binary's root command, with terminals on stdin and stdout.
+Both the [exact local Agent](#start-a-local-agent-by-ref) and **explicit**
+`--tools-mode off` are required. The only other options allowed are
+`--state-dir`, `--config-file`, `--state-backend sqlite`, `--ui-mode agent`
+and `--tui-mode`. No prompt, provider override, other action or grant.
+
+- AW checks only this actor's wait at the selected Agent's **current head**,
+  not the earliest due wait in `/pending`. A blocked, expired or unknown-usage
+  wait is refused. If the wait is absent or otherwise valid but not yet
+  due, the composer opens without a timer. AW never tries another wait,
+  falls back to `/pending retry` or treats saved text as a command or draft.
+- **Both retry paths** require the latest Turn on the selected Agent to
+  belong to this actor and have failed at the opening step. AW rechecks
+  the original prompt and destination, Submit and holds on the original
+  and latest Agents, writer, settled Actor Inputs, effects and budget.
+  Either can incur a charge. The terminal switches to a fork at the
+  original head. The Queue stays behind. If another wait is scheduled,
+  use the fork's ref and Turn.
+- **Startup only:** use the exclusive owner of the original, unrestored
+  SQLite Store, the original writer epoch and an owner-private Session
+  including all its Agents. Only the direct, credential-free native Ollama
+  adapter supports this in the stock CLI (standard headers, no API key,
+  OAuth, custom CA or Cloud preset). Use the live default selection and
+  plain text history. No routing, Tools, Hooks, harness, extra context or
+  configured compaction, even a configured `off` method.
+- A wait alone doesn't prove [startup eligibility](LLM-RETRY-RECOVERY.md#native-startup-recovery).
+  The exact request and full identity must match evidence from **every**
+  attempt. Positional prompts, named commands, queued Inputs, Workspace,
+  RPC and `/retry` don't supply it. On refusal, inspect the original Agent
+  without the flag. No fresh submission, account, model or provider fallback.
 
 ## Limit chat starts in a saved Session
 
@@ -1499,6 +1559,7 @@ The canonical run flags are:
 | `--subagent-route-revision REV` | Optional exact immutable child-route revision; requires `--subagent-route`. |
 | `--subagent-deadline-secs N` | Root delegation deadline from first child allocation; default 3600, hard max 86400. |
 | `--agent-ref AGENT_REF` | [Start one existing local SQLite Agent](#start-a-local-agent-by-ref) in the full binary. |
+| `--agent-recover-due` | [Try one due retry at startup](#try-one-due-retry-at-startup) with `--agent-ref` and explicit `--tools-mode off`. May incur a charge. |
 | `--session-id ID` | Select saved history by ID for JSONL or private recovery. |
 | `--session-branch ID_OR_NAME` | Select a branch within an existing Session. |
 | `--output-print` | Run non-interactively and print the result. |
@@ -1602,7 +1663,8 @@ Reconcile any uncertain effects before retrying. An admitted retry
 creates a **new attempt** from the original head and may incur another
 charge. Earlier unknown usage stays unknown. The bound Actor, account
 and its owner, payer, credential custody, executor and model must
-still match. A fresh grant or credential version is allowed.
+still match. Explicit retries allow a fresh grant or credential version;
+[automatic startup](#try-one-due-retry-at-startup) requires an exact match.
 
 A routed retry also requires the original destination. It uses the
 consumed decision and current Session settings, not a new classification.

@@ -991,6 +991,12 @@ pub trait TurnJournal: Send + Sync {
         })
     }
 
+    /// Opt in once per Turn to opening and per-attempt request commitments.
+    /// `None` at either boundary means no proof of the same request.
+    fn wants_retry_projection(&self) -> bool {
+        false
+    }
+
     /// Return the committed opening source, including Unknown when a retry
     /// lacks original evidence. Non-attributing journals pass the host source through.
     #[doc(hidden)]
@@ -1001,6 +1007,7 @@ pub trait TurnJournal: Send + Sync {
         capture: Option<crate::PendingContextCapture>,
         projection: Option<crate::ContextProjection>,
         source: crate::input_history::Source,
+        _retry_projection: Option<[u8; 32]>,
     ) -> JournalFuture<'a, AdmittedInputSource> {
         let admission = self.begin_with_context_projection(start, harness, capture, projection);
         Box::pin(async move {
@@ -1102,6 +1109,17 @@ pub trait TurnJournal: Send + Sync {
 
     fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()>;
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()>;
+
+    /// Record `InvocationStarted` with optional comparison evidence for this
+    /// exact attempt. The commitment is not authority to retry or dispatch.
+    fn append_invocation_start<'a>(
+        &'a self,
+        turn_id: u64,
+        entry: JournalEntry,
+        _retry_projection: Option<[u8; 32]>,
+    ) -> JournalFuture<'a, ()> {
+        self.append(turn_id, entry)
+    }
 
     /// Return the exact durably acknowledged authored intent record.
     /// Legacy journals cannot encode this evidence: never synthesize an Assistant.

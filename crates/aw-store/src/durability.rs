@@ -1,6 +1,6 @@
 use super::*;
 use crate::store_scope::{StoreId, StorePos};
-use aw_agent_core::retry::Backoff;
+use aw_agent_core::retry::{Backoff, Restart};
 use serde::{Deserialize, Serialize};
 
 // Semantic commit-log envelope version. This is intentionally independent of
@@ -30,6 +30,7 @@ pub struct RetryCeilings {
     pub max_elapsed_ms: Option<u64>,
     /// Only `Some(false)` restricts admission. It does not offer an interactive retry.
     pub autonomous: Option<bool>,
+    pub restart: Option<Restart>,
 }
 
 impl RetryCeilings {
@@ -54,6 +55,7 @@ impl RetryCeilings {
             max_attempts: tighter(self.max_attempts, other.max_attempts),
             max_elapsed_ms: tighter(self.max_elapsed_ms, other.max_elapsed_ms),
             autonomous: tighter(self.autonomous, other.autonomous),
+            restart: tighter(self.restart, other.restart),
         }
     }
 
@@ -95,6 +97,8 @@ impl RetryCeilings {
 pub struct RetryPolicy {
     #[serde(default)]
     pub mode: RetryMode,
+    /// Frozen restart preference; never sufficient for dispatch.
+    pub restart: Restart,
     pub max_attempts: u32,
     /// Retry admission window from original operation creation, not a Run timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +115,7 @@ impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             mode: RetryMode::Interactive,
+            restart: Restart::Ask,
             max_attempts: 16,
             max_elapsed_ms: None,
             retry_unknown: false,
@@ -142,6 +147,7 @@ impl RetryPolicy {
             max_attempts: Some(self.max_attempts),
             max_elapsed_ms: self.max_elapsed_ms,
             autonomous: None,
+            restart: None,
         }
     }
 
@@ -258,6 +264,15 @@ impl SessionHandle {
     /// Earliest outstanding autonomous retries for this actor and branch, blocked last.
     /// Never acquire a claim or read private prompt text to display status.
     pub fn pending_retries(&self, limit: usize) -> Result<Vec<PendingRetry>> {
+        self.read_pending_retries(limit, false)
+    }
+
+    /// Only an attached opening at this Agent's current head may restart.
+    pub fn pending_head_retry(&self) -> Result<Option<PendingRetry>> {
+        Ok(self.read_pending_retries(1, true)?.pop())
+    }
+
+    fn read_pending_retries(&self, limit: usize, head_only: bool) -> Result<Vec<PendingRetry>> {
         if !(1..=128).contains(&limit) {
             return Err(Error::Limit("expected 1..128 pending retries"));
         }
@@ -277,11 +292,13 @@ impl SessionHandle {
                  JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
                  WHERE r.session_id=?1 AND r.branch_id=?2 AND o.session_id=?1 AND o.actor=?3
                    AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')
+                   AND (NOT ?9 OR (r.attach_status='attached' AND r.final_node=
+                       (SELECT head FROM branches WHERE id=r.branch_id AND session_id=r.session_id)))
                  ORDER BY restricted OR coalesce(deadline_at<=max(?5,s.due_at),0),
                           s.due_at,s.operation_id LIMIT ?4",
             )))?;
             let rows = db(q.query_map(params![key.session, key.branch, self.actor().as_str(), limit,
-                now(), limits.max_elapsed_ms, limits.autonomous == Some(false), limits.max_attempts.unwrap_or(16)], |r| {
+                now(), limits.max_elapsed_ms, limits.autonomous == Some(false), limits.max_attempts.unwrap_or(16),head_only], |r| {
                 let due_at = r.get(3)?;
                 let deadline_at: Option<i64> = r.get(5)?;
                 Ok(PendingRetry { turn:r.get(0)?, next_attempt:r.get(1)?, claimed:r.get(2)?,
@@ -327,6 +344,26 @@ impl SessionHandle {
         client_id: &str,
         at: i64,
     ) -> Result<Option<RetryClaim>> {
+        self.claim_opening(turn, client_id, at, None)
+    }
+
+    /// One explicit owner startup check, not a timer or a Store-open callback.
+    /// `projection` must come from the selected, tool-free Agent and adapter.
+    pub fn claim_startup_retry(
+        &self,
+        turn: u64,
+        projection: [u8; 32],
+    ) -> Result<Option<RetryClaim>> {
+        self.claim_opening(turn, "native-startup", now(), Some(projection))
+    }
+
+    fn claim_opening(
+        &self,
+        turn: u64,
+        client_id: &str,
+        at: i64,
+        startup: Option<[u8; 32]>,
+    ) -> Result<Option<RetryClaim>> {
         let branch = self.branch()?;
         self.store().claim_retry(
             self.actor(),
@@ -337,6 +374,7 @@ impl SessionHandle {
                 turn,
             )),
             self.retry_ceilings(),
+            startup,
         )
     }
 
@@ -364,9 +402,58 @@ pub(crate) struct RetryFence {
     pub generation: i64,
     pub next: u32,
     pub ceilings: RetryCeilings,
+    pub startup: Option<[u8; 32]>,
+}
+
+// permits_claim_in separately proves positive non-dispatch for every attempt.
+// A later explicit retry may change the projection; it cannot replace attempt one.
+pub(crate) fn require_startup_in(
+    c: &Connection,
+    operation: &str,
+    policy: &RetryPolicy,
+    limits: RetryCeilings,
+    projection: &[u8; 32],
+) -> Result<()> {
+    if policy.mode != RetryMode::Autonomous
+        || policy.retry_unknown
+        || policy.restart != Restart::RetryLast
+        || limits.restart.is_some_and(|r| r < Restart::RetryLast)
+    {
+        return Err(Error::Denied("operation has no automatic restart consent"));
+    }
+    let (session, epoch, exact):(String,u64,bool)=db(c.query_row(
+        "SELECT o.session_id,o.origin_writer_epoch,
+                o.routing_operation_id IS NULL AND (SELECT value FROM store_meta WHERE key='restore_generation')='1'
+                AND (SELECT latest.final_node=b.head AND b.active_run IS NULL
+                       FROM runs latest JOIN branches b ON b.session_id=latest.session_id AND b.id=latest.branch_id
+                      WHERE latest.operation_id=o.id ORDER BY latest.attempt_no DESC LIMIT 1)
+                AND count(i.ordinal)>0 AND min(r.attempt_no)=1
+                AND count(*)=count(CASE WHEN r.attach_status='attached' AND r.identity_json=o.identity_json
+                    AND i.identity_json=o.identity_json AND r.produced_from_writer_epoch=o.origin_writer_epoch
+                    AND r.produced_from_head=o.origin_head AND r.opening_retry_projection=?2
+                    AND i.retry_projection=?2 THEN 1 END)
+         FROM llm_operations o JOIN runs r ON r.operation_id=o.id
+         LEFT JOIN invocation_receipts i ON i.run_id=r.id WHERE o.id=?1 GROUP BY o.id",
+        params![operation,projection.as_slice()], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))))?;
+    if !exact {
+        return Err(Error::Denied(
+            "startup retry requires the original provider request and authority",
+        ));
+    }
+    crate::workspace_writer::verify_writer_epoch_for_session(c, &session, epoch)?;
+    crate::history_owner::source::require_private_audience(
+        c,
+        &session,
+        &crate::session_owner_user(c, &session)?,
+    )
 }
 
 impl RetryClaim {
+    /// Require the same effect-free projection again after a branch switch.
+    pub fn startup_projection(&self) -> Option<[u8; 32]> {
+        self.fence.startup
+    }
+
     pub fn operation(&self) -> &DurableOperation {
         &self.operation
     }
@@ -1964,7 +2051,7 @@ impl SessionStore {
         client_id: &str,
         at: i64,
     ) -> Result<Option<RetryClaim>> {
-        self.claim_retry(actor, client_id, at, None, RetryCeilings::default())
+        self.claim_retry(actor, client_id, at, None, RetryCeilings::default(), None)
     }
 
     fn claim_retry(
@@ -1974,6 +2061,7 @@ impl SessionStore {
         at: i64,
         target: Option<(crate::agent_owner::AgentKey<'_>, u64)>,
         ceilings: RetryCeilings,
+        startup: Option<[u8; 32]>,
     ) -> Result<Option<RetryClaim>> {
         if client_id.is_empty() || client_id.len() > 128 {
             return Err(Error::Config("invalid retry client ID".into()));
@@ -2020,6 +2108,9 @@ impl SessionStore {
         let Some((operation, prior_generation, expected)) = row else {
             return Ok(None);
         };
+        if startup.is_some() && self.inner.mode != StoreMode::OwnerLock {
+            return Err(Error::Denied("startup retry requires the exclusive owner"));
+        }
         let generation = prior_generation
             .checked_add(1)
             .ok_or(Error::Limit("retry generation exhausted"))?;
@@ -2069,6 +2160,9 @@ impl SessionStore {
         }
         // Read in the claim transaction. A failed projection must not strand the claim.
         let operation = Self::durable_operation_in(&tx, actor, &operation)?;
+        if let Some(proof) = startup {
+            require_startup_in(&tx, &operation.id, &policy, ceilings, &proof)?;
+        }
         let next = operation
             .attempts
             .checked_add(1)
@@ -2102,6 +2196,7 @@ impl SessionStore {
                 generation,
                 next,
                 ceilings,
+                startup,
             },
         }))
     }

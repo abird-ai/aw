@@ -84,6 +84,8 @@ CREATE TABLE runs (
     CHECK(event_causal_root IS NULL OR length(event_causal_root) BETWEEN 1 AND 256),
     event_causal_parent_hop INTEGER
     CHECK(event_causal_parent_hop IS NULL OR event_causal_parent_hop BETWEEN 0 AND 16),
+    opening_retry_projection BLOB CHECK(opening_retry_projection IS NULL OR length(opening_retry_projection)=32),
+    startup_retry INTEGER NOT NULL DEFAULT 0 CHECK(startup_retry=0 OR (startup_retry=1 AND opening_retry_projection IS NOT NULL)),
     UNIQUE(session_id,turn_id),
     UNIQUE(operation_id,attempt_no)
 );
@@ -139,8 +141,16 @@ CREATE TABLE invocation_receipts (
     reserved_usd_micros INTEGER CHECK(reserved_usd_micros>=0),
     settled_tokens INTEGER CHECK(settled_tokens>=0),
     settled_usd_micros INTEGER CHECK(settled_usd_micros>=0),
+    retry_projection BLOB CHECK(retry_projection IS NULL OR length(retry_projection)=32),
     PRIMARY KEY(run_id,ordinal)
 );
+
+CREATE TRIGGER immutable_restart_requirement BEFORE UPDATE OF opening_retry_projection,startup_retry ON runs
+BEGIN SELECT RAISE(ABORT,'restart requirement is immutable'); END;
+CREATE TRIGGER immutable_retry_projection BEFORE UPDATE OF retry_projection ON invocation_receipts
+BEGIN SELECT RAISE(ABORT,'retry projection is immutable'); END;
+CREATE TRIGGER retain_retry_projection BEFORE DELETE ON invocation_receipts WHEN OLD.retry_projection IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'retry projection is immutable'); END;
 
 -- A disproven executor bound stays unsafe across renewal and owner restart.
 CREATE INDEX chat_token_overruns ON invocation_receipts(settled_tokens) WHERE settled_tokens>reserved_tokens;

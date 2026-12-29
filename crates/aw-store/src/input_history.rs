@@ -262,7 +262,7 @@ pub(crate) mod tests {
             identity: agent.default_identity()?,
         };
         handle
-            .begin_with_input_source(start, None, None, None, original.clone())
+            .begin_with_input_source(start, None, None, None, original.clone(), None)
             .await?;
         agent.load_history(agent.history_state(), Some(Arc::new(handle)))?;
         assert_eq!(

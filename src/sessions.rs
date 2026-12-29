@@ -30,6 +30,7 @@ fn operation_policy(retry: crate::config::ScheduledRetrySettings) -> aw_store::R
         } else {
             aw_store::RetryMode::Interactive
         },
+        restart: retry.restart,
         retry_unknown: false,
         max_attempts: retry.max_attempts,
         max_elapsed_ms: retry.max_elapsed_ms,
@@ -219,6 +220,7 @@ impl PersistentSession {
                 max_attempts: limits.max_attempts,
                 max_elapsed_ms: limits.max_elapsed_ms,
                 autonomous: limits.autonomous,
+                restart: limits.restart,
             })
     }
 

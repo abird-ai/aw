@@ -3,9 +3,22 @@
 //! dispatched. Transport timeouts, HTTP errors, partial streams and tool
 //! effects do not meet that proof and are never automatically replayed.
 use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_PRE_DISPATCH_RETRIES: u8 = 2;
 pub const MAX_PROVIDER_ATTEMPTS_PER_TURN: u32 = 32;
+
+/// Startup preference in ceiling order (lower is stricter), not a dispatch grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Restart {
+    Off,
+    #[default]
+    Ask,
+    ResumeSafe,
+    /// Only for a separately armed autonomous attempt with consent and exact evidence.
+    RetryLast,
+}
 
 /// Bounded failure evidence. No response body, provider URL or credential.
 /// This classifies the reason to wait; it never proves non-dispatch.

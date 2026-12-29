@@ -32,6 +32,7 @@ struct PendingOperation {
 type PendingOperationSlot = Arc<Mutex<Option<Arc<PendingOperation>>>>;
 
 struct TurnAdmissionBindings {
+    retry_projection: Option<[u8; 32]>,
     receipt: Option<u64>,
     web_actor: bool,
     has_turn_options: bool,
@@ -64,6 +65,11 @@ impl Drop for SessionOperationGuard {
     }
 }
 
+struct OpeningRetry {
+    cursor: Arc<Mutex<BranchInfo>>,
+    expected: Option<Arc<PendingOperation>>,
+}
+
 struct WebInputScope {
     store: SessionStore,
     session: String,
@@ -75,6 +81,7 @@ struct WebInputScope {
 
 tokio::task_local! {
     static WEB_INPUT: WebInputScope;
+    static OPENING_RETRY: OpeningRetry;
 }
 
 impl SessionStore {
@@ -696,6 +703,47 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Confine optional model-only evidence to one foreground execution on this
+    /// journal. Nested tasks and other Sessions cannot inherit the marker.
+    pub async fn record_opening_retry<F: std::future::Future>(
+        &self,
+        retry: Option<&SessionOperationGuard>,
+        future: F,
+    ) -> F::Output {
+        let scope = OpeningRetry {
+            cursor: self.cursor.clone(),
+            expected: retry.map(|guard| guard.binding.clone()),
+        };
+        OPENING_RETRY.scope(scope, future).await
+    }
+
+    fn take_retry_binding(&self) -> Result<Option<Arc<PendingOperation>>> {
+        let mut slot = self
+            .pending_retry_operation
+            .lock()
+            .map_err(|_| Error::Storage("retry binding unavailable"))?;
+        // A clone cannot steal an armed claim, and clearing the slot cannot
+        // turn its intended retry into a new, unrelated submission.
+        let matches = OPENING_RETRY
+            .try_with(|scope| {
+                Arc::ptr_eq(&scope.cursor, &self.cursor)
+                    && match (&scope.expected, slot.as_ref()) {
+                        (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+            .unwrap_or_else(|_| {
+                slot.as_ref()
+                    .and_then(|b| b.claim.as_ref()?.startup)
+                    .is_none()
+            });
+        if !matches {
+            return Err(Error::Denied("opening retry binding changed"));
+        }
+        Ok(slot.take())
+    }
+
     /// Binding default only; excludes next-admission overrides and frozen operations.
     pub fn retry_policy(&self) -> &crate::RetryPolicy {
         &self.default_retry_policy
@@ -1171,11 +1219,7 @@ impl SessionHandle {
             .lock()
             .map_err(|_| Error::Storage("EventInput binding unavailable"))?
             .take();
-        let retry_binding = self
-            .pending_retry_operation
-            .lock()
-            .map_err(|_| Error::Storage("retry binding unavailable"))?
-            .take();
+        let retry_binding = self.take_retry_binding()?;
         #[cfg(feature = "pipelines")]
         let pipeline_binding = self
             .pending_pipeline_operation
@@ -1199,6 +1243,7 @@ impl SessionHandle {
         #[cfg(not(feature = "routing"))]
         let routing_operation: Option<String> = None;
         Ok(TurnAdmissionBindings {
+            retry_projection: None,
             receipt,
             web_actor: actor_receipt.is_some(),
             has_turn_options,
@@ -1223,6 +1268,7 @@ impl SessionHandle {
         let source =
             crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
         let TurnAdmissionBindings {
+            retry_projection,
             receipt,
             web_actor,
             has_turn_options,
@@ -1233,6 +1279,24 @@ impl SessionHandle {
             configured_policy,
             routing_operation,
         } = bindings;
+        let required_projection = retry_binding
+            .as_ref()
+            .and_then(|b| b.claim.as_ref()?.startup);
+        if required_projection.is_some()
+            && (required_projection != retry_projection
+                || receipt.is_some()
+                || queue_execution.is_some()
+                || pipeline_binding.is_some()
+                || routing_operation.is_some()
+                || source.is_some()
+                || self.sponsor.is_some()
+                || start.identity.actor != self.actor
+                || self.store.inner.mode != crate::StoreMode::OwnerLock)
+        {
+            return Err(Error::Denied(
+                "startup retry projection or execution owner changed",
+            ));
+        }
         let retry_of = retry_binding
             .as_ref()
             .map(|binding| binding.operation.clone());
@@ -1510,7 +1574,9 @@ impl SessionHandle {
                     }
                 }
             }
-            if !same_retry_destination(&old_identity, &start.identity) {
+            if !same_retry_destination(&old_identity, &start.identity)
+                || (required_projection.is_some() && old_identity != start.identity)
+            {
                 return Err(Error::Denied(
                     "same-context retry must keep the original account/model/payer/custody/executor selection",
                 ));
@@ -1555,10 +1621,10 @@ impl SessionHandle {
                  id,session_id,branch_id,turn_id,prompt_node,identity_json,root_key,status,
                  started_at,operation_id,attempt_no,produced_from_head,produced_from_revision,
                  attach_status,produced_from_writer_epoch,owner_process_id,owner_store_generation,
-                 event_input_delivery_id,event_causal_root,event_causal_parent_hop
+                 event_input_delivery_id,event_causal_root,event_causal_parent_hop,opening_retry_projection,startup_retry
              ) VALUES(
                  ?1,?2,?3,?4,?5,?6,?7,'running',?8,?9,?10,?11,?12,'pending',?13,?14,?15,
-                 ?16,?17,?18
+                 ?16,?17,?18,?19,?20
              )",
             params![
                 run,
@@ -1579,6 +1645,8 @@ impl SessionHandle {
                 event_input.as_deref(),
                 event_causal.as_ref().map(|scope| scope.root.as_str()),
                 event_causal.as_ref().map(|scope| scope.parent_event_hop),
+                retry_projection.as_ref().map(|p|p.as_slice()),
+                required_projection.is_some(),
             ],
         ))?;
         let input_source = if attempt_no == 1 {
@@ -1745,6 +1813,7 @@ impl SessionHandle {
                 tool_declarations: attempt.model.tool_declarations,
             },
             InvocationFunding::Sponsored(attempt, proposal),
+            None,
         )
     }
 
@@ -1774,13 +1843,19 @@ impl SessionHandle {
                     tool_declarations,
                 },
                 InvocationFunding::Delegated(&root_id),
+                None,
             )
         })
         .await
         .map_err(|_| Error::Storage("journal worker failed"))?
     }
 
-    fn append_sync(&self, turn_id: u64, entry: JournalEntry) -> Result<()> {
+    fn append_sync(
+        &self,
+        turn_id: u64,
+        entry: JournalEntry,
+        retry_projection: Option<[u8; 32]>,
+    ) -> Result<()> {
         if let (
             Some(sponsor),
             JournalEntry::InvocationStarted {
@@ -1792,7 +1867,12 @@ impl SessionHandle {
         {
             return sponsor.start(self, turn_id, *ordinal, identity, tool_declarations);
         }
-        self.append_bound_sync(turn_id, entry, InvocationFunding::Ordinary)
+        self.append_bound_sync(
+            turn_id,
+            entry,
+            InvocationFunding::Ordinary,
+            retry_projection,
+        )
     }
 
     fn append_bound_sync(
@@ -1800,6 +1880,7 @@ impl SessionHandle {
         turn_id: u64,
         mut entry: JournalEntry,
         funding: InvocationFunding<'_>,
+        retry_projection: Option<[u8; 32]>,
     ) -> Result<()> {
         if matches!(&entry, JournalEntry::ToolStarted { source: Some(evidence), .. } if evidence.claim_route.is_some())
         {
@@ -1841,12 +1922,22 @@ impl SessionHandle {
         // blocked here: already attempted paid/external work must remain
         // journalable for explicit inspection, never discarded/replayed.
         if starts {
-            let (admitted_epoch, revision): (u64, Option<String>) = db(tx.query_row(
-                "SELECT r.produced_from_writer_epoch,h.revision
+            let (admitted_epoch, revision, required): (u64, Option<String>, Option<[u8; 32]>) =
+                db(tx.query_row(
+                    "SELECT r.produced_from_writer_epoch,h.revision,
+                        CASE WHEN r.startup_retry THEN r.opening_retry_projection END
                  FROM runs r JOIN run_harness h ON h.run_id=r.id WHERE r.id=?1",
-                [&run],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ))?;
+                    [&run],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ))?;
+            if required.is_some()
+                && matches!(&entry, JournalEntry::InvocationStarted { .. })
+                && required != retry_projection
+            {
+                return Err(Error::Denied(
+                    "startup retry changed before provider intent",
+                ));
+            }
             workspace_writer::verify_writer_epoch_for_session(&tx, &self.session, admitted_epoch)?;
             if source.is_none() {
                 crate::resources::project::require_active_agent_project(&tx, agent)?;
@@ -2346,9 +2437,9 @@ impl SessionHandle {
                 }
                 let held = self.store.chat_reservation();
                 db(tx.execute(
-                    "INSERT INTO invocation_receipts(run_id,ordinal,identity_json,state,reserved_tokens,reserved_usd_micros)
-                     VALUES(?1,?2,?3,'started',?4,?5)",
-                    params![run,ordinal,json(identity)?,held.tokens,held.usd_micros],
+                    "INSERT INTO invocation_receipts(run_id,ordinal,identity_json,state,reserved_tokens,reserved_usd_micros,retry_projection)
+                     VALUES(?1,?2,?3,'started',?4,?5,?6)",
+                    params![run,ordinal,json(identity)?,held.tokens,held.usd_micros,retry_projection.as_ref().map(|p|p.as_slice())],
                 ))?;
                 // A trusted no-dispatch retry may have left the prior ordinal
                 // terminal. A NEW original ordinal must mark the attempt as
@@ -2874,9 +2965,21 @@ impl TurnJournal for SessionHandle {
         capture: Option<aw_agent_core::PendingContextCapture>,
         projection: Option<aw_agent_core::ContextProjection>,
     ) -> JournalFuture<'a, ()> {
-        let admission =
-            self.begin_with_input_source(start, harness, capture, projection, Default::default());
+        let admission = self.begin_with_input_source(
+            start,
+            harness,
+            capture,
+            projection,
+            Default::default(),
+            None,
+        );
         Box::pin(async move { admission.await.map(drop) })
+    }
+
+    fn wants_retry_projection(&self) -> bool {
+        OPENING_RETRY
+            .try_with(|scope| Arc::ptr_eq(&scope.cursor, &self.cursor))
+            .unwrap_or(false)
     }
 
     fn begin_with_input_source<'a>(
@@ -2886,6 +2989,7 @@ impl TurnJournal for SessionHandle {
         capture: Option<aw_agent_core::PendingContextCapture>,
         projection: Option<aw_agent_core::ContextProjection>,
         source: InputSource,
+        retry_projection: Option<[u8; 32]>,
     ) -> JournalFuture<'a, AdmittedInputSource> {
         let this = self.clone();
         Box::pin(async move {
@@ -2894,7 +2998,10 @@ impl TurnJournal for SessionHandle {
                     "context projection requires an exact pending context capture",
                 ));
             }
-            let bindings = this.take_turn_bindings()?;
+            let mut bindings = this.take_turn_bindings()?;
+            if this.wants_retry_projection() {
+                bindings.retry_projection = retry_projection;
+            }
             tokio::task::spawn_blocking(move || {
                 this.begin_sync(start, harness, capture, projection, source, bindings)
             })
@@ -3161,9 +3268,18 @@ impl TurnJournal for SessionHandle {
         self.begin_with_context(start, None, None)
     }
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
+        self.append_invocation_start(turn_id, entry, None)
+    }
+    fn append_invocation_start<'a>(
+        &'a self,
+        turn_id: u64,
+        entry: JournalEntry,
+        retry_projection: Option<[u8; 32]>,
+    ) -> JournalFuture<'a, ()> {
+        let retry_projection = retry_projection.filter(|_| self.wants_retry_projection());
         let this = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.append_sync(turn_id, entry))
+            tokio::task::spawn_blocking(move || this.append_sync(turn_id, entry, retry_projection))
                 .await
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })

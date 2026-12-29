@@ -211,7 +211,7 @@ async fn committed_turn_fact_separates_prefix_access_from_original_attribution()
         identity: identity(&owner),
     };
     journal
-        .begin_with_input_source(start, None, None, None, source.clone())
+        .begin_with_input_source(start, None, None, None, source.clone(), None)
         .await
         .unwrap();
     finish_turn(&journal, &owner, 1).await;
