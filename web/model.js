@@ -81,6 +81,25 @@ export function followupStatus(result) {
   if (result.queue) return result.queue.state;
   return result.send?.state === 'applied' ? 'published' : stagedInputStatus(result);
 }
+// Queue settlement is custody, not an answer. Only an exact authorized
+// Turn on the visible branch can add an execution outcome to the receipt.
+export function followupSettlement(snapshot, receipt) {
+  const queue = receipt?.queue;
+  if (queue?.state !== 'settled') return null;
+  const id = queue.turn_id;
+  const missing = 'Follow-up delivery settled. No confirmed result in this view.';
+  if (!Number.isSafeInteger(id) || id <= 0 || !receipt.session_id || !receipt.branch_id
+      || snapshot?.saved?.session_id !== receipt.session_id || snapshot.saved.branch_id !== receipt.branch_id) return missing;
+  const turn = snapshot.turns?.find(t => t.id === id);
+  if (turn?.needs_reconciliation) return `Follow-up delivered. Inspect Turn ${id} before continuing.`;
+  switch (turn?.outcome) {
+    case 'completed': return `Follow-up settled. Turn ${id} completed.`;
+    case 'cancelled': return `Follow-up delivered. Turn ${id} was cancelled.`;
+    case 'failed': return `Follow-up delivered. Turn ${id} failed.`;
+    case 'incomplete': return `Follow-up delivered. Turn ${id} is incomplete.`;
+    default: return missing;
+  }
+}
 function pendingFollowupView(snapshot, receipt) {
   const queue = receipt?.queue;
   if (!snapshot?.instance || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0

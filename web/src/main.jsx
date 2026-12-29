@@ -5174,6 +5174,7 @@ function App() {
   const [acknowledging, setAcknowledging] = createSignal(false);
   const idleComposer = () => paired() && privateComposer() && !posting() && !awaitingPromptReceipt();
   const composerInput = {
+    snapshot,
     current: target => paired() && target === steerTarget(),
     expire: expireBrowserAccess,
     clearDraft: draft => {

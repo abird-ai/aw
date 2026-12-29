@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { exchangeDrafts } from '../web/src/branch-drafts.js';
-import { randomUUID, acceptSnapshot, acceptDelta, canSend, pendingCancelTarget, pendingSteerTarget, questionCallIds, canAnswerQuestion, restoreSteerIds, steerStatus, followupStatus, followupResumeTarget, followupInspectionTarget, canSteerText, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from '../web/model.js';
+import { randomUUID, acceptSnapshot, acceptDelta, canSend, pendingCancelTarget, pendingSteerTarget, questionCallIds, canAnswerQuestion, restoreSteerIds, steerStatus, followupStatus, followupSettlement, followupResumeTarget, followupInspectionTarget, canSteerText, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from '../web/model.js';
 const snapshot = (extra={}) => ({ instance:'i', sequence:0, revision:0, turns:[], model:'fixture', profile:'test', pending:null, ...extra });
 test('LAN HTTP request IDs work without secure-context randomUUID', () => {
   const source = { getRandomValues: bytes => bytes.fill(0xff) };
@@ -67,6 +67,19 @@ test('follow-up publication, queue acceptance and settlement remain distinct', (
   for (const state of ['pending', 'claimed', 'accepted', 'settled', 'deleted', 'inspected']) {
     assert.equal(followupStatus({add, send, queue:{state}}), state);
   }
+});
+test('settled delivery needs its own visible Turn to confirm completion', () => {
+  const saved = {session_id:'s', branch_id:'b'};
+  const receipt = {...saved, queue:{state:'settled', turn_id:4}};
+  const view = snapshot({saved, turns:[{id:4, outcome:'failed'}, {id:5, outcome:'completed'}]});
+  assert.match(followupSettlement(view,receipt), /Turn 4 failed/);
+  assert.match(followupSettlement({...view, saved:{...saved,branch_id:'other'}},receipt), /No confirmed result/);
+  assert.match(followupSettlement({...view, turns:[]},receipt), /No confirmed result/);
+  view.turns[0].outcome = 'completed';
+  assert.match(followupSettlement(view,receipt), /Turn 4 completed/);
+  view.turns[0].needs_reconciliation = true;
+  assert.match(followupSettlement(view,receipt), /Inspect Turn 4/);
+  assert.equal(followupSettlement(view,{...receipt,queue:{state:'accepted'}}), null);
 });
 test('explicit Resume requires an unedited pending receipt on the visible idle branch', () => {
   const original = {session_id:'s', branch_id:'b'};

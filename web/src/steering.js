@@ -2,7 +2,7 @@
 // under current authority. The exact text and revision for an explicit retry stay in memory.
 import { createSignal, onSettled } from "solid-js";
 import { api } from "./api.js";
-import { randomUUID, restoreTurnInputIds, steerStatus, followupStatus } from "../model.js";
+import { randomUUID, restoreTurnInputIds, steerStatus, followupStatus, followupSettlement } from "../model.js";
 
 function load(storageKey) {
   try {
@@ -30,14 +30,13 @@ const followupLabels = {
   pending: "Follow-up queued for a later Turn.",
   claimed: "The owner claimed the queued follow-up.",
   accepted: "The Agent accepted the queued follow-up.",
-  settled: "Follow-up settled.",
   deleted: "The queued follow-up was deleted.",
   rejected: "The owner rejected the follow-up.",
   unknown: "The follow-up outcome is uncertain. Check its original receipt.",
   inspected: "The owner recorded an inspection of this follow-up.",
 };
 
-export function createTurnInput(kind, { current, expire, clearDraft, resumeTarget }) {
+export function createTurnInput(kind, { current, expire, clearDraft, resumeTarget, snapshot }) {
   const followup = kind === "followup";
   const name = followup ? "follow-up" : "steer";
   const labels = followup ? followupLabels : steerLabels;
@@ -70,7 +69,8 @@ export function createTurnInput(kind, { current, expire, clearDraft, resumeTarge
     setState(status);
     const turn = result.queue?.turn_id;
     const turnLabel = Number.isSafeInteger(turn) && turn > 0 ? ` Turn ${turn}.` : "";
-    setMessage((labels[status] ?? `Unrecognized ${name} receipt.`) + turnLabel);
+    setMessage(followup && status === "settled" ? ""
+      : (labels[status] ?? `Unrecognized ${name} receipt.`) + turnLabel);
     const attempt = original();
     if (confirmed.includes(status) && attempt) {
       clearDraft(attempt);
@@ -194,7 +194,8 @@ export function createTurnInput(kind, { current, expire, clearDraft, resumeTarge
   }
 
   return {
-    name, saved, state, receipt, message, busy, inspect, send, reset, canStart, canRetry, resumable, resume,
+    name, saved, state, receipt, busy, inspect, send, reset, canStart, canRetry, resumable, resume,
+    message: () => message() || (followup && state() === "settled" ? followupSettlement(snapshot(), receipt()) : ""),
     retry() {
       const attempt = original();
       if (attempt) return send(attempt.target, attempt, true);
