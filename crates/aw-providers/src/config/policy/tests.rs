@@ -44,6 +44,158 @@ max_pre_dispatch_retries = 2
 }
 
 #[test]
+fn scheduled_retry_requires_opt_in_and_intersects_each_scoped_limit() -> Result<()> {
+    let defaults = FileConfig::default().scheduled_retry_settings()?;
+    assert!(!defaults.autonomous);
+    assert_eq!(defaults.max_attempts, 16);
+    assert_eq!(defaults.max_elapsed_ms, None);
+    assert_eq!(defaults.elapsed_source, ScheduledRetrySource::default());
+    assert_eq!(defaults.backoff.initial_ms, 1_000);
+    assert_eq!(defaults.backoff.maximum_ms, 60_000);
+    assert_eq!(defaults.backoff.periodic_ms, None);
+
+    let timing = parse("model_policy.user.scheduled_retry.max_elapsed_ms = 1", None)?
+        .scheduled_retry_settings()?;
+    assert!(!timing.autonomous);
+    assert_eq!(timing.max_elapsed_ms, Some(1));
+
+    let mut file = parse(
+        r#"
+[model_policy.organization.scheduled_retry]
+initial_ms = 2000
+maximum_ms = 8000
+periodic_ms = 3600000
+[model_policy.organizations.team.scheduled_retry_limits]
+max_attempts = 8
+max_elapsed_ms = 9_223_372_036_854_775
+maximum_ms = 4000
+[model_policy.workspaces.lab.scheduled_retry_limits]
+autonomous = true
+max_elapsed_ms = 120000
+initial_ms = 500
+periodic_ms = 1800000
+[model_policy.projects."/repo".scheduled_retry_limits]
+autonomous = false
+max_attempts = 1
+[model_policy.user.scheduled_retry]
+max_attempts = 12
+[model_policy.users.alice.workspaces.lab.scheduled_retry]
+autonomous = true
+max_elapsed_ms = 180000
+initial_ms = 1000
+[model_policy.users.alice.workspaces.lab.scheduled_retry_limits]
+autonomous = true
+max_attempts = 16
+max_elapsed_ms = 120000
+maximum_ms = 10000
+[model_policy.users.alice.projects."/repo".scheduled_retry]
+max_elapsed_ms = 1
+periodic_ms = 0
+"#,
+        None,
+    )?;
+    file.model_scope.organization = Some("team".into());
+    assert_eq!(
+        file.scheduled_retry_settings()?.max_elapsed_ms,
+        Some(i64::MAX as u64 / 1_000)
+    );
+    file.model_scope.workspace = Some("lab".into());
+    let capped = file.scheduled_retry_settings()?;
+    assert!(!capped.autonomous);
+    assert_eq!(capped.max_elapsed_ms, Some(120_000));
+    assert_eq!(capped.elapsed_source.preference, None);
+    assert_eq!(
+        capped.elapsed_source.limited_by,
+        Some(PolicySource::Workspace)
+    );
+    file.model_scope.user = Some(aw_agent_core::PrincipalId::new("alice")?);
+    let settings = file.scheduled_retry_settings()?;
+    assert!(settings.autonomous);
+    assert_eq!(settings.max_attempts, 8);
+    assert_eq!(settings.max_elapsed_ms, Some(120_000));
+    assert_eq!(
+        settings.elapsed_source,
+        ScheduledRetrySource {
+            preference: Some(PolicySource::UserWorkspace),
+            limited_by: Some(PolicySource::Workspace),
+        }
+    );
+    assert_eq!(
+        settings.attempts_source.preference,
+        Some(PolicySource::User)
+    );
+    assert_eq!(
+        settings.attempts_source.limited_by,
+        Some(PolicySource::Organization)
+    );
+    assert_eq!(settings.backoff.initial_ms, 500);
+    assert_eq!(settings.backoff.maximum_ms, 4000);
+    assert_eq!(settings.backoff.periodic_ms, Some(1_800_000));
+    assert_eq!(file.retry_settings(None)?.policy.pre_dispatch_retries, 0);
+
+    file.model_scope.project = Some("/repo".into());
+    let restricted = file.scheduled_retry_settings()?;
+    assert!(!restricted.autonomous);
+    assert_eq!(restricted.max_attempts, 1);
+    assert_eq!(restricted.max_elapsed_ms, Some(1));
+    assert_eq!(
+        restricted.elapsed_source.preference,
+        Some(PolicySource::UserProject)
+    );
+    assert_eq!(restricted.backoff.periodic_ms, None);
+    assert_eq!(
+        restricted.autonomous_source.limited_by,
+        Some(PolicySource::Project)
+    );
+    assert_eq!(
+        parse(&toml::to_string(&file).unwrap(), None)?.model_policy,
+        file.model_policy
+    );
+    Ok(())
+}
+
+#[test]
+fn scheduled_retry_rejects_invalid_layers_and_incompatible_inheritance() -> Result<()> {
+    for patch in [
+        "max_attempts = 0",
+        "max_attempts = 17",
+        "max_elapsed_ms = 0",
+        "max_elapsed_ms = 9_223_372_036_854_776",
+        "initial_ms = 0",
+        "maximum_ms = 86400001",
+        "initial_ms = 500\nmaximum_ms = 400",
+        "maximum_ms = 500\nperiodic_ms = 400",
+        "periodic_ms = 86400001",
+        "retry_unknown = true",
+        "restart = true",
+    ] {
+        let text = format!("[model_policy.workspaces.other.scheduled_retry]\n{patch}");
+        assert!(parse(&text, None).is_err(), "{patch}");
+    }
+    for field in ["max_attempts", "max_elapsed_ms"] {
+        let invalid_cap = format!("model_policy.user.scheduled_retry_limits.{field} = 0");
+        assert!(parse(&invalid_cap, None).is_err());
+    }
+    let mut file = parse(
+        r#"
+[model_policy.organization.scheduled_retry]
+maximum_ms = 120000
+[model_policy.workspaces.lab.scheduled_retry]
+periodic_ms = 60000
+"#,
+        None,
+    )?;
+    assert!(file
+        .scheduled_retry_settings()?
+        .backoff
+        .periodic_ms
+        .is_none());
+    file.model_scope.workspace = Some("lab".into());
+    assert!(file.scheduled_retry_settings().is_err());
+    Ok(())
+}
+
+#[test]
 fn personal_preferences_follow_the_target_without_bypassing_shared_policy() -> Result<()> {
     let mut file = parse(
         r#"

@@ -12,7 +12,9 @@ use std::{
 };
 
 mod rules;
+mod scheduled_retry;
 pub use rules::{ModelConstraints, ModelExplanation, ModelField, OverrideScope};
+pub use scheduled_retry::{ScheduledRetry, ScheduledRetrySettings, ScheduledRetrySource};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -145,6 +147,12 @@ pub struct ModelLayer {
     /// All applicable ceilings bind, including for explicit command-line requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_pre_dispatch_retries: Option<u8>,
+    /// Preferences for a new, separately accounted opening-step attempt.
+    #[serde(skip_serializing_if = "ScheduledRetry::empty")]
+    pub scheduled_retry: ScheduledRetry,
+    /// Matching ceilings only restrict preferences; they never opt in.
+    #[serde(skip_serializing_if = "ScheduledRetry::empty")]
+    pub scheduled_retry_limits: ScheduledRetry,
     #[serde(skip_serializing_if = "ModelPolicy::empty")]
     pub all: ModelPolicy,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -309,6 +317,8 @@ impl ModelLayer {
         self.pre_dispatch_retries.is_none()
             && self.pre_dispatch_delay_ms.is_none()
             && self.max_pre_dispatch_retries.is_none()
+            && self.scheduled_retry.empty()
+            && self.scheduled_retry_limits.empty()
             && self.all.empty()
             && self.kinds.is_empty()
             && self.providers.is_empty()
@@ -322,6 +332,8 @@ impl ModelLayer {
         if let Some(value) = self.max_pre_dispatch_retries {
             aw_agent_core::PreDispatchRetryPolicy::new(value)?;
         }
+        self.scheduled_retry.validate()?;
+        self.scheduled_retry_limits.validate()?;
         self.all.validate()?;
         for policy in self.kinds.values() {
             policy.validate()?;
@@ -451,24 +463,23 @@ impl FileConfig {
             ceiling: aw_agent_core::MAX_PRE_DISPATCH_RETRIES,
             limited_by: None,
         };
-        self.model_policy
-            .for_scope(&self.model_scope, |source, layer| {
-                if let Some(delay) = layer.pre_dispatch_delay_ms {
-                    result.policy.initial_delay_ms = delay;
-                    result.delay_source = Some(source);
-                }
-                if let Some(value) = layer.pre_dispatch_retries {
-                    result.policy.pre_dispatch_retries = value;
-                    result.source = Some(source);
-                }
-                if let Some(cap) = layer
-                    .max_pre_dispatch_retries
-                    .filter(|cap| *cap < result.ceiling)
-                {
-                    result.ceiling = cap;
-                    result.limited_by = Some(source);
-                }
-            });
+        for (source, layer) in self.model_policy.for_scope(&self.model_scope) {
+            if let Some(delay) = layer.pre_dispatch_delay_ms {
+                result.policy.initial_delay_ms = delay;
+                result.delay_source = Some(source);
+            }
+            if let Some(value) = layer.pre_dispatch_retries {
+                result.policy.pre_dispatch_retries = value;
+                result.source = Some(source);
+            }
+            if let Some(cap) = layer
+                .max_pre_dispatch_retries
+                .filter(|cap| *cap < result.ceiling)
+            {
+                result.ceiling = cap;
+                result.limited_by = Some(source);
+            }
+        }
         if let Some(value) = requested {
             aw_agent_core::PreDispatchRetryPolicy::new(value)?;
             if value > result.ceiling {
@@ -518,53 +529,43 @@ impl ModelPolicies {
         Ok(profile)
     }
 
-    fn for_scope(&self, scope: &ModelScope, mut append: impl FnMut(PolicySource, &ModelLayer)) {
-        append(PolicySource::Organization, &self.organization);
-        if let Some(layer) = scope
+    fn for_scope<'a>(
+        &'a self,
+        scope: &'a ModelScope,
+    ) -> impl Iterator<Item = (PolicySource, &'a ModelLayer)> {
+        use PolicySource::*;
+        let organization = scope
             .organization
             .as_ref()
-            .and_then(|id| self.organizations.get(id))
-        {
-            append(PolicySource::Organization, layer);
-        }
-        if let Some(layer) = scope
-            .workspace
-            .as_ref()
-            .and_then(|id| self.workspaces.get(id))
-        {
-            append(PolicySource::Workspace, layer);
-        }
-        if let Some(layer) = scope
-            .project
-            .as_ref()
-            .and_then(|root| self.projects.get(root))
-        {
-            append(PolicySource::Project, layer);
-        }
+            .and_then(|id| self.organizations.get(id));
+        let workspace = scope.workspace.as_ref();
+        let project = scope.project.as_ref();
         let personal = std::iter::once(&self.user).chain(
             scope
                 .user
                 .as_ref()
                 .and_then(|id| self.users.get(id.as_str())),
         );
-        for user in personal.clone() {
-            append(PolicySource::User, &user.base);
-        }
-        if let Some(id) = &scope.workspace {
-            for layer in personal.clone().filter_map(|user| user.workspaces.get(id)) {
-                append(PolicySource::UserWorkspace, layer);
-            }
-        }
-        if let Some(root) = &scope.project {
-            for layer in personal.filter_map(|user| user.projects.get(root)) {
-                append(PolicySource::UserProject, layer);
-            }
-        }
+        [
+            (Organization, Some(&self.organization)),
+            (Organization, organization),
+            (Workspace, workspace.and_then(|id| self.workspaces.get(id))),
+            (Project, project.and_then(|root| self.projects.get(root))),
+        ]
+        .into_iter()
+        .filter_map(|(source, layer)| Some((source, layer?)))
+        .chain(personal.clone().map(|user| (User, &user.base)))
+        .chain(
+            personal
+                .clone()
+                .filter_map(move |user| Some((UserWorkspace, user.workspaces.get(workspace?)?))),
+        )
+        .chain(personal.filter_map(move |user| Some((UserProject, user.projects.get(project?)?))))
     }
 
     fn bind(&self, scope: &ModelScope, name: &str, profile: &mut Profile) {
         let mut layers = Vec::new();
-        self.for_scope(scope, |source, layer| {
+        for (source, layer) in self.for_scope(scope) {
             // A CLI API override can change the kind after binding the connection.
             for (kind, p) in std::iter::once((None, &layer.all))
                 .chain(layer.kinds.iter().map(|(&kind, p)| (Some(kind), p)))
@@ -574,7 +575,7 @@ impl ModelPolicies {
                     layers.push((source, kind, p.clone()));
                 }
             }
-        });
+        }
         profile.bound = Bound {
             layers: Arc::new(layers),
             session: None,

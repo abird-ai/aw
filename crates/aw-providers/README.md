@@ -258,6 +258,46 @@ ambiguous 429, exhausted quota or payment failure does not trigger a probe.
 The parser reads at most 16 KiB of error data within 500 ms and keeps no
 response text.
 
+### Scheduled opening-step retry preferences
+
+```toml
+[model_policy.organization.scheduled_retry]
+initial_ms = 2000
+maximum_ms = 60000
+periodic_ms = 1800000
+
+[model_policy.workspaces.lab.scheduled_retry_limits]
+max_attempts = 8
+
+[model_policy.users.alice.workspaces.lab.scheduled_retry]
+autonomous = true
+max_attempts = 10
+```
+
+`FileConfig::scheduled_retry_settings()` resolves data for a separate,
+accounted attempt at the opening model step. Alice requests autonomous
+scheduling in lab with **eight total attempts**, including the first.
+Other users remain interactive. This is independent of in-Turn retries.
+Resolving settings does not schedule or dispatch work, enable startup
+recovery, or authorize retrying an unknown outcome.
+
+- At the same scopes as pre-dispatch retries, omit to inherit. The last
+  preference wins per field. `scheduled_retry_limits` takes the same keys;
+  every matching ceiling binds (smallest number, `false` beats `true`).
+  A ceiling cannot opt in.
+- Defaults: `autonomous = false` (interactive), `max_attempts = 16` (1–16),
+  `initial_ms = 1000`, `maximum_ms = 60000`, no periodic interval.
+- `max_elapsed_ms` (1–9,223,372,036,854,775) bounds the wait from the
+  original operation's creation to **any** retry. It never times out work
+  already in flight. There is no elapsed limit by default, but a matching
+  `scheduled_retry_limits.max_elapsed_ms` applies even without a preference.
+- Exponential waits double up to `maximum_ms`. An optional `periodic_ms`
+  selects the interval after the first capped wait; `0` clears that
+  interval, not the retry preference. Require
+  `1 ≤ initial_ms ≤ maximum_ms ≤ 86400000` and any positive
+  periodic interval between `maximum_ms` and 86400000. Incompatible
+  inherited bounds fail resolution. Server not-before times still apply.
+
 ### Manage only the settings that need it
 
 ```toml

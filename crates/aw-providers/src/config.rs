@@ -801,7 +801,8 @@ pub use options::{
 pub use policy::{
     DiscoveryMode, ModelConstraints, ModelExplanation, ModelField, ModelLayer, ModelPolicies,
     ModelPolicy, ModelScope, ModelSettings, OverrideScope, PersonalModels, PolicySource,
-    RequestOptions, Reset, RetrySettings,
+    RequestOptions, Reset, RetrySettings, ScheduledRetry, ScheduledRetrySettings,
+    ScheduledRetrySource,
 };
 pub(crate) use presets::RequestHeaders;
 pub use presets::{

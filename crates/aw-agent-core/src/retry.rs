@@ -110,19 +110,32 @@ impl Default for Backoff {
 }
 
 impl Backoff {
+    pub const MAX_DELAY_MS: u64 = 86_400_000;
+
     pub fn validate(self) -> Result<Self> {
         if self.initial_ms == 0
             || self.initial_ms > self.maximum_ms
-            || self.maximum_ms > 86_400_000
+            || self.maximum_ms > Self::MAX_DELAY_MS
             || self
                 .periodic_ms
-                .is_some_and(|ms| !(self.maximum_ms..=86_400_000).contains(&ms))
+                .is_some_and(|ms| !(self.maximum_ms..=Self::MAX_DELAY_MS).contains(&ms))
         {
             return Err(Error::Config(
                 "invalid retry delay or periodic interval".into(),
             ));
         }
         Ok(self)
+    }
+
+    /// Raw delay for a one-based failure under an already validated policy.
+    /// After the first capped step, only periodic wakes remain (no jitter).
+    pub fn delay_ms(self, failed: u32, jitter: u64) -> Option<u64> {
+        if failed > 1 && backoff_ms(self.initial_ms, self.maximum_ms, failed - 1) == self.maximum_ms
+        {
+            return self.periodic_ms;
+        }
+        let ms = backoff_ms(self.initial_ms, self.maximum_ms, failed);
+        Some(ms - jitter % (ms / 10 + 1))
     }
 
     /// One capped exponential step, then optional periodic wakes. Jitter
@@ -138,16 +151,8 @@ impl Backoff {
         if failed == 0 {
             return Err(Error::Config("expected a failed attempt".into()));
         }
-        let at_cap = failed > 1
-            && backoff_ms(self.initial_ms, self.maximum_ms, failed - 1) == self.maximum_ms;
-        let delay = if at_cap {
-            let Some(period) = self.periodic_ms else {
-                return Ok(None);
-            };
-            period
-        } else {
-            let ms = backoff_ms(self.initial_ms, self.maximum_ms, failed);
-            ms - jitter % (ms / 10 + 1)
+        let Some(delay) = self.delay_ms(failed, jitter) else {
+            return Ok(None);
         };
         let due = now
             .checked_add(std::time::Duration::from_millis(delay))
