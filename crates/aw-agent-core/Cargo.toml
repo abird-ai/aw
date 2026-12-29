@@ -17,6 +17,7 @@ native-ui = ["dep:aw-ui-extension"]
 routing = ["dep:aw-routing"]
 
 [dependencies]
+chrono = { version = "=0.4.45", default-features = false }
 aw-tools = { version = "=0.17.0", path = "../aw-tools", default-features = false, features = ["prompt-image"], optional = true }
 jsonschema = { version = "=0.58.6", default-features = false, optional = true }
 left-right = "=0.11.8"

@@ -10,7 +10,7 @@ pub use creation_harness::{
     fixed_creation_components, install_creation_harness, prepare_fixed_creation_harness,
     validate_creation_harness,
 };
-pub use driver::{BoundAgentDriver, ChildAgentWorkers};
+pub use driver::{BoundAgentDriver, ChildAgentWorkers, LiveAgentSignals};
 #[cfg(all(test, feature = "mcp-server"))]
 mod driver_tests;
 

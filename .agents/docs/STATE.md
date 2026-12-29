@@ -223,7 +223,8 @@ child's synthetic root. Inspect and acknowledge each affected Session.
 If the attempt limit is reached or autonomous retries are disabled,
 recovery records `llm_unknown` without offering a retry or creating a
 `waiting_user` schedule. Inspection takes precedence. Scheduled autonomous
-retries offer no manual retry action. Interactive preview and authorization
+retries cannot use interactive authorization. An explicit owner can
+claim a due attempt by its original Turn. Interactive preview and authorization
 require the operation's original actor and remaining attempts. Ordinary
 Session readers retain their existing access to hints and operations.
 Older hints and schedules are not migrated.
@@ -232,15 +233,79 @@ An interactive `waiting_user` row can come from recovery or explicit
 confirmation. It does not prove consent. The trusted host must obtain
 confirmation and call `authorize_retry` before binding. This records
 `llm.retry_authorized` in the semantic commit log, not a provider call.
-Admission does not consult that event. A rejected begin can consume the
-in-memory binding without consuming the durable schedule.
+Admission checks both the schedule and the event for this Store, operation,
+original actor and next attempt. A rejected begin can consume the in-memory
+binding without consuming the durable schedule.
+
+Autonomous admission requires an exact claim from the same open Store.
+The admission transaction checks the client, generation and next attempt;
+release advances the generation even if the same client reclaims. Live
+failure evidence can delay an authorized retry until a provider's
+`Retry-After`, or suppress scheduling (including cancellation, payment,
+access, invalid requests and ambiguous 429s even with a deadline).
+Only a recognized rate-limit code and a valid deadline make a 429 eligible.
+It never establishes zero cost or permission to dispatch.
 
 Acknowledgement alone does not schedule a retry or remove the old
 `effects_unknown` hint. After scheduling, both hints can remain visible
 until admission. Read `DurableOperation::next_retry_at` for a scheduled
 due time. A claim is not Run admission or provider dispatch.
 
+- An exclusive owner may replace a due, unused claim with matching original
+  Store, actor, client, generation and pre-acquisition commit evidence.
+  Opening State never claims or dispatches. Elapsed time or a matching PID
+  alone proves nothing. No promotion of restored State or direct owners.
+- Admission rechecks the original and latest Agent's Submit grant and
+  future-admission holds. A retry fork does not bypass them. Stopping an
+  exact wait invalidates its outstanding claim without changing past usage.
+- A live failure after an earlier model round, Tool or same-Turn update
+  cannot safely restart at the opening prompt. Missing continuation is not
+  permission to regenerate a completed effect.
+- Queue acceptance commits with the Actor mailbox receipt; finalization
+  commits with factual settlement. An accepted Input may still have no Run.
+  Settlement is not proof of success. Failure, cancellation, incompleteness
+  or required reconciliation stops automatic drain. Other pending messages
+  retain their own encrypted custody. [Input activity](SDK.md#inspect-the-current-agents-mailbox)
+  links a delivery to its own witnessed Run, never to a claim's reserved
+  number or the last visible response.
+
 `owner.lock` remains authoritative in this phase. The new records are prerequisites for later direct local multi-process mode; recovery still runs only after exclusive owner acquisition. Raw WAL is not used as an application event feed. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
+
+## Chat attempt budgets
+
+[Configuration example](CLI.md#limit-chat-starts-in-a-saved-session). The
+exclusive SQLite owner installs up to 64 optional `[[chat_budget]]` rules
+once per open via `SessionStore::install_chat_budgets`. Reinstall on reopen.
+The policy is not saved with the Session. Configured memory-only, JSONL,
+Minimal and trusted-direct execution cannot enforce it and are refused.
+
+- `scope`: `store`, `organization` (Domain ID), `workspace`, `project` (saved
+  working directory), `user` (stable user of the invocation actor, including
+  linked identities and their past starts), `user_workspace`, `session`,
+  `agent` (branch ID), `task` (pipeline run ID), `step` (Agent step attempt
+  ID) or `turn`. No cross-Store pooling. Omit `id` for a separate allowance
+  per member. Store and Turn do not take an ID. `workspace` can narrow
+  user-in-Workspace, Session, Agent, task, step and Turn rules.
+- `attempts` counts durable chat invocation starts. Every ceiling applies.
+  `default = true` makes a rule replaceable within the same scope and period:
+  exact ID first, then a Workspace selector. Ties intersect. Store ceilings
+  cannot be defaults.
+- `period`: `"total"` (default), `"daily"`, `"monthly"` (UTC), or
+  `{ interval = { seconds = 3600, anchor_seconds = 900 } }` (every hour at
+  :15 UTC). Anchor defaults to zero and must be smaller than the interval.
+  Starts in later windows still count on clock rollback; missed renewals
+  do not accumulate. A zero or total block never clears on a timer.
+- Admission checks and the writer transaction recording `InvocationStarted`
+  use the same rules. New Tool work also stops at exhaustion. Results,
+  cleanup and inspection can still settle. Retry forks charge their original
+  Agent too; linked delegated work counts toward its ancestors. A known
+  pipeline target can block before external intent. Queue drivers can wait
+  before claim, without spending or taking the payload.
+- No general monetary, token or all-inference cap: this counts neither
+  standalone classifiers, compaction, titles nor other side requests. No
+  claimed budget reservation for an entire Turn or automatic continuation
+  after a partially completed Turn. `SessionHandle::next_chat_budget_block`
+  is a point-in-time check, not a promise of admission.
 
 ## Phase 38 / schema 21 — shared prompt draft state
 

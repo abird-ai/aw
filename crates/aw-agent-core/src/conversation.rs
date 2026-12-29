@@ -168,6 +168,11 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// Necessary, not sufficient: the owner must still recheck admission.
+    pub fn can_advance_queue(&self) -> bool {
+        self.outcome == Outcome::Completed && !self.needs_reconciliation
+    }
+
     pub fn has_authored_tools(&self) -> bool {
         self.tool_records
             .iter()
@@ -225,6 +230,7 @@ impl Turn {
 pub struct Conversation {
     system: String,
     turns: Vec<Turn>,
+    pub(crate) inputs: crate::input_history::InputHistory,
     next_id: u64,
     summary: Option<String>,
     compacted_through: u64,
@@ -250,6 +256,7 @@ impl Conversation {
         Ok(Self {
             system,
             turns: Vec::new(),
+            inputs: Default::default(),
             next_id: 1,
             summary: None,
             compacted_through: 0,
@@ -268,6 +275,7 @@ impl Conversation {
         Ok(Self {
             system,
             turns: state.turns,
+            inputs: Default::default(),
             next_id: state.next_turn_id,
             summary: state.summary,
             compacted_through: state.compacted_through,
@@ -417,6 +425,7 @@ impl Conversation {
     }
     pub fn clear(&mut self) {
         self.turns.clear();
+        self.inputs = Default::default();
         self.summary = None;
         self.compacted_through = 0;
         self.summary_provenance_sha256 = None;

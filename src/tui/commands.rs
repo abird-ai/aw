@@ -308,11 +308,50 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         supports_inline_args: false,
     },
     SlashCommand {
+        name: "prompts",
+        usage: "/prompts [all|human|mine|turns|automation|agent|unknown|plugin:name] [TEXT]",
+        description: "filter prompt recall and search recent matching inputs",
+        surface: CommandSurface::Both,
+        supports_inline_args: true,
+    },
+    SlashCommand {
         name: "history",
         usage: "/history",
         description: "show the current conversation history",
         surface: CommandSurface::Agent,
         supports_inline_args: false,
+    },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "queue",
+        usage: "/queue KEY TEXT",
+        description: "save a follow-up for this Agent without running it",
+        surface: CommandSurface::Both,
+        supports_inline_args: true,
+    },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "steer",
+        usage: "/steer KEY TEXT",
+        description: "send an update to the current running Turn only",
+        surface: CommandSurface::Both,
+        supports_inline_args: true,
+    },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "interrupt",
+        usage: "/interrupt KEY TEXT",
+        description: "interrupt the running Turn with a same-Turn update",
+        surface: CommandSurface::Both,
+        supports_inline_args: true,
+    },
+    #[cfg(feature = "durable")]
+    SlashCommand {
+        name: "pending",
+        usage: "/pending [show KEY|run KEY ID|steer TURN KEY|interrupt TURN KEY|hold|resume|discard ID REV|retry TURN|stop TURN]",
+        description: "inspect queued inputs and retries; control future admission",
+        surface: CommandSurface::Both,
+        supports_inline_args: true,
     },
     #[cfg(feature = "durable")]
     SlashCommand {

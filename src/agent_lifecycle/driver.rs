@@ -811,17 +811,126 @@ impl QueueRetry {
             None => {
                 let delay = Duration::from_millis(50);
                 *pending = Some(Self {
+                    at: Self::next_check(root.as_ref(), delay),
                     root,
-                    at: Instant::now() + delay,
                     delay,
                 });
             }
         }
     }
 
+    fn next_check(root: Option<&aw_store::QueueRootWait>, contention: Duration) -> Instant {
+        // Long budget waits check only the wall clock, not the Store or provider.
+        Instant::now()
+            + root
+                .and_then(aw_store::QueueRootWait::renewal_delay)
+                .map_or(contention, |delay| delay.min(Duration::from_secs(30)))
+    }
+
     fn back_off(&mut self) {
         self.delay = (self.delay * 2).min(Duration::from_secs(1));
-        self.at = Instant::now() + self.delay;
+        self.at = Self::next_check(self.root.as_ref(), self.delay);
+    }
+}
+
+/// Blocking wake adapter for a long-lived child. Signals are hints, never
+/// custody. The original mailbox and writer transaction choose every Input.
+pub struct LiveAgentSignals {
+    receiver: mpsc::Receiver<LiveAgentCommand>,
+    wakes: usize,
+    pending_close: bool,
+}
+
+impl From<mpsc::Receiver<LiveAgentCommand>> for LiveAgentSignals {
+    fn from(receiver: mpsc::Receiver<LiveAgentCommand>) -> Self {
+        Self {
+            receiver,
+            wakes: 0,
+            pending_close: false,
+        }
+    }
+}
+
+impl LiveAgentSignals {
+    /// Retire only pre-settlement wake hints, never Inputs or Close. Call
+    /// before releasing busy and publishing new events, not at the next claim.
+    pub fn settled(&mut self, result: &Result<aw_agent_core::Turn>) {
+        if !result
+            .as_ref()
+            .is_ok_and(aw_agent_core::Turn::can_advance_queue)
+        {
+            self.wakes = 0;
+            self.pending_close |= self
+                .receiver
+                .try_iter()
+                .any(|signal| matches!(signal, LiveAgentCommand::Close));
+        }
+    }
+
+    /// Consume one wake per claimed Turn. Close interrupts a wait for renewal.
+    pub fn claim(
+        &mut self,
+        control: &LiveAgentControl,
+        owner: &actor_owner::Service,
+        agent: &Agent,
+        selection: &ProviderSelection,
+    ) -> Result<Option<aw_store::QueueExecutionPermit>> {
+        use aw_store::QueueAdmission;
+        let disconnected = || Error::Conflict("stable Agent wake channel disconnected");
+        if std::mem::take(&mut self.pending_close) {
+            return Ok(None);
+        }
+        let mut retry = None;
+        loop {
+            if control.is_closing() || self.wakes == 0 {
+                match self.receiver.recv().map_err(|_| disconnected())? {
+                    LiveAgentCommand::Close => return Ok(None),
+                    LiveAgentCommand::Wake if control.is_closing() => continue,
+                    LiveAgentCommand::Wake => self.wakes = 1,
+                }
+            }
+            let admission = selection.revalidate().and_then(|_| {
+                owner.admit_for_driver(
+                    agent,
+                    selection.identity(),
+                    aw_store::QueueDriverInput::Next,
+                )
+            });
+            match admission {
+                Ok(QueueAdmission::Claimed(permit)) => {
+                    self.wakes -= 1;
+                    return Ok(Some(permit));
+                }
+                Ok(QueueAdmission::Deferred(root)) => QueueRetry::schedule(&mut retry, Some(root)),
+                Ok(QueueAdmission::StoreBusy(_)) => QueueRetry::schedule(&mut retry, None),
+                Ok(QueueAdmission::Idle) | Err(_) => {
+                    // No retry on denied, changed or ambiguous custody.
+                    self.wakes = 0;
+                    retry = None;
+                    continue;
+                }
+            }
+            let Some(wait) = retry.as_mut() else { continue };
+            loop {
+                let timeout = wait.at.saturating_duration_since(Instant::now());
+                match self.receiver.recv_timeout(timeout) {
+                    Ok(LiveAgentCommand::Close) => return Ok(None),
+                    Ok(LiveAgentCommand::Wake) => self.wakes = self.wakes.saturating_add(1),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(disconnected()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if wait
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| root.renewal_delay().is_some())
+                        {
+                            wait.back_off();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1082,10 +1191,11 @@ fn drive(
                     QueueWork::Initial(id) => aw_store::QueueDriverInput::Created(id),
                     QueueWork::ChildSend(send) => aw_store::QueueDriverInput::ChildSend(send),
                 };
-                let permit = match close
-                    .owner
-                    .admit_for_driver(&agent, selected.identity(), input)
-                {
+                let permit = match selected.revalidate().and_then(|_| {
+                    close
+                        .owner
+                        .admit_for_driver(&agent, selected.identity(), input)
+                }) {
                     Ok(aw_store::QueueAdmission::Claimed(permit)) => {
                         queue_retry = None;
                         permit
@@ -1166,6 +1276,13 @@ fn drive(
                     }
                 }
             });
+            let answered = matches!(&ran, Ok(Some(turn)) if turn.can_advance_queue());
+            if !answered {
+                // A mailbox ACK or a failed Turn is not an answer. Retire
+                // coalesced drain hints before releasing busy; preserve the
+                // pending head for a fresh wake, never replay this Input.
+                wake.queue_woken.store(false, Ordering::Release);
+            }
             drop(guard);
             source_at = Instant::now();
             let _ = runtime.block_on(
@@ -1174,7 +1291,7 @@ fn drive(
                     &close.canonical_ref,
                 ),
             );
-            if !matches!(queue_work, Some(QueueWork::Drain)) || ran.is_err() {
+            if !matches!(queue_work, Some(QueueWork::Drain)) || !answered {
                 queue_work = None;
                 break;
             }

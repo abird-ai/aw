@@ -62,6 +62,7 @@ pub struct QueueRootWait {
     store: SessionStore,
     session: String,
     identity: Box<InvocationIdentity>,
+    not_before: Option<i64>,
 }
 
 impl QueueRootWait {
@@ -70,10 +71,26 @@ impl QueueRootWait {
             store: store.clone(),
             session: session.into(),
             identity: Box::new(identity.clone()),
+            not_before: None,
         }
     }
 
+    pub(crate) fn until_renewal(mut self, due: i64) -> Self {
+        self.not_before = Some(due);
+        self
+    }
+
+    /// Relative hint only. Always recheck the original absolute UTC threshold
+    /// and let a new claim transaction check every applicable rule.
+    pub fn renewal_delay(&self) -> Option<std::time::Duration> {
+        let micros = self.not_before?.saturating_sub(now());
+        (micros > 0).then(|| std::time::Duration::from_micros(micros as u64))
+    }
+
     pub fn blocked(&self) -> Result<bool> {
+        if self.renewal_delay().is_some() {
+            return Ok(true);
+        }
         match self.check_blocked() {
             Err(error) if coordination::queue_store_contention(&error) => Ok(true),
             result => result,

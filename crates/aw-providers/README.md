@@ -225,6 +225,39 @@ Within each owner: `all` → `kinds.openai` (exact API kind) →
 preference. IDs and canonical project roots match exactly. No directory
 search, project-controlled file or inferred membership.
 
+### Retry before dispatch
+
+```toml
+[model_policy.organization]
+pre_dispatch_retries = 2
+pre_dispatch_delay_ms = 2000
+
+[model_policy.workspaces.lab]
+max_pre_dispatch_retries = 1
+
+[model_policy.users.alice.workspaces.lab]
+pre_dispatch_retries = 0
+```
+
+Use these at the scope level, not inside model defaults. Omit to inherit.
+The last matching preference wins; every matching ceiling binds. Both are
+0–2 extra attempts per model round. Here Alice opts out in lab; other lab
+users inherit one unless they set a lower value. Explicit CLI requests above
+the ceiling fail instead of silently clamping. `FileConfig::retry_settings`
+returns the effective policy and sources. The first delay resolves separately
+(0–60000 ms, default 2000); the second doubles up to 60000 ms. Both share
+the original deadline and can be cancelled. Zero delay means immediate,
+not disabled.
+
+The stock HTTP adapter recognizes a refused connection **before** request
+dispatch, except for a private Responses round already marked unconfirmed.
+Transport retries and redirects are off. A timeout, HTTP response or partial
+output never proves non-dispatch. For separately authorized durable retries,
+a 429 needs a recognized rate-limit code and a valid `Retry-After`. An
+ambiguous 429, exhausted quota or payment failure does not trigger a probe.
+The parser reads at most 16 KiB of error data within 500 ms and keeps no
+response text.
+
 ### Manage only the settings that need it
 
 ```toml

@@ -130,22 +130,28 @@ impl Feedback {
         Ok(())
     }
 
-    pub fn present(&mut self, ui: &UiConfig) -> Result<Option<String>> {
+    pub(crate) fn take_text(&mut self) -> Option<String> {
         let Output {
-            bytes,
-            truncated,
-            help,
+            bytes, truncated, ..
         } = std::mem::take(&mut self.pending);
         if bytes.is_empty() {
-            return Ok(None);
+            return None;
         }
         let raw = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
         let mut text = aw_editor::display(raw.trim_matches('\n'));
         if truncated {
             text.push_str("\n[output truncated]");
-        } else if text.trim().is_empty() {
+        }
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    pub fn present(&mut self, ui: &UiConfig) -> Result<Option<String>> {
+        let truncated = self.pending.truncated;
+        let help = self.pending.help;
+        let Some(text) = self.take_text() else {
             return Ok(None);
-        } else if !text.contains('\n') {
+        };
+        if !truncated && !text.contains('\n') {
             // Leave room for the Agent inset and a possible second notice row.
             let limit = crossterm::terminal::size().map_or(100, |(cols, _)| {
                 (usize::from(cols.saturating_sub(4)) * 2).clamp(16, 100)

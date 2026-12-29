@@ -7,6 +7,7 @@
 pub mod accounts;
 pub mod agent;
 pub mod auxiliary;
+pub mod budget;
 pub mod cancellation;
 pub mod compaction;
 pub mod completion;
@@ -24,6 +25,7 @@ pub mod harness;
 pub mod hook_registry;
 /// One typed nonblocking Next/Defer hook service; no alternate Agent engine.
 pub mod hooks;
+pub mod input_history;
 pub mod instructions;
 pub mod journal;
 pub mod limits;

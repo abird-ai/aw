@@ -704,6 +704,19 @@ impl Ui {
 
     pub(super) fn apply_background_result(&mut self, result: UiBackgroundResult) {
         match result {
+            UiBackgroundResult::InputReceipt(result) => {
+                self.input_pending = false;
+                self.notice = match result {
+                    Ok((line, message)) => {
+                        if self.draft.text() == line {
+                            self.draft = Editor::default();
+                            self.composer.reset_after_external_edit();
+                        }
+                        message
+                    }
+                    Err(error) => format!("{error} · draft kept; check /pending"),
+                };
+            }
             #[cfg(target_os = "linux")]
             UiBackgroundResult::CheckedEdits(reply) => self.apply_checked_edits(reply),
             UiBackgroundResult::StartHere {

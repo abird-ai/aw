@@ -316,6 +316,32 @@ async fn user_opted_pre_dispatch_attempts_are_individually_journaled_and_bound()
     );
 }
 #[tokio::test]
+async fn cancelling_backoff_never_starts_the_next_attempt() -> Result<()> {
+    let (mut host, count, history) = agent(2, false, false, 2);
+    host.set_pre_dispatch_policy(aw_agent_core::PreDispatchRetryPolicy {
+        pre_dispatch_retries: 2,
+        initial_delay_ms: 60_000,
+    })?;
+    let cancel = aw_agent_core::CancellationToken::new();
+    let run = host.prompt("hello", cancel.cancelled(), |event| {
+        if matches!(event, AgentEvent::InvocationFinished { .. }) {
+            cancel.cancel();
+        }
+        Ok(())
+    });
+    let turn = tokio::time::timeout(std::time::Duration::from_secs(2), run)
+        .await
+        .expect("long backoff must be interruptible")?;
+    assert_eq!(turn.outcome, Outcome::Cancelled);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *history.lock().unwrap(),
+        ["turn", "start:1", "finish:1:not_dispatched", "finished"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn default_retry_off_and_after_exhaustion_are_not_silent() {
     let (mut host, count, _) = agent(2, false, false, 0);
     let turn = host.prompt("x", pending(), |_| Ok(())).await.unwrap();

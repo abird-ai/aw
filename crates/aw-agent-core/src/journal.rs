@@ -1075,6 +1075,14 @@ pub trait TurnJournal: Send + Sync {
         })
     }
 
+    /// Settlement-only evidence, never a new effect or an authorization.
+    fn finish_with_failure<'a>(
+        &'a self,
+        turn: Turn,
+        _failure: Option<crate::retry::FailureEvidence>,
+    ) -> JournalFuture<'a, ()> {
+        self.finish(turn)
+    }
     fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()>;
     fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()>;
 }

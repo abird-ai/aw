@@ -35,6 +35,15 @@ impl Default for RetryPolicy {
     }
 }
 impl RetryPolicy {
+    pub(crate) fn due_at(&self, at: i64, attempts: u32) -> i64 {
+        let delay = aw_agent_core::retry::backoff_ms(
+            self.initial_backoff_ms,
+            self.max_backoff_ms,
+            attempts,
+        );
+        at.saturating_add(i64::try_from(delay.saturating_mul(1000)).unwrap_or(i64::MAX))
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.max_attempts == 0 || self.max_attempts > 16 {
             return Err(Error::Config("retry max_attempts must be 1..16".into()));
@@ -87,6 +96,103 @@ pub struct DurableOperation {
     pub attempts: u32,
     pub unknown_attempts: u32,
     pub next_retry_at: Option<i64>,
+}
+
+/// Metadata only. An outstanding claim is not evidence of execution.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingRetry {
+    pub turn: u64,
+    pub next_attempt: u32,
+    pub claimed: bool,
+    /// Absolute Unix microseconds, including a provider's lower bound.
+    pub due_at: i64,
+    pub unknown_attempts: u32,
+}
+
+impl SessionHandle {
+    /// Earliest outstanding autonomous retries for this actor and branch.
+    /// Never acquire a claim or read private prompt text to display status.
+    pub fn pending_retries(&self, limit: usize) -> Result<Vec<PendingRetry>> {
+        if !(1..=128).contains(&limit) {
+            return Err(Error::Limit("expected 1..128 pending retries"));
+        }
+        let branch = self.branch()?;
+        let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        self.store().read_agent_snapshot(|tx| {
+            crate::agent_owner::authorize_permission(tx, self.actor(), key, AgentPermission::View)?;
+            let mut q = db(tx.prepare(
+                "SELECT r.turn_id,s.next_attempt_no,s.state='claimed',s.due_at,
+                 (SELECT count(*) FROM llm_attempts a WHERE a.operation_id=o.id AND a.dispatch_state='unknown')
+                 FROM retry_schedules s JOIN llm_operations o ON o.id=s.operation_id
+                 JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
+                 WHERE r.session_id=?1 AND r.branch_id=?2 AND o.session_id=?1 AND o.actor=?3
+                   AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')
+                 ORDER BY s.due_at,s.operation_id LIMIT ?4",
+            ))?;
+            let rows = db(q.query_map(params![key.session, key.branch, self.actor().as_str(), limit], |r| {
+                Ok(PendingRetry { turn:r.get(0)?, next_attempt:r.get(1)?, claimed:r.get(2)?,
+                    due_at:r.get(3)?, unknown_attempts:r.get(4)? })
+            }))?;
+            let mut pending = Vec::new();
+            for row in rows {
+                let retry = db(row)?;
+                if crate::turn_observation::metadata_for_view_in(tx,self.actor(),key,retry.turn)?.is_some() {
+                    pending.push(retry);
+                }
+            }
+            Ok(pending)
+        })
+    }
+
+    /// Acquire only this Turn's due retry. An unrelated Session's overdue
+    /// or blocked retry must not consume this owner's wake.
+    pub fn claim_pending_retry(
+        &self,
+        turn: u64,
+        client_id: &str,
+        at: i64,
+    ) -> Result<Option<RetryClaim>> {
+        let branch = self.branch()?;
+        self.store().claim_retry(
+            self.actor(),
+            client_id,
+            at,
+            Some((
+                crate::agent_owner::AgentKey::new(self.session_id(), &branch.id),
+                turn,
+            )),
+        )
+    }
+
+    /// Stop only a wait originating on this branch, not a sibling's Turn.
+    pub fn stop_pending_retry(&self, turn: u64) -> Result<()> {
+        self.store().stop_retry(
+            self.actor(),
+            self.session_id(),
+            turn,
+            Some(&self.branch()?.id),
+        )
+    }
+}
+
+/// A live, Store-bound claim. A serialized operation alone cannot authorize retry.
+pub struct RetryClaim {
+    pub(crate) operation: DurableOperation,
+    pub(crate) owner: WeakSessionStore,
+    pub(crate) fence: RetryFence,
+}
+
+#[derive(Clone)]
+pub(crate) struct RetryFence {
+    pub client: String,
+    pub generation: i64,
+    pub next: u32,
+}
+
+impl RetryClaim {
+    pub fn operation(&self) -> &DurableOperation {
+        &self.operation
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -457,6 +563,34 @@ pub(crate) fn require_retry_actor(caller: &PrincipalId, original: &str) -> Resul
         return Err(Error::Denied("retry must retain its original actor"));
     }
     Ok(())
+}
+
+/// A retry fork is not a way to evade a hold or grant withdrawal on
+/// either the original Agent or the latest attempt's Agent.
+pub(crate) fn require_retry_admission_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    session: &str,
+    operation: &str,
+) -> Result<String> {
+    let (origin, latest): (String, String) = db(c.query_row(
+        "SELECT o.origin_branch_id,r.branch_id FROM llm_operations o
+         JOIN runs r ON r.operation_id=o.id AND r.session_id=o.session_id
+         WHERE o.id=?1 AND o.session_id=?2 ORDER BY r.attempt_no DESC LIMIT 1",
+        params![operation, session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ))?;
+    let require = |branch: &str| -> Result<()> {
+        let key = crate::agent_owner::AgentKey::new(session, branch);
+        crate::agent_owner::authorize_permission(c, actor, key, AgentPermission::Submit)?;
+        crate::agent_owner::require_open_admission(c, key)?;
+        crate::model_agent_pause::require_future_admission(c, session, branch)
+    };
+    require(&origin)?;
+    if origin != latest {
+        require(&latest)?;
+    }
+    Ok(latest)
 }
 
 fn retryable_operation_in(
@@ -1267,6 +1401,7 @@ impl SessionStore {
             |r| r.get(0),
         ))?;
         check_interactive_retry(actor, &original, &policy, &state, attempts)?;
+        require_retry_admission_in(&tx, actor, &session, operation)?;
         let next = attempts + 1;
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,next,now()]))?;
         let txid = tx_id()?;
@@ -1291,7 +1426,9 @@ impl SessionStore {
     ) -> Result<DurableOperation> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (session, state, p, _) = retryable_operation_in(&tx, actor, operation)?;
+        let (session, state, p, original) = retryable_operation_in(&tx, actor, operation)?;
+        require_retry_actor(actor, &original)?;
+        p.validate()?;
         if !matches!(p.mode, RetryMode::Autonomous) {
             return Err(Error::Denied(
                 "interactive operation requires user-confirmed retry",
@@ -1317,13 +1454,22 @@ impl SessionStore {
                 "inspect unresolved effects before scheduling an autonomous retry",
             ));
         }
-        let shift = attempts.saturating_sub(1).min(20);
-        let factor = 1u64 << shift;
-        let delay = p
-            .initial_backoff_ms
-            .saturating_mul(factor)
-            .min(p.max_backoff_ms);
-        let due = now_micros.saturating_add((delay as i64).saturating_mul(1000));
+        // Explicit rescheduling is for the existing post-inspection path.
+        // Do not turn a live credit/credential/Stop hold, an attachment
+        // conflict or a cancelled schedule into a fresh autonomous retry.
+        let inspected: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN recovery_hints h ON h.operation_id=r.operation_id
+              AND json_extract(h.action_json,'$.run_id')=r.id
+             WHERE r.operation_id=?1 AND r.attempt_no=?2 AND r.status='interrupted'
+               AND r.attach_status='attached' AND h.kind='effects_unknown'
+               AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1))",
+            params![operation,attempts], |r| r.get(0)))?;
+        if !inspected {
+            return Err(Error::Conflict(
+                "no interrupted autonomous attempt awaits post-inspection scheduling",
+            ));
+        }
+        let due = p.due_at(now_micros, attempts);
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,due_at,next_attempt_no,updated_at) VALUES(?1,1,'scheduled',?2,?3,?4) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='scheduled',due_at=excluded.due_at,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,due,attempts+1,now()]))?;
         db(tx.execute(
             "UPDATE llm_operations SET state='retry_scheduled' WHERE id=?1",
@@ -1345,33 +1491,177 @@ impl SessionStore {
         drop(c);
         self.durable_operation(actor, operation)
     }
+    /// Disarm a pending retry of this exact Turn, including a claim whose
+    /// admission has not committed. Never cancel a later attempt or erase usage.
+    pub fn stop_autonomous_retry(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        turn: u64,
+    ) -> Result<()> {
+        self.stop_retry(actor, session, turn, None)
+    }
+
+    fn stop_retry(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        turn: u64,
+        expected_branch: Option<&str>,
+    ) -> Result<()> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        authorize(&tx, session, actor, true)?;
+        crate::workspace_writer::require_workspace_writer_for_session(&tx, session)?;
+        let (operation, branch): (String, String) = db(tx
+            .query_row(
+                "SELECT o.id,r.branch_id FROM runs r JOIN llm_operations o ON o.id=r.operation_id
+             JOIN retry_schedules s ON s.operation_id=o.id AND s.next_attempt_no=r.attempt_no+1
+             WHERE r.session_id=?1 AND r.turn_id=?2 AND o.session_id=?1 AND o.actor=?3
+              AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')",
+                params![session, turn, actor.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?
+        .ok_or(Error::Conflict(
+            "Turn has no pending autonomous retry for this actor",
+        ))?;
+        if expected_branch.is_some_and(|expected| expected != branch) {
+            return Err(Error::Conflict("Turn belongs to a different Agent"));
+        }
+        let key = crate::agent_owner::AgentKey::new(session, &branch);
+        crate::agent_owner::authorize_permission(&tx, actor, key, AgentPermission::View)?;
+        crate::turn_observation::metadata_for_view_in(&tx, actor, key, turn)?
+            .ok_or(Error::Denied("original Turn unavailable"))?;
+        if db(tx.execute(
+            "UPDATE retry_schedules SET state='cancelled',generation=generation+1,
+            claimed_by_client=NULL,claim_generation=NULL,updated_at=?2
+            WHERE operation_id=?1 AND generation<9223372036854775807",
+            params![operation, now()],
+        ))? != 1
+        {
+            return Err(Error::Limit("retry generation exhausted"));
+        }
+        db(tx.execute(
+            "UPDATE llm_operations SET state='interrupted' WHERE id=?1",
+            [&operation],
+        ))?;
+        db(tx.execute(
+            "UPDATE recovery_hints SET state='dismissed',resolved_at=?2
+            WHERE operation_id=?1 AND kind='retry_scheduled' AND state='open'",
+            params![operation, now()],
+        ))?;
+        crate::agent_owner::changed(&tx, crate::agent_owner::AgentKey::new(session, &branch))?;
+        self.commit_and_wake(tx)
+    }
+
     /// Claim one due autonomous retry using a generation-fenced durable claim.
     /// Claiming is not provider dispatch; the caller must bind the returned
     /// operation to the next admitted run before making any model call.
     pub fn claim_due_autonomous_retry(
         &self,
+        actor: &PrincipalId,
         client_id: &str,
         at: i64,
-    ) -> Result<Option<DurableOperation>> {
+    ) -> Result<Option<RetryClaim>> {
+        self.claim_retry(actor, client_id, at, None)
+    }
+
+    fn claim_retry(
+        &self,
+        actor: &PrincipalId,
+        client_id: &str,
+        at: i64,
+        target: Option<(crate::agent_owner::AgentKey<'_>, u64)>,
+    ) -> Result<Option<RetryClaim>> {
         if client_id.is_empty() || client_id.len() > 128 {
             return Err(Error::Config("invalid retry client ID".into()));
         }
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let row:Option<(String,i64)>=db(tx.query_row("SELECT operation_id,generation FROM retry_schedules WHERE state='scheduled' AND due_at IS NOT NULL AND due_at<=?1 ORDER BY due_at,operation_id LIMIT 1",[at],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
-        let Some((operation, generation)) = row else {
+        // A Run consumes its schedule atomically with attempt admission. Only
+        // an exact, still-unconsumed claim from before exclusive acquisition
+        // can be replaced. Never infer abandonment from a clock, PID or name.
+        let row: Option<(String, i64, u32)> = db(tx
+            .query_row(
+                "SELECT s.operation_id,s.generation,s.next_attempt_no FROM retry_schedules s
+             JOIN llm_operations o ON o.id=s.operation_id
+             JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
+             WHERE s.due_at<=?1 AND o.actor=?2 AND o.state='retry_scheduled'
+               AND r.attach_status='attached' AND r.status IN ('interrupted','failed')
+               AND (?4 IS NULL OR (r.session_id=?4 AND r.branch_id=?5 AND r.turn_id=?6))
+               AND (s.state='scheduled' OR (
+                 s.state='claimed' AND s.claim_generation=s.generation AND ?3>0
+                 AND (SELECT value FROM store_meta WHERE key='restore_generation')='1'
+                 AND (SELECT c.seq<=?3 AND c.actor=o.actor
+                       AND c.store_id=(SELECT value FROM store_meta WHERE key='store_id')
+                       AND json_extract(c.payload_json,'$.client_id')=s.claimed_by_client
+                       AND json_extract(c.payload_json,'$.generation')=s.generation
+                      FROM commit_log c WHERE c.entity_type='llm_operation'
+                       AND c.entity_id=o.id AND c.kind='llm.retry_claimed'
+                      ORDER BY c.seq DESC LIMIT 1)))
+             ORDER BY s.due_at,s.operation_id LIMIT 1",
+                params![
+                    at,
+                    actor.as_str(),
+                    self.inner.previous_owner_tail.get(),
+                    target.map(|(k, _)| k.session),
+                    target.map(|(k, _)| k.branch),
+                    target.map(|(_, t)| t)
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional())?;
+        let Some((operation, prior_generation, expected)) = row else {
             return Ok(None);
         };
-        let changed=db(tx.execute("UPDATE retry_schedules SET state='claimed',claimed_by_client=?1,claim_generation=generation,updated_at=?2 WHERE operation_id=?3 AND generation=?4 AND state='scheduled'",params![client_id,now(),operation,generation]))?;
+        let generation = prior_generation
+            .checked_add(1)
+            .ok_or(Error::Limit("retry generation exhausted"))?;
+        let changed = db(tx.execute(
+            "UPDATE retry_schedules SET state='claimed',claimed_by_client=?1,
+             generation=?2,claim_generation=?2,updated_at=?3
+             WHERE operation_id=?4 AND generation=?5 AND next_attempt_no=?6
+               AND state IN ('scheduled','claimed')",
+            params![
+                client_id,
+                generation,
+                now(),
+                operation,
+                prior_generation,
+                expected
+            ],
+        ))?;
         if changed != 1 {
             return Ok(None);
         }
-        let (session, actor): (String, String) = db(tx.query_row(
-            "SELECT session_id,actor FROM llm_operations WHERE id=?1",
-            [&operation],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ))?;
-        let principal = PrincipalId::new(actor)?;
+        let (session, _, policy, original) = retryable_operation_in(&tx, actor, &operation)?;
+        require_retry_actor(actor, &original)?;
+        policy.validate()?;
+        if policy.mode != RetryMode::Autonomous || !policy.retry_unknown {
+            return Err(Error::Denied("operation has no autonomous retry authority"));
+        }
+        crate::workspace_writer::require_workspace_writer_for_session(&tx, &session)?;
+        let branch = require_retry_admission_in(&tx, actor, &session, &operation)?;
+        let info = session_in(&tx, &session)?;
+        if context::needs_reconciliation_in(&tx, &info)? {
+            return Err(Error::Denied(
+                "inspect unresolved effects before claiming an autonomous retry",
+            ));
+        }
+        if let Some(block) = self.chat_budget_block(
+            &tx,
+            crate::chat_budget::ChatStep {
+                session: &session,
+                branch: &branch,
+                turn: info.next_turn,
+                actor,
+                retry: Some(&operation),
+            },
+            now(),
+        )? {
+            return Err(block.reason);
+        }
         let txid = tx_id()?;
         commit_event(
             &tx,
@@ -1379,28 +1669,48 @@ impl SessionStore {
             "llm.retry_claimed",
             "llm_operation",
             &operation,
-            Some(&principal),
+            Some(actor),
             serde_json::json!({"session_id":session,"client_id":client_id,"generation":generation}),
         )?;
+        // Read in the claim transaction. A failed projection must not strand the claim.
+        let operation = Self::durable_operation_in(&tx, actor, &operation)?;
+        let next = operation
+            .attempts
+            .checked_add(1)
+            .filter(|next| *next == expected && *next <= policy.max_attempts)
+            .ok_or(Error::Conflict(
+                "autonomous retry attempt changed or exhausted",
+            ))?;
         db(tx.commit())?;
-        drop(c);
-        Ok(Some(self.durable_operation(&principal, &operation)?))
+        Ok(Some(RetryClaim {
+            operation,
+            owner: self.downgrade(),
+            fence: RetryFence {
+                client: client_id.to_owned(),
+                generation,
+                next,
+            },
+        }))
     }
-    pub fn abandon_retry_claim(
-        &self,
-        actor: &PrincipalId,
-        operation: &str,
-        client_id: &str,
-    ) -> Result<()> {
+    /// Release just this acquisition. Advancing generation fences a late
+    /// admission even when the next claimant uses the same client ID.
+    pub fn abandon_retry_claim(&self, actor: &PrincipalId, claim: &RetryClaim) -> Result<()> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let session: String = db(tx.query_row(
-            "SELECT session_id FROM llm_operations WHERE id=?1",
-            [operation],
-            |r| r.get(0),
+        let op = claim.operation();
+        if self.downgrade() != claim.owner || actor != &op.identity.actor {
+            return Err(Error::Denied("retry requires its original Store and actor"));
+        }
+        authorize(&tx, &op.session_id, actor, true)?;
+        let fence = &claim.fence;
+        let changed = db(tx.execute(
+            "UPDATE retry_schedules SET state='scheduled',generation=generation+1,
+             claimed_by_client=NULL,claim_generation=NULL,updated_at=?1
+             WHERE operation_id=?2 AND state='claimed' AND claimed_by_client=?3
+             AND generation=?4 AND claim_generation=?4 AND next_attempt_no=?5
+             AND generation<9223372036854775807",
+            params![now(), op.id, fence.client, fence.generation, fence.next],
         ))?;
-        authorize(&tx, &session, actor, true)?;
-        let changed=db(tx.execute("UPDATE retry_schedules SET state='scheduled',claimed_by_client=NULL,claim_generation=NULL,updated_at=?1 WHERE operation_id=?2 AND state='claimed' AND claimed_by_client=?3",params![now(),operation,client_id]))?;
         if changed != 1 {
             return Err(Error::Conflict(
                 "retry claim is no longer owned by this client",

@@ -1,7 +1,6 @@
 //! Private composer actions over the original Actor's staged Input plan.
 use super::*;
 pub(super) mod question;
-use aw_host::service::InputRuntime;
 use aw_store::{
     ActorQueueView, AgentInputAdd, AgentInputIntent, AgentInputMutationOperation,
     AgentInputMutationReceipt, AgentInputMutationState, AuthoritySteerState, HostOperationReceipt,
@@ -61,26 +60,6 @@ enum Outcome {
         branch_id: String,
         queue: Option<ActorQueueView>,
     },
-}
-
-/// Staging uses the active Actor. The foreground driver owns any later queue claim.
-struct Receiver<'a> {
-    canonical: &'a str,
-    owner: Arc<crate::actor_owner::Service>,
-}
-impl InputRuntime for Receiver<'_> {
-    type Owner = crate::actor_owner::Service;
-
-    fn owner(&self, canonical: &str) -> Result<Self::Owner> {
-        if canonical != self.canonical {
-            return Err(Error::Conflict("foreground receiver changed"));
-        }
-        Ok(self.owner.as_ref().clone())
-    }
-
-    fn wake(&self, _: &str) -> Result<()> {
-        Ok(())
-    }
 }
 
 fn mutation(
@@ -217,7 +196,10 @@ fn execute_for_receipt(
             let context =
                 aw_host::CallContext::from_trusted_host(actor, canonical, &target.project_ref)?;
             let service = aw_host::Service::from_store(store.clone());
-            let receiver = Receiver { canonical, owner };
+            let receiver = crate::actor_owner::ForegroundReceiver {
+                canonical,
+                owner: &owner,
+            };
             let inputs = service.inputs(&receiver);
             let publish = || {
                 let item = AgentInputAdd {

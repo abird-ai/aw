@@ -157,6 +157,11 @@ pub enum Input<'a> {
     Help,
     New,
     History,
+    Prompts(Option<&'a str>),
+    #[cfg(feature = "durable")]
+    Queue(&'a str),
+    #[cfg(feature = "durable")]
+    RunPending(&'a str),
     Quit,
     Retry,
     Title(Option<&'a str>),
@@ -181,6 +186,15 @@ pub fn parse_input(line: &str) -> Input<'_> {
         ("/help", None) => Input::Help,
         ("/new", None) => Input::New,
         ("/history", None) => Input::History,
+        ("/prompts", v) => Input::Prompts(v),
+        #[cfg(feature = "durable")]
+        ("/queue", v) => Input::Queue(v.unwrap_or("")),
+        #[cfg(feature = "durable")]
+        ("/pending", Some(args))
+            if matches!(args.split_whitespace().next(), Some("run" | "retry")) =>
+        {
+            Input::RunPending(args)
+        }
         ("/quit" | "/exit", None) => Input::Quit,
         ("/retry", None) => Input::Retry,
         ("/title", v) => Input::Title(v),

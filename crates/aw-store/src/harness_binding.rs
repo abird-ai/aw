@@ -888,6 +888,7 @@ pub(crate) fn retry_constraint_in(
     connection: &Connection,
     caller: &PrincipalId,
     operation: &str,
+    claim: Option<&crate::durability::RetryFence>,
 ) -> Result<HarnessConstraint> {
     let row: Option<(String, String, String, String, String)> = db(connection
         .query_row(
@@ -910,6 +911,7 @@ pub(crate) fn retry_constraint_in(
     ))?;
     crate::authorize(connection, &session, caller, true)?;
     crate::durability::require_retry_actor(caller, &actor)?;
+    crate::durability::require_retry_admission_in(connection, caller, &session, operation)?;
     crate::context::authorize_node(connection, &session, &head, caller)?;
     if !matches!(
         state.as_str(),
@@ -919,33 +921,44 @@ pub(crate) fn retry_constraint_in(
     }
     let policy: crate::RetryPolicy = crate::decode(&policy)?;
     policy.validate()?;
-    let schedule: Option<String> = db(connection
-        .query_row(
-            "SELECT state FROM retry_schedules WHERE operation_id=?1",
-            [operation],
-            |row| row.get(0),
-        )
-        .optional())?;
-    match policy.mode {
-        crate::RetryMode::Interactive if schedule.as_deref() != Some("waiting_user") => {
-            return Err(Error::Denied(
-                "interactive retry requires its original authorization",
-            ));
-        }
-        crate::RetryMode::Autonomous if schedule.as_deref() != Some("claimed") => {
-            return Err(Error::Denied(
-                "autonomous retry requires its original due claim",
-            ));
-        }
-        _ => {}
-    }
     let attempts: u32 = db(connection.query_row(
         "SELECT count(*) FROM llm_attempts WHERE operation_id=?1",
         [operation],
         |row| row.get(0),
     ))?;
-    if attempts >= policy.max_attempts.max(1) {
+    if attempts >= policy.max_attempts {
         return Err(Error::Conflict("retry policy exhausted before dispatch"));
+    }
+    let authorized: bool = match (policy.mode, claim) {
+        // Recovery can offer an interactive retry. Only authorize_retry
+        // records the original actor's confirmation for this exact attempt.
+        (crate::RetryMode::Interactive, None) => db(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM retry_schedules s JOIN commit_log c
+             ON c.entity_type='llm_operation' AND c.entity_id=s.operation_id
+             WHERE s.operation_id=?1 AND s.state='waiting_user' AND s.next_attempt_no=?2
+             AND c.kind='llm.retry_authorized' AND c.actor=?3
+             AND c.store_id=(SELECT value FROM store_meta WHERE key='store_id')
+             AND json_extract(c.payload_json,'$.next_attempt')=s.next_attempt_no)",
+            params![operation, attempts + 1, caller.as_str()],
+            |row| row.get(0),
+        ))?,
+        (crate::RetryMode::Autonomous, Some(fence))
+            if policy.retry_unknown && fence.next == attempts + 1 =>
+        {
+            db(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1
+             AND state='claimed' AND claimed_by_client=?2 AND claim_generation=?3
+             AND generation=?3 AND next_attempt_no=?4)",
+                params![operation, fence.client, fence.generation, fence.next],
+                |row| row.get(0),
+            ))?
+        }
+        _ => false,
+    };
+    if !authorized {
+        return Err(Error::Denied(
+            "retry requires the original authorization or current due claim",
+        ));
     }
     let run: String = db(connection
         .query_row(

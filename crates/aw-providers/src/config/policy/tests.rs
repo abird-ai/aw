@@ -3,6 +3,47 @@ use crate::catalog::{ModelInfo, ModelOrigin, ModelView};
 use crate::config::{parse, CompactMethod, ProviderKind, RouterReasoning};
 
 #[test]
+fn scoped_retry_preferences_respect_zero_and_intersect_shared_ceilings() -> Result<()> {
+    let mut file = parse(
+        r#"
+[model_policy.organization]
+pre_dispatch_retries = 2
+pre_dispatch_delay_ms = 500
+[model_policy.workspaces.lab]
+max_pre_dispatch_retries = 1
+pre_dispatch_delay_ms = 0
+[model_policy.user]
+pre_dispatch_retries = 0
+[model_policy.users.alice.workspaces.lab]
+pre_dispatch_retries = 2
+max_pre_dispatch_retries = 2
+"#,
+        None,
+    )?;
+    assert_eq!(file.retry_settings(None)?.policy.pre_dispatch_retries, 0);
+    file.model_scope.user = Some(aw_agent_core::PrincipalId::new("alice")?);
+    file.model_scope.workspace = Some("lab".into());
+    let effective = file.retry_settings(None)?;
+    assert_eq!(effective.policy.pre_dispatch_retries, 1);
+    assert_eq!(effective.policy.initial_delay_ms, 0);
+    assert_eq!(effective.delay_source, Some(PolicySource::Workspace));
+    assert_eq!(effective.source, Some(PolicySource::UserWorkspace));
+    assert_eq!(effective.limited_by, Some(PolicySource::Workspace));
+    assert_eq!(file.retry_settings(Some(0))?.policy.pre_dispatch_retries, 0);
+    assert!(file.retry_settings(Some(2)).is_err());
+    file.model_scope.workspace = None;
+    assert_eq!(file.retry_settings(None)?.policy.initial_delay_ms, 500);
+    assert!(parse("[model_policy.user]\npre_dispatch_delay_ms=60001", None).is_err());
+    assert_eq!(file.retry_settings(Some(2))?.policy.pre_dispatch_retries, 2);
+    assert!(parse("[model_policy.user]\npre_dispatch_retries=3", None).is_err());
+    assert_eq!(
+        parse(&toml::to_string(&file).unwrap(), None)?.model_policy,
+        file.model_policy
+    );
+    Ok(())
+}
+
+#[test]
 fn personal_preferences_follow_the_target_without_bypassing_shared_policy() -> Result<()> {
     let mut file = parse(
         r#"

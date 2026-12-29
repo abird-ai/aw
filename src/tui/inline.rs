@@ -1395,7 +1395,7 @@ impl OwnedPresenter {
 
     pub fn stream_turn<F>(
         &mut self,
-        initial_draft: String,
+        publisher: Option<super::live_input::Publisher>,
         context: ComposerContext<'_>,
         turns: &[aw::conversation::Turn],
         prompt: &str,
@@ -1415,9 +1415,6 @@ impl OwnedPresenter {
         let (tx, rx) = mpsc::channel::<aw::AgentEvent>();
         let mut live = LiveTurn::default();
         let mut editor = Editor::default();
-        editor
-            .set(initial_draft)
-            .map_err(|e| Error::Config(e.to_string()))?;
         let mut interaction = ComposerInteraction::default();
         let focus = self.deferred_focus.take();
         let mut show_keymap = focus.as_ref().is_some_and(|focus| focus.keymap);
@@ -1430,7 +1427,17 @@ impl OwnedPresenter {
         }
         std::thread::scope(|scope| -> Result<StreamOutcome> {
             let handle = scope.spawn(move || worker(tx, worker_cancel));
-            while !handle.is_finished() {
+            let mut publication = super::live_input::Publication::default();
+            let mut receipt = None;
+            while !handle.is_finished() || publication.pending() {
+                if let Some(message) = publication.poll(&mut editor) {
+                    interaction.reset_after_external_edit();
+                    self.notice.clone_from(&message);
+                    receipt = Some(message);
+                }
+                if handle.is_finished() && !publication.pending() {
+                    break;
+                }
                 live.elapsed = started.elapsed();
                 while let Ok(event) = rx.try_recv() {
                     live.event(&event, started);
@@ -1590,9 +1597,9 @@ impl OwnedPresenter {
                                 continue;
                             }
                             ComposerAction::SubmitWhileBusy | ComposerAction::Submit(_) => {
-                                self.notice =
-                                    "Current turn is still running; draft kept for the next turn"
-                                        .into();
+                                self.notice = publication.submit(scope, &publisher, &editor)
+                                    .unwrap_or("Current turn is still running; draft kept for the next turn")
+                                    .into();
                                 continue;
                             }
                         }
@@ -1608,7 +1615,7 @@ impl OwnedPresenter {
                 .join()
                 .map_err(|_| Error::Storage("owned Agent model worker panicked"))?;
             match &turn {
-                Ok(_) => self.notice.clear(),
+                Ok(_) => self.notice = receipt.unwrap_or_default(),
                 Err(error) => {
                     self.notice = format!("aw: {}", crate::terminal::safe_text(&error.to_string()))
                 }
@@ -2052,7 +2059,7 @@ impl ScrollbackPresenter {
 
     pub fn stream_turn<F>(
         &mut self,
-        initial_draft: String,
+        publisher: Option<super::live_input::Publisher>,
         context: ComposerContext<'_>,
         prompt: &str,
         mut ui: aw::config::UiConfig,
@@ -2072,9 +2079,6 @@ impl ScrollbackPresenter {
         let (tx, rx) = mpsc::channel::<aw::AgentEvent>();
         let mut live = LiveTurn::default();
         let mut editor = Editor::default();
-        editor
-            .set(initial_draft)
-            .map_err(|e| Error::Config(e.to_string()))?;
         let mut interaction = ComposerInteraction::default();
         let focus = self.deferred_focus.take();
         let mut show_keymap = focus.as_ref().is_some_and(|focus| focus.keymap);
@@ -2084,7 +2088,17 @@ impl ScrollbackPresenter {
 
         std::thread::scope(|scope| -> Result<StreamOutcome> {
             let handle = scope.spawn(move || worker(tx, worker_cancel));
-            while !handle.is_finished() {
+            let mut publication = super::live_input::Publication::default();
+            let mut receipt = None;
+            while !handle.is_finished() || publication.pending() {
+                if let Some(message) = publication.poll(&mut editor) {
+                    interaction.reset_after_external_edit();
+                    self.notice.clone_from(&message);
+                    receipt = Some(message);
+                }
+                if handle.is_finished() && !publication.pending() {
+                    break;
+                }
                 live.elapsed = started.elapsed();
                 while let Ok(event) = rx.try_recv() {
                     live.event(&event, started);
@@ -2234,9 +2248,9 @@ impl ScrollbackPresenter {
                                 continue;
                             }
                             ComposerAction::SubmitWhileBusy | ComposerAction::Submit(_) => {
-                                self.notice =
-                                    "Current turn is still running; draft kept for the next turn"
-                                        .into();
+                                self.notice = publication.submit(scope, &publisher, &editor)
+                                    .unwrap_or("Current turn is still running; draft kept for the next turn")
+                                    .into();
                                 continue;
                             }
                         }
@@ -2259,7 +2273,7 @@ impl ScrollbackPresenter {
                 );
                 insert_final_turn(&mut self.terminal, completed_turn, &stats, &ui)?;
                 self.primary.committed();
-                self.notice.clear();
+                self.notice = receipt.unwrap_or_default();
             } else if let Err(error) = &turn {
                 self.notice = format!("aw: {}", crate::terminal::safe_text(&error.to_string()));
             }
@@ -2333,7 +2347,7 @@ impl AgentPresenter {
 
     pub fn stream_turn<F>(
         &mut self,
-        initial_draft: String,
+        publisher: Option<super::live_input::Publisher>,
         context: ComposerContext<'_>,
         turns: &[aw::conversation::Turn],
         prompt: &str,
@@ -2348,13 +2362,11 @@ impl AgentPresenter {
             + Send,
     {
         match self {
-            Self::Compat(compat) => compat.stream_turn(initial_draft, context, ui, worker),
+            Self::Compat(compat) => compat.stream_turn(publisher, context, ui, worker),
             Self::Scrollback(scrollback) => {
-                scrollback.stream_turn(initial_draft, context, prompt, ui, worker)
+                scrollback.stream_turn(publisher, context, prompt, ui, worker)
             }
-            Self::Owned(owned) => {
-                owned.stream_turn(initial_draft, context, turns, prompt, ui, worker)
-            }
+            Self::Owned(owned) => owned.stream_turn(publisher, context, turns, prompt, ui, worker),
         }
     }
 }

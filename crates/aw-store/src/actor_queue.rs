@@ -146,6 +146,22 @@ pub struct ActorQueueFact {
 }
 
 impl ActorQueueFact {
+    // A claim reserves a number. Only journal admission binds it to this Input.
+    pub(crate) fn witnessed_turn_in(&self, c: &rusqlite::Connection) -> Result<Option<u64>> {
+        let Some(claim) = &self.claim else {
+            return Ok(None);
+        };
+        let r = &self.request;
+        let matched = crate::queue_execution::run_matches_input_in(
+            c,
+            &r.session_id,
+            &r.branch_id,
+            claim.turn_id,
+            &r.request_id,
+        )?;
+        Ok((matched == Some(true)).then_some(claim.turn_id))
+    }
+
     pub(super) fn is_original_custody(&self) -> bool {
         self.revision == 1
             && self.state == QueueState::Pending
@@ -330,7 +346,7 @@ pub enum QueueDriverInput<'a> {
     Followup(&'a crate::PublishedFollowup),
 }
 
-/// Native queue admission. Root and Store contention retain an unclaimed Input.
+/// Native queue admission. Root, budget and Store waits retain an unclaimed Input.
 pub enum QueueAdmission<T> {
     Idle,
     Deferred(crate::QueueRootWait),
@@ -1230,6 +1246,128 @@ impl PreparedQueueCustody {
     }
 }
 
+/// Metadata for one exact, disclosed native Run. No prompt or answer text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputExecution {
+    pub turn: u64,
+    pub status: crate::TurnStatus,
+    pub attachment: crate::TurnAttachment,
+    pub provider_dispatch_unknown: bool,
+}
+
+#[derive(Debug)]
+pub struct InputDelivery {
+    pub request_id: String,
+    pub state: QueueState,
+    /// Absent for an unwitnessed or unavailable Run, even if delivery settled.
+    pub execution: Option<InputExecution>,
+}
+
+#[derive(Debug)]
+pub struct InputActivity {
+    /// Original enqueue order across this branch's recipient sites.
+    pub outstanding: Vec<ActorQueueView>,
+    /// Up to eight terminal deliveries, newest first. Not an execution queue.
+    pub recent: Vec<InputDelivery>,
+    pub latest_run: Option<InputExecution>,
+    pub needs_reconciliation: bool,
+}
+
+impl crate::SessionHandle {
+    /// Branch-local observation. Never open ciphertext, claim work or infer
+    /// an answer from mailbox settlement, the latest Turn or prompt equality.
+    pub fn input_activity(&self) -> Result<InputActivity> {
+        const RECENT: usize = 8;
+        let branch = self.branch()?;
+        let session = self.session_id();
+        let actor = self.actor();
+        self.store().read_agent_snapshot(|tx| {
+            require_metadata_owner_in(tx, actor, session)?;
+            let key = crate::agent_owner::AgentKey::new(session, &branch.id);
+            crate::agent_owner::authorize_permission(tx, actor, key, crate::AgentPermission::View)?;
+            let mut order = MailboxOrder::default();
+            let mut recent = std::collections::VecDeque::new();
+            scan_events(tx, session, |fact| {
+                let outstanding = fact.outstanding_on(session, &branch.id);
+                if fact.request.session_id == session
+                    && fact.request.branch_id == branch.id
+                    && matches!(fact.state, QueueState::Settled | QueueState::Inspected)
+                {
+                    order.live.remove(&fact.request.request_id);
+                    if recent.len() == RECENT {
+                        recent.pop_back();
+                    }
+                    recent.push_front(fact);
+                } else {
+                    order.record(fact, outstanding);
+                }
+            })?;
+            let mut pending: Vec<_> = order.live.into_values().collect();
+            pending.sort_unstable_by_key(|(position, _)| *position);
+            let outstanding = pending
+                .into_iter()
+                .map(|(_, fact)| ActorQueueView::from(&fact))
+                .collect();
+            let observe = |turn| {
+                match crate::turn_observation::metadata_for_view_in(tx, actor, key, turn) {
+                    Ok(Some(run)) => Ok(Some(InputExecution {
+                        turn,
+                        status: run.status,
+                        attachment: run.attachment,
+                        provider_dispatch_unknown: run.provider_dispatch_unknown,
+                    })),
+                    // Losing a source must not hide unrelated mailbox entries.
+                    Ok(None) | Err(Error::Denied(_)) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            };
+            let latest: Option<u64> = db(tx.query_row(
+                "SELECT max(turn_id) FROM runs WHERE session_id=?1 AND branch_id=?2",
+                params![session, branch.id],
+                |r| r.get(0),
+            ))?;
+            let latest_run = latest.map(observe).transpose()?.flatten();
+            let recent = recent
+                .into_iter()
+                .map(|fact| {
+                    let execution = match fact.witnessed_turn_in(tx)? {
+                        Some(turn) if Some(turn) == latest => latest_run,
+                        Some(turn) => observe(turn)?,
+                        None => None,
+                    };
+                    Ok(InputDelivery {
+                        request_id: fact.request.request_id,
+                        state: fact.state,
+                        execution,
+                    })
+                })
+                .collect::<Result<_>>()?;
+            Ok(InputActivity {
+                outstanding,
+                recent,
+                latest_run,
+                needs_reconciliation: crate::context::needs_reconciliation_in(
+                    tx,
+                    &session_in(tx, session)?,
+                )?,
+            })
+        })
+    }
+
+    /// Discard only the displayed revision of an unclaimed Input on this
+    /// branch. Never substitute an intervening edit or a sibling's Input.
+    pub fn discard_pending_input(&self, id: &str, revision: u64, writer_epoch: u64) -> Result<()> {
+        self.store().delete_pending(
+            self.actor(),
+            self.session_id(),
+            id,
+            writer_epoch,
+            Some((&self.branch()?.id, revision)),
+        )?;
+        Ok(())
+    }
+}
+
 impl SessionStore {
     pub(crate) fn write_prepared_queue_custody(
         &self,
@@ -1868,6 +2006,26 @@ impl SessionStore {
             Some(agent),
             input,
             |tx, process, turn, selected| {
+                // Preserve the pending head, payload and ordering during a budget wait.
+                if let Some(block) = self.chat_budget_block(
+                    tx,
+                    crate::chat_budget::ChatStep {
+                        session: &scope.session_id,
+                        branch: &scope.branch_id,
+                        turn,
+                        actor: &identity.actor,
+                        retry: None,
+                    },
+                    crate::now(),
+                )? {
+                    let Some(due) = block.renews_at else {
+                        return Err(block.reason);
+                    };
+                    return Ok(ControlFlow::Break(
+                        crate::QueueRootWait::new(self, &scope.session_id, identity)
+                            .until_renewal(due),
+                    ));
+                }
                 let reservation = crate::queue_execution::reserve_in(
                     tx,
                     process,
@@ -1912,7 +2070,22 @@ impl SessionStore {
             source,
             receiver,
             QueueDriverInput::Next,
-            |_, _, _, _| Ok(ControlFlow::Continue(())),
+            |tx, _, turn, _| {
+                if let Some(block) = self.chat_budget_block(
+                    tx,
+                    crate::chat_budget::ChatStep {
+                        session,
+                        branch,
+                        turn,
+                        actor: owner,
+                        retry: None,
+                    },
+                    crate::now(),
+                )? {
+                    return Err(block.reason);
+                }
+                Ok(ControlFlow::Continue(()))
+            },
         )? {
             QueueAdmission::Claimed((claim, ())) => Ok(Some(claim)),
             QueueAdmission::Idle => Ok(None),
@@ -2156,52 +2329,84 @@ impl SessionStore {
         owner: &PrincipalId,
         expected: &ActorQueueFact,
     ) -> Result<ActorQueueFact> {
+        let mut conn = self.connection()?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let session = &expected.request.session_id;
+        require_metadata_owner_in(&tx, owner, session)?;
+        let input_id = queued_input_request_id(session, &expected.request.request_id);
+        let accepted = actor_admission::current_in(&tx, session, &input_id)?
+            .ok_or(Error::Denied("queue has no original accepted Actor Input"))?;
+        let fact = self.ack_in(&tx, owner, expected, &accepted)?;
+        self.commit_and_wake(tx)?;
+        Ok(fact)
+    }
+
+    /// Commit mailbox acceptance and the corresponding delivery ACK together.
+    /// The original claim stays irreversible if the transaction fails.
+    pub fn actor_queue_accept_input(
+        &self,
+        owner: &PrincipalId,
+        source: Option<&crate::SandboxExecution>,
+        expected: &ActorQueueFact,
+        input: &crate::ActorInputAdmission,
+    ) -> Result<(crate::ActorInputFact, ActorQueueFact)> {
+        use actor_admission::InputAdmissionState::{Accepted, Prepared};
+        if source.is_some_and(|s| {
+            s.actor() != owner || s.execution_site() != expected.request.recipient_site
+        }) {
+            return Err(Error::Denied(
+                "queue source differs from the original receiver",
+            ));
+        }
+        self.transition_with_receipt(
+            owner,
+            input,
+            (Prepared, Accepted),
+            source,
+            None,
+            |tx, accepted| self.ack_in(tx, owner, expected, accepted),
+        )
+    }
+
+    fn ack_in(
+        &self,
+        tx: &rusqlite::Connection,
+        owner: &PrincipalId,
+        expected: &ActorQueueFact,
+        accepted: &crate::ActorInputFact,
+    ) -> Result<ActorQueueFact> {
         if expected.state != QueueState::Claimed {
             return Err(Error::Denied("queue ACK needs exact claim"));
         }
-        let claim = expected
-            .claim
-            .as_ref()
-            .ok_or(Error::Denied("queue claim missing"))?;
-        let process = self
-            .process_identity()?
-            .ok_or(Error::Denied("queue ACK needs current owner process"))?;
-        if claim.owner_process_id.as_deref() != Some(process.process_id.as_str())
-            || claim.owner_store_generation != Some(process.store_generation)
-        {
-            return Err(Error::Conflict(
-                "restarted queue owner cannot ACK previous delivery",
-            ));
-        }
-        let mut conn = self.connection()?;
-        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        writer(&tx, owner, &expected.request.session_id, claim.writer_epoch)?;
-        let current = scan_current(
-            &tx,
-            &expected.request.session_id,
-            &expected.request.request_id,
-        )?;
-        if current.as_ref() != Some(expected) {
+        let request = &expected.request;
+        let input = &accepted.admission;
+        writer(tx, owner, &request.session_id, input.writer_epoch)?;
+        if scan_current(tx, &request.session_id, &request.request_id)?.as_ref() != Some(expected) {
             return Err(Error::Conflict("queue ACK claim CAS changed"));
         }
-        let input_id =
-            queued_input_request_id(&expected.request.session_id, &expected.request.request_id);
-        let accepted = actor_admission::current_in(&tx, &expected.request.session_id, &input_id)?
-            .ok_or(Error::Denied("queue has no original accepted Actor Input"))?;
         if accepted.state != actor_admission::InputAdmissionState::Accepted
-            || !expected.matches_input(&accepted.admission)
+            || input.request_id != queued_input_request_id(&request.session_id, &request.request_id)
         {
             return Err(Error::Denied(
                 "queue ACK does not match actual accepted Actor Input",
             ));
         }
+        let process = self.coordinated_process()?;
+        require_input_claim(
+            expected,
+            input,
+            &process.process_id,
+            process.store_generation,
+        )?;
         let fact = ActorQueueFact {
             state: QueueState::Accepted,
-            revision: expected.revision + 1,
+            revision: expected
+                .revision
+                .checked_add(1)
+                .ok_or(Error::Limit("queue revision exhausted"))?,
             ..expected.clone()
         };
-        audit_fact(&tx, owner, &fact)?;
-        self.commit_and_wake(tx)?;
+        audit_fact(tx, owner, &fact)?;
         Ok(fact)
     }
 
@@ -2234,36 +2439,78 @@ impl SessionStore {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, &input.session_id, input.writer_epoch)?;
-        let Some(old) = queue_by_id_in(&tx, &input.session_id)?
+        if !input.request_id.starts_with("qi_") {
+            return Ok(None);
+        }
+        let settled = actor_admission::current_in(&tx, &input.session_id, &input.request_id)?
+            .ok_or(Error::Denied("queue lacks original settled Input fact"))?;
+        if settled.admission != *input {
+            return Err(Error::Denied("queue does not match original Input"));
+        }
+        let fact = self.finalize_in(&tx, owner, &settled)?;
+        self.commit_queue_retirement(tx, owner, &fact)?;
+        Ok(Some(fact))
+    }
+
+    /// Settle the original Input and Queue custody atomically. The ciphertext
+    /// unlink follows commit; its failure is never a reason to repeat the Turn.
+    pub fn actor_queue_settle_input(
+        &self,
+        owner: &PrincipalId,
+        source: Option<&crate::SandboxExecution>,
+        input: &crate::ActorInputAdmission,
+    ) -> Result<ActorQueueFact> {
+        use actor_admission::InputAdmissionState::{Dispatching, Settled};
+        if source.is_some_and(|s| s.actor() != owner) {
+            return Err(Error::Denied(
+                "queue source differs from the original owner",
+            ));
+        }
+        let (_, fact) = self.transition_with_receipt(
+            owner,
+            input,
+            (Dispatching, Settled),
+            source,
+            None,
+            |tx, settled| {
+                writer(tx, owner, &input.session_id, input.writer_epoch)?;
+                self.finalize_in(tx, owner, settled)
+            },
+        )?;
+        self.existing_local_secret_store()?
+            .delete(&fact.payload_ref)?;
+        Ok(fact)
+    }
+
+    fn finalize_in(
+        &self,
+        tx: &rusqlite::Connection,
+        owner: &PrincipalId,
+        settled: &crate::ActorInputFact,
+    ) -> Result<ActorQueueFact> {
+        let input = &settled.admission;
+        let old = queue_by_id_in(tx, &input.session_id)?
             .into_values()
             .find(|f| {
                 queued_input_request_id(&input.session_id, &f.request.request_id)
                     == input.request_id
             })
-        else {
-            return Ok(None);
-        };
-        let process = self
-            .process_identity()?
-            .ok_or(Error::Denied("queue finalize needs owner process"))?;
+            .ok_or(Error::Denied(
+                "original queued Input lost its queue custody",
+            ))?;
         if old.state != QueueState::Accepted {
             return Err(Error::Conflict(
                 "queue finalization requires accepted custody",
             ));
         }
-        require_input_claim(&old, input, &process.process_id, process.store_generation)?;
-        let input_fact = actor_admission::current_in(&tx, &input.session_id, &input.request_id)?
-            .ok_or(Error::Denied("queue lacks original settled Input fact"))?;
-        if input_fact.admission != *input
-            || input_fact.state != actor_admission::InputAdmissionState::Settled
-        {
+        if settled.state != actor_admission::InputAdmissionState::Settled {
             return Err(Error::Denied(
                 "queue cannot finalize before factual settled Input",
             ));
         }
-        let fact = retire_in(&tx, owner, old, QueueState::Settled, None)?;
-        self.commit_queue_retirement(tx, owner, &fact)?;
-        Ok(Some(fact))
+        let process = self.coordinated_process()?;
+        require_input_claim(&old, input, &process.process_id, process.store_generation)?;
+        retire_in(tx, owner, old, QueueState::Settled, None)
     }
 
     /// Pending deletion is a no-effect disposition: it is impossible after
@@ -2275,6 +2522,17 @@ impl SessionStore {
         id: &str,
         writer_epoch: u64,
     ) -> Result<ActorQueueFact> {
+        self.delete_pending(owner, session, id, writer_epoch, None)
+    }
+
+    fn delete_pending(
+        &self,
+        owner: &PrincipalId,
+        session: &str,
+        id: &str,
+        writer_epoch: u64,
+        expected: Option<(&str, u64)>,
+    ) -> Result<ActorQueueFact> {
         let mut conn = self.connection()?;
         let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer(&tx, owner, session, writer_epoch)?;
@@ -2282,6 +2540,19 @@ impl SessionStore {
             .ok_or(Error::Denied("queued request does not exist"))?;
         if old.state != QueueState::Pending {
             return Err(Error::Conflict("only pending queue can be deleted"));
+        }
+        if let Some((branch, revision)) = expected {
+            if old.request.branch_id != branch || old.revision != revision {
+                return Err(Error::Conflict(
+                    "queue discard requires exact branch and revision",
+                ));
+            }
+            crate::agent_owner::authorize_permission(
+                &tx,
+                owner,
+                old.request.recipient(),
+                crate::AgentPermission::Manage,
+            )?;
         }
         let fact = ActorQueueFact {
             state: QueueState::Deleted,

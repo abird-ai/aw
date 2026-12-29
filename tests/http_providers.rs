@@ -3466,6 +3466,48 @@ async fn ollama_stream_and_usage() {
     assert_eq!(sent["think"], false);
 }
 #[tokio::test]
+async fn retry_only_a_refused_connection_and_classify_private_limits() -> aw::Result<()> {
+    use aw_agent_core::{Agent, AgentOptions};
+    use std::sync::Arc;
+
+    let make_agent = |url| {
+        let mut profile = config::builtins().remove("llama").unwrap();
+        profile.base_url = url;
+        let provider = HttpProvider::new(profile, Duration::from_secs(2))?;
+        let mut agent =
+            Agent::builder(Arc::new(provider), AgentOptions::new("fixture", "model")).build()?;
+        agent.set_pre_dispatch_retries(1)?;
+        Ok::<_, aw::Error>(agent)
+    };
+
+    // Reserve the port without listening. No DNS, live credentials or
+    // race against another process reusing a dropped listener's address.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse().unwrap())?;
+    let mut agent = make_agent(format!("http://{}", socket.local_addr()?))?;
+    let t = agent.prompt("test", pending(), |_| Ok(())).await?;
+    assert_eq!(t.invocations.len(), 2, "{:?}", t.error);
+    assert!(t.invocations.iter().all(|i| i.outcome == "not_dispatched"));
+
+    for (code, expected) in [
+        ("insufficient_quota", "quota exhausted"),
+        ("rate_limit_exceeded", "rate limit reached"),
+        ("not_recognized", "rate or quota limit reached"),
+    ] {
+        let body = serde_json::json!({"error":{"code":code,"message":"PRIVATE_MESSAGE"}});
+        let (base, _) = fixture(429, "application/json", serde_json::to_vec(&body).unwrap()).await;
+        let mut agent = make_agent(base)?;
+        let t = agent.prompt("test", pending(), |_| Ok(())).await?;
+        assert_eq!(t.invocations.len(), 1);
+        assert_eq!(t.invocations[0].outcome, "failed_or_cancelled");
+        let message = t.error.unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("PRIVATE_MESSAGE"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn status_body_is_not_echoed() {
     let (base, _) = fixture(
         401,

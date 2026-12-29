@@ -40,7 +40,7 @@ pub(crate) struct Activation<'a> {
     pub settings: &'a Settings,
     pub tools: &'a LocalToolOptions,
     pub account: Option<&'a str>,
-    pub pre_dispatch_retries: u8,
+    pub retry: aw::retry::RetryPolicy,
 }
 
 pub(crate) struct Activated {
@@ -112,7 +112,7 @@ impl Selection {
             settings,
             tools,
             account,
-            pre_dispatch_retries,
+            retry,
         } = input;
         if self.grant_rev > i64::MAX as u64
             || self
@@ -256,7 +256,7 @@ impl Selection {
                 host.build_execution(&store, actor.clone(), execution, builder, tools)?;
             (agent, source, None)
         };
-        agent.set_pre_dispatch_retries(pre_dispatch_retries)?;
+        agent.set_pre_dispatch_policy(retry)?;
         if let Some(rev) = self.open_rev {
             store.agent_open_with_source(manager, rev, &source)?;
         }

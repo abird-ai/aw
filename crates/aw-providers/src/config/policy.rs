@@ -136,6 +136,15 @@ pub struct ModelPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelLayer {
+    /// Host preference for proven non-dispatch. Zero explicitly disables retries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_dispatch_retries: Option<u8>,
+    /// First wait inside the same Turn; zero requests an immediate retry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_dispatch_delay_ms: Option<u32>,
+    /// All applicable ceilings bind, including for explicit command-line requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_pre_dispatch_retries: Option<u8>,
     #[serde(skip_serializing_if = "ModelPolicy::empty")]
     pub all: ModelPolicy,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -297,9 +306,22 @@ impl ModelPolicy {
 
 impl ModelLayer {
     fn empty(&self) -> bool {
-        self.all.empty() && self.kinds.is_empty() && self.providers.is_empty()
+        self.pre_dispatch_retries.is_none()
+            && self.pre_dispatch_delay_ms.is_none()
+            && self.max_pre_dispatch_retries.is_none()
+            && self.all.empty()
+            && self.kinds.is_empty()
+            && self.providers.is_empty()
     }
     fn validate(&self) -> Result<()> {
+        aw_agent_core::PreDispatchRetryPolicy {
+            initial_delay_ms: self.pre_dispatch_delay_ms.unwrap_or_default(),
+            pre_dispatch_retries: self.pre_dispatch_retries.unwrap_or_default(),
+        }
+        .validate()?;
+        if let Some(value) = self.max_pre_dispatch_retries {
+            aw_agent_core::PreDispatchRetryPolicy::new(value)?;
+        }
         self.all.validate()?;
         for policy in self.kinds.values() {
             policy.validate()?;
@@ -404,7 +426,66 @@ pub(crate) struct Bound {
     session: Option<Arc<ModelPolicy>>,
 }
 
+/// Source of the effective retry preference and its narrowest ceiling.
+/// Neither authorizes retries after possible dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetrySettings {
+    pub policy: aw_agent_core::PreDispatchRetryPolicy,
+    pub delay_source: Option<PolicySource>,
+    pub source: Option<PolicySource>,
+    pub ceiling: u8,
+    pub limited_by: Option<PolicySource>,
+}
+
 impl FileConfig {
+    /// Use the same trusted identities and precedence as model selection.
+    /// Explicit requests above a ceiling fail instead of silently changing.
+    pub fn retry_settings(&self, requested: Option<u8>) -> Result<RetrySettings> {
+        let mut result = RetrySettings {
+            policy: aw_agent_core::PreDispatchRetryPolicy {
+                initial_delay_ms: 2_000,
+                ..Default::default()
+            },
+            delay_source: None,
+            source: None,
+            ceiling: aw_agent_core::MAX_PRE_DISPATCH_RETRIES,
+            limited_by: None,
+        };
+        self.model_policy
+            .for_scope(&self.model_scope, |source, layer| {
+                if let Some(delay) = layer.pre_dispatch_delay_ms {
+                    result.policy.initial_delay_ms = delay;
+                    result.delay_source = Some(source);
+                }
+                if let Some(value) = layer.pre_dispatch_retries {
+                    result.policy.pre_dispatch_retries = value;
+                    result.source = Some(source);
+                }
+                if let Some(cap) = layer
+                    .max_pre_dispatch_retries
+                    .filter(|cap| *cap < result.ceiling)
+                {
+                    result.ceiling = cap;
+                    result.limited_by = Some(source);
+                }
+            });
+        if let Some(value) = requested {
+            aw_agent_core::PreDispatchRetryPolicy::new(value)?;
+            if value > result.ceiling {
+                return Err(Error::Denied(
+                    "requested pre-dispatch retries exceed the configured ceiling",
+                ));
+            }
+            result.policy.pre_dispatch_retries = value;
+            result.source = Some(PolicySource::Request);
+        } else {
+            result.policy.pre_dispatch_retries =
+                result.policy.pre_dispatch_retries.min(result.ceiling);
+        }
+        result.policy.validate()?;
+        Ok(result)
+    }
+
     /// Bind both saved profiles and unsaved chooser candidates by exact name.
     /// Session overrides are deliberately not inherited by another binding.
     pub fn bind_model_policy(&self, name: &str, profile: &mut Profile) {
@@ -437,19 +518,7 @@ impl ModelPolicies {
         Ok(profile)
     }
 
-    fn bind(&self, scope: &ModelScope, name: &str, profile: &mut Profile) {
-        let mut layers = Vec::new();
-        let mut append = |source, layer: &ModelLayer| {
-            // A CLI API override can change the kind after binding the connection.
-            for (kind, p) in std::iter::once((None, &layer.all))
-                .chain(layer.kinds.iter().map(|(&kind, p)| (Some(kind), p)))
-                .chain(layer.providers.get(name).map(|p| (None, p)))
-            {
-                if !p.empty() {
-                    layers.push((source, kind, p.clone()));
-                }
-            }
-        };
+    fn for_scope(&self, scope: &ModelScope, mut append: impl FnMut(PolicySource, &ModelLayer)) {
         append(PolicySource::Organization, &self.organization);
         if let Some(layer) = scope
             .organization
@@ -491,6 +560,21 @@ impl ModelPolicies {
                 append(PolicySource::UserProject, layer);
             }
         }
+    }
+
+    fn bind(&self, scope: &ModelScope, name: &str, profile: &mut Profile) {
+        let mut layers = Vec::new();
+        self.for_scope(scope, |source, layer| {
+            // A CLI API override can change the kind after binding the connection.
+            for (kind, p) in std::iter::once((None, &layer.all))
+                .chain(layer.kinds.iter().map(|(&kind, p)| (Some(kind), p)))
+                .chain(layer.providers.get(name).map(|p| (None, p)))
+            {
+                if !p.empty() {
+                    layers.push((source, kind, p.clone()));
+                }
+            }
+        });
         profile.bound = Bound {
             layers: Arc::new(layers),
             session: None,

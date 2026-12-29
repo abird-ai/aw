@@ -4,6 +4,93 @@ mod chat;
 pub mod compaction;
 mod continuation;
 pub mod decode;
+
+fn retry_after(
+    headers: &reqwest::header::HeaderMap,
+    now: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
+    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+    let raw = values.next()?;
+    if raw.as_bytes().len() > 64 || values.next().is_some() {
+        return None;
+    }
+    let value = raw.to_str().ok()?.trim();
+    if value.bytes().all(|c| c.is_ascii_digit()) {
+        now.checked_add(std::time::Duration::from_secs(value.parse().ok()?))
+    } else {
+        httpdate::parse_http_date(value).ok()
+    }
+}
+
+// Only an original, direct inference connection refusal can attest no
+// request bytes. Never classify stream errors, TLS failures or timeouts by text.
+fn dispatch_error(error: reqwest::Error, private_round: bool) -> Error {
+    use std::error::Error as _;
+    if !private_round && error.is_connect() && !error.is_timeout() {
+        let mut cause = error.source();
+        while let Some(err) = cause {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+            {
+                return Error::BeforeDispatch("provider connection refused");
+            }
+            cause = err.source();
+        }
+    }
+    crate::transport(error)
+}
+
+fn limit_kind(body: &[u8]) -> Option<ProviderLimit> {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        error: Fields<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fields<'a> {
+        code: Option<&'a str>,
+        r#type: Option<&'a str>,
+    }
+    let Envelope { error } = serde_json::from_slice(body).ok()?;
+    let mut rate = false;
+    for value in [error.code, error.r#type].into_iter().flatten() {
+        match value {
+            "insufficient_quota" | "billing_hard_limit_reached" | "usage_limit_reached" => {
+                return Some(ProviderLimit::Quota)
+            }
+            "rate_limit_exceeded" | "rate_limit_error" => rate = true,
+            _ => {}
+        }
+    }
+    rate.then_some(ProviderLimit::Rate)
+}
+
+async fn http_failure(mut response: reqwest::Response) -> Error {
+    let status = response.status().as_u16();
+    let wait = retry_after(response.headers(), std::time::SystemTime::now());
+    if status == 429 {
+        // Error text is untrusted and can contain request data. Recognize
+        // only bounded, complete machine-readable codes; otherwise hold.
+        let limit = tokio::time::timeout(Duration::from_millis(500), async {
+            const MAX: usize = 16 * 1024;
+            let mut body = Zeroizing::new(Vec::new());
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if chunk.len() > MAX - body.len() {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            limit_kind(&body)
+        })
+        .await;
+        if let Ok(Some(limit)) = limit {
+            return Error::provider_limit(limit, wait);
+        }
+    }
+    Error::http_with_retry_after(status, wait)
+}
+
 pub mod framing;
 mod gemini;
 #[cfg(feature = "prompt-image")]
@@ -26,6 +113,7 @@ use zeroize::Zeroizing;
 
 pub use aw_agent_core::provider::{CompletionFuture, DeltaSink, ModelFuture, ModelReply, Provider};
 use aw_agent_core::{
+    error::ProviderLimit,
     provider::{missing_tool_continuation, ToolInputLimit},
     InvocationContext, Role, ToolSpec, TurnOptions,
 };
@@ -102,6 +190,7 @@ impl HttpProvider {
         profile.validate()?;
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(10))
             .no_proxy()
             .user_agent(concat!("aw/", env!("CARGO_PKG_VERSION")));
@@ -463,9 +552,12 @@ impl HttpProvider {
             .as_ref()
             .map(|meter| meter.begin(&self.profile, model, turn, key));
         drop(selected);
-        let response = request.send().await.map_err(crate::transport)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| dispatch_error(e, round.is_some()))?;
         if !response.status().is_success() {
-            return Err(Error::http(response.status().as_u16()));
+            return Err(http_failure(response).await);
         }
         let mut reply = stream::Decoder::new(
             self.adapter,
@@ -935,6 +1027,24 @@ impl Provider for LazyHttpProvider {
 mod tool_body_tests {
     use super::*;
     use aw_agent_core::{Role, ToolCall};
+
+    #[test]
+    fn retry_after_accepts_http_dates_or_seconds_but_not_ambiguous_hints() {
+        use reqwest::header::{HeaderMap, RETRY_AFTER};
+        let mut headers = HeaderMap::new();
+        let now = std::time::UNIX_EPOCH;
+        let due = now + Duration::from_secs(1800);
+        for value in ["1800".to_owned(), httpdate::fmt_http_date(due)] {
+            headers.insert(RETRY_AFTER, value.parse().unwrap());
+            assert_eq!(retry_after(&headers, now), Some(due));
+        }
+        headers.append(RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(retry_after(&headers, now), None);
+        for value in ["-1", "18446744073709551616", "secret"] {
+            headers.insert(RETRY_AFTER, value.parse().unwrap());
+            assert_eq!(retry_after(&headers, now), None);
+        }
+    }
     #[tokio::test]
     async fn selected_environment_credential_is_pinned_per_provider_adapter() {
         // Unique variable avoids affecting other provider tests or configured

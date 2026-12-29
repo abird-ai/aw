@@ -63,12 +63,12 @@ pub(super) fn append_live(
     let inner_width = usize::from(width)
         .saturating_sub(usize::from(ui.workspace_output_padding).saturating_mul(2))
         .max(1);
-    if let Some(answer) = snapshot.auxiliary_output.as_deref() {
+    if let Some((label, answer)) = &snapshot.auxiliary_output {
         if !lines.is_empty() {
             lines.push(Line::default());
         }
         let mut auxiliary =
-            crate::tui::agent_chrome::auxiliary_lines("BTW", answer, ui, inner_width);
+            crate::tui::agent_chrome::auxiliary_lines(label, answer, ui, inner_width);
         crate::tui::agent_chrome::inset_lines(&mut auxiliary, ui.workspace_output_padding);
         lines.extend(auxiliary);
     }

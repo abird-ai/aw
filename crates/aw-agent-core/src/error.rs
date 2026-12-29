@@ -2,6 +2,13 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Trusted adapter classification of a provider limit, never raw service text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderLimit {
+    Rate,
+    Quota,
+}
+
 /// Errors intentionally exclude request bodies, bearer tokens and raw URLs.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -14,7 +21,13 @@ pub enum Error {
     #[error("transport: {0}")]
     Transport(&'static str),
     #[error("provider returned HTTP {status}: {hint}; no automatic retry was made")]
-    Http { status: u16, hint: &'static str },
+    Http {
+        status: u16,
+        hint: &'static str,
+        limit: Option<ProviderLimit>,
+        /// Advisory timing only. Not evidence of safe replay or zero cost.
+        retry_after: Option<std::time::SystemTime>,
+    },
     #[error("provider protocol: {0}")]
     Protocol(&'static str),
     #[error("{0}")]
@@ -37,11 +50,16 @@ pub enum Error {
 
 impl Error {
     pub fn http(status: u16) -> Self {
+        Self::http_with_retry_after(status, None)
+    }
+
+    pub fn http_with_retry_after(status: u16, retry_after: Option<std::time::SystemTime>) -> Self {
         let hint = match status {
             400 | 422 => "request rejected (check model, context length and endpoint options)",
             401 | 403 => {
                 "authentication or access rejected; check the selected account/environment variable"
             }
+            402 => "payment required; check provider credit and billing",
             404 => "endpoint or model not found",
             408 | 504 => "server timed out",
             429 => "rate or quota limit reached",
@@ -49,6 +67,26 @@ impl Error {
             300..=399 => "redirect refused; configure the final trusted endpoint explicitly",
             _ => "request was not accepted",
         };
-        Self::Http { status, hint }
+        Self::Http {
+            status,
+            hint,
+            retry_after,
+            limit: None,
+        }
+    }
+
+    pub fn provider_limit(
+        limit: ProviderLimit,
+        retry_after: Option<std::time::SystemTime>,
+    ) -> Self {
+        Self::Http {
+            status: 429,
+            hint: match limit {
+                ProviderLimit::Rate => "rate limit reached",
+                ProviderLimit::Quota => "quota exhausted; check provider credit or subscription",
+            },
+            limit: Some(limit),
+            retry_after,
+        }
     }
 }

@@ -607,7 +607,11 @@ This phase deliberately admits project files only in the local single-user Agent
 
 Canonical options, full and JSONL-minimal unless noted:
 
-- --provider-pre-dispatch-retries 0..2 (default 0), only trusted positive no-request-dispatch before any bytes; ordinary HTTP failures and partial streams never auto-retry.
+- `--provider-pre-dispatch-retries 0..2` overrides the [scoped preference](../../crates/aw-providers/README.md#retry-before-dispatch)
+  (built-in 0). Requires a trusted adapter's positive no-dispatch evidence.
+  A direct connection refusal can qualify. An HTTP response, timeout,
+  uncertain private Responses round or partial stream never qualifies.
+  `/status` shows the effective count, ceiling and first delay when enabled.
 - `/compaction` shows the current method, default, revision and installed
   choices. Use `/compaction recent`, `/compaction off` or `/compaction default`
   between Turns. `--context-compact-method METHOD` starts with a Session
@@ -639,6 +643,86 @@ Canonical options, full and JSONL-minimal unless noted:
 
 
 ---
+
+## Inspect and queue work on the current Agent
+
+In the Agent terminal or Workspace, `/prompts human` restricts recall to human
+messages, including human updates in mixed Turns. `/prompts turns` requires
+every contributor to be human and includes reply and Tool previews.
+Other filters: `mine`, `automation`, `agent`, `unknown`, a tag such as
+`plugin:ralph`, or `all` to reset. Add search text after the selector to
+narrow the displayed list. Previews show up to 64 matching inputs; Ctrl+P
+and Ctrl+N recall up to 128. Origin and tags are private **live** metadata.
+Saved history without that metadata is Unknown, not presumed human.
+
+On a saved SQLite Agent, queue a separate Turn **without running it**:
+
+```text
+/queue checks Run the tests
+/queue review Review the diff
+/pending
+/pending show checks
+```
+
+- Choose a short key (1–48 ASCII letters, digits, `.`, `_`, `-`). Keep it.
+  The same key and rendered text recover the original publication. If
+  publication is uncertain, check its key and `/agent-inputs-list` before
+  resubmitting. An Add without a Send is staged, not queued.
+- While the model runs, ordinary Enter keeps an unsent draft. Explicit
+  `/queue KEY TEXT` publishes a future Input. `/steer KEY TEXT` and
+  `/interrupt KEY TEXT` target only the live Turn, never the next one.
+  Interrupt requests a change at a safe boundary, not rollback of any
+  completed work. Ctrl+C asks to cancel the running Turn.
+- Check `/pending steer TURN KEY` or `/pending interrupt TURN KEY` on
+  the original Agent. **Accepted** means the owner received the update;
+  **Applied** means it reached a Turn boundary. Neither confirms that
+  a later model request included it. A stale control never becomes a
+  queued message. Wait for the receipt before entering another command.
+- Copy the displayed `/pending run KEY ID` to explicitly run **one** pristine
+  next Input with the current bound model. This can incur charges. Reopen
+  the original Session and Agent to do this after an owner restart. A
+  different Queue head, edit, routing strategy, hold or unresolved hazard
+  blocks execution. Delivery alone is not an answer; `/pending show KEY` reports
+  the original Turn's status and attachment when verified.
+- `/pending hold` and `/pending resume` change future admission. Neither
+  dispatches nor discards anything. `/pending discard ID REV` removes only
+  that pending revision. Enqueue order is not priority or execution order.
+- `/pending retry TURN` runs **one** already authorized, due retry of the
+  latest failed opening step on this Agent. It can incur a second charge.
+  This forks at the pinned original head; the old Queue stays on its Agent.
+  It won't replay a Tool loop or create permission for an unscheduled retry.
+- `/pending stop TURN` disarms an autonomous retry wait, not a running Turn.
+  It does not erase usage or queued work. `/pending` also shows scheduled
+  and claimed waits for the current actor and branch. Inspection never claims.
+- `/pending` separates the latest run from up to eight recent deliveries.
+  A delivery gets a Turn result only if the journal links that exact Input
+  and you can still read the Turn. Unknown provider usage, inspection
+  requirements and the current chat-start limit are shown separately.
+- In Workspace use the visible **Conversation** composer for live commands.
+  Keep Input commands on one line. Idle receipts appear in Conversation,
+  outside model history. Use the standalone Agent terminal for
+  `/pending retry TURN` (it changes branches) or `/agent-inputs-list`.
+  Neither entering Workspace nor reopening a Session starts delivery.
+
+## Limit chat starts in a saved Session
+
+```toml
+[[chat_budget]]
+scope = "session"
+attempts = 8
+period = "daily"
+
+[[chat_budget]]
+scope = "workspace"
+attempts = 100
+period = "monthly"
+```
+
+These are **counts of journaled chat starts**, not currency, tokens or a
+cap on other provider activity. A failed, interrupted or retried start counts.
+The example applies separately to each Session and each Workspace. All hard
+ceilings apply together. A zero limit blocks immediately. `/status` shows
+a current block and its renewal, if any. See [budget scope and limits](STATE.md#chat-attempt-budgets).
 
 ## Local tool grants and scheduling
 

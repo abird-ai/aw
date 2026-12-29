@@ -3,7 +3,12 @@
 use super::*;
 
 impl Ui {
-    pub(super) fn send_draft(&mut self, worker: &Worker, browser: &Browser) {
+    pub(super) fn send_draft(
+        &mut self,
+        worker: &Worker,
+        browser: &Browser,
+        origin: aw::input_history::Origin,
+    ) {
         if self.switching || !self.can_submit {
             self.notice =
                 "Resize/focus the visible Agent composer before Send; draft preserved".into();
@@ -12,6 +17,25 @@ impl Ui {
         let text = self.draft.text().to_owned();
         if text.trim().is_empty() {
             return;
+        }
+        if self.input_pending {
+            self.notice = "Waiting for Input receipt · draft kept".into();
+            return;
+        }
+        let live = crate::tui::live_input::split(&text).is_some();
+        if live || text.split_whitespace().next() == Some("/pending") {
+            if origin != aw::input_history::Origin::Human {
+                self.notice = "Review this Input command and submit it from the composer".into();
+                return;
+            }
+            if live && self.snapshot.busy {
+                self.publish_input(text);
+                return;
+            }
+            if text.contains('\n') {
+                self.notice = "Use one line for Input commands or // for literal text".into();
+                return;
+            }
         }
         if text.starts_with('/') && !text.starts_with("//") && !text.contains('\n') {
             if exact_slash_command(&text, true).is_none() {
@@ -39,7 +63,7 @@ impl Ui {
             text
         };
         let reader = self.snapshot.observation_reader(&self.file_scopes);
-        match worker.send(Command::Prompt(text, reader)) {
+        match worker.send(Command::Prompt(text, reader, origin)) {
             Ok(()) => {
                 self.draft.clear();
                 self.composer.reset_after_external_edit();
@@ -49,6 +73,44 @@ impl Ui {
             Err(e) => self.notice = e.to_string(),
         }
     }
+    fn publish_input(&mut self, line: String) {
+        let Some(live) = self.snapshot.live_input.clone() else {
+            self.notice = "No live Agent Turn · draft kept".into();
+            return;
+        };
+        let out = self.background_tx.clone();
+        let panic_out = out.clone();
+        let task = self.background.try_submit_with_panic(
+            "live Input",
+            move || {
+                let publish = || {
+                    let publisher = live
+                        .upgrade()
+                        .ok_or(Error::Conflict("saved Turn changed or ended"))?;
+                    let (action, args) = crate::tui::live_input::split(&line)
+                        .ok_or(Error::Config("expected live Input".into()))?;
+                    publisher(action, args)
+                };
+                let result = publish()
+                    .map(|message| (line, message))
+                    .map_err(|e| crate::terminal::safe_text(&e.to_string()));
+                let _ = out.blocking_send(UiBackgroundResult::InputReceipt(result));
+            },
+            move || {
+                let _ = panic_out.blocking_send(UiBackgroundResult::InputReceipt(Err(
+                    "publication interrupted".into(),
+                )));
+            },
+        );
+        match task {
+            Ok(()) => {
+                self.input_pending = true;
+                self.notice = "Publishing Input · waiting for receipt".into();
+            }
+            Err(e) => self.notice = e.to_string(),
+        }
+    }
+
     pub(super) fn return_to_agent(&mut self) -> bool {
         if !self.can_leave_workspace() {
             return false;
@@ -135,6 +197,36 @@ impl Ui {
                     self.notice = "/think instant|low|med|high|xhigh|max".into();
                     accepted = false;
                 }
+            }
+            "prompts" => match activity::Prompts::query(rest) {
+                Ok((filter, search)) => self.search_prompts(filter, search),
+                Err(message) => {
+                    self.notice = message.into();
+                    accepted = false;
+                }
+            },
+            "steer" | "interrupt" => {
+                self.notice =
+                    "Use the composer during a saved Agent Turn · no follow-up queued".into();
+                accepted = false;
+            }
+            "queue" | "pending" => {
+                if self.input_pending {
+                    self.notice = "Waiting for Input receipt · draft kept".into();
+                    return false;
+                }
+                let command = match (verb, rest.split_whitespace().next()) {
+                    ("pending", Some("run")) => Command::RunQueued(
+                        rest.into(),
+                        self.snapshot.observation_reader(&self.file_scopes),
+                    ),
+                    ("pending", Some("retry")) => {
+                        self.notice = "Use the Agent terminal to fork for a due retry".into();
+                        return false;
+                    }
+                    _ => Command::Inputs(line.trim().into()),
+                };
+                accepted = self.owner(worker, command, false);
             }
             "btw" => {
                 if rest.is_empty() {
@@ -643,6 +735,7 @@ impl Ui {
         }
         match &item.target {
             PaletteTarget::Control(_)
+            | PaletteTarget::Prompts(_)
             | PaletteTarget::File(_)
             | PaletteTarget::Window { .. }
             | PaletteTarget::Terminal(_) => true,
@@ -729,6 +822,7 @@ impl Ui {
         }
         match item.target {
             PaletteTarget::Control(control) => self.activate_control(control),
+            PaletteTarget::Prompts(filter) => self.show_prompts(filter),
             PaletteTarget::Command(command) => {
                 let _ = self.command(command.trim_end(), worker, browser);
             }

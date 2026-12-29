@@ -6,6 +6,7 @@
 //! Future multi-message queues and external RPC need a separately tested CAS.
 use aw_agent_core::{
     control::{AgentSessionController, WriterEpochFence},
+    input_history::{Origin, Source},
     runtime::{Delivery, HostRuntime},
     tool::{ToolBindingAuthority, WeakToolBindingAuthority},
     Agent, AgentEvent, AuthoritySegmentEvidence, Error, PrincipalId, ProviderAccounts,
@@ -295,10 +296,17 @@ impl WriterEpochFence for DurableFence {
 struct State {
     input: Option<ActorInputAdmission>,
     input_sender: Option<ActorKey>,
+    source: Source,
+    queued_sources: std::collections::BTreeMap<String, Source>,
     busy: bool,
     poisoned: bool,
     claiming: bool,
 }
+enum Submission<'a> {
+    Direct(Source),
+    Queue(&'a mut ActorQueueFact),
+}
+
 #[derive(Clone)]
 pub struct ParticipantControlAuthority {
     provider_accounts: ProviderAccounts,
@@ -320,6 +328,10 @@ struct ParticipantAuthorityAdmission<'a> {
     turn_id: u64,
 }
 
+// Keep this separate from State: the Runtime holds its admission lock while
+// committing a control; other paths enter Runtime while holding State.
+type UpdateSources = Arc<Mutex<std::collections::BTreeMap<(u64, [u8; 32]), Source>>>;
+
 /// Host-owned first-party durable admission adapter. Construct only from a
 /// real current SQLite Session writer and a Session-bound Runtime Actor.
 #[derive(Clone)]
@@ -332,6 +344,8 @@ pub struct Service {
     branch: String,
     site: String,
     controller: AgentSessionController,
+    control_source: Source,
+    update_sources: UpdateSources,
     agent_tools: Option<WeakToolBindingAuthority>,
     source_execution: Option<aw_store::SandboxExecution>,
     // Queue append and claim/ACK share this gate: a normal in-flight claim
@@ -354,6 +368,7 @@ impl RunGuard {
         state.busy = false;
         state.input = None;
         state.input_sender = None;
+        state.source = Source::default();
         drop(state);
         self.change.notify_waiters();
         self.finished = true;
@@ -377,6 +392,27 @@ fn label(key: ActorKey) -> String {
         key.runtime.id, key.runtime.generation, key.id, key.generation
     )
 }
+/// Stage against the attached Actor without waking a background driver.
+/// The foreground host must explicitly claim the exact published Input.
+pub struct ForegroundReceiver<'a> {
+    pub canonical: &'a str,
+    pub owner: &'a Service,
+}
+impl aw_host::service::InputRuntime for ForegroundReceiver<'_> {
+    type Owner = Service;
+
+    fn owner(&self, canonical: &str) -> Result<Service> {
+        if canonical != self.canonical {
+            return Err(Error::Conflict("foreground receiver changed"));
+        }
+        Ok(self.owner.clone())
+    }
+
+    fn wake(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
 impl aw_host::service::InputOwner for Service {
     fn binding(&self) -> aw_host::service::InputOwnerBinding<'_> {
         let (owner, session, branch, site, epoch) = self.bound_peer_scope();
@@ -405,7 +441,19 @@ impl aw_host::service::InputOwner for Service {
             &control.request_id,
             control.boundary,
             control.text(),
-            commit,
+            |segment| {
+                let result = commit(segment)?;
+                if self.control_source != Source::default() {
+                    if let Ok(mut labels) = self.update_sources.lock() {
+                        labels.retain(|(turn, _), _| *turn == control.turn);
+                        labels.insert(
+                            (control.turn, segment.fingerprint),
+                            self.control_source.clone(),
+                        );
+                    }
+                }
+                Ok(result)
+            },
         )
         .map_err(|error| (error, None))
     }
@@ -420,6 +468,13 @@ impl aw_host::service::InputOwner for Service {
 }
 
 impl Service {
+    /// Attribute only controls committed through this host's clone.
+    /// The Runtime must still accept the exact original Turn and segment.
+    pub fn with_control_source(mut self, source: Source) -> Self {
+        self.control_source = source;
+        self
+    }
+
     /// Clones share one original live owner; equal binding fields are insufficient.
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
@@ -477,8 +532,28 @@ impl Service {
             session: session.clone(),
             epoch: epoch.get(),
         });
+        let state = Arc::new(Mutex::new(State::default()));
+        let inputs = state.clone();
+        let update_sources = UpdateSources::default();
+        let updates = update_sources.clone();
         let controller = AgentSessionController::new(runtime, owner.clone(), actor, Some(epoch))?
-            .with_writer_fence(fence)?;
+            .with_writer_fence(fence)?
+            .with_input_sources(move |turn, segment| {
+                // A same-Turn control never inherits its opening Input's source.
+                if segment.boundary != aw_agent_core::AuthorityBoundaryKind::Input {
+                    return updates
+                        .lock()
+                        .ok()
+                        .and_then(|mut labels| labels.remove(&(turn, segment.fingerprint)))
+                        .unwrap_or_default();
+                }
+                inputs
+                    .lock()
+                    .ok()
+                    .filter(|s| s.busy && s.input.as_ref().is_some_and(|i| i.turn_id == turn))
+                    .map(|s| s.source.clone())
+                    .unwrap_or_default()
+            });
         let change = Arc::new(tokio::sync::Notify::new());
         Ok(Self {
             store,
@@ -489,10 +564,12 @@ impl Service {
             branch,
             site,
             controller,
+            control_source: Source::default(),
+            update_sources,
             agent_tools: None,
             source_execution: None,
             queue_admission: Arc::new(Mutex::new(())),
-            state: Arc::new(Mutex::new(State::default())),
+            state,
             change,
         })
     }
@@ -912,7 +989,6 @@ impl Service {
             agent,
             request_id,
             self.immediate_text_input(sender, turn, text)?,
-            false,
             Some(participant_admission),
         )
     }
@@ -1174,16 +1250,7 @@ impl Service {
         request_id: impl Into<String>,
         message: ActorMessage,
     ) -> Result<ActorInputFact> {
-        self.submit_inner(agent, request_id, message, false)
-    }
-    fn submit_inner(
-        &self,
-        agent: &Agent,
-        request_id: impl Into<String>,
-        message: ActorMessage,
-        from_queue: bool,
-    ) -> Result<ActorInputFact> {
-        self.submit_inner_with_participant(agent, request_id, message, from_queue, None)
+        self.submit_inner_with_participant(agent, request_id, message, None)
     }
 
     fn submit_inner_with_participant(
@@ -1191,14 +1258,18 @@ impl Service {
         agent: &Agent,
         request_id: impl Into<String>,
         message: ActorMessage,
-        from_queue: bool,
         participant: Option<ParticipantInputAdmission>,
     ) -> Result<ActorInputFact> {
+        let delegated = participant.is_some() && message.from != self.actor;
         self.submit_prepared(
             agent,
             request_id.into(),
             message,
-            from_queue,
+            Submission::Direct(if delegated {
+                Source::new(Origin::Agent)
+            } else {
+                Source::default()
+            }),
             participant,
             |admission| self.prepare_input(admission).map(|_| ()),
         )
@@ -1210,10 +1281,26 @@ impl Service {
         agent: &Agent,
         request_id: String,
         message: ActorMessage,
-        from_queue: bool,
+        submission: Submission<'_>,
         participant: Option<ParticipantInputAdmission>,
         prepare: impl FnOnce(ActorInputAdmission) -> Result<T>,
     ) -> Result<(ActorInputFact, T)> {
+        let (queue, source) = match submission {
+            Submission::Direct(source) => (None, source),
+            Submission::Queue(fact) => {
+                // Only Store-verified projection IDs. A pending edit loses
+                // attribution. Ordinary mailbox senders are not origin proof.
+                let id = &fact.request.request_id;
+                let source =
+                    if fact.revision == 2 && (id.starts_with("edi_") || id.starts_with("jc_")) {
+                        Source::new(Origin::Automation)
+                    } else {
+                        Source::default()
+                    };
+                (Some(fact), source)
+            }
+        };
+        let from_queue = queue.is_some();
         let input_sender = message.from;
         if !from_queue && request_id.starts_with("qi_") {
             return Err(Error::Denied(
@@ -1293,11 +1380,34 @@ impl Service {
                 // immutable acceptance ACK commits, it MUST NOT dispatch.
                 state.input = Some(admission.clone());
                 state.input_sender = Some(input_sender);
-                match self.transition_input(
-                    &admission,
-                    InputAdmissionState::Prepared,
-                    InputAdmissionState::Accepted,
-                ) {
+                state.source = match queue.as_deref() {
+                    Some(claim) => state
+                        .queued_sources
+                        .remove(&claim.request.request_id)
+                        .filter(|_| claim.revision == 2)
+                        .unwrap_or(source),
+                    None => source,
+                };
+                let accepted = match queue {
+                    Some(claim) => self
+                        .store
+                        .actor_queue_accept_input(
+                            &self.owner,
+                            self.source_execution.as_ref(),
+                            claim,
+                            &admission,
+                        )
+                        .map(|(fact, ack)| {
+                            *claim = ack;
+                            fact
+                        }),
+                    None => self.transition_input(
+                        &admission,
+                        InputAdmissionState::Prepared,
+                        InputAdmissionState::Accepted,
+                    ),
+                };
+                match accepted {
                     Ok(fact) => Ok((fact, receipt)),
                     Err(error) => {
                         state.poisoned = true;
@@ -1445,14 +1555,15 @@ impl Service {
                 if bound {
                     queue(&request_id)?;
                 }
+                let deleted = self.store.actor_queue_delete(
+                    &self.owner,
+                    &self.session,
+                    &request_id,
+                    self.epoch.get(),
+                )?;
+                self.forget_followup_source(&request_id);
                 Ok(ActorOperationResult::Queue {
-                    fact: (&self.store.actor_queue_delete(
-                        &self.owner,
-                        &self.session,
-                        &request_id,
-                        self.epoch.get(),
-                    )?)
-                        .into(),
+                    fact: (&deleted).into(),
                 })
             }
             ActorOperation::InspectQueue { request_id, note } => {
@@ -2275,15 +2386,30 @@ impl Service {
     /// Same-user fast-path admission for the bound Agent's exact next Turn.
     /// No queue hop or caller-supplied Actor metadata.
     pub fn submit_bound_text(&self, agent: &Agent, text: &str) -> Result<ActorInputFact> {
+        self.submit_bound_text_from(agent, text, Source::default())
+    }
+
+    /// Trusted live submission only. The label grants no authority and is
+    /// neither included in the Input receipt nor inferred on reattachment.
+    pub fn submit_bound_text_from(
+        &self,
+        agent: &Agent,
+        text: &str,
+        source: Source,
+    ) -> Result<ActorInputFact> {
         let request_id = self.checked_text_id(agent, text)?;
         if let Ok(existing) = self.fact(&request_id) {
             return Err(Self::duplicate_text_input(existing.state));
         }
-        self.submit(
+        self.submit_prepared(
             agent,
             request_id,
             self.immediate_text_input(self.actor, agent.next_turn_id(), text)?,
+            Submission::Direct(source),
+            None,
+            |admission| self.prepare_input(admission).map(|_| ()),
         )
+        .map(|(fact, ())| fact)
     }
 
     /// Atomically record the browser receipt and exact immediate Input before Runtime delivery.
@@ -2387,7 +2513,7 @@ impl Service {
             agent,
             request_id,
             self.immediate_text_input(self.actor, agent.next_turn_id(), text)?,
-            false,
+            Submission::Direct(Source::default()),
             None,
             prepare,
         )
@@ -2547,7 +2673,7 @@ impl Service {
                 "queued message is bound to a different recipient",
             ));
         }
-        self.store.actor_queue_update(
+        let updated = self.store.actor_queue_update(
             &self.owner,
             &self.session,
             id,
@@ -2555,7 +2681,9 @@ impl Service {
             revision,
             payload,
             priority,
-        )
+        )?;
+        self.forget_followup_source(id);
+        Ok(updated)
     }
 
     /// One current writer claims and decrypts the next safely pending item,
@@ -2600,6 +2728,66 @@ impl Service {
         send: &aw_store::PreparedAgentSend,
     ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
         self.admit_for_driver(agent, identity, aw_store::QueueDriverInput::Direct(send))
+    }
+
+    /// Claim this publication only if it is still the original next Input.
+    /// The permit must cover the complete run, including journal admission.
+    pub fn admit_followup(
+        &self,
+        agent: &Agent,
+        selection: &ProviderSelection,
+        sent: &aw_store::PublishedFollowup,
+    ) -> Result<aw_store::QueueAdmission<aw_store::QueueExecutionPermit>> {
+        selection.revalidate()?;
+        self.admit_for_driver(
+            agent,
+            selection.identity(),
+            aw_store::QueueDriverInput::Followup(sent),
+        )
+    }
+
+    /// Attach a private label to a fresh local publication. No text or
+    /// authority is retained. Never apply it to an edit or another owner.
+    pub fn note_followup_source(
+        &self,
+        sent: &aw_store::PublishedFollowup,
+        source: Source,
+    ) -> Result<()> {
+        let queue = sent.queue();
+        if source == Source::default()
+            || queue.state != aw_store::QueueState::Pending
+            || queue.revision != 1
+        {
+            return Ok(());
+        }
+        let _gate = self
+            .queue_admission
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner Queue admission lock poisoned"))?;
+        let fact = self.queue_fact(&queue.request_id)?;
+        if fact.request.branch_id != self.branch
+            || fact.request.recipient_site != self.site
+            || fact.request.writer_epoch != self.epoch.get()
+            || ActorQueueView::from(&fact) != *queue
+        {
+            return Err(Error::Conflict(
+                "queued Input changed before live attribution",
+            ));
+        }
+        self.state
+            .lock()
+            .map_err(|_| Error::Storage("Actor owner state lock poisoned"))?
+            .queued_sources
+            .entry(queue.request_id.clone())
+            .or_insert(source);
+        Ok(())
+    }
+
+    /// A discarded or replaced revision no longer owns the live label.
+    pub fn forget_followup_source(&self, id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.queued_sources.remove(id);
+        }
     }
 
     pub(crate) fn admit_for_driver(
@@ -2689,44 +2877,37 @@ impl Service {
         agent: &Agent,
         claimed: aw_store::ClaimedQueueInput,
     ) -> Result<ActorQueueFact> {
-        let fact = &claimed.fact;
+        let mut fact = claimed.fact;
         let receipt = fact
             .claim
             .as_ref()
-            .ok_or(Error::Storage("queue lost claim identity"));
-        let accepted = receipt.and_then(|receipt| {
-            let event_input = fact
-                .request
-                .request_id
-                .starts_with("edi_")
-                .then_some(fact.request.request_id.as_str());
-            if let Some(delivery_id) = event_input {
-                agent.bind_event_input(delivery_id)?;
-            }
-            let admitted = self.submit_inner(
-                agent,
-                queued_input_request_id(&self.session, &fact.request.request_id),
-                ActorMessage {
-                    id: receipt.message_id,
-                    source_sequence: receipt.message_id,
-                    from: self.actor,
-                    to: self.actor,
-                    kind: Kind::Input,
-                    turn: TurnTarget::Exact(receipt.turn_id),
-                    priority: fact.request.priority,
-                    payload: claimed.payload.to_string(),
-                    content_type: aw_agent_kernel::message::ContentType::Text,
-                },
-                true,
-            );
-            if admitted.is_err() {
-                if let Some(delivery_id) = event_input {
-                    let _ = agent.clear_event_input(delivery_id);
-                }
-            }
-            admitted
-        });
-        accepted.and_then(|_| self.store.actor_queue_ack(&self.owner, fact))
+            .ok_or(Error::Storage("queue lost claim identity"))?;
+        let event = fact.request.request_id.starts_with("edi_");
+        if event {
+            agent.bind_event_input(&fact.request.request_id)?;
+        }
+        let result = self.submit_prepared(
+            agent,
+            queued_input_request_id(&self.session, &fact.request.request_id),
+            ActorMessage {
+                id: receipt.message_id,
+                source_sequence: receipt.message_id,
+                from: self.actor,
+                to: self.actor,
+                kind: Kind::Input,
+                turn: TurnTarget::Exact(receipt.turn_id),
+                priority: fact.request.priority,
+                payload: claimed.payload.to_string(),
+                content_type: aw_agent_kernel::message::ContentType::Text,
+            },
+            Submission::Queue(&mut fact),
+            None,
+            |admission| self.prepare_input(admission).map(|_| ()),
+        );
+        if result.is_err() && event {
+            let _ = agent.clear_event_input(&fact.request.request_id);
+        }
+        result.map(|_| fact)
     }
 
     /// Direct host text admission through this original encrypted Actor queue.
@@ -2979,6 +3160,7 @@ impl Service {
         if result.is_ok() {
             state.input = None;
             state.input_sender = None;
+            state.source = Source::default();
         } else {
             state.poisoned = true;
         }
@@ -3009,6 +3191,7 @@ impl Service {
                 &fact.request.request_id,
                 self.epoch.get(),
             )?;
+            self.forget_followup_source(&fact.request.request_id);
         }
         Ok(())
     }
@@ -3624,14 +3807,19 @@ impl Service {
             );
             return Err(error);
         }
-        self.transition_input(
-            &admission,
-            InputAdmissionState::Dispatching,
-            InputAdmissionState::Settled,
-        )?;
-        // Close the custody receipt only after the SAME journaled Turn
-        // has factually settled; never synthesize an external effect ACK.
-        self.store.actor_queue_finalize(&self.owner, &admission)?;
+        if admission.request_id.starts_with("qi_") {
+            self.store.actor_queue_settle_input(
+                &self.owner,
+                self.source_execution.as_ref(),
+                &admission,
+            )?;
+        } else {
+            self.transition_input(
+                &admission,
+                InputAdmissionState::Dispatching,
+                InputAdmissionState::Settled,
+            )?;
+        }
         guard.done()?;
         Ok(Some(turn))
     }
@@ -4668,7 +4856,7 @@ mod tests {
             .await
             .unwrap();
         let replacement = owner
-            .submit_bound_text(&f.agent, "native continuation")
+            .submit_bound_text_from(&f.agent, "native continuation", Source::new(Origin::Human))
             .unwrap();
         assert_eq!(
             replacement.admission.turn_id,
@@ -4684,6 +4872,14 @@ mod tests {
             .unwrap()
             .is_some());
 
+        assert_eq!(
+            f.agent.input_history().recall(
+                f.agent.turns(),
+                aw_agent_core::input_history::View::UserMessages,
+                4
+            ),
+            ["native continuation"]
+        );
         let next = aw_store::WebInputRequest {
             request_id: "web-revoked",
             fingerprint: &digest,
@@ -6531,6 +6727,64 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn cancelled_child_turn_retires_old_wakes_not_the_pending_input() -> Result<()> {
+        use crate::agent_jobs::LiveAgentWake;
+        use crate::agent_lifecycle::{live_agent_channel, LiveAgentSignals};
+        let temp = PrivateTemp::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let mut f = setup_with_store(Some(entered.clone()), SessionStore::open(&temp.0)?);
+        let (wake, receiver, control) = live_agent_channel();
+        let mut signals = LiveAgentSignals::from(receiver);
+        let (_, reader) = f
+            .store
+            .activate(f.agent.actor(), &f.owner.session, &f.owner.branch)?;
+        let selected = f.agent.default_selection()?;
+        for (seq, id) in [(1, "first"), (2, "second")] {
+            let mut message = input(&f.owner, seq, 1, id);
+            message.turn = TurnTarget::Auto;
+            f.owner.enqueue(&f.agent, id, message)?;
+            wake.wake()?;
+        }
+        let permit = signals
+            .claim(&control, &f.owner, &f.agent, &selected)?
+            .unwrap();
+        let stop = aw_agent_core::CancellationToken::new();
+        let run = f.owner.run_once_selected_with_cancel(
+            &mut f.agent,
+            &selected,
+            stop.clone(),
+            |_| Ok(()),
+        );
+        let (turn, ()) = tokio::join!(permit.run(run), async {
+            entered.notified().await;
+            stop.cancel();
+        });
+        let turn = turn?.unwrap();
+        assert_eq!(turn.outcome, aw_agent_core::Outcome::Cancelled);
+        signals.settled(&Ok(turn));
+        drop(wake);
+        assert!(matches!(
+            signals.claim(&control, &f.owner, &f.agent, &selected),
+            Err(Error::Conflict("stable Agent wake channel disconnected"))
+        ));
+        let activity = reader.input_activity()?;
+        assert_eq!(activity.outstanding.len(), 1);
+        assert_eq!(activity.outstanding[0].request_id, "second");
+        assert_eq!(activity.outstanding[0].state, aw_store::QueueState::Pending);
+        assert_eq!(activity.recent.len(), 1);
+        let first = &activity.recent[0];
+        assert_eq!(first.request_id, "first");
+        assert_eq!(first.state, aw_store::QueueState::Settled);
+        assert_eq!(
+            first.execution.unwrap().status,
+            aw_store::TurnStatus::Cancelled
+        );
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn queued_private_messages_use_same_original_agent_and_cas_receipts_in_priority_order() {
         let temp = PrivateTemp::new();
         let mut f = setup_with_store(None, SessionStore::open(&temp.0).unwrap());
@@ -6904,6 +7158,7 @@ mod tests {
         };
         let accepted = read("send-first");
         assert_eq!(accepted.queue().state, QueueState::Accepted);
+        assert_eq!(accepted.execution(), None);
         assert_eq!(
             accepted.queue().turn_id,
             None,
@@ -6918,6 +7173,13 @@ mod tests {
         let settled = read("send-first");
         assert_eq!(settled.queue().state, QueueState::Settled);
         assert_eq!(settled.queue().turn_id, Some(turn.id));
+        assert_eq!(
+            settled.execution(),
+            Some((
+                aw_store::TurnStatus::Completed,
+                aw_store::TurnAttachment::Attached
+            ))
+        );
         f.owner
             .update_queued(
                 &second.queue().request_id,

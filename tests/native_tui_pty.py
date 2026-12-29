@@ -301,8 +301,8 @@ class NativeTerminal(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, body))
-                if before_reply:
-                    before_reply(len(requests))
+                if before_reply and before_reply(len(requests)):
+                    return  # the fixture client has disconnected
                 stream = body.get("stream", True)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-ndjson" if stream else "application/json")
@@ -445,7 +445,8 @@ class NativeTerminal(unittest.TestCase):
             os.write(self.master, b"continue\r")
             try:
                 self.assertTrue(held.wait(6))
-                self.expect(b"KeepDraft", b"KeepDraft")
+                # Paste as one edit; the busy spinner can split typed-key paints.
+                self.expect(b"KeepDraft", b"\x1b[200~KeepDraft\x1b[201~")
                 start = len(self.output)
                 self.expect(b"idle", b"\x1bOP!Activity\r")
                 self.assertIn(b"busy", self.output[start:])
@@ -791,8 +792,9 @@ class NativeTerminal(unittest.TestCase):
         self.expect(b"confirm", b"u")
         self.expect(b"FirstDraft", b"y")
         self.assertEqual(requests, [])
-        # Wait for the owner refresh, not just the streamed answer.
-        self.expect(b"Completed", b"Reviewed\r")
+        # Completion and saved title can both precede idle. Only the idle
+        # footer drops “Now” and starts at column 1, as in start_read_graphs.
+        self.expect(b"\x1b[24;1HTurn 1: Completed", b"Reviewed\r")
         self.assertIn(b"OfflineAnswer", self.output)
 
         # A new preview would replace alpha if setup or first send lost its pin.
@@ -1042,6 +1044,268 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual(requests, ["/api/tags", "/api/tags"])
         self.assertEqual(self.output.count(ENTER), 1)
         self.assertEqual(self.output.count(LEAVE), 1)
+
+    def test_saved_agent_filters_prompts_and_stops_at_the_daily_allowance(self):
+        requests = []
+        url = self.serve_ollama(requests)
+        self.launch("--tui-mode", "compat", "--tools-mode", "off", unconfigured=True, config=(
+            'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+            f'base_url="{url.decode()}"\nmodel="fixture"\n'
+            '[model_policy.organization]\npre_dispatch_retries=2\nmax_pre_dispatch_retries=1\n'
+            '[[chat_budget]]\nscope="session"\nattempts=1\nperiod="daily"\n'
+        ))
+        prompt = "› ".encode()
+        self.expect(prompt)
+        for line, marker in [
+            (b"FindMyPrompt", b"OfflineAnswer"),
+            (b"/prompts human FindMy", "Human · FindMyPrompt".encode()),
+            (b"/prompts plugin:ralph", b"No matching inputs"),
+            (b"/status", b"Session chat attempt budget exhausted"),
+            (b"/pending", b"No outstanding queued inputs"),
+            (b"DoNotDispatch", b"Session chat attempt budget exhausted"),
+        ]:
+            start = len(self.output)
+            self.expect(prompt, line + b"\r")
+            self.assertIn(marker, self.output[start:])
+        self.assertIn("Pre-dispatch retries · 1 (Organization) · ceiling 1 (Organization)".encode(), self.output)
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual(len(requests), 1)
+        self.assertNotIn("plugin:ralph", json.dumps(requests))
+
+    def test_running_agent_separates_steer_and_queued_followup(self):
+        for action in ("steer", "interrupt"):
+            with self.subTest(action=action):
+                self.check_live_input(action)
+
+    def check_live_input(self, action):
+        requests = []
+        started, release = Event(), Event()
+
+        def stall_first(index):
+            if index == 1:
+                started.set()
+                release.wait(25)
+
+        url = self.serve_ollama(requests, dict(name="read", arguments=dict(path="example.txt")),
+                                before_reply=stall_first)
+        self.launch("--tui-mode", "compat", "--tools-mode", "read-only", "--tools-allow", "read",
+                    unconfigured=True, config=(
+                        'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                        f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                    ))
+        prompt = "› ".encode()
+        self.expect(prompt)
+        os.write(self.master, b"StartWork\r")
+        try:
+            self.assertTrue(started.wait(6))
+            self.expect(b"/pending show later", b"/queue later ReviewLater\r")
+            self.expect(b"Accepted", f"/{action} focus ChangeFocus\r".encode())
+            self.assertEqual(len(requests), 1)
+        finally:
+            release.set()
+        self.expect(prompt)
+        self.assertEqual(len(requests), 2)
+        self.assertIn("ChangeFocus", json.dumps(requests[1][1]))
+        self.assertNotIn("ReviewLater", json.dumps(requests))
+        self.assertNotIn("PreviewOnly", json.dumps(requests))
+        for line, marker in [(b"/prompts human ChangeFocus", "Human · ChangeFocus".encode()),
+                             (f"/pending {action} 1 focus".encode(), b"Applied"),
+                             (b"/pending show later", b"/pending run later ")]:
+            start = len(self.output)
+            self.expect(prompt, line + b"\r")
+            self.assertIn(marker, self.output[start:])
+        for line, marker in [(f"/{action} stale NoFallback".encode(), b"require a live saved Turn"),
+                             (b"/pending show stale", b"no confirmed Input publication")]:
+            start = len(self.output)
+            self.expect(prompt, line + b"\r")
+            self.assertIn(marker, self.output[start:])
+            self.expect(prompt, b"\x15")
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual(len(requests), 2)
+
+    def test_owner_loss_after_edit_keeps_followups_without_repeating_work(self):
+        requests = []
+        editing_done, disconnected = Event(), Event()
+
+        def stall_after_edit(index):
+            if index == 2:
+                editing_done.set()
+                return disconnected.wait(25)
+
+        url = self.serve_ollama(requests, dict(name="edit", arguments=dict(
+            path="example.txt", edits=[["PreviewOnly", "OnlyOnce"]],
+        )), before_reply=stall_after_edit)
+        args = ("--tui-mode", "compat", "--tools-mode", "rw", "--tools-allow", "edit")
+        self.launch(*args, unconfigured=True, config=(
+            'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+            f'base_url="{url.decode()}"\nmodel="fixture"\n'
+        ))
+        home = self.home
+        edited = home / "example.txt"
+        prompt = "› ".encode()
+        self.expect(prompt)
+        os.write(self.master, b"ReviseOnce\r")
+        try:
+            self.assertTrue(editing_done.wait(6))
+            self.assertEqual(edited.read_text(), "OnlyOnce")
+            self.expect(b"/pending show checks", b"/queue checks RunTests\r")
+            self.expect(b"/pending show review", b"/queue review ReviewDiff\r")
+            self.child.kill()
+            self.assertEqual(self.child.wait(timeout=5), -signal.SIGKILL)
+        finally:
+            disconnected.set()
+
+        def command(line):
+            start = len(self.output)
+            self.expect(prompt, line + b"\r")
+            return bytes(self.output[start:])
+
+        ids = []
+        for reopening in range(2):
+            self.launch(*args, "--session-resume", unconfigured=True, cwd=home, env={"HOME": str(home)})
+            self.expect(prompt)
+            pending = command(b"/pending")
+            self.assertIn(b"Interrupted", pending)
+            self.assertIn(b"provider usage unknown", pending)
+            self.assertIn(b"Inspection required before execution", pending)
+            current = []
+            for key in (b"checks", b"review"):
+                receipt = command(b"/pending show " + key)
+                prefix = b"/pending run " + key + b" "
+                self.assertIn(prefix, receipt)
+                current.append(receipt.split(prefix)[-1].split()[0])
+            self.assertLess(pending.index(current[0]), pending.index(current[1]))
+            if ids:
+                self.assertEqual(current, ids)
+            else:
+                denied = command(b"/pending run checks " + current[0])
+                self.assertIn(b"inspect", denied.lower())
+            ids = current
+            self.assertEqual(edited.read_text(), "OnlyOnce")
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+            self.assertEqual(len(requests), 2 + reopening)
+            if reopening == 0:
+                # Same Store and actor, independent execution root.
+                with tempfile.TemporaryDirectory() as other:
+                    self.launch(*args, unconfigured=True, cwd=other, env={"HOME": str(home)})
+                    self.expect(prompt)
+                    self.assertIn(b"OfflineAnswer", command(b"Independent"))
+                    os.write(self.master, b"/quit\r")
+                    self.finished(0)
+        self.assertEqual(requests[-1][1]["messages"][-1]["content"], "Independent")
+
+    def test_workspace_queue_and_live_control_use_the_original_actor(self):
+        requests = []
+        started, release = Event(), Event()
+
+        def stall(index):
+            if index == 1:
+                started.set()
+                release.wait(25)
+
+        url = self.serve_ollama(requests, dict(name="read", arguments=dict(path="example.txt")),
+                                before_reply=stall)
+        self.launch("--ui-mode", "workspace", "--tools-mode", "read-only", "--tools-allow", "read",
+                    unconfigured=True, env={"NO_COLOR": "1"}, config=(
+                        'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                        f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                    ))
+        self.expect(b"example.txt")
+        self.expect(b"\x1b[?25h", b"s")  # focused composer
+        os.write(self.master, b"StartWork\r")
+
+        def submit(line):
+            return b"\x1b[200~" + line + b"\x1b[201~\r"
+
+        try:
+            self.assertTrue(started.wait(6))
+            self.expect(b"/pending show later", submit(b"/queue later ReviewLater"))
+            self.expect(b"Accepted", submit(b"/steer focus ChangeFocus"))
+            self.assertEqual(len(requests), 1)
+        finally:
+            release.set()
+        # A streamed answer can paint before settlement. Recall is idle-only.
+        self.expect(b"recall")
+        self.assertEqual(len(requests), 2)
+        self.assertIn("ChangeFocus", json.dumps(requests[1][1]))
+        self.assertNotIn("ReviewLater", json.dumps(requests))
+        self.assertNotIn("PreviewOnly", json.dumps(requests))
+        start = len(self.output)
+        self.expect(b"see Conversation", submit(b"/pending show later"))
+        receipt = self.output[start:]
+        self.assertIn(b"Pending", receipt)
+        request_id = receipt[receipt.index(b"hi_"):].split(b"\x1b")[0].split()[0]
+        self.expect(b"\x1b[32;1HTurn 2:", submit(b"/pending run later " + request_id))
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[-1][1]["messages"][-1]["content"], "ReviewLater")
+        self.expect(LEAVE, b"\x1bOP/quit\r")
+        self.finished(0)
+
+    def test_queue_uses_exact_original_input_across_reopen(self):
+        requests = []
+        url = self.serve_ollama(requests)
+        args = ("--tui-mode", "compat", "--tools-mode", "off")
+        self.launch(*args, unconfigured=True, config=(
+            'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+            f'base_url="{url.decode()}"\nmodel="fixture"\n'
+        ))
+        prompt = "› ".encode()
+        self.expect(prompt)
+
+        def command(line, marker):
+            start = len(self.output)
+            self.expect(prompt, line + b"\r")
+            reply = bytes(self.output[start:])
+            self.assertIn(marker, reply)
+            return reply
+
+        def queue(key, text):
+            run = b"/pending run " + key + b" "
+            receipt = command(b"/queue " + key + b" " + text, run)
+            return run + receipt.split(run)[-1].split()[0]
+
+        command(b"StartHere", b"OfflineAnswer")
+        command(b"/fork side", b"sqlite")
+        command(b"/prompts human Start", "Human · StartHere".encode())
+        command(b"/switch main", b"sqlite")
+        first = queue(b"check", b"RunTestsOnce")
+        second = queue(b"review", b"ReviewOnce")
+        self.assertEqual(first, queue(b"check", b"RunTestsOnce"))
+        command(b"/queue check DifferentText", b"key was reused with changed semantics")
+        self.expect(prompt, b"\x15")  # clear the deliberately preserved conflicting draft
+        command(b"/pending hold", b"Held")
+        command(first, b"admission is held")
+        command(b"/pending show check", first)
+        command(b"/pending resume", b"Open")
+        extra = queue(b"optional", b"NeverDispatch").split()[-1]
+        command(b"/pending discard " + extra + b" 1", b"Discarded pending input")
+        command(b"/pending show optional", b"Deleted")
+        command(second, b"not the next eligible")
+        self.assertEqual(len(requests), 1)
+        command(first, b"OfflineAnswer")
+        command(b"/pending show check", b"Completed")
+        command(b"/prompts human RunTests", "Human · RunTestsOnce".encode())
+        self.assertEqual(len(requests), 2)
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+
+        home = self.home
+        self.launch(*args, "--session-resume", unconfigured=True, cwd=home, env={"HOME": str(home)})
+        self.expect(prompt)
+        command(b"/pending show review", second)
+        command(second, b"OfflineAnswer")
+        deliveries = command(b"/pending", b"No outstanding queued inputs")
+        self.assertIn(b"Recent deliveries", deliveries)
+        self.assertLess(deliveries.index(second.split()[-1]), deliveries.index(first.split()[-1]))
+        self.assertEqual(deliveries.count(b"Settled"), 2)
+        command(b"/prompts unknown Review", "Unknown · ReviewOnce".encode())
+        os.write(self.master, b"/quit\r")
+        self.finished(0)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests],
+                         ["StartHere", "RunTestsOnce", "ReviewOnce"])
 
     def test_compaction_override_stays_with_the_selected_model(self):
         prompt = "› ".encode()

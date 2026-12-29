@@ -478,7 +478,33 @@ Settings. Workspace waits for the owner to settle before handing off the
 terminal and keeps the draft and running terminals. Editing a saved profile
 does not change the active Agent.
 
-The embedded Workspace Agent and standalone Scrollback/Inline/Fullscreen share `tui::composer::Interaction` for slash completion, history/scratch restoration, multiline motion, Settings and editor mutation. They pass matching commands or argument values to `tui::composer::draw_slash`; the visible window follows the selection. Workspace completes models from the owner’s offline projection and Sessions and branches from the existing navigator data. Clicking a suggestion only edits the draft. Workspace prompt history is a bounded projection of the latest 128 authoritative turns; it is presentation state only.
+The embedded Workspace Agent and standalone Scrollback/Inline/Fullscreen share `tui::composer::Interaction` for slash completion, history/scratch restoration, multiline motion, Settings and editor mutation. They pass matching commands or argument values to `tui::composer::draw_slash`; the visible window follows the selection. Workspace completes models from the owner’s offline projection and Sessions and branches from the existing navigator data. Clicking a suggestion only edits the draft. Workspace prompt recall filters before collapsing adjacent duplicates and retaining up to 128 matching inputs.
+
+**F1 → Prompts** opens a filtered Activity view. Choose **User messages**,
+**My messages**, **User turns**, **Automation**, **Other Agents**, **Unknown
+origin** or **All inputs**. Type `>Prompts plugin:ralph` for an exact tag.
+The latest 64 matching inputs have Turn links; **Enter** reveals the full
+Conversation. **User turns** includes reply and Tool previews only for
+wholly human Turns. The filter also applies to **Ctrl+P** / **Ctrl+N** in
+the composer. Use `/prompts human TEXT` to search before limiting the
+preview page. Text narrows results, not recall. In Activity, **f** clears
+the filter.
+
+Attribution is live only. Workspace composer submissions are human;
+command-line startup text and reloaded inputs without private evidence
+are Unknown. Filtering never edits history, changes context or grants access.
+
+In the **Conversation** composer of a saved local Agent:
+
+- Ordinary Enter during a Turn keeps the unsent draft. Explicit
+  [Queue, Steer and Interrupt](CLI.md#inspect-and-queue-work-on-the-current-agent)
+  use the same Actor as the standalone terminal. Only Queue publishes a
+  future message. Wait for the receipt; a failed command or newer edit stays
+  in the composer. An update cannot follow a switch to another Turn.
+- When idle, use `/pending` to check delivery and inspection status,
+  `/pending show KEY` for the exact receipt and `/pending run KEY ID` to
+  run **one** follow-up. Hold, resume, discard and stop-wait controls don't
+  run anything. Use the standalone terminal to fork for a due retry.
 
 Inline and Scrollback grow from the first row they own, scrolling shell output up rather than overwriting it. They reuse cleared rows when the menu reopens. Inserting permanent output resets that boundary.
 

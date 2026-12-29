@@ -10862,6 +10862,18 @@ async fn interactive_retry_requires_the_original_actor_before_authorization() ->
         .unwrap();
     let branch = store.fork(&actor, session, "retry", &offer.origin_head)?;
     let (view, handle) = store.activate(&actor, session, &branch.id)?;
+    // A recovery offer is not evidence of explicit confirmation.
+    handle.bind_retry_operation(id)?;
+    assert!(matches!(
+        handle
+            .begin(TurnStart {
+                turn_id: view.session.next_turn,
+                prompt: offer.prompt.clone(),
+                identity: offer.identity.clone(),
+            })
+            .await,
+        Err(Error::Denied(_))
+    ));
     let op = store.authorize_retry(&actor, id)?;
     assert_eq!((op.attempts, op.unknown_attempts), (1, 1));
     let [event] = authorizations()?.try_into().expect("one explicit approval");
@@ -10960,32 +10972,467 @@ async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
     let due = scheduled.next_retry_at.unwrap();
     let (owner, other) = ("client-fixture", "other-client");
 
-    let early = store.claim_due_autonomous_retry(owner, due - 1).unwrap();
+    let early = store
+        .claim_due_autonomous_retry(&actor, owner, due - 1)
+        .unwrap();
+    let wrong = PrincipalId::new(other).unwrap();
+    assert!(store
+        .claim_due_autonomous_retry(&wrong, other, due)
+        .unwrap()
+        .is_none());
     assert!(early.is_none());
     let claimed = store
-        .claim_due_autonomous_retry(owner, due)
+        .claim_due_autonomous_retry(&actor, owner, due)
         .unwrap()
         .unwrap();
-    assert_eq!(claimed.id, opid);
-    assert_eq!(claimed.next_retry_at, None);
-    let competing = store.claim_due_autonomous_retry(other, due).unwrap();
+    assert_eq!(claimed.operation().id, opid);
+    assert_eq!(claimed.operation().next_retry_at, None);
+    let competing = store
+        .claim_due_autonomous_retry(&actor, other, due)
+        .unwrap();
     assert!(competing.is_none());
-
     assert!(matches!(
-        store.abandon_retry_claim(&actor, &opid, other),
-        Err(Error::Conflict(_))
+        store.abandon_retry_claim(&wrong, &claimed),
+        Err(Error::Denied(_))
     ));
-    store.abandon_retry_claim(&actor, &opid, owner).unwrap();
+    // Owner loss between claim and admission: opening alone does nothing.
+    // The original actor can replace the abandoned claim at the same deadline.
+    drop(store);
+    let store = SessionStore::open(&temp.0).unwrap();
+    assert_eq!(
+        store
+            .durable_operation(&actor, &opid)
+            .unwrap()
+            .next_retry_at,
+        None
+    );
+    assert!(store
+        .claim_due_autonomous_retry(&actor, owner, due - 1)
+        .unwrap()
+        .is_none());
+    assert!(store.abandon_retry_claim(&actor, &claimed).is_err());
+    let claimed = store
+        .claim_due_autonomous_retry(&actor, owner, due)
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .claim_due_autonomous_retry(&actor, owner, i64::MAX)
+        .unwrap()
+        .is_none());
+    let branch = store
+        .fork(
+            &actor,
+            &scheduled.session_id,
+            "retry",
+            &scheduled.origin_head,
+        )
+        .unwrap();
+    let (view, handle) = store
+        .activate(&actor, &scheduled.session_id, &branch.id)
+        .unwrap();
+    let start = || TurnStart {
+        turn_id: view.session.next_turn,
+        prompt: scheduled.prompt.clone(),
+        identity: scheduled.identity.clone(),
+    };
+    // Operation IDs are not claimant credentials.
+    handle.bind_retry_operation(&opid).unwrap();
+    assert!(matches!(handle.begin(start()).await, Err(Error::Denied(_))));
+    let _old = handle.bind_claimed_retry(&claimed).unwrap();
+    store.abandon_retry_claim(&actor, &claimed).unwrap();
     let restored = store.durable_operation(&actor, &opid).unwrap();
     assert_eq!(restored.next_retry_at, Some(due));
     let reclaimed = store
-        .claim_due_autonomous_retry(other, due)
+        .claim_due_autonomous_retry(&actor, owner, due)
         .unwrap()
         .unwrap();
-    assert_eq!(reclaimed.id, opid);
-    for op in [&scheduled, &claimed, &restored, &reclaimed] {
+    assert_eq!(reclaimed.operation().id, opid);
+    for op in [
+        &scheduled,
+        claimed.operation(),
+        &restored,
+        reclaimed.operation(),
+    ] {
         assert_eq!((op.attempts, op.unknown_attempts), (1, 1));
     }
+    // Same client name, new acquisition: stale admission and release both fail.
+    assert!(matches!(
+        store.abandon_retry_claim(&actor, &claimed),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(handle.begin(start()).await, Err(Error::Denied(_))));
+    let _current = handle.bind_claimed_retry(&reclaimed).unwrap();
+    handle.begin(start()).await.unwrap();
+    let admitted = store.durable_operation(&actor, &opid).unwrap();
+    assert_eq!((admitted.attempts, admitted.unknown_attempts), (2, 1));
+    assert!(store.abandon_retry_claim(&actor, &reclaimed).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    struct Rejected(Option<u16>, SystemTime);
+    impl Provider for Rejected {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            Box::pin(async move {
+                Err(match self.0 {
+                    Some(429) => Error::provider_limit(
+                        aw_agent_core::error::ProviderLimit::Rate,
+                        Some(self.1),
+                    ),
+                    Some(status) => Error::http_with_retry_after(status, Some(self.1)),
+                    None => Error::Cancelled,
+                })
+            })
+        }
+    }
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let until = SystemTime::now() + Duration::from_secs(3600);
+    let micros = until
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .div_ceil(1000) as i64;
+    let mut scheduled = None;
+    for status in [Some(429), Some(402), None] {
+        let mut a = Agent::builder(
+            Arc::new(Rejected(status, until)),
+            AgentOptions::new("fixture", "m"),
+        )
+        .build()?;
+        let (session, branch) = store.create(a.actor(), "outage", binding())?;
+        let (view, handle) = store.activate(a.actor(), &session.id, &branch.id)?;
+        handle.configure_next_retry(autonomous_retry_policy())?;
+        a.load_history(view.history, Some(Arc::new(handle)))?;
+        let result = a.prompt("continue", pending(), |_| Ok(())).await?;
+        assert_eq!(result.invocations.len(), 1);
+        let hint = store
+            .recovery_hints(a.actor(), Some(&session.id))?
+            .remove(0);
+        let op = store.durable_operation(a.actor(), &hint.operation_id)?;
+        assert_eq!(op.unknown_attempts, 1);
+        if status == Some(429) {
+            assert_eq!(op.next_retry_at, Some(micros));
+            scheduled = Some((a.actor().clone(), op.id));
+        } else {
+            assert!(op.next_retry_at.is_none());
+            assert!(store
+                .schedule_autonomous_retry(a.actor(), &op.id, 0)
+                .is_err());
+        }
+    }
+    drop(store);
+    let store = SessionStore::open(&temp.0)?;
+    let (actor, op) = scheduled.unwrap();
+    assert_eq!(
+        store.durable_operation(&actor, &op)?.next_retry_at,
+        Some(micros)
+    );
+    assert!(store
+        .claim_due_autonomous_retry(&actor, "owner", micros - 1)?
+        .is_none());
+    let scheduled = store.durable_operation(&actor, &op)?;
+    let session = &scheduled.session_id;
+    let claim = {
+        let (_, receiver) = store.activate(&actor, session, &scheduled.branch_id)?;
+        let current = store.branch_agent_snapshot(&actor, session, &scheduled.branch_id)?;
+        let held = store.agent_admission(
+            &actor,
+            &current.canonical_ref,
+            AgentAdmission::Held,
+            Some(current.rev),
+        )?;
+        assert!(matches!(
+            receiver.claim_pending_retry(1, "owner", micros),
+            Err(Error::Denied(_))
+        ));
+        assert!(!receiver.pending_retries(1)?[0].claimed);
+        store.agent_admission(
+            &actor,
+            &current.canonical_ref,
+            AgentAdmission::Open,
+            Some(held.rev),
+        )?;
+        assert!(receiver.claim_pending_retry(2, "owner", micros)?.is_none());
+        let claim = receiver.claim_pending_retry(1, "owner", micros)?.unwrap();
+        assert!(store.stop_autonomous_retry(&actor, session, 2).is_err());
+        let waits = receiver.pending_retries(4)?;
+        assert_eq!(waits.len(), 1);
+        assert!(waits[0].claimed);
+        assert_eq!(
+            (
+                waits[0].turn,
+                waits[0].next_attempt,
+                waits[0].unknown_attempts,
+                waits[0].due_at
+            ),
+            (1, 2, 1, micros)
+        );
+        receiver.stop_pending_retry(1)?;
+        assert!(receiver.pending_retries(4)?.is_empty());
+        claim
+    };
+    assert!(store.abandon_retry_claim(&actor, &claim).is_err());
+    assert!(store
+        .schedule_autonomous_retry(&actor, &op, micros)
+        .is_err());
+    drop(store);
+    let store = SessionStore::open(&temp.0)?;
+    assert!(store
+        .claim_due_autonomous_retry(&actor, "owner", i64::MAX)?
+        .is_none());
+    let stopped = store.durable_operation(&actor, &op)?;
+    assert_eq!((stopped.attempts, stopped.unknown_attempts), (1, 1));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[cfg(feature = "pipelines")]
+#[tokio::test]
+async fn task_budget_parks_the_next_step_before_external_intent() -> Result<()> {
+    use aw_agent_core::budget::{ChatBudget, ChatScope, Period};
+    use aw_pipeline::{PipelineDefinition, PipelineStep};
+    let (mut agent, calls, _) = agent();
+    let actor = agent.actor().clone();
+    let store = SessionStore::in_memory()?;
+    store.install_chat_budgets(&[ChatScope::Task, ChatScope::Step].map(|scope| ChatBudget {
+        scope,
+        attempts: 1,
+        period: Period::Total,
+        default: false,
+        id: None,
+        workspace: None,
+    }))?;
+    let (s, b) = store.create(&actor, "task", binding())?;
+    let p = store.pipeline_define(
+        &actor,
+        PipelineDefinition {
+            name: "bounded".into(),
+            description: String::new(),
+            limits: Default::default(),
+            steps: vec![
+                PipelineStep::Agent {
+                    id: "write".into(),
+                    role: "main".into(),
+                },
+                PipelineStep::Agent {
+                    id: "check".into(),
+                    role: "main".into(),
+                },
+                PipelineStep::Emit { id: "emit".into() },
+            ],
+        },
+    )?;
+    let run = store.pipeline_admit_manual(
+        &actor,
+        &p.pipeline_id,
+        None,
+        None,
+        "once",
+        "hello",
+        Some(&s.id),
+        Some(&b.id),
+    )?;
+    let PipelineDirective::Agent { attempt, input, .. } = store.pipeline_next(&actor, &run.id)?
+    else {
+        panic!("expected first step")
+    };
+    store.pipeline_note_agent_target(&actor, &run.id, &attempt.id, &s.id, &b.id, &input)?;
+    let (v, h) = store.activate(&actor, &s.id, &b.id)?;
+    let _binding = h.bind_pipeline_attempt_scoped(&run.id, &attempt.id)?;
+    agent.load_history(v.history, Some(Arc::new(h)))?;
+    let t = agent.prompt(input, pending(), |_| Ok(())).await?;
+    store.pipeline_settle_agent(
+        &actor,
+        &run.id,
+        &attempt.id,
+        &t.answer,
+        &PipelineAgentReceipt {
+            turn_id: t.id,
+            outcome: "completed".into(),
+            model: t.model,
+            profile: t.profile,
+            session_id: Some(s.id),
+            branch_id: Some(b.id),
+            model_calls: 1,
+            input_tokens: Some(3),
+            output_tokens: Some(2),
+            calls_without_complete_usage: 0,
+        },
+    )?;
+    assert!(matches!(
+        store.pipeline_next(&actor, &run.id),
+        Err(Error::Limit("Task chat attempt budget exhausted"))
+    ));
+    assert_eq!(store.pipeline_steps(&actor, &run.id)?.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Same Session, outside this task: its next ordinary Turn is independent.
+    assert!(agent
+        .prompt("separate", pending(), |_| Ok(()))
+        .await?
+        .can_advance_queue());
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_budgets_intersect_and_count_durable_starts_across_reopen() -> Result<()> {
+    use aw_agent_core::budget::{ChatBudget, ChatScope, Period};
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let (mut a, calls, _) = agent();
+    let actor = a.actor().clone();
+    let (session, branch) = store.create(&actor, "first", binding())?;
+    let daily = ChatBudget {
+        scope: ChatScope::Session,
+        id: None,
+        workspace: None,
+        default: false,
+        attempts: 1,
+        period: Period::Daily,
+    };
+    let rules = [
+        ChatBudget {
+            scope: ChatScope::Store,
+            attempts: 5,
+            period: Period::Total,
+            ..daily.clone()
+        },
+        ChatBudget {
+            scope: ChatScope::User,
+            attempts: 3,
+            ..daily.clone()
+        },
+        ChatBudget {
+            scope: ChatScope::Organization,
+            attempts: 5,
+            ..daily.clone()
+        },
+        ChatBudget {
+            scope: ChatScope::Project,
+            attempts: 5,
+            ..daily.clone()
+        },
+        ChatBudget {
+            scope: ChatScope::UserWorkspace,
+            attempts: 3,
+            workspace: Some(session.workspace_id.clone()),
+            ..daily.clone()
+        },
+        ChatBudget {
+            scope: ChatScope::Turn,
+            attempts: 1,
+            ..daily.clone()
+        },
+        ChatBudget {
+            scope: ChatScope::Workspace,
+            period: Period::Monthly,
+            id: Some(session.workspace_id.clone()),
+            attempts: 2,
+            ..daily.clone()
+        },
+        ChatBudget {
+            scope: ChatScope::Agent,
+            attempts: 3,
+            ..daily.clone()
+        },
+        ChatBudget {
+            default: true,
+            attempts: 0,
+            ..daily.clone()
+        },
+        ChatBudget {
+            default: true,
+            workspace: Some(session.workspace_id.clone()),
+            attempts: 4,
+            ..daily.clone()
+        },
+        // More generous per-Workspace default cannot override this hard cap.
+        daily,
+    ];
+    store.install_chat_budgets(&rules)?;
+    let (view, handle) = store.activate(&actor, &session.id, &branch.id)?;
+    assert!(handle.next_chat_budget_block()?.is_none());
+    a.load_history(view.history, Some(Arc::new(handle.clone())))?;
+    a.prompt("first", pending(), |_| Ok(())).await?;
+    assert!(handle
+        .next_chat_budget_block()?
+        .unwrap()
+        .renews_at
+        .is_some());
+    drop(handle);
+    assert!(matches!(
+        a.prompt("blocked", pending(), |_| Ok(())).await,
+        Err(Error::Limit("Session chat attempt budget exhausted"))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(a);
+    drop(store);
+
+    let store = SessionStore::open(&temp.0)?;
+    store.install_chat_budgets(&rules)?;
+    for name in ["second", "third"] {
+        let (s, b) = store.create(&actor, name, binding())?;
+        let (v, h) = store.activate(&actor, &s.id, &b.id)?;
+        let (mut a, calls, _) = agent();
+        a.load_history(v.history, Some(Arc::new(h)))?;
+        let result = a.prompt("new session", pending(), |_| Ok(())).await;
+        if name == "second" {
+            assert_eq!(result?.outcome, Outcome::Completed);
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Limit("Workspace chat attempt budget exhausted"))
+            ));
+            let epoch = store
+                .workspace_writer(&actor, None, &s.workspace_id)?
+                .writer_epoch;
+            let pending = store.actor_queue_enqueue(
+                &actor,
+                ActorQueueRequest {
+                    request_id: "pending-budget".into(),
+                    session_id: s.id.clone(),
+                    branch_id: b.id.clone(),
+                    recipient_site: "local".into(),
+                    sender: "r9g1a1g1".into(),
+                    message_id: 1,
+                    writer_epoch: epoch,
+                    target: QueueTarget::Auto,
+                    priority: 0,
+                },
+                "run the tests",
+            )?;
+            let admission = store.actor_queue_claim_selected_for_driver(
+                &a,
+                &aw_agent_core::InvocationScope {
+                    session_id: s.id.clone(),
+                    branch_id: b.id,
+                },
+                "local",
+                "r9g1a2g1",
+                epoch,
+                None,
+                &a.default_identity()?,
+                QueueDriverInput::Next,
+            )?;
+            let QueueAdmission::Deferred(wait) = admission else {
+                panic!("exhaustion must not claim the Input")
+            };
+            assert!(wait.renewal_delay().is_some() && wait.blocked()?);
+            assert_eq!(
+                store.actor_queue_fact(&actor, &s.id, "pending-budget")?,
+                pending
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -12857,15 +13304,23 @@ fn aw_p6_9b2_queue_encrypted_pending_restarts_with_claim_barrier_and_writer_cas(
         store.actor_queue_ack(&owner, &next.fact).is_err(),
         "prepared Input is not a mailbox acceptance receipt"
     );
-    store
-        .actor_input_transition(
-            &owner,
-            &original.admission,
-            InputAdmissionState::Prepared,
-            InputAdmissionState::Accepted,
-        )
+    let mut stale = next.fact.clone();
+    stale.revision += 1;
+    assert!(store
+        .actor_queue_accept_input(&owner, None, &stale, &original.admission)
+        .is_err());
+    // A rejected Queue CAS must also roll the Actor acceptance back.
+    assert_eq!(
+        store
+            .actor_input_fact(&owner, &session, &original.admission.request_id)
+            .unwrap()
+            .state,
+        InputAdmissionState::Prepared
+    );
+    let (accepted, ack) = store
+        .actor_queue_accept_input(&owner, None, &next.fact, &original.admission)
         .unwrap();
-    let ack = store.actor_queue_ack(&owner, &next.fact).unwrap();
+    assert_eq!(accepted.state, InputAdmissionState::Accepted);
     assert_eq!(ack.state, QueueState::Accepted);
     assert!(matches!(
         store.actor_queue_finalize(&owner, &original.admission),
@@ -13009,6 +13464,12 @@ fn aw_p6_9b2_queue_private_blob_tamper_stale_edit_and_audit_view_are_safe() {
         .unwrap();
     assert_eq!(renewed.revision, 2);
     assert_eq!(renewed.request.priority, -1);
+    let (_, receiver) = store.activate(&owner, &session.id, &branch.id).unwrap();
+    let pending = receiver.input_activity().unwrap().outstanding;
+    assert_eq!(pending, vec![ActorQueueView::from(&renewed)]);
+    assert!(receiver
+        .discard_pending_input("encrypted_a", 1, epoch)
+        .is_err());
     assert!(!blob.exists(), "replaced ciphertext should be retired");
     let received = store
         .actor_queue_claim_next(&owner, &session.id, &branch.id, "local", "r9g4a1g1", epoch)
@@ -13026,6 +13487,10 @@ fn aw_p6_9b2_queue_private_blob_tamper_stale_edit_and_audit_view_are_safe() {
         )
         .unwrap();
     assert_eq!(inspected.state, QueueState::Inspected);
+    let activity = receiver.input_activity().unwrap();
+    assert!(activity.outstanding.is_empty());
+    assert_eq!(activity.recent[0].request_id, "encrypted_a");
+    assert_eq!(activity.recent[0].execution, None, "a claim is not a Run");
     assert!(!temp
         .0
         .join("secrets/items")

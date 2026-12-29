@@ -1,5 +1,5 @@
 use aw::{
-    agent_lifecycle::{live_agent_channel, LiveAgentCommand, LiveAgentControl},
+    agent_lifecycle::{live_agent_channel, LiveAgentControl, LiveAgentSignals},
     config::Settings,
     Agent, AgentOptions, CancellationToken, Error, LocalToolConcurrency, LocalToolLimits,
     LocalToolOptions, Result, ToolMode,
@@ -134,6 +134,7 @@ pub struct ChildRoutingConfig;
 
 #[derive(Clone)]
 pub struct ServiceConfig {
+    retry: aw::retry::RetryPolicy,
     child_tool_mode: ToolMode,
     child_tool_concurrency: LocalToolConcurrency,
     child_tool_limits: LocalToolLimits,
@@ -152,6 +153,7 @@ impl ServiceConfig {
         trusted_git: Option<PathBuf>,
     ) -> Self {
         Self {
+            retry: Default::default(),
             child_tool_mode,
             child_tool_concurrency: LocalToolConcurrency::default(),
             child_tool_limits: LocalToolLimits::default(),
@@ -162,6 +164,11 @@ impl ServiceConfig {
             trusted_git,
             child_actors: None,
         }
+    }
+
+    pub fn with_child_retry(mut self, retry: aw::retry::RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     pub fn with_harness_selection(mut self, enabled: bool) -> Self {
@@ -208,6 +215,7 @@ struct Inner {
     store: SessionStore,
     accounts: ProviderAccounts,
     settings: Settings,
+    retry: aw::retry::RetryPolicy,
     select_harness: bool,
     child_tool_mode: ToolMode,
     child_tool_concurrency: LocalToolConcurrency,
@@ -1406,7 +1414,7 @@ struct StableAgentRuntime {
     router: Arc<aw::agent_jobs::Router>,
     canonical_ref: String,
     owner: aw::actor_owner::Service,
-    receiver: mpsc::Receiver<LiveAgentCommand>,
+    receiver: LiveAgentSignals,
     control: Arc<LiveAgentControl>,
 }
 
@@ -1418,6 +1426,7 @@ impl Service {
         config: ServiceConfig,
     ) -> Result<Self> {
         let ServiceConfig {
+            retry,
             child_tool_mode,
             child_tool_concurrency,
             child_tool_limits,
@@ -1477,6 +1486,7 @@ impl Service {
                 store,
                 accounts,
                 settings,
+                retry,
                 select_harness,
                 child_tool_mode,
                 child_tool_concurrency,
@@ -2307,6 +2317,7 @@ impl Service {
             selected.identity().account_id.clone(),
             selected.identity().model.clone(),
         );
+        options.retry = inner.retry;
         let child_scope = match child_tool_mode {
             ToolMode::Off => "You have no local file or shell tools.",
             ToolMode::ReadOnly => {
@@ -2692,7 +2703,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             router,
             canonical_ref,
             owner,
-            receiver,
+            receiver: receiver.into(),
             control,
         })
     }
@@ -2738,18 +2749,65 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         prepared.execution_lease.take();
     }
 
-    async fn run_one_stable_queued_turn(
+    /// Both constructor modes hand off to the same original mailbox.
+    fn drive_stable_agent(
+        inner: &Arc<Inner>,
         prepared: &mut Prepared,
-        owner: &aw::actor_owner::Service,
-        control: &Arc<LiveAgentControl>,
-    ) -> Result<bool> {
-        if owner.admit_next_queued(&prepared.agent)?.is_none() {
-            return Ok(false);
+        runtime_state: &mut StableAgentRuntime,
+        runtime: &tokio::runtime::Runtime,
+    ) {
+        loop {
+            match runtime_state.receiver.claim(
+                &runtime_state.control,
+                &runtime_state.owner,
+                &prepared.agent,
+                &prepared.selection,
+            ) {
+                Ok(Some(permit)) => {
+                    let cancellation = CancellationToken::new();
+                    let active = runtime_state.control.begin_turn(cancellation.clone());
+                    let result = match &active {
+                        Ok(_) => runtime.block_on(permit.run(Self::run_stable_claimed_turn(
+                            prepared,
+                            &runtime_state.owner,
+                            cancellation,
+                        ))),
+                        Err(_) => Err(Error::Conflict("cannot arm claimed child Turn")),
+                    };
+                    runtime_state.receiver.settled(&result);
+                    drop(active);
+                    runtime.block_on(Self::deliver_stable_agent_events(
+                        runtime_state.router.as_ref(),
+                        &runtime_state.canonical_ref,
+                    ));
+                }
+                Ok(None) => {
+                    let closed = runtime.block_on(Self::close_stable_agent(
+                        inner,
+                        prepared,
+                        runtime_state,
+                        "Agent closed by jobs_cancel",
+                    ));
+                    runtime.block_on(Self::deliver_stable_agent_events(
+                        runtime_state.router.as_ref(),
+                        &runtime_state.canonical_ref,
+                    ));
+                    if closed.is_ok() {
+                        break;
+                    }
+                    runtime_state.control.finish_close_attempt();
+                }
+                Err(_) => {
+                    Self::fail_stable_worker_creation(
+                        inner,
+                        prepared,
+                        runtime_state,
+                        "stable Agent wake channel disconnected",
+                    );
+                    break;
+                }
+            }
         }
-        let cancellation = CancellationToken::new();
-        let _active = control.begin_turn(cancellation.clone())?;
-        let _ = Self::run_stable_claimed_turn(prepared, owner, cancellation).await?;
-        Ok(true)
     }
 
     async fn close_stable_agent(
@@ -2809,7 +2867,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
     fn spawn_stable_idle_worker(
         inner: Arc<Inner>,
         mut prepared: Prepared,
-        runtime_state: StableAgentRuntime,
+        mut runtime_state: StableAgentRuntime,
         active: ActiveBackground,
     ) -> Result<()> {
         let name = format!(
@@ -2835,52 +2893,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 }
             };
 
-            loop {
-                match runtime_state.receiver.recv() {
-                    Ok(LiveAgentCommand::Wake) => {
-                        if runtime_state.control.is_closing() {
-                            continue;
-                        }
-                        // Exactly one accepted queue item per wake. More queued
-                        // items already have their own wake receipts, while an
-                        // explicit close bit preempts those pending wake signals.
-                        let _ = runtime.block_on(Self::run_one_stable_queued_turn(
-                            &mut prepared,
-                            &runtime_state.owner,
-                            &runtime_state.control,
-                        ));
-                        runtime.block_on(Self::deliver_stable_agent_events(
-                            runtime_state.router.as_ref(),
-                            &runtime_state.canonical_ref,
-                        ));
-                    }
-                    Ok(LiveAgentCommand::Close) => {
-                        let closed = runtime.block_on(Self::close_stable_agent(
-                            &inner,
-                            &prepared,
-                            &runtime_state,
-                            "Agent closed by jobs_cancel",
-                        ));
-                        runtime.block_on(Self::deliver_stable_agent_events(
-                            runtime_state.router.as_ref(),
-                            &runtime_state.canonical_ref,
-                        ));
-                        if closed.is_ok() {
-                            break;
-                        }
-                        runtime_state.control.finish_close_attempt();
-                    }
-                    Err(_) => {
-                        Self::fail_stable_worker_creation(
-                            &inner,
-                            &prepared,
-                            &runtime_state,
-                            "stable Agent wake channel disconnected",
-                        );
-                        break;
-                    }
-                }
-            }
+            Self::drive_stable_agent(&inner, &mut prepared, &mut runtime_state, &runtime);
         });
         spawn.map(|_| ()).map_err(Error::Io)
     }
@@ -2888,7 +2901,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
     fn spawn_stable_background_worker(
         inner: Arc<Inner>,
         mut prepared: Prepared,
-        runtime_state: StableAgentRuntime,
+        mut runtime_state: StableAgentRuntime,
         active: ActiveBackground,
     ) -> Result<()> {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
@@ -2920,10 +2933,13 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                     return;
                 }
             };
-            if let Err(error) = runtime_state
-                .owner
-                .submit_bound_text(&prepared.agent, &prepared.task)
-            {
+            if let Err(error) = runtime_state.owner.submit_bound_text_from(
+                &prepared.agent,
+                &prepared.task,
+                aw_agent_core::input_history::Source::new(
+                    aw_agent_core::input_history::Origin::Agent,
+                ),
+            ) {
                 let detail = format!("cannot admit stable Agent initial Turn: {error}");
                 let _ = ready_tx.send(Err(detail.clone()));
                 Self::fail_stable_worker_creation(&inner, &prepared, &runtime_state, &detail);
@@ -2960,6 +2976,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 &runtime_state.owner,
                 first_cancel,
             ));
+            runtime_state.receiver.settled(&first);
             drop(_active);
             Self::finish_scoped_initial_turn(&mut prepared, &first);
             runtime.block_on(Self::deliver_stable_agent_events(
@@ -2967,49 +2984,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 &runtime_state.canonical_ref,
             ));
 
-            loop {
-                match runtime_state.receiver.recv() {
-                    Ok(LiveAgentCommand::Wake) => {
-                        if runtime_state.control.is_closing() {
-                            continue;
-                        }
-                        let _ = runtime.block_on(Self::run_one_stable_queued_turn(
-                            &mut prepared,
-                            &runtime_state.owner,
-                            &runtime_state.control,
-                        ));
-                        runtime.block_on(Self::deliver_stable_agent_events(
-                            runtime_state.router.as_ref(),
-                            &runtime_state.canonical_ref,
-                        ));
-                    }
-                    Ok(LiveAgentCommand::Close) => {
-                        let closed = runtime.block_on(Self::close_stable_agent(
-                            &inner,
-                            &prepared,
-                            &runtime_state,
-                            "Agent closed by jobs_cancel",
-                        ));
-                        runtime.block_on(Self::deliver_stable_agent_events(
-                            runtime_state.router.as_ref(),
-                            &runtime_state.canonical_ref,
-                        ));
-                        if closed.is_ok() {
-                            break;
-                        }
-                        runtime_state.control.finish_close_attempt();
-                    }
-                    Err(_) => {
-                        Self::fail_stable_worker_creation(
-                            &inner,
-                            &prepared,
-                            &runtime_state,
-                            "stable Agent wake channel disconnected",
-                        );
-                        break;
-                    }
-                }
-            }
+            Self::drive_stable_agent(&inner, &mut prepared, &mut runtime_state, &runtime);
         });
         if let Err(error) = spawn {
             let detail = format!("cannot spawn stable Agent worker: {error}");
@@ -3129,7 +3104,7 @@ impl Tool for AgentConstructor {
                 .service
                 .prepare(&ctx, args.task, args.title, role)
                 .await?;
-            let runtime_state = match self.service.attach_stable_agent_runtime(&prepared) {
+            let mut runtime_state = match self.service.attach_stable_agent_runtime(&prepared) {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     let detail = error.to_string();
@@ -3167,10 +3142,13 @@ impl Tool for AgentConstructor {
                 )));
             }
 
-            if let Err(error) = runtime_state
-                .owner
-                .submit_bound_text(&prepared.agent, &prepared.task)
-            {
+            if let Err(error) = runtime_state.owner.submit_bound_text_from(
+                &prepared.agent,
+                &prepared.task,
+                aw_agent_core::input_history::Source::new(
+                    aw_agent_core::input_history::Origin::Agent,
+                ),
+            ) {
                 Service::fail_stable_worker_creation(
                     &self.service.inner,
                     &prepared,
@@ -3183,7 +3161,7 @@ impl Tool for AgentConstructor {
             let first = {
                 let cancellation = ctx.cancellation.clone();
                 let _active = runtime_state.control.begin_turn(cancellation.clone())?;
-                aw_tools_adapter::wait::Wait::ChildTurn
+                let result = aw_tools_adapter::wait::Wait::ChildTurn
                     .during(
                         &ctx,
                         Service::run_stable_claimed_turn(
@@ -3192,7 +3170,9 @@ impl Tool for AgentConstructor {
                             cancellation,
                         ),
                     )
-                    .await
+                    .await;
+                runtime_state.receiver.settled(&result);
+                result
             };
             Service::finish_scoped_initial_turn(&mut prepared, &first);
             Service::deliver_stable_agent_events(

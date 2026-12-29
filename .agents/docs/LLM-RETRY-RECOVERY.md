@@ -2,6 +2,12 @@
 
 **Status:** adopted design amendment on top of Phase 11 / source 0.12.0 and the database-storage v2.1 architecture. This document defines recovery semantics; it does not claim the retry scheduler or schema changes are implemented in the current Rust source.
 
+**Current boundary:** [SQLite operations and claims](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
+retain attempt history, due times and Stop. The [Agent terminal](CLI.md#inspect-and-queue-work-on-the-current-agent)
+can run one due opening-step retry explicitly. The SDK's exponential-to-periodic
+timer is not a resident scheduler. No general unattended startup driver or
+automatic continuation after Tools is implied by this design.
+
 ## 1. Requirement
 
 If aw has durably admitted an LLM invocation and the process is restarted, killed, crashes, loses the provider connection, or loses the final response before durable settlement, aw must retain enough information to know that the call **may already have been made**.

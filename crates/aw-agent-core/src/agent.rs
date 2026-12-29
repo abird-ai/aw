@@ -120,7 +120,7 @@ impl AgentOptions {
         if self.max_output_bytes == 0 || self.max_output_bytes > crate::limits::MAX_OUTPUT_BYTES {
             return Err(Error::Config("output limit must be 1..524288 bytes".into()));
         }
-        RetryPolicy::new(self.retry.pre_dispatch_retries)?;
+        self.retry.validate()?;
         Ok(())
     }
 }
@@ -713,6 +713,30 @@ impl Agent {
     pub fn turns(&self) -> &[Turn] {
         self.conversation.turns()
     }
+
+    /// Private attribution matching the active in-memory history only.
+    pub fn input_history(&self) -> &crate::input_history::InputHistory {
+        &self.conversation.inputs
+    }
+
+    /// Recover private labels on inherited Turns of an authorized live fork.
+    /// Neither a matching prompt nor a Session ID alone establishes lineage.
+    pub fn inherit_input_sources(&mut self, previous: &Agent) {
+        if self.actor() == previous.actor()
+            && self.journal_owner_incarnation().is_some()
+            && self.journal_owner_incarnation() == previous.journal_owner_incarnation()
+            && self
+                .execution_binding()
+                .zip(previous.execution_binding())
+                .is_some_and(|(a, b)| a.session_id() == b.session_id())
+        {
+            let inputs = previous
+                .input_history()
+                .inherited(previous.turns(), self.turns());
+            Arc::make_mut(&mut self.conversation).inputs = inputs;
+        }
+    }
+
     pub fn options(&self) -> &AgentOptions {
         &self.options
     }
@@ -1141,8 +1165,14 @@ impl Agent {
     /// uncertain HTTP error, BeforeDispatch explicitly attests no vendor
     /// bytes were emitted. The same exact account/model is revalidated.
     pub fn set_pre_dispatch_retries(&mut self, retries: u8) -> Result<()> {
+        self.set_pre_dispatch_policy(RetryPolicy {
+            pre_dispatch_retries: retries,
+            ..self.options.retry
+        })
+    }
+    pub fn set_pre_dispatch_policy(&mut self, policy: RetryPolicy) -> Result<()> {
         self.require_unfrozen_harness()?;
-        self.options.retry = RetryPolicy::new(retries)?;
+        self.options.retry = policy.validate()?;
         Ok(())
     }
     /// Atomically replace the host-owned tool scheduling ceilings. No tool
@@ -1744,7 +1774,7 @@ impl Agent {
         journal: Option<Arc<dyn TurnJournal>>,
     ) -> Result<()> {
         let needs_reconciliation = state.needs_reconciliation;
-        let restored =
+        let mut restored =
             Conversation::restore(self.options.system_prompt.clone(), Cow::Owned(state))?;
         let previous_scope = self.journal_scope()?;
         let next_scope = journal
@@ -1794,6 +1824,10 @@ impl Agent {
         }
         if replaced {
             self.compaction.clear()?;
+        } else if next_scope.is_some() && self.journal_owner_incarnation().is_some() {
+            restored.inputs = self
+                .input_history()
+                .inherited(self.turns(), restored.turns());
         }
         self.conversation = Arc::new(restored);
         self.last_portable_trace.clear();
@@ -1939,6 +1973,34 @@ impl Agent {
             on_event,
         )
         .await
+    }
+
+    /// Trusted submission path. Source labels never enter provider options
+    /// or messages; they describe the opening prompt of this exact Turn.
+    pub async fn prompt_from<C, F>(
+        &mut self,
+        selected: &ProviderSelection,
+        prompt: impl Into<String>,
+        source: crate::input_history::Source,
+        options: &crate::TurnOptions,
+        cancel: C,
+        on_event: F,
+    ) -> Result<Turn>
+    where
+        C: Future<Output = ()> + Send,
+        F: FnMut(&AgentEvent) -> Result<()> + Send,
+    {
+        let turn = self
+            .prompt_as_with_options(selected, prompt, options, cancel, on_event)
+            .await?;
+        self.record_prompt_source(turn.id, source);
+        Ok(turn)
+    }
+
+    pub(crate) fn record_prompt_source(&mut self, id: u64, source: crate::input_history::Source) {
+        Arc::make_mut(&mut self.conversation)
+            .inputs
+            .record(id, 0, source, None);
     }
 
     /// Supply options for this invocation of the ordinary Agent loop.
@@ -2404,6 +2466,13 @@ impl Agent {
         let mut portable_trace = Vec::<PortableEvent>::new();
         let mut provider_attempt_ordinal = 0u32;
         let mut journaled_authority_segment: Option<crate::AuthoritySegment> = None;
+        let mut sources = Vec::new();
+        let mut note_input =
+            |index, gate: &dyn crate::control::AgentStepGate, segment: &crate::AuthoritySegment| {
+                let source = gate.input_source(id, segment);
+                let actor = segment.evidence.as_ref().map(|e| e.actor.clone());
+                sources.push((index, source, actor));
+            };
         let execution = async {
             notify(
                 &self.events,
@@ -2438,6 +2507,7 @@ impl Agent {
                                 "same-Turn authority-update input is invalid",
                             ));
                         }
+                        note_input(turn.context_messages.len(), gate, &update.segment);
                         let message = Message::text(
                             id * 1024 + turn.context_messages.len() as u64,
                             Role::User,
@@ -2717,6 +2787,18 @@ impl Agent {
                             // opted-in safe retry auditable, with no tool
                             // replay, different account/model or silent cost.
                             extra_used += 1;
+                            let ms = crate::retry::backoff_ms(
+                                self.options.retry.initial_delay_ms.into(), 60_000, extra_used.into(),
+                            );
+                            if ms != 0 {
+                                controlled(async {
+                                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                                    Ok(())
+                                }, cancel.as_mut(), deadline).await?;
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(Error::Timeout);
+                            }
                             continue;
                         }
                     }
@@ -3064,6 +3146,7 @@ impl Agent {
                             turn.context_messages.push(result.clone());
                             messages.push(result);
                         }
+                        note_input(turn.context_messages.len(), gate, &update.segment);
                         let steering = Message::text(
                             id * 1024 + turn.context_messages.len() as u64,
                             Role::User,
@@ -3244,6 +3327,7 @@ impl Agent {
                                     turn.context_messages.push(result.clone());
                                     messages.push(result);
                                 }
+                                note_input(turn.context_messages.len(), gate, &update.segment);
                                 let steering = Message::text(
                                     id * 1024 + turn.context_messages.len() as u64,
                                     Role::User,
@@ -3894,6 +3978,10 @@ impl Agent {
             ))
         }
         .await;
+        let failure = execution
+            .as_ref()
+            .err()
+            .map(crate::retry::FailureEvidence::from_error);
         if let Err(e) = execution {
             portable_trace.push(machine.fail());
             self.persistence_fault |= matches!(e, Error::Storage(_));
@@ -3919,7 +4007,7 @@ impl Agent {
             message.provider_context = None;
         }
         if let Some(j) = &self.journal {
-            if let Err(e) = j.finish(turn.clone()).await {
+            if let Err(e) = j.finish_with_failure(turn.clone(), failure).await {
                 self.persistence_fault = true;
                 self.needs_reconciliation = true;
                 return Err(e);
@@ -3936,7 +4024,11 @@ impl Agent {
                 let _ = notify(&self.events, &mut original_callback, event);
             }
         }
-        let turn = Arc::make_mut(&mut self.conversation).record(turn)?;
+        let conversation = Arc::make_mut(&mut self.conversation);
+        let turn = conversation.record(turn)?;
+        for (index, source, actor) in sources {
+            conversation.inputs.record(id, index, source, actor);
+        }
         // Never replace the paid Turn with a projection failure. An
         // unconfirmed private window cannot be used by the next request.
         if turn.outcome == Outcome::Completed && !self.compaction.empty() {

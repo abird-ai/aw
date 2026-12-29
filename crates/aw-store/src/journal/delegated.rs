@@ -167,6 +167,13 @@ impl TurnJournal for BudgetJournal {
             entry => self.inner.append(turn_id, entry),
         }
     }
+    fn finish_with_failure<'a>(
+        &'a self,
+        turn: aw_agent_core::Turn,
+        failure: Option<aw_agent_core::retry::FailureEvidence>,
+    ) -> JournalFuture<'a, ()> {
+        self.inner.finish_with_failure(turn, failure)
+    }
     fn finish<'a>(&'a self, turn: aw_agent_core::Turn) -> JournalFuture<'a, ()> {
         self.inner.finish(turn)
     }

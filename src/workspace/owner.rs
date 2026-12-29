@@ -84,10 +84,13 @@ pub struct Snapshot {
     pub tools: String,
     pub needs_inspection: bool,
     pub turns: Arc<Vec<Turn>>,
+    pub inputs: aw::input_history::InputHistory,
     pub pending_prompt: String,
     pub live: String,
     pub thinking: bool,
     pub turn_started: Option<std::time::Instant>,
+    // The owner holds the only persistent strong reference, for this Turn.
+    pub(super) live_input: Option<std::sync::Weak<crate::tui::live_input::Publish>>,
     // Shared across streamed text deltas. Copy only on a new tool event.
     pub live_tools: Arc<Vec<aw_agent_core::ToolRecord>>,
     pub live_tools_limited: bool,
@@ -111,7 +114,7 @@ pub struct Snapshot {
     pub context_blocks: Vec<aw_agent_core::ContextBlock>,
     pub loaded_resources: crate::tui::agent_resources::LoadedResourceSummary,
     pub status: String,
-    pub auxiliary_output: Option<String>,
+    pub auxiliary_output: Option<(&'static str, String)>,
     pub performance: Option<crate::tui::performance::PerformanceStats>,
     pub session_tps: Option<f64>,
 }
@@ -221,9 +224,11 @@ impl Snapshot {
             tools: host.tools.mode.to_string(),
             needs_inspection: false,
             turns: Arc::new(vec![]),
+            inputs: Default::default(),
             pending_prompt: String::new(),
             live: String::new(),
             thinking: false,
+            live_input: None,
             turn_started: None,
             live_tools: Arc::default(),
             live_tools_limited: false,
@@ -294,6 +299,12 @@ impl Snapshot {
         tools.push(record.clone());
     }
 
+    fn reject_input(&mut self, text: String, error: &Error) {
+        self.rejected_prompt = text;
+        self.rejected_error = Some(crate::terminal::safe_text(&error.to_string()));
+        self.rejected_revision = self.rejected_revision.wrapping_add(1);
+    }
+
     fn activity(&mut self, line: String) {
         while self.activity.len() >= 256 {
             self.activity.pop_front();
@@ -337,7 +348,9 @@ impl Projection {
 }
 #[derive(Debug)]
 pub enum Command {
-    Prompt(String, Option<Access>),
+    Prompt(String, Option<Access>, aw::input_history::Origin),
+    Inputs(String),
+    RunQueued(String, Option<Access>),
     Context(aw::context_flow::Command),
     Refresh,
     Tree,
@@ -437,7 +450,9 @@ impl Worker {
                     continue;
                 }
                 let inspection = matches!(command, Command::TurnJobs(_));
+                let inputs = matches!(command, Command::Inputs(_));
                 let outcome=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||execute(&mut host,&view,command)));
+                let confirmed = inputs && matches!(outcome, Ok(Ok(())));
                 match outcome {
                     Ok(Ok(()))=>{},
                     Ok(Err(e))=>view.change(|s|{s.status=crate::terminal::safe_text(&e.to_string());s.activity(format!("error: {}",s.status));}),
@@ -452,7 +467,16 @@ impl Worker {
                     continue;
                 }
                 apply_pending_ui(&mut host, &view, &owner_pending_ui);
-                view.set_cancel(None);refresh(&mut host,&view,false);view.change(|s|{s.busy=false;s.state_pending=false;s.turn_started=None;});
+                view.set_cancel(None);
+                refresh(&mut host, &view, false);
+                view.change(|s| {
+                    s.busy = false;
+                    s.state_pending = false;
+                    s.turn_started = None;
+                    if confirmed && s.auxiliary_output.is_some() {
+                        s.status = "Inputs · see Conversation".into();
+                    }
+                });
             }
             view.set_cancel(None);host
         })?;
@@ -506,7 +530,10 @@ impl Worker {
                 .try_send(command)
                 .map_err(|_| Error::Conflict("workspace command queue unavailable"));
         }
-        if matches!(&command, Command::Prompt(..) | Command::Context(_)) {
+        if matches!(
+            &command,
+            Command::Prompt(..) | Command::RunQueued(..) | Command::Context(_)
+        ) {
             self.projection.set_cancel(Some(CancellationToken::new()));
         }
         self.projection.change(|s| {
@@ -733,6 +760,7 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
         s.session_tps = host.session_performance.average_output_tps();
         if let Some(a) = &host.agent {
             s.turns = Arc::new(a.turns().to_vec());
+            s.inputs = a.input_history().clone();
             s.context_blocks = a.context_blocks().to_vec();
             s.needs_inspection = a.needs_reconciliation();
         }
@@ -742,6 +770,7 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
             s.branch = v.branch.name.clone();
             if host.agent.is_none() {
                 s.turns = Arc::new(v.history.turns.clone());
+                s.inputs = Default::default();
                 s.context_blocks = v.history.context_blocks.clone();
                 s.needs_inspection = v.history.needs_reconciliation;
             }
@@ -750,6 +779,7 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
             s.branch_id = None;
             s.status = e.to_string();
             s.turns = Arc::new(vec![]);
+            s.inputs = Default::default();
             s.context_blocks.clear();
             s.clear_branch_views();
             s.live.clear();
@@ -780,7 +810,56 @@ fn refresh(host: &mut Host, view: &Projection, with_sessions: bool) {
 
 fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
     match command {
-        Command::Prompt(prompt, _reader) => {
+        Command::Inputs(line) => {
+            let mut feedback = crate::tui::feedback::Feedback::default();
+            feedback.set_fullscreen(true);
+            let (verb, args) = line.split_once(' ').unwrap_or((&line, ""));
+            let status = match verb {
+                "queue" => host.queue_prompt(
+                    args,
+                    crate::PromptSource::Interactive.attribution(),
+                    &mut feedback,
+                ),
+                "pending" => host.pending_command(args, &mut feedback),
+                _ => Err(Error::Config("expected queue or pending".into())),
+            };
+            if let Err(error) = &status {
+                view.change(|s| s.reject_input(format!("/{line}"), error));
+            }
+            status?;
+            view.change(|s| {
+                s.rejected_error = None;
+                s.auxiliary_output = feedback.take_text().map(|text| ("Inputs", text));
+            });
+        }
+        work @ (Command::Prompt(..) | Command::RunQueued(..)) => {
+            let (prompt, _reader, source, recovery) = match work {
+                Command::Prompt(text, reader, origin) => {
+                    let source =
+                        crate::PromptSource::Repeat(aw::input_history::Source::new(origin));
+                    (text.clone(), reader, source, text)
+                }
+                Command::RunQueued(args, reader) => {
+                    if args.split_whitespace().next() != Some("run") {
+                        return Err(Error::Denied("expected an exact queued Input"));
+                    }
+                    let mut prepare = || {
+                        host.verify_project()?;
+                        #[cfg(feature = "routing")]
+                        if host.uses_routed_prompt()? {
+                            return Err(Error::Denied(
+                                "queued delivery requires an exact model, not a routing strategy",
+                            ));
+                        }
+                        host.prepare_pending_prompt(&args)
+                    };
+                    let (text, source) = prepare().inspect_err(|error| {
+                        view.change(|s| s.reject_input(format!("/pending {args}"), error));
+                    })?;
+                    (text, reader, source, format!("/pending {args}"))
+                }
+                _ => unreachable!(),
+            };
             let started = std::time::Instant::now();
             view.change(|s| {
                 s.busy = true;
@@ -805,9 +884,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     view.change(|s| {
                         s.pending_prompt.clear();
                         s.live.clear();
-                        s.rejected_prompt = prompt.clone();
-                        s.rejected_error = Some(crate::terminal::safe_text(&error.to_string()));
-                        s.rejected_revision = s.rejected_revision.wrapping_add(1);
+                        s.reject_input(recovery, &error);
                         s.activity(
                             "Prompt was not admitted; rejected input preserved for recovery".into(),
                         );
@@ -837,7 +914,6 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 .map(|p| p.handle.session_id().to_owned())
                 .unwrap_or_else(|| "memory".into());
             let turns_before = host.agent.as_ref().map_or(0, |a| a.turns().len());
-            let recovery = prompt.clone();
             let first_delta = Arc::new(Mutex::new(None::<std::time::Duration>));
             let first_delta_events = first_delta.clone();
             #[cfg(target_os = "linux")]
@@ -848,131 +924,143 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 .as_ref()
                 .and_then(|agent| agent.execution_binding())
                 .cloned();
-            let drive = host
-                .agent
-                .as_mut()
-                .ok_or(Error::Storage("agent missing"))?
-                .prompt_as(
-                    &selected,
-                    prompt,
-                    async move {
-                        tokio::select! {_=cancel.cancelled()=>{},_=crate::interrupt()=>{}}
-                    },
-                    move |event| {
-                        events.change(|s| {
-                            if event_enabled {
-                                let session = event_session.clone();
-                                if s.event_rail
-                                    .as_ref()
-                                    .is_some_and(|r| r.session() != session)
-                                {
-                                    s.event_rail = None;
-                                }
-                                if s.event_rail.is_none() {
-                                    s.event_rail =
-                                        aw_ui_extension::status_events::EventRail::new(&session)
-                                            .ok();
-                                }
-                                let ctx = aw_ui_extension::Context {
-                                    model: s.model_label().into(),
-                                    profile: s.profile.clone(),
-                                    provider: s.provider.clone(),
-                                    effort: s.effort.clone(),
-                                    directory: s.root.clone(),
-                                    agent: s.session_title.clone().unwrap_or_default(),
-                                    branch: s.branch.clone(),
-                                    tools: s.tools.clone(),
-                                    session,
-                                    state: s.status.clone(),
-                                    session_tps: s.session_tps,
-                                    performance: None,
-                                };
-                                if let Some(rail) = &mut s.event_rail {
-                                    if let Some(seq) = rail.last_sequence().checked_add(1) {
-                                        let facts = aw::extension_status::factual_event_contexts(
-                                            event, &ctx, seq,
-                                        );
-                                        for fact in facts {
-                                            // Presentation errors MUST NOT change the original
-                                            // paid/effect/Turn outcome or replay the event.
-                                            let _ = rail.publish(&event_registry, &fact);
-                                        }
-                                    }
+            let on_event = move |event: &AgentEvent| {
+                events.change(|s| {
+                    if event_enabled {
+                        let session = event_session.clone();
+                        if s.event_rail
+                            .as_ref()
+                            .is_some_and(|r| r.session() != session)
+                        {
+                            s.event_rail = None;
+                        }
+                        if s.event_rail.is_none() {
+                            s.event_rail =
+                                aw_ui_extension::status_events::EventRail::new(&session).ok();
+                        }
+                        let ctx = aw_ui_extension::Context {
+                            model: s.model_label().into(),
+                            profile: s.profile.clone(),
+                            provider: s.provider.clone(),
+                            effort: s.effort.clone(),
+                            directory: s.root.clone(),
+                            agent: s.session_title.clone().unwrap_or_default(),
+                            branch: s.branch.clone(),
+                            tools: s.tools.clone(),
+                            session,
+                            state: s.status.clone(),
+                            session_tps: s.session_tps,
+                            performance: None,
+                        };
+                        if let Some(rail) = &mut s.event_rail {
+                            if let Some(seq) = rail.last_sequence().checked_add(1) {
+                                let facts =
+                                    aw::extension_status::factual_event_contexts(event, &ctx, seq);
+                                for fact in facts {
+                                    // Presentation errors MUST NOT change the original
+                                    // paid/effect/Turn outcome or replay the event.
+                                    let _ = rail.publish(&event_registry, &fact);
                                 }
                             }
-                            match event {
-                                AgentEvent::Started { turn_id, model, .. } => {
-                                    s.thinking = true;
-                                    s.status = format!("Running turn {turn_id}");
-                                    s.activity(format!("turn {turn_id} started / {model}"));
-                                }
-                                AgentEvent::Delta { text, .. } => {
-                                    s.thinking = false;
-                                    let mut first = first_delta_events
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if first.is_none() {
-                                        *first = Some(started.elapsed());
-                                    }
-                                    if s.live.len().saturating_add(text.len())
-                                        <= aw::config::MAX_OUTPUT_BYTES
-                                    {
-                                        s.live.push_str(text);
-                                    }
-                                }
-                                AgentEvent::ToolStarted { turn_id, record } => {
-                                    s.thinking = false;
-                                    s.status = format!(
-                                        "Tool {} running",
-                                        aw::presentation::tool_label(record)
-                                    );
-                                    s.observe_tool(record);
-                                    if let Some(owner) = &binding {
-                                        let view = events.clone();
-                                        aw_tools_adapter::wait::follow(
-                                            &actor,
-                                            owner,
-                                            *turn_id,
-                                            record,
-                                            move |wait| {
-                                                view.change(|s| s.live_wait = wait);
-                                            },
-                                        );
-                                    }
-                                    s.activity(format!(
-                                        "tool {} started on {}",
-                                        aw::presentation::tool_label(record),
-                                        record.execution_site
-                                    ));
-                                }
-                                AgentEvent::ToolFinished { record, .. } => {
-                                    s.thinking = false;
-                                    s.observe_tool(record);
-                                    s.status = "Continuing turn".into();
-                                    s.activity(format!(
-                                        "tool {}: {}",
-                                        aw::presentation::tool_label(record),
-                                        crate::tui::agent_chrome::factual_tool_status(record)
-                                    ));
-                                }
-                                AgentEvent::InvocationFinished { record, .. } => {
-                                    s.thinking = false;
-                                    s.activity(format!(
-                                        "model invocation completed / {} / {}",
-                                        record.identity.actor.as_str(),
-                                        record.identity.account_id
-                                    ))
-                                }
-                                AgentEvent::Finished { turn } => {
-                                    s.thinking = false;
-                                    s.status = format!("Turn {}: {:?}", turn.id, turn.outcome)
-                                }
-                                AgentEvent::Rejected { message } => s.status = message.clone(),
+                        }
+                    }
+                    match event {
+                        AgentEvent::Started { turn_id, model, .. } => {
+                            s.thinking = true;
+                            s.status = format!("Running turn {turn_id}");
+                            s.activity(format!("turn {turn_id} started / {model}"));
+                        }
+                        AgentEvent::Delta { text, .. } => {
+                            s.thinking = false;
+                            let mut first =
+                                first_delta_events.lock().unwrap_or_else(|e| e.into_inner());
+                            if first.is_none() {
+                                *first = Some(started.elapsed());
                             }
-                        });
-                        Ok(())
-                    },
-                );
+                            if s.live.len().saturating_add(text.len())
+                                <= aw::config::MAX_OUTPUT_BYTES
+                            {
+                                s.live.push_str(text);
+                            }
+                        }
+                        AgentEvent::ToolStarted { turn_id, record } => {
+                            s.thinking = false;
+                            s.status =
+                                format!("Tool {} running", aw::presentation::tool_label(record));
+                            s.observe_tool(record);
+                            if let Some(owner) = &binding {
+                                let view = events.clone();
+                                aw_tools_adapter::wait::follow(
+                                    &actor,
+                                    owner,
+                                    *turn_id,
+                                    record,
+                                    move |wait| {
+                                        view.change(|s| s.live_wait = wait);
+                                    },
+                                );
+                            }
+                            s.activity(format!(
+                                "tool {} started on {}",
+                                aw::presentation::tool_label(record),
+                                record.execution_site
+                            ));
+                        }
+                        AgentEvent::ToolFinished { record, .. } => {
+                            s.thinking = false;
+                            s.observe_tool(record);
+                            s.status = "Continuing turn".into();
+                            s.activity(format!(
+                                "tool {}: {}",
+                                aw::presentation::tool_label(record),
+                                crate::tui::agent_chrome::factual_tool_status(record)
+                            ));
+                        }
+                        AgentEvent::InvocationFinished { record, .. } => {
+                            s.thinking = false;
+                            s.activity(format!(
+                                "model invocation completed / {} / {}",
+                                record.identity.actor.as_str(),
+                                record.identity.account_id
+                            ))
+                        }
+                        AgentEvent::Finished { turn } => {
+                            s.thinking = false;
+                            s.status = format!("Turn {}: {:?}", turn.id, turn.outcome)
+                        }
+                        AgentEvent::Rejected { message } => s.status = message.clone(),
+                    }
+                });
+                Ok(())
+            };
+            let publisher = host.live_publisher();
+            view.change(|s| s.live_input = publisher.as_ref().map(Arc::downgrade));
+            let agent = host.agent.as_mut().ok_or(Error::Storage("agent missing"))?;
+            let drive = async {
+                if let Some(owner) = &host.agent_jobs_owner {
+                    crate::queued_prompt::drive_bound(
+                        owner, agent, &selected, &prompt, &source, cancel, on_event,
+                    )
+                    .await
+                } else if matches!(source, crate::PromptSource::Queued(_)) {
+                    Err(Error::Denied(
+                        "queued delivery requires a saved local Agent",
+                    ))
+                } else {
+                    agent
+                        .prompt_from(
+                            &selected,
+                            prompt,
+                            source.attribution(),
+                            &aw_agent_core::TurnOptions::default(),
+                            async move {
+                                tokio::select! {_=cancel.cancelled()=>{},_=crate::interrupt()=>{}}
+                            },
+                            on_event,
+                        )
+                        .await
+                }
+            };
             #[cfg(target_os = "linux")]
             let drive = observations::Capture::drive(capture.as_ref(), drive);
             let result = host
@@ -980,6 +1068,8 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 .as_ref()
                 .ok_or(Error::Storage("runtime missing"))?
                 .block_on(aw_tools_adapter::wait::observe(drive));
+            drop(publisher);
+            view.change(|s| s.live_input = None);
             host.remember_turn(&result, aw::config::TuiMode::Fullscreen);
             if let Ok(turn) = &result {
                 let first = *first_delta.lock().unwrap_or_else(|e| e.into_inner());
@@ -995,20 +1085,14 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     s.session_tps = session_tps;
                 });
             }
-            if result.is_err()
-                && host
+            if let Err(error) = &result {
+                if host
                     .agent
                     .as_ref()
                     .is_some_and(|a| a.turns().len() == turns_before)
-            {
-                view.change(|s| {
-                    s.rejected_prompt = recovery;
-                    s.rejected_error = result
-                        .as_ref()
-                        .err()
-                        .map(|e| crate::terminal::safe_text(&e.to_string()));
-                    s.rejected_revision = s.rejected_revision.wrapping_add(1);
-                });
+                {
+                    view.change(|s| s.reject_input(recovery, error));
+                }
             }
             #[cfg(target_os = "linux")]
             let file_activity = capture.and_then(observations::Capture::finish);
@@ -1232,7 +1316,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
             let prompt = aw::presentation::side_prompt(&question);
             let answer = host.side_inference(&prompt)?;
             view.change(|s| {
-                s.auxiliary_output = Some(aw::presentation::safe_text(&answer));
+                s.auxiliary_output = Some(("BTW", aw::presentation::safe_text(&answer)));
                 s.status = "BTW answer completed · not added to Agent history".into();
             });
         }
@@ -1497,11 +1581,20 @@ mod branch_reader_tests {
         execute(
             &mut host,
             &view,
-            Command::Prompt("inspect".into(), Some(reader.clone())),
+            Command::Prompt(
+                "inspect".into(),
+                Some(reader.clone()),
+                aw::input_history::Origin::Human,
+            ),
         )?;
         // Direct execute omits the worker's return to idle.
         view.change(|s| s.busy = false);
         let s = view.snapshot();
+        assert_eq!(
+            s.inputs
+                .recall(&s.turns, aw::input_history::View::UserMessages, 1),
+            ["inspect"]
+        );
         let history = s.file_activity.clone().expect("local drive");
         let launch = scopes.access(&ScopeId::launch()).unwrap();
         assert!(history.visible(&s, &launch).is_none());
@@ -1585,7 +1678,11 @@ mod branch_reader_tests {
         let (mut host, view) = prompt_host(&root, false)?;
         let next = host.agent.as_ref().unwrap().next_turn_id();
         host.initial_compaction = Some("summary".into());
-        let result = execute(&mut host, &view, Command::Prompt("draft".into(), None));
+        let result = execute(
+            &mut host,
+            &view,
+            Command::Prompt("draft".into(), None, Default::default()),
+        );
         assert!(
             matches!(
                 result,
@@ -1598,7 +1695,11 @@ mod branch_reader_tests {
         assert_eq!(host.agent.as_ref().unwrap().next_turn_id(), next);
 
         host.initial_compaction = Some("recent".into());
-        execute(&mut host, &view, Command::Prompt("draft".into(), None))?;
+        execute(
+            &mut host,
+            &view,
+            Command::Prompt("draft".into(), None, Default::default()),
+        )?;
         assert!(host.initial_compaction.is_none());
         let agent = host.agent.as_ref().unwrap();
         let choice = agent
@@ -1616,11 +1717,19 @@ mod branch_reader_tests {
         let (mut host, view) = prompt_host(&root, false)?;
         let draft = "keep this\ninput";
         host.account_selector = Some("missing".into());
-        let missing = execute(&mut host, &view, Command::Prompt(draft.into(), None));
+        let missing = execute(
+            &mut host,
+            &view,
+            Command::Prompt(draft.into(), None, Default::default()),
+        );
         let rejected = view.snapshot();
 
         host.account_selector = Some("alternate".into());
-        execute(&mut host, &view, Command::Prompt(draft.into(), None))?;
+        execute(
+            &mut host,
+            &view,
+            Command::Prompt(draft.into(), None, Default::default()),
+        )?;
         let sent = view.snapshot();
         let turn = sent.turns.last().unwrap();
         assert_eq!(turn.answer, "selected", "missing selector: {missing:?}");
@@ -1651,12 +1760,21 @@ mod branch_reader_tests {
             "draft",
         );
         host.account_selector = Some("alternate".into());
-        let result = execute(&mut host, &view, Command::Prompt("draft".into(), None));
+        let result = execute(
+            &mut host,
+            &view,
+            Command::Prompt("draft".into(), None, Default::default()),
+        );
         assert!(matches!(result, Err(Error::Denied(_))));
         assert_eq!(view.snapshot().rejected_prompt, "draft");
 
         let send = |host: &mut Host| {
-            host.prompt_prepared_with("draft".into(), None, CancellationToken::new(), |_| Ok(()))
+            host.prompt_prepared_with(
+                "draft".into(),
+                PromptSource::Rendered,
+                CancellationToken::new(),
+                |_| Ok(()),
+            )
         };
         assert!(matches!(send(&mut host), Err(Error::Denied(_))));
         assert!(host.agent.as_ref().unwrap().turns().is_empty());
@@ -1727,7 +1845,12 @@ mod branch_reader_tests {
                 .store
                 .routing_strategy_define(&saved.actor, strategy.clone())?;
             host.routing.selector = Some(route.strategy_id);
-            host.prompt_prepared_with("draft".into(), None, CancellationToken::new(), |_| Ok(()))
+            host.prompt_prepared_with(
+                "draft".into(),
+                PromptSource::Rendered,
+                CancellationToken::new(),
+                |_| Ok(()),
+            )
         };
         for target_id in [Some("alternate"), Some("sibling"), None] {
             strategy.fixed_target = target_id.map(str::to_owned);
@@ -1834,7 +1957,12 @@ mod branch_reader_tests {
             "owner dropped before dispatch",
         )?;
         assert!(matches!(
-            host.prompt_prepared_with("waiting".into(), None, CancellationToken::new(), |_| Ok(())),
+            host.prompt_prepared_with(
+                "waiting".into(),
+                PromptSource::Rendered,
+                CancellationToken::new(),
+                |_| Ok(())
+            ),
             Err(Error::Conflict(
                 "Agent Input already exists or is uncertain; inspect before retry"
             ))
@@ -1857,7 +1985,7 @@ mod branch_reader_tests {
                 _: &'a str,
                 _: &'a mut DeltaSink<'_>,
             ) -> CompletionFuture<'a> {
-                Box::pin(async { Err(Error::Unavailable("lost response")) })
+                Box::pin(async { Err(Error::Transport("lost response")) })
             }
         }
 
@@ -1873,6 +2001,52 @@ mod branch_reader_tests {
         )?;
         let turn = host.prompt_with(prompt, source, CancellationToken::new(), |_| Ok(()))?;
         assert_eq!(turn.outcome, aw::conversation::Outcome::Failed);
+        Ok(())
+    }
+
+    #[test]
+    fn due_retry_claim_runs_only_the_latest_failed_opening_in_its_original_lineage() -> Result<()> {
+        let root = crate::test_support::temp_dir("bound-due-retry");
+        let (mut host, _) = prompt_host(&root, true)?;
+        let saved = host.stored()?.clone();
+        saved.handle.configure_next_retry(aw_store::RetryPolicy {
+            mode: aw_store::RetryMode::Autonomous,
+            max_attempts: 2,
+            retry_unknown: true,
+            initial_backoff_ms: 0,
+            max_backoff_ms: 0,
+        })?;
+        lose_response(&mut host, "keep input".into(), PromptSource::Interactive)?;
+        let due = saved.handle.pending_retries(1)?.remove(0);
+        assert_eq!(due.next_attempt, 2);
+        assert!(host.prepare_pending_prompt("retry 2").is_err());
+        host.select_runtime_model("small")?;
+        assert!(matches!(
+            host.prepare_pending_prompt("retry 1"),
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(saved.handle.pending_retries(1)?, [due]);
+        assert_eq!(saved.branches()?.len(), 1);
+        host.select_runtime_model("fixture")?;
+        let (text, source) = host.prepare_pending_prompt("retry 1")?;
+        assert_eq!(text, "keep input");
+        assert!(saved.handle.pending_retries(1)?[0].claimed);
+        assert_eq!(
+            source.attribution().origin(),
+            aw::input_history::Origin::Human
+        );
+        let PromptSource::DueRetry(due) = &source else {
+            panic!("expected a claimed retry")
+        };
+        let id = due.claim.operation().id.clone();
+        lose_response(&mut host, text, source)?;
+        let op = saved.store.durable_operation(&saved.actor, &id)?;
+        assert_eq!((op.attempts, op.unknown_attempts), (2, 2));
+        assert!(saved.handle.pending_retries(1)?.is_empty());
+        assert!(host.prepare_pending_prompt("retry 2").is_err());
+        assert_eq!(saved.branches()?.len(), 2);
+        drop(host);
+        std::fs::remove_dir(root)?;
         Ok(())
     }
 
@@ -1909,7 +2083,7 @@ mod branch_reader_tests {
             lose_response(
                 &mut host,
                 retry.prompt,
-                PromptSource::DurableRetry(retry.id.clone())
+                PromptSource::DurableRetry(retry.id.clone(), Default::default())
             ),
             Err(Error::Denied(_))
         ));
@@ -2003,19 +2177,19 @@ mod branch_reader_tests {
 
         host.select_runtime_model("fixture")?;
         // Fail Agent construction after the durable fork, before admission.
-        host.pre_dispatch_retries = 3;
+        host.pre_dispatch_retries = Some(3);
         assert!(matches!(
             host.prepare_durable_retry(),
             Err(Error::Config(_))
         ));
         assert_eq!(saved.branches()?.len(), 2);
-        host.pre_dispatch_retries = 0;
+        host.pre_dispatch_retries = None;
         let retry = host.prepare_durable_retry()?.unwrap();
         assert_eq!(retry.attempts, 1);
         lose_response(
             &mut host,
             retry.prompt,
-            PromptSource::DurableRetry(retry.id),
+            PromptSource::DurableRetry(retry.id, Default::default()),
         )?;
         // The original Turn cannot offer the new attempt's retry.
         assert!(saved
@@ -2210,7 +2384,11 @@ mod branch_reader_tests {
             let view = projection(&host);
             std::fs::rename(&launch, root.join("original"))?;
             std::fs::create_dir(&launch)?;
-            let result = execute(&mut host, &view, Command::Prompt("unsent".into(), None));
+            let result = execute(
+                &mut host,
+                &view,
+                Command::Prompt("unsent".into(), None, Default::default()),
+            );
             assert!(matches!(
                 result,
                 Err(Error::Denied("launch folder changed; reopen the Workspace"))
@@ -2249,7 +2427,11 @@ mod branch_reader_tests {
                 .push("fixture".into());
             host.model_policy_command(Some(r#"{"max_tokens":128}"#), &mut Default::default())?;
             let policy = host.settings.profile.session_policy().cloned().unwrap();
-            let result = execute(&mut host, &view, Command::Prompt("unsent".into(), None));
+            let result = execute(
+                &mut host,
+                &view,
+                Command::Prompt("unsent".into(), None, Default::default()),
+            );
             assert!(
                 matches!(
                     result,

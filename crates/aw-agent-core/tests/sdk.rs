@@ -154,6 +154,93 @@ async fn prompt_emits_ordered_events_and_returns_completed_turn() {
     ));
 }
 #[tokio::test]
+async fn private_sources_do_not_change_provider_messages_or_crowd_out_human_recall() -> Result<()> {
+    use input_history::{Origin, Source, View};
+    let (provider, _, contexts) = fixture();
+    let mut agent = Agent::builder(provider.clone(), AgentOptions::new("test", "m")).build()?;
+    let mut automated = Agent::builder(provider, AgentOptions::new("test", "m")).build()?;
+    let human = Source::new(Origin::Human);
+    let plugin = Source::new(Origin::Automation).with_tags(["plugin:ralph".into()])?;
+    assert!(plugin.clone().with_tags(["origin:human".into()]).is_err());
+    for (client, source) in [(&mut agent, human), (&mut automated, plugin.clone())] {
+        let selected = client.default_selection()?;
+        client
+            .prompt_from(
+                &selected,
+                "continue",
+                source,
+                &TurnOptions::default(),
+                pending(),
+                |_| Ok(()),
+            )
+            .await?;
+        client.prompt("next", pending(), |_| Ok(())).await?;
+    }
+    {
+        let messages = contexts.lock().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&messages[..2]).unwrap(),
+            serde_json::to_vec(&messages[2..]).unwrap()
+        );
+    }
+    let selected = agent.default_selection()?;
+    for _ in 0..130 {
+        agent
+            .prompt_from(
+                &selected,
+                "loop",
+                plugin.clone(),
+                &TurnOptions::default(),
+                pending(),
+                |_| Ok(()),
+            )
+            .await?;
+    }
+    let history = agent.input_history();
+    assert_eq!(
+        history.recall(agent.turns(), View::UserMessages, 1),
+        ["continue"]
+    );
+    assert_eq!(
+        history.recall(agent.turns(), View::Mine(agent.actor().as_str()), 1),
+        ["continue"]
+    );
+    assert_eq!(
+        history.recall(agent.turns(), View::UserTurns, 1),
+        ["continue"]
+    );
+    assert_eq!(
+        history.recall(agent.turns(), View::Origin(Origin::Unknown), 1),
+        ["next"]
+    );
+    assert_eq!(
+        history
+            .select(agent.turns(), View::Tag("plugin:ralph"))
+            .count(),
+        130
+    );
+    assert!(!serde_json::to_string(&agent.history_state())
+        .unwrap()
+        .contains("plugin:ralph"));
+    assert_eq!(
+        automated
+            .input_history()
+            .recall(automated.turns(), View::Tag("plugin:ralph"), 1),
+        ["continue"]
+    );
+    agent.reset()?;
+    agent.prompt("new history", pending(), |_| Ok(())).await?;
+    assert_eq!(
+        agent
+            .input_history()
+            .select(agent.turns(), View::UserMessages)
+            .count(),
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn multiple_turns_reuse_only_completed_context() {
     let (p, _, contexts) = fixture();
     let mut a = Agent::builder(p, AgentOptions::new("test", "m"))

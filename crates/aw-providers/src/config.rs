@@ -725,6 +725,9 @@ pub struct FileConfig {
     pub workspace_watch: BTreeSet<WorkspaceBranch>,
     #[serde(default, skip_serializing_if = "ModelPolicies::empty")]
     pub model_policy: ModelPolicies,
+    /// Optional cumulative SQLite chat-attempt ceilings. None by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_budget: Vec<aw_agent_core::budget::ChatBudget>,
     /// Host-selected and never read from, or written back to, TOML.
     #[serde(skip)]
     pub model_scope: ModelScope,
@@ -798,7 +801,7 @@ pub use options::{
 pub use policy::{
     DiscoveryMode, ModelConstraints, ModelExplanation, ModelField, ModelLayer, ModelPolicies,
     ModelPolicy, ModelScope, ModelSettings, OverrideScope, PersonalModels, PolicySource,
-    RequestOptions, Reset,
+    RequestOptions, Reset, RetrySettings,
 };
 pub(crate) use presets::RequestHeaders;
 pub use presets::{
@@ -975,6 +978,7 @@ pub fn parse(text: &str, relative_to: Option<&Path>) -> Result<FileConfig> {
     })?;
     validate_watch(&cfg.workspace_watch)?;
     cfg.model_policy.validate()?;
+    aw_agent_core::budget::ChatBudget::validate_all(&cfg.chat_budget)?;
     for (name, p) in &mut cfg.profiles {
         validate_profile_name(name)?;
         if let (Some(base), Some(ca)) = (relative_to, &p.ca_file) {
@@ -1596,6 +1600,12 @@ pub fn save_changes(
             &after.model_policy,
             "model policy changed concurrently; reload and retry",
         )?;
+        apply_changed_value(
+            &mut current.chat_budget,
+            &before.chat_budget,
+            &after.chat_budget,
+            "chat budgets changed concurrently; reload and retry",
+        )?;
         // A default and the profile it selects are one decision: don't
         // repoint another writer's choice or select an unseen replacement.
         if current.default_profile != before.default_profile {
@@ -2040,6 +2050,25 @@ mod tests {
             vec!["default", "large", "small"]
         );
         assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn chat_budget_intervals_and_overrides_are_explicit() {
+        let cfg = parse("[[chat_budget]]\nscope='session'\nattempts=12\nperiod='daily'\n[[chat_budget]]\nscope='user'\nid='alex'\nattempts=0",None).unwrap();
+        assert_eq!(cfg.chat_budget.len(), 2);
+        assert_eq!(
+            cfg.chat_budget[0].period,
+            aw_agent_core::budget::Period::Daily
+        );
+        assert_eq!(
+            cfg.chat_budget[1].period,
+            aw_agent_core::budget::Period::Total
+        );
+        assert!(parse(
+            "[[chat_budget]]\nscope='user'\nattempts=10\nperiod={interval={seconds=0}}",
+            None
+        )
+        .is_err());
     }
 
     #[test]

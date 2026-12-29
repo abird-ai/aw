@@ -246,12 +246,28 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
     std::fs::create_dir(&other_root).unwrap();
     let actor = PrincipalId::new("local").unwrap();
     let who = identity(&actor);
+    use aw_agent_core::budget::{ChatBudget, ChatScope, Period};
+    store
+        .install_chat_budgets(&[ChatBudget {
+            scope: ChatScope::User,
+            id: Some(actor.as_str().into()),
+            workspace: None,
+            default: false,
+            attempts: 1,
+            period: Period::Total,
+        }])
+        .unwrap();
     let a = store.create(&actor, "queued", binding(&state.0)).unwrap();
     let b = store
         .create(&actor, "independent", binding(&other_root))
         .unwrap();
     let (_, a_journal) = store.activate(&actor, &a.0.id, &a.1.id).unwrap();
-    let (_, b_journal) = store.activate(&actor, &b.0.id, &b.1.id).unwrap();
+    // The other owner uses the same user's canonical principal, not the
+    // external key selected by the policy.
+    let canonical =
+        crate::stable_user_principal(&store.current_user(&actor).unwrap().user_id).unwrap();
+    let other = identity(&canonical);
+    let (_, b_journal) = store.activate(&canonical, &b.0.id, &b.1.id).unwrap();
     let start = TurnStart {
         turn_id: 1,
         prompt: "original".into(),
@@ -272,7 +288,13 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         .unwrap()
         .unwrap();
     assert_eq!(admitted(&a, "input-a"), None);
-    b_journal.begin(start.clone()).await.unwrap();
+    b_journal
+        .begin(TurnStart {
+            identity: other.clone(),
+            ..start.clone()
+        })
+        .await
+        .unwrap();
     permit.run(a_journal.begin(start)).await.unwrap();
     // The same Turn number and prompt on the other root have no queued admission.
     assert_eq!(admitted(&a, "input-a"), Some(true));
@@ -294,6 +316,59 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         )
         .unwrap();
     assert_eq!(roots, 2);
+    // Both Turns passed admission, but only one can spend the last shared start.
+    let start = JournalEntry::InvocationStarted {
+        ordinal: 1,
+        identity: who,
+        tool_declarations: None,
+    };
+    let (left, right) = tokio::join!(
+        a_journal.append(1, start.clone()),
+        b_journal.append(
+            1,
+            JournalEntry::InvocationStarted {
+                ordinal: 1,
+                identity: other,
+                tool_declarations: None,
+            }
+        )
+    );
+    let (winner, denied) = match (left, right) {
+        (Ok(()), Err(error)) => (&a_journal, error),
+        (Err(error), Ok(())) => (&b_journal, error),
+        results => panic!("expected one reservation: {results:?}"),
+    };
+    assert!(matches!(
+        denied,
+        aw_agent_core::Error::Limit("User chat attempt budget exhausted")
+    ));
+    // The last model start also fences a newly proposed external effect.
+    let record = ToolRecord {
+        authored: None,
+        call: ToolCall {
+            id: "call".into(),
+            name: "write".into(),
+            arguments: serde_json::json!({}),
+        },
+        effect: ToolEffect::Write,
+        execution_site: "local".into(),
+        status: ToolStatus::Running,
+        output: None,
+    };
+    assert!(matches!(
+        winner
+            .append(
+                1,
+                JournalEntry::ToolStarted {
+                    record,
+                    source: Some(ToolSourceEvidence::trusted_host())
+                }
+            )
+            .await,
+        Err(aw_agent_core::Error::Limit(
+            "User chat attempt budget exhausted"
+        ))
+    ));
 }
 
 struct PrivateChildInput {

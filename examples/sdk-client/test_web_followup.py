@@ -13,12 +13,17 @@ from test_web_steer import BrowserOwner, CodingProvider, PROMPT, composer_api, r
 
 
 FOLLOWUP = "Read the separate follow-up marker in a new Turn."
+REVIEW = "Review the previous answer without running another command."
 
 
 class FollowupProvider(CodingProvider):
     def respond(self, request, number):
         messages = request["messages"]
         user = max(i for i, message in enumerate(messages) if message["role"] == "user")
+        if messages[user]["content"] == REVIEW:
+            self.server.transcript.append(messages)
+            self.completion(answer="Review complete.")
+            return
         if messages[user]["content"] != FOLLOWUP:
             return super().respond(request, number)
         self.server.transcript.append(messages)
@@ -58,6 +63,7 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
 
     request_id = str(uuid4())
     inspect = {"action": "inspect", "request_id": request_id, "key": str(uuid4())}
+    review = {**inspect, "key": str(uuid4())}
     path = "prompts/followup"
 
     def queue(client):
@@ -84,20 +90,31 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
             assert running["state"] == "accepted" and running["request_id"] == pending["request_id"], running
             assert running["turn_id"] is not None and running["turn_id"] != first_turn, running
             assert observe(running["turn_id"])["status"] == "running"
+            assert action(client, path, review)["queue"] == review_pending
             action(client, path, send, status=409)
         finally:
             (root / "release-followup").touch()
         item = until(lambda: completed(client), "original follow-up to settle")
         assert item["request_id"] == running["request_id"] and item["turn_id"] == running["turn_id"]
-        snapshot = until(lambda: ready_snapshot(client), "two settled foreground Turns")
-        first, second = snapshot["turns"]
+        if restart:
+            # Resuming one exact publication isn't authority for the rest.
+            snap = until(lambda: ready_snapshot(client, 2), "the explicitly resumed Turn")
+            assert action(client, path, review)["queue"] == review_pending
+            action(client, path, {**review, "action": "resume", "expected_instance": snap["instance"],
+                                  "expected_revision": snap["revision"]})
+        snapshot = until(lambda: ready_snapshot(client, 3), "three settled foreground Turns")
+        first, second, third = snapshot["turns"]
+        final = action(client, path, review)["queue"]
+        assert final["state"] == "settled" and final["turn_id"] == third["id"]
+        assert third["prompt"] == REVIEW and third["answer"] == "Review complete."
+        assert [m["content"] for m in provider.transcript[-1] if m["role"] == "user"][-2:] == [FOLLOWUP, REVIEW]
         assert first["id"] == first_turn and second["id"] == item["turn_id"], item
         assert second["prompt"] == FOLLOWUP and second["answer"] == second_marker, second["outcome"]
         if not restart:
             assert first["answer"] == first_marker, first["outcome"]
         finished = observe(item["turn_id"])
         assert finished["status"] == "completed" and finished["result"]["answer"] == second_marker
-        calls = 3 if restart else 4
+        calls = 4 if restart else 5
         assert provider.calls == calls, provider.calls
         assert (root / "followup-started").read_text() == (root / "tool-started").read_text() == "run"
         resume = {**inspect, "action": "resume", "expected_instance": snapshot["instance"],
@@ -105,9 +122,9 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
         action(client, path, resume, status=409)
         assert queue(client) == item and provider.calls == calls
 
-    def ready_snapshot(client):
+    def ready_snapshot(client, count):
         snap = client.api("session")
-        return snap if not snap["busy"] and len(snap["turns"]) == 2 else None
+        return snap if not snap["busy"] and len(snap["turns"]) == count else None
 
     with BrowserOwner(root, aw, provider, env) as client:
         snap = client.api("session")
@@ -132,6 +149,9 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
         assert action(client, "prompts/steer", inspect)["send"] is None
         assert action(client, path, send)["queue"] == pending
         action(client, path, {**send, "text": "replace the queued instruction"}, status=409)
+        another = {**send, "key": review["key"], "text": REVIEW, "inputs_revision": status["inputs_revision"]}
+        review_pending = action(client, path, another)["queue"]
+        assert review_pending["state"] == "pending" and review_pending["request_id"] != pending["request_id"]
         assert provider.calls == 1 and not (root / "followup-started").exists()
         if restart:
             client.api("cancel", {"expected_instance": snap["instance"], "run_id": first["run_id"]})
@@ -152,6 +172,7 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
         with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"]) as reopened:
             snap = reopened.api("session")
             assert queue(reopened) == pending and provider.calls == 1
+            assert action(reopened, path, review)["queue"] == review_pending
             assert snap["needs_reconciliation"], "a stopped Process must retain its inspection gate"
             blocked = {**inspect, "action": "resume", "expected_instance": snap["instance"],
                        "expected_revision": snap["revision"]}
@@ -174,10 +195,12 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=()):
             action(reopened, path, {**resume, "expected_instance": send["expected_instance"]}, status=409)
             action(reopened, path, {**resume, "expected_revision": snap["revision"] + 1}, status=409)
             assert queue(reopened) == pending and provider.calls == 1
+            action(reopened, path, {**resume, "key": review["key"]}, status=409)
+            assert action(reopened, path, review)["queue"] == review_pending
             action(reopened, path, resume, drop_reply=True)
             verify(reopened)
-    print(f"PASS ({'cold resume' if restart else 'browser disconnect'}): two separate Turns, "
-          f"one queued Input, one follow-up Process, {provider.calls} provider requests, matching MCP result.")
+    print(f"PASS ({'cold resume' if restart else 'browser disconnect'}): three separate Turns, "
+          f"two ordered Inputs, one follow-up Process, {provider.calls} provider requests, matching MCP result.")
 
 
 def main():

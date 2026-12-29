@@ -1,7 +1,7 @@
 //! Drive a keyed Input on the same Agent that owns foreground web prompts.
 use super::*;
 use crate::actor_owner::Service;
-use aw_agent_core::{Outcome, ProviderSelection};
+use aw_agent_core::ProviderSelection;
 use aw_store::{
     ActorQueueView, PreparedAgentSend, PublishedFollowup, QueueAdmission, QueueDriverInput,
     QueueExecutionPermit,
@@ -203,10 +203,7 @@ pub(super) async fn settle_web(
         }
     };
     for item in followups {
-        let can_continue = saved.is_some()
-            && result
-                .as_ref()
-                .is_ok_and(|t| t.outcome == Outcome::Completed && !t.needs_reconciliation);
+        let can_continue = saved.is_some() && result.as_ref().is_ok_and(Turn::can_advance_queue);
         session.settle(receipt, result, saved);
         if !can_continue {
             return;
@@ -487,10 +484,22 @@ impl Input {
                 QueueAdmission::Deferred(root) => Some(root),
                 QueueAdmission::StoreBusy(_) => None,
             };
+            let wait = root
+                .as_ref()
+                .and_then(aw_store::QueueRootWait::renewal_delay)
+                .map_or(delay, |remaining| remaining.min(Duration::from_secs(30)));
             tokio::select! {
                 _ = token.cancelled() => return Err(Error::Cancelled),
-                _ = tokio::time::sleep(delay) => {}
+                _ = tokio::time::sleep(wait) => {}
             }
+            let root = match root {
+                Some(wait) if wait.renewal_delay().is_some() => {
+                    self.revalidate()?;
+                    admission = QueueAdmission::Deferred(wait);
+                    continue;
+                }
+                ready => ready,
+            };
             delay = (delay * 2).min(Duration::from_secs(1));
             let receiver = session.clone();
             let (input, next) = tokio::task::spawn_blocking(move || {

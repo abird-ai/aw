@@ -1,6 +1,6 @@
 //! Line-oriented Agent. No viewport, cursor-position queries or history replay.
 use super::{
-    inline::{prompt_editor, ComposerContext, ReadOutcome, StreamOutcome},
+    inline::{ComposerContext, ReadOutcome, StreamOutcome},
     terminal_session::{Surface, TerminalSession},
 };
 use aw::{config::UiConfig, presentation::safe_text, Error, Result};
@@ -88,7 +88,7 @@ impl Presenter {
 
     pub fn stream_turn<F>(
         &mut self,
-        draft: String,
+        publisher: Option<super::live_input::Publisher>,
         context: ComposerContext<'_>,
         ui: UiConfig,
         worker: F,
@@ -101,14 +101,22 @@ impl Presenter {
             + Send,
     {
         self.start(&context)?;
-        let mut draft = prompt_editor(draft, None)?;
+        let mut draft = Editor::default();
         let (tx, rx) = mpsc::channel();
         let cancel = aw::CancellationToken::new();
         let token = cancel.clone();
         let mut out = io::stdout();
         let turn = std::thread::scope(|scope| -> Result<_> {
             let handle = scope.spawn(move || worker(tx, token));
-            while !handle.is_finished() {
+            let mut publication = super::live_input::Publication::default();
+            while !handle.is_finished() || publication.pending() {
+                if let Some(message) = publication.poll(&mut draft) {
+                    write!(out, "· {}\r\n", echo(&message))?;
+                    out.flush()?;
+                }
+                if handle.is_finished() && !publication.pending() {
+                    break;
+                }
                 while let Ok(event) = rx.try_recv() {
                     activity(event, &mut out)?;
                 }
@@ -117,7 +125,15 @@ impl Presenter {
                     // once, after the authoritative result, at the next prompt.
                     match edit(&mut draft, event::read()?, &mut io::sink())? {
                         Input::Cancel => cancel.cancel(),
-                        Input::Enter => self.notice = "Draft kept · press Enter to send".into(),
+                        Input::Enter => {
+                            if let Some(message) = publication.submit(scope, &publisher, &draft) {
+                                self.notice.clear();
+                                write!(out, "· {message}\r\n")?;
+                                out.flush()?;
+                            } else {
+                                self.notice = "Draft kept · press Enter to send".into();
+                            }
+                        }
                         _ => {}
                     }
                 }

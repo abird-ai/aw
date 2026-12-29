@@ -244,12 +244,14 @@ pub struct DelegationLimits {
     pub deadline_seconds: u32,
 }
 impl DelegationLimits {
+    pub(crate) const MAX_DEPTH: u8 = 4;
+
     pub fn validate(self) -> Result<Self> {
         if !(1..=32).contains(&self.max_children_created)
             || !(1..=4).contains(&self.max_active_children)
             || self.max_active_children > self.max_children_created
             || !(1..=256).contains(&self.max_model_attempts)
-            || !(1..=4).contains(&self.max_depth)
+            || !(1..=Self::MAX_DEPTH).contains(&self.max_depth)
             || !(1..=86_400).contains(&self.deadline_seconds)
         {
             return Err(Error::Config(

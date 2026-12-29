@@ -324,6 +324,12 @@ impl Interaction {
         self.history_at = None;
     }
 
+    #[cfg(feature = "workspace")]
+    pub fn restore_scratch(&mut self, editor: &mut Editor) -> Result<()> {
+        self.history(editor, &[], false)?;
+        Ok(())
+    }
+
     pub fn handle_live(
         &mut self,
         slash: &[Suggestion<'_>],
@@ -473,7 +479,11 @@ impl Interaction {
                 self.scratch = editor.text().to_owned();
                 self.history_at = Some(history.len());
             }
-            let next = self.history_at.unwrap_or(history.len()).saturating_sub(1);
+            let next = self
+                .history_at
+                .unwrap_or(history.len())
+                .min(history.len())
+                .saturating_sub(1);
             self.history_at = Some(next);
             editor
                 .set(history[next].clone())

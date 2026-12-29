@@ -9,10 +9,12 @@ pub mod editor;
 pub mod extensions;
 pub(crate) mod feedback;
 pub mod inline;
+pub(crate) mod live_input;
 pub mod markdown;
 pub mod onboarding;
 pub(crate) mod palette;
 pub mod performance;
+pub(crate) mod prompts;
 #[cfg(feature = "durable")]
 pub(crate) mod picker;
 pub mod settings;

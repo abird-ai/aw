@@ -92,8 +92,8 @@ struct Cli {
     max_tokens: Option<u32>,
     /// Extra tries ONLY for trusted adapter-confirmed no-dispatch attempts.
     /// HTTP/timeout/ambiguous/partial streams never silently retry.
-    #[arg(long = "provider-pre-dispatch-retries", default_value_t = 0, value_parser=clap::value_parser!(u32).range(0..=2), help_heading = "Provider & attempts")]
-    provider_pre_dispatch_retries: u32,
+    #[arg(long = "provider-pre-dispatch-retries", value_parser=clap::value_parser!(u8).range(0..=2), help_heading = "Provider & attempts")]
+    provider_pre_dispatch_retries: Option<u8>,
     /// Overall provider request timeout in seconds.
     #[arg(long, default_value_t = 600, value_parser=clap::value_parser!(u64).range(1..=86400))]
     #[arg(help_heading = "Provider & model")]
@@ -317,7 +317,7 @@ struct Host {
     project: Option<aw::project_resources::Catalog>,
     resources: resource_cli_args::ResourcesArgs,
     resource_config_path: Option<PathBuf>,
-    provider_pre_dispatch_retries: u8,
+    provider_pre_dispatch_retries: Option<u8>,
     initial_compaction: Option<String>,
     #[cfg(feature = "jsonl")]
     compaction_policy: aw_agent_core::CompactionPolicy,
@@ -499,7 +499,7 @@ impl Host {
     fn rebuild(&mut self) -> Result<()> {
         self.agent = configured_agent(&self.settings, &self.context, &self.tools)?;
         if let Some(agent) = self.agent.as_mut() {
-            agent.set_pre_dispatch_retries(self.provider_pre_dispatch_retries)?;
+            agent.set_pre_dispatch_policy(self.file_config.retry_settings(self.provider_pre_dispatch_retries)?.policy)?;
         }
         self.attach_mcp()?;
         self.attach_extensions()?; // Model/effort changes mint a fresh source epoch.
@@ -610,8 +610,11 @@ impl Host {
             .agent
             .as_mut()
             .ok_or_else(|| Error::Config("configure a provider/model before sending".into()))?;
-        self.runtime.block_on(agent.prompt_with_options(
+        let selected = agent.default_selection()?;
+        self.runtime.block_on(agent.prompt_from(
+            &selected,
             text,
+            source.attribution(),
             &options,
             async move {
                 tokio::select! {
@@ -985,6 +988,11 @@ fn run() -> Result<u8> {
         .as_deref()
         .unwrap_or(Path::new("."));
     let context = aw::context::ExecutionContext::capture(working_directory)?;
+    if !file_config.chat_budget.is_empty() {
+        return Err(Error::Config(
+            "chat budgets require the full SQLite Session owner".into(),
+        ));
+    }
     file_config.model_scope.project = Some(context.working_directory.clone());
     file_config.model_scope.user = Some(aw::PrincipalId::new(aw_platform::local_principal()?)?);
     profiles = file_config.connections();
@@ -1222,7 +1230,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         project,
         resources: args.resources.clone(),
         resource_config_path: args.config.clone(),
-        provider_pre_dispatch_retries: args.provider_pre_dispatch_retries as u8,
+        provider_pre_dispatch_retries: args.provider_pre_dispatch_retries,
         initial_compaction: args.context_compact_method.clone(),
         #[cfg(feature = "jsonl")]
         compaction_policy: aw_agent_core::CompactionPolicy {
@@ -1244,7 +1252,7 @@ Explicitly requested, owner-approved project skill {} (data, no execution grants
         host.ui.validate()?;
     }
     if let Some(agent) = host.agent.as_mut() {
-        agent.set_pre_dispatch_retries(host.provider_pre_dispatch_retries)?;
+        agent.set_pre_dispatch_policy(host.file_config.retry_settings(host.provider_pre_dispatch_retries)?.policy)?;
     }
     #[cfg(feature = "jsonl")]
     host.compaction_policy.validate()?;
@@ -1311,11 +1319,8 @@ fn interactive(
 ) -> Result<u8> {
     // Reuse the durable Session's already private complete user prompts;
     // no parallel plaintext history file, extra filesystem watch or service.
-    let mut history = host.agent.as_ref().map(|agent|
-        agent.turns().iter().filter(|t|!t.prompt.is_empty())
-            .rev().take(128).map(|t|t.prompt.clone()).collect::<Vec<_>>()
-    ).unwrap_or_default();
-    history.reverse();
+    let mut prompt_filter = tui::prompts::Prompts::All;
+    let mut history = prompt_filter.recall(host.agent.as_ref());
     let mut draft = String::new();
 
     let mut preserved_editor: Option<aw_editor::Editor> = None;
@@ -1328,6 +1333,7 @@ fn interactive(
     loop {
         sync_agent_presenter(&mut presenter, &mut screen, &mut feedback, &host.ui)?;
         let mut palette_command = false;
+        let interactive = next.is_none();
         let line = match next.take() {
             Some(value) => value,
             None => {
@@ -1351,12 +1357,14 @@ fn interactive(
                     .as_ref()
                     .map(|agent| agent.turns().to_vec())
                     .unwrap_or_default();
+                let filtered = (prompt_filter != tui::prompts::Prompts::All)
+                    .then(|| prompt_filter.recall(host.agent.as_ref()));
                 let outcome = presenter
                     .as_mut()
                     .ok_or(Error::Storage("Agent presenter missing"))?
                     .read_prompt(
                         tui::inline::prompt_editor(std::mem::take(&mut draft), preserved_editor.take())?,
-                        &history,
+                        filtered.as_deref().unwrap_or(&history),
                         tui::inline::ComposerContext {
                             choices: host.prompt_choices(&profiles),
                             resources: host.loaded_resource_summary(),
@@ -1644,6 +1652,10 @@ fn interactive(
                 history.clear();
                 continue;
             }
+            Input::Prompts(args) => {
+                prompt_filter.choose(host.agent.as_ref(), args, &mut feedback);
+                continue;
+            }
             Input::History => {
                 if let Some(agent) = &host.agent {
                     for turn in agent.turns() {
@@ -1680,7 +1692,7 @@ aw: {}",
             Input::Retry => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
                 Some(prompt) => {
                     feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
-                    (prompt.to_owned(), PromptSource::Rendered)
+                    (prompt.to_owned(), PromptSource::Repeat(host.last_prompt_source()))
                 }
                 None => {
                     feedback.line(format_args!("No safely retryable failed attempt."));
@@ -1760,7 +1772,7 @@ aw: {}",
                 if !palette_command { draft = line; }
                 continue;
             }
-            Input::Prompt(prompt) => (prompt.to_owned(), PromptSource::Input),
+            Input::Prompt(prompt) => (prompt.to_owned(), if interactive { PromptSource::Interactive } else { PromptSource::Input }),
         };
 
         // /retry resolves to a real prompt after a command temporarily released its view.
@@ -1822,7 +1834,7 @@ aw: {}",
             .as_mut()
             .ok_or(Error::Storage("Agent presenter missing"))?
             .stream_turn(
-                String::new(),
+                None,
                 tui::inline::ComposerContext {
                     choices: host.live_choices(&profiles),
                     resources: host.loaded_resource_summary(),

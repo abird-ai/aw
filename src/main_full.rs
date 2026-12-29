@@ -19,6 +19,7 @@ mod native_source_recovery;
 #[cfg(feature = "workspace")]
 mod native_source_root;
 mod private_approval;
+mod queued_prompt;
 #[cfg(target_os = "linux")]
 mod quarantine;
 mod resource_cli_args;
@@ -428,8 +429,8 @@ pub(crate) struct ProviderCliArgs {
     #[arg(long)]
     max_tokens: Option<u32>,
     /// Extra attempts ONLY when trusted adapter says no bytes sent.
-    #[arg(long = "provider-pre-dispatch-retries", default_value_t = 0, value_parser=clap::value_parser!(u32).range(0..=2), help_heading = "Provider & attempts")]
-    pre_dispatch_retries: u32,
+    #[arg(long = "provider-pre-dispatch-retries", value_parser=clap::value_parser!(u8).range(0..=2), help_heading = "Provider & attempts")]
+    pre_dispatch_retries: Option<u8>,
     /// Overall provider request timeout in seconds.
     #[arg(long,default_value_t=600,value_parser=clap::value_parser!(u64).range(1..=86400))]
     timeout: u64,
@@ -450,7 +451,7 @@ impl Default for ProviderCliArgs {
             provider: None,
             api_key_env: None,
             allow_insecure_http: false,
-            pre_dispatch_retries: 0,
+            pre_dispatch_retries: None,
             config: None,
             shared_profiles: Vec::new(),
             system: None,
@@ -1567,7 +1568,7 @@ pub(crate) struct RunArgs {
     provider: Option<ProviderKind>,
     api_key_env: Option<String>,
     allow_insecure_http: bool,
-    pre_dispatch_retries: u8,
+    pre_dispatch_retries: Option<u8>,
     config: Option<PathBuf>,
     resources: resource_cli_args::ResourcesArgs,
     tools: aw::ToolMode,
@@ -1871,7 +1872,7 @@ impl RunArgs {
             provider: provider.provider,
             api_key_env: provider.api_key_env,
             allow_insecure_http: provider.allow_insecure_http,
-            pre_dispatch_retries: provider.pre_dispatch_retries as u8,
+            pre_dispatch_retries: provider.pre_dispatch_retries,
             config: provider.config,
             resources: provider.resources,
             tools: tools.local.tools,
@@ -3143,6 +3144,11 @@ fn run_agent_with_shell_containment(
         ExecutionContext::capture(args.directory.as_deref().unwrap_or(Path::new(".")))?;
     // Resolve saved Sessions as the same principal that will serve requests.
     let actor = sessions::actor(&initial_ctx, paired_web)?;
+    if !file_config.chat_budget.is_empty() && (args.no_state || using_jsonl) {
+        return Err(Error::Config(
+            "chat budgets require the SQLite Session owner".into(),
+        ));
+    }
     let directory = if args.no_state {
         None
     } else {
@@ -3212,6 +3218,7 @@ fn run_agent_with_shell_containment(
             .as_deref()
             .ok_or(Error::Denied("state disabled"))?;
         let (store, definitions) = sessions::open_sqlite_owner_with_definitions(path)?;
+        store.install_chat_budgets(&file_config.chat_budget)?;
         #[cfg(feature = "workspace")]
         {
             native_sandbox_definitions = args
@@ -3677,7 +3684,7 @@ fn run_agent_with_shell_containment(
                             settings: &settings,
                             tools: &tool_options,
                             account: args.account.as_deref(),
-                            pre_dispatch_retries: args.pre_dispatch_retries,
+                            retry: file_config.retry_settings(args.pre_dispatch_retries)?.policy,
                         },
                     )?;
                     native_actor = Some((
@@ -3794,7 +3801,8 @@ fn run_agent_with_shell_containment(
                     bash_sandbox.as_ref(),
                     directory.as_deref(),
                 )?;
-                let agent = configured.agent;
+                let mut agent = configured.agent;
+                agent.set_pre_dispatch_policy(file_config.retry_settings(args.pre_dispatch_retries)?.policy)?;
                 for (name, profile) in &profiles {
                     if name == &settings.profile_name && settings.profile.model.is_some() {
                         continue; // Already registered on the configured Agent.
@@ -3956,6 +3964,7 @@ fn run_agent_with_shell_containment(
                 args.workspace.clone(),
                 args.account.clone(),
             );
+            host.pre_dispatch_retries = args.pre_dispatch_retries;
             #[cfg(target_os = "linux")]
             {
                 host.bash_sandbox = bash_sandbox;
@@ -4802,7 +4811,7 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                     };
                 let result = host.prompt_prepared_with(
                     effective_prompt,
-                    None,
+                    PromptSource::Automation,
                     aw::CancellationToken::new(),
                     |_| Ok(()),
                 );
@@ -4914,7 +4923,7 @@ struct Host {
     source_construction: source_construction_rpc::Approvals,
     #[cfg(feature = "workspace")]
     source_retention: source_retention_rpc::RetentionApprovals,
-    pre_dispatch_retries: u8,
+    pre_dispatch_retries: Option<u8>,
     context_compaction_policy: aw_agent_core::CompactionPolicy,
     initial_compaction: Option<String>,
     project: Option<aw::project_resources::Catalog>,
@@ -4956,6 +4965,7 @@ struct StdioAgentCreatePort {
     binding: aw_store::SessionBinding,
     execution_site: String,
     settings: aw::config::Settings,
+    retry: aw::retry::RetryPolicy,
     account_selector: Option<String>,
     tools: aw::LocalToolOptions,
     router: std::sync::Arc<aw::agent_jobs::Router>,
@@ -6000,12 +6010,13 @@ impl StdioAgentCreatePort {
     fn creator(&self, creation_key: Option<&str>) -> Result<aw::agent_lifecycle::HostAgentCreator> {
         let stable_user = self.store.current_user(&self.caller)?;
         let child_actor = aw_store::stable_user_principal(&stable_user.user_id)?;
-        let configured = aw::configured_provider_selection_for_actor(
+        let mut configured = aw::configured_provider_selection_for_actor(
             &self.settings,
             child_actor.clone(),
             self.store.clone(),
             self.account_selector.as_deref(),
         )?;
+        configured.options.retry = self.retry;
         let mut activation = aw::agent_lifecycle::HostAgentActivation::new(
             self.store.clone(),
             child_actor,
@@ -6536,18 +6547,30 @@ impl Host {
         Ok(())
     }
 
+    fn verified_project(
+        root: &Path,
+        cwd: &Path,
+        config_path: Option<&Path>,
+        approved_files: &BTreeMap<String, String>,
+    ) -> Result<aw::project_resources::Catalog> {
+        let current = aw::project_resources::Catalog::scan(root, cwd)?;
+        current.verify(&config::load(config_path)?)?;
+        if &current.approved_files != approved_files {
+            return Err(Error::Denied(
+                "project resource source changed; explicitly re-trust the current contents",
+            ));
+        }
+        Ok(current)
+    }
+
     fn verify_project(&self) -> Result<()> {
         if let Some(project) = &self.project {
-            let current = aw::project_resources::Catalog::scan(
+            Self::verified_project(
                 &project.root,
                 &self.context.working_directory,
+                self.resource_config_path.as_deref(),
+                &project.approved_files,
             )?;
-            current.verify(&config::load(self.resource_config_path.as_deref())?)?;
-            if current.approved_files != project.approved_files {
-                return Err(Error::Denied(
-                    "project resource source changed; explicitly re-trust the current contents",
-                ));
-            }
         }
         Ok(())
     }
@@ -6659,6 +6682,15 @@ impl Host {
                 .select(agent.actor(), account, model);
         }
         agent.default_selection()
+    }
+
+    #[cfg(feature = "routing")]
+    fn uses_routed_prompt(&self) -> Result<bool> {
+        let Some(p) = &self.persistent else { return Ok(false); };
+        Ok(self.routing_enabled && self.account_selector.is_none() && p.store.routing_resolve(
+            &p.actor, self.routing.selector.as_deref(), self.routing.revision.as_deref(),
+            p.handle.session_id(), &p.handle.branch()?.id, &self.routing.role,
+        )?.is_some())
     }
 
     fn direct_prompt_selection(&self) -> Result<aw::ProviderSelection> {
@@ -6933,7 +6965,7 @@ impl Host {
             source_construction: Default::default(),
             #[cfg(feature = "workspace")]
             source_retention: Default::default(),
-            pre_dispatch_retries: 0,
+            pre_dispatch_retries: None,
             initial_compaction: None,
             context_compaction_policy: aw_agent_core::CompactionPolicy::default(),
             project: None,
@@ -7089,16 +7121,8 @@ impl Host {
             return Ok(());
         }
         #[cfg(feature = "routing")]
-        if self.routing_enabled && self.account_selector.is_none() {
-            if let Some(p) = &self.persistent {
-                let branch = p.handle.branch()?;
-                if p.store.routing_resolve(
-                    &p.actor, self.routing.selector.as_deref(), self.routing.revision.as_deref(),
-                    p.handle.session_id(), &branch.id, &self.routing.role,
-                )?.is_some() {
-                    return Err(Error::Denied("configure compaction on the exact routed Agent"));
-                }
-            }
+        if self.uses_routed_prompt()? {
+            return Err(Error::Denied("configure compaction on the exact routed Agent"));
         }
         if self.actor_owner.is_some() || self.account_selector.is_some() {
             return Err(Error::Denied("configure compaction on the executing Agent"));
@@ -7215,6 +7239,7 @@ impl Host {
             .as_deref()
             .ok_or(Error::Denied("state disabled"))?;
         let store = sessions::open_sqlite_owner(path)?;
+        store.install_chat_budgets(&self.file_config.chat_budget)?;
         self.sqlite_store = Some(store.clone());
         Ok(store)
     }
@@ -7409,7 +7434,7 @@ impl Host {
                 jobs.bind_memory_owner(&mut agent)?;
             }
         }
-        agent.set_pre_dispatch_retries(self.pre_dispatch_retries)?;
+        agent.set_pre_dispatch_policy(self.file_config.retry_settings(self.pre_dispatch_retries)?.policy)?;
         if !self.mcp.is_empty() {
             if self.runtime.is_none() {
                 self.runtime = Some(runtime()?);
@@ -7587,6 +7612,7 @@ impl Host {
                 state_dir,
                 trusted_git,
             )
+            .with_child_retry(agent.options().retry)
             .with_child_routing(child_routing)
             .with_harness_selection(
                 self.tools
@@ -7791,6 +7817,7 @@ impl Host {
                     binding: persistent.binding.clone(),
                     execution_site: self.tools.execution_site.clone(),
                     settings: self.settings.clone(),
+                    retry: agent.options().retry,
                     account_selector: self.account_selector.clone(),
                     tools: child_tools,
                     router: router.clone(),
@@ -7864,11 +7891,7 @@ impl Host {
         sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
         let text = self.prepare_prompt_text(text, &source)?;
-        let retry = match source {
-            PromptSource::DurableRetry(operation) => Some(operation),
-            _ => None,
-        };
-        self.prompt_prepared_with(text, retry, cancel, sink)
+        self.prompt_prepared_with(text, source, cancel, sink)
     }
 
     fn prepare_durable_retry(&mut self) -> Result<Option<aw_store::DurableOperation>> {
@@ -7890,6 +7913,12 @@ impl Host {
         )? else {
             return Ok(None);
         };
+        self.fork_for_retry(&op)?;
+        Ok(Some(op))
+    }
+
+    fn fork_for_retry(&mut self, op: &aw_store::DurableOperation) -> Result<()> {
+        let saved = self.stored()?;
         // Don't switch away from the failed Turn if its project or grant
         // already fails preflight. Recheck both on the new Agent at submission.
         self.verify_project()?;
@@ -7902,8 +7931,7 @@ impl Host {
         let nonce = getrandom::u64().map_err(|_| Error::Storage("retry branch nonce unavailable"))?;
         let name = format!("retry-{suffix}-{attempt}-{nonce:016x}");
         let branch = saved.fork(&name, Some(&op.origin_head))?;
-        self.replace(branch)?;
-        Ok(Some(op))
+        self.replace(branch)
     }
 
     fn rpc_prompt(
@@ -7975,7 +8003,7 @@ impl Host {
     fn prompt_prepared_with(
         &mut self,
         text: String,
-        retry: Option<String>,
+        source: PromptSource,
         cancel: aw::CancellationToken,
         mut sink: impl FnMut(&AgentEvent) -> Result<()> + Send,
     ) -> Result<aw::conversation::Turn> {
@@ -7994,7 +8022,29 @@ impl Host {
             self.last_route_operation = None;
         }
         let mut _retry_binding = None;
-        let requested = if let Some(operation) = retry {
+        let queued = match &source {
+            PromptSource::Queued(sent) => Some(sent.as_ref()),
+            _ => None,
+        };
+        let requested = if queued.is_some() {
+            if self.agent_jobs_owner.is_none() || self.persistent.is_none() {
+                return Err(Error::Denied("queued delivery requires a saved local Agent"));
+            }
+            #[cfg(feature = "routing")]
+            if self.uses_routed_prompt()? {
+                return Err(Error::Denied("queued delivery requires an exact model, not a routing strategy"));
+            }
+            Some(self.direct_prompt_selection()?)
+        } else if let PromptSource::DueRetry(ref due) = source {
+            let saved = self.stored()?;
+            let op = due.claim.operation();
+            if op.prompt != text || cancel.is_cancelled() {
+                return Err(Error::Conflict("due retry cancelled or original prompt changed"));
+            }
+            let selected = self.retry_selection(saved, &op.identity, op.routing_operation_id.as_deref())?;
+            _retry_binding = Some(saved.handle.bind_claimed_retry(&due.claim)?);
+            Some(selected)
+        } else if let PromptSource::DurableRetry(ref operation, _) = source {
             let p = self
                 .persistent
                 .as_ref()
@@ -8004,9 +8054,9 @@ impl Host {
             // prior authorization.
             let bound = self.agent_jobs_owner.is_some();
             let op = if bound {
-                p.store.durable_operation(&p.actor, &operation)?
+                p.store.durable_operation(&p.actor, operation)?
             } else {
-                p.store.authorize_retry(&p.actor, &operation)?
+                p.store.authorize_retry(&p.actor, operation)?
             };
             if op.prompt != text {
                 return Err(Error::Conflict(
@@ -8015,9 +8065,9 @@ impl Host {
             }
             let selected = self.retry_selection(p, &op.identity, op.routing_operation_id.as_deref())?;
             if bound {
-                p.store.authorize_retry(&p.actor, &operation)?;
+                p.store.authorize_retry(&p.actor, operation)?;
             }
-            _retry_binding = Some(p.handle.bind_retry_operation_scoped(operation)?);
+            _retry_binding = Some(p.handle.bind_retry_operation_scoped(operation.clone())?);
             Some(selected)
         } else if self.account_selector.is_some() {
             Some(self.direct_prompt_selection()?)
@@ -8102,44 +8152,18 @@ impl Host {
                     )?
                 }
             };
-            owner.submit_bound_text(agent, &text)?;
-
-            // Relay terminal/SIGINT cancellation into the same claimed Actor
-            // Turn. The runner itself is always awaited; cancellation never
-            // drops an admitted Turn future and invents a retryable outcome.
-            let parent_cancel = aw::CancellationToken::new();
-            let relay_signal = parent_cancel.clone();
-            let explicit_cancel = cancel.clone();
-            let relay = runtime.spawn(async move {
-                tokio::select! {
-                    _ = interrupt() => {},
-                    _ = explicit_cancel.cancelled() => {},
-                }
-                relay_signal.cancel();
-            });
-            let run = runtime.block_on(owner.run_once_selected_with_cancel(
-                agent,
-                &selected,
-                parent_cancel,
-                &mut event,
-            ));
-            relay.abort();
-            run.and_then(|turn| {
-                turn.ok_or(Error::Conflict(
-                    "accepted Agent Input produced no claimed Turn",
-                ))
-            })
-        } else if let Some(selected) = selected {
-            runtime.block_on(agent.prompt_as_with_options(
-                &selected,
-                text,
-                &options,
-                cancelled(cancel.clone()),
-                &mut event,
+            runtime.block_on(queued_prompt::drive_bound(
+                &owner, agent, &selected, &text, &source, cancel.clone(), &mut event,
             ))
         } else {
-            runtime.block_on(agent.prompt_with_options(
+            let selected = match selected {
+                Some(selected) => selected,
+                None => agent.default_selection()?,
+            };
+            runtime.block_on(agent.prompt_from(
+                &selected,
                 text,
+                source.attribution(),
                 &options,
                 cancelled(cancel.clone()),
                 &mut event,
@@ -8211,7 +8235,12 @@ impl Host {
         self.sqlite_store = Some(p.store.clone());
         self.persistent = Some(p);
         match self.ensure(false, "Switched Agent") {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let (Some(agent), Some(old)) = (&mut self.agent, &old_agent) {
+                    agent.inherit_input_sources(old);
+                }
+                Ok(())
+            }
             Err(error) => {
                 self.agent = old_agent;
                 self.persistent = old_persistent;
@@ -8337,6 +8366,9 @@ impl Host {
 
         match self.ensure(false, "Resumed Agent") {
             Ok(()) => {
+                if let (Some(agent), Some(old)) = (&mut self.agent, &old_agent) {
+                    agent.inherit_input_sources(old);
+                }
                 if clear_method {
                     self.initial_compaction = None;
                 }
@@ -8361,6 +8393,25 @@ impl Host {
         }
     }
     fn describe(&self, feedback: &mut tui::feedback::Feedback) -> Result<()> {
+        let retries = self.file_config.retry_settings(self.pre_dispatch_retries)?;
+        if retries.source.is_some() || retries.limited_by.is_some() {
+            let source = |value| match value {
+                Some(config::PolicySource::UserProject) => "User in project".into(),
+                Some(config::PolicySource::UserWorkspace) => "User in Workspace".into(),
+                Some(config::PolicySource::Request) => "Command line".into(),
+                Some(source) => format!("{source:?}"),
+                None => "Built-in".into(),
+            };
+            feedback.line(format_args!(
+                "Pre-dispatch retries · {} ({}) · ceiling {} ({})",
+                retries.policy.pre_dispatch_retries, source(retries.source), retries.ceiling, source(retries.limited_by),
+            ));
+            if retries.policy.pre_dispatch_retries > 0 {
+                feedback.line(format_args!(
+                    "First retry delay · {} ms ({})", retries.policy.initial_delay_ms, source(retries.delay_source)
+                ));
+            }
+        }
         if let Some(p) = &self.persistent {
             let snapshot = p.agent_snapshot()?;
             feedback.line(format_args!(
@@ -8369,6 +8420,7 @@ impl Host {
                 terminal::safe_text(&snapshot.title),
                 snapshot.rev,
             ));
+            self.describe_budget(p, &snapshot, feedback)?;
             return Ok(());
         }
         #[cfg(feature = "jsonl")]
@@ -8386,6 +8438,126 @@ impl Host {
         feedback.line(format_args!("memory only; restart loses history and interruption receipts"));
         Ok(())
     }
+    fn describe_budget(
+        &self,
+        saved: &PersistentSession,
+        snapshot: &aw_store::AgentSnapshot,
+        feedback: &mut tui::feedback::Feedback,
+    ) -> Result<()> {
+        if snapshot.caller_permissions.submit && !self.file_config.chat_budget.is_empty() {
+            if let Some(block) = saved.handle.next_chat_budget_block()? {
+                let wait = block.renews_at.map_or_else(
+                    || "no automatic renewal".into(),
+                    |due| format!("renewal {}", Self::relative_deadline(due)),
+                );
+                feedback.line(format_args!("{} · {wait}", block.reason));
+            }
+        }
+        Ok(())
+    }
+
+    fn relative_deadline(due: i64) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        let seconds = (due.max(0) as u128).saturating_sub(now).div_ceil(1_000_000);
+        match seconds {
+            0 => "due now".into(),
+            1..60 => format!("in {seconds} s"),
+            _ => format!("in {} min", seconds.div_ceil(60)),
+        }
+    }
+
+    fn pending_command(&self, args: &str, feedback: &mut tui::feedback::Feedback) -> Result<()> {
+        use aw_store::AgentAdmission;
+        let saved = self.stored()?;
+        let handle = &saved.handle;
+        let snapshot = saved.agent_snapshot()?;
+        let usage = || Error::Config("/pending [show KEY|run KEY ID|steer TURN KEY|interrupt TURN KEY|hold|resume|discard ID REV|retry TURN|stop TURN]".into());
+        let number = |s: &str| s.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(usage);
+        match args.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] => {
+                feedback.line(format_args!("Future admission · {:?}", snapshot.admission));
+                let activity = handle.input_activity()?;
+                let describe = |run: aw_store::InputExecution| {
+                    let usage = if run.provider_dispatch_unknown { " · provider usage unknown" } else { "" };
+                    format!("Turn {} · {:?} · {:?}{usage}", run.turn, run.status, run.attachment)
+                };
+                if let Some(last) = activity.latest_run {
+                    feedback.line(format_args!("Latest local run · {}", describe(last)));
+                }
+                if activity.needs_reconciliation {
+                    feedback.line(format_args!("Inspection required before execution · check effects; no work repeated."));
+                }
+                self.describe_budget(saved, &snapshot, feedback)?;
+                let queue = activity.outstanding;
+                if queue.is_empty() {
+                    feedback.line(format_args!("No outstanding queued inputs."));
+                } else {
+                    feedback.line(format_args!("Enqueue order · delivery is not an answer"));
+                    for item in queue {
+                        feedback.line(format_args!("  {:?} · {} rev {} · {:?} · priority {}",
+                            item.state, terminal::safe_text(&item.request_id), item.revision,
+                            item.target, item.priority));
+                    }
+                    feedback.line(format_args!("Discard only Pending inputs: /pending discard ID REV"));
+                }
+                if !activity.recent.is_empty() {
+                    feedback.line(format_args!("Recent deliveries · newest first"));
+                    for item in activity.recent {
+                        let result = item.execution.map(describe)
+                            .unwrap_or_else(|| "no confirmed execution".into());
+                        feedback.line(format_args!("  {:?} · {} · {result}", item.state, terminal::safe_text(&item.request_id)));
+                    }
+                }
+                let waits = handle.pending_retries(33)?;
+                for wait in waits.iter().take(32) {
+                    let state = if wait.claimed { "claimed, not started" } else { "scheduled" };
+                    feedback.line(format_args!(
+                        "Turn {} · attempt {} {state} · {} · unknown usage: {} · /pending stop {}",
+                        wait.turn, wait.next_attempt, Self::relative_deadline(wait.due_at),
+                        wait.unknown_attempts, wait.turn,
+                    ));
+                }
+                if !waits.is_empty() {
+                    feedback.line(format_args!("Latest due Turn only: /pending retry TURN · new attempt may be billed; queued inputs stay here."));
+                }
+                if waits.len() > 32 {
+                    feedback.line(format_args!("Showing the first 32 retry waits."));
+                }
+            }
+            ["show", key] => self.show_queued_prompt(key, feedback)?,
+            [action @ ("steer" | "interrupt"), turn, key] => {
+                self.show_control(action, number(turn)?, key, feedback)?;
+            }
+            [action @ ("hold" | "resume")] => {
+                let state = if *action == "hold" { AgentAdmission::Held } else { AgentAdmission::Open };
+                let updated = saved.store.agent_admission(
+                    &saved.actor, &snapshot.canonical_ref, state, Some(snapshot.rev),
+                )?;
+                feedback.line(format_args!("Future admission · {:?} · no inputs dispatched or discarded", updated.admission));
+            }
+            ["discard", id, revision] => {
+                let revision = number(revision)?;
+                let workspace = saved.store.session(&saved.actor, handle.session_id())?.workspace_id;
+                let writer = saved.store.workspace_writer(&saved.actor, None, &workspace)?;
+                handle.discard_pending_input(id, revision, writer.writer_epoch)?;
+                if let Some(owner) = &self.agent_jobs_owner {
+                    owner.forget_followup_source(id);
+                }
+                feedback.line(format_args!("Discarded pending input {} rev {revision}.", terminal::safe_text(id)));
+            }
+            ["stop", turn] => {
+                let turn = number(turn)?;
+                handle.stop_pending_retry(turn)?;
+                feedback.line(format_args!("Stopped retry of Turn {turn}. Queued inputs preserved."));
+            }
+            _ => return Err(usage()),
+        }
+        Ok(())
+    }
+
     fn stored(&self) -> Result<&PersistentSession> {
         self.persistent.as_ref().ok_or_else(|| {
             Error::Config(
@@ -8581,6 +8753,11 @@ impl Host {
                 result?;
             }
             "/status" => self.describe(feedback)?,
+            "/pending" if matches!(rest.split_whitespace().next(), Some("run" | "retry")) => return Ok(false),
+            "/pending" => self.pending_command(rest, feedback)?,
+            "/steer" | "/interrupt" => return Err(Error::Denied(
+                "steer and interrupt require a live saved Turn; no follow-up queued",
+            )),
             "/think" => {
                 if rest.is_empty() {
                     feedback.line(format_args!(
@@ -9685,24 +9862,8 @@ fn interactive(
 ) -> Result<u8> {
     // Input recall belongs to this exact authorized Session, including
     // after a Workspace handoff. Never persist a second plaintext history.
-    let recall = |host: &Host| {
-        let mut history = host
-            .agent
-            .as_ref()
-            .map(|agent| {
-                agent
-                    .turns()
-                    .iter()
-                    .filter(|t| !t.prompt.is_empty())
-                    .rev()
-                    .take(128)
-                    .map(|t| t.prompt.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        history.reverse();
-        history
-    };
+    let mut prompt_filter = tui::prompts::Prompts::All;
+    let recall = |host: &Host| tui::prompts::Prompts::All.recall(host.agent.as_ref());
     let mut history = recall(&host);
     let mut next = initial;
     let mut preserved_editor: Option<aw_editor::Editor> = None;
@@ -9715,6 +9876,7 @@ fn interactive(
     loop {
         sync_agent_presenter(&mut presenter, &mut screen, &mut feedback, &host.ui)?;
         let mut palette_command = false;
+        let interactive = next.is_none();
         let line = match next.take() {
             Some(s) => s,
             None => {
@@ -9764,6 +9926,8 @@ fn interactive(
                     state,
                     session_tps: host.session_performance.average_output_tps(),
                 };
+                let filtered = (prompt_filter != tui::prompts::Prompts::All)
+                    .then(|| prompt_filter.recall(host.agent.as_ref()));
                 let outcome = presenter
                     .as_mut()
                     .ok_or(Error::Storage("Agent presenter missing"))?
@@ -9772,7 +9936,7 @@ fn interactive(
                             std::mem::take(&mut draft),
                             preserved_editor.take(),
                         )?,
-                        &history,
+                        filtered.as_deref().unwrap_or(&history),
                         context,
                         &turns,
                         current_ui.clone(),
@@ -9946,6 +10110,26 @@ fn interactive(
                 feedback.line(format_args!("Use /title TITLE to name the current durable Agent."));
                 continue;
             }
+            Input::Queue(args) => {
+                let source = if interactive { PromptSource::Interactive } else { PromptSource::Input };
+                if let Err(error) = host.queue_prompt(args, source.attribution(), &mut feedback) {
+                    feedback.line(format_args!("aw: {} · check /pending before resubmitting", terminal::safe_text(&error.to_string())));
+                    if !palette_command { draft = line; }
+                }
+                continue;
+            }
+            Input::RunPending(args) => match host.prepare_pending_prompt(args) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    feedback.line(format_args!("aw: {}", terminal::safe_text(&error.to_string())));
+                    if !palette_command { draft = line; }
+                    continue;
+                }
+            },
+            Input::Prompts(args) => {
+                prompt_filter.choose(host.agent.as_ref(), args, &mut feedback);
+                continue;
+            }
             Input::History => {
                 if host.agent.is_none() && host.has_persistence() {
                     if let Err(e) = host.ensure(false, "Resumed session") {
@@ -10036,18 +10220,19 @@ fn interactive(
                         continue;
                     }
                 }
+                let original = host.last_prompt_source();
                 match host.prepare_durable_retry() {
                     Ok(Some(op)) => {
                         let attempt = op.attempts + 1;
                         feedback.line(format_args!("Explicit durable retry from the original pinned head: prior provider usage may be unknown; this creates attempt {attempt}."));
-                        (op.prompt, PromptSource::DurableRetry(op.id))
+                        (op.prompt, PromptSource::DurableRetry(op.id, original))
                     }
                     Ok(None) => match host.agent.as_ref().and_then(Agent::retryable_prompt) {
                         Some(s) => {
                             if host.persistent.is_some() {
                                 feedback.line(format_args!("Explicit retry: a new provider request may be billed."));
                             }
-                            (s.to_owned(), PromptSource::Rendered)
+                            (s.to_owned(), PromptSource::Repeat(original))
                         }
                         None => {
                             feedback.line(format_args!("No safely retryable failed attempt."));
@@ -10069,7 +10254,7 @@ fn interactive(
                 }
                 continue;
             }
-            Input::Prompt(p) => (p.to_owned(), PromptSource::Input),
+            Input::Prompt(p) => (p.to_owned(), if interactive { PromptSource::Interactive } else { PromptSource::Input }),
         };
         // /retry resolves to a real prompt after a command temporarily released its view.
         if presenter.is_none() {
@@ -10160,7 +10345,7 @@ fn interactive(
             .as_mut()
             .ok_or(Error::Storage("Agent presenter missing"))?
             .stream_turn(
-                String::new(),
+                host.live_publisher(),
                 context,
                 &prior_turns,
                 &prompt_for_ui,
@@ -10400,12 +10585,12 @@ mod phase54_cli_tests {
         assert_eq!(host.sqlite_model_scope(&next)?, host.file_config.model_scope);
         assert!(host.settings.profile.session_policy().is_none());
         // Force the replacement Agent to fail local configuration.
-        host.pre_dispatch_retries = 3;
+        host.pre_dispatch_retries = Some(3);
         assert!(matches!(host.replace(next.clone()), Err(Error::Config(_))));
         assert_eq!(host.stored()?.handle.session_id(), original);
         assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
 
-        host.pre_dispatch_retries = 0;
+        host.pre_dispatch_retries = None;
         host.replace(next)?;
         assert_ne!(host.stored()?.handle.session_id(), original);
         assert!(host.initial_compaction.is_none());
@@ -10420,12 +10605,12 @@ mod phase54_cli_tests {
             host.account_selector = Some("fixture".into());
             host.initial_compaction = Some("recent".into());
             assert!(host.configure_compaction(compaction_cli::Command::Ensure).is_err());
-            host.pre_dispatch_retries = 3;
+            host.pre_dispatch_retries = Some(3);
             assert!(host.activate_saved_session(saved.clone()).is_err());
             assert_eq!(host.account_selector.as_deref(), Some("fixture"));
             assert_eq!(host.initial_compaction.as_deref(), Some("recent"));
 
-            host.pre_dispatch_retries = 0;
+            host.pre_dispatch_retries = None;
             host.activate_saved_session(saved.clone())?;
             assert!(host.account_selector.is_none());
             assert!(host.initial_compaction.is_none());
@@ -10504,6 +10689,14 @@ mod phase54_cli_tests {
             .command(&format!("/agent-access-list {original}"))
             .unwrap());
         assert!(host.command("/agent-access-list . .").is_err());
+        assert!(host.command("/pending").unwrap());
+        assert!(host.command("/pending stop").is_err());
+        assert!(host.command("/pending discard stale 1").is_err());
+        assert!(host.command("/pending hold").unwrap());
+        assert_eq!(host.stored().unwrap().agent_snapshot().unwrap().admission, aw_store::AgentAdmission::Held);
+        assert_eq!(p.agent_snapshot().unwrap().admission, aw_store::AgentAdmission::Open);
+        assert!(host.command("/pending resume").unwrap());
+        assert_eq!(host.stored().unwrap().agent_snapshot().unwrap().admission, aw_store::AgentAdmission::Open);
         assert!(host.command("/agent-inputs-list").unwrap());
         assert!(host
             .command(&format!("/agent-inputs-list {original}"))

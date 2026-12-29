@@ -1794,7 +1794,14 @@ impl Ui {
                 self.notice = "Switching Agent · wait to edit the draft".into();
                 return;
             }
-            let history = self.prompt_history();
+            let history = if matches!(key.code, KeyCode::Up | KeyCode::Down)
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('p' | 'n')))
+            {
+                self.prompt_history()
+            } else {
+                Vec::new()
+            };
             let choices = self.snapshot.completions(self.draft.text());
             match self
                 .composer
@@ -1802,7 +1809,9 @@ impl Ui {
             {
                 Ok(ComposerAction::Handled) => {}
                 Ok(ComposerAction::OpenSettings) => self.open_settings(),
-                Ok(ComposerAction::Submit(_)) => self.send_draft(worker, browser),
+                Ok(ComposerAction::Submit(_)) => {
+                    self.send_draft(worker, browser, aw::input_history::Origin::Human)
+                }
                 Ok(ComposerAction::SubmitWhileBusy) => {
                     self.notice = "Current Agent input is busy; draft preserved".into();
                 }
@@ -2125,16 +2134,9 @@ impl Ui {
     }
 
     pub(super) fn prompt_history(&self) -> Vec<String> {
-        let turns = self.snapshot.turns.as_ref();
-        let start = turns.len().saturating_sub(128);
-        let mut history = Vec::with_capacity(turns.len().saturating_sub(start));
-        for turn in &turns[start..] {
-            if history.last().is_some_and(|last| last == &turn.prompt) {
-                continue;
-            }
-            history.push(turn.prompt.clone());
-        }
-        history
+        self.snapshot
+            .inputs
+            .recall(&self.snapshot.turns, self.prompt_view(), 128)
     }
 
     pub(super) fn configure_active_viewport(&mut self, tab: Id, target: &Target) -> &mut Viewport {

@@ -5,10 +5,52 @@ use aw::conversation::{Outcome, Turn};
 use aw::file_activity::{Observation, Version};
 use aw_agent_core::{ToolRecord, ToolStatus};
 
+pub(super) use crate::tui::prompts::Prompts;
+
+impl Prompts {
+    pub(super) fn offer(query: &str, items: &mut Vec<PaletteItem>) {
+        if query.is_empty() {
+            return;
+        }
+        let mut add = |filter: Self, score| {
+            items.push(PaletteItem {
+                label: format!("Prompts · {}", filter.label()),
+                category: PaletteCategory::Actions,
+                description:
+                    "Filter Activity and prompt recall · type Prompts plugin:name for a tag".into(),
+                shortcut: "Ctrl+P / Ctrl+N".into(),
+                target: PaletteTarget::Prompts(filter),
+                score,
+            });
+        };
+        for filter in [
+            Self::All,
+            Self::UserMessages,
+            Self::Mine,
+            Self::UserTurns,
+            Self::Automation,
+            Self::Agent,
+            Self::Unknown,
+        ] {
+            if let Some(score) =
+                palette_fuzzy_score(&format!("Prompts · {}", filter.label()), query)
+            {
+                add(filter, score);
+            }
+        }
+        if let Some((name, tag)) = query.split_once(' ') {
+            if name.eq_ignore_ascii_case("prompts") && aw::input_history::Source::valid_tag(tag) {
+                add(Self::Tag(tag.into()), 0);
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Feed {
     All,
     Problems,
+    Prompts(Prompts, Arc<str>),
     File { source: Id, key: Arc<FileKey> },
 }
 
@@ -612,8 +654,100 @@ impl Ui {
         rows
     }
 
+    pub(super) fn show_prompts(&mut self, filter: Prompts) {
+        self.search_prompts(filter, "");
+    }
+
+    pub(super) fn search_prompts(&mut self, filter: Prompts, search: &str) {
+        self.set_activity_filter(Filter::Feed(Feed::Prompts(filter, search.into())));
+        self.open(Target::Activity);
+    }
+
+    pub(super) fn prompt_view(&self) -> aw::input_history::View<'_> {
+        match self.activity.filter.feed() {
+            Some(Feed::Prompts(prompts, _)) => prompts.view(&self.snapshot.actor),
+            _ => aw::input_history::View::All,
+        }
+    }
+
+    fn prompt_rows(&self, filter: &Prompts, search: &str, width: u16) -> Rows {
+        let s = &self.snapshot;
+        let mut rows = Rows::default();
+        rows.lines.push(format!(
+            "{} · Ctrl+P / Ctrl+N in the composer",
+            filter.label()
+        ));
+        if !search.is_empty() {
+            rows.lines.push(format!(
+                "Containing · {}",
+                chrome::caption(search, width.saturating_sub(13))
+            ));
+        }
+        let (recent, more) = filter.recent(&s.inputs, &s.turns, &s.actor, search);
+        if more {
+            rows.lines
+                .push("Showing the latest 64 matching inputs".into());
+        }
+        if recent.is_empty() {
+            rows.lines
+                .push("No matching inputs · saved history without a source is Unknown".into());
+        }
+        let mut recent = recent.into_iter().rev().peekable();
+        while let Some(item) = recent.next() {
+            let turn = item.turn;
+            if rows
+                .links
+                .last()
+                .is_none_or(|(_, a)| a.turn != item.turn_index)
+            {
+                rows.links.push((
+                    rows.lines.len(),
+                    Anchor {
+                        turn: item.turn_index,
+                        tool: None,
+                    },
+                ));
+                rows.lines.push(format!("  Turn {}", turn.id));
+            }
+            let source = format!("    {:?} · ", item.source.origin());
+            rows.lines.push(format!(
+                "{source}{}",
+                chrome::caption(
+                    &crate::tui::prompts::excerpt(item.text, search),
+                    width.saturating_sub(source.width() as u16)
+                )
+            ));
+            if *filter == Prompts::UserTurns
+                && recent
+                    .peek()
+                    .is_none_or(|next| next.turn_index != item.turn_index)
+            {
+                for record in turn.tool_records.iter().take(4) {
+                    rows.lines.push(format!(
+                        "    Tool · {} · {:?}",
+                        chrome::caption(&record.call.name, width.saturating_sub(24)),
+                        record.status
+                    ));
+                }
+                if turn.tool_records.len() > 4 {
+                    rows.lines.push("    More tools in Conversation".into());
+                }
+                if !turn.answer.is_empty() {
+                    rows.lines.push(format!(
+                        "    Reply · {}",
+                        chrome::caption(&turn.answer, width.saturating_sub(12))
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
     pub(super) fn activity_rows(&self, width: u16) -> Rows {
         let s = &self.snapshot;
+        if let Filter::Feed(Feed::Prompts(filter, search)) = &self.activity.filter {
+            return self.prompt_rows(filter, search, width);
+        }
         if matches!(self.activity.filter, Filter::Now(..)) {
             return self.now_rows(width);
         }
@@ -843,6 +977,7 @@ impl Ui {
             ),
             Filter::Now(..) => ("Esc Back", "w History", Link::Now),
             Filter::Feed(Feed::Problems) => ("Problems · f All", "p Progress", Link::Progress),
+            Filter::Feed(Feed::Prompts(..)) => ("Prompts · f All", "p Progress", Link::Progress),
             Filter::Feed(Feed::File { .. }) => ("File · f All", "Esc Back", Link::Back),
             Filter::Feed(Feed::All) => ("All · f Problems", "p Progress", Link::Progress),
             Filter::Progress => ("Progress · f Problems", "p All", Link::Progress),
@@ -1093,7 +1228,7 @@ impl Ui {
         self.set_activity_filter(
             if matches!(
                 self.activity.filter,
-                Filter::Feed(Feed::Problems | Feed::File { .. })
+                Filter::Feed(Feed::Problems | Feed::File { .. } | Feed::Prompts(..))
             ) {
                 Filter::default()
             } else {
@@ -1107,6 +1242,14 @@ impl Ui {
             (Filter::Progress, Filter::Progress) => return,
             (Filter::Feed(a), Filter::Feed(b)) if a == b => return,
             _ => {}
+        }
+        let prompts = |feed: Option<&Feed>| matches!(feed, Some(Feed::Prompts(..)));
+        if (prompts(self.activity.filter.feed()) || prompts(filter.feed()))
+            && self.activity.filter.feed() != filter.feed()
+        {
+            if let Err(error) = self.composer.restore_scratch(&mut self.draft) {
+                self.notice = error.to_string();
+            }
         }
         self.activity.filter = filter;
         self.invalidate_activity_rows();
@@ -1316,7 +1459,9 @@ impl Ui {
     pub(super) fn clear_activity_context(&mut self) {
         if matches!(
             self.activity.filter,
-            Filter::Jobs(..) | Filter::Now(..) | Filter::Feed(Feed::File { .. })
+            Filter::Jobs(..)
+                | Filter::Now(..)
+                | Filter::Feed(Feed::File { .. } | Feed::Prompts(..))
         ) {
             self.set_activity_filter(Filter::default());
         }

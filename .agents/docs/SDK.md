@@ -243,6 +243,51 @@ The model `agent` constructor binds the parent Turn and ToolCall ID to the **lit
 
 For native direct-parent controls, `SessionStore::subagent_for_child_branch` checks View on both ends of a delegation, the existing Session access check, and the exact child branch. A readable root without a relation returns `None`; a sibling of a delegated child is refused. The Session-level inventory method is not a control check.
 
+## Filter private inputs in a live Agent
+
+Use `aw::input_history::{Origin, Source, View}` on a **trusted host**.
+Call `agent.prompt_from(&selection, prompt, source, &options, cancel, on_event)`
+instead of `prompt_as_with_options` when the host knows the submission path.
+For Actor Inputs, steer and interrupt, `AgentSessionController::with_input_sources`
+resolves the exact Turn and authority segment. Return the default for missing
+evidence. Never infer human origin from the role, principal or text.
+
+```rust,ignore
+let source = Source::new(Origin::Automation).with_tags(["plugin:ralph".into()])?;
+agent.prompt_from(&selection, "continue", source, &options, cancel, on_event).await?;
+let history = agent.input_history();
+let prompts = history.recall(agent.turns(), View::UserMessages, 128);
+for input in history.select(agent.turns(), View::Tag("plugin:ralph")) {
+    // input.text borrows the original; input.turn includes the full Turn.
+}
+```
+
+- Filter only the corresponding **already authorized** history. `UserMessages`
+  includes human updates in mixed Turns. `UserTurns` selects only Turns with
+  exclusively human inputs. `Mine(actor)` also requires an exact human actor.
+- Tags are optional, at most 16 ASCII `namespace:value` strings of 96 bytes
+  each. They cannot set origin, approve a request or change permissions.
+- Source metadata stays outside the provider request, public message digest,
+  serialized history and compaction. A live SQLite fork can use
+  `agent.inherit_input_sources(&previous)` for shared Turns with unchanged
+  inputs, the same actor, owner incarnation and Session. A cold load lacks
+  that provenance: missing sources are Unknown.
+
+## Inspect the current Agent's mailbox
+
+For a SQLite Session owner with Agent View, `handle.input_activity()?`
+returns outstanding entries in enqueue order, up to eight recent terminal
+deliveries and the latest native Run on this branch. None of these reads
+open Queue ciphertext or acquire execution custody.
+
+- `delivery.execution` requires a matching journal admission and current
+  source disclosure. Missing evidence is **unconfirmed**, not failure or
+  permission to retry. Check status, attachment and dispatch uncertainty
+  separately. Never assign `latest_run` to an Input by position.
+- `needs_reconciliation` reports an inspection requirement; reading the
+  flag doesn't acknowledge anything. Check `handle.pending_retries(32)?`
+  for due times and `handle.next_chat_budget_block()?` for a current limit.
+
 ## Page the bound Agent's Turn history
 
 Start the Linux owner with `--server-control --server-control-turn-history`. Check `client.supports_turn_timeline()` and call `client.jobs_list_turns(ListTurnsRequest::new(origin.clone(), 16))`. Save the returned `next_cursor` to continue through the same set of Turns after reconnecting. On the next request assign it to `request.cursor`. A fresh request includes later admissions. If the owner restarts, start a new listing.
@@ -3724,7 +3769,15 @@ For a read-only native preview, publish `stage.compactor(id, version, implementa
 
 CompactionPolicy (default Ask, Auto requires explicit paid authorization and a verified known destination window) produces a pure CompactionPlan whose complete public evidence is bounded and SHA256-bound to the current Session head, never provider-private thinking or a restored tool grant. Actual tool-free generation reuses the existing SummaryExecutor and a trusted SummaryJournal. SessionCursor optional backend-neutral compaction_journal/apply_compaction/compaction_ready returns fail-closed for unsupported backends. JSONL append-only begin/settlement/CAS preserves all raw TurnFinished data; successful existing summary can apply after restart without another provider call, unknown paid outcomes block inspection. Full SQLite retains existing ContextFlow. Both native full and JSONL-minimal CLI call the same aw::jsonl_compaction helper for JSONL mode.
 
-AgentOptions.retry uses the distinctly exported PreDispatchRetryPolicy (0..=2 extra attempts; default 0), separate from the full SQLite store's own RetryPolicy. Every provider attempt has its own durable InvocationStarted/Finished ordinal. Error::BeforeDispatch from a TRUSTED Rust adapter positively attests no dispatch bytes, permitting an explicit bounded retry with exact same actor/model/account; generic Transport/Timeout/HTTP or streamed fragments NEVER satisfy that predicate. Current standard HTTP transports do not promise no-dispatch retries; the option is primarily for adapters with a real preflight guarantee. No auto-replay of tool effects or hidden model/account rerouting.
+AgentOptions.retry uses the distinctly exported PreDispatchRetryPolicy (0..=2 extra attempts; default 0), separate from the full SQLite store's own RetryPolicy. Every provider attempt has its own durable InvocationStarted/Finished ordinal. Error::BeforeDispatch from a TRUSTED Rust adapter positively attests no dispatch bytes, permitting an explicit bounded retry with exact same actor/model/account; generic Transport/Timeout/HTTP or streamed fragments NEVER satisfy that predicate. The standard adapter can attest a connection refusal outside an unconfirmed private round. No auto-replay of tool effects or hidden model/account rerouting.
+
+`Agent::set_pre_dispatch_policy` accepts a count and first delay
+(`initial_delay_ms`). The second delay doubles up to 60 seconds. The SDK
+constructor keeps immediate retries; the [CLI policy](../../crates/aw-providers/README.md#retry-before-dispatch)
+defaults to a two-second delay if retries are enabled. Cancellation and the
+original deadline cover these waits. An adapter can classify a service 429
+with `Error::provider_limit` without including provider error text. This
+never authorizes a pre-dispatch retry.
 
 For SQLite recovery, `SessionStore::interactive_retry_for_turn` checks
 an exact Session and Turn ID, not the prompt text or a page of open
@@ -3735,8 +3788,18 @@ retry or call `authorize_retry`. Session append permission is not enough.
 Trusted hosts must recheck live effects and grants, obtain explicit
 confirmation, call `authorize_retry`, then hold the scoped journal
 binding through admission. Recovery can create `waiting_user` before
-confirmation. Admission checks that schedule, not a separate approval
-event. See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
+confirmation. Admission requires both the schedule and the original actor's
+`llm.retry_authorized` event for this next attempt. For autonomous work,
+`claim_due_autonomous_retry(&actor, client, at_micros)` returns a Store-bound
+`RetryClaim`. To target one wait on the current Agent instead, use
+`handle.claim_pending_retry(turn, client, at_micros)`. Inspect
+`claim.operation()`, revalidate context and live grants, then hold
+`handle.bind_claimed_retry(&claim)?` through admission. Use
+`abandon_retry_claim(&actor, &claim)` on a proven pre-admission refusal.
+An operation ID or matching client name alone cannot authorize admission.
+The [Agent terminal](CLI.md#inspect-and-queue-work-on-the-current-agent)
+uses this exact claim for `/pending retry TURN`, not `authorize_retry`.
+See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
 
 
 ---

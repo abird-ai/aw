@@ -6,7 +6,9 @@ use aw_agent_core::provider::{InvocationContext, ModelFuture, TurnOptions};
 use aw_agent_core::Message;
 #[cfg(feature = "durable")]
 use aw_agent_core::ToolSpec;
-pub use aw_agent_core::{agent, completion, conversation, error, extension, limits};
+pub use aw_agent_core::{
+    agent, budget, completion, conversation, error, extension, input_history, limits, retry,
+};
 pub use aw_agent_core::{
     AccountDescriptor, AccountOwner, BillingOwner, CredentialCustody, PrincipalId,
     ProviderAccounts, ProviderSelection, SourceKind, Tool, ToolPolicy, ToolSource,

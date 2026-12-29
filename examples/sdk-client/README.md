@@ -17,6 +17,22 @@ target_dir=$(cargo metadata --locked --no-deps --format-version 1 |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 ```
 
+## Check foreground delivery after disconnect
+
+From the workspace root, use a Full build and the loopback fixtures:
+
+```sh
+python3 examples/sdk-client/test_web_followup.py --aw "$target_dir/debug/aw"
+python3 examples/sdk-client/test_web_followup.py --aw "$target_dir/debug/aw" --native --restart
+python3 examples/sdk-client/test_web_steer.py --aw "$target_dir/debug/aw"
+```
+
+Two keyed follow-ups keep their order. Reopening doesn't dispatch either:
+resume the original head explicitly, recover a lost reply, then resume the
+second. The steer fixture checks a same-Turn update instead. Compare
+[terminal controls](../../.agents/docs/CLI.md#inspect-and-queue-work-on-the-current-agent).
+These tests use synthetic credentials and a local model fixture.
+
 ## Create and recover a private child
 
 Start a persistent Linux owner with its usual Session and provider configuration and `--server-control --server-control-writes agents.create`. Save the parent's canonical origin and the creation key before sending. The Rust commands below print the durable creation receipt.

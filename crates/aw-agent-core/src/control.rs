@@ -65,6 +65,16 @@ pub trait AgentStepGate: Send + Sync {
         Ok(None)
     }
 
+    /// Private attribution for the exact admitted boundary. Not a grant or
+    /// evidence of consent. Unattributed boundaries stay unknown.
+    fn input_source(
+        &self,
+        _turn: u64,
+        _segment: &crate::AuthoritySegment,
+    ) -> crate::input_history::Source {
+        crate::input_history::Source::default()
+    }
+
     /// Consume at most one already-authenticated, host-custodied same-Turn
     /// steering boundary at a safe Agent Step boundary.
     fn take_authority_update(
@@ -290,6 +300,9 @@ impl PeerToolObservation {
     }
 }
 
+type InputSources =
+    dyn Fn(u64, &crate::AuthoritySegment) -> crate::input_history::Source + Send + Sync;
+
 /// Explicitly authenticated local owner binding; caller must still own the
 /// existing Agent and a current Session writer lease. Other hosts/clients
 /// cannot deserialize or invent this controller from a display label.
@@ -300,6 +313,7 @@ pub struct AgentSessionController {
     actor: ActorKey,
     writer_epoch: Option<NonZeroU64>,
     writer_fence: Option<Arc<dyn WriterEpochFence>>,
+    input_sources: Option<Arc<InputSources>>,
     wake: watch::Sender<u64>,
     runtime_incarnation: u64,
 }
@@ -323,10 +337,24 @@ impl AgentSessionController {
             actor,
             writer_epoch,
             writer_fence: None,
+            input_sources: None,
             wake,
             runtime_incarnation,
         })
     }
+    /// Resolve private attribution from this host's already verified submissions.
+    /// Unknown or missing evidence must return the default source.
+    pub fn with_input_sources(
+        mut self,
+        resolve: impl Fn(u64, &crate::AuthoritySegment) -> crate::input_history::Source
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.input_sources = Some(Arc::new(resolve));
+        self
+    }
+
     /// Attach an authenticated durable writer epoch fence to an otherwise
     /// Session-bound Actor. Never derived from the tool/model/client request.
     pub fn with_writer_fence(mut self, fence: Arc<dyn WriterEpochFence>) -> Result<Self> {
@@ -937,6 +965,9 @@ impl AgentSessionController {
             (None, None) => {}
         }
         self.verify_writer_fence()?;
+        // The first checkpoint can already consume a steer. Bind the original
+        // Input to the claim, never to whichever segment is current later.
+        let source = self.input_source(turn_id, &claimed.authority_segment);
         // No Runtime mutex is held during provider, tools, hooks or journal
         // awaits. Concurrent authenticated send/cancel/freeze/resume can run.
         let combined_cancel = async {
@@ -966,6 +997,7 @@ impl AgentSessionController {
         };
         match result {
             Ok(turn) if turn.id == turn_id => {
+                agent.record_prompt_source(turn_id, source);
                 self.verify_writer_fence()?;
                 self.with_runtime(|r| {
                     r.finish_claim(
@@ -1049,6 +1081,16 @@ impl crate::hooks::HookContinuationPort for AgentSessionController {
     }
 }
 impl AgentStepGate for AgentSessionController {
+    fn input_source(
+        &self,
+        turn: u64,
+        segment: &crate::AuthoritySegment,
+    ) -> crate::input_history::Source {
+        self.input_sources
+            .as_ref()
+            .map_or_else(Default::default, |resolve| resolve(turn, segment))
+    }
+
     fn peer_tool_observation_source(&self) -> Result<PeerToolObservationSource<'_>> {
         Ok(PeerToolObservationSource(self))
     }
@@ -1779,7 +1821,17 @@ mod tests {
     }
     #[tokio::test]
     async fn same_turn_steer_advances_segment_and_denies_old_tool_proposal() {
+        use crate::input_history::{Origin, Source, View};
         let (ctrl, actor) = runtime_with_scope(false);
+        let ctrl = ctrl.with_input_sources(|_, segment| {
+            Source::new(match segment.boundary {
+                crate::AuthorityBoundaryKind::Input => Origin::Automation,
+                crate::AuthorityBoundaryKind::Steer if segment.boundary_id == "steer:test:2" => {
+                    Origin::Human
+                }
+                _ => Origin::Unknown,
+            })
+        });
         let tool_calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(CallProvider {
             ctrl: ctrl.clone(),
@@ -1818,6 +1870,19 @@ mod tests {
             .context_messages
             .iter()
             .any(|message| { message.role == Role::User && message.content == "replace" }));
+        let history = agent.input_history();
+        assert_eq!(
+            history.recall(agent.turns(), View::UserMessages, 8),
+            ["replace"]
+        );
+        assert_eq!(
+            history.recall(agent.turns(), View::Origin(Origin::Automation), 8),
+            ["first"]
+        );
+        assert!(history
+            .select(agent.turns(), View::UserTurns)
+            .next()
+            .is_none());
     }
 
     #[tokio::test]

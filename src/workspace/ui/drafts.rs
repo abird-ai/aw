@@ -20,7 +20,9 @@ impl Ui {
     }
 
     pub(super) fn can_leave_workspace(&mut self) -> bool {
-        if self.switching {
+        if self.input_pending {
+            self.notice = "Wait for the Input receipt".into();
+        } else if self.switching {
             self.notice = "Wait for the current Agent selection".into();
         } else if !self.parked.is_empty() {
             self.notice = "Other drafts in Command Center · resume and send or clear each before leaving Workspace".into();
@@ -31,7 +33,7 @@ impl Ui {
     }
 
     pub(super) fn can_change_branch(&mut self, command: &Command) -> bool {
-        if self.snapshot.busy || self.snapshot.state_pending {
+        if self.input_pending || self.snapshot.busy || self.snapshot.state_pending {
             self.notice = "Wait for the current Agent · draft preserved".into();
         } else if !self.recovery.is_empty() || self.recovery_seen != self.snapshot.rejected_revision
         {

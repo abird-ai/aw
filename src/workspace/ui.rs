@@ -280,6 +280,7 @@ struct HitRegion {
 #[derive(Clone, Debug)]
 enum PaletteTarget {
     Control(Control),
+    Prompts(activity::Prompts),
     Command(String),
     Slash(String),
     File(FileKey),
@@ -730,6 +731,7 @@ struct ConversationPending {
 }
 
 enum UiBackgroundResult {
+    InputReceipt(std::result::Result<(String, String), String>),
     #[cfg(target_os = "linux")]
     CheckedEdits(touched::Reply),
     StartHere {
@@ -899,6 +901,7 @@ pub struct Ui {
     recovery: String,
     can_submit: bool,
     pub(crate) ui_config: aw::config::UiConfig,
+    input_pending: bool,
     background: BackgroundExecutor,
     background_tx: tokio::sync::mpsc::Sender<UiBackgroundResult>,
     background_rx: tokio::sync::mpsc::Receiver<UiBackgroundResult>,
@@ -1056,6 +1059,7 @@ impl Ui {
             recovery: String::new(),
             can_submit: false,
             ui_config,
+            input_pending: false,
             background,
             background_tx,
             background_rx,
@@ -1482,6 +1486,9 @@ impl Ui {
         }
 
         let mut items = self.chrome_choices(parsed.category, query);
+        if include(PaletteCategory::Actions) {
+            activity::Prompts::offer(query, &mut items);
+        }
         #[cfg(all(feature = "net", feature = "surfaces"))]
         if include(PaletteCategory::Actions) && !query.is_empty() {
             for (host, name, command) in self.remote_surfaces() {
@@ -2623,7 +2630,7 @@ pub async fn event_loop(
     terminal.draw(|f| ui.draw(f))?;
     ui.schedule_visible_background_work();
     if send_initial {
-        ui.send_draft(worker, browser);
+        ui.send_draft(worker, browser, aw::input_history::Origin::Unknown);
     }
     loop {
         if ui.snapshot.fatal {
@@ -2638,6 +2645,7 @@ pub async fn event_loop(
             if !ui.snapshot.busy
                 && !ui.snapshot.state_pending
                 && !ui.layout_pending
+                && !ui.input_pending
                 && !ui.terminal_pending
             {
                 return Ok((ui, exit));
@@ -2922,9 +2930,11 @@ mod tests {
                 tools: "off".into(),
                 needs_inspection: false,
                 turns: Arc::new(vec![]),
+                inputs: Default::default(),
                 pending_prompt: String::new(),
                 live: String::new(),
                 thinking: false,
+                live_input: None,
                 turn_started: None,
                 live_tools: Arc::default(),
                 live_tools_limited: false,
@@ -3082,9 +3092,11 @@ mod render_tests {
             tools: "off".into(),
             needs_inspection: false,
             turns: Arc::new(vec![]),
+            inputs: Default::default(),
             pending_prompt: String::new(),
             live: String::new(),
             thinking: false,
+            live_input: None,
             turn_started: None,
             live_tools: Arc::default(),
             live_tools_limited: false,
@@ -3237,6 +3249,37 @@ mod render_tests {
         ui.composer
             .handle(&[], &mut ui.draft, next, &history)
             .unwrap();
+        assert_eq!(ui.draft.text(), "scratch");
+
+        // The fixture represents a load without private provenance.
+        let filter = |ui: &Ui, query: &str| {
+            ui.palette_items(query)
+                .into_iter()
+                .find_map(|item| match item.target {
+                    PaletteTarget::Prompts(filter) => Some(filter),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        ui.composer
+            .handle(&[], &mut ui.draft, previous, &history)
+            .unwrap();
+        assert_eq!(ui.draft.text(), "second prompt");
+        ui.show_prompts(filter(&ui, ">Prompts user messages"));
+        assert_eq!(ui.draft.text(), "scratch");
+        assert!(ui.prompt_history().is_empty());
+        assert!(ui.activity_rows(80).links.is_empty());
+        ui.show_prompts(filter(&ui, ">Prompts plugin:ralph"));
+        assert!(ui.prompt_history().is_empty());
+        ui.show_prompts(filter(&ui, ">Prompts unknown"));
+        assert_eq!(ui.prompt_history(), history);
+        assert_eq!(ui.activity_rows(80).links.len(), 2);
+        let (filter, search) = activity::Prompts::query("unknown second").unwrap();
+        ui.search_prompts(filter, search);
+        let found = ui.activity_rows(80);
+        assert_eq!(found.links.len(), 1);
+        assert_eq!(found.links[0].1.turn, 1);
+        assert_eq!(ui.prompt_history(), history, "search only narrows previews");
         assert_eq!(ui.draft.text(), "scratch");
     }
 

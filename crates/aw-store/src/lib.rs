@@ -24,6 +24,8 @@ mod auth_session;
 mod authority;
 mod authority_replica;
 mod auxiliary;
+mod chat_budget;
+pub use chat_budget::ChatBudgetBlock;
 mod checkpoint_owner;
 #[cfg(target_os = "linux")]
 mod cold_activation_consent;
@@ -114,7 +116,8 @@ pub use actor_peer::{ActorPeerGrant, ActorPeerGrantState, ActorPeerPermission};
 pub use actor_queue::{
     job_event_queue_id, model_queue_disposition_id, model_queue_request_id,
     queued_input_request_id, ActorQueueFact, ActorQueueRequest, ActorQueueView, AgentSendAdmission,
-    ClaimedQueueInput, QueueAdmission, QueueClaim, QueueDriverInput, QueueState, QueueTarget,
+    ClaimedQueueInput, InputActivity, InputDelivery, InputExecution, QueueAdmission, QueueClaim,
+    QueueDriverInput, QueueState, QueueTarget,
 };
 pub use agent_extension_state::{AgentExtensionState, StateSnapshot};
 pub use agent_host::{
@@ -173,9 +176,9 @@ pub use coordination::{
     LocalCoordinationLease, LocalLeaseKind, LocalMaintenanceLease, LocalProcessInfo,
 };
 pub use durability::{
-    CommitEvent, CommitEventPage, DurableOperation, RecoveryHint, RetryMode, RetryPolicy,
-    SemanticMaterializationPolicy, SemanticMaterializationPolicyResult, SemanticMaterializeResult,
-    SemanticMaterializedFact, SemanticSyncApply, SemanticSyncBatch,
+    CommitEvent, CommitEventPage, DurableOperation, PendingRetry, RecoveryHint, RetryClaim,
+    RetryMode, RetryPolicy, SemanticMaterializationPolicy, SemanticMaterializationPolicyResult,
+    SemanticMaterializeResult, SemanticMaterializedFact, SemanticSyncApply, SemanticSyncBatch,
 };
 pub use event_handler::{
     EventHandlerAck, EventHandlerActivation, EventHandlerAuthority, EventHandlerDelivery,
@@ -444,6 +447,9 @@ pub(crate) struct Inner {
     #[cfg(target_os = "linux")]
     state_directory_handle: Option<File>,
     process: Mutex<Option<coordination::ProcessIdentity>>,
+    chat_budgets: std::sync::OnceLock<Box<[aw_agent_core::budget::ChatBudget]>>,
+    /// Commit boundary under exclusive ownership. Never a grant to execute.
+    previous_owner_tail: store_scope::StorePos,
     harness_inputs: Mutex<harness_binding::LiveInputs>,
     /// AW-P6-10N: retain the original owner-private OS vault barrier for the
     /// FULL original maintenance lease lifetime (not merely SQL admission).
@@ -1404,6 +1410,7 @@ impl SessionStore {
         initialize(&mut conn)?;
         event_cutover::validate_audiences(&conn)?;
         source_compatibility::revalidate(&mut conn, &source_drivers, true)?;
+        let previous_owner_tail = store_scope::StorePos::tail(&conn)?;
         let process = coordination::register_owner_process(&mut conn)?;
         let out = Self {
             inner: Arc::new(Inner {
@@ -1413,6 +1420,8 @@ impl SessionStore {
                 #[cfg(target_os = "linux")]
                 state_directory_handle,
                 process: Mutex::new(Some(process)),
+                chat_budgets: Default::default(),
+                previous_owner_tail,
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::OwnerLock,
@@ -1489,6 +1498,8 @@ impl SessionStore {
                 #[cfg(target_os = "linux")]
                 state_directory_handle,
                 process: Mutex::new(Some(process)),
+                chat_budgets: Default::default(),
+                previous_owner_tail: Default::default(),
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::TrustedLocalDirect,
@@ -1528,6 +1539,8 @@ impl SessionStore {
                 #[cfg(target_os = "linux")]
                 state_directory_handle: None,
                 process: Mutex::new(None),
+                chat_budgets: Default::default(),
+                previous_owner_tail: Default::default(),
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::InMemory,
@@ -1557,6 +1570,8 @@ impl SessionStore {
                 #[cfg(target_os = "linux")]
                 state_directory_handle: Some(aw_platform::pin_private_directory(directory)?),
                 process: Mutex::new(Some(process)),
+                chat_budgets: Default::default(),
+                previous_owner_tail: Default::default(),
                 harness_inputs: Mutex::default(),
                 vault_maintenance: Mutex::new(None),
                 mode: StoreMode::TrustedLocalDirect,

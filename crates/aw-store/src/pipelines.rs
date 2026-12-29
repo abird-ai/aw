@@ -1060,6 +1060,31 @@ impl SessionStore {
         authorize_run(&c, actor, run_id).map(|(_, run)| run)
     }
 
+    fn check_agent_budget(
+        &self,
+        c: &Connection,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+        run: &str,
+        attempt: &str,
+    ) -> Result<()> {
+        if self.inner.chat_budgets.get().is_none() {
+            return Ok(());
+        }
+        let step = crate::chat_budget::ChatStep {
+            session,
+            branch,
+            turn: session_in(c, session)?.next_turn,
+            actor,
+            retry: None,
+        };
+        match self.chat_budget_block_for(c, step, now(), Some((run, attempt)))? {
+            Some(block) => Err(block.reason),
+            None => Ok(()),
+        }
+    }
+
     pub fn pipeline_next(&self, actor: &PrincipalId, run_id: &str) -> Result<PipelineDirective> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -1186,6 +1211,21 @@ impl SessionStore {
                 }
                 PipelineStep::Agent { id: step_id, role } => {
                     let attempt_id = id("pstep")?;
+                    // Park a known target before writing external intent. On
+                    // renewal the same occurrence can try this step again.
+                    if self.inner.chat_budgets.get().is_some() {
+                        if let Some(target) = harness_target_in(&tx, run_id)? {
+                            authorize(&tx, &target.session, actor, false)?;
+                            self.check_agent_budget(
+                                &tx,
+                                actor,
+                                &target.session,
+                                &target.branch,
+                                run_id,
+                                &attempt_id,
+                            )?;
+                        }
+                    }
                     let at = now();
                     db(tx.execute("INSERT INTO pipeline_step_attempts(id,run_id,step_index,step_id,kind,state,input_sha256,started_at) VALUES(?1,?2,?3,?4,'agent','started',?5,?6)",params![attempt_id,run_id,run.next_step_index,step_id,input_digest,at]))?;
                     db(tx.execute("UPDATE pipeline_runs SET state='running_external',run_revision=run_revision+1,updated_at=?1 WHERE id=?2",params![at,run_id]))?;
@@ -1251,6 +1291,7 @@ impl SessionStore {
             capture_harness_target_in(&tx, actor, run_id, session_id, branch_id)?;
         }
         constraint_for_target_in(&tx, actor, &run, session_id, branch_id)?;
+        self.check_agent_budget(&tx, actor, session_id, branch_id, run_id, attempt_id)?;
         let changed = db(tx.execute(
             "UPDATE pipeline_step_attempts
              SET receipt_json=?1,agent_session_id=?3,agent_branch_id=?4,agent_prompt_sha256=?5

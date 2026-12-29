@@ -1043,6 +1043,20 @@ impl SessionStore {
                 "reserved queue Input ID requires its exact current claim",
             ));
         }
+        // A known-empty allowance must not strand a direct Input in the
+        // mailbox. Queue claims already checked before irreversible custody.
+        if !from_queue {
+            let step = crate::chat_budget::ChatStep {
+                session: &admission.session_id,
+                branch: &admission.branch_id,
+                turn: admission.turn_id,
+                actor: admission.participant.as_ref().map_or(actor, |p| &p.actor),
+                retry: None,
+            };
+            if let Some(block) = self.chat_budget_block(&tx, step, crate::now())? {
+                return Err(block.reason);
+            }
+        }
         if reused_sequence {
             return Err(Error::Denied(
                 "Actor Input sender sequence was already reserved by the queue",
@@ -1210,6 +1224,23 @@ impl SessionStore {
         source: Option<&crate::SandboxExecution>,
         funding: Option<&crate::sponsored_fork::SourceProposal<'_>>,
     ) -> Result<ActorInputFact> {
+        self.transition_with_receipt(actor, admission, (expect, next), source, funding, |_, _| {
+            Ok(())
+        })
+        .map(|(fact, ())| fact)
+    }
+
+    /// The native Queue can commit its receipt with the original Input fact.
+    /// No external callbacks or private I/O inside this transaction.
+    pub(super) fn transition_with_receipt<T>(
+        &self,
+        actor: &PrincipalId,
+        admission: &ActorInputAdmission,
+        (expect, next): (InputAdmissionState, InputAdmissionState),
+        source: Option<&crate::SandboxExecution>,
+        funding: Option<&crate::sponsored_fork::SourceProposal<'_>>,
+        receipt: impl FnOnce(&rusqlite::Connection, &ActorInputFact) -> Result<T>,
+    ) -> Result<(ActorInputFact, T)> {
         admission.validate()?;
         let legal = matches!(
             (expect, next),
@@ -1329,19 +1360,24 @@ impl SessionStore {
                 ))?;
             }
         }
+        let result = receipt(&tx, &fact)?;
         if next == InputAdmissionState::Accepted {
-            // Prepared is only private proposal custody. Accepted is the first
-            // committed inbox admission owned by this exact Agent; later queue/
-            // dispatch bookkeeping and Turn settlement have their own owners.
+            // Prepared is only proposal custody. Accepted is the first
+            // committed inbox admission owned by this exact Agent.
             agent_owner::changed(
                 &tx,
                 agent_owner::AgentKey::new(&admission.session_id, &admission.branch_id),
             )?;
+        }
+        if matches!(
+            next,
+            InputAdmissionState::Accepted | InputAdmissionState::Settled
+        ) {
             self.commit_and_wake(tx)?;
         } else {
             db(tx.commit())?;
         }
-        Ok(fact)
+        Ok((fact, result))
     }
     /// Read-only inspection: an unfinished admission is NOT a replay token.
     pub fn actor_input_fact(

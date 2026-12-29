@@ -226,16 +226,55 @@ fn one_shot_input(
 
 enum PromptSource {
     Input,
+    Interactive,
     Rendered,
+    Repeat(aw::input_history::Source),
     #[cfg(feature = "durable")]
-    DurableRetry(String),
+    DurableRetry(String, aw::input_history::Source),
+    #[cfg(feature = "durable")]
+    Queued(Box<aw_store::PublishedFollowup>),
+    #[cfg(feature = "durable")]
+    DueRetry(Box<queued_prompt::DueRetry>),
+    #[cfg(feature = "pipelines")]
+    Automation,
+}
+
+impl PromptSource {
+    fn attribution(&self) -> aw::input_history::Source {
+        match self {
+            Self::Interactive => aw::input_history::Source::new(aw::input_history::Origin::Human),
+            Self::Repeat(source) => source.clone(),
+            #[cfg(feature = "durable")]
+            Self::DurableRetry(_, source) => source.clone(),
+            #[cfg(feature = "durable")]
+            Self::DueRetry(due) => due.source.clone(),
+            #[cfg(feature = "pipelines")]
+            Self::Automation => {
+                aw::input_history::Source::new(aw::input_history::Origin::Automation)
+            }
+            _ => Default::default(),
+        }
+    }
 }
 
 impl Host {
+    fn last_prompt_source(&self) -> aw::input_history::Source {
+        self.agent
+            .as_ref()
+            .and_then(|agent| {
+                let turn = agent.turns().last()?;
+                let mut opening = agent
+                    .input_history()
+                    .select(std::slice::from_ref(turn), aw::input_history::View::All);
+                opening.next().map(|item| item.source.clone())
+            })
+            .unwrap_or_default()
+    }
+
     fn prepare_prompt_text(&self, text: String, source: &PromptSource) -> aw::Result<String> {
         self.verify_project()?;
         // Stored Turns and named resources already contain the whole user message.
-        if matches!(source, PromptSource::Input) {
+        if matches!(source, PromptSource::Input | PromptSource::Interactive) {
             self.resources.render_prompt(self.project.as_ref(), text)
         } else {
             Ok(text)

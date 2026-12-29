@@ -12,6 +12,7 @@ pub struct PublishedFollowup {
     operation: HostOperation,
     original: ActorQueueFact,
     queue: ActorQueueView,
+    execution: Option<(crate::TurnStatus, crate::TurnAttachment)>,
     after: Option<u64>,
     generation: u64,
     access: [u8; 32],
@@ -26,6 +27,12 @@ impl PublishedFollowup {
     /// The Turn is present only when this exact Queue Input acquired its native Run.
     pub fn queue(&self) -> &ActorQueueView {
         &self.queue
+    }
+
+    /// Independent of custody. A settled delivery may have failed or been
+    /// cancelled; a retained answer may still conflict with the active branch.
+    pub fn execution(&self) -> Option<(crate::TurnStatus, crate::TurnAttachment)> {
+        self.execution
     }
 
     pub fn after(&self) -> Option<u64> {
@@ -121,24 +128,21 @@ impl SessionStore {
             ));
         }
         let mut queue = ActorQueueView::from(&latest);
-        let claimed_turn = queue.turn_id.take();
-        if let Some(turn) = claimed_turn {
-            if matches!(latest.state, QueueState::Accepted | QueueState::Settled)
-                && original.request == latest.request
-                && original.payload_ref == latest.payload_ref
-                && original.payload_sha256 == latest.payload_sha256
-                && crate::queue_execution::run_matches_input_in(
-                    &tx,
-                    &locator.target_session,
-                    &locator.target_branch,
-                    turn,
-                    &queue_id,
-                )? == Some(true)
-            {
+        let mut execution = None;
+        queue.turn_id = None;
+        if matches!(latest.state, QueueState::Accepted | QueueState::Settled)
+            && original.request == latest.request
+            && original.payload_ref == latest.payload_ref
+            && original.payload_sha256 == latest.payload_sha256
+        {
+            if let Some(turn) = latest.witnessed_turn_in(&tx)? {
                 let authority =
                     crate::turn_observation::authorize_read_in(&tx, caller, origin, &agent_ref)?;
-                if crate::turn_observation::metadata_in(&tx, caller, &authority, turn)?.is_some() {
+                if let Some(run) =
+                    crate::turn_observation::metadata_in(&tx, caller, &authority, turn)?
+                {
                     queue.turn_id = Some(turn);
+                    execution = Some((run.status, run.attachment));
                 }
             }
         }
@@ -160,6 +164,7 @@ impl SessionStore {
             operation,
             original,
             queue,
+            execution,
             after,
             access,
             generation,
