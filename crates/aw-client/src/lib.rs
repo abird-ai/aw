@@ -523,6 +523,7 @@ impl Client {
             return Err(Error::Protocol("local owner does not offer Control v2"));
         }
         let capability = match &command {
+            Command::PromptHistory(_) => Some(protocol::PROMPT_HISTORY),
             Command::Steer(_) => Some(protocol::PROMPT_STEER),
             Command::Followup(_) => Some(protocol::PROMPT_FOLLOWUP),
             Command::Question(_) => Some(protocol::PROMPT_QUESTION),

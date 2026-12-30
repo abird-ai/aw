@@ -8986,6 +8986,22 @@ mod tests {
                 serde_json::to_value(turns).unwrap(),
                 serde_json::to_value(&view.history.turns).unwrap()
             );
+
+            // A fresh native Agent searches the incorporated update, not the
+            // automated opening. Search narrows the preview, not recall.
+            let cold = setup_bound(None, store, view.session, view.branch, 9);
+            let agent = &cold.agent;
+            let (filter, search) = Prompts::query("human replace").unwrap();
+            let (preview, _) = filter.recent(
+                agent.input_history(),
+                agent.turns(),
+                agent.actor().as_str(),
+                search,
+            );
+            assert_eq!(preview.len(), 1);
+            assert_eq!((preview[0].turn.id, preview[0].text), (MIXED, "replace"));
+            assert_eq!(filter.recall(Some(agent)), ["continue", "replace"]);
+            assert_eq!(cold.calls.load(Ordering::SeqCst), 0);
         }
         Ok(())
     }

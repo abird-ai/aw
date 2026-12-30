@@ -2377,6 +2377,116 @@ impl Ui {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn human_preview_and_recall_reach_past_a_long_automation_loop() -> Result<()> {
+        use aw::input_history::{Origin, Source, View};
+        use aw_agent_core::{
+            Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message, Provider,
+        };
+        use ratatui::backend::TestBackend;
+
+        struct Reply;
+        impl Provider for Reply {
+            fn stream<'a>(
+                &'a self,
+                _: &'a [Message],
+                _: &'a str,
+                sink: &'a mut DeltaSink<'_>,
+            ) -> CompletionFuture<'a> {
+                Box::pin(async move {
+                    sink("done")?;
+                    Ok(CompletionMeta {
+                        finish_reason: "stop".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let build = || Agent::builder(Arc::new(Reply), AgentOptions::new("fixture", "m")).build();
+        let mut agent = build()?;
+        let saved = aw::sessions::PersistentSession::create(
+            aw_store::SessionStore::in_memory()?,
+            agent.actor().clone(),
+            aw_store::SessionBinding {
+                working_directory: std::env::temp_dir(),
+                tool_root: std::env::temp_dir(),
+                system_prompt: String::new(),
+                profile_hint: "fixture".into(),
+                model_hint: "m".into(),
+                destination_fingerprint: "0".repeat(64),
+            },
+            "prompt recall",
+        )?;
+        saved.apply(&mut agent)?;
+        let selected = agent.default_selection()?;
+        // Same text from two sources, then enough distinct prompts to fill both pages.
+        let inputs = [
+            (Origin::Human, "first".into()),
+            (Origin::Automation, "first".into()),
+        ]
+        .into_iter()
+        .chain((0..129).map(|i| (Origin::Automation, format!("loop {i}"))))
+        .chain([(Origin::Human, "last".into())]);
+        for (origin, text) in inputs {
+            agent
+                .prompt_from(
+                    &selected,
+                    text,
+                    Source::new(origin),
+                    &Default::default(),
+                    std::future::pending(),
+                    |_| Ok(()),
+                )
+                .await?;
+        }
+
+        drop((selected, agent));
+        let mut resumed = build()?;
+        saved.apply(&mut resumed)?;
+        assert_eq!(
+            resumed
+                .input_history()
+                .select(resumed.turns(), View::Origin(Origin::Automation))
+                .count(),
+            130
+        );
+        let mut ui = super::super::render_tests::model();
+        ui.snapshot.actor = resumed.actor().as_str().into();
+        ui.snapshot.turns = Arc::new(resumed.turns().to_vec());
+        ui.snapshot.inputs = resumed.input_history().clone();
+        let draft = "unsent\ndraft";
+        ui.draft.set(draft).unwrap();
+        ui.show_prompts(activity::Prompts::UserMessages);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let tab = ui.layout.active(ui.layout.focused).unwrap().id;
+        let preview = &ui.rendered[&tab];
+        assert_eq!(preview.activity_links.len(), 2);
+        assert!(preview.lines.join("\n").contains("Human · first"));
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            assert!(ui.activity_key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        assert_eq!(ui.activity_return(), Some((tab, 1)));
+        let chat = ui.layout.active(ui.layout.focused).unwrap().id;
+        assert!(ui.selectable_views[&chat]
+            .lines
+            .join("\n")
+            .contains("first"));
+
+        let history = ui.prompt_history();
+        for (key, expected) in [('p', "last"), ('p', "first"), ('n', "last"), ('n', draft)] {
+            let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert!(matches!(
+                ui.composer.handle(&[], &mut ui.draft, key, &history)?,
+                ComposerAction::Handled
+            ));
+            assert_eq!(ui.draft.text(), expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn committed_async_find_reports_only_its_validated_completion() {
         fn commit(ui: &mut Ui, tab: Id, query: &str) {

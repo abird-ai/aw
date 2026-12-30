@@ -2,17 +2,7 @@
 //! positions into that projection, not prompt bodies, actor IDs or tag lists.
 use super::*;
 use crate::prompts::Prompts;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Query {
-    expected_instance: String,
-    expected_revision: u64,
-    session_id: String,
-    branch_id: String,
-    filter: String,
-    search: String,
-}
+use aw_client::protocol::PromptHistoryQuery as Query;
 
 #[derive(Serialize)]
 pub(super) struct Page {
@@ -39,11 +29,34 @@ pub(super) async fn read(
     }
     let Json(query) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid prompt search"))?;
+    Ok(Json(search(&app, query).await?))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn native_available(app: &AppState) -> bool {
+    matches!(app.1, Authority::Local(_))
+        && auth_alive(app)
+        && !app.0.owned_sessions_only
+        && app.0.session.store.is_some()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn native(app: &AppState, query: Query) -> ApiResult<Page> {
+    if !native_available(app) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "private local owner required",
+        ));
+    }
+    search(app, query).await
+}
+
+async fn search(app: &AppState, query: Query) -> ApiResult<Page> {
     let filter = Prompts::parse(&query.filter)
         .ok_or(ApiError(StatusCode::BAD_REQUEST, "invalid prompt filter"))?;
-    if query.search.chars().count() > 1024 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "prompt search too long"));
-    }
+    query
+        .validate_search()
+        .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
     let _admission = app
         .0
         .session
@@ -51,8 +64,8 @@ pub(super) async fn read(
         .try_lock()
         .map_err(|_| ApiError(StatusCode::CONFLICT, "session busy; refresh"))?;
     let revision = query.expected_revision;
-    idle_revision(&app, revision)?;
-    let p = current_persistence(&app)?;
+    idle_revision(app, revision)?;
+    let p = current_persistence(app)?;
     let saved = {
         let state = lock(&app.0.session.state);
         state
@@ -110,9 +123,9 @@ pub(super) async fn read(
         Ok(Page { matches, more })
     })
     .await?;
-    if !auth_alive(&app) {
+    if !auth_alive(app) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
     }
-    idle_revision(&app, revision)?;
-    Ok(Json(page))
+    idle_revision(app, revision)?;
+    Ok(page)
 }

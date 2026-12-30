@@ -98,6 +98,9 @@ fn hello(
     ];
     #[cfg(feature = "structured-output")]
     capabilities.push("prompt-output-schema".into());
+    if prompt_history::native_available(app) {
+        capabilities.push(protocol::PROMPT_HISTORY.into());
+    }
     if app.0.session.store.is_some() {
         capabilities.extend([
             protocol::PROMPT_STEER.into(),
@@ -554,6 +557,7 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
             resume_prompt(app, original, expected_revision).await
         }
         Command::PromptReceipt { request_id } => read_prompt_receipt(app, request_id).await,
+        Command::PromptHistory(query) => as_value(prompt_history::native(app, query).await?),
         Command::Steer(command) => as_value(composer_input::native_steer(app, command).await?),
         Command::Followup(command) => {
             as_value(composer_input::native_followup(app, command).await?)
@@ -1190,8 +1194,11 @@ mod tests {
     }
     #[test]
     fn browser_owner_has_no_implicit_native_authority() {
-        let (app, _) = setup(false, false);
+        let (app, _) = setup(true, false);
         assert!(!auth_alive(&app));
+        assert!(!prompt_history::native_available(&app));
+        let browser = AppState(app.0, Authority::LocalWeb);
+        assert!(!prompt_history::native_available(&browser));
     }
     #[test]
     fn local_authority_does_not_authenticate_browser() {
@@ -1203,8 +1210,12 @@ mod tests {
     #[test]
     fn handshake_contains_no_credentials_or_endpoints() {
         let (app, calls) = setup(false, true);
-        let value =
-            serde_json::to_value(hello(&app, None, LocalControlOptions::default())).unwrap();
+        let greeting = hello(&app, None, LocalControlOptions::default());
+        assert!(!greeting
+            .capabilities
+            .iter()
+            .any(|c| c == protocol::PROMPT_HISTORY));
+        let value = serde_json::to_value(greeting).unwrap();
         assert_eq!(
             value["principal"],
             format!("unix:{}", aw_client::local::effective_uid().unwrap())
@@ -1358,6 +1369,7 @@ mod tests {
         let server = tokio::spawn(serve(app.clone(), bound, LocalControlOptions::default()));
         let mut client = aw_client::Client::connect(&socket).await.unwrap();
         for capability in [
+            protocol::PROMPT_HISTORY,
             protocol::PROMPT_RESUME,
             protocol::SAVED_PROMPT_RESUME,
             protocol::SAVED_PROMPT_FOLLOW,

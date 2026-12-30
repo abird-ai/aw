@@ -246,11 +246,19 @@ def exercise(root, aw, provider, native=False):
                  "session_id": command["session_id"], "branch_id": command["branch_id"], "search": ""}
         mine = restored.api("prompts/history", {**query, "filter": "mine"})
         pure = restored.api("prompts/history", {**query, "filter": "turns"})
-        positions = [0] if native else [i for i, m in enumerate(turn["context_messages"]) if m["role"] == "user"]
-        assert len(positions) == (1 if native else 2)
+        opening, update = [i for i, m in enumerate(turn["context_messages"]) if m["role"] == "user"]
+        human = [opening] if native else [update, opening]
         assert mine == {"matches": [{"turn_index": 0, "message_index": i, "origin": "human"}
-                                    for i in reversed(positions)], "more": False}, mine
+                                    for i in human], "more": False}, mine
         assert pure == ({"matches": [], "more": False} if native else mine), pure
+        if native:
+            instance = selected["instance"]
+            history = {"op": "prompt_history", **query, "filter": "mine"}
+            assert native_command(root, aw, env, instance, history) == mine
+            assert native_command(root, aw, env, instance, {**history, "filter": "turns"}) == pure
+            assert native_command(root, aw, env, instance, {**history, "filter": "all", "search": STEER}) == {
+                "matches": [{"turn_index": 0, "message_index": update, "origin": "unknown"}], "more": False}
+            native_command(root, aw, env, instance, {**history, "expected_instance": snap["instance"]}, status=409)
         assert provider.calls == 2 and (root / "tool-started").read_text() == "run"
     print("PASS (" + ("native CLI" if native else "browser") + "): one original Input, one applied steer, one Turn, "
           "one real Process, two model requests; original send receipt recovery, exact replay, stale target rejection, "

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u16 = 1;
+/// Search private inputs in the exact displayed saved conversation.
+pub const PROMPT_HISTORY: &str = "prompt-history";
 /// The same original-Actor staged Input steering used by the web owner.
 pub const PROMPT_STEER: &str = "prompt-steer";
 /// Original queued Input admission, inspection and explicit resume.
@@ -185,6 +187,8 @@ pub enum Command {
     PromptReceipt {
         request_id: String,
     },
+    /// Return matching positions and origins, not another copy of the transcript.
+    PromptHistory(PromptHistoryQuery),
     /// Stage/send or inspect an exact same-Turn steer.
     Steer(ComposerCommand),
     /// Queue, inspect or explicitly resume the original follow-up Input.
@@ -226,6 +230,27 @@ pub enum Command {
     Follow {
         run_id: u64,
     },
+}
+
+/// The snapshot being searched, independently of the transport handshake.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptHistoryQuery {
+    pub expected_instance: String,
+    pub expected_revision: u64,
+    pub session_id: String,
+    pub branch_id: String,
+    pub filter: String,
+    pub search: String,
+}
+
+impl PromptHistoryQuery {
+    pub fn validate_search(&self) -> Result<(), &'static str> {
+        if self.search.chars().count() > 1024 {
+            return Err("prompt search too long");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -506,6 +531,15 @@ impl Command {
             }
             Self::ContextCancel { request_id } => label(request_id, 128),
             Self::PromptReceipt { request_id } => validate_prompt_id(request_id),
+            Self::PromptHistory(query) => {
+                label(&query.expected_instance, 64)?;
+                label(&query.session_id, 256)?;
+                label(&query.branch_id, 256)?;
+                if !query.filter.is_empty() {
+                    label(&query.filter, 96)?;
+                }
+                query.validate_search()
+            }
             Self::Steer(command) | Self::Followup(command) => command.validate(),
             Self::Question(command) => validate_prompt_id(command.ids().0),
             Self::Approval(command) => validate_prompt_id(&command.request_id),
