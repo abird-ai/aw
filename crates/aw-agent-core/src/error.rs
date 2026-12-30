@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum ProviderLimit {
     Rate,
     Quota,
+    Credit,
 }
 
 /// Errors intentionally exclude request bodies, bearer tokens and raw URLs.
@@ -25,7 +26,7 @@ pub enum Error {
         status: u16,
         hint: &'static str,
         limit: Option<ProviderLimit>,
-        /// Advisory timing only. Not evidence of safe replay or zero cost.
+        /// Latest validated absolute floor. Not proof of safe replay or zero cost.
         retry_after: Option<std::time::SystemTime>,
     },
     #[error("provider protocol: {0}")]
@@ -79,12 +80,27 @@ impl Error {
         limit: ProviderLimit,
         retry_after: Option<std::time::SystemTime>,
     ) -> Self {
+        Self::http_with_limit(429, limit, retry_after)
+    }
+
+    /// Keep the actual HTTP status. A billing code must not turn an access
+    /// failure or an uncertain server response into a limit rejection.
+    pub fn http_with_limit(
+        status: u16,
+        limit: ProviderLimit,
+        retry_after: Option<std::time::SystemTime>,
+    ) -> Self {
+        let hint = match (status, limit) {
+            (429, ProviderLimit::Rate) => "rate limit reached",
+            (400 | 402 | 429, ProviderLimit::Quota) => {
+                "quota exhausted; check provider credit or subscription"
+            }
+            (400 | 402 | 429, ProviderLimit::Credit) => "insufficient provider credit",
+            _ => return Self::http_with_retry_after(status, retry_after),
+        };
         Self::Http {
-            status: 429,
-            hint: match limit {
-                ProviderLimit::Rate => "rate limit reached",
-                ProviderLimit::Quota => "quota exhausted; check provider credit or subscription",
-            },
+            status,
+            hint,
             limit: Some(limit),
             retry_after,
         }

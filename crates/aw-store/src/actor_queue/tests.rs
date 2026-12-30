@@ -344,6 +344,7 @@ async fn publish_web(
     agent: &str,
     epoch: u64,
     identity: InvocationIdentity,
+    browser: bool,
 ) -> Result<()> {
     use actor_admission::InputAdmissionState::{Accepted, Dispatching, Prepared, Settled};
 
@@ -392,7 +393,7 @@ async fn publish_web(
         agent,
         epoch,
         &[("same", after), ("same", after), ("last", after)],
-        Some(receipt.run_id),
+        browser.then_some(receipt.run_id),
     )?;
     handle.finish(completed(&start)).await?;
     store.actor_input_transition(owner, &input, Dispatching, Settled)?;
@@ -422,6 +423,53 @@ fn claim_for_driver(
 }
 
 #[tokio::test]
+async fn lost_local_composer_reply_keeps_the_draft_and_requires_the_original_prompt() -> Result<()>
+{
+    let temp = PrivateTemp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let mut agent = crate::input_history::tests::new_agent()?;
+    let owner = agent.actor().clone();
+    let (session, branch, reference) = create(&store, &owner, &temp.0);
+    let epoch = store
+        .workspace_writer(&owner, None, &session.workspace_id)?
+        .writer_epoch;
+    let (_, handle) = store.activate(&owner, &session.id, &branch.id)?;
+    publish_web(&handle, &reference, epoch, agent.default_identity()?, false).await?;
+    agent.load_history(
+        handle.view()?.history,
+        Some(std::sync::Arc::new(handle.clone())),
+    )?;
+    let (claimed, permit) = claim_for_driver(&store, &agent, "receiver", epoch)?;
+    let queue = claimed.fact;
+    let id = &queue.request.request_id;
+    let rev = queue.revision;
+    let input = claimed_input(&queue, &handle.branch()?);
+    store.actor_input_prepare(&owner, input)?;
+    assert!(handle.copy_composer_delivery(id, rev, "opening").is_err());
+    drop(permit);
+    drop(agent);
+    drop(handle);
+    lose_owner(store);
+
+    let store = SessionStore::open(&temp.0)?;
+    let (_, handle) = store.activate(&owner, &session.id, &branch.id)?;
+    assert!(handle.recover_web_followup(id, rev).is_err());
+    assert!(handle.copy_composer_delivery(id, rev, "other").is_err());
+    assert!(handle
+        .reconcile_composer_delivery(id, rev, "opening")
+        .is_err());
+    drop(handle.copy_composer_delivery(id, rev, "opening")?);
+    assert_eq!(handle.copy_composer_delivery(id, rev, "opening")?, "same");
+    assert!(handle
+        .retire_composer_delivery(id, rev - 1, "opening")
+        .is_err());
+    assert_eq!(store.actor_queue_fact(&owner, &session.id, id)?, queue);
+    handle.retire_composer_delivery(id, rev, "opening")?;
+    assert!(handle.copy_composer_delivery(id, rev, "opening").is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn web_draft_copy_keeps_custody_until_explicit_retirement() -> Result<()> {
     use actor_admission::InputAdmissionState::{Accepted, Dispatching, Inspected, Prepared};
 
@@ -435,7 +483,7 @@ async fn web_draft_copy_keeps_custody_until_explicit_retirement() -> Result<()> 
             .workspace_writer(&owner, None, &session.workspace_id)?
             .writer_epoch;
         let (_, handle) = store.activate(&owner, &session.id, &branch.id)?;
-        publish_web(&handle, &reference, epoch, agent.default_identity()?).await?;
+        publish_web(&handle, &reference, epoch, agent.default_identity()?, true).await?;
         agent.load_history(
             handle.view()?.history,
             Some(std::sync::Arc::new(handle.clone())),
@@ -468,6 +516,7 @@ async fn web_draft_copy_keeps_custody_until_explicit_retirement() -> Result<()> 
         let (pending, _, version, delivery) = handle.web_followup_queue()?;
         let delivery = delivery.unwrap();
         assert_eq!(delivery.id, id);
+        assert!(handle.copy_composer_delivery(&id, rev, "opening").is_err());
         assert!(delivery.turn.is_none());
         assert_eq!(delivery.draft_available, state != Dispatching);
         assert!(handle.recover_unstarted_input(&id, rev, epoch).is_err());
@@ -591,7 +640,7 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
             .writer_epoch;
         let (mut view, handle) = store.activate(&owner, &session.id, &branch.id)?;
         if browser {
-            publish_web(&handle, &reference, epoch, agent.default_identity()?).await?;
+            publish_web(&handle, &reference, epoch, agent.default_identity()?, true).await?;
             view = handle.view()?;
         } else {
             publish(

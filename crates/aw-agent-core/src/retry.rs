@@ -2,8 +2,10 @@
 //! twice unless a TRUSTED provider adapter proves the first attempt never
 //! dispatched. Transport timeouts, HTTP errors, partial streams and tool
 //! effects do not meet that proof and are never automatically replayed.
-use crate::{Error, Result};
+use crate::{error::ProviderLimit, Error, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_PRE_DISPATCH_RETRIES: u8 = 2;
 pub const MAX_PROVIDER_ATTEMPTS_PER_TURN: u32 = 32;
@@ -22,7 +24,8 @@ pub enum Restart {
 
 /// Bounded failure evidence. No response body, provider URL or credential.
 /// This classifies the reason to wait; it never proves non-dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Failure {
     BeforeDispatch,
     Transport,
@@ -31,6 +34,7 @@ pub enum Failure {
     RateOrQuota,
     RateLimited,
     QuotaExhausted,
+    CreditExhausted,
     PaymentRequired,
     Credentials,
     Access,
@@ -46,17 +50,16 @@ impl Failure {
             Error::Transport(_) => Self::Transport,
             Error::Timeout => Self::Timeout,
             Error::Cancelled => Self::Cancelled,
-            Error::Http { status, limit, .. } => match status {
-                401 => Self::Credentials,
-                402 => Self::PaymentRequired,
-                403 => Self::Access,
-                408 | 504 => Self::Timeout,
-                429 => match limit {
-                    Some(crate::error::ProviderLimit::Rate) => Self::RateLimited,
-                    Some(crate::error::ProviderLimit::Quota) => Self::QuotaExhausted,
-                    None => Self::RateOrQuota,
-                },
-                500..=599 => Self::Server,
+            Error::Http { status, limit, .. } => match (*status, *limit) {
+                (429, Some(ProviderLimit::Rate)) => Self::RateLimited,
+                (400 | 402 | 429, Some(ProviderLimit::Quota)) => Self::QuotaExhausted,
+                (400 | 402 | 429, Some(ProviderLimit::Credit)) => Self::CreditExhausted,
+                (401, _) => Self::Credentials,
+                (402, _) => Self::PaymentRequired,
+                (403, _) => Self::Access,
+                (408 | 504, _) => Self::Timeout,
+                (429, _) => Self::RateOrQuota,
+                (500..=599, _) => Self::Server,
                 _ => Self::InvalidRequest,
             },
             _ => Self::Other,
@@ -69,7 +72,7 @@ impl Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FailureEvidence {
     pub cause: Failure,
-    pub not_before: Option<std::time::SystemTime>,
+    pub not_before: Option<SystemTime>,
 }
 
 impl FailureEvidence {
@@ -83,6 +86,12 @@ impl FailureEvidence {
         }
     }
 
+    /// Durable Unix microseconds. Never round a provider floor down.
+    pub fn not_before_micros(self) -> Option<i64> {
+        let elapsed = self.not_before?.duration_since(UNIX_EPOCH).ok()?;
+        Some(i64::try_from(elapsed.as_nanos().div_ceil(1000)).unwrap_or(i64::MAX))
+    }
+
     pub fn temporary(self) -> bool {
         match self.cause {
             Failure::BeforeDispatch | Failure::Transport | Failure::Timeout | Failure::Server => {
@@ -93,6 +102,61 @@ impl FailureEvidence {
             _ => false,
         }
     }
+}
+
+/// Bounded recovery guidance. Neither a deadline nor a failure class
+/// establishes the charge, grants a retry or promises a scheduled wake.
+impl std::fmt::Display for FailureEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.cause {
+            Failure::BeforeDispatch => "The last request was not dispatched.",
+            Failure::Transport => "Provider transport failed.",
+            Failure::Timeout => "The request timed out.",
+            Failure::Server => "Provider server error.",
+            Failure::RateOrQuota => {
+                "Provider limit unclear. Check rate limits and available quota."
+            }
+            Failure::RateLimited if self.not_before.is_none() => {
+                "Provider rate limit reached. No verified reset time."
+            }
+            Failure::RateLimited => "Provider rate limit reached.",
+            Failure::QuotaExhausted => "Provider quota exhausted. Wait for renewal or check quota.",
+            Failure::CreditExhausted => "Insufficient provider credit. Replenish before retrying.",
+            Failure::PaymentRequired => "Payment required. Check provider billing.",
+            Failure::Credentials => "Provider authentication failed. Check credentials.",
+            Failure::Access => "Provider access denied. Check permissions.",
+            Failure::InvalidRequest => "Provider rejected the request. Check request settings.",
+            Failure::Cancelled => "Stopped locally. The provider may still finish the request.",
+            Failure::Other => "Failure cause unclassified.",
+        })?;
+        if let Some(at) = self.not_before_micros() {
+            if let Some(utc) = DateTime::<Utc>::from_timestamp_micros(at) {
+                write!(f, " Do not retry before {utc}.")?;
+            } else {
+                f.write_str(" Provider wait exceeds the supported date range.")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An absolute provider reset with an explicit offset. Do not silently
+/// truncate sub-nanosecond precision or normalize a leap second.
+pub fn reset_at_rfc3339(raw: &str) -> Option<SystemTime> {
+    if raw.len() > 35
+        || raw
+            .split_once('.')
+            .is_some_and(|(_, tail)| tail.bytes().take_while(u8::is_ascii_digit).count() > 9)
+    {
+        return None;
+    }
+    let at = DateTime::parse_from_rfc3339(raw).ok()?;
+    let secs = u64::try_from(at.timestamp()).ok()?;
+    let nanos = at.timestamp_subsec_nanos();
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
 }
 
 /// One-based failed attempt. Also used by SQLite's existing retry policy.
@@ -156,10 +220,10 @@ impl Backoff {
     pub fn next(
         self,
         failed: u32,
-        now: std::time::SystemTime,
-        not_before: Option<std::time::SystemTime>,
+        now: SystemTime,
+        not_before: Option<SystemTime>,
         jitter: u64,
-    ) -> Result<Option<std::time::SystemTime>> {
+    ) -> Result<Option<SystemTime>> {
         self.validate()?;
         if failed == 0 {
             return Err(Error::Config("expected a failed attempt".into()));
@@ -168,7 +232,7 @@ impl Backoff {
             return Ok(None);
         };
         let due = now
-            .checked_add(std::time::Duration::from_millis(delay))
+            .checked_add(Duration::from_millis(delay))
             .ok_or(Error::Limit("retry deadline overflow"))?;
         Ok(Some(not_before.map_or(due, |at| at.max(due))))
     }

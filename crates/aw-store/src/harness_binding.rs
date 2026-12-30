@@ -950,11 +950,7 @@ pub(crate) fn retry_constraint_in(
     policy.require_retry_in(connection, operation, attempts, ceilings, at)?;
     if let Some(projection) = claim.and_then(|f| f.startup) {
         crate::durability::require_startup_in(
-            connection,
-            operation,
-            &policy,
-            ceilings,
-            &projection,
+            connection, operation, &policy, ceilings, projection,
         )?;
     }
     let authorized: bool = match (&policy.mode, claim) {
@@ -971,7 +967,9 @@ pub(crate) fn retry_constraint_in(
             |row| row.get(0),
         ))?,
         (crate::RetryMode::Autonomous, Some(fence))
-            if fence.next == attempts + 1 && policy.permits_claim_in(connection, operation)? =>
+            if fence.next == attempts + 1
+                && (fence.startup.and_then(|proof| proof.tool_turn()).is_some()
+                    || policy.permits_claim_in(connection, operation)?) =>
         {
             db(connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1

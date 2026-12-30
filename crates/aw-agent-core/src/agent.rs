@@ -12,6 +12,7 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
 mod native_write;
+mod read_round;
 pub use authored_read::{NativeReadPort, PreparedNativeRead};
 pub use native_write::{NativeAgentState, NativeStateOwner, NativeStateWriter, NativeToolWrite};
 use serde::{Deserialize, Serialize};
@@ -1658,17 +1659,16 @@ impl Agent {
         self.retry_projection_for_messages(selected, &messages)
     }
 
-    fn retry_projection_for_messages(
+    fn require_plain_retry(
         &self,
         selected: &ProviderSelection,
         messages: &[Message],
-    ) -> Result<[u8; 32]> {
+    ) -> Result<()> {
         // Never consult a live compaction menu, Hook or Context program here.
         if self.needs_reconciliation()
             || self.execution_scope.is_some()
             || self.frozen_harness.is_some()
             || !self.compaction.empty()
-            || !self.tools.tools.is_empty()
             || !self.turn_hooks().is_empty()
             || self.turn_context_program().is_some()
             || !self.context_blocks().is_empty()
@@ -1704,6 +1704,19 @@ impl Agent {
         if &identity.actor != self.actor() || !selected.same_selection(&self.default_selection()?) {
             return Err(Error::Denied("retry requires the live default selection"));
         }
+        Ok(())
+    }
+
+    fn retry_projection_for_messages(
+        &self,
+        selected: &ProviderSelection,
+        messages: &[Message],
+    ) -> Result<[u8; 32]> {
+        self.require_plain_retry(selected, messages)?;
+        if !self.tools.tools.is_empty() {
+            return Err(Error::Unavailable("opening retry requires no Tools"));
+        }
+        let identity = selected.identity();
         let request = selected
             .provider()
             .retry_projection(&identity.model, messages)
@@ -2418,8 +2431,9 @@ impl Agent {
         &self,
         actor: &PrincipalId,
         specs: &[ToolSpec],
+        checkpoint: bool,
     ) -> Option<Vec<tool::CapturedToolGrant>> {
-        if self.options.retry.pre_dispatch_retries == 0 || specs.is_empty() {
+        if (!checkpoint && self.options.retry.pre_dispatch_retries == 0) || specs.is_empty() {
             return None;
         }
         let mut grants = Vec::with_capacity(specs.len());
@@ -2543,11 +2557,33 @@ impl Agent {
                 return Err(e);
             }
         };
-        let retry_grants = self.capture_retry_grants(&identity.actor, &specs);
         let guarded = match &self.journal {
             Some(j) => j.requires_output_gate().await?,
             None => false,
         };
+        let capture = self
+            .journal
+            .as_ref()
+            .is_some_and(|j| j.wants_retry_projection())
+            && options.is_empty()
+            && !guarded
+            && initial_context.is_empty()
+            && context_projection.is_none();
+        let project_tools = capture && Self::checkpoint_tools(&specs);
+        let retry_grants = self.capture_retry_grants(&identity.actor, &specs, project_tools);
+        let prior = self
+            .journal
+            .as_ref()
+            .and_then(|j| j.retry_tool_turn())
+            .map(|id| self.failed_tool_turn(id))
+            .transpose()?;
+        if let Some(prior) = prior {
+            if !project_tools || retry_grants.is_none() || prior.prompt != prompt {
+                return Err(Error::Denied("Tool retry lacks live disclosure authority"));
+            }
+            Self::append_tool_results(&mut messages, prior)?;
+            tool_checks.check_input(&messages, &specs)?;
+        }
         let mut original_callback = on_event;
         let mut held = Vec::<AgentEvent>::new();
         let sender = if guarded { None } else { self.events.clone() };
@@ -2575,13 +2611,10 @@ impl Agent {
         };
         let (source, project_retry) = if let Some(journal) = &self.journal {
             // An empty pending set can still have an admission capture.
-            let project_retry = journal.wants_retry_projection()
-                && options.is_empty()
-                && specs.is_empty()
-                && !guarded
-                && initial_context.is_empty()
-                && context_projection.is_none();
-            let retry_projection = if project_retry {
+            let project_retry = capture && specs.is_empty();
+            let retry_projection = if let Some(prior) = prior {
+                Some(self.tool_projection(&active_selection, &messages, &specs, prior)?)
+            } else if project_retry {
                 self.retry_projection_for_messages(&active_selection, &messages)
                     .ok()
             } else {
@@ -2670,6 +2703,9 @@ impl Agent {
                         round + 1,
                         crate::control::AgentGatePoint::BeforeModel,
                     )? {
+                        if prior.is_some() {
+                            return Err(Error::Denied("cannot steer a saved Tool projection"));
+                        }
                         update.segment.validate()?;
                         if update.input.is_empty()
                             || update.input.len() > crate::limits::MAX_PROMPT_BYTES
@@ -2808,7 +2844,11 @@ impl Agent {
                     }
                     provider_attempt_ordinal += 1;
                     invocation_context.ordinal = provider_attempt_ordinal;
-                    let retry_disclosure = if extra_used != 0 && !turn.tool_records.is_empty() {
+                    let retry_disclosure = if let Some(prior) = prior {
+                        Some(access.retry_disclosure(
+                            invocation_context.scope.as_ref(), retry_grants.as_deref(), &specs, &prior.tool_records,
+                        )?)
+                    } else if extra_used != 0 && !turn.tool_records.is_empty() {
                         Some(access.retry_disclosure(
                             invocation_context.scope.as_ref(),
                             retry_grants.as_deref(),
@@ -2852,7 +2892,13 @@ impl Agent {
                         }
                         // Recompute after the checkpoint and for every pre-dispatch
                         // attempt. Never carry an opening proof across a steer.
-                        let projection = if project_retry && turn.context_messages.len() == 1 {
+                        let projection = if let Some(prior) = prior {
+                            Some(self.tool_projection(&active_selection, &messages, &specs, prior)?)
+                        } else if project_tools && round as usize == specs.len() && provider_attempt_ordinal == round + 1
+                            && access.retry_disclosure(invocation_context.scope.as_ref(),
+                                retry_grants.as_deref(), &specs, &turn.tool_records).is_ok() {
+                            self.tool_projection(&active_selection, &messages, &specs, &turn).ok()
+                        } else if project_retry && turn.context_messages.len() == 1 {
                             self.retry_projection_for_messages(&active_selection, &messages)
                                 .ok()
                         } else {
@@ -2979,7 +3025,7 @@ impl Agent {
                     }
                     selection_reader.revalidate()?;
                     if let Err(ref error) = generated {
-                        if self.options.retry.allow(
+                        if prior.is_none() && self.options.retry.allow(
                             error,
                             round_text.len() != text_before,
                             extra_used,
@@ -3055,6 +3101,9 @@ impl Agent {
                         turn.outcome = Outcome::Completed;
                     }
                     return Ok::<(), Error>(());
+                }
+                if prior.is_some() {
+                    return Err(Error::Denied("saved Tool round permits an answer only; no Tool was run"));
                 }
                 let proposals = reply
                     .tool_calls
@@ -4211,6 +4260,21 @@ impl Agent {
         }
         turn.needs_reconciliation =
             turn.outcome != Outcome::Completed && machine.needs_reconciliation_if_failed();
+        if turn.needs_reconciliation
+            && project_tools
+            && failure.is_some_and(|e| e.cause == crate::retry::Failure::BeforeDispatch)
+            && self
+                .tool_projection(&active_selection, &messages, &specs, &turn)
+                .is_ok()
+        {
+            // The conservative kernel flag records every write intent. Only
+            // the journal can prove this exact write actually finished.
+            if let Some(journal) = &self.journal {
+                if journal.confirm_settled_tools(id).await.unwrap_or(false) {
+                    turn.needs_reconciliation = false;
+                }
+            }
+        }
         self.last_portable_trace = portable_trace;
         self.needs_reconciliation |= turn.needs_reconciliation;
         for message in &mut turn.context_messages {

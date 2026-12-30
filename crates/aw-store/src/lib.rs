@@ -25,7 +25,9 @@ mod authority;
 mod authority_replica;
 mod auxiliary;
 mod chat_budget;
-pub use chat_budget::{ChatBalance, ChatBudgetBlock, ChatBudgetOwner, ChatBudgetStatus, ChatSpend};
+pub use chat_budget::{
+    ChatBalance, ChatBudgetBlock, ChatBudgetOwner, ChatBudgetStatus, ChatBudgetView, ChatSpend,
+};
 mod checkpoint_owner;
 #[cfg(target_os = "linux")]
 mod cold_activation_consent;

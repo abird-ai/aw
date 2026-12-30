@@ -1066,6 +1066,26 @@ fn unsettled_input_in(
     actor_admission::one_unsettled_in(c, session, branch)
 }
 
+/// The Turn allocator is Session-wide. Auto follows it; an Exact Input
+/// on any branch would lose its target if the retry took that Turn.
+pub(crate) fn require_retry_slot_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    next_turn: u64,
+) -> Result<()> {
+    require_effect_hazards_clear_in(c, session, None)?;
+    if !queue_by_id_matching_in(c, session, |fact| {
+        matches!(fact.state, QueueState::Claimed | QueueState::Accepted)
+            || (fact.state == QueueState::Pending
+                && fact.request.target == QueueTarget::Exact(next_turn))
+    })?
+    .is_empty()
+    {
+        return Err(Error::Conflict("Actor Input already owns the retry slot"));
+    }
+    Ok(())
+}
+
 /// Closing an Agent neither consumes nor waits on a sibling branch's custody.
 pub(crate) fn require_close_boundary_in(
     c: &rusqlite::Connection,
@@ -1580,6 +1600,13 @@ fn require_fenced_claim_in(
         ));
     }
     Ok(())
+}
+
+// Delivery proof is not authority to edit, claim or retarget pending text.
+enum DeliveryProof<'a> {
+    Native(u64),
+    Web,
+    Composer(&'a str),
 }
 
 enum LostDelivery {
@@ -2295,14 +2322,19 @@ impl crate::SessionHandle {
         revision: u64,
         writer_epoch: u64,
     ) -> Result<String> {
-        self.retire_unstarted_followup(id, revision, Editor::Native(writer_epoch), str::to_owned)
+        self.retire_unstarted_followup(
+            id,
+            revision,
+            DeliveryProof::Native(writer_epoch),
+            str::to_owned,
+        )
     }
 
     fn retire_unstarted_followup<T>(
         &self,
         id: &str,
         revision: u64,
-        editor: Editor,
+        editor: DeliveryProof<'_>,
         capture: impl FnOnce(&str) -> T,
     ) -> Result<T> {
         const NOTE: &str = "owner lost before dispatch; retired to unsent draft";
@@ -2335,14 +2367,14 @@ impl crate::SessionHandle {
         revision: u64,
         writer_epoch: u64,
     ) -> Result<InputExecution> {
-        self.reconcile_followup(id, revision, Editor::Native(writer_epoch))
+        self.reconcile_followup(id, revision, DeliveryProof::Native(writer_epoch))
     }
 
     fn reconcile_followup(
         &self,
         id: &str,
         revision: u64,
-        editor: Editor,
+        editor: DeliveryProof<'_>,
     ) -> Result<InputExecution> {
         self.with_fenced_input(
             id,
@@ -2371,7 +2403,7 @@ impl crate::SessionHandle {
         &self,
         id: &str,
         revision: u64,
-        editor: Editor,
+        editor: DeliveryProof<'_>,
         recovery: LostDelivery,
         apply: impl FnOnce(
             &SessionStore,
@@ -2401,13 +2433,17 @@ impl crate::SessionHandle {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
         let (writer_epoch, after) = match editor {
-            Editor::Native(epoch) => {
+            DeliveryProof::Native(epoch) => {
                 self.require_input_manager_in(&tx, agent, epoch)?;
                 (epoch, None)
             }
-            Editor::Web => {
+            source => {
                 let epoch = self.require_web_editor_in(&tx, &branch)?;
-                let original = web::registered_in(&tx, self.actor(), agent, id)?;
+                let original = if let DeliveryProof::Composer(request) = source {
+                    web::composer_in(&tx, self.actor(), agent, id, request)?
+                } else {
+                    web::registered_in(&tx, self.actor(), agent, id)?
+                };
                 original.settled_binding_in(&tx, process, self.actor(), agent, epoch)?;
                 (epoch, Some(original.after))
             }

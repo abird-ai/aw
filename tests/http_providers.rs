@@ -3554,6 +3554,57 @@ async fn retry_only_a_refused_connection_and_classify_private_limits() -> aw::Re
 }
 
 #[tokio::test]
+async fn provider_wait_is_timing_not_credit_or_dispatch_proof() -> aw::Result<()> {
+    use aw::provider::Provider;
+    use aw_agent_core::{
+        retry::{Failure, FailureEvidence},
+        Message, PreDispatchRetryPolicy, Role,
+    };
+    use std::time::SystemTime;
+
+    let messages = [Message::text(1, Role::User, "test")];
+    let policy = PreDispatchRetryPolicy::new(2)?;
+    for (status, code, expected) in [
+        (429, "rate_limit_exceeded", Failure::RateLimited),
+        (429, "insufficient_quota", Failure::QuotaExhausted),
+        (429, "unrecognized", Failure::RateOrQuota),
+        (402, "insufficient_credits", Failure::CreditExhausted),
+        (402, "rate_limit_exceeded", Failure::PaymentRequired),
+        (400, "billing_hard_limit_reached", Failure::QuotaExhausted),
+        (401, "insufficient_credits", Failure::Credentials),
+        (403, "rate_limit_exceeded", Failure::Access),
+    ] {
+        let body = serde_json::json!({"error":{
+            "code":code, "message":"PRIVATE insufficient_credits rate_limit_exceeded",
+            "status":"rate_limit_exceeded", "request_id":"PRIVATE"
+        }});
+        // A loopback OpenAI-compatible endpoint isn't an OpenAI destination.
+        let (base, _) = fixture(
+            status,
+            "application/json\r\nRetry-After: 120\r\nx-ratelimit-reset-tokens: 3h",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        let profile = config::Profile::for_endpoint(config::ProviderKind::Openai, base);
+        let provider = HttpProvider::new(profile, Duration::from_secs(2))?;
+        let delay = Duration::from_secs(120);
+        let earliest = SystemTime::now() + delay;
+        let error = provider
+            .stream(&messages, "m", &mut |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, aw::Error::Http { status: got, .. } if *got == status));
+        assert!(!format!("{error:?}").contains("PRIVATE"));
+        let evidence = FailureEvidence::from_error(&error);
+        assert_eq!(evidence.cause, expected);
+        assert!((earliest..=SystemTime::now() + delay).contains(&evidence.not_before.unwrap()));
+        assert_eq!(evidence.temporary(), expected == Failure::RateLimited);
+        assert!(!policy.allow(&error, false, 0, 1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn status_body_is_not_echoed() {
     let (base, _) = fixture(
         401,

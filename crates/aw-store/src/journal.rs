@@ -549,6 +549,7 @@ fn require_retry_context_in(
     branch: &BranchInfo,
     identity: &aw_agent_core::InvocationIdentity,
     prompt: &str,
+    tool_turn: Option<u64>,
 ) -> Result<()> {
     let (original_session, head, previous, payload): (String, String, String, String) =
         db(connection.query_row(
@@ -564,8 +565,17 @@ fn require_retry_context_in(
             "retry requires a new submission with the original Input options",
         ));
     }
+    let correct_head = match tool_turn {
+        Some(turn) => db(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE operation_id=?1 AND attempt_no=1
+                AND session_id=?2 AND branch_id=?3 AND turn_id=?4 AND final_node=?5)",
+            params![operation, session, branch.id, turn, branch.head],
+            |row| row.get::<_, bool>(0),
+        ))?,
+        None => head == branch.head,
+    };
     if original_session != session
-        || head != branch.head
+        || !correct_head
         || !same_retry_destination(&previous, identity)
         || payload.get("prompt").and_then(serde_json::Value::as_str) != Some(prompt)
     {
@@ -573,7 +583,14 @@ fn require_retry_context_in(
             "retry must retain its original Session, head, destination and prompt",
         ));
     }
-    crate::durability::require_retry_inputs_in(connection, session, operation, Some(&branch.id))?;
+    if tool_turn.is_none() {
+        crate::durability::require_retry_inputs_in(
+            connection,
+            session,
+            operation,
+            Some(&branch.id),
+        )?;
+    }
     // Match pending_rows' actor scope without loading or consuming new evidence.
     let pending: bool = db(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM context_pending WHERE session_id=?1 AND branch_id=?2
@@ -1106,6 +1123,7 @@ impl SessionHandle {
                 branch,
                 identity,
                 prompt,
+                retry.claim.as_ref().and_then(|f| f.startup?.tool_turn()),
             )?;
             Some(constraint)
         } else if let Some(pipeline) = pipeline {
@@ -1287,9 +1305,10 @@ impl SessionHandle {
             configured_policy,
             routing_operation,
         } = bindings;
-        let required_projection = retry_binding
+        let startup = retry_binding
             .as_ref()
             .and_then(|b| b.claim.as_ref()?.startup);
+        let required_projection = startup.map(|proof| proof.digest());
         if required_projection.is_some()
             && (required_projection != retry_projection
                 || receipt.is_some()
@@ -1553,7 +1572,10 @@ impl SessionHandle {
         )?;
         let (operation, attempt_no, policy) = if let Some(existing) = retry_of {
             let (session,origin_head,identity,policy_json,state):(String,String,String,String,String)=db(tx.query_row("SELECT session_id,origin_head,identity_json,retry_policy_json,state FROM llm_operations WHERE id=?1",[&existing],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))))?;
-            if session != self.session || origin_head != b.head {
+            // The Tool proof above checked the exact attached final node instead.
+            if session != self.session
+                || (origin_head != b.head && startup.and_then(|p| p.tool_turn()).is_none())
+            {
                 return Err(Error::Conflict("same-context retry must target the original pinned head; fork from it or create a new operation"));
             }
             let old_identity: aw_agent_core::InvocationIdentity = decode(&identity)?;
@@ -3040,6 +3062,44 @@ impl TurnJournal for SessionHandle {
         Box::pin(async move { admission.await.map(drop) })
     }
 
+    fn confirm_settled_tools(&self, turn: u64) -> JournalFuture<'_, bool> {
+        let this = self.clone();
+        let armed = self.wants_retry_projection();
+        Box::pin(async move {
+            if !armed {
+                return Ok(false);
+            }
+            tokio::task::spawn_blocking(move || {
+                let branch = this.branch()?;
+                let mut c = this.execution_connection()?;
+                let tx = db(c.transaction())?;
+                let (run, actor, _) = active_run(&tx, &this.session, &branch.id, turn)?;
+                Ok(actor == this.actor
+                    && crate::durability::read_round::evidence(&tx, &run, None)?.is_some())
+            })
+            .await
+            .map_err(|_| Error::Storage("checkpoint worker failed"))?
+        })
+    }
+
+    fn retry_tool_turn(&self) -> Option<u64> {
+        OPENING_RETRY
+            .try_with(|scope| {
+                if !Arc::ptr_eq(&scope.cursor, &self.cursor) {
+                    return None;
+                }
+                scope
+                    .expected
+                    .as_ref()?
+                    .claim
+                    .as_ref()?
+                    .startup?
+                    .tool_turn()
+            })
+            .ok()
+            .flatten()
+    }
+
     fn wants_retry_projection(&self) -> bool {
         OPENING_RETRY
             .try_with(|scope| Arc::ptr_eq(&scope.cursor, &self.cursor))
@@ -3808,7 +3868,17 @@ fn persist_finish_in(
             crate::input_history::record_in(c, run, *index, source, actor.as_ref().or(editor))?;
         }
     }
-    turn.needs_reconciliation |= possible != 0 && (recovered || turn.outcome != Outcome::Completed);
+    // A projected answer-only retry is not permission to trust the Turn's
+    // write flag. Match the complete original journal again under the writer.
+    let verified_tools = !recovered
+        && !turn.needs_reconciliation
+        && attempt_no == 1
+        && turn.outcome == Outcome::Failed
+        && !turn.tool_records.is_empty()
+        && failure.is_some_and(|f| f.cause == aw_agent_core::retry::Failure::BeforeDispatch)
+        && crate::durability::read_round::evidence(c, run, Some(&turn))?.is_some();
+    turn.needs_reconciliation |=
+        possible != 0 && !verified_tools && (recovered || turn.outcome != Outcome::Completed);
     let node = id("n")?;
     insert_node(
         c,
@@ -3836,6 +3906,19 @@ fn persist_finish_in(
     db(c.execute(
         "UPDATE runs SET status=?1,final_node=?2,ended_at=?3 WHERE id=?4 AND status='running' AND attach_status='pending'",
         params![status, node, now(), run],
+    ))?;
+    // Settle hazards before testing continuation eligibility in this same transaction.
+    db(c.execute(
+        "UPDATE hazards SET state=?1,updated_at=?2 WHERE run_id=?3",
+        params![
+            if turn.needs_reconciliation {
+                "needs_inspection"
+            } else {
+                "settled"
+            },
+            now(),
+            run
+        ],
     ))?;
     // An earlier InvocationFinished(meta=None) already changed state to
     // 'unknown': it is NOT cured by the absence of an in-flight 'started'
@@ -3919,13 +4002,8 @@ fn persist_finish_in(
         } else {
             at
         };
-        let due = failure
-            .and_then(|e| e.not_before)
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(due, |delay| {
-                let micros = delay.as_nanos().div_ceil(1000);
-                due.max(i64::try_from(micros).unwrap_or(i64::MAX))
-            });
+        let provider_floor = failure.and_then(|e| e.not_before_micros());
+        let due = provider_floor.map_or(due, |at| due.max(at));
         // Expiry withholds a retry, never settlement or effect inspection.
         let in_time = policy
             .bounds()
@@ -3937,7 +4015,25 @@ fn persist_finish_in(
             && !has_turn_options
             && opening_inputs
             && !has_tools;
+        // A refused continuation is not a fresh opening. Never offer it
+        // through an opening-only claim, including after another owner loss.
+        let after_tools = attempt_no > 1
+            && db(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs r JOIN invocation_receipts i ON i.run_id=r.id
+             WHERE r.operation_id=?1 AND r.attempt_no=1 AND r.opening_retry_projection IS NULL
+             AND i.ordinal IN (2,3) AND i.retry_projection IS NOT NULL)",
+                [&operation],
+                |r| r.get::<_, bool>(0),
+            ))?;
+        let saved_tools = post_tool_hold
+            && attempt_no == 1
+            && opening_inputs
+            && autonomous
+            && policy.restart == aw_agent_core::retry::Restart::RetryLast
+            && !policy.retry_unknown
+            && verified_tools;
         let original_step = opening_inputs
+            && !after_tools
             && !has_tools
             && original.assistants.is_empty()
             && original.assistant_text.is_empty()
@@ -3956,14 +4052,16 @@ fn persist_finish_in(
             failure.is_some_and(|e| e.temporary())
         };
         let auto_retry = autonomous
-            && (refused || policy.retry_unknown)
+            && (saved_tools || (original_step && (refused || policy.retry_unknown)))
             && remaining
             && !has_turn_options
-            && original_step
             && turn.outcome == Outcome::Failed
             && retryable;
         // A clean child Run can still share an interrupted parent's physical root.
-        let inspect = possible != 0
+        // possible_effect records intent forever, even for an Edit with a
+        // verified successful receipt and an independently settled hazard.
+        let uncertain_effect = possible != 0 && !verified_tools;
+        let inspect = uncertain_effect
             || (auto_retry && context::needs_reconciliation_in(c, &session_in(c, &session)?)?);
         let schedule = auto_retry && in_time && !inspect;
         let kind = if interactive {
@@ -3977,11 +4075,15 @@ fn persist_finish_in(
             "llm_unknown"
         };
         let severity = if inspect { "blocking" } else { "warning" };
-        let message = if possible != 0 {
+        let message = if uncertain_effect {
             "The process stopped after an external effect may have begun. Inspect and reconcile tool effects."
         } else if inspect {
             "The execution root requires inspection before retrying this operation."
-        } else if post_tool_hold {
+        } else if saved_tools && schedule && possible != 0 {
+            "Read and Edit settled. Reauthorize disclosure with agent recover-due --tools-mode rw on this Agent. Neither Tool will run again."
+        } else if saved_tools && schedule {
+            "Read saved. Reauthorize disclosure with agent recover-due --tools-mode read-only on this Agent. Only the final model request may run."
+        } else if post_tool_hold || after_tools {
             "The last model request was not dispatched. No verified continuation after the Tool step. Inspect the original Turn; the opening prompt will not be repeated."
         } else if has_tools {
             "No verified continuation after the Tool step. Inspect the original Turn; the opening prompt will not be repeated."
@@ -4006,9 +4108,18 @@ fn persist_finish_in(
         } else if schedule {
             "Usage may have occurred. The autonomous retry policy has scheduled a new attempt."
         } else if autonomous {
-            "The request was interrupted. Usage may have occurred; the autonomous policy does not permit a retry."
+            "Usage may have occurred. No automatic retry is scheduled."
+        } else if failure.is_some() {
+            "Usage may have occurred. Retrying requires confirmation and may incur another charge."
         } else {
             "The process stopped after an LLM call may have been dispatched. Usage may have occurred; retry creates a new paid attempt."
+        };
+        let message = match failure {
+            Some(evidence) if unknown > 0 && (inspect || has_tools) => {
+                format!("{message} {evidence}")
+            }
+            Some(evidence) if unknown > 0 => format!("{evidence} {message}"),
+            _ => message.to_owned(),
         };
         let actions: &[&str] = if inspect {
             &["inspect_effects", "leave_unresolved"]
@@ -4026,7 +4137,9 @@ fn persist_finish_in(
         let hint = id("hint")?;
         let details = serde_json::json!({
             "operation_id": operation, "run_id": run, "attempt_no": attempt_no,
-            "provider_dispatch_unknown": unknown > 0, "effects_unknown": possible != 0,
+            "provider_dispatch_unknown": unknown > 0, "effects_unknown": uncertain_effect,
+            "provider_failure": failure.map(|e| e.cause),
+            "provider_not_before": failure.and_then(|e| e.not_before_micros()),
             "origin_head": source_head, "origin_revision": source_revision,
             "prompt": turn.prompt, "actions": actions,
         });
@@ -4042,7 +4155,7 @@ fn persist_finish_in(
                 [&operation],
             ))?;
         } else if interactive && !inspect {
-            db(c.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,attempt_no+1,now()]))?;
+            db(c.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at,due_at) VALUES(?1,1,'waiting_user',?2,?3,?4) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=excluded.due_at,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,attempt_no+1,now(),provider_floor]))?;
         }
     } else {
         db(c.execute(
@@ -4050,18 +4163,6 @@ fn persist_finish_in(
             [&operation],
         ))?;
     }
-    db(c.execute(
-        "UPDATE hazards SET state=?1,updated_at=?2 WHERE run_id=?3",
-        params![
-            if turn.needs_reconciliation {
-                "needs_inspection"
-            } else {
-                "settled"
-            },
-            now(),
-            run
-        ],
-    ))?;
     db(c.execute(
         "UPDATE web_requests SET state=?1 WHERE native_run_id=?2 AND state='accepted'",
         params![if recovered { "interrupted" } else { "settled" }, run],

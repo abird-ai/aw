@@ -11528,6 +11528,7 @@ async fn current_ceilings_block_due_claim_and_recheck_before_admission() -> Resu
 #[cfg(unix)]
 enum Rejected {
     BeforeDispatch,
+    Credit(std::time::SystemTime),
     Http(u16, std::time::SystemTime),
     Cancelled,
 }
@@ -11548,6 +11549,11 @@ impl Provider for Rejected {
         Box::pin(async move {
             Err(match *self {
                 Self::BeforeDispatch => Error::BeforeDispatch("request not sent"),
+                Self::Credit(until) => Error::http_with_limit(
+                    402,
+                    aw_agent_core::error::ProviderLimit::Credit,
+                    Some(until),
+                ),
                 Self::Http(429, until) => {
                     Error::provider_limit(aw_agent_core::error::ProviderLimit::Rate, Some(until))
                 }
@@ -11811,6 +11817,119 @@ async fn due_retry_skips_a_blocked_session_without_consuming_its_wait() -> Resul
 
 #[cfg(unix)]
 #[tokio::test]
+async fn provider_credit_pause_keeps_unknown_spend_and_interactive_guidance() -> Result<()> {
+    use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
+    use std::time::UNIX_EPOCH;
+
+    let temp = Temp::new();
+    let open = || -> Result<_> {
+        let store = SessionStore::open(&temp.0)?;
+        let owner = store.install_bounded_chat_budgets(
+            &[ChatBudget {
+                scope: ChatScope::Session,
+                limit: ChatLimit::UsdMicros(100),
+                period: Period::Total,
+                default: false,
+                id: None,
+                workspace: None,
+            }],
+            ChatSpend {
+                usd_micros: Some(60),
+                tokens: None,
+            },
+        )?;
+        Ok((store, owner))
+    };
+    let until = UNIX_EPOCH + Duration::new(4_102_444_800, 1);
+    let (actor, session, branch) = {
+        let (store, _owner) = open()?;
+        let mut agent = Agent::builder(
+            Arc::new(Rejected::Credit(until)),
+            AgentOptions::new("fixture", "m"),
+        )
+        .build()?;
+        let actor = agent.actor().clone();
+        let (session, branch) = store.create(&actor, "credit", binding())?;
+        let (view, journal) = store.activate(&actor, &session.id, &branch.id)?;
+        agent.load_history(view.history, Some(Arc::new(journal)))?;
+        let turn = agent
+            .prompt("private prompt", pending(), |_| Ok(()))
+            .await?;
+        assert_eq!(turn.invocations.len(), 1);
+        (actor, session.id, branch.id)
+    };
+
+    let (store, owner) = open()?;
+    let (_, journal) = store.activate(&actor, &session, &branch)?;
+    let hint = store.recovery_hints(&actor, Some(&session))?.remove(0);
+    assert_eq!(hint.kind, "retry_available");
+    assert_eq!(hint.actions["provider_failure"], "credit_exhausted");
+    assert_eq!(
+        hint.actions["provider_not_before"],
+        4_102_444_800_000_001i64
+    );
+    assert_eq!(hint.actions["provider_dispatch_unknown"], true);
+    assert!(hint.message.contains("Insufficient provider credit"));
+    assert!(hint.message.contains("Do not retry before 2100-01-01"));
+    assert!(matches!(
+        journal.authorize_retry(&hint.operation_id),
+        Err(Error::Denied("retry must wait for the provider reset"))
+    ));
+    assert!(hint.message.contains("confirmation"));
+    assert!(!hint.message.contains("private prompt"));
+    let op = store.durable_operation(&actor, &hint.operation_id)?;
+    assert_eq!(
+        (op.attempts, op.unknown_attempts, op.next_retry_at),
+        (1, 1, None)
+    );
+    let report = owner.status(&journal)?;
+    let balance = &report.balances[0];
+    assert_eq!((balance.held, balance.available), (60, Some(40)));
+    assert!(report.block.unwrap().awaiting_settlement);
+
+    // A trusted owner can re-arm only the exact current, opted-in opening.
+    // Replenishment neither refunds the old request nor shortens the reset.
+    let mut agent = Agent::builder(
+        Arc::new(Rejected::Credit(until)),
+        AgentOptions::new("fixture", "m"),
+    )
+    .build()?;
+    let selected = agent.default_selection()?;
+    let (session, branch) = store.create(&actor, "funded", binding())?;
+    let (view, handle) = store.activate(&actor, &session.id, &branch.id)?;
+    handle.configure_next_retry(RetryPolicy {
+        restart: aw_agent_core::retry::Restart::RetryLast,
+        ..autonomous_retry_policy()
+    })?;
+    agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
+    agent.prompt("funding", pending(), |_| Ok(())).await?;
+    let credit = store.recovery_hints(&actor, Some(&session.id))?.remove(0);
+    let at = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    assert!(owner
+        .provider_replenished(&journal, &hint, &selected, hint.created_at, at)
+        .is_err());
+    assert!(owner
+        .provider_replenished(&handle, &credit, &selected, at, at)
+        .is_err());
+    assert!(owner
+        .provider_replenished(&handle, &credit, &selected, credit.created_at - 1, at)
+        .is_err());
+    let scheduled =
+        owner.provider_replenished(&handle, &credit, &selected, credit.created_at, at)?;
+    assert_eq!(scheduled.next_retry_at, Some(4_102_444_800_000_001));
+    assert_eq!((scheduled.attempts, scheduled.unknown_attempts), (1, 1));
+    assert!(owner
+        .provider_replenished(&handle, &credit, &selected, credit.created_at, at)
+        .is_err());
+    assert_eq!(owner.status(&handle)?.balances[0].held, 60);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let temp = Temp::new();
@@ -11826,6 +11945,7 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
         (Rejected::Http(429, until), Some(60_000)), // Server wait exceeds the original window.
         (Rejected::Http(429, until), Some(7_200_000)),
         (Rejected::Http(402, until), None),
+        (Rejected::Credit(until), None),
         (Rejected::Cancelled, None),
     ] {
         let mut a =
@@ -11844,7 +11964,14 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
             .remove(0);
         let op = store.durable_operation(a.actor(), &hint.operation_id)?;
         assert_eq!(op.unknown_attempts, 1);
+        if result.outcome == Outcome::Cancelled {
+            assert_eq!(hint.actions["provider_failure"], "cancelled");
+            assert!(hint.actions["provider_not_before"].is_null());
+        } else {
+            assert_eq!(hint.actions["provider_not_before"], micros);
+        }
         if max_elapsed_ms == Some(7_200_000) {
+            assert_eq!(hint.actions["provider_failure"], "rate_limited");
             assert_eq!(op.next_retry_at, Some(micros));
             let deadline = handle.pending_retries(1)?[0].deadline_at.unwrap();
             scheduled = Some((a.actor().clone(), op.id, deadline));

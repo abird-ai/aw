@@ -1005,6 +1005,18 @@ pub trait TurnJournal: Send + Sync {
         false
     }
 
+    /// Positive immutable settlement of every native Tool in a refused
+    /// round. A caller's ToolOutput alone cannot resolve a write hazard.
+    fn confirm_settled_tools(&self, _turn: u64) -> JournalFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// A claimed, answer-only continuation on the original branch. Never
+    /// inferred from a prompt or from the presence of a failed Turn.
+    fn retry_tool_turn(&self) -> Option<u64> {
+        None
+    }
+
     /// Return the committed opening source, including Unknown when a retry
     /// lacks original evidence. Non-attributing journals pass the host source through.
     #[doc(hidden)]

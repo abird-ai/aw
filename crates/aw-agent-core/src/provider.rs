@@ -254,6 +254,21 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// Effect-free commitment to the exact stock POST for a Tool round, under
+    /// the same no-I/O and no-retention contract as [`Provider::retry_projection`].
+    /// Supply the original visible messages and ordered declarations, never a
+    /// transcript stripped of private state. The caller must exclude windows and
+    /// nonempty Turn options (including media), and bind typed Tool effects and
+    /// grants separately. Return `None` for any uncertain continuation.
+    fn round_retry_projection(
+        &self,
+        _model: &str,
+        _messages: &[crate::Message],
+        _tools: &[crate::ToolSpec],
+    ) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Prepare a private, Session-owned window offline, never an effect.
     fn open_compaction(
         self: std::sync::Arc<Self>,

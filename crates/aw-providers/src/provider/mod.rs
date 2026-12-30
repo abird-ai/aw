@@ -4,23 +4,10 @@ mod chat;
 pub mod compaction;
 mod continuation;
 pub mod decode;
+mod funding;
+mod reset;
 
-fn retry_after(
-    headers: &reqwest::header::HeaderMap,
-    now: std::time::SystemTime,
-) -> Option<std::time::SystemTime> {
-    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
-    let raw = values.next()?;
-    if raw.as_bytes().len() > 64 || values.next().is_some() {
-        return None;
-    }
-    let value = raw.to_str().ok()?.trim();
-    if value.bytes().all(|c| c.is_ascii_digit()) {
-        now.checked_add(std::time::Duration::from_secs(value.parse().ok()?))
-    } else {
-        httpdate::parse_http_date(value).ok()
-    }
-}
+pub use funding::{FundingObservation, FundingReply};
 
 // Only an original, direct inference connection refusal can attest no
 // request bytes. Never classify stream errors, TLS failures or timeouts by text.
@@ -45,31 +32,58 @@ fn limit_kind(body: &[u8]) -> Option<ProviderLimit> {
     #[derive(serde::Deserialize)]
     struct Envelope<'a> {
         #[serde(borrow)]
-        error: Fields<'a>,
+        error: &'a serde_json::value::RawValue,
     }
     #[derive(serde::Deserialize)]
     struct Fields<'a> {
         code: Option<&'a str>,
         r#type: Option<&'a str>,
     }
-    let Envelope { error } = serde_json::from_slice(body).ok()?;
-    let mut rate = false;
-    for value in [error.code, error.r#type].into_iter().flatten() {
+    fn reason(value: &str) -> Option<ProviderLimit> {
         match value {
             "insufficient_quota" | "billing_hard_limit_reached" | "usage_limit_reached" => {
-                return Some(ProviderLimit::Quota)
+                Some(ProviderLimit::Quota)
             }
-            "rate_limit_exceeded" | "rate_limit_error" => rate = true,
-            _ => {}
+            "insufficient_credits" | "insufficient_balance" | "credit_balance_too_low" => {
+                Some(ProviderLimit::Credit)
+            }
+            "rate_limit_exceeded" | "rate_limit_error" => Some(ProviderLimit::Rate),
+            _ => None,
         }
     }
-    rate.then_some(ProviderLimit::Rate)
+    let Envelope { error } = serde_json::from_slice(body).ok()?;
+    // Derived structs also accept positional arrays. Only named fields
+    // in objects are evidence; keep duplicate-key rejection at both levels.
+    if !body.trim_ascii_start().starts_with(b"{") || !error.get().starts_with('{') {
+        return None;
+    }
+    let error: Fields<'_> = serde_json::from_str(error.get()).ok()?;
+    // A second discriminator must agree or be a known companion field.
+    // Unknown or contradictory codes cannot authorize a transient retry.
+    let Some(code) = error.code else {
+        return reason(error.r#type?);
+    };
+    let limit = reason(code)?;
+    match (limit, error.r#type) {
+        (_, None)
+        | (ProviderLimit::Rate, Some("tokens" | "requests"))
+        | (ProviderLimit::Credit | ProviderLimit::Quota, Some("invalid_request_error")) => {
+            Some(limit)
+        }
+        (_, Some(kind)) => (reason(kind)? == limit).then_some(limit),
+    }
 }
 
-async fn http_failure(mut response: reqwest::Response) -> Error {
+async fn http_failure(mut response: reqwest::Response, profile: &Profile) -> Error {
     let status = response.status().as_u16();
-    let wait = retry_after(response.headers(), std::time::SystemTime::now());
-    if status == 429 {
+    let now = std::time::SystemTime::now();
+    let wait = reset::not_before(profile, status, response.headers(), now);
+    if matches!(status, 400 | 402 | 429)
+        && matches!(
+            profile.kind.protocol(),
+            Protocol::Chat | Protocol::Responses | Protocol::Messages
+        )
+    {
         // Error text is untrusted and can contain request data. Recognize
         // only bounded, complete machine-readable codes; otherwise hold.
         let limit = tokio::time::timeout(Duration::from_millis(500), async {
@@ -85,7 +99,7 @@ async fn http_failure(mut response: reqwest::Response) -> Error {
         })
         .await;
         if let Ok(Some(limit)) = limit {
-            return Error::provider_limit(limit, wait);
+            return Error::http_with_limit(status, limit, wait);
         }
     }
     Error::http_with_retry_after(status, wait)
@@ -250,6 +264,30 @@ impl HttpProvider {
         Ok(key)
     }
 
+    pub fn body(&self, messages: &[Message], model: &str) -> Value {
+        // A diagnostic preview must not expose a live private continuation.
+        if messages.iter().any(|m| m.provider_context.is_some()) {
+            return Value::Null;
+        }
+        self.request_body(messages, model, &[], None, None)
+            .unwrap_or(Value::Null)
+    }
+
+    fn request_body(
+        &self,
+        messages: &[Message],
+        model: &str,
+        tools: &[ToolSpec],
+        parts: Option<UserParts>,
+        continuation: Option<&Continuation>,
+    ) -> Result<Value> {
+        let contract = self.profile.validate_generation(model, messages, tools)?;
+        self.profile
+            .encode_body(contract, messages, model, tools, parts, continuation)
+    }
+}
+
+impl Profile {
     fn responses_body(
         &self,
         contract: ModelContract,
@@ -329,27 +367,6 @@ impl HttpProvider {
         Ok(body)
     }
 
-    pub fn body(&self, messages: &[Message], model: &str) -> Value {
-        // A diagnostic preview must not expose a live private continuation.
-        if messages.iter().any(|m| m.provider_context.is_some()) {
-            return Value::Null;
-        }
-        self.request_body(messages, model, &[], None, None)
-            .unwrap_or(Value::Null)
-    }
-
-    fn request_body(
-        &self,
-        messages: &[Message],
-        model: &str,
-        tools: &[ToolSpec],
-        parts: Option<UserParts>,
-        continuation: Option<&Continuation>,
-    ) -> Result<Value> {
-        let contract = self.profile.validate_generation(model, messages, tools)?;
-        self.encode_body(contract, messages, model, tools, parts, continuation)
-    }
-
     fn encode_body(
         &self,
         contract: ModelContract,
@@ -359,11 +376,11 @@ impl HttpProvider {
         parts: Option<UserParts>,
         continuation: Option<&Continuation>,
     ) -> Result<Value> {
-        let protocol = self.adapter.protocol;
+        let protocol = contract.protocol;
         let mut body = match protocol {
             Protocol::Gemini => {
                 return gemini::body_with_parts(
-                    &self.profile,
+                    self,
                     contract,
                     messages,
                     model,
@@ -374,7 +391,7 @@ impl HttpProvider {
             }
             Protocol::Messages => {
                 return anthropic::body_with_parts(
-                    &self.profile,
+                    self,
                     contract,
                     messages,
                     model,
@@ -386,19 +403,14 @@ impl HttpProvider {
             Protocol::Responses => {
                 self.responses_body(contract, messages, model, parts, continuation)?
             }
-            Protocol::Chat | Protocol::Ollama => chat::body(
-                &self.profile,
-                contract,
-                messages,
-                model,
-                parts,
-                continuation,
-            )?,
+            Protocol::Chat | Protocol::Ollama => {
+                chat::body(self, contract, messages, model, parts, continuation)?
+            }
         };
         if !tools.is_empty() {
             let responses = matches!(protocol, Protocol::Responses);
             if responses
-                && (self.profile.oauth_connector.is_some()
+                && (self.oauth_connector.is_some()
                     || contract.dialect == Dialect::EncryptedResponses)
             {
                 // store:false needs the encrypted item to continue a reasoning tool round.
@@ -416,7 +428,7 @@ impl HttpProvider {
                     json!({"type":"function","function":function})
                 }
             }).collect::<Vec<_>>();
-            if responses && self.profile.oauth_connector.is_some() {
+            if responses && self.oauth_connector.is_some() {
                 // Subscription routing requires an additional_tools developer item.
                 let input = body["input"]
                     .as_array_mut()
@@ -431,7 +443,9 @@ impl HttpProvider {
         }
         Ok(body)
     }
+}
 
+impl HttpProvider {
     async fn execute(
         &self,
         messages: &[Message],
@@ -492,7 +506,7 @@ impl HttpProvider {
         } else {
             (
                 None,
-                self.encode_body(
+                self.profile.encode_body(
                     contract,
                     messages,
                     model,
@@ -557,7 +571,7 @@ impl HttpProvider {
             .await
             .map_err(|e| dispatch_error(e, round.is_some()))?;
         if !response.status().is_success() {
-            return Err(http_failure(response).await);
+            return Err(http_failure(response, &self.profile).await);
         }
         let mut reply = stream::Decoder::new(
             self.adapter,
@@ -598,6 +612,62 @@ fn chat_post_digest(domain: &[u8], endpoint: &reqwest::Url, mut body: Value) -> 
 
 impl Profile {
     fn chat_retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
+        if !ToolInputLimit::NoTools.accepts(messages, &[])
+            || messages.iter().any(|m| m.name.is_some())
+        {
+            return None;
+        }
+        self.project_chat_post(model, messages, &[])
+    }
+
+    fn round_retry_projection(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Option<[u8; 32]> {
+        // Only model selection and the qualified root may vary. An omitted
+        // dialect selects the endpoint default. Fail closed on new settings.
+        let mut stock = Self::for_endpoint(self.kind, &self.base_url);
+        stock.model.clone_from(&self.model);
+        stock.models.clone_from(&self.models);
+        if self.dialect.is_none() {
+            stock.dialect = None;
+        }
+        if self != &stock
+            || tools.is_empty()
+            || !tools.is_sorted_by(|a, b| a.name < b.name)
+            || tools
+                .iter()
+                .any(|t| t.name.is_empty() || !t.parameters.is_object())
+            || !matches!(messages.last()?.role, Role::User | Role::Tool)
+        {
+            return None;
+        }
+        aw_agent_core::ToolDeclarationEvidence::from_specs(tools).ok()?;
+
+        // validate_messages checks the ID pairing. Also require serial calls
+        // and the same declared name, since Ollama sends names instead of IDs.
+        let mut result_name = None;
+        for message in messages {
+            if message.name.as_deref() != result_name || message.content.contains("[attachment ") {
+                return None;
+            }
+            result_name = match message.tool_calls.as_slice() {
+                [] => None,
+                [call] if tools.iter().any(|t| t.name == call.name) => Some(call.name.as_str()),
+                _ => return None,
+            };
+        }
+        self.project_chat_post(model, messages, tools)
+    }
+
+    fn project_chat_post(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Option<[u8; 32]> {
         use crate::config::{Preset, RequestHeaders};
 
         let adapter = self.adapter();
@@ -621,17 +691,16 @@ impl Profile {
             || self.api_key_id.is_some()
             || self.oauth_connector.is_some()
             || self.ca_file.is_some()
-            || !ToolInputLimit::NoTools.accepts(messages, &[])
-            || messages
-                .iter()
-                .any(|m| m.provider_context.is_some() || m.name.is_some())
+            || messages.iter().any(|m| m.provider_context.is_some())
         {
             return None;
         }
         aw_agent_core::validate_messages(messages).ok()?;
-        let contract = self.validate_generation(model, messages, &[]).ok()?;
-        // With empty Turn options, no tools and no window this is the entire POST body.
-        let body = chat::body(self, contract, messages, model, None, None).ok()?;
+        let contract = self.validate_generation(model, messages, tools).ok()?;
+        // With no private fields, Ollama's live continuation adds nothing.
+        let body = self
+            .encode_body(contract, messages, model, tools, None, None)
+            .ok()?;
         chat_post_digest(domain, &self.inference_endpoint(model).ok()?, body)
     }
 
@@ -805,6 +874,18 @@ impl Provider for HttpProvider {
         self.profile.chat_retry_projection(model, messages)
     }
 
+    fn round_retry_projection(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Option<[u8; 32]> {
+        if self.credential.is_some() {
+            return None;
+        }
+        self.profile.round_retry_projection(model, messages, tools)
+    }
+
     fn open_compaction(
         self: std::sync::Arc<Self>,
         config: &(dyn std::any::Any + Send + Sync),
@@ -958,6 +1039,15 @@ impl Provider for LazyHttpProvider {
         self.profile.chat_retry_projection(model, messages)
     }
 
+    fn round_retry_projection(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Option<[u8; 32]> {
+        self.profile.round_retry_projection(model, messages, tools)
+    }
+
     fn invoke_admitted<'a>(
         &'a self,
         invocation: aw_agent_core::provider::AdmittedInvocation<'a>,
@@ -1087,22 +1177,19 @@ mod tool_body_tests {
     use aw_agent_core::{Role, ToolCall};
 
     #[test]
-    fn retry_after_accepts_http_dates_or_seconds_but_not_ambiguous_hints() {
-        use reqwest::header::{HeaderMap, RETRY_AFTER};
-        let mut headers = HeaderMap::new();
-        let now = std::time::UNIX_EPOCH;
-        let due = now + Duration::from_secs(1800);
-        for value in ["1800".to_owned(), httpdate::fmt_http_date(due)] {
-            headers.insert(RETRY_AFTER, value.parse().unwrap());
-            assert_eq!(retry_after(&headers, now), Some(due));
-        }
-        headers.append(RETRY_AFTER, "2".parse().unwrap());
-        assert_eq!(retry_after(&headers, now), None);
-        for value in ["-1", "18446744073709551616", "secret"] {
-            headers.insert(RETRY_AFTER, value.parse().unwrap());
-            assert_eq!(retry_after(&headers, now), None);
+    fn conflicting_or_incomplete_failure_codes_are_not_limit_proof() {
+        for body in [
+            r#"{"error":{"code":"rate_limit_exceeded","type":"insufficient_quota"}}"#,
+            r#"{"error":{"code":"unknown","type":"rate_limit_error"}}"#,
+            r#"{"error":{"code":"rate_limit_exceeded","code":"insufficient_credits"}}"#,
+            r#"{"error":["rate_limit_exceeded",null]}"#,
+            r#"[{"code":"insufficient_credits"}]"#,
+            r#"{"error":{"type":"rate_limit_error"}} trailing"#,
+        ] {
+            assert_eq!(limit_kind(body.as_bytes()), None);
         }
     }
+
     #[tokio::test]
     async fn selected_environment_credential_is_pinned_per_provider_adapter() {
         // Unique variable avoids affecting other provider tests or configured
@@ -1673,6 +1760,100 @@ overrides.max_tokens = []
             profile.api_key_env = Some("AW_FIXTURE_KEY".into());
             let keyed = LazyHttpProvider::new(profile, timeout)?;
             assert!(keyed.retry_projection("m", &messages[1..]).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn round_retry_projection_binds_the_visible_tool_post_only() -> Result<()> {
+        let timeout = Duration::from_secs(1);
+        for (name, domain) in [
+            ("ollama", "aw-ollama-chat-v1\0"),
+            ("llama", "aw-llamacpp-chat-v1\0"),
+            ("llamacpp", "aw-llamacpp-chat-v1\0"),
+        ] {
+            let mut profile = crate::config::Preset::named(name).unwrap().profile();
+            let http = HttpProvider::new(profile.clone(), timeout)?;
+            let lazy = LazyHttpProvider::new(profile.clone(), timeout)?;
+            let tools = [ToolSpec {
+                name: "read".into(),
+                description: "Read a file".into(),
+                parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}),
+                effect: aw_agent_core::ToolEffect::Read,
+            }];
+            let mut assistant = Message::text(2, Role::Assistant, "Checking");
+            assistant.tool_calls.push(ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"path":"a"}),
+            });
+            let mut result = Message::text(3, Role::Tool, "original");
+            result.tool_call_id = Some("c1".into());
+            result.name = Some("read".into());
+            let messages = [Message::text(1, Role::User, "look"), assistant, result];
+            let contract = profile.validate_generation("m", &messages, &tools)?;
+            let continuation = (contract.protocol == Protocol::Ollama)
+                .then(|| Continuation::new(&profile, "m", contract, None, &messages))
+                .transpose()?;
+            let body = http.request_body(&messages, "m", &tools, None, continuation.as_ref())?;
+            assert_eq!(
+                body["tools"][0]["function"]["parameters"],
+                tools[0].parameters
+            );
+            let endpoint = profile.inference_endpoint("m")?;
+            let expected = chat_post_digest(domain.as_bytes(), &endpoint, body).unwrap();
+            let project = |history: &[Message], specs: &[ToolSpec]| {
+                lazy.round_retry_projection("m", history, specs)
+            };
+            assert_eq!(
+                http.round_retry_projection("m", &messages, &tools),
+                Some(expected)
+            );
+            assert_eq!(project(&messages, &tools), Some(expected));
+            assert!(http.retry_projection("m", &messages).is_none());
+            assert!(project(&messages, &[]).is_none());
+
+            let mut changed = tools.clone();
+            changed[0].parameters["required"] = json!(["path"]);
+            assert_ne!(project(&messages, &changed).unwrap(), expected);
+            changed[0].name = "other".into();
+            assert!(project(&messages, &changed).is_none());
+            let mut batch = messages.to_vec();
+            let mut second = messages[1].tool_calls[0].clone();
+            second.id = "c2".into();
+            batch[1].tool_calls.push(second);
+            let mut result = messages[2].clone();
+            result.id = 4;
+            result.tool_call_id = Some("c2".into());
+            batch.push(result);
+            assert!(project(&batch, &tools).is_none());
+
+            let mut history = messages.clone();
+            history[2].content.push('!');
+            assert_ne!(project(&history, &tools).unwrap(), expected);
+            history[2].name = Some("other".into());
+            assert!(project(&history, &tools).is_none());
+            let mut history = messages.clone();
+            history[1].provider_context = Some("private".into());
+            assert!(project(&history, &tools).is_none());
+            history[1].provider_context = None;
+            history[0].content.push_str("\n[attachment image/png]");
+            assert!(project(&history, &tools).is_none());
+            assert!(lazy.client.get().is_none());
+
+            let keyed = HttpProvider::new_with_credential(
+                profile.clone(),
+                Zeroizing::new("fixture".into()),
+                timeout,
+            )?;
+            assert!(keyed
+                .round_retry_projection("m", &messages, &tools)
+                .is_none());
+            profile.max_tokens = Some(128);
+            let tuned = LazyHttpProvider::new(profile, timeout)?;
+            assert!(tuned
+                .round_retry_projection("m", &messages, &tools)
+                .is_none());
         }
         Ok(())
     }

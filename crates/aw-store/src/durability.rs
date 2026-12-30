@@ -1,6 +1,9 @@
 use super::*;
 use crate::store_scope::{StoreId, StorePos};
 use aw_agent_core::retry::{Backoff, Restart};
+
+mod discovery;
+pub(crate) mod read_round;
 use aw_agent_core::TurnJournal;
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +164,18 @@ impl RetryPolicy {
         at: i64,
     ) -> Result<()> {
         self.validate()?;
+        // Confirmation does not waive a server floor. Check both when
+        // authorizing and at admission, even across a clock adjustment.
+        if self.mode == RetryMode::Interactive
+            && db(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1
+                AND state='waiting_user' AND next_attempt_no=?2 AND due_at>?3)",
+                params![operation, attempts + 1, at],
+                |row| row.get::<_, bool>(0),
+            ))?
+        {
+            return Err(Error::Denied("retry must wait for the provider reset"));
+        }
         self.bounds()
             .intersect(ceilings)
             .require_in(c, operation, &self.mode, attempts, at)
@@ -470,7 +485,16 @@ impl SessionHandle {
     /// budget reset can postpone it, never shorten backoff or extend consent.
     /// Discard the wake on user activity; the eventual claim checks again.
     pub fn startup_retry_at(&self, turn: u64, projection: [u8; 32]) -> Result<i64> {
-        Ok(self.startup_check(turn, &projection, false)?.at)
+        Ok(self
+            .startup_check(turn, StartupProof::Opening(projection), false)?
+            .at)
+    }
+
+    /// Check a new owner's explicit consent to disclose the saved Tool results.
+    pub fn tool_retry_at(&self, turn: u64, digest: [u8; 32]) -> Result<i64> {
+        Ok(self
+            .startup_check(turn, StartupProof::Tools { turn, digest }, false)?
+            .at)
     }
 
     /// Wait for this exact opening without acquiring a claim. A budget hold needs
@@ -487,7 +511,7 @@ impl SessionHandle {
             .get()
             .map(|policy| policy.changes());
         loop {
-            let check = self.startup_check(turn, &projection, true)?;
+            let check = self.startup_check(turn, StartupProof::Opening(projection), true)?;
             if check.ready {
                 return Ok(());
             }
@@ -506,7 +530,12 @@ impl SessionHandle {
         }
     }
 
-    fn startup_check(&self, turn: u64, projection: &[u8; 32], watch: bool) -> Result<StartupCheck> {
+    fn startup_check(
+        &self,
+        turn: u64,
+        projection: StartupProof,
+        watch: bool,
+    ) -> Result<StartupCheck> {
         let store = self.store();
         if store.inner.mode != StoreMode::OwnerLock {
             return Err(Error::Denied("startup retry requires the exclusive owner"));
@@ -556,7 +585,23 @@ impl SessionHandle {
         turn: u64,
         projection: [u8; 32],
     ) -> Result<Option<RetryClaim>> {
-        self.claim_opening(turn, "native-startup", now(), Some(projection))
+        self.claim_opening(
+            turn,
+            "native-startup",
+            now(),
+            Some(StartupProof::Opening(projection)),
+        )
+    }
+
+    /// Bind one answer-only retry to this failed Turn, not an opening fork.
+    /// The owner must reauthorize disclosure and project with live native grants.
+    pub fn claim_tool_retry(&self, turn: u64, digest: [u8; 32]) -> Result<Option<RetryClaim>> {
+        self.claim_opening(
+            turn,
+            "native-tools",
+            now(),
+            Some(StartupProof::Tools { turn, digest }),
+        )
     }
 
     fn claim_opening(
@@ -564,7 +609,7 @@ impl SessionHandle {
         turn: u64,
         client_id: &str,
         at: i64,
-        startup: Option<[u8; 32]>,
+        startup: Option<StartupProof>,
     ) -> Result<Option<RetryClaim>> {
         let branch = self.branch()?;
         self.store().claim_retry(
@@ -609,13 +654,84 @@ pub struct RetryClaim {
     pub(crate) fence: RetryFence,
 }
 
+pub(crate) struct Funding<'a> {
+    pub scope: &'a crate::store_scope::StoreScope,
+    pub handle: &'a SessionHandle,
+    pub hint: &'a str,
+    pub selection: &'a aw_agent_core::ProviderSelection,
+    pub branch: BranchInfo,
+    pub depleted_at: i64,
+    pub observed_at: i64,
+}
+
+impl Funding<'_> {
+    fn require_in(&self, tx: &Connection, operation: &str, attempts: u32) -> Result<i64> {
+        crate::chat_budget::require_owner_scope(tx, self.scope)?;
+        self.selection.revalidate()?;
+        let session = self.handle.session_id();
+        let branch = &self.branch;
+        let actor = self.handle.actor();
+        let checked_at = now();
+        let (epoch, floor): (u64, Option<i64>) = db(tx.query_row(
+            "SELECT o.origin_writer_epoch,json_extract(h.action_json,'$.provider_not_before')
+             FROM llm_operations o JOIN runs r ON r.operation_id=o.id
+             JOIN recovery_hints h ON h.operation_id=o.id AND h.session_id=o.session_id AND h.branch_id=r.branch_id
+             JOIN branches b ON b.session_id=r.session_id AND b.id=r.branch_id
+             WHERE o.id=?1 AND r.attempt_no=?2 AND h.id=?3 AND h.state='open' AND h.kind='llm_unknown'
+               AND h.created_at<=?9 AND ?9<?4 AND ?4<=?5 AND ?4>=?5-60000000
+               AND b.head=?10 AND b.revision=?11
+               AND json_extract(h.action_json,'$.run_id')=r.id
+               AND json_extract(h.action_json,'$.provider_failure')='credit_exhausted'
+               AND r.session_id=?6 AND r.branch_id=?7 AND r.identity_json=?8
+               AND r.identity_json=o.identity_json AND o.routing_operation_id IS NULL
+               AND r.status='failed' AND r.attach_status='attached' AND b.head=r.final_node AND b.active_run IS NULL
+               AND r.produced_from_writer_epoch=o.origin_writer_epoch AND r.owner_store_generation=1
+               AND (SELECT value FROM store_meta WHERE key='restore_generation')='1'
+               AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=o.session_id)
+               AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=o.id)",
+            params![operation, attempts, self.hint, self.observed_at, checked_at, session,
+                    branch.id, json(self.selection.identity())?, self.depleted_at, branch.head, branch.revision],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional())?.ok_or(Error::Conflict("no current credit hold for this funding observation"))?;
+        crate::workspace_writer::verify_writer_epoch_for_session(tx, session, epoch)?;
+        crate::history_owner::source::require_private_audience(
+            tx,
+            session,
+            &crate::session_owner_user(tx, session)?,
+        )?;
+        require_retry_admission_in(tx, actor, session, operation)?;
+        Ok(floor.unwrap_or_default())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RetryFence {
     pub client: String,
     pub generation: i64,
     pub next: u32,
     pub ceilings: RetryCeilings,
-    pub startup: Option<[u8; 32]>,
+    pub startup: Option<StartupProof>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StartupProof {
+    Opening([u8; 32]),
+    Tools { turn: u64, digest: [u8; 32] },
+}
+
+impl StartupProof {
+    pub(crate) fn digest(self) -> [u8; 32] {
+        match self {
+            Self::Opening(digest) | Self::Tools { digest, .. } => digest,
+        }
+    }
+
+    pub(crate) fn tool_turn(self) -> Option<u64> {
+        match self {
+            Self::Tools { turn, .. } => Some(turn),
+            Self::Opening(_) => None,
+        }
+    }
 }
 
 // permits_claim_in separately proves positive non-dispatch for every attempt.
@@ -625,7 +741,7 @@ pub(crate) fn require_startup_in(
     operation: &str,
     policy: &RetryPolicy,
     limits: RetryCeilings,
-    projection: &[u8; 32],
+    proof: StartupProof,
 ) -> Result<()> {
     if policy.mode != RetryMode::Autonomous
         || policy.retry_unknown
@@ -634,6 +750,15 @@ pub(crate) fn require_startup_in(
     {
         return Err(Error::Denied("operation has no automatic restart consent"));
     }
+    let projection = match proof {
+        StartupProof::Tools { turn, digest } => {
+            if read_round::require_in(c, operation, &digest)? != turn {
+                return Err(Error::Conflict("Tool checkpoint Turn changed"));
+            }
+            return Ok(());
+        }
+        StartupProof::Opening(digest) => digest,
+    };
     let (session, epoch, exact):(String,u64,bool)=db(c.query_row(
         "SELECT o.session_id,o.origin_writer_epoch,
                 o.routing_operation_id IS NULL AND (SELECT value FROM store_meta WHERE key='restore_generation')='1'
@@ -665,7 +790,12 @@ pub(crate) fn require_startup_in(
 impl RetryClaim {
     /// Require the same effect-free projection again after a branch switch.
     pub fn startup_projection(&self) -> Option<[u8; 32]> {
-        self.fence.startup
+        self.fence.startup.map(StartupProof::digest)
+    }
+
+    /// A positive result forbids an opening fork or new Tool execution.
+    pub fn tool_turn(&self) -> Option<u64> {
+        self.fence.startup.and_then(StartupProof::tool_turn)
     }
 
     pub fn operation(&self) -> &DurableOperation {
@@ -2106,7 +2236,7 @@ impl SessionStore {
             }
         }
         let next = attempts + 1;
-        db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',due_at=NULL,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,next,now()]))?;
+        db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,next_attempt_no,updated_at) VALUES(?1,1,'waiting_user',?2,?3) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='waiting_user',next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,next,now()]))?;
         let txid = tx_id()?;
         commit_event(
             &tx,
@@ -2126,6 +2256,16 @@ impl SessionStore {
         actor: &PrincipalId,
         operation: &str,
         now_micros: i64,
+    ) -> Result<DurableOperation> {
+        self.rearm_retry(actor, operation, now_micros, None)
+    }
+
+    pub(crate) fn rearm_retry(
+        &self,
+        actor: &PrincipalId,
+        operation: &str,
+        now_micros: i64,
+        funding: Option<Funding<'_>>,
     ) -> Result<DurableOperation> {
         let mut c = self.connection()?;
         let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
@@ -2157,11 +2297,22 @@ impl SessionStore {
                 "inspect unresolved effects before scheduling an autonomous retry",
             ));
         }
-        // Explicit rescheduling is for the existing post-inspection path.
-        // Do not turn a live credit/credential/Stop hold, an attachment
-        // conflict or a cancelled schedule into a fresh autonomous retry.
-        // An older effects hint cannot restore a terminal failure's lost classification.
-        let inspected: bool = db(tx.query_row(
+        let mut floor = 0;
+        let mut limits = RetryCeilings::default();
+        if let Some(observation) = &funding {
+            limits = observation.handle.retry_ceilings();
+            if p.restart != Restart::RetryLast
+                || limits.restart.is_some_and(|v| v < Restart::RetryLast)
+            {
+                return Err(Error::Denied("no autonomous funding restart consent"));
+            }
+            floor = observation.require_in(&tx, operation, attempts)?;
+        } else {
+            // Explicit rescheduling is for the existing post-inspection path.
+            // Do not turn a live credit/credential/Stop hold, an attachment
+            // conflict or a cancelled schedule into a fresh autonomous retry.
+            // An older effects hint cannot restore a terminal failure's lost classification.
+            let inspected: bool = db(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN recovery_hints h ON h.operation_id=r.operation_id
               AND json_extract(h.action_json,'$.run_id')=r.id
              WHERE r.operation_id=?1 AND r.attempt_no=?2 AND r.status='interrupted'
@@ -2170,10 +2321,11 @@ impl SessionStore {
                    AND json_extract(e.payload,'$.record.outcome') IN ('failed_or_cancelled','stream_rejected'))
                AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1))",
             params![operation,attempts], |r| r.get(0)))?;
-        if !inspected {
-            return Err(Error::Conflict(
-                "no interrupted autonomous attempt awaits post-inspection scheduling",
-            ));
+            if !inspected {
+                return Err(Error::Conflict(
+                    "no interrupted autonomous attempt awaits post-inspection scheduling",
+                ));
+            }
         }
         require_retry_inputs_in(&tx, &session, operation, None)?;
         let at = if p.max_elapsed_ms.is_some() {
@@ -2181,9 +2333,13 @@ impl SessionStore {
         } else {
             now_micros
         };
-        let due = p.due_at(at, attempts);
-        p.bounds()
-            .require_in(&tx, operation, &p.mode, attempts, due)?;
+        let due = p.due_at(at, attempts).max(floor);
+        p.require_retry_in(&tx, operation, attempts, limits, due)?;
+        if let Some(observation) = funding {
+            observation.selection.revalidate()?;
+            db(tx.execute("UPDATE recovery_hints SET state='resolved',resolved_at=?2 WHERE id=?1 AND state='open'",
+                params![observation.hint, now()]))?;
+        }
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,due_at,next_attempt_no,updated_at) VALUES(?1,1,'scheduled',?2,?3,?4) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='scheduled',due_at=excluded.due_at,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,due,attempts+1,now()]))?;
         db(tx.execute(
             "UPDATE llm_operations SET state='retry_scheduled' WHERE id=?1",
@@ -2203,6 +2359,7 @@ impl SessionStore {
         )?;
         db(tx.commit())?;
         drop(c);
+        self.signal_event_wake();
         self.durable_operation(actor, operation)
     }
     /// Disarm a pending retry of this exact Turn, including a claim whose
@@ -2303,25 +2460,27 @@ impl SessionStore {
         actor: &PrincipalId,
         operation: &str,
         ceilings: RetryCeilings,
-        startup: Option<&[u8; 32]>,
+        startup: Option<StartupProof>,
     ) -> Result<(RetryPolicy, Option<ChatBudgetBlock>)> {
         let (session, _, policy, original) = retryable_operation_in(tx, actor, operation)?;
         require_retry_actor(actor, &original)?;
         policy.validate()?;
-        if !policy.permits_claim_in(tx, operation)? {
-            return Err(Error::Denied("operation has no autonomous retry authority"));
+        if let Some(proof) = startup {
+            require_startup_in(tx, operation, &policy, ceilings, proof)?;
         }
         crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
         let branch = require_retry_admission_in(tx, actor, &session, operation)?;
-        require_retry_inputs_in(tx, &session, operation, None)?;
+        if startup.and_then(StartupProof::tool_turn).is_none() {
+            if !policy.permits_claim_in(tx, operation)? {
+                return Err(Error::Denied("operation has no autonomous retry authority"));
+            }
+            require_retry_inputs_in(tx, &session, operation, None)?;
+        }
         let info = session_in(tx, &session)?;
         if context::needs_reconciliation_in(tx, &info)? {
             return Err(Error::Denied(
                 "inspect unresolved effects before claiming an autonomous retry",
             ));
-        }
-        if let Some(proof) = startup {
-            require_startup_in(tx, operation, &policy, ceilings, proof)?;
         }
         let block = self.chat_budget_block(
             tx,
@@ -2344,7 +2503,7 @@ impl SessionStore {
         at: i64,
         target: Option<(crate::agent_owner::AgentKey<'_>, u64)>,
         ceilings: RetryCeilings,
-        startup: Option<[u8; 32]>,
+        startup: Option<StartupProof>,
     ) -> Result<Option<RetryClaim>> {
         if client_id.is_empty() || client_id.len() > 128 {
             return Err(Error::Config("invalid retry client ID".into()));
@@ -2403,13 +2562,7 @@ impl SessionStore {
                     continue;
                 }
                 let operation: String = db(row.get(0))?;
-                let reason = match self.review_retry_in(
-                    &tx,
-                    actor,
-                    &operation,
-                    ceilings,
-                    startup.as_ref(),
-                ) {
+                let reason = match self.review_retry_in(&tx, actor, &operation, ceilings, startup) {
                     Ok((policy, None)) => {
                         break (
                             operation,

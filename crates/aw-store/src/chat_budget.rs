@@ -81,7 +81,7 @@ impl Drop for ChatBudgetOwner {
     }
 }
 
-fn require_owner_scope(c: &Connection, scope: &StoreScope) -> Result<()> {
+pub(crate) fn require_owner_scope(c: &Connection, scope: &StoreScope) -> Result<()> {
     if StoreScope::load(c)? != *scope {
         return Err(Error::Conflict("chat budget owner no longer current"));
     }
@@ -102,10 +102,37 @@ pub struct ChatBalance {
     pub renews_at: Option<i64>,
 }
 
+/// Installing owner's full report, including shared usage. Not a client view.
 #[derive(Debug, Default)]
 pub struct ChatBudgetStatus {
     pub balances: Vec<ChatBalance>,
     pub block: Option<ChatBudgetBlock>,
+}
+
+/// Private next-Turn projection. Renewals are UTC Unix microseconds, not a
+/// promise of admission. Only the effective denial can describe a shared cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatBudgetView {
+    Balance {
+        scope: ChatScope,
+        limit: ChatLimit,
+        period: Period,
+        used: u64,
+        reserved: u64,
+        /// None if accounting evidence is incomplete.
+        remaining: Option<u64>,
+        renews_at: Option<i64>,
+    },
+    Blocked {
+        reason: &'static str,
+        renews_at: Option<i64>,
+    },
+}
+
+enum Report<'a> {
+    Owner(&'a StoreScope, &'a mut Vec<ChatBalance>),
+    Private(&'a mut Vec<ChatBudgetView>),
 }
 
 impl ChatBudgetOwner {
@@ -169,8 +196,44 @@ impl ChatBudgetOwner {
             return Err(Error::Denied("chat budget belongs to a different owner"));
         }
         let mut balances = Vec::new();
-        let block = handle.next_budget(Some((&self.scope, &mut balances)))?;
+        let block = handle.next_budget(Some(Report::Owner(&self.scope, &mut balances)))?;
         Ok(ChatBudgetStatus { balances, block })
+    }
+
+    /// Trusted host attestation after an authorized read-only funding check
+    /// for this exact selection. Both receipt times are Unix microseconds;
+    /// the depleted baseline must not predate the hold.
+    /// Neither settles unknown spend nor grants authority to dispatch.
+    pub fn provider_replenished(
+        &self,
+        handle: &crate::SessionHandle,
+        hint: &crate::RecoveryHint,
+        selection: &aw_agent_core::ProviderSelection,
+        depleted_at: i64,
+        observed_at: i64,
+    ) -> Result<crate::DurableOperation> {
+        let store = self.store()?;
+        if !store.shares_owner(&handle.store())
+            || hint.session_id != handle.session_id()
+            || selection.identity().actor != *handle.actor()
+        {
+            return Err(Error::Denied("provider observation is for another owner"));
+        }
+        let funding = crate::durability::Funding {
+            scope: &self.scope,
+            handle,
+            hint: &hint.id,
+            selection,
+            branch: handle.branch()?,
+            depleted_at,
+            observed_at,
+        };
+        store.rearm_retry(
+            handle.actor(),
+            &hint.operation_id,
+            crate::now(),
+            Some(funding),
+        )
     }
 
     /// Settle a terminal invocation against its original dispatch period. Exact
@@ -246,10 +309,24 @@ impl crate::SessionHandle {
         self.next_budget(None)
     }
 
-    fn next_budget(
-        &self,
-        report: Option<(&StoreScope, &mut Vec<ChatBalance>)>,
-    ) -> Result<Option<ChatBudgetBlock>> {
+    /// Inspect the next ordinary Turn without reserving it. Only the private
+    /// owner sees balances, and only for this Session and Agent when all
+    /// debits are their own. A single effective block, if any, comes last.
+    pub fn chat_budget_status(&self) -> Result<Vec<ChatBudgetView>> {
+        let mut rows = Vec::new();
+        if let Some(block) = self.next_budget(Some(Report::Private(&mut rows)))? {
+            let Error::Limit(reason) = block.reason else {
+                return Err(block.reason);
+            };
+            rows.push(ChatBudgetView::Blocked {
+                reason,
+                renews_at: block.renews_at,
+            });
+        }
+        Ok(rows)
+    }
+
+    fn next_budget(&self, report: Option<Report<'_>>) -> Result<Option<ChatBudgetBlock>> {
         let store = self.store();
         if store.inner.chat_budgets.get().is_none() {
             return Ok(None);
@@ -278,33 +355,37 @@ impl SessionStore {
         tx: &Connection,
         actor: &PrincipalId,
         agent: crate::agent_owner::AgentKey<'_>,
-        report: Option<(&StoreScope, &mut Vec<ChatBalance>)>,
+        mut report: Option<Report<'_>>,
     ) -> Result<Option<ChatBudgetBlock>> {
         let session = agent.session;
         crate::authorize(tx, session, actor, true)?;
         for permission in [crate::AgentPermission::View, crate::AgentPermission::Submit] {
             crate::agent_owner::authorize_permission(tx, actor, agent, permission)?;
         }
-        let turn = crate::session_in(tx, session)?.next_turn;
-        let balances = if let Some((scope, balances)) = report {
-            require_owner_scope(tx, scope)?;
-            Some(balances)
-        } else {
-            None
-        };
+        let info = crate::session_in(tx, session)?;
+        match &report {
+            Some(Report::Owner(scope, _)) => require_owner_scope(tx, scope)?,
+            // View + Submit alone only authorize the existing denial.
+            Some(Report::Private(_))
+                if info.owner != *actor || !private_audience(tx, session, actor)? =>
+            {
+                report = None;
+            }
+            _ => (),
+        }
         self.evaluate_budget(
             tx,
             ChatStep {
                 session,
                 branch: agent.branch,
-                turn,
+                turn: info.next_turn,
                 actor,
                 retry: None,
             },
             crate::now(),
             None,
             None,
-            balances,
+            report,
         )
     }
 
@@ -482,7 +563,7 @@ impl SessionStore {
         at: i64,
         pipeline: Option<(&str, &str)>,
         replacing: Option<&str>,
-        mut balances: Option<&mut Vec<ChatBalance>>,
+        mut report: Option<Report<'_>>,
     ) -> Result<Option<ChatBudgetBlock>> {
         let Some(policy) = self.inner.chat_budgets.get() else {
             return Ok(None);
@@ -568,9 +649,19 @@ impl SessionStore {
             // Even an undersized lifetime cap may be hiding a missing
             // reservation, which no amount change can repair.
             let lifetime_spend = end.is_none() && !matches!(rule.limit, ChatLimit::Attempts(_));
-            let usage = if (exceeded || rollback || (impossible && !lifetime_spend))
-                && balances.is_none()
-            {
+            // Match the resolved member, not the selector: an unqualified
+            // rule can also bind a delegating Agent or ancestor Session.
+            // A rolled-back window isn't current; the Store-wide timestamp
+            // may only appear on the effective block.
+            let private = !rollback
+                && matches!(report, Some(Report::Private(_)))
+                && match rule.scope {
+                    ChatScope::Session => id == step.session,
+                    ChatScope::Agent => id == step.branch,
+                    _ => false,
+                };
+            let reporting = private || matches!(report, Some(Report::Owner(..)));
+            let usage = if (exceeded || rollback || (impossible && !lifetime_spend)) && !reporting {
                 Usage::default()
             } else {
                 usage(
@@ -585,14 +676,22 @@ impl SessionStore {
                         has_queue_holds,
                         maximum,
                         replacing,
-                        report: balances.is_some(),
+                        report: reporting,
+                        private: private.then_some(step),
                     },
                 )?
             };
             let available = (!usage.unknown)
                 .then(|| limit.saturating_sub(usage.spent).saturating_sub(usage.held));
-            if let Some(report) = &mut balances {
-                report.push(ChatBalance {
+            let renews_at = if impossible || exceeded {
+                None
+            } else if rollback {
+                latest
+            } else {
+                end
+            };
+            match &mut report {
+                Some(Report::Owner(_, rows)) => rows.push(ChatBalance {
                     scope: rule.scope,
                     limit: rule.limit,
                     period: rule.period,
@@ -601,7 +700,19 @@ impl SessionStore {
                     held: usage.held,
                     available,
                     renews_at: end,
-                });
+                }),
+                Some(Report::Private(rows)) if private && !usage.mixed => {
+                    rows.push(ChatBudgetView::Balance {
+                        scope: rule.scope,
+                        limit: rule.limit,
+                        period: rule.period,
+                        used: usage.spent,
+                        reserved: usage.held,
+                        remaining: available,
+                        renews_at,
+                    });
+                }
+                _ => (),
             }
             if !impossible
                 && !exceeded
@@ -611,13 +722,6 @@ impl SessionStore {
             {
                 return Ok(());
             }
-            let renews_at = if impossible || exceeded {
-                None
-            } else if rollback {
-                latest
-            } else {
-                end
-            };
             let awaiting_settlement = !impossible
                 && !exceeded
                 && !rollback
@@ -801,6 +905,19 @@ impl SessionStore {
     }
 }
 
+fn private_audience(c: &Connection, session: &str, actor: &PrincipalId) -> Result<bool> {
+    let Some(user) = crate::user_for_principal(c, actor)? else {
+        return Ok(false);
+    };
+    match crate::history_owner::source::require_private_audience(c, session, &user)
+        .and_then(|_| crate::context::authorize_tree(c, session, actor))
+    {
+        Ok(()) => Ok(true),
+        Err(Error::Denied(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 // Native Run links are unique, but retries share an operation.
 fn pipeline_link(
     c: &Connection,
@@ -832,6 +949,7 @@ struct Usage {
     // Only the trusted settlement owner can release these holds.
     terminal_held: u64,
     unknown: bool,
+    mixed: bool,
 }
 
 struct Window<'a> {
@@ -841,6 +959,7 @@ struct Window<'a> {
     maximum: u64,
     replacing: Option<&'a str>,
     report: bool,
+    private: Option<ChatStep<'a>>,
 }
 
 fn usage(
@@ -926,8 +1045,19 @@ fn usage(
     } else {
         ""
     };
+    // The current audience cannot vouch for historical actors, sibling
+    // branches, retry forks or delegated Runs. Mark the exact accounting
+    // rows, including live permits, instead of subtracting hidden debits.
+    let (mixed_count, mixed_row) = if window.private.is_some() {
+        let other = "r.session_id IS NOT ?9 OR r.branch_id IS NOT ?10
+            OR json_extract(r.identity_json,'$.actor') IS NOT ?11
+            OR (e.seq IS NOT NULL AND json_extract(e.payload,'$.identity.actor') IS NOT ?11)";
+        (format!(",coalesce(max({other}),0)"), format!(",{other}"))
+    } else {
+        Default::default()
+    };
     let pending = format!(
-        "{queue}SELECT count(*) FROM runs r
+        "{queue}SELECT count(*){mixed_count} FROM runs r
          LEFT JOIN run_events e ON e.run_id=r.id AND e.kind='invocation_started'
          WHERE r.status='running' AND e.seq IS NULL AND r.id IS NOT ?7 AND {predicate}"
     );
@@ -940,8 +1070,9 @@ fn usage(
     };
     let filter = format!("WHERE e.kind='invocation_started' AND e.created_at>=?4 AND {predicate}");
     let sql = match amounts {
+        None if window.private.is_some() => format!("SELECT count(*){mixed_count} FROM runs r JOIN run_events e ON e.run_id=r.id {filter}"),
         None => format!("SELECT count(*) FROM (SELECT 1 FROM runs r JOIN run_events e ON e.run_id=r.id {filter} LIMIT ?5)"),
-        Some(columns) => format!("SELECT {columns},i.state<>'started' FROM runs r JOIN run_events e ON e.run_id=r.id
+        Some(columns) => format!("SELECT {columns},i.state<>'started'{mixed_row} FROM runs r JOIN run_events e ON e.run_id=r.id
             LEFT JOIN invocation_receipts i ON i.run_id=r.id AND i.ordinal=json_extract(e.payload,'$.ordinal') {filter}"),
     };
     let mut statement = db(c.prepare_cached(&sql))?;
@@ -955,24 +1086,34 @@ fn usage(
         stop,
         narrow,
         window.replacing,
-        window.checked_at
+        window.checked_at,
+        window.private.map(|step| step.session),
+        window.private.map(|step| step.branch),
+        window.private.map(|step| step.actor.as_str())
     ];
+    let count = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(u64, bool)> {
+        Ok((r.get(0)?, window.private.is_some() && r.get(1)?))
+    };
     let mut pending = db(c.prepare_cached(&pending))?;
     let pending_args = &args[..pending.parameter_count()];
-    let provisional: u64 = db(pending.query_row(pending_args, |r| r.get(0)))?;
+    let (provisional, mixed) = db(pending.query_row(pending_args, count))?;
     let args = &args[..statement.parameter_count()];
     let mut usage = Usage {
         held: provisional
             .checked_mul(window.maximum)
             .ok_or(Error::Limit("chat spend exceeds accounting range"))?,
+        mixed,
         ..Usage::default()
     };
     if amounts.is_none() {
-        usage.spent = db(statement.query_row(args, |r| r.get(0)))?;
+        let (spent, mixed) = db(statement.query_row(args, count))?;
+        usage.spent = spent;
+        usage.mixed |= mixed;
         return Ok(usage);
     }
     let mut rows = db(statement.query(args))?;
     while let Some(row) = db(rows.next())? {
+        usage.mixed |= window.private.is_some() && db(row.get(3))?;
         let (total, debit) = if let Some(settled) = db(row.get::<_, Option<u64>>(0))? {
             (&mut usage.spent, settled)
         } else if let Some(hold) = db(row.get::<_, Option<u64>>(1))? {
@@ -1008,4 +1149,189 @@ fn exhausted_error(scope: ChatScope) -> Error {
         ChatScope::Step => "Step chat attempt budget exhausted",
         ChatScope::Turn => "Turn chat attempt budget exhausted",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness_binding::tests::{create, turn_start};
+    use aw_agent_core::{JournalEntry, TurnJournal};
+    use ChatBudgetView::{Balance, Blocked};
+
+    fn rule(scope: ChatScope, limit: ChatLimit) -> ChatBudget {
+        ChatBudget {
+            scope,
+            id: None,
+            workspace: None,
+            default: false,
+            limit,
+            period: Period::Total,
+        }
+    }
+
+    fn intent(actor: &PrincipalId) -> JournalEntry {
+        JournalEntry::InvocationStarted {
+            ordinal: 1,
+            identity: turn_start(actor).identity,
+            tool_declarations: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn private_status_tracks_holds_starts_and_live_limits() -> Result<()> {
+        let store = SessionStore::in_memory()?;
+        let actor = PrincipalId::new("local")?;
+        let (session, branch, _) = create(&store, &actor, &std::env::temp_dir());
+        let (_, handle) = store.activate(&actor, &session.id, &branch.id)?;
+        assert!(handle.chat_budget_status()?.is_empty());
+        let base = ChatBudget {
+            default: true,
+            ..rule(ChatScope::Session, ChatLimit::Attempts(10))
+        };
+        let mut rules = [
+            ChatBudget {
+                id: Some(session.id.clone()),
+                limit: ChatLimit::Attempts(2),
+                ..base.clone()
+            },
+            base,
+            ChatBudget {
+                id: Some(branch.id),
+                period: Period::Daily,
+                ..rule(ChatScope::Agent, ChatLimit::Tokens(100))
+            },
+            rule(ChatScope::Store, ChatLimit::Attempts(1)),
+        ];
+        let maximum = ChatSpend {
+            tokens: Some(20),
+            usd_micros: None,
+        };
+        let owner = store.install_bounded_chat_budgets(&rules, maximum)?;
+        handle.begin(turn_start(&actor)).await?;
+        let pending = handle.chat_budget_status()?;
+        let [session, agent, block] = pending.as_slice() else {
+            panic!("unexpected private status: {pending:?}");
+        };
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            serde_json::json!({
+                "kind": "balance", "scope": "session", "limit": {"attempts": 2},
+                "period": "total", "used": 0, "reserved": 1, "remaining": 1, "renews_at": null
+            })
+        );
+        assert!(matches!(
+            agent,
+            Balance {
+                scope: ChatScope::Agent,
+                reserved: 20,
+                remaining: Some(80),
+                renews_at: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(block).unwrap(),
+            serde_json::json!({
+                "kind": "blocked", "reason": "Store chat attempt budget exhausted", "renews_at": null
+            })
+        );
+        handle.append(1, intent(&actor)).await?;
+        rules[2].limit = ChatLimit::Tokens(19);
+        rules[3].limit = ChatLimit::Attempts(5);
+        owner.update_limits(&owner.rules()?, &rules)?;
+        let status = handle.chat_budget_status()?;
+        let [session, agent, block] = status.as_slice() else {
+            panic!("unexpected private status: {status:?}");
+        };
+        assert!(matches!(
+            session,
+            Balance {
+                used: 1,
+                reserved: 0,
+                ..
+            }
+        ));
+        // Even a new day cannot accommodate the trusted maximum.
+        assert!(matches!(
+            agent,
+            Balance {
+                limit: ChatLimit::Tokens(19),
+                renews_at: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            *block,
+            Blocked {
+                reason: "one chat request exceeds the entire budget",
+                renews_at: None,
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_shared_audience_or_sibling_debit_never_grants_totals() -> Result<()> {
+        let store = SessionStore::in_memory()?;
+        let actor = PrincipalId::new("local")?;
+        let (session, branch, _) = create(&store, &actor, &std::env::temp_dir());
+        let sibling = store.fork(&actor, &session.id, "other", &session.root_node)?;
+        let (_, main) = store.activate(&actor, &session.id, &branch.id)?;
+        let (_, other) = store.activate(&actor, &session.id, &sibling.id)?;
+        let rules = [
+            rule(ChatScope::Session, ChatLimit::Attempts(1)),
+            rule(ChatScope::Agent, ChatLimit::Attempts(3)),
+        ];
+        let owner = store.install_bounded_chat_budgets(&rules, ChatSpend::default())?;
+        main.begin(turn_start(&actor)).await?;
+        let block = Blocked {
+            reason: "Session chat attempt budget exhausted",
+            renews_at: None,
+        };
+        let visible = [
+            Balance {
+                scope: ChatScope::Agent,
+                limit: ChatLimit::Attempts(3),
+                period: Period::Total,
+                used: 0,
+                reserved: 0,
+                remaining: Some(3),
+                renews_at: None,
+            },
+            block,
+        ];
+        assert_eq!(other.chat_budget_status()?, visible);
+        main.append(1, intent(&actor)).await?;
+        assert_eq!(other.chat_budget_status()?, visible);
+        assert_eq!(owner.status(&other)?.balances[0].spent, 1);
+        let reader = PrincipalId::new("reader")?;
+        store.grant(&actor, &session.id, &reader, Some(false))?;
+        assert_eq!(main.chat_budget_status()?, [block]);
+        assert_eq!(owner.status(&main)?.balances.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_private_audience_does_not_prove_the_invocation_actor() -> Result<()> {
+        let store = SessionStore::in_memory()?;
+        let actor = PrincipalId::new("local")?;
+        let (session, branch, _) = create(&store, &actor, &std::env::temp_dir());
+        let alias = crate::stable_user_principal(&store.current_user(&actor)?.user_id)?;
+        let (_, original) = store.activate(&actor, &session.id, &branch.id)?;
+        let (_, linked) = store.activate(&alias, &session.id, &branch.id)?;
+        let owner = store.install_bounded_chat_budgets(
+            &[rule(ChatScope::Agent, ChatLimit::UsdMicros(100))],
+            ChatSpend {
+                tokens: None,
+                usd_micros: Some(30),
+            },
+        )?;
+        assert_eq!(original.chat_budget_status()?.len(), 1);
+        linked.begin(turn_start(&alias)).await?;
+        assert!(original.chat_budget_status()?.is_empty());
+        linked.append(1, intent(&alias)).await?;
+        assert!(original.chat_budget_status()?.is_empty());
+        assert_eq!(owner.status(&original)?.balances[0].held, 30);
+        Ok(())
+    }
 }

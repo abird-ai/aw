@@ -77,6 +77,25 @@ pub(crate) fn registered_in(
         .ok_or(Error::Conflict("private browser follow-up changed"))
 }
 
+// A local composer Send deliberately has no browser editor registration.
+// Bind custody to the original settled prompt instead, never to a bare Turn.
+pub(super) fn composer_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    agent: AgentKey<'_>,
+    id: &str,
+    request: &str,
+) -> Result<Registration> {
+    db(c.query_row(
+        "SELECT w.seq,r.turn_id FROM web_requests w
+         JOIN runs r ON r.id=w.native_run_id AND r.session_id=w.session_id AND r.branch_id=w.branch_id
+         WHERE w.actor=?1 AND w.session_id=?2 AND w.branch_id=?3 AND w.request_id=?4 AND w.state='settled'
+           AND EXISTS(SELECT 1 FROM self_followups WHERE queue_id=?5 AND web_receipt IS NULL)",
+        params![actor.as_str(),agent.session,agent.branch,request,id],
+        |row| Ok(Registration {request:request.into(), after:row.get(1)?, settled:true, receipt:row.get(0)?}),
+    ).optional())?.ok_or(Error::Conflict("local follow-up predecessor changed"))
+}
+
 // Grant revisions are pool-local. Even equal ordinals after a restart
 // require a new local registration, not an implicit mailbox handoff.
 fn original_process_in(
@@ -524,17 +543,45 @@ impl crate::SessionHandle {
         })
     }
 
+    /// Copy an unstarted local composer delivery, retaining both original
+    /// receipts for a lost reply. No browser registration or native edit grant.
+    pub fn copy_composer_delivery(&self, id: &str, revision: u64, request: &str) -> Result<String> {
+        self.copy_delivery(id, revision, Some(request))
+    }
+
+    /// Require explicit copy confirmation at the client before retirement.
+    pub fn retire_composer_delivery(&self, id: &str, revision: u64, request: &str) -> Result<()> {
+        self.retire_unstarted_followup(id, revision, DeliveryProof::Composer(request), |_| ())
+    }
+
+    /// Close the original witnessed delivery without starting another Turn.
+    pub fn reconcile_composer_delivery(
+        &self,
+        id: &str,
+        revision: u64,
+        request: &str,
+    ) -> Result<crate::InputExecution> {
+        self.reconcile_followup(id, revision, DeliveryProof::Composer(request))
+    }
+
     /// Close only a proven missed settlement at the current Accepted revision.
     /// The web receipt belongs to the predecessor, not the queued Run.
     pub fn reconcile_web_followup(&self, id: &str, revision: u64) -> Result<crate::InputExecution> {
-        self.reconcile_followup(id, revision, Editor::Web)
+        self.reconcile_followup(id, revision, DeliveryProof::Web)
     }
 
     /// Copy a proven unstarted delivery as literal draft text. A lost reply
     /// leaves both receipts and the encrypted original intact.
     pub fn recover_web_followup(&self, id: &str, revision: u64) -> Result<String> {
+        self.copy_delivery(id, revision, None)
+    }
+
+    fn copy_delivery(&self, id: &str, revision: u64, request: Option<&str>) -> Result<String> {
         self.read_web_queue(|store, c, agent, editor| {
-            let original = registered_in(c, self.actor(), agent, id)?;
+            let original = match request {
+                Some(key) => composer_in(c, self.actor(), agent, id, key)?,
+                None => registered_in(c, self.actor(), agent, id)?,
+            };
             let (fact, _) = self_followup_in(c, agent, id, revision, Some(original.after))?;
             editor.require_unstarted_in(c, &original, &fact)?;
             read_text(store, &fact)
@@ -544,7 +591,7 @@ impl crate::SessionHandle {
     /// Only after the user confirms keeping a copy. Reprove pre-Run custody
     /// and inspect the exact delivery without admitting its successor.
     pub fn retire_web_followup(&self, id: &str, revision: u64) -> Result<()> {
-        self.retire_unstarted_followup(id, revision, Editor::Web, |_| ())
+        self.retire_unstarted_followup(id, revision, DeliveryProof::Web, |_| ())
     }
 
     /// Explicit owner preview, not a claim or a transfer out of custody.
