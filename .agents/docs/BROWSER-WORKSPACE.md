@@ -162,11 +162,33 @@ refresh and serving variants.
 
 ## Use AW for daily coding
 
-**Try it offline first.** From the AW checkout with the full Linux build,
-Python 3, Bash, Git, Node, Xvfb and Chrome:
+**Keep a separate Full build.** From the AW checkout on Linux, run
+[build-daily.py](../../scripts/build-daily.py) in the development shell.
+Skip the build step if the daily executable is already present and you
+don't intend to replace it.
 
 ```sh
-AW_BIN="$PWD/target/debug/aw"  # or the absolute path of your current full build
+nix develop --no-write-lock-file -f dev.nix default -c python3 scripts/build-daily.py
+export AW_BIN="$PWD/target/aw-daily/aw"
+export PATH="${AW_BIN%/*}:$PATH"
+aw --version
+```
+
+This is a local development build, not an installation. Ordinary Cargo
+builds don't change it. Rebuild explicitly to update it, including after
+a clean. Existing owners keep running their previous executable until
+reopened. The exports affect only this shell.
+
+In the intended project, use `aw w` for the terminal workspace or
+`aw web --web-mode paired --web-listen 127.0.0.1:0` for the standalone
+browser. Pick the repository, model and permissions before sending.
+The paired Agent with per-write and command approvals below is a
+different launch, not an implicit grant from browsing.
+
+**Try it offline first.** From the AW checkout with Python 3, Bash, Git,
+Node, Xvfb and Chrome:
+
+```sh
 python3 -B examples/sdk-client/test_web_approval.py --aw "$AW_BIN" --chrome "$(command -v google-chrome)"
 ```
 
@@ -176,11 +198,14 @@ test, keeps its output open through a steer and follow-up, answers a question,
 approves one fix, reconnects, retests and checks the dashboard against its source
 turn. It creates and renames a dashboard, generates a separate tool-free
 summary, drops the acceptance reply, switches views and recovers the
-result without a second call or changing the draft. It
-reviews the diff, declines a revert and stops a later Turn. From Minimal,
-it opens Command Center, checks the watched branch's read-only report,
-switches between two private drafts, checks the backward text selection
-and verifies history after an owner restart. On Linux it also opens a fresh
+result without a second call or changing the draft. It reviews the diff
+and declines a revert. From Minimal it opens Command Center, checks the
+watched branch's read-only report and switches between private drafts,
+including a backward selection. It reopens the original Session, stops a
+required question and restarts again to inspect the hold. Declining the
+confirmation leaves the hold in place. Confirming sends nothing. A new
+explicit prompt gets a reply on the same Session without a second edit.
+On Linux it also opens a fresh
 standalone owner in a plain folder and a dirty subdirectory. Files stays
 within the launch folder; Git requires an explicit checkout root. At that
 root it reviews a linked worktree without moving Files. Browsing leaves
@@ -194,8 +219,6 @@ browser owner does not reconstruct observations: even identical bytes
 appear under **Other changes** when Git sees changes but no live owner
 can attribute them. A paired Agent browser has no standalone file history.
 The fixture does not use your repository or test a real model.
-
-The retained A1 handoff binary predates these presets.
 
 **Use your own repository only with an authorized provider.** Set `repo`
 to its absolute path, `MODEL_URL` to the selected local OpenAI-compatible
@@ -230,13 +253,15 @@ daily
   the terminal, then select **Agent**. Inspect **Command output** under a
   Bash result (bounded, plain text). Review each command and proposed
   replacement; check **Git → Changes → Unstaged** after the retest.
-- While the owner runs, reconnect to that URL. For a cold restart, first
-  get the saved ID from another terminal on the same account:
-  `/absolute/path/to/aw attach --server-socket "$XDG_RUNTIME_DIR/abird/aw/daily/owner.sock" --attach-snapshot | python3 -c 'import json,sys; print(json.load(sys.stdin)["saved"]["session_id"])'`.
-  Once idle, stop the original owner. In the launch shell run
-  `daily --session-id "$saved_session_id"` with that ID and pair again.
-  Reopening history is not resuming a live wait. Inspect unknown effects
-  before doing more work. Do not resend an uncertain approval.
+- Reconnect at the same URL while the owner runs. Before switching
+  Agents or stopping this owner, save the Session ID. In another terminal
+  on the same account, run:
+  `"$AW_BIN" attach --server-socket "$XDG_RUNTIME_DIR/abird/aw/daily/owner.sock" --attach-snapshot | python3 -c 'import json,sys; print(json.load(sys.stdin)["saved"]["session_id"])'`.
+- Switching Agents retires the original control socket. Returning to
+  a tab does not restore its authority to answer questions or approve
+  Tools. Once idle, stop the owner. In the launch shell run
+  `daily --session-id "$saved_session_id"` with the saved ID and pair
+  again. Inspect unknown effects. Do not resend an uncertain approval.
 
 ## Find and reuse a prompt
 
@@ -388,7 +413,13 @@ On a private Actor-backed web Turn, an application can grant the native `ask_use
 
 In Conversation, choose a suggestion or type a free-text reply in the question card and select **Send answer**. The main composer keeps its own draft. Reconnecting recovers open questions from the original Turn. The owner binds one answer to each tool call and delivers it at the next eligible steering boundary. An unanswered optional question closes when that Turn ends. A reply carries text and grants no permission to execute an action. [Stock coding workflow](../../examples/sdk-client/test_web_question.py)
 
-For a required question, **Send answer** releases the waiting call. The next model decision receives the reply before selecting a dependent tool. **Skip and end Turn** stops that continuation. **Stop** also ends the Turn. While the required question is waiting, **Queue follow-up** and **Stop** remain available and the browser holds other steering drafts. A failed or cancelled Turn can still require effect inspection. The owner records the interrupted question as a Control call and retains any earlier Process records. By default the stock owner gives a tool up to 30 seconds, or the remaining Turn time if shorter. Refreshing the browser reconnects to the same live wait. After owner restart, the original request and call IDs can recover the recorded outcome. Resuming unanswered work across an owner restart is open.
+For a required question, **Send answer** releases the waiting call. The next model decision receives the reply before selecting a dependent tool. **Skip and end Turn** stops that continuation. **Stop** also ends the Turn. While the required question is waiting, **Queue follow-up** and **Stop** remain available and the browser holds other steering drafts. A failed or cancelled Turn can still require effect inspection. The owner records the interrupted question as a Control call and retains any earlier Process records. By default the stock owner gives a tool up to 30 seconds, or the remaining Turn time if shorter. Refreshing the browser reconnects to the same live wait. After restart, use the original request and call IDs to check the outcome.
+
+If **Stop** interrupted the question, restart the owner on that same
+Session when prompted. Review the interrupted call and all earlier effects
+before choosing **Acknowledge inspected effects**. This records inspection
+for the whole Session. It does not answer the question, send your draft or
+resume the Queue. Start a new prompt explicitly if more work is needed.
 
 ## Approve a native file write
 

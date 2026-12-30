@@ -17,8 +17,11 @@ Base: `3dd3498545e8c5cc023d49237060d5f9625f7815`
 
 ## Uncommitted
 
-**Local build ready.** [Launch, demo and reopen](../../docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
-with `target/aw-daily/aw`. Keep it available for the user and UX owner.
+**Local Full 0.17.0 on L5.** [Launch, demo and reopen](../../docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
+with `target/aw-daily/aw`. Refresh explicitly with
+[`scripts/build-daily.py`](../../../scripts/build-daily.py); ordinary
+Cargo builds leave this copy alone. Live use still needs an authorized
+task, repository and provider.
 A2 and [B](../harness2-parity-2026-12-20/TODO.md) passed offline.
 [Pi host integration](#pi-host-integration) passed for one installed package.
 Native reload and local withdrawal use an explicit set of original Actors
@@ -118,6 +121,14 @@ shared execution, Store or disclosure contracts for these trials.
   authorization. No automatic owner discovery or foreign compatibility claim.
 
 ## Tests and verification
+
+- [x] **Daily Full 0.17.0 · L5 · 2026-12-30.** `scripts/build-daily.py`
+  built and refreshed an independent executable. `test_web_approval.py`:
+  Chrome, HTTP and `--native` passed on this copy. A stopped question
+  blocked switching; switching first retired the socket. Save the ID and
+  reopen the original Agent. Verified inspection without a pending
+  follow-up, then an explicit new answer. One edit throughout. Loopback
+  model and disposable checkout only, not the live-use check.
 
 - [x] **Opt-in owner checks · `f99cbb37`, `b59f50b3`.** Isolated Linux binaries
   from the [workspace run](../session-workspace-ux/TODO.md#tests-and-verification),

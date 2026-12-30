@@ -23,6 +23,16 @@ export PATH="$PWD/target/release:$PATH"
 aw --version
 ```
 
+For [daily coding](.agents/docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
+alongside development, keep a separate Full build. From the checkout:
+
+```sh
+python3 scripts/build-daily.py
+export PATH="$PWD/target/aw-daily:$PATH"
+# In the project you want to work on:
+aw w
+```
+
 The planned Linux x86_64/ARM64 and Apple Silicon downloads use Full.
 Linux-only authorities remain unavailable on macOS. Windows x86_64/ARM64
 downloads use Minimal: inline chat and stateless execution, without
