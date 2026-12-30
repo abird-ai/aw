@@ -248,6 +248,20 @@ fn definition_row_owned(
     definition_row(c, &pipeline_id, revision)
 }
 
+// The caller must first rule out unresolved Agent intent under this writer.
+pub(super) fn expire_run_in(c: &Connection, run_id: &str, at: i64) -> Result<()> {
+    let changed = db(c.execute(
+        "UPDATE pipeline_runs SET state='failed',failure_code='deadline_exceeded',
+                run_revision=run_revision+1,updated_at=?1
+         WHERE id=?2 AND deadline_at<?1 AND state NOT IN ('failed','cancelled','completed')",
+        params![at, run_id],
+    ))?;
+    if changed != 1 {
+        return Err(Error::Conflict("pipeline deadline or state changed"));
+    }
+    Ok(())
+}
+
 fn run_row(c: &Connection, run_id: &str) -> Result<PipelineRunInfo> {
     let row:Option<(String,String,Option<String>,String,Option<String>,Option<String>,String,String,i64,i64,Vec<u8>,Vec<u8>,Option<Vec<u8>>,i64,Option<String>)>=db(c.query_row(
         "SELECT pipeline_id,revision_id,binding_id,actor_user_id,session_id,branch_id,request_id,state,run_revision,next_step_index,input_utf8,current_utf8,output_utf8,deadline_at,failure_code FROM pipeline_runs WHERE id=?1",
@@ -1182,8 +1196,9 @@ impl SessionStore {
             db(tx.commit())?;
             return Ok(PipelineDirective::UnknownExternal { run, attempt });
         }
-        if now() > run.deadline_at {
-            db(tx.execute("UPDATE pipeline_runs SET state='failed',failure_code='deadline_exceeded',run_revision=run_revision+1,updated_at=?1 WHERE id=?2",params![now(),run_id]))?;
+        let at = now();
+        if at > run.deadline_at {
+            expire_run_in(&tx, run_id, at)?;
             run = run_row(&tx, run_id)?;
             db(tx.commit())?;
             return Ok(PipelineDirective::Failed { run });
