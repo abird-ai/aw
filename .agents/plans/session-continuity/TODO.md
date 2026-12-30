@@ -2,7 +2,7 @@
 
 Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
 
-[Proposed behavior and scope](README.md) · [Budget rules](BUDGETS.md) · [Parallel roadmap](../../docs/CURRENT_HANDOFF.md#parallel-delivery)
+[Design and scope](README.md) · [Budget rules](BUDGETS.md) · [Parallel roadmap](../../docs/CURRENT_HANDOFF.md#parallel-delivery)
 
 ## Committed
 
@@ -150,6 +150,16 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   close a proven missed settlement. Native stale control recovery is a
   read-only draft. Verified local IPC supports private filtered history.
 
+### `125df79b` · `72abee72` · `89242d4e` · `cb912476` — restart decisions
+
+- Prove complete public file rounds, including owner updates. Reuse
+  the original result; never infer permission to repeat work.
+- Bind two authorized balance observations to one credit hold. The SDK
+  takes owner-supplied replies, not credentials or inference probes.
+- Inspect lost workers and stopped questions on the original Session.
+  See [restart decisions](#restart-decisions) and the
+  [coding workflow](../../docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding).
+
 ## Recovery boundaries
 
 - [x] **A1 · Provider waits.** Bind typed credit and throttle evidence,
@@ -160,7 +170,7 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   changes or renewal. Private rows show used, held, remaining and next
   renewal without exposing shared totals. Enforce starts in stock hosts;
   hard tokens and money require a bounded executor.
-- [x] **B · Exact checkpoint.** [Read or Read then Edit](../../docs/LLM-RETRY-RECOVERY.md#answer-after-settled-tools),
+- [x] **B · Exact checkpoint.** [Settled native file rounds](../../docs/LLM-RETRY-RECOVERY.md#answer-after-settled-tools),
   terminal non-dispatch and the original request proof. Recheck live
   disclosure, remaining limits and every receipt. No repeated Tool.
 - [x] **C1 · Delivery.** A private local composer can copy proven
@@ -181,18 +191,47 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
 - [x] **F · Coding restart.** Answer on the original branch, optionally
   followed by the pinned, ordered Queue without Tool grants. See checks below.
 
-### Outside the verified recovery boundary
+### Restart decisions
 
-- [ ] Additional providers or Tool sequences require their own exact
-  continuation evidence. Mixed controls, partial output, media, unanswered
-  questions and private provider state are not reconstructed from text.
-- [ ] Cold interrupted delegation needs an intact root allocation and
-  live authority. Do not adopt a new issuer, relaunch external work or
-  convert ambiguous dispatch to an eligible retry. Keep inspection holds.
+- [x] **Public requests.** Exact stock projections for native Ollama,
+  both llama.cpp roots and Ollama Chat. Also qualify tool-free openings
+  for `zerogravity` and `ollama-anthropic`. Pin progress, original declarations,
+  serial calls and ordered Read waves. Preserve proven owner Steer and
+  text Interrupt once, including whole-proposal supersession.
+- [x] **Interrupted delegation.** A live claimant needs the original
+  allocation, issuer and grant. Exclusive restart consumes the allocation;
+  [inspect](../../docs/SDK.md#bind-a-startup-retry) the original receipts
+  and outstanding Inputs instead. Return a proven foreground constructor
+  answer without relaunching work or substituting a later Turn.
+- [x] **Inspection boundary.** Missing or partial receipts, uncertain
+  dispatch, unanswered questions, prompt media, private continuations,
+  unproven controls and non-file effects are not automatic checkpoints.
+  Preserve the original outcome and Queue; no fallback submission.
+  For a stopped required question, a private browser can record Session
+  inspection after restart without a pending follow-up or a new call.
 
 ## Tests and verification
 
-- [x] Final offline integration: formatting, strict all-feature Clippy
+- [x] **2026-12-30 · offline integration.** Before the browser rebuild:
+  Full build, `cargo fmt --all -- --check`, strict all-feature Clippy (core, providers,
+  Store, client, surfaces, CLI), reduced Store and Workspace checks.
+  Selected `cargo test` suites: core 185, providers 184, Store 547,
+  client 39, CLI/HTTP/host 703 passed; five ignored. Four focused Store
+  credit/settlement cases passed again after sharing the hold check.
+  Verified the saved child answer, changed funding authority and reset floor.
+- [x] `python3 tests/native_tui_pty.py -v` (52) and nine offline SDK
+  follow-up and steer journeys passed. Restart after two edits, parallel
+  Reads and supersession preserved the exact request. A denial text
+  mismatch initially blocked Steer. Sharing the live Tool formatter
+  fixed both Steer and text Interrupt without replay.
+- [x] **Daily Full through `837be9fa`.** `node --test tests/web*.test.mjs`
+  (252), Vite bundle comparison and `test_web_approval.py` (Chrome, HTTP,
+  native) passed with the rebuilt browser. The original
+  owner correctly blocked switching after Stop. Reopening exposed a
+  missing inspection action. Verified cancel, confirm and a separate
+  new prompt, with one write. No paid, hosted or two-device qualification.
+
+- [x] Through `acc23b26` offline: formatting, strict all-feature Clippy
   (core, providers, Store, surfaces, client, CLI), reduced Store and
   Workspace checks, Full build. Selected Rust suites: core 185,
   providers 183, Store 547, client 39, CLI/HTTP/host 700; five ignored.

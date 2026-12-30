@@ -22,19 +22,19 @@
   Dotlink publication, further pushes, dispatch, signing policy and
   distribution require separate approval. Later AW Workspace, CLI and
   extension changes are outside both release checks. Keep the daily
-  executable separate. On L5, `target/aw-daily/aw` was present at takeover
-  but missing at the later check. Verify its location before daily use;
-  `target/debug/aw` is not a replacement.
+  executable separate. L5: [build, use and reopen](BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
+  with `target/aw-daily/aw`, not Cargo's mutable `target/debug/aw`.
+  Rebuild after a clean. No shell, service or provider defaults changed.
 
 ## Parallel delivery
 
-**Verified offline:** a saved coding task read one file, edited another
+**Session continuity closed offline:** a saved coding task read one file, edited another
 and lost the owner after a connection refusal. An independent Session
 progressed. Restart with explicit disclosure and Queue consent answered
 from the saved results, then ran both pinned follow-ups in order without
 Tools. No repeated edit. Ambiguous dispatch still requires inspection.
 [Session continuity](../plans/session-continuity/README.md) ·
-[Dependencies and checks](../plans/session-continuity/TODO.md).
+[Verified boundaries](../plans/session-continuity/TODO.md#recovery-boundaries).
 
 Current local scope: [saved-Agent controls](CLI.md#inspect-and-queue-work-on-the-current-agent)
 in the terminal and Workspace include revision-checked edit, move, pull,
@@ -68,19 +68,18 @@ original gesture for lost native composer deliveries. Native control
 recovery copies only a provably unused update.
 [Named recovery](CLI.md#check-named-agents-without-opening-a-terminal)
 checks up to 32 Agents, named or discovered from private opted-in openings.
-Follow releases the owner between checks. For a named Agent only, a
-settled native Read or Read then Edit plus positive non-dispatch can
-qualify for a new answer-only attempt on the original branch. Require
-original consent, live ceilings, new disclosure authority and the exact
-credential-free native Ollama or stock llama.cpp request. Never reconstruct
-a private continuation or replay the Tools. In-flight effects, missing
-checkpoints and cold interrupted delegations remain inspection holds.
+Follow releases the owner between checks. For a named Agent, an exact
+[settled file trace](LLM-RETRY-RECOVERY.md#answer-after-settled-tools)
+and positive non-dispatch can qualify for an answer on the original
+branch. Recheck original consent, budget and fresh disclosure authority.
+Never reconstruct private context or repeat a Tool or control. On worker
+loss, inspect the original allocation and receipts with `aw subagent inspect`.
+A proven constructor answer can survive the worker. Its grant cannot.
 
 Run these outcomes concurrently; the existing plans retain their checklists:
 
 | Track | Independent work | Integration point |
 |---|---|---|
-| Continuity | Provider evidence and policy, [shared budgets and renewal](../plans/session-continuity/BUDGETS.md), recovery and claim analysis, queue controls, client status | Recheck limits before dispatch and on restart. Review durable changes before implementation |
 | [Daily coding](../plans/harness-trial-foundations-2026-12-20/TODO.md) | Concurrent file and Git review, terminal and draft flow, native narrow and browser phone layouts | Exercise the interrupted task above, then owner review on real work |
 | [Multi-Agent](../plans/session-workspace-ux/TODO.md) | Family and concurrent Session navigation, execution roots, follow work from Now to Job, Turn and edit | Consume authorized owner projections. Add controls only on qualified bindings |
 | [Providers](../plans/provider-contracts-2026-12-20/TODO.md) and [harness](../plans/harness2-parity-2026-12-20/TODO.md) | Extended operations, SDK and Pi interoperability, local package lifetime | Share failure and receipt semantics; keep live billing, generated code and H6 gates separate |

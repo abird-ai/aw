@@ -2,10 +2,9 @@
 
 ## Active
 
-- [~] P1 session-continuity — @pvl — verified post-Tool restart, bounded spend, private history and owner sweeps; hold unsupported continuations — [TODO](session-continuity/TODO.md)
 - [~] P1 provider-contracts-2026-12-20 — @pvl — live HTTP controls, snapshots, five strict answer codecs, Ollama images and OpenRouter prompt media; further operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
 - [!] P1 session-workspace-ux — @pvl — foreground waits, file and descendant inspection checked; owner review, wider journeys and authority contracts open — [TODO](session-workspace-ux/TODO.md)
-- [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1 local build ready; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
+- [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1: L5 daily build verified; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)
 - [~] P1 release-readiness — @pvl — 0.17.0 hosted CI, five builds and Linux x86_64 upgrade passed; [other native hosts and distribution](release-readiness/TODO.md) open
 - [!] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — shared AW fixes published; Dotlink pinned locally, consumer publication and native checks open — [TODO](017-shared-runtime-convergence-2026-11-18/TODO.md)
@@ -19,6 +18,7 @@
 
 ## Closed
 
+- [x] session-continuity — `cb912476` — 2026-12-30 — [record](session-continuity/TODO.md)
 - [x] dotlink-tool-port — `0aa9f7c0`, dotlink `18851f9` — 2026-12-27 — Linux port and downstream grep qualification — [record](dotlink-tool-port/TODO.md)
 - [x] pre-017-shared-convergence-2026-11-18 — `792f0b38`, dotlink `4f60bc3` — 2026-12-27 — scoped receipts and page defaults reconciled — [record](pre-017-shared-convergence-2026-11-18/TODO.md)
 - [x] ai-native-toolset-builder-2026-11-15 — `7e6fe20`, dotlink `5381729` — 2026-12-27 — builder and B6 adoption reconciled — [record](ai-native-toolset-builder-2026-11-15/TODO.md)
