@@ -342,6 +342,12 @@ including one tied to a specific Turn. Replay cannot relabel it. Only
 - `recover_unstarted_input` returns a draft only after inspecting the exact
   [abandoned pre-Run delivery](CLI.md#recover-an-interrupted-queue-delivery).
   Keep the returned string literal, not executable as an editor command.
+- After a missed settlement, call
+  `handle.reconcile_accepted_input(id, revision, writer_epoch)?`. It returns
+  the witnessed `InputExecution`, not a draft. Check `status`: a proven
+  failure before dispatch remains unanswered.
+  Close the delivery before authorizing a retry or starting a later Turn.
+  Neither closure nor inspection advances the Queue.
 - `store.published_followup(&caller, origin, key)?` can show a newer Queue
   revision but cannot claim it or attribute its result to the original key.
   Use `handle.pending_followup_revision(id, revision)?` to select that exact
@@ -774,8 +780,10 @@ With `pipelines`, keep the exclusive SQLite owner open. Call
 drive `due.run_id()` with `pipeline_next_prepared` and return the one-use
 handoff with `store.schedule_finish_run_due(due, result.as_ref().err())?`,
 even on failure. Pass the actual error: only a [verified pre-intent limit](STATE.md#scheduled-pipeline-handoff)
-allows another explicit handoff for this run. Neither `schedule_admit_claim`
-nor `schedule_settle_occurrence` grants one.
+allows another explicit handoff for this run. Recoverable claims and
+independent intervals already due at that limit take precedence.
+`at_micros` selects intervals, not the clock for Run expiry. Neither
+`schedule_admit_claim` nor `schedule_settle_occurrence` grants a new handoff.
 
 ### Close an Agent with waiting source Jobs
 
@@ -1887,11 +1895,11 @@ balances, use `install_bounded_chat_budgets` with `ChatSpend::default()`.
   including a lifetime cap without a reset. Always recheck admission.
 - Settle the original Session, Turn and one-based invocation ordinal. Supply
   authoritative actuals for at least one reserved unit. `None` leaves the
-  other hold intact. Exact repeats are idempotent. Active, missing or
-  conflicting reservations are refused. Report overruns in full. The Store
-  refuses new starts under the disproven bound even after renewal; reopen
-  with a corrected bound. Settlement doesn't make an unknown result safe
-  to retry.
+  other hold intact. Exact repeats neither debit again nor wake parked
+  work. The Store refuses active, missing or conflicting reservations.
+  Report overruns in full. A disproven bound blocks new starts even after
+  renewal; reopen with a corrected bound. Settlement doesn't make an
+  unknown result safe to retry.
 
 With any token or USD rule, the SQLite journals refuse unbounded side/title,
 summary and routing classifier attempts, including child routing. This is
@@ -3908,8 +3916,11 @@ binding through admission. Recovery can create `waiting_user` before
 confirmation. Admission requires both the schedule and the original actor's
 `llm.retry_authorized` event for this next attempt. For autonomous work,
 `claim_due_autonomous_retry(&actor, client, at_micros)` returns a Store-bound
-`RetryClaim`. To target one wait on the current Agent instead, use
-`handle.claim_pending_retry(turn, client, at_micros)`. Inspect
+`RetryClaim`. It checks due waits in order, skipping a blocked Session
+without consuming its wait. If all are blocked, it reports the first
+block. To target only one wait on the current Agent, use
+`handle.claim_pending_retry(turn, client, at_micros)`. This never falls
+back to another Session or Turn. Inspect
 `claim.operation()`, revalidate context and live grants, then hold
 `handle.bind_claimed_retry(&claim)?` through admission. Use
 `abandon_retry_claim(&actor, &claim)` on a proven pre-admission refusal.

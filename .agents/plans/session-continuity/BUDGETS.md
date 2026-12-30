@@ -8,7 +8,11 @@ Owner: @pvl
 **Target behavior.** The [current contract](../../docs/STATE.md#chat-attempt-budgets)
 supports UTC and anchored windows, with monetary limits only for
 [bounded executors](../../docs/SDK.md#bound-chat-spend-in-sqlite).
-Unattended resumption and local time zones remain proposals.
+The installing owner can change amounts without resetting balances.
+A new settlement wakes observers; repeating the same receipt doesn't.
+[Armed startup](../../docs/CLI.md#try-one-due-retry-at-startup) can wait
+for a known reset without shortening provider backoff. General unattended
+resumption and local time zones remain proposals.
 
 Give a Session $5 a day. At the
 limit, stop advancing the Agent, keep its work and follow-ups, and show when

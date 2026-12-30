@@ -762,18 +762,25 @@ controls, and unresolved effects can block either command.
   Session. `Claimed` requires no Actor Input yet or only its matching
   `Prepared` Input; `Accepted` requires the matching `Accepted` Input.
   Recovery marks the Queue and any matching Input `Inspected` together.
-- **After completion**, `/pending reconcile ID REV` closes only an unedited,
-  unmoved `Accepted` delivery (rev `3`). The journal must link that exact
-  Input (`Dispatching` or `Settled`) to the Session's latest Run, `Completed`
-  and `Attached` at the current branch head. Only one direct text request
-  with a confirmed answer qualifies: no Tool calls, controls or retries.
-  Reconciliation marks the Queue `Settled`, settling the Input if needed,
-  without returning a draft. If vault cleanup fails, recheck `/pending`:
-  settlement may have committed.
+- **After a Run**, `/pending reconcile ID REV` closes the exact `Accepted`
+  revision. Any edits or moves must be traceable from the original
+  publication through the claim. The journal must link that exact Input
+  (`Dispatching` or `Settled`) to the Session's latest Run, `Attached` at
+  the branch head. No Tools, later controls or new logical attempts.
+  - **Completed:** one direct request with a confirmed answer.
+  - **Failed:** every invocation must prove it never dispatched. No scheduled,
+    claimed or authorized retry. The unanswered prompt stays in `/history`;
+    use `/prompts all` and Ctrl+P to recall it.
+  - Reconciliation marks the Queue `Settled`, settling the Input if needed.
+    It doesn't return a draft. If vault cleanup fails, recheck `/pending`:
+    settlement may have committed.
 
-Neither command retries, requeues or advances later messages.
+Neither command retries, requeues or advances later messages. Close a
+missed settlement before advancing the Session, even on a sibling Agent.
+If a retry wait blocks settlement, inspect it first. `/pending stop TURN`
+cancels the wait without removing the unanswered prompt.
 [`/pending retry TURN`](#scheduled-opening-step-retries) requests a new attempt.
-If dispatch or effects are uncertain, or a Run lacks that completion proof,
+If dispatch or effects are uncertain, or a Run lacks that evidence,
 inspect the original receipts instead. Don't resend.
 
 Both **pull** and **recover** need the matching SecretStore key, encrypted
@@ -835,7 +842,7 @@ cannot grant a retry the original policy disallowed.
 - In the **standalone Agent terminal**, `/pending retry TURN` selects one
   due autonomous wait by Turn, not an interactive `/retry` offer. It needs
   neither `retry-last` nor startup request evidence. The original provider
-  needn't be Ollama. A routed retry must reuse the original decision.
+  needn't support startup. A routed retry must reuse the original decision.
   Under `retry-last` it can record evidence for its own attempt, never
   supply missing evidence for an earlier one.
 
@@ -885,11 +892,13 @@ and `--tui-mode`. No prompt, provider override, other action or grant.
   use the fork's ref and Turn.
 - **Startup only:** use the exclusive owner of the original, unrestored
   SQLite Store, the original writer epoch and an owner-private Session
-  including all its Agents. Only the direct, credential-free native Ollama
-  adapter supports this in the stock CLI (standard headers, no API key,
-  OAuth, custom CA or Cloud preset). Use the live default selection and
-  plain text history. No routing, Tools, Hooks, harness, extra context or
-  configured compaction, even a configured `off` method.
+  including all its Agents. Use a direct, credential-free connection with
+  standard headers: native Ollama (not Cloud), or llama.cpp Chat Completions
+  at `http://127.0.0.1:8080/v1` or `http://localhost:8080/v1`. A profile
+  name alone doesn't qualify. No API key, OAuth or custom CA. Use the live
+  default selection and plain text history. No routing, Tools, Hooks,
+  harness, extra context or configured compaction, even a configured
+  `off` method.
 - A wait alone doesn't prove [startup eligibility](LLM-RETRY-RECOVERY.md#native-startup-recovery).
   The exact request and full identity must match evidence from **every**
   attempt. Positional prompts, named commands, queued Inputs, Workspace,
@@ -1423,11 +1432,13 @@ Schedules are bounded interval triggers over an already-authorized **active call
 
 If `aw schedule occurrences SCHEDULE` shows `admitted` with reason
 `limit before first Agent intent`, address the limit and invoke
-`aw schedule run-due` again. It checks [eligible runs](STATE.md#scheduled-pipeline-handoff)
-before new intervals, preserving the occurrence, run, completed checks and
-transforms, and cadence. A bare `admitted` row, owner loss, hold or
-cancellation doesn't authorize another dispatch. Neither reopening nor
-budget renewal runs it.
+`aw schedule run-due` again. An [eligible run](STATE.md#scheduled-pipeline-handoff)
+keeps its occurrence, completed checks and transforms, and cadence.
+An earlier claim or another schedule already due when this run stopped
+can go first. If the run expires, the driver can close it as failed at
+the next interval; it never restarts that occurrence. A bare `admitted`
+row, owner loss, hold or cancellation doesn't authorize another dispatch.
+Neither reopening nor budget renewal runs it.
 
 ## Phase 60 explicit named skills
 
@@ -1635,6 +1646,8 @@ does not pick an older offer, even for identical prompt text. A denied,
 exhausted or consumed retry cannot fall through to a new submission.
 Without a recovery hint, a retryable prompt (for example, a tool-free
 incomplete answer) can still be submitted as a **new operation**.
+A Tool proposal or execution rules out replaying the opening prompt,
+even after inspecting its effects.
 
 In both CLI builds, `/retry` rechecks project approval and uses the
 saved prompt without applying the default template again. A failed

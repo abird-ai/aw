@@ -8,7 +8,12 @@ Owner: @pvl
 **Target behavior.** See [implemented scope and open work](TODO.md#uncommitted)
 for the current boundary. [SQLite](../../docs/STATE.md) persists private
 Input evidence and can reserve bounded spend for trusted executors. The
-stock CLI caps chat starts. Reopening never dispatches.
+stock CLI caps chat starts. Ordinary reopen never dispatches.
+[Armed startup](../../docs/CLI.md#try-one-due-retry-at-startup) checks
+one exact opening. [Open Queue](../../docs/BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
+manages a private browser Agent’s pending follow-ups and future admission.
+[Missed deliveries](../../docs/CLI.md#recover-an-interrupted-queue-delivery)
+can close without another model request when the journal proves the result.
 
 Restart the execution owner
 and account for every in-flight item it owned, including unattended work and
@@ -136,6 +141,10 @@ A plugin can identify itself in its own prompt. Keep existing explicit
    does not inherit the queue. Don't advance a different branch or reconstruct
    private continuations, media, approvals or unanswered questions from
    transcript text. If the required checkpoint is missing, preserve and hold.
+   For the first post-Tool case, require a completed Read and a positively
+   undispatched next call. Bind that exact model request, Tool declarations,
+   result and authority at the original boundary. Reject changed grants or
+   a missing provider continuation; never run the Read again to recover it.
 4. **Queue** creates a distinct future Input. Confirm only after durable
    publication. Reconcile lost replies by the same key. Respect the owner's
    stable priority/order, exact targets and holds. Never claim past an

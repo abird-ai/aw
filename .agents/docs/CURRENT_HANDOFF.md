@@ -22,7 +22,9 @@
   Dotlink publication, further pushes, dispatch, signing policy and
   distribution require separate approval. Later AW Workspace, CLI and
   extension changes are outside both release checks. Keep the daily
-  executable unchanged.
+  executable separate. On L5, `target/aw-daily/aw` was present at takeover
+  but missing at the later check. Verify its location before daily use;
+  `target/debug/aw` is not a replacement.
 
 ## Parallel delivery
 
@@ -35,16 +37,30 @@ repeated edit. Another Session must remain usable.
 
 Current local scope: [saved-Agent controls](CLI.md#inspect-and-queue-work-on-the-current-agent)
 in the terminal and Workspace include revision-checked edit, move, pull,
-drop and explicit pre-Run recovery. [SQLite v81](STATE.md) is fresh-only:
+drop and pre-Run recovery. Close a missed delivery before advancing the
+Session. A witnessed answer and a proven failure before dispatch are
+distinct outcomes; neither closure sends anything.
+[SQLite v81](STATE.md) is fresh-only:
 no in-place upgrade. Private Input labels survive authorized reloads.
+[Browser Find](BROWSER-WORKSPACE.md#find-and-reuse-a-prompt) searches an
+idle owner's saved inputs without adding labels to the transcript.
 [Chat budgets](STATE.md#chat-attempt-budgets) cover starts, plus tokens
 and USD with trusted executor bounds. Stock execution supports starts only.
+The installing SDK owner can change amounts without resetting usage.
+Pending retries retain their due time but must fit current host limits.
+An owner-wide claim can skip a blocked Session. A targeted retry never
+switches Sessions.
+[Scheduled work](STATE.md#scheduled-pipeline-handoff) parked before Agent
+intent yields to independent intervals already due.
 After a forced exit during an unknown call following a file edit, two
 queued messages survived two reopens. The affected Agent required inspection;
 another Session on an independent root continued. Store open never dispatches.
-[Scheduled opening retries](CLI.md#scheduled-opening-step-retries) and
-budget-parked scheduled tasks require explicit execution. Unattended
-resumption, post-Tool checkpoints and browser backlog mutation remain open.
+[Open Queue](BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
+manages private browser follow-ups. Hold and Resume gate future Turns;
+neither starts a Run. An [armed startup](CLI.md#try-one-due-retry-at-startup)
+can attempt one due opening under the original consent, with proof of
+non-dispatch and an exact credential-free native Ollama or stock llama.cpp
+request. General unattended resumption and post-Tool checkpoints remain open.
 
 Run these outcomes concurrently; the existing plans retain their checklists:
 

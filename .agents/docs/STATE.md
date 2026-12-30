@@ -233,6 +233,10 @@ requires inspection, not a schedule. A child can be blocked by its parent's
 physical root even when the child's own Run has no uncertain effect.
 Acknowledging the parent cannot settle a recursive delegation on the
 child's synthetic root. Inspect and acknowledge each affected Session.
+Inspection can unblock a clean opening held by another Run. It cannot
+turn a Tool proposal, write or delegation into a repeatable opening.
+Without the exact later model checkpoint, the original Turn stays in
+history and neither confirmation nor scheduling can replay its prompt.
 
 If the attempt limit is reached or autonomous retries are disabled,
 recovery records `llm_unknown` without offering a retry or creating a
@@ -283,6 +287,11 @@ due time. A claim is not Run admission or provider dispatch.
   retain their own encrypted custody. [Input activity](SDK.md#inspect-the-current-agents-mailbox)
   links a delivery to its own witnessed Run, never to a claim's reserved
   number or the last visible response.
+- An `Accepted` delivery blocks new Queue claims in that Session, not
+  capacity for pending messages. When it owns the latest Run, close its
+  [missed settlement](CLI.md#recover-an-interrupted-queue-delivery) before a
+  later Run or retry, even on another branch. A due retry remains visible
+  and stoppable. An owner-wide claim can still select another Session.
 
 `owner.lock` remains authoritative in this phase. The new records are prerequisites for later direct local multi-process mode; recovery still runs only after exclusive owner acquisition. Raw WAL is not used as an application event feed. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
@@ -323,7 +332,10 @@ due time. A claim is not Run admission or provider dispatch.
   lists registered local Pending IDs, revisions and original Turn numbers
   in mailbox order. Only explicit preview returns text. Interrupted origins
   remain editable but cannot be next. A filtered list cannot promote an
-  item past the actual mailbox head.
+  item past the actual mailbox head. The same snapshot supplies Agent
+  admission and revision. **Hold** and **Resume** compare that revision
+  under the writer, publish an admission change and notify observers.
+  Neither control claims an Input.
 - The authenticated browser must match the current owner instance, view
   revision and saved, idle branch. The exclusive owner rechecks the private
   audience, source access, Manage and writer epoch. Mutations check the
@@ -362,6 +374,14 @@ due time. A claim is not Run admission or provider dispatch.
   target, harness constraint or Agent intent. A later explicit `run-due`
   rechecks authority and cursor and atomically consumes one such marker.
   Pause/resume changes the schedule generation; it cannot revive that marker.
+- Recoverable claims go first. An independent interval already due when
+  the Run parked can go next, so a recurring limit doesn't monopolize the
+  driver. Resumption never advances the parked schedule's own cadence.
+- When that schedule is next due, only the explicit owner driver can
+  close an expired marker. It rechecks the same pre-intent evidence and
+  the Store clock, records `deadline_exceeded` and fails the occurrence
+  before advancing. A future cadence cutoff cannot expire live work.
+  Unknown Agent intent stays blocking.
 
 ## Chat attempt budgets
 

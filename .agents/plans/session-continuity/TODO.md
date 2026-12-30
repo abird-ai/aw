@@ -94,35 +94,91 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   interpret returned text as a command. Show exact application, provider
   and answer evidence. Load cold retry and prompt history on demand.
 
+### `1a362bb7` · `9d19fade` — live ceilings and renewal
+
+- Recheck the current retry ceilings without rewriting the saved wait.
+  The installing owner can adjust limits in place, retaining usage and
+  outstanding reservations. Notify waiting Queue drivers.
+
+### `94a9e0a0` · `dfcd1b6a` · `32ac0a45` · `91509869` — private history and Queue
+
+- Search authorized private prompts in the browser. Reconcile witnessed
+  completed deliveries. Edit, reorder, copy, drop or run a pending browser
+  follow-up by revision. Inspect inactive Agent Inputs from Workspace.
+
+### `96a53bb8` · `8ad7bf3a` · `e115f422` — opt-in startup
+
+- [Arm one exact opening](../../docs/CLI.md#try-one-due-retry-at-startup)
+  now or after backoff and a known budget reset. Require original consent,
+  tool-free Ollama request evidence and current permission. User input
+  cancels the wake. Stop a selected saved wait from the private browser.
+
+### `d75e0331` — missed settlement and fair retry selection
+
+- [Close the exact delivery](../../docs/CLI.md#recover-an-interrupted-queue-delivery)
+  after a verified answer or a proven failure before dispatch, including
+  edits and moves. Keep the unanswered prompt. Block successors and retries
+  until closure; keep Stop available. Inspection cannot rearm a Tool Turn.
+- Skip blocked Sessions in the owner-wide due claim. Never change an exact
+  target. Browser Hold and Resume use the displayed revision, not a new Run.
+
+### `a9cbd1d4` · `c1b3ef71` — parked work
+
+- Duplicate settlements don't wake drivers. An explicit schedule driver
+  yields to other due intervals and can close an expired pre-intent limit
+  without advancing through uncertain Agent work.
+
+### `80dca26e` · `4fc98443` — private history and local model requests
+
+- Compare identical prompts on the wire and after a mixed-Turn reopen.
+  Extend armed startup to the two stock credential-free llama.cpp roots.
+  A renamed account or a compatible dialect alone doesn't qualify.
+
 ## Uncommitted
 
-- [ ] **A1 · Failure and policy.** Recheck tightened limits before retry.
-  Add restart choices and failure eligibility for each class of work.
-- [ ] **A2 · Budgets.** Recheck after authorized changes, including
-  parked work. Stock hard spend requires enforceable executor bounds;
-  estimates and output limits aren't sufficient.
+- [ ] **A1 · Failure and policy.** Extend restart and failure choices beyond
+  a single proven opening. Keep stop, quota and uncertain dispatch distinct.
+- [ ] **A2 · Budgets.** Join renewal, late settlement and authorized limit
+  changes to unattended recovery. Stock hard spend requires enforceable
+  executor bounds; estimates and output limits aren't sufficient.
 - [ ] **B · Recovery.** Retain the exact model-round checkpoint after a
   Tool, steer or earlier output. Recover the saved result first; never
   reconstruct a private continuation from transcript text.
-- [ ] **C1 · Queue and controls.** Reconcile post-admission owner loss
-  and unanswered Inputs. Align browser backlog, Stop and successor
-  controls without retargeting stale work or losing a pulled draft.
+- [ ] **C1 · Queue and controls.** Reconcile remaining lost deliveries,
+  including Turn-bound browser work and applied or stale controls. Never
+  retarget a control or convert uncertain dispatch to an unsent draft.
 - [ ] **C2 · [Input origin and history filters](README.md#input-origin-and-history-filters).**
-  Extend the authorized native history view to browser and remote clients.
+  Extend private input filters to authorized remote clients. Join search,
+  recall and reveal across clients without changing model history.
 - [ ] **D · Clients.** Unify policy, budget, blocked work, due time and
   permitted actions across CLI, SDK, native and browser views.
-- [ ] **E · Drive recovery.** After A–C, integrate startup and next-due wake
-  into the [existing driver](../../../src/agent_lifecycle/driver.rs), not
-  Store open. Revalidate claimant and authority at admission. Handle
-  independent Sessions fairly. Recheck budgets on renewal and settlement
-  without bypassing backoff or explicit stops. Keep one autonomous task
-  occurrence; don't mint a new schedule, Alarm or prompt.
+- [ ] **E · Drive recovery.** Extend the [existing owner driver](../../../src/agent_lifecycle/driver.rs)
+  beyond a foreground launch. Cover off-tab Sessions, child work and
+  due task occurrences. Revalidate claimant, limits and authority at
+  admission. Don't bypass backoff, Stop or the original task identity.
+  Store open stays inert.
 - [ ] **F · End-to-end.** Join D and E. Start with saved text and a known
   safe model boundary. Expand by demonstrated recoverability to tool loops,
   delegated work, media and questions. Surface unsupported cases explicitly.
 
 ## Tests and verification
 
+- [x] Through `80dca26e`: `cargo fmt --all -- --check`, strict all-feature
+  Store/CLI Clippy, reduced Store and Workspace checks, Full build.
+  `cargo test`: Store 536, selected CLI 644 including HTTP and host Inputs,
+  four ignored. Two native-dock cases hit Linux `SUN_LEN` in the long
+  scratch path; the selected binary suite passed under a short `TMPDIR`.
+  The independent-Session claim failed before the fix and passed after it.
+- [x] `node --test tests/web*.test.mjs`: 248 passed. Embedded Vite output
+  matched. `python3 tests/native_tui_pty.py -v`: 40 passed; six focused
+  reruns after final settlement and deadline changes. Seven offline SDK
+  follow-up and steer journeys passed. Chrome at 1280×900 and 390×840:
+  cancel/confirm Hold and Resume, draft intact, no send until explicit
+  Run next, second item still pending.
+- [x] `4fc98443`: `cargo test -p aw-providers --all-features --lib` (177),
+  strict provider Clippy, Full build, three loopback HTTP cases and both
+  cold-start Ollama PTYs passed. Direct and lazy llama.cpp projections
+  matched the real encoder offline. No live inference or hosted CI.
 - [x] `f2d387a3` local integration: formatting, strict all-feature Clippy
   (core, providers, Store, host, CLI), reduced Store and Workspace checks,
   Full build. `cargo test`: Store 528, selected CLI 532, Minimal 18,
@@ -155,10 +211,11 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   settlement in the original windows, overrun and unsupported bounds.
 - [ ] Join missed renewals, credit pause and ordered continuation under a
   monthly parent ceiling in the recovery journey.
-- [ ] Send identical human and loop prompts. Compare captured model requests
-  with origin alone varied. After a long loop, mixed steer and restart,
-  recover the human prompt in Previous/Next and previews, exclude mixed
-  Turns from pure user Turns, then reveal the full unchanged history.
+- [x] Identical human and automation prompts produced equal loopback request
+  bodies. After reopening a mixed steer or interrupt, Mine retained the
+  human input, User Turns excluded the mixed Turn and full history matched.
+- [ ] Join the long automation loop, mixed control, cold Previous/Next,
+  preview and reveal in one client journey.
 - [x] `python3 tests/native_tui_pty.py -v NativeTerminal.test_owner_loss_after_edit_keeps_followups_without_repeating_work`:
   interrupted second model call after a real edit; two original pending IDs
   in order on two reopens. Explicit delivery refused before inspection.
