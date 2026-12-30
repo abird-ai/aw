@@ -3982,12 +3982,18 @@ revalidate each original reader, head, access generation and live projection.
 - `handle.chat_budget_status()?` reports private unmixed Session and Agent
   balances. A final blocked row can describe a shared limit, never its totals.
   An unknown remainder is not zero. Renewal timestamps are Unix microseconds.
-- With independent authority to check a provider account, decode direct
-  read-only DeepSeek or OpenRouter replies with `Profile::funding_observation`.
-  Bind both readings to that exact account and open credit hint. Require a
-  depleted reading after the pause, then `before.replenished_by(&after, now_us)`.
-  The trusted installing owner can attest that change with
-  `owner.provider_replenished(&handle, &hint, &selection, before.observed_at_us(), after.observed_at_us())`.
+- A trusted execution owner can bind one open credit hint with
+  [`FundingMonitor::arm(&owner, &handle, &hint, source)`](../../src/provider_funding.rs).
+  Supply the original selection and profile in `FundingSource` plus a
+  never-reused `account_epoch` for this exact external account and
+  continuous read authority. A profile name or key reference isn't proof.
+  For each separately authorized GET to `profile.funding_endpoint()`
+  (stock DeepSeek or OpenRouter), call
+  `monitor.observe(&handle, &hint.id, source, reply)?`. Serialize with
+  Stop and grant changes; `disarm()` on either. Never accept client or
+  model attestations. The monitor retains one decoded reading, not keys
+  or response bodies. A fresh depleted-to-funded pair uses the existing
+  `owner.provider_replenished` writer check. Errors or scheduling disarm it.
   This can schedule an opening under explicit autonomous, retry-last and
   unknown-dispatch consent. It neither settles the previous hold nor claims
   the next attempt. A provider reset, Stop, current authority and budgets
@@ -3995,7 +4001,12 @@ revalidate each original reader, head, access generation and live projection.
 - `schedule_run_due_sweep` drives distinct schedules at one cutoff. Use
   `pipeline_next_due_prepared` with the exact occurrence, not a bare Run ID.
   A resident child driver rechecks the original allocation, selection and
-  wake grant. An interrupted delegation cannot be recreated from its title.
+  wake issuer and grant. Use `store.live_delegation(&actor, session, branch)?`
+  for preflight only. After worker loss,
+  `store.inspect_interrupted_subagent(&actor, id)?` returns the original
+  allocation, last budgeted Turn, unsettled invocations and mailbox receipts.
+  A replay of a foreground constructor may return its proven original
+  completed answer, not a later Turn. Neither path restores the worker.
 
 See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
 

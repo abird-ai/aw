@@ -899,9 +899,10 @@ and `--tui-mode`. No prompt, provider override, other action or grant.
 - **Startup only:** use the exclusive owner of the original, unrestored
   SQLite Store, the original writer epoch and an owner-private Session
   including all its Agents. Use a direct, credential-free connection with
-  standard headers: native Ollama (not Cloud), or llama.cpp Chat Completions
-  at `http://127.0.0.1:8080/v1` or `http://localhost:8080/v1`. A profile
-  name alone doesn't qualify. No API key, OAuth or custom CA. Use the live
+  standard headers: native Ollama (not Cloud), stock `llama`, `llamacpp`
+  or `ollama-chat`; openings also accept stock `ollama-anthropic` and
+  `zerogravity`. AW checks the actual endpoint and adapter, not the
+  profile name. No API key, OAuth or custom CA. Use the live
   default selection and plain text history. No routing, Tools, Hooks,
   harness, extra context or configured compaction, even a configured
   `off` method.
@@ -918,6 +919,7 @@ aw agent recover-due --state-dir STATE --tools-mode off AGENT_REF OTHER_AGENT_RE
 aw agent recover-due --state-dir STATE --tools-mode off --agent-follow AGENT_REF
 aw agent recover-due --state-dir STATE --tools-mode off --agent-pending
 aw agent recover-due --state-dir STATE --tools-mode read-only AGENT_REF
+aw agent recover-due --state-dir STATE --tools-mode rw --tools-allow ls,read,edit AGENT_REF
 aw agent recover-due --state-dir STATE --tools-mode rw --agent-continue-queue AGENT_REF
 ```
 
@@ -929,11 +931,12 @@ needs fresh live evidence. Optional `--config-file FILE`; no prompt or stdin.
 Ordinary startup and Store opening remain inert.
 
 - **`off`** is for opening retries. Those run on forks, without the Queue.
-- **`read-only`** reauthorizes disclosure of one completed native Read.
-  **`rw`** is for a completed Read followed by one completed native Edit.
-  Start the original interactive Agent with exactly `--tools-allow read`
-  or `--tools-allow read,edit` respectively and matching mode. The command
-  can only ask the same model for the answer on the original branch.
+- **`read-only`** defaults to `read`; **`rw`** defaults to `read,edit`.
+  For other native file sets, supply the original comma-separated
+  **`--tools-allow`** list, including unused declarations. Use matching
+  mode and root. Binary file reads need explicit `bread` consent.
+  This authorizes [disclosure of the settled results](LLM-RETRY-RECOVERY.md#answer-after-settled-tools)
+  to the same model for one answer on the original branch, not Tool execution.
   A new Tool request stops it. A missing or changed request, an unsettled
   edit or uncertain provider dispatch stays held. Never substitute `/retry`.
 - **`--agent-continue-queue`** on one named Tool checkpoint also authorizes
@@ -2231,10 +2234,18 @@ Phase-42 child execution resources are managed separately:
 ```bash
 aw subagent list
 aw subagent show SUBAGENT_ID
+aw subagent inspect SUBAGENT_ID --state-dir STATE
 aw subagent budget SESSION_OR_CHILD_SESSION
 aw subagent cleanup SUBAGENT_OR_BINDING_ID
 aw subagent cleanup SUBAGENT_OR_BINDING_ID --subagent-discard
 ```
+
+`inspect` requires the original owner's existing Store and an interrupted
+delegation. It reports the original allocation, last budgeted Turn and
+attachment, unresolved (Turn, invocation) pairs and outstanding Input
+receipts. No answer or queued text is printed. A saved result may be
+partial. Check the original execution and any effects; this command never
+acknowledges Inputs, restores a worker or reissues a grant.
 
 Cleanup is owner-only, never a model tool. Closing the child does not release
 a worker's layout. Cleanup checks the checkout root and the child's tool root

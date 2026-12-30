@@ -38,10 +38,11 @@ terminal input disarms the wake. Expiry only triggers a fresh claim check.
   Agent needs its live default selection, optional system text, one public
   user/assistant pair per completed Turn and the original prompt. No Tools,
   Hooks, harness, compaction, Context blocks or program, private continuation,
-  output gate or Turn options. Credential-free native Ollama and the two
-  stock llama.cpp Chat Completions endpoints project the POST endpoint
-  and canonical JSON body without I/O. These are separate wire formats;
-  neither supplies evidence for older Runs that lack it. The Agent binds
+  output gate or Turn options. Credential-free native Ollama, both stock
+  llama.cpp roots and stock `ollama-chat`, `zerogravity` and `ollama-anthropic`
+  project the POST endpoint and canonical JSON body without I/O.
+  These are separate wire formats;
+  none supplies evidence for older Runs that lack it. The Agent binds
   the full invocation identity, including grant revision and credential
   version. Local message IDs can change on a fork; the digest cannot.
 - **Authority.** Startup requires the exclusive owner, restore generation 1,
@@ -83,14 +84,24 @@ payload or grant is added: the final invocation commits the exact encoded
 request, ordered declarations, full identity, Session, branch, Turn, local
 binding generations, receipts and execution limits. The same digest must
 be reproducible without I/O. Private continuation, Hooks, missing context,
-changes to visible output and nonserial traces cannot qualify.
+changes to visible output and incomplete traces cannot qualify.
 
-- Accept one native Read or Read then Edit with successful, untruncated
-  receipts. Require the exact Input segment and ordered admission/start/finish
-  events, one call per response and a final settled `not_dispatched` without
-  response bytes. The Agent and Store check a completed write independently.
-  An interrupted write, unconfirmed dispatch or missing terminal settlement
-  stays held. A result that exists is not regenerated.
+- Native Ollama, stock `ollama-chat` and both stock llama.cpp roots:
+  require the complete ordered proposals, visible progress and results.
+  Match serial native file calls and complete parallel Read waves to
+  successful, untruncated receipts. Check earlier completed file history
+  against the same declarations. No Process, Graph, question, prompt
+  media or provider-private reconstruction. A `bread` result is encoded
+  file data, not permission to restore a prompt attachment.
+- A text Steer or Interrupt can follow a complete batch or supersede
+  an entire unstarted proposal. Match the owner's original self-Send,
+  custody, segment, payload and exact User slot. Admission requires Applied.
+  Superseded calls need their exact no-effect denials. Never deliver the
+  control again. Stale, participant or partial boundaries stay held.
+- Require consecutive admission/start/finish triples, including any fast
+  refusals, and a final settled `not_dispatched` without response bytes.
+  The Agent and Store check completed writes independently. An interrupted
+  write, ambiguous charge, partial stream or missing settlement stays held.
 - Use the original attached branch, not an opening fork. A typed claim pins
   the failed Turn. Recheck the head, writer, current selection and fresh
   disclosure grants at admission and provider intent. Existing Auto follow-ups

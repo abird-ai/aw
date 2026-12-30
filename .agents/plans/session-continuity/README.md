@@ -5,8 +5,7 @@ Owner: @pvl
 
 [Work and checks](TODO.md) · [Recovery contract](../../docs/LLM-RETRY-RECOVERY.md) · [Current SQLite behavior](../../docs/STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
 
-**Target behavior.** See [implemented scope and open work](TODO.md#recovery-boundaries)
-for the current boundary. [SQLite](../../docs/STATE.md) persists private
+**[Verified scope and limits](TODO.md#recovery-boundaries).** [SQLite](../../docs/STATE.md) persists private
 Input evidence and can reserve bounded spend for trusted executors. The
 stock CLI caps chat starts. Ordinary reopen never dispatches.
 [Armed startup](../../docs/CLI.md#try-one-due-retry-at-startup) checks
@@ -37,6 +36,11 @@ Sessions continue. A missed deadline earns one due check, not a burst.
 
 ## Policy
 
+**Decision:** retry after restart requires original consent and an
+explicitly armed execution owner. The automatic defaults and cadence
+below are design proposals, not stock settings. See
+[effective policy](../../docs/CLI.md#scheduled-opening-step-retries).
+
 - Resolve preferences field by field using the existing [model scopes](../../../crates/aw-providers/src/config/policy.rs):
   host/connection → organization → Workspace → project → user → user in
   Workspace → user in project → Session → Agent → task/step → Input/Turn.
@@ -58,7 +62,7 @@ Sessions continue. A missed deadline earns one due check, not a burst.
   inherit their admitted owner's policy, not a later viewer's preferences.
 - Separate **restart** (ask / resume safe work / also retry the last eligible
   step) from **retry** (off / short / short then periodic), and from what
-  happens to follow-ups after a stop. Default for newly admitted saved work:
+  happens to follow-ups after a stop. Proposed default for newly admitted saved work:
   automatically resume and retry safe failures, hold on explicit stop or
   uncertainty, and continue the queue after success. “Retry last” creates
   a new accounted attempt at the same checkpoint. A whole prompt is eligible
@@ -145,10 +149,10 @@ A plugin can identify itself in its own prompt. Keep existing explicit
    does not inherit the queue. Don't advance a different branch or reconstruct
    private continuations, media, approvals or unanswered questions from
    transcript text. If the required checkpoint is missing, preserve and hold.
-   For native Tool recovery, require one completed Read or Read then Edit
-   and a positively undispatched next call. Bind that exact model request, Tool declarations,
-   result and authority at the original boundary. Reject changed grants or
-   a missing provider continuation; never repeat either Tool to recover it.
+   For [native Tool recovery](../../docs/LLM-RETRY-RECOVERY.md#answer-after-settled-tools),
+   require an exact public file trace and a positively undispatched next
+   call. Bind each proposal, effect, result, incorporated control and
+   authority at its original boundary. Never repeat a Tool to recover it.
 4. **Queue** creates a distinct future Input. Confirm only after durable
    publication. Reconcile lost replies by the same key. Respect the owner's
    stable priority/order, exact targets and holds. Never claim past an
