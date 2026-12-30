@@ -61,6 +61,8 @@ pub mod presentation;
 pub mod project_resources;
 pub mod prompts;
 #[cfg(feature = "durable")]
+pub mod provider_funding;
+#[cfg(feature = "durable")]
 pub mod sessions;
 pub mod terminal;
 #[cfg(feature = "web")]

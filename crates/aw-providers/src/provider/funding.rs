@@ -53,6 +53,12 @@ impl FundingObservation {
         !self.funded
     }
 
+    /// Owner receipt within the last minute, never a future reading.
+    pub fn is_fresh_at(&self, now_us: i64) -> bool {
+        (self.observed_at_us..=MAX_UNIX_US).contains(&now_us)
+            && now_us - self.observed_at_us <= FRESH_US
+    }
+
     /// A depleted baseline followed by a positive reading at most one minute
     /// old. The owner must bind both reads to the same authorized account
     /// and exact pause; the baseline must not predate it. A matching key
@@ -61,8 +67,7 @@ impl FundingObservation {
         self.is_depleted()
             && after.funded
             && self.observed_at_us < after.observed_at_us
-            && (after.observed_at_us..=MAX_UNIX_US).contains(&now_us)
-            && now_us - after.observed_at_us <= FRESH_US
+            && after.is_fresh_at(now_us)
             && self.destination == after.destination
             && match (&self.ledger, &after.ledger) {
                 (Ledger::DeepSeekUsd, Ledger::DeepSeekUsd)
@@ -76,27 +81,41 @@ impl FundingObservation {
 }
 
 impl Profile {
-    /// Decode up to 4 KiB from a stock DeepSeek balance (one USD or CNY
-    /// ledger) or OpenRouter credits GET. No key resolution or I/O.
-    /// `None` is unknown, never zero. A single reading is not replenishment.
-    pub fn funding_observation(&self, reply: FundingReply<'_>) -> Option<FundingObservation> {
+    /// Exact supported read-only GET destination. No authority, key lookup or I/O.
+    pub fn funding_endpoint(&self) -> Option<&'static str> {
         let preset = self.preset()?;
         if self.base_url != preset.base_url
             || self.ca_file.is_some()
             || self.oauth_connector.is_some()
-            || reply.method != "GET"
-            || reply.status != 200
-            || reply.body.len() > MAX_BODY
-            || !(1..=MAX_UNIX_US).contains(&reply.observed_at_us)
         {
             return None;
         }
-        let (ledger, funded) = match (preset.name, reply.url) {
-            ("deepseek", DEEPSEEK) => deepseek(reply.body)?,
-            ("openrouter" | "openrouter-responses", OPENROUTER) => openrouter(reply.body)?,
+        let url = match preset.name {
+            "deepseek" => DEEPSEEK,
+            "openrouter" | "openrouter-responses" => OPENROUTER,
             _ => return None,
         };
         self.validate().ok()?;
+        Some(url)
+    }
+
+    /// Decode up to 4 KiB from a stock DeepSeek balance (one USD or CNY
+    /// ledger) or OpenRouter credits GET. No key resolution or I/O.
+    /// `None` is unknown, never zero. A single reading is not replenishment.
+    pub fn funding_observation(&self, reply: FundingReply<'_>) -> Option<FundingObservation> {
+        if reply.method != "GET"
+            || reply.status != 200
+            || reply.body.len() > MAX_BODY
+            || !(1..=MAX_UNIX_US).contains(&reply.observed_at_us)
+            || reply.url != self.funding_endpoint()?
+        {
+            return None;
+        }
+        let (ledger, funded) = match reply.url {
+            DEEPSEEK => deepseek(reply.body)?,
+            OPENROUTER => openrouter(reply.body)?,
+            _ => return None,
+        };
         Some(FundingObservation {
             destination: destination_fingerprint(self).ok()?,
             observed_at_us: reply.observed_at_us,
@@ -194,6 +213,7 @@ mod tests {
     #[test]
     fn exact_get_only() {
         let mut profile = Preset::named("openrouter-responses").unwrap().profile();
+        assert_eq!(profile.funding_endpoint(), Some(OPENROUTER));
         let ok = reply(OPENROUTER, CREDITS, NOW);
         assert!(profile.funding_observation(ok).is_some());
         let mut large = CREDITS.to_vec();
@@ -214,6 +234,7 @@ mod tests {
             assert!(profile.funding_observation(bad).is_none());
         }
         profile.base_url = "https://openrouter.ai.example/api/v1".into();
+        assert!(profile.funding_endpoint().is_none());
         assert!(profile.funding_observation(ok).is_none());
     }
 
