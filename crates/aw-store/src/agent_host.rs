@@ -54,7 +54,7 @@ pub enum AgentAdmission {
 }
 
 impl AgentAdmission {
-    fn parse(value: &str) -> Result<Self> {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
         match value {
             "open" => Ok(Self::Open),
             "held" => Ok(Self::Held),
@@ -69,6 +69,22 @@ impl AgentAdmission {
             Self::Open => "open",
             Self::Held => "held",
         }
+    }
+
+    /// Exact, source-less admission change inside the caller's fenced transaction.
+    pub(crate) fn set_in(
+        self,
+        tx: &Connection,
+        actor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        expected_rev: u64,
+    ) -> Result<u64> {
+        let target = agent_owner::canonical_ref(tx, agent)?;
+        AgentStateChange::Admission {
+            state: self,
+            rev: Some(expected_rev),
+        }
+        .apply_in(tx, actor, &target, None, PrincipalLookup::Existing)
     }
 }
 

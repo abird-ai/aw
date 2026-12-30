@@ -8633,6 +8633,7 @@ impl Host {
                     feedback.line(format_args!("Inspection required before execution · check effects; no work repeated."));
                 }
                 self.describe_budget(saved, &snapshot, feedback)?;
+                let waits = saved.retry_handle(&self.file_config)?.pending_retries(33)?;
                 let queue = activity.outstanding;
                 if queue.is_empty() {
                     feedback.line(format_args!("No outstanding queued inputs."));
@@ -8648,11 +8649,16 @@ impl Host {
                             item.target, item.priority));
                         if let Some(&run) = activity.accepted_executions.get(&item.request_id) {
                             feedback.line(format_args!("    {} · delivery not finalized", describe(run)));
-                            if item.revision == 3 && run.status == aw_store::TurnStatus::Completed
-                                && run.attachment == aw_store::TurnAttachment::Attached
-                                && !activity.needs_reconciliation
+                            if run.attachment == aw_store::TurnAttachment::Attached
+                                && !run.provider_dispatch_unknown && !activity.needs_reconciliation
                             {
-                                feedback.line(format_args!("    Lost owner after completion? /pending reconcile ID REV · verify and close delivery only"));
+                                match run.status {
+                                    aw_store::TurnStatus::Completed => feedback.line(format_args!("    Lost owner after completion? /pending reconcile ID REV · verify and close delivery only")),
+                                    aw_store::TurnStatus::Failed if waits.len() <= 32 && !waits.iter().any(|wait| wait.turn == run.turn) => {
+                                        feedback.line(format_args!("    Lost owner after failure? /pending reconcile ID REV · close delivery only with proof of no dispatch and no active retry"));
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -8663,12 +8669,16 @@ impl Host {
                 if !activity.recent.is_empty() {
                     feedback.line(format_args!("Recent deliveries · newest first"));
                     for item in activity.recent {
-                        let result = item.execution.map(describe)
-                            .unwrap_or_else(|| "no confirmed execution".into());
+                        let result = item.execution.map(|run| {
+                            let mut text = describe(run);
+                            if run.status == aw_store::TurnStatus::Failed && run.attachment == aw_store::TurnAttachment::Attached {
+                                text.push_str(" · check /history for the original prompt");
+                            }
+                            text
+                        }).unwrap_or_else(|| "no confirmed execution".into());
                         feedback.line(format_args!("  {:?} · {} · {result}", item.state, terminal::safe_text(&item.request_id)));
                     }
                 }
-                let waits = saved.retry_handle(&self.file_config)?.pending_retries(33)?;
                 let mut has_wait = false;
                 for wait in waits.iter().take(32) {
                     let state = if wait.is_expired() {
@@ -8716,8 +8726,16 @@ impl Host {
                 queued_prompt::show_changed_revision(id, revision + 1, feedback);
             }
             ["reconcile", id, revision] => {
-                let turn = handle.reconcile_accepted_input(id, number(revision)?, self.pending_writer_epoch()?)?;
-                feedback.line(format_args!("Finalized delivery of {} for completed Turn {turn} · nothing rerun or sent.", terminal::safe_text(id)));
+                let revision = number(revision)?;
+                let epoch = self.pending_writer_epoch()?;
+                let result = handle.reconcile_accepted_input(id, revision, epoch)?;
+                let turn = result.turn;
+                if result.status == aw_store::TurnStatus::Completed {
+                    feedback.line(format_args!("Finalized delivery of {} for completed Turn {turn} · nothing rerun or sent.", terminal::safe_text(id)));
+                } else {
+                    feedback.line(format_args!("Closed delivery of {} · Turn {turn} failed before provider dispatch · no answer.", terminal::safe_text(id)));
+                    feedback.line(format_args!("See #{turn} in /history or recall with /prompts all then Ctrl+P. Nothing retried; later inputs stay queued."));
+                }
             }
             ["discard" | "drop", id, revision] => {
                 let revision = number(revision)?;

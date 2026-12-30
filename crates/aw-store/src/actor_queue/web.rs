@@ -1,7 +1,7 @@
 //! Private browser controls over the same ordered mailbox. A Turn number
 //! alone is not a web receipt, and attribution is not editing authority.
 use super::*;
-use crate::{agent_owner::AgentKey, BranchInfo, ChatBudgetBlock, PendingRetry};
+use crate::{agent_owner::AgentKey, AgentAdmission, BranchInfo, ChatBudgetBlock, PendingRetry};
 use rusqlite::Connection;
 
 #[derive(Serialize)]
@@ -9,6 +9,8 @@ pub struct WebFollowup {
     pub id: String,
     pub revision: u64,
     pub after: u64,
+    /// The original web request ended without a settled receipt.
+    pub interrupted: bool,
     pub next: bool,
 }
 
@@ -293,12 +295,17 @@ impl crate::SessionHandle {
 
     /// List only registered private browser Sends, in mailbox order. The
     /// ordinary claim still decides eligibility across all senders and sites.
-    pub fn web_followups(&self) -> Result<Vec<WebFollowup>> {
+    /// Include the Agent admission CAS pin from the same editor snapshot.
+    pub fn web_followup_queue(&self) -> Result<(Vec<WebFollowup>, AgentAdmission, u64)> {
         self.read_web_queue(|_, c, agent, epoch| {
+            let (lifecycle, state) = crate::agent_owner::lifecycle(c, agent)?;
+            let admission = AgentAdmission::parse(&state)?;
+            let revision = crate::agent_owner::revision(c, agent)?;
+            let open = lifecycle == "open" && admission == AgentAdmission::Open;
             let mut order = MailboxOrder::default();
             order.scan_in(c, agent.session, |order, fact| {
-                let live = fact.occupies_slot(agent.branch, "local");
-                order.record(fact, live);
+                let occupies_slot = fact.occupies_slot(agent.branch, "local");
+                order.record_for_selection(fact, occupies_slot);
             })?;
             let mut items = Vec::new();
             for fact in order.ordered() {
@@ -309,23 +316,44 @@ impl crate::SessionHandle {
                 if let Some(original) = registration_in(c, self.actor(), agent, id)? {
                     items.push(WebFollowup {
                         id: id.clone(),
-                        next: original.settled && items.is_empty(),
+                        interrupted: !original.settled,
+                        next: open && original.settled && items.is_empty(),
                         revision: fact.revision,
                         after: original.after,
                     });
                 }
             }
             // A private list can omit other senders. Use the actual claim order.
-            if let Some(first) = items.first_mut() {
+            if let Some(first) = items.first_mut().filter(|item| item.next) {
                 let turn = idle_turn(c, agent.session, agent.branch)?;
-                first.next &= match order.next_pending(turn, None) {
+                first.next = match order.next_pending(turn, None) {
                     Ok(Some(head)) => head.request.request_id == first.id,
                     Ok(None) | Err(Error::Conflict(_)) => false,
                     Err(error) => return Err(error),
                 };
             }
-            Ok(items)
+            Ok((items, admission, revision))
         })
+    }
+
+    /// Notify observers of changed admission without claiming or draining the Queue.
+    pub fn set_web_admission(&self, state: AgentAdmission, agent_revision: u64) -> Result<()> {
+        let store = self.store();
+        let branch = self.branch()?;
+        let mut conn = store.connection()?;
+        crate::coordination::require_journal_owner(
+            conn.process.as_ref(),
+            self.owner_incarnation(),
+        )?;
+        let tx = db(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        self.require_web_editor_in(&tx, &branch)?;
+        let agent = AgentKey::new(self.session_id(), &branch.id);
+        let next = state.set_in(&tx, self.actor(), agent, agent_revision)?;
+        if next != agent_revision {
+            store.commit_and_wake(tx)
+        } else {
+            db(tx.commit())
+        }
     }
 
     /// Inspect the selected pending revision without opening or claiming it.

@@ -7774,6 +7774,19 @@ async fn interrupted_delegation(child_delegates: bool) {
             .next_retry_at,
         None
     );
+    let scheduled = reopened.schedule_autonomous_retry(&actor, &op.id, 0);
+    if child_delegates {
+        assert!(matches!(scheduled, Err(Error::Denied(_))));
+    } else {
+        // Only the parent's root had a hazard. The child's original
+        // opening is still a valid checkpoint under its explicit policy.
+        let scheduled = scheduled.unwrap();
+        assert_eq!(scheduled.state, "retry_scheduled");
+        assert_eq!(
+            (scheduled.attempts, scheduled.next_retry_at),
+            (1, Some(1_000_000))
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -9888,7 +9901,21 @@ async fn cold_inspection_settles_only_a_terminal_web_input_without_a_successor()
             assert!(other.acknowledge("wrong branch".into()).await.is_err());
             assert!(journal.view()?.history.needs_reconciliation);
         }
+        let operation = if interrupted {
+            let hints = store.recovery_hints(actor, Some(&session.id))?;
+            assert_eq!(hints[0].kind, "effects_unknown");
+            Some(hints[0].operation_id.clone())
+        } else {
+            None
+        };
         journal.acknowledge("inspected write".into()).await?;
+        if let Some(op) = operation {
+            assert!(journal.interactive_retry_for_turn(1).is_err());
+            assert!(matches!(
+                journal.authorize_retry(&op),
+                Err(Error::Denied(_))
+            ));
+        }
         assert_eq!(
             fact()?.state,
             if interrupted { Dispatching } else { Settled }
@@ -9946,7 +9973,7 @@ fn assert_autonomous_retry_blocked(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn autonomous_retry_waits_for_write_inspection() {
+async fn inspecting_a_write_cannot_rearm_the_opening_prompt() {
     let temp = Temp::new();
     let policy = RetryPolicy {
         max_backoff_ms: 1_000,
@@ -9979,15 +10006,13 @@ async fn autonomous_retry_waits_for_write_inspection() {
             .next_retry_at,
         None
     );
-    let scheduled = store
-        .schedule_autonomous_retry(&actor, &operation, 0)
-        .unwrap();
-    assert_eq!(scheduled.state, "retry_scheduled");
-    assert_eq!(scheduled.retry_policy, policy);
-    assert_eq!(
-        (scheduled.attempts, scheduled.next_retry_at),
-        (1, Some(1_000_000))
-    );
+    assert!(matches!(
+        store.schedule_autonomous_retry(&actor, &operation, 0),
+        Err(Error::Denied(
+            "cannot repeat a Tool Turn from its opening prompt"
+        ))
+    ));
+    assert!(h.pending_retries(1).unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -11515,6 +11540,74 @@ async fn startup_claim_requires_original_consent_request_proof_and_live_ceiling(
         assert_eq!(explicit.startup_projection(), None);
         assert_eq!(explicit.operation().attempts, 1);
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn due_retry_skips_a_blocked_session_without_consuming_its_wait() -> Result<()> {
+    use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
+
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let mut origins = Vec::new();
+    for delay in [0, 1_000] {
+        let mut agent = Agent::builder(
+            Arc::new(Rejected::BeforeDispatch),
+            AgentOptions::new("fixture", "m"),
+        )
+        .build()?;
+        let (session, branch) = store.create(agent.actor(), "outage", binding())?;
+        let (view, handle) = store.activate(agent.actor(), &session.id, &branch.id)?;
+        handle.configure_next_retry(RetryPolicy {
+            mode: RetryMode::Autonomous,
+            initial_backoff_ms: delay,
+            ..Default::default()
+        })?;
+        agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
+        agent.prompt("continue", pending(), |_| Ok(())).await?;
+        origins.push(handle);
+    }
+    let [first, second] = origins.as_slice() else {
+        unreachable!()
+    };
+    let actor = &PrincipalId::new("local")?;
+    let original = first.pending_retries(1)?;
+    let due = second.pending_retries(1)?[0].due_at;
+    assert!(original[0].due_at < due);
+
+    let mut rule = ChatBudget {
+        scope: ChatScope::Session,
+        id: Some(first.session_id().into()),
+        workspace: None,
+        limit: ChatLimit::Attempts(1),
+        default: false,
+        period: Period::Total,
+    };
+    let budgets =
+        store.install_bounded_chat_budgets(std::slice::from_ref(&rule), Default::default())?;
+    // A targeted wake must report the block, never switch Sessions.
+    assert!(matches!(
+        first.claim_pending_retry(1, "owner", due),
+        Err(Error::Limit(_))
+    ));
+    let claim = store
+        .claim_due_autonomous_retry(actor, "owner", due)?
+        .unwrap();
+    assert_eq!(claim.operation().session_id, second.session_id());
+    assert_eq!(first.pending_retries(1)?, original);
+    assert!(matches!(
+        store.claim_due_autonomous_retry(actor, "owner", due),
+        Err(Error::Limit(_))
+    ));
+
+    rule.limit = ChatLimit::Attempts(2);
+    budgets.update_limits(&budgets.rules()?, &[rule])?;
+    let resumed = store
+        .claim_due_autonomous_retry(actor, "owner", due)?
+        .unwrap();
+    assert_eq!(resumed.operation().session_id, first.session_id());
+    assert_eq!(resumed.operation().attempts, 1);
     Ok(())
 }
 

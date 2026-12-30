@@ -531,10 +531,10 @@ Enter Input commands on one line. Receipts appear outside model history.
 - After owner loss, check the [delivery requirements](CLI.md#recover-an-interrupted-queue-delivery)
   in the next exclusive owner that fenced the claimant, before closing it.
   Use `/pending recover ID REV` only **before dispatch or a Run**.
-  For an `Accepted` item showing `Completed` · `Attached` · `delivery not finalized`,
-  `/pending reconcile ID REV` can close that delivery without returning a
-  draft or running anything. The hint alone isn't proof. Inspect uncertain
-  outcomes rather than retrying.
+  For an `Accepted` item, `/pending reconcile ID REV` can close a missed
+  settlement without returning a draft or running anything. Only a verified
+  answer or a proven failure before provider dispatch qualifies. The latter
+  stays unanswered in history. Inspect uncertain outcomes instead.
 - **Pull and recover** require an otherwise empty composer and recovery
   buffer. Both return the actual text **unsent** after commit, not a saved
   draft. If you type while waiting, your newer draft stays in place. Clear

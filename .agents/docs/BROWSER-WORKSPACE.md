@@ -305,6 +305,11 @@ on the current saved, idle private Agent. It lists only pending follow-ups
 registered through that Agent’s private browser composer. [Native pending
 controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound items.
 
+- **Hold** blocks future Turns for this Agent, including new prompts and
+  queued follow-ups. You can still edit, move, copy or drop pending items.
+  **Resume** under **Future Agent Turns** reopens admission without sending
+  anything. This is distinct from resuming a specific follow-up. Refresh
+  the list if the Agent changed or a reply was lost.
 - **Check limits and retries** shows any budget hold for the next ordinary
   Turn and up to 16 retry waits. Times are local. A due time is not permission
   to run. The check neither claims work nor reveals shared balances.
@@ -320,14 +325,16 @@ controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound ite
 - **Next** marks the actual mailbox head. If another Input blocks delivery,
   even the first visible row won’t have this label. Preview **Next** and
   choose **Run next** to request just that revision, including after a move
-  or edit. Like Resume, it requires the original account and model, current
-  permissions and no unresolved effects.
+  or edit. Like **Resume follow-up**, it requires the original account and
+  model, current permissions and no unresolved effects.
 
-An interrupted original request can leave editable follow-ups that aren't
-runnable. **Run next** never acknowledges an unresolved predecessor.
-After a local restart, use it rather than Resume if the same personal
-profile was registered in a different order. It can't transfer the prompt
-to a different account or model.
+If the original request was interrupted, the preview identifies that Turn.
+Check its outcome before reusing the text. You can still manage the item,
+but neither **Resume** nor **Run next** clears the interruption.
+
+After a local restart, use **Run next** rather than **Resume follow-up**
+if the same personal profile was registered in a different order. It can't
+transfer the prompt to a different account or model.
 
 If the Run reply is lost, use **Open Queue → Check delivery** while the
 page stays open. It checks the revision you selected, even if the row has

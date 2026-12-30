@@ -1,5 +1,6 @@
 //! Private controls for pending browser follow-ups on the selected saved Agent.
 use super::*;
+use aw_store::AgentAdmission;
 
 #[derive(Deserialize)]
 pub(super) struct Target {
@@ -16,6 +17,16 @@ pub(super) enum Command {
     List {
         #[serde(flatten)]
         target: Target,
+    },
+    Hold {
+        #[serde(flatten)]
+        target: Target,
+        agent_revision: u64,
+    },
+    Resume {
+        #[serde(flatten)]
+        target: Target,
+        agent_revision: u64,
     },
     Status {
         #[serde(flatten)]
@@ -73,6 +84,7 @@ pub(super) enum Command {
 pub(super) enum Reply {
     List {
         items: Vec<aw_store::WebFollowup>,
+        admission: Admission,
     },
     Status {
         budget: Option<Budget>,
@@ -85,6 +97,12 @@ pub(super) enum Reply {
         text: String,
     },
     Done {},
+}
+
+#[derive(Serialize)]
+pub(super) struct Admission {
+    held: bool,
+    revision: u64,
 }
 
 #[derive(Serialize)]
@@ -161,6 +179,8 @@ impl Command {
     fn target(&self) -> &Target {
         match self {
             Self::List { target }
+            | Self::Hold { target, .. }
+            | Self::Resume { target, .. }
             | Self::Status { target }
             | Self::StopRetry { target, .. }
             | Self::Inspect { target, .. }
@@ -176,7 +196,7 @@ impl Command {
         let target = self.target();
         let session = &app.0.session;
         // Keep both guards in the blocking worker even if the HTTP future is dropped.
-        // Resume takes its own admission and Agent locks and rechecks the view.
+        // Run takes its own admission and Agent locks and rechecks the view.
         let _idle = if matches!(self, Self::Run { .. }) {
             None
         } else {
@@ -204,9 +224,20 @@ impl Command {
         }
         match self {
             Self::List { .. } => {
+                let (items, state, revision) = handle.web_followup_queue()?;
                 return Ok(Reply::List {
-                    items: handle.web_followups()?,
+                    items,
+                    admission: Admission {
+                        held: state == AgentAdmission::Held,
+                        revision,
+                    },
                 });
+            }
+            Self::Hold { agent_revision, .. } => {
+                handle.set_web_admission(AgentAdmission::Held, *agent_revision)?;
+            }
+            Self::Resume { agent_revision, .. } => {
+                handle.set_web_admission(AgentAdmission::Open, *agent_revision)?;
             }
             Self::Status { .. } => {
                 let (block, retries) = handle.web_queue_status()?;
@@ -289,6 +320,18 @@ fn queue_requires_a_named_action_and_only_its_fields() {
     assert!(valid(&body));
     body["action"] = "status".into();
     assert!(valid(&body));
+
+    for action in ["hold", "resume"] {
+        let mut change = body.clone();
+        change["action"] = action.into();
+        assert!(!valid(&change));
+        change["agent_revision"] = "7".into();
+        assert!(!valid(&change));
+        change["agent_revision"] = 7.into();
+        assert!(valid(&change));
+        change["revision"] = 1.into();
+        assert!(!valid(&change));
+    }
 
     let mut stop = body.clone();
     stop["action"] = "stop_retry".into();

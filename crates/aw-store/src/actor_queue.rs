@@ -832,7 +832,7 @@ impl EnqueueAudit {
             }
             let id = if let Some(order) = order {
                 let id = fact.request.request_id.clone();
-                order.record(fact, occupies_slot);
+                order.record_for_selection(fact, occupies_slot);
                 id
             } else {
                 fact.request.request_id
@@ -879,8 +879,8 @@ struct QueueMove {
     before: bool,
 }
 
-/// Only live slots affect selection. Retired claims still count toward
-/// the four-urgent fairness cap; edits keep the current mailbox position.
+/// Retired claims still count toward the four-urgent fairness cap;
+/// edits keep the current mailbox position.
 #[derive(Default)]
 struct MailboxOrder {
     live: BTreeMap<String, (usize, ActorQueueFact)>,
@@ -948,9 +948,16 @@ impl MailboxOrder {
         Ok(())
     }
 
-    fn record(&mut self, fact: ActorQueueFact, occupies_slot: bool) {
+    // Actor settlement can precede Queue retirement. A new claim anywhere in
+    // the Session would block reconciliation of the Accepted delivery.
+    fn record_for_selection(&mut self, fact: ActorQueueFact, occupies_slot: bool) {
+        let live = occupies_slot || fact.state == QueueState::Accepted;
+        self.record(fact, live);
+    }
+
+    fn record(&mut self, fact: ActorQueueFact, live: bool) {
         let id = &fact.request.request_id;
-        if !occupies_slot {
+        if !live {
             self.live.remove(id);
             return;
         }
@@ -987,6 +994,9 @@ impl MailboxOrder {
                 return Err(Error::Conflict(
                     "claimed queue item requires inspection, not replay",
                 ));
+            }
+            if fact.state == QueueState::Accepted {
+                return Err(Error::Conflict("accepted queue item awaits settlement"));
             }
             if fact.request.target.is_stale(turn) {
                 return Err(Error::Conflict(
@@ -1574,7 +1584,7 @@ fn require_fenced_claim_in(
 
 enum LostDelivery {
     Unstarted,
-    Completed,
+    Attached,
 }
 
 fn require_recovery_boundary_in(
@@ -1589,14 +1599,12 @@ fn require_recovery_boundary_in(
     let agent = r.recipient();
     let session = session_in(c, agent.session)?;
     let live = branch_in(c, agent.session, agent.branch)?;
-    // Only the witnessed completion may have consumed the reserved Turn.
+    // Only the witnessed Run may have consumed the reserved Turn.
     // Exclude later Runs (even siblings) and context changes without a Run.
     let next_turn = match recovery {
         LostDelivery::Unstarted => claim.turn_id,
-        LostDelivery::Completed => {
-            if old.state != QueueState::Accepted
-                || old.revision != 3
-                || old.witnessed_turn_in(c)? != Some(claim.turn_id)
+        LostDelivery::Attached => {
+            if old.state != QueueState::Accepted || old.witnessed_turn_in(c)? != Some(claim.turn_id)
             {
                 return Err(Error::Conflict(
                     "expected original witnessed Accepted Input",
@@ -1661,18 +1669,18 @@ fn require_recovery_boundary_in(
 
 /// One original direct, tool-free attempt. The Queue witness identifies the Run;
 /// neither an attached head nor a matching prompt is a substitute for it.
-fn require_completed_run_in(
+fn require_attached_run_in(
     c: &rusqlite::Connection,
     owner: &PrincipalId,
     claim: &QueueClaim,
     input: &crate::ActorInputAdmission,
-) -> Result<()> {
+) -> Result<crate::TurnStatus> {
     let agent = crate::agent_owner::AgentKey::new(&input.session_id, &input.branch_id);
     crate::subagents::require_detached_in(c, agent)?;
     crate::sandbox_owner::require_execution_in(c, agent.session)?;
     crate::sandbox_owner::require_released_in(c, agent)?;
-    let conflict = || Error::Conflict("expected clean attached original Queue completion");
-    let row: Option<(String, String, String, String, String)> = db(c.query_row(
+    let conflict = || Error::Conflict("expected clean attached original Queue result");
+    let row: Option<(String, String, Option<String>, String, String)> = db(c.query_row(
         "SELECT r.id,r.identity_json,i.metadata_json,json_extract(p.payload,'$.prompt'),t.payload
          FROM runs r JOIN sessions s ON s.id=r.session_id AND s.root_key=r.root_key
          JOIN branches b ON b.session_id=s.id AND b.id=r.branch_id
@@ -1684,7 +1692,7 @@ fn require_completed_run_in(
          WHERE r.session_id=?1 AND r.branch_id=?2 AND r.turn_id=?3
            AND r.produced_from_head=?4 AND r.produced_from_revision=?5 AND r.produced_from_writer_epoch=?6
            AND r.owner_process_id=?7 AND r.owner_store_generation=?8
-           AND r.status='completed' AND r.ended_at IS NOT NULL AND r.attach_status='attached'
+           AND r.status=json_extract(t.payload,'$.outcome') AND r.ended_at IS NOT NULL AND r.attach_status='attached'
            AND r.attempt_no=1 AND r.possible_effect=0 AND r.event_input_delivery_id IS NULL
            AND r.event_causal_root IS NULL AND r.event_causal_parent_hop IS NULL
            AND b.head=t.id AND b.revision=?5+2 AND t.parent_id=p.id AND p.parent_id=?4
@@ -1693,13 +1701,15 @@ fn require_completed_run_in(
            AND o.session_id=?1 AND o.origin_branch_id=?2 AND o.origin_head=?4
            AND o.origin_revision=?5 AND o.origin_writer_epoch=?6 AND o.prompt_node=p.id
            AND o.actor=?9 AND o.identity_json=r.identity_json AND o.routing_operation_id IS NULL
-           AND o.state='completed' AND o.settled_at IS NOT NULL
-           AND a.dispatch_state='provider_settled' AND a.outcome='completed' AND a.settled_at IS NOT NULL
-           AND i.identity_json=r.identity_json AND i.state='received' AND i.metadata_json IS NOT NULL
-           AND NOT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=r.id AND ordinal<>1)
+           AND o.settled_at IS NOT NULL
+           AND a.dispatch_state='provider_settled' AND a.outcome=r.status AND a.settled_at IS NOT NULL
+           AND i.identity_json=r.identity_json AND i.state='received'
            AND NOT EXISTS(SELECT 1 FROM llm_attempts WHERE operation_id=o.id AND attempt_no<>1)
-           AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=o.id)
-           AND NOT EXISTS(SELECT 1 FROM recovery_hints WHERE session_id=?1 AND state='open' AND operation_id=o.id)
+           AND ((r.status='completed' AND o.state='completed' AND i.metadata_json IS NOT NULL
+                 AND NOT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=r.id AND ordinal<>1)
+                 AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=o.id)
+                 AND NOT EXISTS(SELECT 1 FROM recovery_hints WHERE session_id=?1 AND state='open' AND operation_id=o.id))
+                OR (r.status='failed' AND i.metadata_json IS NULL))
            AND NOT EXISTS(SELECT 1 FROM hazards WHERE run_id=r.id)
            AND NOT EXISTS(SELECT 1 FROM local_coordination_leases WHERE holder_process_id=?7
                AND state IN ('active','hazard') AND scope_kind='execution' AND run_id=r.id)
@@ -1718,15 +1728,9 @@ fn require_completed_run_in(
     let identity: InvocationIdentity = crate::decode(&identity)?;
     let turn: aw_agent_core::Turn = crate::decode(&result)?;
     let original = crate::journal::original_run_receipts(c, &run)?;
-    let ([segment], [invocation], [assistant]) = (
-        original.authority_segments.as_slice(),
-        original.invocations.as_slice(),
-        original.assistants.as_slice(),
-    ) else {
+    let [segment] = original.authority_segments.as_slice() else {
         return Err(conflict());
     };
-    let admission = original.admissions.get(&1).ok_or_else(conflict)?;
-    admission.validate()?;
     // Match the same envelope the original foreground driver verified. The
     // message sequence alone does not bind the receiver or Exact target.
     use aw_agent_core::runtime::{HostRuntime, SessionBinding};
@@ -1755,40 +1759,149 @@ fn require_completed_run_in(
         input.turn_id,
         None,
     )?;
+    // A retry's admission commits before the start transaction checks budget.
+    // It cannot replace even one positive no-dispatch receipt.
+    let first = original.invocations.first().ok_or_else(conflict)?;
+    let count = original.invocations.len();
+    let trailing = turn.outcome == aw_agent_core::Outcome::Failed
+        && count <= usize::from(aw_agent_core::MAX_PRE_DISPATCH_RETRIES)
+        && original.admissions.len() == count + 1;
     if identity.actor != *owner
         || *segment != expected
-        || original.admissions.len() != 1
-        || admission.authority_segment != segment.ordinal
-        || admission.authority_fingerprint != segment.fingerprint
-        || admission.identity != identity
-        || invocation.ordinal != admission.ordinal
-        || invocation.identity != identity
-        || invocation.tool_declarations != admission.tool_declarations
-        || invocation.outcome != "response_received"
-        || !invocation.meta.as_ref().is_some_and(|meta| meta.complete())
-        || crate::json(&invocation.meta)? != metadata
+        || (!trailing && original.admissions.len() != count)
         || original.has_unfinished_effect
         || !original.tool_records.is_empty()
-    {
-        return Err(conflict());
-    }
-    if assistant.role != aw_agent_core::Role::Assistant
-        || !assistant.tool_calls.is_empty()
-        || assistant.content != turn.answer
-        || turn.answer.trim().is_empty()
-        || !turn.can_advance_queue()
-        || turn.error.is_some()
+        || turn.needs_reconciliation
         || turn.id != input.turn_id
         || turn.actor.as_ref() != Some(owner)
         || turn.profile != identity.account_id
         || turn.model != identity.model
         || turn.prompt != message.payload
         || hash_payload(message.payload.as_bytes()) != input.payload_sha256
-        || turn.meta != invocation.meta
         || crate::json(&turn.invocations)? != crate::json(&original.invocations)?
         || !turn.tool_records.is_empty()
     {
         return Err(conflict());
+    }
+    let mut ids = BTreeSet::new();
+    for (ordinal, admission) in (1..).zip(original.admissions.values()) {
+        admission.validate()?;
+        if admission.ordinal != ordinal
+            || admission.authority_segment != segment.ordinal
+            || admission.authority_fingerprint != segment.fingerprint
+            || admission.identity != identity
+            || (trailing
+                && (admission.tool_declarations.is_none()
+                    || admission.tool_declarations != first.tool_declarations
+                    || !ids.insert(&admission.invocation_id)))
+        {
+            return Err(conflict());
+        }
+    }
+    for (invocation, admission) in original
+        .invocations
+        .iter()
+        .zip(original.admissions.values())
+    {
+        if invocation.ordinal != admission.ordinal
+            || invocation.identity != identity
+            || invocation.tool_declarations != admission.tool_declarations
+        {
+            return Err(conflict());
+        }
+    }
+    if turn.outcome == aw_agent_core::Outcome::Failed {
+        if !original.assistants.is_empty()
+            || !turn.answer.is_empty()
+            || turn.meta.is_some()
+            || !matches!(turn.context_messages.as_slice(), [user]
+                if user.role == aw_agent_core::Role::User && user.content == turn.prompt)
+            || original
+                .invocations
+                .iter()
+                .any(|i| i.outcome != "not_dispatched" || i.meta.is_some())
+        {
+            return Err(conflict());
+        }
+        require_undispatched_in(c, &run, count, trailing)?;
+        return Ok(crate::TurnStatus::Failed);
+    }
+    let ([invocation], [assistant], Some(metadata)) = (
+        original.invocations.as_slice(),
+        original.assistants.as_slice(),
+        metadata,
+    ) else {
+        return Err(conflict());
+    };
+    if invocation.outcome != "response_received"
+        || !invocation.meta.as_ref().is_some_and(|meta| meta.complete())
+        || crate::json(&invocation.meta)? != metadata
+        || turn.meta != invocation.meta
+        || assistant.role != aw_agent_core::Role::Assistant
+        || !assistant.tool_calls.is_empty()
+        || assistant.content != turn.answer
+        || turn.answer.trim().is_empty()
+        || !turn.can_advance_queue()
+        || turn.error.is_some()
+    {
+        return Err(conflict());
+    }
+    Ok(crate::TurnStatus::Completed)
+}
+
+// The ordinal projection loses order and duplicates. Require one segment,
+// admission/start/finish triples, then at most one admission and nothing else.
+// Only the triples may have receipts; zero spend alone proves nothing.
+fn require_undispatched_in(
+    c: &rusqlite::Connection,
+    run: &str,
+    count: usize,
+    trailing: bool,
+) -> Result<()> {
+    // An interactive offer is not authorization. Stop leaves a cancelled
+    // schedule and an interrupted operation, not an interrupted Run.
+    let verified: bool = db(c.query_row(
+        "WITH events AS (
+           SELECT kind,payload,row_number() OVER (ORDER BY seq) AS pos
+           FROM run_events WHERE run_id=?1
+         ) SELECT EXISTS(
+           SELECT 1 FROM runs r JOIN llm_operations o ON o.id=r.operation_id
+           LEFT JOIN retry_schedules w ON w.operation_id=o.id
+           WHERE r.id=?1 AND w.claimed_by_client IS NULL AND w.claim_generation IS NULL
+             AND (NOT ?3 OR (w.operation_id IS NULL AND NOT EXISTS(
+                 SELECT 1 FROM recovery_hints WHERE operation_id=o.id)))
+             AND ((o.state='failed' AND w.operation_id IS NULL)
+               OR (o.state='failed' AND o.kind='interactive' AND w.state='waiting_user'
+                   AND w.next_attempt_no=2 AND w.due_at IS NULL)
+               OR (o.state='interrupted' AND o.kind='autonomous' AND w.state='cancelled'
+                   AND w.next_attempt_no=2))
+             AND NOT EXISTS(SELECT 1 FROM commit_log WHERE entity_type='llm_operation'
+                 AND entity_id=o.id AND kind='llm.retry_authorized')
+             AND NOT EXISTS(SELECT 1 FROM recovery_hints h WHERE h.operation_id=o.id AND h.state='open'
+                 AND (h.kind NOT IN ('retry_available','llm_unknown') OR h.severity='blocking'
+                   OR h.session_id<>r.session_id OR h.branch_id<>r.branch_id
+                   OR json_extract(h.action_json,'$.run_id') IS NOT r.id
+                   OR json_extract(h.action_json,'$.effects_unknown') IS NOT 0
+                   OR json_extract(h.action_json,'$.provider_dispatch_unknown') IS NOT 0))
+             AND (SELECT count(*)=?2 AND max(ordinal)=?2 AND count(*) FILTER (
+                    WHERE identity_json=r.identity_json AND state='received' AND metadata_json IS NULL
+                      AND settled_tokens=0 AND settled_usd_micros=0)=?2
+                  FROM invocation_receipts WHERE run_id=r.id)
+             AND (SELECT count(*)=1+3*?2+?3 AND count(*) FILTER (
+                    WHERE kind=json_extract(payload,'$.type') AND pos=CASE kind
+                      WHEN 'authority_segment_started' THEN 1
+                      WHEN 'model_invocation_admitted' THEN 3*json_extract(payload,'$.admission.ordinal')-1
+                      WHEN 'invocation_started' THEN 3*json_extract(payload,'$.ordinal')
+                      WHEN 'invocation_finished' THEN 3*json_extract(payload,'$.record.ordinal')+1
+                    END)=count(*) FROM events)
+         )",
+        params![run, count, trailing],
+        |row| row.get(0),
+    ))?;
+    if !verified {
+        return Err(Error::Conflict(
+            "check original no-dispatch receipts and pending retries before closing delivery",
+        ));
     }
     Ok(())
 }
@@ -2166,28 +2279,34 @@ impl crate::SessionHandle {
         )
     }
 
-    /// Close missed Input/Queue settlement for the previous exclusive owner's
-    /// untouched self-Followup. Requires a single answered, tool-free invocation
-    /// still at the attached head. Never dispatch or acknowledge uncertainty.
+    /// Close missed settlement of the previous exclusive owner's exact
+    /// self-Followup revision. A failed Run requires non-dispatch evidence;
+    /// its unanswered prompt stays in attached history. Never repeat any work.
     pub fn reconcile_accepted_input(
         &self,
         id: &str,
         revision: u64,
         writer_epoch: u64,
-    ) -> Result<u64> {
+    ) -> Result<InputExecution> {
         self.with_fenced_input(
             id,
             revision,
             writer_epoch,
-            LostDelivery::Completed,
+            LostDelivery::Attached,
             |store, tx, old, claim| {
-                actor_admission::settle_completed_queue_in(&tx, self.actor(), old, |input| {
-                    require_completed_run_in(&tx, self.actor(), claim, input)
-                })?;
+                let status =
+                    actor_admission::settle_attached_queue_in(&tx, self.actor(), old, |input| {
+                        require_attached_run_in(&tx, self.actor(), claim, input)
+                    })?;
                 let retired = revise_in(&tx, self.actor(), old.clone(), QueueState::Settled, None)?;
                 crate::agent_owner::changed(&tx, old.request.recipient())?;
                 store.commit_queue_retirement(tx, self.actor(), &retired)?;
-                Ok(claim.turn_id)
+                Ok(InputExecution {
+                    turn: claim.turn_id,
+                    status,
+                    attachment: crate::TurnAttachment::Attached,
+                    provider_dispatch_unknown: false,
+                })
             },
         )
     }
@@ -3111,7 +3230,7 @@ impl SessionStore {
         order.scan_in(&tx, session, |order, fact| {
             queue_sequence = queue_sequence.max(fact.sender_sequence(recipient_actor));
             let occupies_slot = fact.occupies_slot(branch, site);
-            order.record(fact, occupies_slot);
+            order.record_for_selection(fact, occupies_slot);
         })?;
         let Some(selected) = order.next_pending(turn, None)? else {
             return Ok(QueueAdmission::Idle);

@@ -112,14 +112,27 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
             assert result == {}
         return result
 
-    def ordered(client, *receipts):
+    def queue_page(client, *receipts, held=False):
         page = control(client, "list")
-        assert page.keys() == {"items"}
+        assert page.keys() == {"items", "admission"}
+        admission = page["admission"]
+        assert admission.keys() == {"held", "revision"} and admission["held"] is held, admission
+        revision = admission["revision"]
+        assert type(revision) is int and 0 < revision < 2**53, admission
         items = page["items"]
         assert [i["id"] for i in items] == [r["request_id"] for r in receipts], items
-        assert all(i.keys() == {"id", "revision", "after", "next"} and i["after"] == first_turn
-                   and i["next"] == (n == 0 and not owner_loss) for n, i in enumerate(items))
+        assert all(i.keys() == {"id", "revision", "after", "interrupted", "next"}
+                   and i["after"] == first_turn and i["interrupted"] is owner_loss
+                   and i["next"] == (n == 0 and not owner_loss and not held) for n, i in enumerate(items))
+        return items, revision
+
+    def ordered(client, *receipts):
+        items, _ = queue_page(client, *receipts)
         return items
+
+    def still_pending(client):
+        assert ready_snapshot(client, 1) and queue(client) == pending
+        assert provider.calls == 1 and not (root / "followup-started").exists()
 
     def arrange(client):
         followup, original, _ = ordered(client, pending, review_pending, discard)
@@ -131,14 +144,31 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
         assert control(client, "preview", moved) == {"text": another["text"]}
         control(client, "run", followup, status=409)  # No longer first.
         control(client, "move", moved, anchor=followup["id"], anchor_revision=followup["revision"], before=False)
-        _, draft, extra = ordered(client, pending, review_pending, discard)
+        before, revision = queue_page(client, pending, review_pending, discard)
+        _, draft, extra = before
         assert draft["revision"] > moved["revision"]
+        if web_restart:
+            control(client, "hold", agent_revision=revision)
+            control(client, "resume", agent_revision=revision, status=409)
+            held, current = queue_page(client, pending, review_pending, discard, held=True)
+            assert current > revision and held == [{**item, "next": False} for item in before]
         control(client, "edit", draft, text=REVIEW)
         control(client, "drop", extra)
-        head, edited = ordered(client, pending, review_pending)
+        updated, revision = queue_page(client, pending, review_pending, held=web_restart)
+        head, edited = updated
+        assert head == {**before[0], "next": not (web_restart or owner_loss)}
         assert edited["revision"] > draft["revision"]
         assert control(client, "preview", edited) == {"text": REVIEW}
-        assert provider.calls == 1 and not (root / "followup-started").exists()
+        if web_restart:
+            control(client, "run", head, status=403)
+            still_pending(client)
+            # Queue Resume only reopens admission. The caller must still Run this exact head.
+            control(client, "resume", agent_revision=revision)
+            control(client, "hold", agent_revision=revision, status=409)
+            resumed, current = queue_page(client, pending, review_pending)
+            assert current > revision and resumed == [before[0], edited]
+            head = resumed[0]
+        still_pending(client)
         return head, edited
 
     def verify(client, edited=None):

@@ -977,6 +977,7 @@ pub(crate) fn require_retry_admission_in(
     if origin != latest {
         require(&latest)?;
     }
+    crate::queue_execution::require_previous_delivery_in(c, session)?;
     Ok(latest)
 }
 
@@ -998,10 +999,6 @@ fn retryable_operation_in(
         ));
     }
     let policy: RetryPolicy = decode(&policy)?;
-    // Post-inspection scheduling and due claims bypass interactive preflight.
-    if policy.mode == RetryMode::Autonomous {
-        require_empty_retry_projections_in(tx, &session, operation)?;
-    }
     Ok((session, state, policy, original))
 }
 
@@ -1076,7 +1073,11 @@ pub(crate) fn require_retry_inputs_in(
             AND (a.attempt_no<>1 OR r.branch_id=o.origin_branch_id)
             AND NOT EXISTS(SELECT 1 FROM run_events e WHERE e.run_id=r.id
                 AND e.kind='authority_segment_started'
-                AND json_extract(e.payload,'$.segment.boundary') IS NOT 'input')
+                AND json_extract(e.payload,'$.segment.boundary') IS NOT 'input'),
+            r.possible_effect=0 AND NOT EXISTS(
+                SELECT 1 FROM run_events e WHERE e.run_id=r.id AND (
+                    e.kind IN ('tool_started','tool_revised','tool_denied','tool_finished')
+                    OR (e.kind='assistant' AND json_array_length(e.payload,'$.message.tool_calls')>0)))
          FROM llm_operations o JOIN llm_attempts a ON a.operation_id=o.id
          JOIN runs r ON r.id=a.run_id WHERE o.session_id=?1 AND o.id=?2 ORDER BY a.attempt_no",
     ))?;
@@ -1084,6 +1085,13 @@ pub(crate) fn require_retry_inputs_in(
     let mut next = 1;
     while let Some(row) = db(rows.next())? {
         let branch: String = db(row.get(0))?;
+        // Inspection can retire a hazard, never turn the opening prompt
+        // into the model checkpoint after a proposed or executed Tool.
+        if !db(row.get::<_, bool>(3))? {
+            return Err(Error::Denied(
+                "cannot repeat a Tool Turn from its opening prompt",
+            ));
+        }
         if db(row.get::<_, u32>(1))? != next
             || !db(row.get::<_, bool>(2))?
             || !retry_history_is_local_in(c, session, &branch)?
@@ -1116,6 +1124,7 @@ impl SessionHandle {
         self.store().read_agent_snapshot(|tx| {
             let (_, _, policy, original) = retryable_operation_in(tx, self.actor(), operation)?;
             require_retry_actor(self.actor(), &original)?;
+            crate::queue_execution::require_previous_delivery_in(tx, self.session_id())?;
             let attempts =
                 require_retry_inputs_in(tx, self.session_id(), operation, Some(&branch.id))?;
             policy.require_retry_in(tx, operation, attempts, self.retry_ceilings(), now())
@@ -2072,6 +2081,7 @@ impl SessionStore {
                 "no interrupted autonomous attempt awaits post-inspection scheduling",
             ));
         }
+        require_retry_inputs_in(&tx, &session, operation, None)?;
         let at = if p.max_elapsed_ms.is_some() {
             now_micros.max(now())
         } else {
@@ -2179,7 +2189,8 @@ impl SessionStore {
         self.commit_and_wake(tx)
     }
 
-    /// Claim one due autonomous retry using a generation-fenced durable claim.
+    /// Claim the earliest eligible due retry across Sessions. A blocked
+    /// Session retains its place; if none can run, return the first block.
     /// Claiming is not provider dispatch; the caller must bind the returned
     /// operation to the next admitted run before making any model call.
     pub fn claim_due_autonomous_retry(
@@ -2208,6 +2219,7 @@ impl SessionStore {
         }
         crate::workspace_writer::require_workspace_writer_for_session(tx, &session)?;
         let branch = require_retry_admission_in(tx, actor, &session, operation)?;
+        require_retry_inputs_in(tx, &session, operation, None)?;
         let info = session_in(tx, &session)?;
         if context::needs_reconciliation_in(tx, &info)? {
             return Err(Error::Denied(
@@ -2248,10 +2260,10 @@ impl SessionStore {
         // A Run consumes its schedule atomically with attempt admission. Only
         // an exact, still-unconsumed claim from before exclusive acquisition
         // can be replaced. Never infer abandonment from a clock, PID or name.
-        let row: Option<(String, i64, u32)> = db(tx
-            .query_row(
-                &format!(
-                    "SELECT s.operation_id,s.generation,s.next_attempt_no FROM retry_schedules s
+        let (operation, prior_generation, expected, policy) = {
+            let mut query = db(tx.prepare(&format!(
+                "SELECT s.operation_id,s.generation,s.next_attempt_no,o.session_id
+             FROM retry_schedules s
              JOIN llm_operations o ON o.id=s.operation_id
              JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
              WHERE s.due_at<=?1 AND o.actor=?2 AND o.state='retry_scheduled'
@@ -2268,26 +2280,61 @@ impl SessionStore {
                       FROM commit_log c WHERE c.entity_type='llm_operation'
                        AND c.entity_id=o.id AND c.kind='llm.retry_claimed'
                       ORDER BY c.seq DESC LIMIT 1)))
-             ORDER BY s.due_at,s.operation_id LIMIT 1"
-                ),
-                params![
-                    at,
-                    actor.as_str(),
-                    self.inner.previous_owner_tail.get(),
-                    target.map(|(k, _)| k.session),
-                    target.map(|(k, _)| k.branch),
-                    target.map(|(_, t)| t),
-                    at.max(now()),
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional())?;
-        let Some((operation, prior_generation, expected)) = row else {
-            return Ok(None);
+             ORDER BY s.due_at,s.operation_id"
+            )))?;
+            let mut rows = db(query.query(params![
+                at,
+                actor.as_str(),
+                self.inner.previous_owner_tail.get(),
+                target.map(|(k, _)| k.session),
+                target.map(|(k, _)| k.branch),
+                target.map(|(_, t)| t),
+                at.max(now()),
+            ]))?;
+            // Inspect only the first due candidate per Session. Don't mutate
+            // a blocked claim, or let a later attempt jump past it.
+            let mut blocked = BTreeSet::new();
+            let mut first_block = None;
+            loop {
+                let Some(row) = db(rows.next())? else {
+                    return first_block.map_or(Ok(None), Err);
+                };
+                if startup.is_some() && self.inner.mode != StoreMode::OwnerLock {
+                    return Err(Error::Denied("startup retry requires the exclusive owner"));
+                }
+                let session = db(row.get_ref(3))?
+                    .as_str()
+                    .map_err(|_| Error::Storage("invalid retry Session"))?;
+                if blocked.contains(session) {
+                    continue;
+                }
+                let operation: String = db(row.get(0))?;
+                let reason = match self.review_retry_in(
+                    &tx,
+                    actor,
+                    &operation,
+                    ceilings,
+                    startup.as_ref(),
+                ) {
+                    Ok((policy, None)) => {
+                        break (
+                            operation,
+                            db(row.get::<_, i64>(1))?,
+                            db(row.get::<_, u32>(2))?,
+                            policy,
+                        )
+                    }
+                    Ok((_, Some(block))) => block.reason,
+                    Err(error @ (Error::Denied(_) | Error::Conflict(_))) => error,
+                    Err(error) => return Err(error),
+                };
+                if target.is_some() {
+                    return Err(reason);
+                }
+                first_block.get_or_insert(reason);
+                blocked.insert(session.to_owned());
+            }
         };
-        if startup.is_some() && self.inner.mode != StoreMode::OwnerLock {
-            return Err(Error::Denied("startup retry requires the exclusive owner"));
-        }
         let generation = prior_generation
             .checked_add(1)
             .ok_or(Error::Limit("retry generation exhausted"))?;
@@ -2307,11 +2354,6 @@ impl SessionStore {
         ))?;
         if changed != 1 {
             return Ok(None);
-        }
-        let (policy, block) =
-            self.review_retry_in(&tx, actor, &operation, ceilings, startup.as_ref())?;
-        if let Some(block) = block {
-            return Err(block.reason);
         }
         // Read in the claim transaction. A failed projection must not strand the claim.
         let operation = Self::durable_operation_in(&tx, actor, &operation)?;

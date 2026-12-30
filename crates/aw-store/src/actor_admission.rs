@@ -737,24 +737,24 @@ pub(super) fn inspect_unstarted_queue_in(
 
 /// The attached Run, not the current branch head, must prove the dispatch anchor.
 /// A missed Queue-only finalization must not append a second Input settlement.
-pub(super) fn settle_completed_queue_in(
+pub(super) fn settle_attached_queue_in<T>(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     queue: &crate::ActorQueueFact,
-    require_completion: impl FnOnce(&ActorInputAdmission) -> Result<()>,
-) -> Result<()> {
+    verify: impl FnOnce(&ActorInputAdmission) -> Result<T>,
+) -> Result<T> {
     use InputAdmissionState::{Dispatching, Settled};
 
     let (original, mut count) = original_queue_input_in(c, actor, queue, false)?;
     let fact = original
         .filter(|fact| matches!(fact.state, Dispatching | Settled))
         .ok_or(Error::Conflict("expected original dispatched Queue Input"))?;
-    require_completion(&fact.admission)?;
+    let result = verify(&fact.admission)?;
     if fact.state == Dispatching {
         AUDIT.count_row(&mut count)?;
         append_transition_in(c, actor, fact, Settled)?;
     }
-    Ok(())
+    Ok(result)
 }
 
 /// Only the journal acknowledgement transaction supplies the Runs it just inspected.
@@ -925,7 +925,7 @@ impl SessionStore {
             if one_unsettled_in(tx, session, None)?.is_some() {
                 return Err(UNSETTLED_INPUT);
             }
-            Ok(())
+            crate::queue_execution::require_previous_delivery_in(tx, session)
         })
     }
 
@@ -953,6 +953,7 @@ impl SessionStore {
             if take_one_unsettled(unsettled)?.is_some() {
                 return Err(UNSETTLED_INPUT);
             }
+            crate::queue_execution::require_previous_delivery_in(tx, session)?;
             agent_owner::require_open_admission(tx, agent_owner::AgentKey::new(session, branch))?;
             Ok(prior)
         })
@@ -1204,6 +1205,7 @@ impl SessionStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
         writer_guard(&tx, actor, &admission, true)?;
+        crate::queue_execution::require_previous_delivery_in(&tx, &admission.session_id)?;
         // P6-9D2B2B2: check the one durable original Agent future pause
         // UNDER THE SAME SQLite writer transaction before allocating an
         // Input Prepared fact. A model cannot interrupt its own paid Turn;

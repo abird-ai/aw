@@ -327,34 +327,101 @@ fn queue_receiver(
 #[tokio::test]
 async fn reconcile_accepted_input_requires_original_permit_and_settles_once() -> Result<()> {
     use actor_admission::InputAdmissionState::{Accepted, Dispatching, Settled, Unknown};
+    use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
+    use aw_agent_core::input_history::View;
+    use aw_agent_core::{Agent, AgentOptions, CompletionFuture, DeltaSink, Message, Provider};
     use aw_agent_kernel::message::{ActorMessage, ContentType, Kind, TurnTarget};
     use std::sync::Arc;
 
-    for (witnessed, exact, state) in [
-        (true, true, Dispatching),
-        (true, true, Settled),
-        (true, true, Unknown),
-        (false, true, Dispatching),
-        (true, false, Dispatching),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Failure {
+        Refused,
+        Budgeted,
+        Scheduled,
+        Timeout,
+    }
+    impl Provider for Failure {
+        fn stream<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a mut DeltaSink<'_>,
+        ) -> CompletionFuture<'a> {
+            Box::pin(async move {
+                Err(match self {
+                    Self::Refused | Self::Budgeted | Self::Scheduled => {
+                        Error::BeforeDispatch("not sent")
+                    }
+                    Self::Timeout => Error::Timeout,
+                })
+            })
+        }
+    }
+
+    for (witnessed, exact, state, failure) in [
+        (true, true, Dispatching, None),
+        (true, true, Settled, None),
+        (true, true, Unknown, None),
+        (false, true, Dispatching, None),
+        (true, false, Dispatching, None),
+        (true, true, Dispatching, Some(Failure::Refused)),
+        (true, true, Dispatching, Some(Failure::Budgeted)),
+        (true, true, Unknown, Some(Failure::Budgeted)),
+        (true, true, Settled, Some(Failure::Scheduled)),
+        (true, true, Dispatching, Some(Failure::Timeout)),
+        (false, true, Dispatching, Some(Failure::Refused)),
+        (true, false, Dispatching, Some(Failure::Refused)),
     ] {
         let temp = PrivateTemp::new();
         let store = SessionStore::open(&temp.0)?;
-        let mut agent = crate::input_history::tests::new_agent()?;
+        let mut agent = if let Some(failure) = failure {
+            let mut options = AgentOptions::new("fixture", "model");
+            if failure == Failure::Budgeted {
+                store.install_chat_budgets(&[ChatBudget {
+                    scope: ChatScope::Store,
+                    id: None,
+                    workspace: None,
+                    default: false,
+                    limit: ChatLimit::Attempts(1),
+                    period: Period::Total,
+                }])?;
+            }
+            if matches!(failure, Failure::Refused | Failure::Budgeted) {
+                options.retry = aw_agent_core::PreDispatchRetryPolicy::new(1)?;
+            }
+            Agent::builder(Arc::new(failure), options).build()?
+        } else {
+            crate::input_history::tests::new_agent()?
+        };
         let owner = agent.actor().clone();
         let (session, branch, reference) = create(&store, &owner, &temp.0);
         let epoch = store
             .workspace_writer(&owner, None, &session.workspace_id)?
             .writer_epoch;
         let (view, handle) = store.activate(&owner, &session.id, &branch.id)?;
+        if failure == Some(Failure::Scheduled) {
+            handle.configure_next_retry(crate::RetryPolicy {
+                mode: crate::RetryMode::Autonomous,
+                initial_backoff_ms: 0,
+                ..Default::default()
+            })?;
+        }
         agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
         publish(
             &store,
             &owner,
             &reference,
             epoch,
-            &[("same", None), ("same", None)],
+            &[("same", None), ("same", None), ("last", None)],
         )?;
-        let pending = handle.input_activity()?.outstanding;
+        let mut pending = handle.input_activity()?.outstanding;
+        let revised = state == Settled && failure.is_none();
+        if revised {
+            let id = &pending[2].request_id;
+            handle.move_pending_input(id, 1, epoch, &pending[0].request_id, 1, true)?;
+            handle.edit_pending_input(id, 2, epoch, "edited before dispatch")?;
+            pending = handle.input_activity()?.outstanding;
+        }
         let (controller, actor) = queue_receiver(&owner, &session.id, epoch)?;
         let receiver = actor.to_string();
         let QueueAdmission::Claimed((claimed, permit)) = store
@@ -406,17 +473,28 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
         let turn = if witnessed {
             permit.run(run).await?
         } else {
-            // Identical original journal and answer, but no Queue admission witness.
+            // Identical original journal and result, but no Queue admission witness.
             drop(permit);
             run.await?
         }
         .unwrap();
-        assert!(turn.can_advance_queue());
+        assert_eq!(turn.can_advance_queue(), failure.is_none());
+        if failure == Some(Failure::Refused) {
+            assert_eq!(turn.invocations.len(), 2);
+            assert!(turn
+                .invocations
+                .iter()
+                .all(|i| i.outcome == "not_dispatched"));
+        }
         if state != Dispatching {
             store.actor_input_transition(&owner, &input, Dispatching, state)?;
         }
         let id = &queue.request.request_id;
         let rev = queue.revision;
+        if revised {
+            assert_eq!(rev, 5);
+            assert_eq!(turn.prompt, "edited before dispatch");
+        }
         assert_eq!(
             handle
                 .input_activity()?
@@ -431,8 +509,33 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
 
         let store = SessionStore::open(&temp.0)?;
         let (_, handle) = store.activate(&owner, &session.id, &branch.id)?;
+        if state == Settled && failure.is_none() {
+            let next = store.actor_queue_claim_next(
+                &owner,
+                &session.id,
+                &branch.id,
+                "local",
+                "new_receiver",
+                epoch,
+            );
+            assert!(matches!(
+                next,
+                Err(Error::Conflict("accepted queue item awaits settlement"))
+            ));
+            assert_eq!(&handle.input_activity()?.outstanding[1..], &pending[1..]);
+        }
         let admission = || store.actor_input_fact(&owner, &session.id, &input.request_id);
         let reconcile = || handle.reconcile_accepted_input(id, rev, epoch);
+        if failure == Some(Failure::Scheduled) {
+            assert!(reconcile().is_err());
+            let wait = handle.pending_head_retry()?.unwrap();
+            assert!(matches!(
+                handle.claim_pending_retry(turn.id, "fixture", i64::MAX),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(handle.pending_head_retry()?, Some(wait));
+            handle.stop_pending_retry(turn.id)?;
+        }
         let receipts = || {
             db(store.connection()?.query_row(
                 "SELECT r.id,r.final_node,a.id,i.metadata_json,(SELECT count(*) FROM run_events)
@@ -444,13 +547,52 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(3)?,
                         row.get::<_, u64>(4)?,
                     ))
                 },
             ))
         };
+        if witnessed && exact && failure == Some(Failure::Refused) {
+            let op = store
+                .recovery_hints(&owner, Some(&session.id))?
+                .remove(0)
+                .operation_id;
+            assert!(matches!(
+                handle.authorize_retry(&op),
+                Err(Error::Conflict(_))
+            ));
+            assert!(handle.require_retry_fork_context(&op).is_err());
+        }
+        if witnessed && exact && state == Settled {
+            let mut start = turn_start(&owner);
+            start.turn_id = turn.id + 1;
+            assert!(matches!(
+                handle.begin(start).await,
+                Err(Error::Conflict(
+                    "finalize the previous Queue delivery before advancing the Session"
+                ))
+            ));
+        }
         let before = receipts()?;
+        if failure == Some(Failure::Budgeted) {
+            assert_eq!(
+                turn.error.as_deref(),
+                Some("Store chat attempt budget exhausted")
+            );
+            assert!(matches!(turn.invocations.as_slice(), [only]
+                if only.ordinal == 1 && only.outcome == "not_dispatched" && only.meta.is_none()));
+            // The second admission survived reopen, but its start transaction did not.
+            assert_eq!(before.4, 5);
+            assert!(db(store.connection()?.query_row(
+                "SELECT kind='model_invocation_admitted' AND json_extract(payload,'$.admission.ordinal')=2
+                    AND (SELECT count(*) FROM run_events WHERE run_id=?1 AND kind='invocation_started')=1
+                    AND (SELECT count(*) FROM invocation_receipts WHERE run_id=?1)=1
+                 FROM run_events WHERE run_id=?1 ORDER BY seq DESC LIMIT 1",
+                [&before.0],
+                |row| row.get::<_, bool>(0),
+            ))?);
+        }
         let revision = || {
             let c = store.connection()?;
             crate::agent_owner::revision(&c, queue.request.recipient())
@@ -458,7 +600,7 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
         let initial = revision()?;
         assert!(handle.reconcile_accepted_input(id, rev - 1, epoch).is_err());
         assert!(handle.reconcile_accepted_input(id, rev, epoch + 1).is_err());
-        let eligible = witnessed && exact && state != Unknown;
+        let eligible = witnessed && exact && state != Unknown && failure != Some(Failure::Timeout);
         if eligible {
             db(store.connection()?.execute_batch(
                 "CREATE TEMP TRIGGER reject_settlement BEFORE INSERT ON audit WHEN NEW.action='actor.queue'
@@ -478,7 +620,8 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
         db(store
             .connection()?
             .execute_batch("DROP TRIGGER reject_settlement"))?;
-        assert_eq!(reconcile()?, turn.id);
+        let reconciled = reconcile()?;
+        assert_eq!(reconciled.turn, turn.id);
         assert!(reconcile().is_err());
         assert_eq!(revision()?, initial + 1);
         assert_eq!(receipts()?, before);
@@ -486,7 +629,26 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
         let activity = handle.input_activity()?;
         assert_eq!(activity.outstanding, pending[1..]);
         assert_eq!(activity.recent[0].state, QueueState::Settled);
-        assert_eq!(activity.recent[0].execution.unwrap().turn, turn.id);
+        let execution = activity.recent[0].execution.unwrap();
+        assert_eq!(execution, reconciled);
+        if failure.is_some() {
+            assert_eq!(execution.status, crate::TurnStatus::Failed);
+            assert_eq!(execution.attachment, crate::TurnAttachment::Attached);
+            assert!(!execution.provider_dispatch_unknown);
+            assert!(handle.pending_retries(1)?.is_empty());
+            let (history, sources) = handle.read_owned_input_history()?;
+            assert_eq!(history.turns.len(), 1);
+            assert_eq!(crate::json(&history.turns[0])?, crate::json(&turn)?);
+            assert_eq!(
+                sources.recall(&history.turns, View::UserMessages, 1),
+                ["same"]
+            );
+            if failure == Some(Failure::Refused) {
+                assert!(handle.interactive_retry_for_turn(turn.id)?.is_some());
+            } else if failure == Some(Failure::Budgeted) {
+                assert!(handle.interactive_retry_for_turn(turn.id)?.is_none());
+            }
+        }
         assert!(!store
             .existing_local_secret_store()?
             .exists(&queue.payload_ref)?);
@@ -636,6 +798,14 @@ async fn turn_bound_followup_is_not_an_editor_input_or_move_anchor() -> Result<(
     assert!(handle
         .move_pending_input(native, 1, epoch, browser, 1, false)
         .is_err());
+    // Private browser admission changes notify owner views, not a Queue claim.
+    let (_, _, revision) = handle.web_followup_queue()?;
+    let changes = store.event_wake_receiver();
+    handle.set_web_admission(crate::AgentAdmission::Held, revision)?;
+    assert!(changes.has_changed().unwrap());
+    let (_, held, revision) = handle.web_followup_queue()?;
+    assert_eq!(held, crate::AgentAdmission::Held);
+    handle.set_web_admission(crate::AgentAdmission::Open, revision)?;
     assert_eq!(handle.input_activity()?.outstanding, items);
     assert_eq!(handle.pull_pending_input(native, 1, epoch)?, "native");
 

@@ -1425,6 +1425,7 @@ impl SessionHandle {
                 "session/branch changed; reload before submitting, no automatic rebase",
             ));
         }
+        crate::queue_execution::require_previous_delivery_in(&tx, &self.session)?;
         if start.turn_id > (1u64 << 42) - 1 {
             return Err(Error::Limit("turn ID limit reached"));
         }
@@ -3864,10 +3865,17 @@ fn persist_finish_in(
             .bounds()
             .deadline_in(c, &operation)?
             .is_none_or(|end| due < end);
-        let interactive =
-            !autonomous && remaining && in_time && !has_turn_options && opening_inputs;
+        let has_tools = possible != 0
+            || !original.tool_records.is_empty()
+            || original.assistants.iter().any(|m| !m.tool_calls.is_empty());
+        let interactive = !autonomous
+            && remaining
+            && in_time
+            && !has_turn_options
+            && opening_inputs
+            && !has_tools;
         let original_step = opening_inputs
-            && original.tool_records.is_empty()
+            && !has_tools
             && original.assistants.is_empty()
             && original.assistant_text.is_empty()
             && turn.answer.is_empty()
@@ -3898,6 +3906,8 @@ fn persist_finish_in(
             "The process stopped after an external effect may have begun. Inspect and reconcile tool effects."
         } else if inspect {
             "The execution root requires inspection before retrying this operation."
+        } else if has_tools {
+            "No verified continuation after the Tool step. Inspect the original Turn; the opening prompt will not be repeated."
         } else if has_turn_options {
             "The request was interrupted. Inspect the original receipt. A new attempt requires a new submission with the original Input options."
         } else if !empty_projections {

@@ -339,6 +339,31 @@ impl QueueExecutionProof {
 
 const RUN_ADMITTED: &str = "actor.queue.run_admitted";
 
+/// Advancing the Session's Turn counter would invalidate recovery of a
+/// witnessed delivery whose Queue settlement was lost. Actor settlement
+/// alone is not enough. Check the preceding Run even on a sibling branch.
+pub(crate) fn require_previous_delivery_in(c: &Connection, session: &str) -> Result<()> {
+    let mut query = db(c.prepare_cached(
+        "SELECT json_extract(payload_json,'$.request_id') FROM commit_log
+         WHERE entity_type='run' AND kind=?2 AND entity_id=(
+           SELECT id FROM runs WHERE session_id=?1
+             AND turn_id=(SELECT next_turn-1 FROM sessions WHERE id=?1))",
+    ))?;
+    let request: Option<String> = db(query
+        .query_row(params![session, RUN_ADMITTED], |r| r.get(0))
+        .optional())?;
+    if let Some(id) = request {
+        if crate::actor_queue::fact_by_id_in(c, session, &id)?
+            .is_some_and(|fact| fact.state == crate::QueueState::Accepted)
+        {
+            return Err(Error::Conflict(
+                "finalize the previous Queue delivery before advancing the Session",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// None for legacy or unreserved Runs. A different witnessed Input never matches.
 pub(crate) fn run_matches_input_in(
     connection: &Connection,

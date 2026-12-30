@@ -65,6 +65,7 @@ function QueuePanel(props) {
     return JSON.stringify([s?.revision, s?.sequence, s?.saved?.head, s?.saved?.branch_revision, s?.needs_reconciliation]);
   });
   const [items, setItems] = createSignal([]);
+  const [admission, setAdmission] = createSignal(null);
   const [preview, setPreview] = createSignal(null);
   const [draft, setDraft] = createSignal(null);
   const [changing, setChanging] = createSignal(false);
@@ -81,8 +82,9 @@ function QueuePanel(props) {
   const dirty = () => editing() && draft() !== preview()?.text;
   const valid = createMemo(() => editing() && canSteerText(draft()));
   const position = createMemo(() => items().indexOf(preview()?.item));
-  const runnable = () => position() === 0 && preview()?.item.next && !props.snapshot?.needs_reconciliation;
-  let dialog, reader, listed;
+  const runnable = () => admission()?.held === false && position() === 0 && preview()?.item.next
+    && !props.snapshot?.needs_reconciliation;
+  let dialog, reader, listed, lastAdmission;
   const live = () => dialog?.open && props.current();
   const current = () => live() && listed === version();
   const canCheck = () => !reading() && !changing() && !editing() && current();
@@ -104,6 +106,7 @@ function QueuePanel(props) {
     listed = null;
     if (!dirty()) setDraft(null);
     setItems([]);
+    setAdmission(null);
     setPreview(null);
     setNotice(message);
   }
@@ -173,11 +176,17 @@ function QueuePanel(props) {
         setPreview({ item, text: result.text });
         if (document.activeElement === origin && origin?.matches(".queue-row")) focus(".queue-preview");
       } else {
-        const rows = result.items;
+        const { items: rows, admission: state } = result;
+        if (typeof state?.held !== "boolean" || !Number.isSafeInteger(state.revision) || state.revision < 1) throw new Error();
+        if (lastAdmission && (state.revision < lastAdmission.revision
+          || (state.revision === lastAdmission.revision && state.held !== lastAdmission.held))) throw new Error();
         if (!Array.isArray(rows) || rows.some(row => typeof row?.id !== "string" || !row.id
+          || typeof row.interrupted !== "boolean" || typeof row.next !== "boolean" || (row.interrupted && row.next)
           || !Number.isSafeInteger(row.revision) || row.revision < 1 || !Number.isSafeInteger(row.after) || row.after < 1)
           || new Set(rows.map(row => row.id)).size !== rows.length) throw new Error();
         listed = at;
+        lastAdmission = state;
+        setAdmission(state);
         setItems(rows);
         if (item) {
           const index = rows.findIndex(row => row.id === item.id);
@@ -198,6 +207,13 @@ function QueuePanel(props) {
     if (!current() || busy() || editing() || !preview()) return;
     if (props.recall(preview().text) === true) close();
     else setNotice("Draft unchanged. Copy needs an empty private draft.");
+  }
+  function changeAdmission(state) {
+    const ready = () => canCheck() && admission() === state;
+    const question = state.held ? "Resume future Turns for this Agent? This won’t run anything."
+      : "Hold future Turns for this Agent? This blocks new prompts and queued follow-ups, not a running Turn.";
+    if (!ready() || !confirm(question) || !ready()) return;
+    return sendChange(state.held ? "resume" : "hold", { agent_revision: state.revision });
   }
   function stopRetry(wait) {
     const ready = () => canCheck() && status()?.waits.includes(wait);
@@ -227,6 +243,7 @@ function QueuePanel(props) {
     // Consume only the affected view. A lost reply is not permission to send again.
     const at = listed;
     const stopping = action === "stop_retry";
+    const changingAdmission = action === "hold" || action === "resume";
     const retryNotice = summary => setStatus({ summary, waits: [] });
     const attempt = action === "run" ? { scope: props.scope, ...fields, after: item.after } : null;
     setChanging(true);
@@ -238,7 +255,7 @@ function QueuePanel(props) {
       setDelivery(null);
       setStatus(null);
       if (attempt) props.setRun(attempt);
-      setNotice(attempt ? "Starting follow-up…" : "Updating queue…");
+      setNotice(attempt ? "Starting follow-up…" : changingAdmission ? "Updating future Agent Turns…" : "Updating queue…");
     }
     let uncertain = false;
     const fresh = () => live() && version() === at;
@@ -253,9 +270,11 @@ function QueuePanel(props) {
         const result = uncertain ? "not confirmed" : "refused";
         return retryNotice(`Stop retry was ${result} for Turn ${fields.turn}. Check limits and retries again.`);
       }
-      failure(error, attempt && uncertain ? "Refresh to see what’s still queued."
+      failure(error, changingAdmission ? "Change not confirmed. Refresh the queue to check future Agent Turns."
+        : attempt && uncertain ? "Refresh to see what’s still queued."
         : "Change not confirmed. Check the queue and conversation before trying again.");
-      if (uncertain && attempt) focus(".queue-inspect");
+      if (changingAdmission) focus("header button");
+      else if (uncertain && attempt) focus(".queue-inspect");
       else if (uncertain) props.changed();
       return;
     } finally {
@@ -265,11 +284,18 @@ function QueuePanel(props) {
     }
     if (!fresh()) return;
     if (stopping) return retryNotice(`Retry stopped for Turn ${fields.turn}.`);
-    props.changed();
+    if (changingAdmission) {
+      // Neither state is valid at the consumed revision. Only a newer list can enable actions.
+      lastAdmission = { revision: fields.agent_revision, held: null };
+      focus("header button");
+    } else props.changed();
     if (action === "run") { close(); return; }
     setDraft(null);
     invalidate("Updating queue…");
-    const message = { edit: "Replacement saved.", move: "Follow-up moved.", drop: "Follow-up dropped." }[action];
+    const message = {
+      edit: "Replacement saved.", move: "Follow-up moved.", drop: "Follow-up dropped.",
+      hold: "Hold confirmed.", resume: "Resume confirmed.",
+    }[action];
     onSettled(() => { if (fresh()) void read("list", item, message); });
   }
 
@@ -328,6 +354,18 @@ function QueuePanel(props) {
           </ol>
         </Show>
       </div>
+      <Show keyed when={admission()}>{state =>
+        <section class="queue-limits">
+          <div class="queue-actions">
+            <h2>Future Agent Turns · {state.held ? "Held" : "Open"}</h2>
+            <button type="button" class="quiet" disabled={!canCheck()}
+              aria-label={state.held ? "Resume future Agent Turns" : "Hold future Agent Turns"}
+              onClick={() => changeAdmission(state)}>{state.held ? "Resume" : "Hold"}</button>
+          </div>
+          <p>{state.held ? "New prompts and queued follow-ups are on hold. Resume won’t run them."
+            : "Hold applies to new prompts and queued follow-ups."}</p>
+        </section>
+      }</Show>
       <Show when={items().length}>
         <ol role="list" aria-label="Queued follow-ups">
           <For each={items()}>{(item, index) =>
@@ -362,7 +400,12 @@ function QueuePanel(props) {
             <Show when={runnable()}><button type="button" class="primary" disabled={busy()} onClick={() => mutate("run")}>Run next</button></Show>
           </div>
           <p>Copy keeps the follow-up queued. Drop removes it.</p>
-          <Show when={position() === 0 && !preview()?.item.next}><p>Another input blocks delivery. Check pending work before running this follow-up.</p></Show>
+          <Show when={value().item.interrupted}>
+            <p>Turn {value().item.after} was interrupted. Check its outcome before reusing this text. This follow-up can’t run.</p>
+          </Show>
+          <Show when={position() === 0 && !value().item.next && !value().item.interrupted && !admission()?.held}>
+            <p>This follow-up isn’t next. Check pending work before running it.</p>
+          </Show>
           <Show when={position() === 0 && props.snapshot?.needs_reconciliation}><p>Inspect outstanding effects before running the next follow-up.</p></Show>
         </div>}</Show>
       }>
