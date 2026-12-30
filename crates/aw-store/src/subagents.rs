@@ -204,6 +204,25 @@ impl SubagentInfo {
             .ok_or(Error::Storage("child relation lacks delegation linkage"))
     }
 
+    fn allocation_in(&self, c: &rusqlite::Connection) -> Result<DelegationChildAllocationInfo> {
+        let (root_id, allocation_id) = self.delegation_ids()?;
+        let allocation = delegation_allocation_row(c, allocation_id)?;
+        if allocation.root_id != root_id
+            || allocation.parent_session_id != self.parent_session_id
+            || allocation.parent_branch_id != self.parent_branch_id
+            || allocation.parent_turn_id != self.parent_turn_id
+            || Some(allocation.depth) != self.depth
+            || allocation.child_session_id.as_ref() != Some(&self.child_session_id)
+            || allocation.selected_identity.as_ref() != Some(&self.identity)
+            || allocation.state != self.state
+        {
+            return Err(Error::Denied(
+                "delegation allocation no longer matches the original child",
+            ));
+        }
+        Ok(allocation)
+    }
+
     fn lifecycle_branch(&self, c: &rusqlite::Connection, expected: Option<&str>) -> Result<String> {
         let branch = crate::agent_owner::delegated_child_branch(
             c,
@@ -217,6 +236,23 @@ impl SubagentInfo {
         }
         Ok(branch)
     }
+}
+
+/// Owner-only evidence, never a wake or a replacement execution grant.
+#[derive(Debug)]
+pub struct InterruptedSubagent {
+    pub agent_ref: String,
+    pub root_id: String,
+    pub allocation_id: String,
+    /// Last budgeted Turn, not necessarily the constructor's answer. A recovered
+    /// interrupted Turn can contain partial text; check status and attachment.
+    pub last_turn: Option<crate::AgentTurnView>,
+    /// (Turn, ordinal) without both delegation and journal settlement.
+    pub unsettled_attempts: Vec<(u64, u32)>,
+    /// Actor request, reserved Turn and custody state, even before model intent.
+    pub unsettled_input: Option<(String, u64, crate::InputAdmissionState)>,
+    /// Original mailbox receipts by ID, not a proposed execution order.
+    pub outstanding: Vec<crate::ActorQueueView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3074,8 +3110,15 @@ impl SessionStore {
              SELECT a.data_json FROM initial i JOIN audit a ON a.session_id=?1 AND a.action=?3
                AND json_extract(a.data_json,'$.admission.request_id')=i.request_id
              WHERE EXISTS(
-                 SELECT 1 FROM delegation_model_attempts
-                 WHERE root_id=?4 AND child_session_id=?1 AND turn_id=i.turn
+                 SELECT 1 FROM delegation_model_attempts d
+                 JOIN runs r ON r.session_id=d.child_session_id AND r.turn_id=d.turn_id
+                   AND r.branch_id=?2 AND r.identity_json=d.invocation_identity_json
+                 JOIN invocation_receipts v ON v.run_id=r.id AND v.ordinal=d.ordinal
+                   AND v.identity_json=d.invocation_identity_json
+                 WHERE d.root_id=?4 AND d.child_session_id=?1 AND d.turn_id=i.turn
+                   AND r.produced_from_head=json_extract(a.data_json,'$.admission.branch_head')
+                   AND r.produced_from_revision=json_extract(a.data_json,'$.admission.branch_revision')
+                   AND r.produced_from_writer_epoch=json_extract(a.data_json,'$.admission.writer_epoch')
              ) ORDER BY a.seq DESC LIMIT 1",
                 params![
                     session,
@@ -3087,6 +3130,92 @@ impl SessionStore {
             )
             .optional())?;
         Ok((binding, encoded.as_deref().map(crate::decode).transpose()?))
+    }
+
+    /// Inspect a lost worker without opening the Agent, decrypting Inputs or
+    /// acknowledging effects. Use `agent_turn_get` for any earlier exact Turn.
+    pub fn inspect_interrupted_subagent(
+        &self,
+        actor: &PrincipalId,
+        id: &str,
+    ) -> Result<InterruptedSubagent> {
+        use crate::{agent_owner, turn_observation};
+        self.read_agent_snapshot(|tx| {
+            let relation = row(tx, id)?;
+            let session = &relation.child_session_id;
+            if !principal_is_session_owner(tx, &relation.parent_session_id, actor)?
+                || !principal_is_session_owner(tx, session, actor)?
+            {
+                return Err(Error::Denied("interrupted child requires its owner"));
+            }
+            if relation.state != "interrupted" {
+                return Err(Error::Conflict("expected an interrupted delegation"));
+            }
+            let allocation = relation.allocation_in(tx)?;
+            let branch = relation.lifecycle_branch(tx, None)?;
+            let parent =
+                agent_owner::AgentKey::new(&relation.parent_session_id, &relation.parent_branch_id);
+            let origin = agent_owner::canonical_ref(tx, parent)?;
+            let child = agent_owner::AgentKey::new(session, &branch);
+            let agent_ref = agent_owner::canonical_ref(tx, child)?;
+            let authority = turn_observation::authorize_read_in(tx, actor, &origin, &agent_ref)?;
+
+            // InvocationFinished and the delegation charge settle separately.
+            // Neither a final node nor an idle branch clears an uncertain charge.
+            let mut query = db(tx.prepare(
+                "SELECT a.turn_id,a.ordinal,i.state='received',a.state='finished'
+                 FROM delegation_model_attempts a
+                 LEFT JOIN runs r ON r.session_id=a.child_session_id AND r.branch_id=?3
+                   AND r.turn_id=a.turn_id AND r.identity_json=a.invocation_identity_json
+                 LEFT JOIN invocation_receipts i ON i.run_id=r.id AND i.ordinal=a.ordinal
+                   AND i.identity_json=a.invocation_identity_json
+                 WHERE a.root_id=?1 AND a.child_session_id=?2 ORDER BY a.turn_id,a.ordinal",
+            ))?;
+            let mut rows = db(query.query(params![allocation.root_id, session, branch]))?;
+            let mut last = None;
+            let mut unsettled_attempts = Vec::new();
+            while let Some(row) = db(rows.next())? {
+                let turn: u64 = db(row.get(0))?;
+                let received: Option<bool> = db(row.get(2))?;
+                // A standalone reservation cannot identify a Run by Turn number.
+                last = received.map(|_| turn);
+                if received != Some(true) || !db(row.get::<_, bool>(3))? {
+                    unsettled_attempts.push((turn, db(row.get(1))?));
+                }
+            }
+            let last_turn = match last {
+                Some(turn) => {
+                    turn_observation::turn_in(
+                        tx,
+                        actor,
+                        &authority,
+                        &format!("{agent_ref}/t:{turn}"),
+                        turn,
+                        crate::SnapshotContent::Full,
+                    )?
+                    .0
+                }
+                None => None,
+            };
+            let unsettled_input =
+                crate::actor_admission::one_unsettled_in(tx, session, Some(&branch))?
+                    .map(|f| (f.admission.request_id, f.admission.turn_id, f.state));
+            let outstanding =
+                crate::actor_queue::owner_queue_matching_in(tx, actor, session, |f| {
+                    f.outstanding_on(session, &branch)
+                })?
+                .map(|f| crate::ActorQueueView::from(&f))
+                .collect();
+            Ok(InterruptedSubagent {
+                agent_ref,
+                root_id: allocation.root_id,
+                allocation_id: allocation.id,
+                last_turn,
+                unsettled_attempts,
+                unsettled_input,
+                outstanding,
+            })
+        })
     }
 
     pub fn subagent(&self, actor: &PrincipalId, id: &str) -> Result<SubagentInfo> {
@@ -3154,17 +3283,44 @@ impl SessionStore {
         Ok(Some(info))
     }
 
+    /// Preflight only. Queue claim and model intent still check the original
+    /// allocation under the writer; this read never installs a driver.
+    pub fn live_delegation(
+        &self,
+        actor: &PrincipalId,
+        session: &str,
+        branch: &str,
+    ) -> Result<SubagentInfo> {
+        use crate::agent_owner::{authorize_permission, AgentKey};
+        self.read_agent_snapshot(|tx| {
+            let child = AgentKey::new(session, branch);
+            authorize_permission(tx, actor, child, crate::AgentPermission::View)?;
+            crate::agent_owner::require_open_admission(tx, child)?;
+            let (relation, _, _) = Self::delegation_continuation_relation_in(tx, actor, child)?;
+            let parent = AgentKey::new(&relation.parent_session_id, &relation.parent_branch_id);
+            authorize_permission(tx, actor, parent, crate::AgentPermission::View)?;
+            Ok(relation)
+        })
+    }
+
     fn delegation_continuation_relation_in(
         c: &rusqlite::Connection,
         actor: &PrincipalId,
         child: crate::agent_owner::AgentKey<'_>,
-    ) -> Result<(DelegationRootInfo, DelegationChildAllocationInfo)> {
+    ) -> Result<(
+        SubagentInfo,
+        DelegationRootInfo,
+        DelegationChildAllocationInfo,
+    )> {
         let (relation, root, allocation) = Self::running_delegation_in(c, actor, child.session)?;
-        if root.state != "active" || now() >= root.deadline_at {
+        if root.state != "active"
+            || root.model_attempts_started >= root.limits.max_model_attempts
+            || now() >= root.deadline_at
+        {
             return Err(Error::Limit("delegation continuation root is exhausted"));
         }
         relation.lifecycle_branch(c, Some(child.branch))?;
-        Ok((root, allocation))
+        Ok((relation, root, allocation))
     }
 
     fn running_delegation_in(
@@ -3176,30 +3332,17 @@ impl SessionStore {
         DelegationRootInfo,
         DelegationChildAllocationInfo,
     )> {
-        let id: String = db(c.query_row(
-            "SELECT id FROM subagent_sessions WHERE child_session_id=?1 LIMIT 1",
-            [child_session],
-            |row| row.get(0),
-        ))?;
-        let relation = row(c, &id)?;
-        authorize(c, &relation.parent_session_id, actor, false)?;
+        let relation = Self::subagent_for_child_session_in(c, actor, child_session)?
+            .ok_or(Error::Denied("missing live delegation"))?;
         if relation.state != "running" {
             return Err(Error::Conflict(
                 "Agent continuation requires a running child relation",
             ));
         }
-        let (root_id, allocation_id) = relation.delegation_ids()?;
-        let root = delegation_root_row(c, root_id)?;
-        let allocation = delegation_allocation_row(c, allocation_id)?;
-        if allocation.root_id != root.id
-            || allocation.parent_session_id != relation.parent_session_id
-            || allocation.parent_branch_id != relation.parent_branch_id
-            || allocation.child_session_id.as_deref() != Some(child_session)
-            || allocation.state != "running"
-        {
-            return Err(Error::Denied(
-                "Agent continuation allocation no longer owns the child Session",
-            ));
+        let allocation = relation.allocation_in(c)?;
+        let root = delegation_root_row(c, &allocation.root_id)?;
+        if root.active_children == 0 {
+            return Err(Error::Conflict("delegation has no active child slot"));
         }
         Ok((relation, root, allocation))
     }
@@ -3244,7 +3387,7 @@ impl SessionStore {
         child: crate::agent_owner::AgentKey<'_>,
         request_id: &str,
     ) -> Result<()> {
-        let (root, allocation) = Self::delegation_continuation_relation_in(tx, actor, child)?;
+        let (_, root, allocation) = Self::delegation_continuation_relation_in(tx, actor, child)?;
 
         let latest = Self::continuation_state_in(tx, &allocation, request_id)?;
         match latest.as_deref() {
@@ -3299,7 +3442,7 @@ impl SessionStore {
         request_id: &str,
         turn_id: u64,
     ) -> Result<()> {
-        let (root, allocation) = Self::delegation_continuation_relation_in(tx, actor, child)?;
+        let (_, root, allocation) = Self::delegation_continuation_relation_in(tx, actor, child)?;
         if Self::continuation_state_in(tx, &allocation, request_id)?.as_deref() != Some("reserved")
         {
             return Err(Error::Conflict(
@@ -4056,7 +4199,7 @@ impl SessionStore {
         db(c.execute(
             "UPDATE subagent_sessions
              SET state='interrupted',started_at=COALESCE(started_at,?1),settled_at=?1,
-                 error='owner restarted before child completion; inspect child Session before retry'
+                 error='owner restarted; allocation consumed, worker lost; inspect child Session before retry; no automatic replay'
              WHERE state IN ('admitted','running')",
             [at],
         ))?;

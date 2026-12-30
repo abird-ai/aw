@@ -2647,6 +2647,12 @@ pub(crate) enum SubagentCommand {
         #[command(flatten)]
         store: StoreArgs,
     },
+    /// Inspect a lost worker's original receipts. No answers, payloads or replay.
+    Inspect {
+        id: String,
+        #[command(flatten)]
+        options: InspectionArgs,
+    },
     /// Show the delegation envelope for a root or child Session.
     Budget {
         session: String,
@@ -2725,6 +2731,37 @@ pub(crate) fn subagent(command: SubagentCommand) -> Result<u8> {
                     "delegation_root": budget,
                 }),
                 opts.json,
+            )?;
+        }
+        SubagentCommand::Inspect { id, options } => {
+            let (store, actor) = options.open()?;
+            let held = store.inspect_interrupted_subagent(&actor, &id)?;
+            let last = held.last_turn.map(|turn| {
+                serde_json::json!({
+                    "execution_ref": turn.execution_ref,
+                    "status": turn.status,
+                    "attachment": turn.attachment,
+                    "provider_dispatch_unknown": turn.provider_dispatch_unknown,
+                    "result_saved": turn.result.is_some(),
+                })
+            });
+            let inputs: Vec<_> = held.outstanding.iter().map(|item| serde_json::json!({
+                "request_id": item.request_id, "state": item.state, "revision": item.revision,
+            })).collect();
+            print(
+                &serde_json::json!({
+                    "agent": held.agent_ref,
+                    "delegation_root": held.root_id,
+                    "allocation": held.allocation_id,
+                    "hold": "worker lost; inspect original results and effects before new work",
+                    "last_budgeted_turn": last,
+                    "unsettled_attempts": held.unsettled_attempts,
+                    "unsettled_input": held.unsettled_input.map(|(id,turn,state)| serde_json::json!({
+                        "request_id": id, "turn": turn, "state": state,
+                    })),
+                    "outstanding_inputs": inputs,
+                }),
+                options.json,
             )?;
         }
         SubagentCommand::Budget {

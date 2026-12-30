@@ -912,6 +912,7 @@ struct LiveDelegation {
     child: String,
     root: String,
     allocation: String,
+    issuer: aw_agent_core::tool::WeakToolBindingAuthority,
     wake: aw_agent_core::tool::ToolCapabilitySnapshot,
 }
 
@@ -940,20 +941,20 @@ impl LiveAgentSignals {
             .as_ref()
             .zip(original.delegation_allocation_id.as_ref())
             .ok_or(Error::Denied("missing original delegation"))?;
-        let wake = agent
-            .tool_binding_authority()
-            .permitted_capability_binding(
-                agent.actor(),
-                aw_tools_adapter::agent_jobs::CONSTRUCTOR_WAKE_CAPABILITY,
-                &aw_agent_core::ToolSource::trusted_host(),
-                &aw_agent_core::ToolEffect::Control,
-            )?;
+        let authority = agent.tool_binding_authority();
+        let wake = authority.permitted_capability_binding(
+            agent.actor(),
+            aw_tools_adapter::agent_jobs::CONSTRUCTOR_WAKE_CAPABILITY,
+            &aw_agent_core::ToolSource::trusted_host(),
+            &aw_agent_core::ToolEffect::Control,
+        )?;
         Ok(Self {
             delegation: Some(LiveDelegation {
                 router,
                 child: original.id.clone(),
                 root: root.clone(),
                 allocation: allocation.clone(),
+                issuer: authority.downgrade(),
                 wake,
             }),
             ..Self::from(receiver)
@@ -976,6 +977,7 @@ impl LiveAgentSignals {
         let (actor, session, branch, _, _) = owner.bound_peer_scope();
         let store = live.router.event_store();
         if !owner.shares_store(store)
+            || !live.issuer.belongs_to(&agent.tool_binding_authority())
             || binding.session_id() != session
             || binding.branch_id() != branch
             || !selection.same_selection(&agent.default_selection()?)
@@ -983,32 +985,14 @@ impl LiveAgentSignals {
             return Err(Error::Denied("delegated Agent receiver changed"));
         }
         store.require_native_journal(agent)?;
-        let child = store
-            .subagent_for_child_branch(actor, session, branch)?
-            .ok_or(Error::Denied("missing live delegation"))?;
+        let child = store.live_delegation(actor, session, branch)?;
         if child.id != live.child
-            || child.state != "running"
             || child.identity != *selection.identity()
             || child.delegation_root_id.as_ref() != Some(&live.root)
             || child.delegation_allocation_id.as_ref() != Some(&live.allocation)
         {
             return Err(Error::Conflict("original delegation is no longer live"));
         }
-        // Leave known exhaustion Pending. The claim checks any continuation
-        // reservation; the budget journal charges atomically at model intent.
-        let root = store.delegation_root(actor, &live.root)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::Storage("delegation clock unavailable"))?;
-        if root.state != "active"
-            || root.model_attempts_started >= root.limits.max_model_attempts
-            || now.as_micros() >= u128::from(root.deadline_at.max(0) as u64)
-        {
-            return Err(Error::Limit("delegation continuation root is exhausted"));
-        }
-        agent
-            .tool_binding_authority()
-            .revalidate_capability(actor, &live.wake)?;
         require_registered(&live.router, owner, binding.canonical_ref())
     }
 
@@ -1054,11 +1038,26 @@ impl LiveAgentSignals {
                 .and_then(|_| selection.revalidate());
             let admission = match verified {
                 Ok(()) if control.is_closing() => continue,
-                Ok(()) => owner.admit_for_driver(
-                    agent,
-                    selection.identity(),
-                    aw_store::QueueDriverInput::Next,
-                ),
+                Ok(()) => {
+                    let claim = || {
+                        owner.admit_for_driver(
+                            agent,
+                            selection.identity(),
+                            aw_store::QueueDriverInput::Next,
+                        )
+                    };
+                    // Serialize this one synchronous claim with revocation. No
+                    // authority guard survives into a root wait or a Turn.
+                    match &self.delegation {
+                        Some(live) => agent.tool_binding_authority().with_revalidated_authority(
+                            agent.actor(),
+                            &[],
+                            &[&live.wake],
+                            claim,
+                        ),
+                        None => claim(),
+                    }
+                }
                 Err(error) => QueueAdmission::preclaim_error(error),
             };
             match admission {

@@ -2597,42 +2597,46 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         let canonical = binding.canonical_ref();
         let snapshot = store.agent_get(&ctx.actor, &canonical)?;
         let revision = snapshot.rev;
-        if snapshot.lifecycle != aw_store::AgentLifecycle::Open {
-            let state = if snapshot.lifecycle == aw_store::AgentLifecycle::Closed {
-                "closed"
-            } else {
-                "closing"
-            };
-            return Ok(Some(ToolOutput::text(format!(
-                "{canonical} agent {state} rev={revision} unchanged"
-            ))));
-        }
-        if relation.state != "running" {
-            return Err(Error::Conflict(
-                "Agent constructor has no running delegation",
-            ));
-        }
-        let activity =
-            store.agent_branch_activity(&ctx.actor, &binding.session_id, &binding.branch_id)?;
-        let state = if activity.has_active_run {
-            "running"
-        } else if store.idle_agent_needs_reconciliation(
-            &ctx.actor,
-            &binding.session_id,
-            &binding.branch_id,
-        )? {
-            "blocked"
-        } else if activity.next_turn == 1 {
-            "waiting"
-        } else {
-            "idle"
+        let interrupted = relation.state == "interrupted";
+        let state = match snapshot.lifecycle {
+            aw_store::AgentLifecycle::Closed => "closed",
+            aw_store::AgentLifecycle::Closing => "closing",
+            aw_store::AgentLifecycle::Open if interrupted => "blocked",
+            aw_store::AgentLifecycle::Open => {
+                if relation.state != "running" {
+                    return Err(Error::Conflict(
+                        "Agent constructor has no running delegation",
+                    ));
+                }
+                let activity = store.agent_branch_activity(
+                    &ctx.actor,
+                    &binding.session_id,
+                    &binding.branch_id,
+                )?;
+                if activity.has_active_run {
+                    "running"
+                } else if store.idle_agent_needs_reconciliation(
+                    &ctx.actor,
+                    &binding.session_id,
+                    &binding.branch_id,
+                )? {
+                    "blocked"
+                } else if activity.next_turn == 1 {
+                    "waiting"
+                } else {
+                    "idle"
+                }
+            }
         };
-        let status = || {
-            Some(ToolOutput::text(format!(
-                "{canonical} agent {state} rev={revision} unchanged"
-            )))
-        };
-        if args.background {
+        let mut receipt = format!("{canonical} agent {state} rev={revision}");
+        if interrupted {
+            receipt.push_str(" delegation=interrupted inspect=original_turn_and_inputs no_replay");
+        }
+        let status = || Some(ToolOutput::text(format!("{receipt} unchanged")));
+        if args.background
+            || snapshot.lifecycle == aw_store::AgentLifecycle::Closed
+            || (!interrupted && snapshot.lifecycle == aw_store::AgentLifecycle::Closing)
+        {
             return Ok(status());
         }
         let Some(fact) = initial.filter(|fact| {
@@ -2653,17 +2657,46 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         let parent = ctx.execution_owner.as_ref().ok_or(Error::Denied(
             "constructor replay requires a bound parent Agent",
         ))?;
-        let Some(turn) = store.agent_turn_get(
-            &ctx.actor,
-            parent.canonical_ref(),
-            &format!("{canonical}/t:{id}"),
-        )?
-        else {
+        // A later continuation may have settled (or been interrupted) too.
+        // Only the original budgeted Input can answer this constructor.
+        let reference = format!("{canonical}/t:{id}");
+        let retained = if interrupted {
+            let held = match store.inspect_interrupted_subagent(&ctx.actor, &relation.id) {
+                Ok(held) => held,
+                Err(Error::Denied(_)) => return Ok(Some(ToolOutput::text("prior_invocation"))),
+                Err(error) => return Err(error),
+            };
+            if held.unsettled_attempts.iter().any(|(turn, _)| *turn == id) {
+                return Ok(status());
+            }
+            held.last_turn
+                .filter(|turn| turn.execution_ref == reference)
+        } else {
+            None
+        };
+        let observed = match retained {
+            Some(turn) => Some(turn),
+            None => store.agent_turn_get(&ctx.actor, parent.canonical_ref(), &reference)?,
+        };
+        let Some(turn) = observed else {
             return Ok(status());
         };
         let Some(result) = turn.result else {
             return Ok(status());
         };
+        if interrupted {
+            if turn.status != aw_store::TurnStatus::Completed
+                || turn.provider_dispatch_unknown
+                || result.needs_reconciliation
+            {
+                return Ok(status());
+            }
+            match turn.attachment {
+                aw_store::TurnAttachment::Conflict => receipt.push_str(" attachment=conflict"),
+                aw_store::TurnAttachment::Pending => receipt.push_str(" attachment=pending"),
+                aw_store::TurnAttachment::Attached => {}
+            }
+        }
         let outcome = match turn.status {
             aw_store::TurnStatus::Completed => "ok",
             aw_store::TurnStatus::Cancelled => "cancelled",
@@ -2673,9 +2706,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             | aw_store::TurnStatus::Interrupted => "unknown",
         };
         Ok(Some(Self::initial_turn_output(
-            format!(
-                "{canonical} agent {state} rev={revision} turn=t:{id} outcome={outcome} unchanged"
-            ),
+            format!("{receipt} turn=t:{id} outcome={outcome} unchanged"),
             &result.answer,
             result.answer_truncated,
         )))
@@ -6485,6 +6516,170 @@ mod tests {
         drop(service);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_child_observer_recovers_only_the_original_answer_after_restart() -> Result<()> {
+        let directory = crate::test_support::temp_dir("child-recovery");
+        let actor = PrincipalId::new("local:child-recovery")?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = || {
+            ServiceConfig::new(
+                ToolMode::Off,
+                BudgetConfig::default(),
+                directory.clone(),
+                None,
+            )
+        };
+        let args = json!({"task":"research task"});
+        let (ctx, child, pending) = {
+            let accounts = ProviderAccounts::new("local")?;
+            accounts.register(
+                AccountDescriptor::personal(
+                    "fixture-account",
+                    actor.clone(),
+                    "local",
+                    ["fixture-model".into()],
+                ),
+                Arc::new(EchoProvider {
+                    calls: calls.clone(),
+                }),
+            )?;
+            let identity = accounts
+                .select(&actor, "fixture-account", "fixture-model")?
+                .identity()
+                .clone();
+            let store = SessionStore::open(&directory)?;
+            let (parent, branch) = store.create(&actor, "parent", binding())?;
+            let (_, journal) = store.activate(&actor, &parent.id, &branch.id)?;
+            journal
+                .begin(TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity: identity.clone(),
+                })
+                .await?;
+            let ctx = ToolContext {
+                effect: ToolEffect::Process,
+                execution_owner: Some(
+                    store
+                        .agent_binding(&actor, &parent.id, &branch.id)?
+                        .into_execution_binding()?,
+                ),
+                scope: journal.invocation_scope()?,
+                ..policy_read_context(identity.clone())
+            };
+            let service = Service::new(store.clone(), accounts, settings(), config())?;
+            service.bind_agent_jobs_router(Arc::new(aw::agent_jobs::Router::new(
+                store.clone(),
+                actor.clone(),
+                8,
+            )?))?;
+            let args = service.validate_agent_args(&args)?;
+            let fingerprint = service.agent_constructor_fingerprint(&ctx, &args)?;
+            let mut child = service
+                .prepare(
+                    &ctx,
+                    args.task,
+                    None,
+                    ChildRole::Agent {
+                        mode: SubagentMode::Foreground,
+                        fingerprint: &fingerprint,
+                        selection: Default::default(),
+                    },
+                )
+                .await?;
+            let live = service.attach_stable_agent_runtime(&child)?;
+            live.owner.submit_bound_text_from(
+                &child.agent,
+                &child.task,
+                aw_agent_core::input_history::Source::new(
+                    aw_agent_core::input_history::Origin::Agent,
+                ),
+            )?;
+            Service::run_stable_claimed_turn(&mut child, &live.owner, CancellationToken::new())
+                .await?;
+
+            // Lose the worker with a later provider intent and an unclaimed
+            // continuation. Neither can substitute for the constructor Turn.
+            let input = live.owner.submit_bound_text(&child.agent, "unfinished")?;
+            store.actor_input_transition(
+                &actor,
+                &input.admission,
+                aw_store::InputAdmissionState::Accepted,
+                aw_store::InputAdmissionState::Dispatching,
+            )?;
+            let (_, session, branch, _, _) = live.owner.bound_peer_scope();
+            let (_, next) = store.activate(&actor, session, branch)?;
+            next.begin(TurnStart {
+                turn_id: 2,
+                prompt: "unfinished".into(),
+                identity: identity.clone(),
+            })
+            .await?;
+            next.start_delegated_invocation(
+                child.info.delegation_root_id.as_deref().unwrap(),
+                2,
+                1,
+                identity,
+                None,
+            )
+            .await?;
+            let pending = live.owner.jobs_queue_text_from_parent(
+                &ToolContext {
+                    call_id: "later".into(),
+                    effect: ToolEffect::Control,
+                    ..ctx.clone()
+                },
+                &live.canonical_ref,
+                None,
+                "wait for inspection",
+            )?;
+            live.router
+                .clear_live_owner_if(&live.canonical_ref, &live.owner)?;
+            (ctx, child.info, pending)
+        };
+        for _ in 0..2 {
+            let store = SessionStore::open(&directory)?;
+            let other = PrincipalId::new("local:other")?;
+            assert!(store
+                .inspect_interrupted_subagent(&other, &child.id)
+                .is_err());
+            let held = store.inspect_interrupted_subagent(&actor, &child.id)?;
+            assert!(matches!(
+                held.unsettled_input,
+                Some((_, 2, aw_store::InputAdmissionState::Dispatching))
+            ));
+            assert_eq!(held.outstanding.as_slice(), std::slice::from_ref(&pending));
+            assert_eq!(held.unsettled_attempts, [(2, 1)]);
+            let last = held.last_turn.unwrap();
+            assert_eq!(last.status, aw_store::TurnStatus::Interrupted);
+            assert!(last.provider_dispatch_unknown);
+            assert_eq!(
+                Some(&held.allocation_id),
+                child.delegation_allocation_id.as_ref()
+            );
+            let root = store.delegation_root(&actor, &held.root_id)?;
+            assert_eq!(root.active_children, 0);
+            assert_eq!(root.model_attempts_started, 2);
+            assert_eq!(root.model_attempts_finished, 1);
+            let (binding, _) = store.agent_constructor_child(&actor, &child.id)?;
+            assert!(store
+                .live_delegation(&actor, &binding.session_id, &binding.branch_id)
+                .is_err());
+            assert!(store.mark_subagent_running(&actor, &child.id).is_err());
+            // No provider registration or router exists in the new owner.
+            let service =
+                Service::new(store, ProviderAccounts::new("local")?, settings(), config())?;
+            let replay = service.agent_tool().execute(ctx.clone(), &args).await?;
+            assert!(replay.content.contains("delegation=interrupted"));
+            assert!(replay
+                .content
+                .contains("turn=t:1 outcome=ok unchanged\nchild answer"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
     }
 
     #[tokio::test]
