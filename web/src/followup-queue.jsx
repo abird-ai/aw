@@ -24,7 +24,7 @@ export function FollowupQueue(props) {
   </Show>;
 }
 
-function queueStatus({ budget, retries, recovery }) {
+function queueStatus({ budget, balances = [], retries, recovery }) {
   const now = Date.now();
   const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
   function time(ms) {
@@ -39,6 +39,18 @@ function queueStatus({ budget, retries, recovery }) {
     const reset = budget.reset_at === null ? "No reset time reported" : `Reset ${time(budget.reset_at)}`;
     limit = `Budget hold: ${reason.length > 160 ? reason.slice(0, 159) + "…" : reason} · ${reset}.`;
   }
+  // The summary already includes the effective block, including shared caps.
+  // Balances are private and optional. An unknown remainder is not zero.
+  const totals = balances.filter(row => row.kind === "balance").map(row => {
+    const unit = { attempts: "starts", tokens: "tokens", usd_micros: "USD millionths" };
+    const [key] = Object.keys(row.limit);
+    if (!Object.hasOwn(unit, key) || !["session", "agent"].includes(row.scope)) throw new Error();
+    const amount = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString() : "unknown";
+    const scope = row.scope === "session" ? "Session" : "Agent";
+    const reset = row.renews_at === null ? "" : Number.isSafeInteger(row.renews_at)
+      ? ` · Renews ${time(Math.ceil(row.renews_at / 1000))}` : " · Renewal time unavailable";
+    return `${scope} · ${amount(row.used)} of ${amount(row.limit[key])} ${unit[key]} used · ${amount(row.reserved)} held · ${amount(row.remaining)} available${reset}`;
+  });
   if (!Array.isArray(retries)) throw new Error();
   const waits = retries.slice(0, 16).map(wait => {
     const { turn, next_attempt, max_attempts, at_head, claimed, due_at, deadline_at,
@@ -62,7 +74,7 @@ function queueStatus({ budget, retries, recovery }) {
   const summary = waits.length ? `Retry waits shown: ${waits.length}. Due times don’t guarantee availability.`
     : "No retry waits reported.";
   if (recovery !== undefined && (typeof recovery !== "string" || recovery.length > 512)) throw new Error();
-  return { checked: `Checked ${time(now)} local`, summary: [limit, summary, recovery].filter(Boolean).join(" "), waits };
+  return { checked: `Checked ${time(now)} local`, summary: [limit, summary, recovery].filter(Boolean).join(" "), totals, waits };
 }
 
 function QueuePanel(props) {
@@ -411,6 +423,11 @@ function QueuePanel(props) {
           <p>{reading() === "status" ? "Checking…" : status()?.checked}</p>
         </div>
         <p role="status" aria-label="Limits and retries">{status()?.summary}</p>
+        <Show when={status()?.totals.length}>
+          <ul aria-label="Private budget balances">
+            <For each={status()?.totals}>{total => <li>{total}</li>}</For>
+          </ul>
+        </Show>
         <Show when={status()?.waits.length}>
           <p>Stopping a retry won’t cancel a running Turn.</p>
           <ol role="list" aria-label="Retry waits" tabindex="0">

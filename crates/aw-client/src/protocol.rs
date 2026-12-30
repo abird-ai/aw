@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const VERSION: u16 = 1;
+/// Read-only private Queue status for the exact saved view (Hello extension).
+pub const QUEUE_STATUS: &str = "queue-status";
+/// Private admission and original-delivery controls, never dispatch.
+pub const QUEUE_CONTROL: &str = "queue-control";
 /// Search private inputs in the exact displayed saved conversation.
 pub const PROMPT_HISTORY: &str = "prompt-history";
 /// The same original-Actor staged Input steering used by the web owner.
@@ -189,6 +193,12 @@ pub enum Command {
     },
     /// Return matching positions and origins, not another copy of the transcript.
     PromptHistory(PromptHistoryQuery),
+    /// Inspect limits, retry waits, recovery and admission. No Queue actions.
+    QueueStatus(QueueStatusQuery),
+    QueueControl {
+        target: QueueStatusQuery,
+        change: QueueChange,
+    },
     /// Stage/send or inspect an exact same-Turn steer.
     Steer(ComposerCommand),
     /// Queue, inspect or explicitly resume the original follow-up Input.
@@ -230,6 +240,44 @@ pub enum Command {
     Follow {
         run_id: u64,
     },
+}
+
+/// The displayed Queue target, independently of the transport handshake.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueStatusQuery {
+    pub expected_instance: String,
+    pub expected_revision: u64,
+    pub session_id: String,
+    pub branch_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QueueChange {
+    Hold {
+        agent_revision: u64,
+    },
+    Resume {
+        agent_revision: u64,
+    },
+    StopRetry {
+        turn: u64,
+    },
+    Delivery {
+        request_id: String,
+        key: String,
+        revision: u64,
+        step: DeliveryStep,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStep {
+    Copy,
+    RetireAfterCopy,
+    Reconcile,
 }
 
 /// The snapshot being searched, independently of the transport handshake.
@@ -491,6 +539,12 @@ impl PromptInput {
     }
 }
 
+fn saved_view(instance: &str, session: &str, branch: &str) -> Result<(), &'static str> {
+    label(instance, 64)?;
+    label(session, 256)?;
+    label(branch, 256)
+}
+
 fn label(text: &str, max: usize) -> Result<(), &'static str> {
     if text.is_empty() || text.len() > max || text.chars().any(char::is_control) {
         Err("invalid bounded label")
@@ -531,10 +585,30 @@ impl Command {
             }
             Self::ContextCancel { request_id } => label(request_id, 128),
             Self::PromptReceipt { request_id } => validate_prompt_id(request_id),
+            Self::QueueStatus(query) | Self::QueueControl { target: query, .. } => {
+                if let Self::QueueControl {
+                    change:
+                        QueueChange::Delivery {
+                            request_id, key, ..
+                        },
+                    ..
+                } = self
+                {
+                    validate_prompt_id(request_id)?;
+                    validate_prompt_id(key)?;
+                }
+                saved_view(
+                    &query.expected_instance,
+                    &query.session_id,
+                    &query.branch_id,
+                )
+            }
             Self::PromptHistory(query) => {
-                label(&query.expected_instance, 64)?;
-                label(&query.session_id, 256)?;
-                label(&query.branch_id, 256)?;
+                saved_view(
+                    &query.expected_instance,
+                    &query.session_id,
+                    &query.branch_id,
+                )?;
                 if !query.filter.is_empty() {
                     label(&query.filter, 96)?;
                 }
@@ -637,6 +711,9 @@ pub struct Hello {
     pub owner_uid: u32,
     pub package_version: String,
     pub capabilities: Vec<String>,
+    /// Additional offers. Older v1 clients ignore this field and cap `capabilities` at 32.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
     pub shared_active_view: bool,
     pub inference_location: String,
 }

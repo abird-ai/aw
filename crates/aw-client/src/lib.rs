@@ -125,9 +125,11 @@ impl Client {
             || hello.inference_location.len() > 512
             || hello.inference_location.chars().any(char::is_control)
             || hello.capabilities.len() > 32
+            || hello.extensions.len() > 32
             || hello
                 .capabilities
                 .iter()
+                .chain(&hello.extensions)
                 .any(|c| c.is_empty() || c.len() > 128 || c.chars().any(char::is_control))
         {
             return Err(Error::Protocol("invalid or oversized owner handshake"));
@@ -521,6 +523,16 @@ impl Client {
                 .any(|c| c == protocol::CONTROL_V2)
         {
             return Err(Error::Protocol("local owner does not offer Control v2"));
+        }
+        let extension = match &command {
+            Command::QueueStatus(_) => Some(protocol::QUEUE_STATUS),
+            Command::QueueControl { .. } => Some(protocol::QUEUE_CONTROL),
+            _ => None,
+        };
+        if extension.is_some_and(|required| !self.hello.extensions.iter().any(|c| c == required)) {
+            return Err(Error::Protocol(
+                "local owner does not offer the selected Queue command",
+            ));
         }
         let capability = match &command {
             Command::PromptHistory(_) => Some(protocol::PROMPT_HISTORY),

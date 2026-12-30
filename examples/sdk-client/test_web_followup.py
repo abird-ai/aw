@@ -1,5 +1,7 @@
 """Run a private browser follow-up across disconnect or explicit cold resume on a stock owner."""
 import argparse
+from datetime import datetime, timedelta, timezone
+from email.utils import formatdate
 from http.server import HTTPServer
 from pathlib import Path
 import re
@@ -11,11 +13,37 @@ import time
 from uuid import uuid4
 
 from test_owner_copy import mcp_connection, owner_env
-from test_web_steer import BrowserOwner, CodingProvider, PROMPT, composer_api, run_composer_ide, until, workspace
+from test_web_steer import BrowserOwner, CodingProvider, PROMPT, composer_api, native_command, run_composer_ide, until, workspace
 
 
 FOLLOWUP = "Read the separate follow-up marker in a new Turn."
 REVIEW = "Review the previous answer without running another command."
+WINDOW = 4  # Real UTC seconds per short Session allowance.
+
+
+def attempt_status(limit, used, seconds, reset, *, block=None, recovery=None):
+    balance = {"kind": "balance", "scope": "session", "limit": {"attempts": limit},
+               "period": {"interval": {"seconds": seconds, "anchor_seconds": reset % seconds}},
+               "used": used, "reserved": 0, "remaining": limit - used, "renews_at": reset * 1_000_000}
+    expected = {"budget": None, "balances": [balance], "retries": []}
+    if block:
+        scope, at = block
+        reason = f"{scope} chat attempt budget exhausted"
+        expected["budget"] = {"reason": reason, "reset_at": at * 1_000}
+        expected["balances"].append({"kind": "blocked", "reason": reason, "renews_at": at * 1_000_000})
+    if recovery:
+        expected["recovery"] = recovery
+    return expected
+
+
+def fresh_window():
+    # Give the two real local requests a full window, not a race with its last milliseconds.
+    now = time.time()
+    end = (int(now) // WINDOW + 1) * WINDOW
+    if end - now < WINDOW - 1:
+        time.sleep(end - now)
+        end += WINDOW
+    return end
 
 
 class FollowupProvider(CodingProvider):
@@ -25,8 +53,28 @@ class FollowupProvider(CodingProvider):
             self.server.release.wait(30)
             return
         messages = request["messages"]
+        if self.server.provider_wait and number <= 2:
+            self.server.transcript.append(messages)
+            if number == 1:
+                if self.server.release.wait(30):  # Publish both follow-ups before the Read.
+                    self.completion(tool=("read", {"path": "marker"}))
+                return
+            # Same HTTP status, different structured evidence. This loopback endpoint
+            # has no authority to supply the OpenAI preset's later reset.
+            body = (b'{"error":{"code":"insufficient_credits","type":"invalid_request_error"}}'
+                    if self.server.provider_wait == "credit" else
+                    b'{"error":{"code":"rate_limit_exceeded","type":"tokens"}}')
+            self.send_response(429)
+            self.send_header("Retry-After", formatdate(self.server.retry_at, usegmt=True))
+            self.send_header("x-ratelimit-reset-tokens", "1h")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         user = max(i for i, message in enumerate(messages) if message["role"] == "user")
         if messages[user]["content"] == REVIEW:
+            self.server.review_at = time.time()
             self.server.transcript.append(messages)
             self.completion(answer="Review complete.")
             return
@@ -41,13 +89,24 @@ class FollowupProvider(CodingProvider):
         self.completion(answer=marker.group() if marker else "Follow-up marker missing.")
 
 
-def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *, owner_loss=False):
+def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *, owner_loss=False, provider_wait=None):
     provider.owner_loss = owner_loss
+    provider.provider_wait = provider_wait
     env = owner_env(root)
-    if owner_loss:
-        # Both owners must load the policy; only the journaled attempt survives restart.
+    if owner_loss or provider_wait:
         config = Path(env["XDG_CONFIG_HOME"]) / "abird/aw/config.toml"
         config.parent.mkdir(mode=0o700, parents=True)
+    if provider_wait:
+        def set_monthly(attempts):
+            config.write_text('[model_policy.organization.scheduled_retry]\nautonomous = true\nmax_attempts = 3\n'
+                              '[[chat_budget]]\nscope = "workspace"\nperiod = "monthly"\n'
+                              f'attempts = {attempts}\n[[chat_budget]]\nscope = "session"\nattempts = 2\n'
+                              f'period = {{ interval = {{ seconds = {WINDOW} }} }}\n')
+            config.chmod(0o600)
+
+        set_monthly(2)
+    if owner_loss:
+        # Both owners must load the policy; only the journaled attempt survives restart.
         reset = int(time.time()) + 3_600
         config.write_text('[[chat_budget]]\nscope = "session"\nattempts = 1\n'
                           f'period = {{ interval = {{ seconds = 86400, anchor_seconds = {reset % 86400} }} }}\n')
@@ -187,12 +246,17 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
             (root / "release-followup").touch()
         item = until(lambda: completed(client), "original follow-up to settle")
         assert item["request_id"] == running["request_id"] and item["turn_id"] == running["turn_id"]
-        if restart:
+        if restart or provider_wait:
             # Running one exact Input isn't authority for the rest.
             snap = until(lambda: ready_snapshot(client, 2), "the explicitly requested Turn")
             assert action(client, path, review)["queue"] == expected
             resume = {**review, "action": "resume", "expected_instance": snap["instance"],
                       "expected_revision": snap["revision"]}
+            if provider_wait:
+                # Two starts spent the whole fresh allowance. No catch-up credits.
+                report = control(client, "status")
+                assert report == attempt_status(2, 2, WINDOW, renewed, block=("Session", renewed)), report
+                assert provider.calls == 4 and time.time() < renewed
             if edited:
                 # Even at the head, the original Send cannot resume a revised Input.
                 action(client, path, resume, status=409)
@@ -200,7 +264,9 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
                 assert control(client, "inspect", edited) == {"queue": expected}
                 control(client, "run", edited, drop_reply=True)
             else:
-                action(client, path, resume)
+                reply = action(client, path, resume)
+                if provider_wait:
+                    assert reply["queue"] == expected and client.api("session")["busy"]
         snapshot = until(lambda: ready_snapshot(client, 3), "three settled foreground Turns")
         first, second, third = snapshot["turns"]
         history = client.api("prompts/history", {
@@ -229,13 +295,23 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
         assert [m["content"] for m in provider.transcript[-1] if m["role"] == "user"][-2:] == [FOLLOWUP, REVIEW]
         assert first["id"] == first_turn and second["id"] == item["turn_id"], item
         assert second["prompt"] == FOLLOWUP and second["answer"] == second_marker, second["outcome"]
-        if not restart:
+        if provider_wait:
+            assert provider.review_at >= renewed
+            assert first == failed and observe(first_turn)["provider_dispatch_unknown"]
+            assert first_marker not in str(provider.transcript[2:])
+            assert [r["call"]["name"] for t in snapshot["turns"] for r in t["tool_records"]] == ["read", "bash"]
+            assert all(i["identity"] == selected for t in snapshot["turns"] for i in t["invocations"])
+            assert not (root / "tool-started").exists()
+            ordered(client)
+        elif not restart:
             assert first["answer"] == first_marker, first["outcome"]
         finished = observe(item["turn_id"])
         assert finished["status"] == "completed" and finished["result"]["answer"] == second_marker
         calls = 4 if restart else 5
         assert provider.calls == calls, provider.calls
-        assert (root / "followup-started").read_text() == (root / "tool-started").read_text() == "run"
+        assert (root / "followup-started").read_text() == "run"
+        if not provider_wait:
+            assert (root / "tool-started").read_text() == "run"
         resume = {**inspect, "action": "resume", "expected_instance": snapshot["instance"],
                   "expected_revision": snapshot["revision"]}
         action(client, path, resume, status=409)
@@ -249,7 +325,8 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
     owners = []
     web_restart = restart and web_queue
     tools = ("--web-allow-tools", "--tools-mode", "full", "--tools-allow", "bash") if web_restart else ()
-    with BrowserOwner(root, aw, provider, env, single_user=web_restart, extra_args=tools,
+    grants = "read,bash" if provider_wait else "bash"
+    with BrowserOwner(root, aw, provider, env, single_user=web_restart, extra_args=tools, tools_allow=grants,
                       on_start=owners.append if owner_loss else None) as client:
         if web_restart:
             # Bind the first Input to the second personal profile, not the Settings default.
@@ -265,18 +342,26 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
         else:
             target = {"session_id": saved["session_id"], "branch_id": saved["branch_id"]}
         if owner_loss:
-            assert control(client, "status") == {"budget": None, "retries": []}
+            assert control(client, "status") == attempt_status(1, 0, 86400, reset)
+        if provider_wait:
+            reset = fresh_window()
+            # Distinct from both budget clocks and still in the future on cold open.
+            provider.retry_at = reset + 2 * WINDOW - 1
+            month = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            monthly = ("Workspace", int((month + timedelta(days=32)).replace(day=1).timestamp()))
+        prompt = "Read marker and report its contents." if provider_wait else PROMPT
         first = client.api("prompts", {"request_id": request_id, "expected_revision": snap["revision"],
-                           **target, "prompt": PROMPT}, status=202)
-        if owner_loss:
+                           **target, "prompt": prompt}, status=202)
+        if owner_loss or provider_wait:
             until(lambda: provider.calls == 1, "original model request in flight")
         else:
             until(lambda: (root / "tool-started").exists(), "first foreground Process")
         active = client.api("session")
         first_turn = active["pending"]["steer"]["turn_id"]
+        if provider_wait or web_restart:
+            selected = active["pending"]["identity"]
         if web_restart:
             saved = active["saved"]
-            selected = active["pending"]["identity"]
             assert selected["account_id"] == "llama" and selected["model"] == "fixture"
             assert selected["account_owner"] == selected["payer"] == {"kind": "user", "id": selected["actor"]}
             assert selected["credential_custody"] == {"kind": "user_device", "id": "local"}
@@ -319,6 +404,25 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
             code = owner.wait(timeout=5)
             assert code == -signal.SIGKILL
             provider.release.set()
+        elif provider_wait:
+            provider.release.set()
+            failed, = until(lambda: ready_snapshot(client, 1), "post-Read 429")["turns"]
+            assert failed["id"] == first_turn and failed["outcome"] == "failed" and not failed["answer"]
+            read, = failed["tool_records"]
+            assert read["call"]["name"] == "read" and read["status"] == "succeeded"
+            assert provider.calls == 2 and any(m["role"] == "tool" and first_marker in str(m["content"])
+                                               for m in provider.transcript[1])
+            opening, unknown = failed["invocations"]
+            assert opening["outcome"] == "response_received"
+            assert unknown["outcome"] == "failed_or_cancelled" and unknown["meta"] is None
+            report = control(client, "status")
+            notice = report["recovery"]
+            reason = "Insufficient provider credit" if provider_wait == "credit" else "Provider rate limit reached"
+            floor = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(provider.retry_at))
+            assert reason in notice and f"Do not retry before {floor}" in notice, notice
+            assert "No verified continuation after the Tool step" in notice and "not dispatched" not in notice
+            assert report == attempt_status(2, 2, WINDOW, reset, block=monthly, recovery=notice), report
+            head, tail = ordered(client, pending, review_pending)
         elif restart:
             client.api("cancel", {"expected_instance": snap["instance"], "run_id": first["run_id"]})
             until(lambda: not client.api("session")["busy"], "cancelled original Turn")
@@ -327,6 +431,43 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
             # All browser connections are closed. The owner must drive the second Input itself.
             (root / "release-tool").touch()
             verify(client)
+    if provider_wait:
+        # Miss two Session renewals offline. The provider floor is guidance, not
+        # permission to replay an unknown call or evidence of replenishment.
+        assert time.time() < reset
+        time.sleep(reset + WINDOW - time.time())
+        with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"], tools_allow=grants) as blocked:
+            snap = ready_snapshot(blocked, 1)
+            assert snap and snap["identity"] == selected and snap["turns"] == [failed]
+            assert ordered(blocked, pending, review_pending) == [head, tail]
+            report = control(blocked, "status")
+            assert report == attempt_status(2, 0, WINDOW, reset + 2 * WINDOW,
+                                            block=monthly, recovery=notice), report
+            assert time.time() < provider.retry_at and provider.calls == 2
+            observed = observe(first_turn)
+            assert observed["status"] == "failed" and observed["provider_dispatch_unknown"]
+            # Respect the notice before explicitly requesting a different Input.
+            time.sleep(max(0, provider.retry_at - time.time()))
+            control(blocked, "run", tail, status=409)
+            control(blocked, "run", head)  # The driver waits before claim under the monthly cap.
+            assert blocked.api("session")["busy"] and queue(blocked) == pending
+            assert action(blocked, path, review)["queue"] == review_pending and provider.calls == 2
+
+        # Only the fixture owner changes the ceiling, retaining both original starts.
+        set_monthly(5)
+        with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"], tools_allow=grants) as reopened:
+            renewed = fresh_window()
+            assert ordered(reopened, pending, review_pending) == [head, tail]
+            report = control(reopened, "status")
+            assert report == attempt_status(2, 0, WINDOW, renewed, recovery=notice), report
+            assert provider.calls == 2 and not (root / "followup-started").exists()
+            control(reopened, "run", head)
+            verify(reopened)
+            report = control(reopened, "status")
+            assert report == attempt_status(2, 1, WINDOW, renewed + WINDOW, block=monthly), report
+        print(f"PASS: post-Read {provider_wait} notice, dispatch unknown, two missed renewals, "
+              "monthly block and two explicit ordered follow-ups without replay.")
+        return
     if owner_loss:
         with BrowserOwner(root, aw, provider, env, session_id=saved["session_id"],
                           socket_path=root / "recovered.sock") as reopened:
@@ -335,10 +476,7 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
             assert reopened.api("prompts/receipt", lookup)["receipt"] == {**live, "state": "interrupted"}
             assert queue(reopened) == pending and provider.calls == 1
             report = control(reopened, "status")
-            assert report == {
-                "budget": {"reason": "Session chat attempt budget exhausted", "reset_at": reset * 1_000},
-                "retries": [],
-            }, report
+            assert report == attempt_status(1, 1, 86400, reset, block=("Session", reset)), report
             for field in ("session_id", "branch_id"):
                 refused = control(reopened, "status", status=409, **{field: str(uuid4())})
                 assert refused.keys() == {"error"}
@@ -399,6 +537,15 @@ def exercise(root, aw, provider, restart, native=False, vscode=None, extra=(), *
             assert reopened.api("session")["needs_reconciliation"]
             snap = reopened.api("acknowledge", ack)
             assert not snap["needs_reconciliation"]
+            if native:
+                # A pristine Pending item was never in a lost owner's custody.
+                target = {**ack, "expected_revision": snap["revision"]}
+                del target["confirmed_inspected"]
+                for step in ("copy", "retire_after_copy", "reconcile"):
+                    change = {**inspect, "action": "delivery", "step": step, "revision": pending["revision"]}
+                    native_command(root, aw, env, snap["instance"],
+                                   {"op": "queue_control", "target": target, "change": change}, status=409)
+                assert queue(reopened) == pending and provider.calls == 1
             resume = {**inspect, "action": "resume", "expected_instance": snap["instance"],
                       "expected_revision": snap["revision"]}
             action(reopened, path, {**resume, "expected_instance": send["expected_instance"]}, status=409)
@@ -477,10 +624,15 @@ def main():
     parser.add_argument("--restart", action="store_true", help="Restart and explicitly run pending follow-ups.")
     parser.add_argument("--owner-loss", action="store_true", help="Kill the fixture web owner mid-request.")
     parser.add_argument("--retry-wait", action="store_true", help="Inspect and stop a refused opening Turn's retry.")
+    parser.add_argument("--provider-wait", choices=("credit", "throttle"),
+                        help="Inspect a post-Read 429 and resume separate follow-ups under recurring limits.")
     parser.add_argument("--native", action="store_true", help="Exercise the stock native composer command")
     parser.add_argument("--vscode", type=Path, help="Optional real desktop workflow")
     parser.add_argument("--vscode-arg", action="append", default=[])
     args = parser.parse_args()
+    if args.provider_wait and (args.retry_wait or args.restart or args.owner_loss
+                               or args.native or args.vscode or args.vscode_arg):
+        parser.error("--provider-wait is a separate browser-only scenario")
     if args.retry_wait and (args.restart or args.owner_loss or args.native or args.vscode or args.vscode_arg):
         parser.error("--retry-wait is a separate browser-only scenario")
     if args.owner_loss and (args.restart or args.native or args.vscode):
@@ -498,7 +650,8 @@ def main():
         thread.start()
         try:
             exercise(Path(tmp), args.aw.resolve(), provider, args.restart, args.native or bool(args.vscode),
-                     args.vscode.resolve() if args.vscode else None, args.vscode_arg, owner_loss=args.owner_loss)
+                     args.vscode.resolve() if args.vscode else None, args.vscode_arg,
+                     owner_loss=args.owner_loss, provider_wait=args.provider_wait)
         finally:
             provider.release.set()
             provider.shutdown()

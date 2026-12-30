@@ -11,7 +11,7 @@ const denied = (message, code = "read_denied", route) => Object.assign(new Error
 
 function remaining(descriptor, now) {
   const ms = Math.floor(descriptor.expires_at / 1000 - now());
-  if (!descriptor.agents || !id(descriptor.id) || !Number.isSafeInteger(descriptor.expires_at)) {
+  if (descriptor.agents !== true || !id(descriptor.id) || !Number.isSafeInteger(descriptor.expires_at)) {
     throw denied("Remote Agent grant unavailable; reconnect explicitly.");
   }
   if (ms <= 0) throw denied("Remote Agent grant expired. Obtain a new grant.", "grant_expired");
@@ -57,7 +57,7 @@ export async function discoverRemoteAgents(descriptor, capabilities, execute, { 
     unique.add(key);
     return Object.freeze({ ...target });
   });
-  return Object.freeze({ route, store_id: result.store_id, targets: Object.freeze(targets), expiresAt: expiry });
+  return Object.freeze({ route, store_id: result.store_id, targets: Object.freeze(targets), grantExpiry: descriptor.expires_at, expiresAt: expiry });
 }
 
 export function remoteAgentResource(listing, item) {
@@ -66,25 +66,37 @@ export function remoteAgentResource(listing, item) {
 }
 
 export function remoteAgentReader(listing, descriptor, item, execute, { admitted = () => true, now = Date.now } = {}) {
-  if (!listing.targets.includes(item) || listing.route.target_id !== descriptor.id || now() >= listing.expiresAt) {
+  if (!listing.targets.includes(item) || listing.route.target_id !== descriptor.id
+    || !id(listing.route.source_id) || !id(listing.route.scope_id)
+    || listing.grantExpiry !== descriptor.expires_at || now() >= listing.expiresAt) {
     throw denied("Remote Agent selection expired; refresh explicitly.");
   }
   const route = listing.route;
   const target = Object.freeze(remoteAgentResource(listing, item));
-  const read = async (exact, { signal } = {}) => {
+  const grantExpiry = descriptor.expires_at;
+  const current = () => descriptor.id === route.target_id && descriptor.expires_at === grantExpiry && admitted();
+  const request = async (exact, op, fields, signal) => {
     const expires_in_ms = remaining(descriptor, now);
-    if (!admitted() || Object.keys(target).some(key => exact[key] !== target[key])) throw denied("Exact remote Agent target unavailable.");
+    if (!current() || Object.keys(target).some(key => exact[key] !== target[key])) throw denied("Exact remote Agent target unavailable.");
+    signal?.throwIfAborted();
     const started = now();
-    const result = resultFor(await execute(route.target_id, {
+    const envelope = await execute(route.target_id, {
       op: "view", source_id: route.source_id, scope_id: route.scope_id,
-      request: { op: "agent", store_id: target.store_id, session_id: target.session_id, branch_id: target.branch_id },
-    }, { signal }), route);
+      request: { op, store_id: target.store_id, session_id: target.session_id, branch_id: target.branch_id, ...fields },
+    }, { signal });
+    signal?.throwIfAborted();
     remaining(descriptor, now);
-    if (!admitted()) throw denied("Remote Agent admission changed; reopen explicitly.");
+    if (!current()) throw denied("Remote Agent admission changed; reopen explicitly.");
+    const result = resultFor(envelope, route);
+    if (!keys(envelope, ["source_id", "scope_id", "result"])) throw new Error("Invalid remote Agent envelope.");
     if (now() >= started + expires_in_ms) throw new Error("Remote Agent reply is stale; refresh explicitly.");
     if (["store_id", "session_id", "branch_id"].some(key => result?.[key] !== target[key])) {
       throw denied("Remote Agent branch identity changed; select it again.", "identity_changed");
     }
+    return { result, expires_in_ms };
+  };
+  const read = async (exact, { signal } = {}) => {
+    const { result, expires_in_ms } = await request(exact, "agent", {}, signal);
     if (!keys(result, ["kind", "store_id", "session_id", "branch_id", "title", "branch_name", "head", "revision",
       "turns", "omitted_turns", "needs_inspection", "read_only"])
       || result.kind !== "agent" || result.read_only !== true
@@ -104,5 +116,30 @@ export function remoteAgentReader(listing, descriptor, item, execute, { admitted
       omitted_turns: result.omitted_turns, context_blocks: [], needs_inspection: result.needs_inspection,
       retained_bytes, expires_in_ms };
   };
-  return Object.freeze({ target, route, grantExpiry: descriptor.expires_at, read });
+  // Only the owner can authorize this optional read. Send the displayed window,
+  // never its contents, a caller identity or a guessed origin.
+  const readPrompts = async (exact, { head, revision: expected, turn_ids, filter, search, signal }) => {
+    const revision = Number(expected);
+    if (!id(head) || !Number.isSafeInteger(revision) || revision < 0 || String(revision) !== expected
+      || !Array.isArray(turn_ids) || turn_ids.length > 128 || turn_ids.some(value => !Number.isSafeInteger(value) || value < 0)
+      || typeof filter !== "string" || !filter || filter.length > 96 || /\s/u.test(filter)
+      || typeof search !== "string" || search.length > 1024) throw new Error("Invalid remote prompt query.");
+    let limit = turn_ids.length;
+    const { result } = await request(exact, "agent_prompt_history", { head, revision, turn_ids, filter, search }, signal);
+    if (!keys(result, ["kind", "store_id", "session_id", "branch_id", "head", "revision", "read_only", "turn_indices"])
+      || result.kind !== "agent_prompt_history" || result.read_only !== true || result.head !== head || result.revision !== revision
+      || !Array.isArray(result.turn_indices) || result.turn_indices.length > limit) {
+      throw new Error("Invalid remote prompt history.");
+    }
+    const matches = [];
+    for (const index of result.turn_indices) {
+      if (!Number.isSafeInteger(index) || index < 0 || index >= limit) {
+        throw new Error("Invalid remote prompt position.");
+      }
+      matches.push({ turn_index: index, message_index: 0 });
+      limit = index;
+    }
+    return { matches, more: false };
+  };
+  return Object.freeze({ target, route, grantExpiry, admitted: current, read, readPrompts });
 }

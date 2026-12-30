@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { acceptSnapshot, submission } from '../web/model.js';
 import { AGENT_VIEW_LIMITS, checkedViewSequence, createAgentViews } from '../web/src/agent-views.js';
+import { discoverRemoteAgents, remoteAgentReader } from '../web/src/remote-agent-views.js';
 import { api } from '../web/src/api.js';
 
 test('resource projection survives snapshot acceptance but never enters prompt submission', () => {
@@ -250,6 +251,109 @@ test('a held remote Agent reply cannot cross the grant deadline or affect Local'
   assert.equal(await state.refresh(pin), false);
   assert.equal(calls, 2);
   assert(state.get(local).snapshot);
+});
+
+async function remotePin() {
+  let time = 0, admitted = true;
+  const now = () => time;
+  const { source_epoch: source_id, ...ids } = target();
+  const route = { source_id, scope_id: 'scope' };
+  const peer = { id: 'peer', agents: true, expires_at: 60000000 };
+  const item = { session_id: ids.session_id, branch_id: ids.branch_id, title: 'Agent', branch_name: 'Main' };
+  const listing = await discoverRemoteAgents(peer,
+    () => ({ source_id, view_root: { id: route.scope_id }, agents: true, git_write: false, terminals: false }),
+    () => ({ ...route, result: { kind: 'agents', store_id: ids.store_id, targets: [item], bounded_recent: true, read_only: true } }), { now });
+  const turns = ['visible first', 'other', 'visible last'].map((prompt, i) =>
+    ({ id: 7 + 2 * i, prompt, answer: 'visible answer', outcome: 'completed' }));
+  const window = { ...ids, head: 'head', revision: 4 };
+  const reply = { ...route, result: { ...window, kind: 'agent_prompt_history', read_only: true, turn_indices: [2, 0] } };
+  const calls = [];
+  const execute = (id, command, { signal }) => {
+    if (command.request.op === 'agent') return { ...route, result: { ...window, ...item, kind: 'agent', turns,
+      needs_inspection: false, read_only: true, omitted_turns: 3 } };
+    const held = deferred();
+    calls.push({ id, command, signal, ...held });
+    return held.promise;
+  };
+  const state = createAgentViews({ now, wallTime: now, read: exact => payload(exact) });
+  const pin = state.openRemote(remoteAgentReader(listing, peer, listing.targets[0], execute, { admitted: () => admitted, now }));
+  assert.equal(state.get(pin).prompts, null);
+  assert(await state.refresh(pin));
+  const scope = state.get(pin).prompts;
+  const search = () => scope.search({ filter: 'mine', search: 'visible' }, { signal: new AbortController().signal });
+  return { state, pin, scope, calls, reply, search, turns, at(value) { time = value; }, revoke() { admitted = false; } };
+}
+
+test('only explicit remote prompt search sends the exact displayed window and returns opening positions', async () => {
+  const { state, pin, calls, reply, search } = await remotePin();
+  const local = state.open(target());
+  assert(await state.refresh(local));
+  assert.equal(state.get(local).prompts, null);
+  assert.equal(calls.length, 0);
+  const pending = search();
+  assert.equal(calls[0].id, 'peer');
+  assert.deepEqual(calls[0].command, { op: 'view', source_id: 'owner-epoch', scope_id: 'scope', request: {
+    op: 'agent_prompt_history', store_id: 'store-exact', session_id: 'session-exact', branch_id: 'branch-alpha',
+    head: 'head', revision: 4, turn_ids: [7, 9, 11], filter: 'mine', search: 'visible',
+  } });
+  calls[0].resolve(reply);
+  const result = await pending;
+  assert.deepEqual(result, { matches: [{ turn_index: 2, message_index: 0 }, { turn_index: 0, message_index: 0 }], more: false });
+  assert.deepEqual(result.matches.map(m => state.get(pin).snapshot.turns[m.turn_index].prompt), ['visible last', 'visible first']);
+  const denied = search();
+  calls[1].reject(Object.assign(new Error('No private permission'), { status: 403, code: 'read_denied' }));
+  await assert.rejects(denied, { status: 403 });
+  assert(state.get(pin).snapshot);
+  assert(state.get(local).snapshot);
+  assert.equal(calls.length, 2);
+});
+
+test('remote prompts reject extra disclosure, wrong scope and malformed or non-opening matches', async () => {
+  const { state, pin, calls, reply, search } = await remotePin();
+  for (const patch of [{ head: 'other' }, { revision: '4' }, { read_only: false }, { origin: 'human' },
+    ...[[2, 2], [0, 2], [3], [-1], [0.5], ['0'], [1]].map(turn_indices => ({ turn_indices }))]) {
+    const pending = search();
+    calls.at(-1).resolve({ ...reply, result: { ...reply.result, ...patch } });
+    await assert.rejects(pending, /Invalid remote prompt/);
+  }
+  const extra = search();
+  calls.at(-1).resolve({ ...reply, actor: 'unexpected' });
+  await assert.rejects(extra, /Invalid remote Agent envelope/);
+  const wrongScope = search();
+  calls.at(-1).resolve({ ...reply, scope_id: 'other' });
+  await assert.rejects(wrongScope, { code: 'scope_denied' });
+  assert.equal(state.get(pin).snapshot, null);
+  const count = calls.length;
+  await assert.rejects(search());
+  assert.equal(calls.length, count);
+});
+
+test('refresh cannot extend private matches or deliver held positions into another window', async () => {
+  const { state, pin, scope, calls, reply, search, turns, at, revoke } = await remotePin();
+  const pending = search();
+  calls[0].resolve(reply);
+  await pending;
+  at(5000);
+  assert(await state.refresh(pin));
+  assert(scope.current());
+  at(15000);
+  assert.equal(scope.current(), false);
+  assert(state.get(pin).snapshot, 'the public read was renewed, not the private filter');
+  await assert.rejects(search());
+  assert.equal(calls.length, 1);
+  const query = () => state.get(pin).prompts.search({ filter: 'all', search: '' }, { signal: new AbortController().signal });
+  const stale = query();
+  turns[0].id++;
+  assert(await state.refresh(pin));
+  assert(calls[1].signal.aborted);
+  calls[1].resolve(reply);
+  await assert.rejects(stale);
+  const revoked = query();
+  revoke();
+  calls[2].resolve(reply);
+  await assert.rejects(revoked);
+  assert.equal(state.get(pin).prompts, null);
+  assert.equal(state.get(pin).snapshot, null);
 });
 
 test('closed and reopened exact IDs cannot accept a held real Promise reply', async () => {

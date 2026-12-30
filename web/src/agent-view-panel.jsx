@@ -3,17 +3,22 @@ import { Icon } from "./icons.jsx";
 import { TranscriptFind } from "./transcript-find.jsx";
 
 export function AgentViewPanel(props) {
-  let content, history;
+  let panel, content, history;
   let scroller;
   let savedSelection = null;
   const [recipient, setRecipient] = createSignal("");
   const snapshot = createMemo(() => props.snapshot);
   const title = () => props.snapshot?.title || "Read-only view";
   const path = () => props.snapshot ? `${props.machine} · ${title()} · ${props.snapshot.branch_name}` : title();
+  function protectedSelection(selection) {
+    // A remote prompt preview sits in Find, outside the transcript scroller.
+    const root = props.remote ? panel : history;
+    return selection?.rangeCount && (root?.contains(selection.anchorNode) || root?.contains(selection.focusNode));
+  }
   function clearDerived() {
     savedSelection = null;
     const selection = window.getSelection();
-    if (selection?.rangeCount && (history?.contains(selection.anchorNode) || history?.contains(selection.focusNode))) selection.removeAllRanges();
+    if (protectedSelection(selection)) selection.removeAllRanges();
   }
   function rememberSelection() {
     const selection = window.getSelection();
@@ -47,8 +52,8 @@ export function AgentViewPanel(props) {
   });
   const copy = event => {
     const selection = window.getSelection();
-    if (!selection?.rangeCount || !(history?.contains(selection.anchorNode) || history?.contains(selection.focusNode))) return;
-    if (!props.active || !props.onCheckAccess()) {
+    if (!protectedSelection(selection)) return;
+    if (!props.active || !(props.prompts ? props.prompts.current() : props.onCheckAccess())) {
       event.preventDefault();
       selection.removeAllRanges();
     }
@@ -64,7 +69,7 @@ export function AgentViewPanel(props) {
   });
 
   return (
-    <section class="pinned-agent-panel" data-agent-view-id={props.id} hidden={!props.active} aria-label={`Read-only Agent view ${path()}`}>
+    <section ref={panel} class="pinned-agent-panel" data-agent-view-id={props.id} hidden={!props.active} aria-label={`Read-only Agent view ${path()}`}>
       <div class="surface-bar pinned-agent-bar">
         <span class="surface-path" title={path()}>{path()}</span>
         <span class="surface-badge">{props.remote ? "remote · read only" : "read only"}</span>
@@ -92,7 +97,8 @@ export function AgentViewPanel(props) {
         </div>
       </Show>
       <TranscriptFind viewport={() => scroller} title={title()} active={props.active} disabled={!props.snapshot}
-        find={props.find} onFind={props.onFind} />
+        find={props.find} onFind={props.onFind} snapshot={snapshot()} jump={props.jump}
+        remotePrompts={props.remote ? props.prompts : null} />
       <div class="agent-view-state">
         <Show when={props.back}>
           <button type="button" class="quiet" onClick={() => props.back()} title={"Back to " + props.backLabel + " (Esc)"}>← Back to {props.backLabel}</button>

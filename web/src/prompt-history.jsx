@@ -11,6 +11,8 @@ function preview(text, search) {
 }
 
 export function PromptHistory(props) {
+  // Bind once for this review. Losing the pin can never select the local API.
+  const remote = props.remotePrompts;
   const [tagged, setTagged] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [result, setResult] = createSignal(null);
@@ -20,8 +22,8 @@ export function PromptHistory(props) {
   const turn = () => props.snapshot?.turns?.[match()?.turn_index];
   const text = createMemo(() => {
     if (!match()) return;
-    const i = match().message_index;
-    return i === 0 ? turn()?.prompt : turn()?.context_messages?.[i]?.content;
+    if (remote || match().message_index === 0) return turn()?.prompt;
+    return turn()?.context_messages?.[match().message_index]?.content;
   });
   let input, pending;
   onSettled(() => { if (input.isConnected && props.current()) input.focus(); });
@@ -34,6 +36,15 @@ export function PromptHistory(props) {
     setIndex(0);
     setNotice("");
   }
+  function read(query, signal) {
+    if (remote) return remote.search(query, { signal });
+    if (!props.recallPrompt) throw new Error("Prompt history unavailable.");
+    const { instance, revision, saved } = props.snapshot;
+    return api("/api/prompts/history", {
+      expected_instance: instance, expected_revision: revision,
+      session_id: saved.session_id, branch_id: saved.branch_id, ...query,
+    }, 15000, { signal });
+  }
   async function submit(event) {
     event.preventDefault();
     if (!props.current() || busy()) return;
@@ -45,17 +56,12 @@ export function PromptHistory(props) {
       return;
     }
     clear();
-    const { instance, revision, saved } = props.snapshot;
     pending = new AbortController();
     const { signal } = pending;
     const current = () => !signal.aborted && props.current();
     setBusy(true);
     try {
-      const { matches, more } = await api("/api/prompts/history", {
-        expected_instance: instance, expected_revision: revision,
-        session_id: saved.session_id, branch_id: saved.branch_id,
-        filter: filter === "tag" ? tag : filter, search,
-      }, 15000, { signal });
+      const { matches, more } = await read({ filter: filter === "tag" ? tag : filter, search }, signal);
       if (!current()) return;
       if (!Array.isArray(matches)) throw new Error();
       setResult({ matches, more, search });
@@ -64,7 +70,9 @@ export function PromptHistory(props) {
       if ([401, 403, 409].includes(error.status)) {
         input.form.reset();
         setTagged(false);
-        setNotice("Prompt history unavailable. Refresh the conversation.");
+        setNotice(remote
+          ? error.status === 409 ? "Remote history changed. Refresh this view." : "Private prompt search unavailable for this remote view."
+          : "Prompt history unavailable. Refresh the conversation.");
       } else setNotice("Could not search prompts. Try again.");
     } finally {
       if (current()) setBusy(false);
@@ -72,7 +80,7 @@ export function PromptHistory(props) {
   }
   function move(delta) {
     const next = index() + delta;
-    if (!result()?.matches[next]) return;
+    if (!props.current() || !result()?.matches[next]) return;
     setNotice("");
     setIndex(next);
   }
@@ -83,13 +91,16 @@ export function PromptHistory(props) {
     props.jump(original);
   }
   function recall() {
-    if (!props.current() || !text()) return;
+    if (remote || !props.current() || !text()) return;
     if (props.recallPrompt?.(text()) === true) props.close();
     else setNotice("Draft unchanged. Use an empty private draft.");
   }
 
   return <form id={props.id} class="prompt-history" aria-label="Prompt history" autocomplete="off" method="post"
     onSubmit={submit} onInput={clear}>
+    <Show when={remote}>
+      <p id={`${props.id}-scope`}>Search sends the filter and text to the remote machine. Only opening prompts shown here are searched.</p>
+    </Show>
     <div class="prompt-fields">
       <label for={`${props.id}-filter`}>Show
         <select id={`${props.id}-filter`} name="filter" onChange={event => {
@@ -114,19 +125,22 @@ export function PromptHistory(props) {
       </Show>
       <label for={`${props.id}-text`}>Prompt text
         <input id={`${props.id}-text`} ref={input} name="search" type="search" maxLength={1024} placeholder="Optional"
+          aria-describedby={remote ? `${props.id}-scope` : undefined}
           spellcheck={false} autocorrect="off" autocapitalize="none" />
       </label>
       <button class="primary" type="submit" aria-disabled={String(busy())}>{busy() ? "Searching…" : "Search"}</button>
     </div>
     <div class="prompt-results">
       <span role="status">{notice() || (match()
-        ? `${index() + 1} of ${result().matches.length}${result().more ? "+" : ""} · Turn ${turn()?.id ?? match().turn_index + 1} · ${match().origin}`
+        ? `${index() + 1} of ${result().matches.length}${result().more ? "+" : ""} · Turn ${turn()?.id ?? match().turn_index + 1}${remote ? "" : ` · ${match().origin}`}`
         : result() ? "No matching prompts" : "Newest first")}</span>
       <Show when={match()}>
         <button type="button" class="quiet" aria-label="Previous prompt" aria-disabled={String(!index())} onClick={() => move(-1)}>Previous</button>
         <button type="button" class="quiet" aria-label="Next prompt" aria-disabled={String(index() + 1 === result().matches.length)} onClick={() => move(1)}>Next</button>
         <button type="button" class="quiet" disabled={!turn() || !props.jump} onClick={showTurn}>Show Turn</button>
-        <button type="button" class="quiet" disabled={!text()} onClick={recall}>Use as draft</button>
+        <Show when={!remote && props.recallPrompt}>
+          <button type="button" class="quiet" disabled={!text()} onClick={recall}>Use as draft</button>
+        </Show>
       </Show>
     </div>
     <Show when={match()}>

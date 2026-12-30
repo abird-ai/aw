@@ -97,9 +97,9 @@ function ToolStack(props) {
 function Message(props) {
   const assistant = () => props.role === "assistant";
   return (
-    <article tabindex="-1" class={"message " + props.role} aria-label={assistant() ? "Assistant" : "Your prompt"}>
+    <article tabindex="-1" class={"message " + props.role} aria-label={assistant() ? "Assistant" : props.opening ? "Opening prompt" : "Your prompt"}>
       <div class="message-head">
-        <strong>{assistant() ? "aw" : "You"}</strong>
+        <strong>{assistant() ? "aw" : props.opening ? "Prompt" : "You"}</strong>
         <Show when={props.outcome}><span>{props.outcome}</span></Show>
       </div>
       <Show when={assistant()} fallback={<div class="message-body">{props.text}</div>}>
@@ -3251,23 +3251,26 @@ function App() {
       const listing = catalog.listing();
       const descriptor = agentDescriptor(catalog.selected());
       if (!listing || !descriptor) throw new Error("Remote Agent selection expired; refresh explicitly.");
+      const lifetime = observationLifetime;
       const binding = remoteAgentReader(listing, descriptor, item, executeRemoteAgent, {
-        admitted: () => Boolean(agentDescriptor(descriptor.id)),
+        admitted: () => lifetime === observationLifetime && agentDescriptor(descriptor.id)?.expires_at === descriptor.expires_at,
       });
       const route = binding.route;
-      const lifetime = observationLifetime;
-      const read = async (...args) => {
-        try { return await binding.read(...args); }
+      const checked = reader => async (...args) => {
+        try { return await reader(...args); }
         catch (error) {
           // Only the catalog from this exact read source becomes stale.
           if (lifetime !== observationLifetime || args[1]?.signal?.aborted) throw error;
+          if (reader === binding.readPrompts && !["source_changed", "scope_denied", "identity_changed"].includes(error.code)) throw error;
           explorerAgents.invalidate(route, error);
           centerAgents.invalidate(route, error);
           throw error;
         }
       };
       const origin = catalog === centerAgents && draftTarget();
-      return showInspection(binding.target, origin ? { from: "machine", origin } : null, { ...binding, read });
+      return showInspection(binding.target, origin ? { from: "machine", origin } : null, {
+        ...binding, read: checked(binding.read), readPrompts: checked(binding.readPrompts),
+      });
     } catch (error) { catalog.setError(error.message); if (catalog === centerAgents) setError(error.message); return false; }
   }
   function clearAgentViews(reason, keepCatalogRequest = false) {
@@ -6156,7 +6159,8 @@ function App() {
                       <AgentDashboard readonly snapshot={data()} close={closeDashboard} reveal={revealReport}
                         activity={() => { showNav("activity"); focusPaletteSurface("nav"); }} />
                     </Show>}
-                    find={view()?.find} viewport={view()?.viewport}
+                    find={view()?.find} viewport={view()?.viewport} prompts={view()?.prompts}
+                    jump={turn => { if (activityView() === id && agentViews.get(id)?.snapshot === data()) jumpToTurn(turn); }}
                     remote={view()?.remote} delegatable={!view()?.remote && !view()?.delegated && Boolean(teamInfo()?.delegated_agent_views)} recipients={delegationRecipients()}
                     delegating={dockingAgentView() === id} handoffLink={agentHandoffLink()?.viewId === id ? agentHandoffLink().url : null}
                     onDelegate={recipientId => void sendHandoff(agentDocking, id, recipientId, { external: true })} onCopyLink={value => void copyPrivateLink(value)}
@@ -6168,7 +6172,7 @@ function App() {
                     <For each={data()?.turns || []}>
                       {(turn, index) => <>
                         <For each={(data()?.context_blocks || []).filter(block => block.before_turn === index())}>{block => <ContextCard block={block} />}</For>
-                        <Message role="user" text={turn.prompt} />
+                        <Message role="user" text={turn.prompt} opening={view()?.remote} />
                         <Message role="assistant" text={turn.answer} outcome={turn.outcome} tools={turn.tool_records} showTools={presentationUi().show_tool_calls} showThinking={false} />
                       </>}
                     </For>

@@ -101,6 +101,14 @@ fn hello(
     if prompt_history::native_available(app) {
         capabilities.push(protocol::PROMPT_HISTORY.into());
     }
+    // The full v1 profile already fills the legacy client's 32-name limit.
+    let mut extensions = Vec::new();
+    if followup_queue::native_available(app) {
+        extensions.extend([
+            protocol::QUEUE_STATUS.into(),
+            protocol::QUEUE_CONTROL.into(),
+        ]);
+    }
     if app.0.session.store.is_some() {
         capabilities.extend([
             protocol::PROMPT_STEER.into(),
@@ -169,6 +177,7 @@ fn hello(
         owner_uid: app.0.local_owner_uid.unwrap_or(u32::MAX),
         package_version: env!("CARGO_PKG_VERSION").into(),
         capabilities,
+        extensions,
         shared_active_view: true,
         inference_location: "explicit per-prompt registered accounts; personal-device custody requires an enabled authorized device link".into(),
     }
@@ -558,6 +567,10 @@ async fn dispatch(app: &AppState, command: Command) -> ApiResult<serde_json::Val
         }
         Command::PromptReceipt { request_id } => read_prompt_receipt(app, request_id).await,
         Command::PromptHistory(query) => as_value(prompt_history::native(app, query).await?),
+        Command::QueueStatus(query) => as_value(followup_queue::native(app, query, None).await?),
+        Command::QueueControl { target, change } => {
+            as_value(followup_queue::native(app, target, Some(change)).await?)
+        }
         Command::Steer(command) => as_value(composer_input::native_steer(app, command).await?),
         Command::Followup(command) => {
             as_value(composer_input::native_followup(app, command).await?)
@@ -1216,6 +1229,7 @@ mod tests {
             .iter()
             .any(|c| c == protocol::PROMPT_HISTORY));
         let value = serde_json::to_value(greeting).unwrap();
+        assert!(value.get("extensions").is_none());
         assert_eq!(
             value["principal"],
             format!("unix:{}", aw_client::local::effective_uid().unwrap())
@@ -1378,6 +1392,11 @@ mod tests {
         ] {
             assert!(client.hello().capabilities.iter().any(|c| c == capability));
         }
+        assert!(client
+            .hello()
+            .extensions
+            .iter()
+            .any(|c| c == protocol::QUEUE_STATUS));
         let interrupted: serde_json::Value = client
             .call(Command::PromptStatus {
                 original: original.clone(),
@@ -1424,6 +1443,24 @@ mod tests {
             .unwrap();
         assert_eq!(ordinary["state"], "interrupted");
         let revision = lock(&app.0.session.state).snapshot.revision;
+        let queue = Command::QueueStatus(protocol::QueueStatusQuery {
+            expected_instance: client.hello().instance.clone(),
+            expected_revision: revision,
+            session_id: session.clone(),
+            branch_id: branch.clone(),
+        });
+        // Even a live private browser authority is not a verified local peer.
+        let browser = AppState(app.0.clone(), Authority::LocalWeb);
+        assert!(!followup_queue::native_available(&browser));
+        assert_eq!(
+            dispatch(&browser, queue.clone()).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        drop(browser);
+        let report: serde_json::Value = client.call(queue).await.unwrap();
+        assert_eq!(report["admission"]["held"], false);
+        assert!(report["retries"].as_array().unwrap().is_empty());
+        assert!(report.get("items").is_none());
         let mut changed = body.clone();
         changed.prompt.push_str(" changed");
         let mut missing = body.clone();

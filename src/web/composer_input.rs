@@ -132,6 +132,41 @@ fn published(
     Ok(item)
 }
 
+/// A displayed revision is not evidence of a local Send. Resolve its
+/// original prompt and gesture; Store rechecks custody at the action.
+pub(super) fn delivery_id(
+    handle: &aw_store::SessionHandle,
+    actor: &PrincipalId,
+    request: &str,
+    key: &str,
+    revision: u64,
+) -> Result<String> {
+    let store = handle.store();
+    let binding = store
+        .agent_binding(actor, handle.session_id(), &handle.branch()?.id)?
+        .into_execution_binding()?;
+    let receipt = store
+        .web_receipt(actor, request)?
+        .ok_or(Error::Conflict("original prompt unavailable"))?;
+    if receipt.session_id != binding.session_id() || receipt.branch_id != binding.branch_id() {
+        return Err(Error::Conflict("original Agent changed"));
+    }
+    let turn = receipt
+        .turn_id
+        .ok_or(Error::Conflict("original Turn unavailable"))?;
+    let item = published(
+        &store,
+        actor,
+        binding.canonical_ref(),
+        &Action::Followup.key(request, key, "send"),
+        turn,
+    )?;
+    if item.queue().revision != revision {
+        return Err(Error::Conflict("refresh the original delivery"));
+    }
+    Ok(item.queue().request_id.clone())
+}
+
 fn execute(app: &AppState, action: Action, command: Command) -> Result<Status> {
     if !auth_alive(app) {
         return Err(Error::Denied("browser access expired"));

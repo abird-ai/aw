@@ -89,6 +89,14 @@ pub(super) enum Command {
         id: String,
         revision: u64,
     },
+    #[serde(skip)]
+    LocalDelivery {
+        target: Target,
+        request_id: String,
+        key: String,
+        revision: u64,
+        step: aw_client::protocol::DeliveryStep,
+    },
     Run {
         #[serde(flatten)]
         target: Target,
@@ -112,6 +120,10 @@ pub(super) enum Reply {
     },
     Status {
         budget: Option<Budget>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        balances: Vec<aw_store::ChatBudgetView>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        admission: Option<Admission>,
         retries: Vec<Retry>,
         #[serde(skip_serializing_if = "Option::is_none")]
         recovery: Option<String>,
@@ -129,6 +141,15 @@ pub(super) enum Reply {
 pub(super) struct Admission {
     held: bool,
     revision: u64,
+}
+
+impl Admission {
+    fn new(state: AgentAdmission, revision: u64) -> Self {
+        Self {
+            held: state == AgentAdmission::Held,
+            revision,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -151,20 +172,21 @@ pub(super) struct Retry {
 }
 
 fn status(
-    block: Option<aw_store::ChatBudgetBlock>,
+    balances: Vec<aw_store::ChatBudgetView>,
     retries: Vec<aw_store::PendingRetry>,
     recovery: Option<String>,
-) -> Result<Reply> {
+    admission: Option<Admission>,
+) -> Reply {
     let epoch_ms = |micros: i64| micros.div_euclid(1_000);
-    let budget = block
-        .map(|block| match block.reason {
-            Error::Limit(reason) => Ok(Budget {
-                reason,
-                reset_at: block.renews_at.map(epoch_ms),
-            }),
-            error => Err(error),
-        })
-        .transpose()?;
+    // Keep the legacy block and the private rows on the same side of a renewal.
+    // Only the legacy fields use milliseconds; balance rows retain Store units.
+    let budget = match balances.last() {
+        Some(&aw_store::ChatBudgetView::Blocked { reason, renews_at }) => Some(Budget {
+            reason,
+            reset_at: renews_at.map(epoch_ms),
+        }),
+        _ => None,
+    };
     let retries = retries
         .into_iter()
         .map(|retry| Retry {
@@ -179,11 +201,13 @@ fn status(
             unknown_attempts: retry.unknown_attempts,
         })
         .collect();
-    Ok(Reply::Status {
+    Reply::Status {
         budget,
+        balances,
+        admission,
         retries,
         recovery,
-    })
+    }
 }
 
 impl Target {
@@ -226,6 +250,7 @@ impl Command {
             | Self::Recover { target, .. }
             | Self::Retire { target, .. }
             | Self::Reconcile { target, .. }
+            | Self::LocalDelivery { target, .. }
             | Self::Run { target, .. } => target,
         }
     }
@@ -233,7 +258,7 @@ impl Command {
     fn execute(&self, app: &AppState) -> Result<Reply> {
         let target = self.target();
         let session = &app.0.session;
-        // Keep both guards in the blocking worker even if the HTTP future is dropped.
+        // Keep both guards in the blocking worker even if the caller disconnects.
         // Run takes its own admission and Agent locks and rechecks the view.
         let _idle = if matches!(self, Self::Run { .. }) {
             None
@@ -258,7 +283,7 @@ impl Command {
         };
         let handle = target.current(app)?;
         if !auth_alive(app) {
-            return Err(Error::Denied("browser access expired"));
+            return Err(Error::Denied("session expired"));
         }
         match self {
             Self::List { .. } => {
@@ -266,10 +291,7 @@ impl Command {
                 return Ok(Reply::List {
                     items,
                     delivery,
-                    admission: Admission {
-                        held: state == AgentAdmission::Held,
-                        revision,
-                    },
+                    admission: Admission::new(state, revision),
                 });
             }
             Self::Hold { agent_revision, .. } => {
@@ -279,10 +301,23 @@ impl Command {
                 handle.set_web_admission(AgentAdmission::Open, *agent_revision)?;
             }
             Self::Status { .. } => {
-                let (block, retries) = handle.web_queue_status()?;
+                // Keep the private Queue editor checks, not just Agent View.
+                let (_, retries) = handle.web_queue_status()?;
+                let balances = handle.chat_budget_status()?;
                 let recovery = handle.head_recovery_notice()?;
+                // The browser gets admission with List. IPC needs no mailbox scan.
+                let admission = if matches!(app.1, Authority::Local(_)) {
+                    let agent = handle.store().branch_agent_snapshot(
+                        &session.actor,
+                        &target.session_id,
+                        &target.branch_id,
+                    )?;
+                    Some(Admission::new(agent.admission, agent.rev))
+                } else {
+                    None
+                };
                 target.current(app)?;
-                return status(block, retries, recovery);
+                return Ok(status(balances, retries, recovery, admission));
             }
             Self::StopRetry { turn, .. } => handle.stop_web_retry(*turn)?,
             Self::Inspect { id, revision, .. } => {
@@ -322,6 +357,39 @@ impl Command {
                     completed: run.status == aw_store::TurnStatus::Completed,
                 });
             }
+            Self::LocalDelivery {
+                request_id,
+                key,
+                revision,
+                step,
+                ..
+            } => {
+                use aw_client::protocol::DeliveryStep;
+                let id = composer_input::delivery_id(
+                    &handle,
+                    &session.actor,
+                    request_id,
+                    key,
+                    *revision,
+                )?;
+                match step {
+                    DeliveryStep::Copy => {
+                        let text = handle.copy_composer_delivery(&id, *revision, request_id)?;
+                        target.current(app)?;
+                        return Ok(Reply::Preview { text });
+                    }
+                    DeliveryStep::RetireAfterCopy => {
+                        handle.retire_composer_delivery(&id, *revision, request_id)?
+                    }
+                    DeliveryStep::Reconcile => {
+                        let run = handle.reconcile_composer_delivery(&id, *revision, request_id)?;
+                        return Ok(Reply::Reconciled {
+                            turn: run.turn,
+                            completed: run.status == aw_store::TurnStatus::Completed,
+                        });
+                    }
+                }
+            }
             Self::Run { id, revision, .. } => {
                 let (receipt, publication) = handle.web_followup_revision(id, *revision)?;
                 foreground::resume_followup(
@@ -337,6 +405,63 @@ impl Command {
     }
 }
 
+pub(super) fn native_available(app: &AppState) -> bool {
+    matches!(app.1, Authority::Local(_))
+        && auth_alive(app)
+        && !app.0.owned_sessions_only
+        && app
+            .0
+            .session
+            .store
+            .as_ref()
+            .is_some_and(|store| store.directory().is_some())
+}
+
+pub(super) async fn native(
+    app: &AppState,
+    query: aw_client::protocol::QueueStatusQuery,
+    change: Option<aw_client::protocol::QueueChange>,
+) -> ApiResult<Reply> {
+    use aw_client::protocol::QueueChange;
+    if !native_available(app) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "private local Queue owner required",
+        ));
+    }
+    let target = Target {
+        expected_instance: query.expected_instance,
+        expected_revision: query.expected_revision,
+        session_id: query.session_id,
+        branch_id: query.branch_id,
+    };
+    let command = match change {
+        None => Command::Status { target },
+        Some(QueueChange::Hold { agent_revision }) => Command::Hold {
+            target,
+            agent_revision,
+        },
+        Some(QueueChange::Resume { agent_revision }) => Command::Resume {
+            target,
+            agent_revision,
+        },
+        Some(QueueChange::StopRetry { turn }) => Command::StopRetry { target, turn },
+        Some(QueueChange::Delivery {
+            request_id,
+            key,
+            revision,
+            step,
+        }) => Command::LocalDelivery {
+            target,
+            request_id,
+            key,
+            revision,
+            step,
+        },
+    };
+    run_command(app, command).await
+}
+
 pub(super) async fn handle(
     Extension(app): Extension<AppState>,
     payload: std::result::Result<Json<Command>, axum::extract::rejection::JsonRejection>,
@@ -349,17 +474,21 @@ pub(super) async fn handle(
     }
     let Json(command) =
         payload.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid follow-up action"))?;
+    run_command(&app, command).await.map(Json)
+}
+
+async fn run_command(app: &AppState, command: Command) -> ApiResult<Reply> {
     let revision = command.target().expected_revision;
     let worker = app.clone();
     let result = store_work(move || command.execute(&worker)).await;
-    if !auth_alive(&app) {
+    if !auth_alive(app) {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
     }
     let reply = result?;
     if !matches!(reply, Reply::Done {}) {
-        idle_revision(&app, revision)?;
+        idle_revision(app, revision)?;
     }
-    Ok(Json(reply))
+    Ok(reply)
 }
 
 #[test]
@@ -419,7 +548,7 @@ fn queue_requires_a_named_action_and_only_its_fields() {
 }
 
 #[test]
-fn status_exposes_only_retry_metadata_in_epoch_milliseconds() {
+fn status_preserves_balance_micros_and_legacy_milliseconds() {
     let retry = aw_store::PendingRetry {
         turn: 7,
         next_attempt: 3,
@@ -431,14 +560,25 @@ fn status_exposes_only_retry_metadata_in_epoch_milliseconds() {
         policy_blocked: true,
         unknown_attempts: 1,
     };
-    let reply = status(None, vec![retry], None).unwrap();
+    let block = aw_store::ChatBudgetView::Blocked {
+        reason: "limit reached",
+        renews_at: Some(1_700_000_030_123_456),
+    };
+    let reply = status(vec![block], vec![retry], Some("inspect".into()), None);
     assert_eq!(
         serde_json::to_value(reply).unwrap(),
-        serde_json::json!({"budget": null, "retries": [{
-            "turn": 7, "next_attempt": 3, "max_attempts": 2,
-            "at_head": false, "claimed": true,
-            "due_at": 1_700_000_000_123_i64, "deadline_at": 1_700_000_060_123_i64,
-            "policy_blocked": true, "unknown_attempts": 1
-        }]})
+        serde_json::json!({
+            "budget": {"reason": "limit reached", "reset_at": 1_700_000_030_123_i64},
+            "balances": [{
+                "kind": "blocked", "reason": "limit reached", "renews_at": 1_700_000_030_123_456_i64
+            }],
+            "recovery": "inspect",
+            "retries": [{
+                "turn": 7, "next_attempt": 3, "max_attempts": 2,
+                "at_head": false, "claimed": true,
+                "due_at": 1_700_000_000_123_i64, "deadline_at": 1_700_000_060_123_i64,
+                "policy_blocked": true, "unknown_attempts": 1
+            }]
+        })
     );
 }

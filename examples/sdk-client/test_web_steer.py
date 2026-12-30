@@ -155,6 +155,14 @@ def composer_api(root, aw, env, native):
 
 def exercise(root, aw, provider, native=False):
     env = owner_env(root)
+    if native:
+        # The original Tool Turn consumes both starts. Inspect the hold after reopen.
+        config = Path(env["XDG_CONFIG_HOME"]) / "abird/aw/config.toml"
+        config.parent.mkdir(mode=0o700, parents=True)
+        # The shared ceiling binds too, but neither interface may reveal its balance.
+        config.write_text('[[chat_budget]]\nscope = "store"\nattempts = 5\n'
+                          '[[chat_budget]]\nscope = "session"\nattempts = 2\nperiod = "total"\n')
+        config.chmod(0o600)
     marker = workspace(root)
     request_id, key = str(uuid4()), str(uuid4())
     ids = {"request_id": request_id, "key": key}
@@ -242,8 +250,9 @@ def exercise(root, aw, provider, native=False):
         current = restored.api("session")
         selected = restored.api("session/open", {"expected_revision": current["revision"],
             "session_id": command["session_id"], "branch": command["branch_id"]})
-        query = {"expected_instance": selected["instance"], "expected_revision": selected["revision"],
-                 "session_id": command["session_id"], "branch_id": command["branch_id"], "search": ""}
+        view = {"expected_instance": selected["instance"], "expected_revision": selected["revision"],
+                "session_id": command["session_id"], "branch_id": command["branch_id"]}
+        query = {**view, "search": ""}
         mine = restored.api("prompts/history", {**query, "filter": "mine"})
         pure = restored.api("prompts/history", {**query, "filter": "turns"})
         opening, update = [i for i, m in enumerate(turn["context_messages"]) if m["role"] == "user"]
@@ -259,6 +268,45 @@ def exercise(root, aw, provider, native=False):
             assert native_command(root, aw, env, instance, {**history, "filter": "all", "search": STEER}) == {
                 "matches": [{"turn_index": 0, "message_index": update, "origin": "unknown"}], "more": False}
             native_command(root, aw, env, instance, {**history, "expected_instance": snap["instance"]}, status=409)
+
+            queue = {"op": "queue_status", **view}
+            for field, value in (("expected_instance", snap["instance"]), ("expected_revision", selected["revision"] + 1),
+                                 ("session_id", str(uuid4())), ("branch_id", str(uuid4()))):
+                native_command(root, aw, env, instance, {**queue, field: value}, status=409)
+
+            def queue_status(held):
+                admission = restored.api("prompts/queue", {**view, "action": "list"})["admission"]
+                assert admission["held"] is held
+                status = restored.api("prompts/queue", {**view, "action": "status"})
+                reason = "Session chat attempt budget exhausted"
+                assert status["budget"] == {"reason": reason, "reset_at": None}, status
+                assert status["balances"] == [
+                    {"kind": "balance", "scope": "session", "limit": {"attempts": 2}, "period": "total",
+                     "used": 2, "reserved": 0, "remaining": 0, "renews_at": None},
+                    {"kind": "blocked", "reason": reason, "renews_at": None},
+                ], status
+                report = native_command(root, aw, env, instance, queue)
+                assert report == {**status, "admission": admission}, report
+                return admission["revision"]
+
+            revision = queue_status(False)
+            restored.api("prompts/queue", {**view, "action": "hold", "agent_revision": revision})
+            held = queue_status(True)
+            assert held > revision
+
+            def change(action, rev, **options):
+                return native_command(root, aw, env, instance, {
+                    "op": "queue_control", "target": view,
+                    "change": {"action": action, "agent_revision": rev},
+                }, **options)
+
+            change("resume", revision, status=409)
+            assert queue_status(True) == held
+            assert change("resume", held) == {}
+            opened = queue_status(False)
+            assert opened > held
+            assert change("hold", opened) == {}
+            assert queue_status(True) > opened
         assert provider.calls == 2 and (root / "tool-started").read_text() == "run"
     print("PASS (" + ("native CLI" if native else "browser") + "): one original Input, one applied steer, one Turn, "
           "one real Process, two model requests; original send receipt recovery, exact replay, stale target rejection, "

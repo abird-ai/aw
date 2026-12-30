@@ -56,6 +56,7 @@ fn hello() -> Hello {
         owner_uid: local::effective_uid().unwrap(),
         package_version: "test".into(),
         capabilities: vec![],
+        extensions: vec![],
         shared_active_view: true,
         inference_location: "owner".into(),
     }
@@ -159,6 +160,27 @@ fn prompt_command_roundtrip() {
 #[test]
 fn unknown_command_rejected() {
     assert!(serde_json::from_value::<Command>(json!({"op":"shell","command":"whoami"})).is_err());
+}
+#[test]
+fn queue_status_requires_an_exact_view_and_no_action() {
+    let query = json!({
+        "op":"queue_status", "expected_instance":"i", "expected_revision":0,
+        "session_id":"s", "branch_id":"b"
+    });
+    let valid = |value| {
+        serde_json::from_value::<Command>(value).is_ok_and(|command| command.validate().is_ok())
+    };
+    assert!(valid(query.clone()));
+    for field in query.as_object().unwrap().keys() {
+        let mut missing = query.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(!valid(missing));
+    }
+    for (key, value) in [("action", "resume"), ("actor", "local"), ("branch_id", "")] {
+        let mut invalid = query.clone();
+        invalid[key] = value.into();
+        assert!(!valid(invalid));
+    }
 }
 #[test]
 fn extra_snapshot_arguments_refused() {
@@ -369,8 +391,12 @@ async fn verified_peer_handshake_and_snapshot() {
         );
         let mut r = framing::Reader::new();
         let mut h = hello();
-        h.capabilities
-            .extend([PROMPT_RESUME.into(), SAVED_PROMPT_STATUS.into()]);
+        h.capabilities.extend([
+            PROMPT_RESUME.into(),
+            SAVED_PROMPT_STATUS.into(),
+            PROMPT_HISTORY.into(),
+            PROMPT_FOLLOWUP.into(),
+        ]);
         reply_hello(&mut s, &mut r, h).await;
         let c: Request = r.next(&mut s, MAX_REQUEST_BYTES).await.unwrap().unwrap();
         assert_eq!(c.expected_instance, Some("a".repeat(64)));
@@ -390,6 +416,31 @@ async fn verified_peer_handshake_and_snapshot() {
         .unwrap();
     });
     let mut c = Client::connect(&d.socket()).await.unwrap();
+    // An older owner can offer both related commands without Queue status.
+    assert!(c.hello().extensions.is_empty());
+    assert!(matches!(
+        c.call::<Value>(Command::QueueStatus(QueueStatusQuery {
+            expected_instance: "a".repeat(64),
+            expected_revision: 0,
+            session_id: "s".into(),
+            branch_id: "b".into(),
+        }))
+        .await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(matches!(
+        c.call::<Value>(Command::QueueControl {
+            target: QueueStatusQuery {
+                expected_instance: "a".repeat(64),
+                expected_revision: 0,
+                session_id: "s".into(),
+                branch_id: "b".into(),
+            },
+            change: QueueChange::Hold { agent_revision: 2 },
+        })
+        .await,
+        Err(Error::Protocol(_))
+    ));
     // Neither lookup nor legacy resume advertises canonical resume.
     assert!(matches!(c.control_origin().await, Err(Error::Protocol(_))));
     assert!(matches!(
@@ -679,36 +730,32 @@ async fn follow_end_restores_command_mode() {
 }
 
 #[tokio::test]
-async fn oversized_handshake_metadata_is_rejected() {
+async fn handshake_bounds_legacy_capabilities_and_extensions_separately() {
     let d = Dir::new();
     let bound = local::BoundSocket::bind(&d.socket()).unwrap();
     let t = tokio::spawn(async move {
-        let (mut socket, _) = bound.listener.accept().await.unwrap();
-        let _: Request = framing::Reader::new()
-            .next(&mut socket, MAX_REQUEST_BYTES)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut h = hello();
-        h.capabilities = vec!["x".to_owned(); 33];
-        framing::write(
-            &mut socket,
-            &Response {
-                version: VERSION,
-                id: 1,
-                packet: Packet::Result {
-                    value: serde_json::to_value(h).unwrap(),
-                },
-            },
-            MAX_RESPONSE_BYTES,
-        )
-        .await
-        .unwrap();
+        for (count, extensions) in [
+            (32, vec![QUEUE_STATUS.into()]),
+            (33, vec![]),
+            (0, vec!["x".to_owned(); 33]),
+            (0, vec!["bad\nlabel".into()]),
+        ] {
+            let (mut socket, _) = bound.listener.accept().await.unwrap();
+            let mut h = hello();
+            h.capabilities = (0..count).map(|n| format!("base-{n}")).collect();
+            h.extensions = extensions;
+            reply_hello(&mut socket, &mut framing::Reader::new(), h).await;
+        }
     });
-    assert!(matches!(
-        Client::connect(&d.socket()).await,
-        Err(Error::Protocol(_))
-    ));
+    let client = Client::connect(&d.socket()).await.unwrap();
+    assert_eq!(client.hello().capabilities.len(), 32);
+    assert_eq!(client.hello().extensions, [QUEUE_STATUS]);
+    for _ in 0..3 {
+        assert!(matches!(
+            Client::connect(&d.socket()).await,
+            Err(Error::Protocol(_))
+        ));
+    }
     t.await.unwrap();
 }
 

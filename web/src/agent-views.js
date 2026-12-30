@@ -138,35 +138,44 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
   function publish(entry, patch) {
     entry.view = Object.freeze({ ...entry.view, ...patch });
   }
-  function discard(entry, status, error = "") {
+  function cancelPrompts(entry, tokens) {
+    const token = entry.prompt;
+    entry.prompt = null;
+    if (!token) return;
+    if (tokens) tokens.push(token);
+    else token.control.abort();
+  }
+  function discard(entry, status, error = "", tokens) {
     retained -= entry.bytes;
     entry.bytes = 0;
-    publish(entry, { snapshot: null, remoteTargetId: null, status, error, expiresAt: null,
+    publish(entry, { snapshot: null, prompts: null, remoteTargetId: null, status, error, expiresAt: null,
       ...(entry.view.remote ? { viewport: Object.freeze({ top: 0, left: 0, follow: false }) } : {}),
       find: emptyFind(), selection: null, pending: Boolean(entry.token) });
+    cancelPrompts(entry, tokens);
   }
-  function invalidate(entry, status, error = "") {
-    const token = entry.token;
+  function invalidate(entry, tokens, status, error = "") {
+    if (entry.token) tokens.push(entry.token);
     entry.token = null;
     // A pending async frame still owns this entry even after Map deletion.
     // Drop its protected snapshot/derived state before any abort listener runs.
-    discard(entry, status, error);
-    return token;
+    discard(entry, status, error, tokens);
   }
   function close(id) {
     const entry = entries.get(id);
     if (!entry) return false;
-    const token = invalidate(entry, "closed");
+    const tokens = [];
+    invalidate(entry, tokens, "closed");
     entries.delete(id);
-    token?.control.abort();
+    for (const token of tokens) token.control.abort();
     onChange();
     return true;
   }
   function clear() {
-    const tokens = Array.from(entries.values(), entry => invalidate(entry, "closed"));
+    const tokens = [];
+    for (const entry of entries.values()) invalidate(entry, tokens, "closed");
     entries.clear();
     retained = 0;
-    for (const token of tokens) token?.control.abort();
+    for (const token of tokens) token.control.abort();
     onChange();
   }
   function expire() {
@@ -175,28 +184,104 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     const tokens = [];
     for (const entry of entries.values()) {
       if (entry.view.remote && !entry.view.blocked && (wallTime() * 1000 >= entry.grantExpiry || time >= entry.grantDeadline)) {
-        tokens.push(retire(entry, "Remote Agent grant expired. Obtain a new grant and select it explicitly."));
+        retire(entry, tokens, "Remote Agent grant expired. Obtain a new grant and select it explicitly.");
+        changed = true;
+      } else if (!entry.view.blocked && entry.admitted && !entry.admitted()) {
+        retire(entry, tokens, "Remote Agent admission changed; reopen explicitly.");
         changed = true;
       } else if (entry.token && time >= entry.token.deadline) {
-        tokens.push(invalidate(entry, entry.view.remote ? "stale" : "expired", entry.view.remote
-          ? "Remote Agent read timed out. Refresh this exact branch to retry." : "Read-only view expired; refresh to revalidate access."));
+        invalidate(entry, tokens, entry.view.remote ? "stale" : "expired", entry.view.remote
+          ? "Remote Agent read timed out. Refresh this exact branch to retry." : "Read-only view expired; refresh to revalidate access.");
         changed = true;
       } else if (entry.view.snapshot && time >= entry.view.expiresAt) {
         discard(entry, entry.token ? "loading" : entry.view.remote ? "stale" : "expired", entry.view.remote
-          ? "Remote Agent snapshot is stale. Refresh this exact branch to revalidate." : "Read-only view expired; revalidating access.");
+          ? "Remote Agent snapshot is stale. Refresh this exact branch to revalidate." : "Read-only view expired; revalidating access.", tokens);
+        changed = true;
+      } else if (entry.prompt && time >= entry.prompt.deadline) {
+        // An unchanged public refresh cannot renew private filter results.
+        publish(entry, { prompts: promptScope(entry.view.id) });
+        cancelPrompts(entry, tokens);
         changed = true;
       }
     }
-    for (const token of tokens) token?.control.abort();
+    for (const token of tokens) token.control.abort();
     if (changed) onChange();
     return changed;
   }
 
-  function retire(entry, message) {
-    entry.reader = null;
+  function retire(entry, tokens, message) {
+    entry.reader = entry.readPrompts = entry.admitted = null;
     publish(entry, { blocked: true });
-    return invalidate(entry, "error", message);
+    invalidate(entry, tokens, "error", message);
   }
+  function denyRemote(entry, error) {
+    const route = entry.route;
+    const exact = error.source_id === route.source_id && error.scope_id === route.scope_id;
+    const source = exact && error.code === "source_changed", scope = exact && error.code === "scope_denied";
+    const message = source ? "Remote Agent source changed. Select the target again."
+      : scope ? "Remote Agent scope changed. Select a new scope."
+      : error.code === "identity_changed" ? "Remote Agent branch identity changed. Select it again."
+      : error.code === "grant_expired" ? "Remote Agent grant expired. Obtain a new grant."
+      : "Remote Agent access denied. Select a newly authorized view.";
+    const tokens = [];
+    for (const other of entries.values()) {
+      if (other.view.blocked || other.route?.target_id !== route.target_id || other.route.source_id !== route.source_id) continue;
+      if (source || (other.route.scope_id === route.scope_id && (scope || sameTarget(entry.view.target, other.view.target)))) {
+        retire(other, tokens, message);
+      }
+    }
+    for (const item of tokens) item.control.abort();
+  }
+
+  // One opaque reader per displayed window. Only the active form keeps matches.
+  function promptScope(id) {
+    function current() {
+      expire();
+      return entries.get(id)?.view.prompts === scope;
+    }
+    async function search({ filter, search: text }, { signal }) {
+      if (!current() || signal.aborted || outstanding.size >= AGENT_VIEW_LIMITS.pending) {
+        throw new Error("Remote prompt history unavailable.");
+      }
+      const entry = entries.get(id);
+      cancelPrompts(entry);
+      const token = { control: new AbortController(), deadline: entry.view.expiresAt };
+      // Keep the result deadline only while this form still owns the query.
+      signal.addEventListener("abort", () => {
+        if (entry.prompt === token) cancelPrompts(entry);
+      }, { once: true, signal: token.control.signal });
+      entry.prompt = token;
+      outstanding.add(token);
+      try {
+        const { head, revision } = entry.view.snapshot;
+        const turn_ids = entry.view.snapshot.turns.map(turn => turn.id);
+        const result = await entry.readPrompts(entry.view.target, {
+          head, revision, turn_ids, filter, search: text, signal: token.control.signal,
+        });
+        if (!current() || entry.prompt !== token) throw new Error("Remote prompt search expired.");
+        if (result.matches.some(match => !entry.view.snapshot.turns[match.turn_index].prompt.includes(text))) {
+          throw new Error("Invalid remote prompt match.");
+        }
+        return result;
+      } catch (error) {
+        if (current() && entry.prompt === token && !signal.aborted) {
+          if (error?.status === 401) clear();
+          // Denial of the optional permission alone says nothing about Agent read access.
+          else if (error?.status === 403 && error.code !== "read_denied") {
+            denyRemote(entry, error);
+            onChange();
+          }
+        }
+        if (entry.prompt === token) cancelPrompts(entry);
+        throw error;
+      } finally {
+        outstanding.delete(token);
+      }
+    }
+    const scope = Object.freeze({ current, search });
+    return scope;
+  }
+
   async function refresh(id) {
     if (disposed) return false;
     expire();
@@ -242,7 +327,9 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
       entry.bytes = data.bytes;
       publish(entry, { snapshot: unchanged ? entry.view.snapshot : data.snapshot,
         remoteTargetId: entry.route?.target_id ?? null, status: "ready", error: "", expiresAt,
-        ...(unchanged ? {} : { find: Object.freeze({ ...entry.view.find, selected: 0 }), selection: null }) });
+        ...(unchanged ? {} : { find: Object.freeze({ ...entry.view.find, selected: 0 }), selection: null,
+          prompts: entry.readPrompts ? promptScope(id) : null }) });
+      if (!unchanged) cancelPrompts(entry);
       accepted = true;
     } catch (error) {
       if (entry.view.remote && error?.status !== 401) expire();
@@ -250,22 +337,7 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
       if (error?.status === 401) {
         clear();
       } else if (entry.view.remote && error?.status === 403) {
-        const route = entry.route;
-        const exact = error.source_id === route.source_id && error.scope_id === route.scope_id;
-        const source = exact && error.code === "source_changed", scope = exact && error.code === "scope_denied";
-        const message = source ? "Remote Agent source changed. Select the target again."
-          : scope ? "Remote Agent scope changed. Select a new scope."
-          : error.code === "identity_changed" ? "Remote Agent branch identity changed. Select it again."
-          : error.code === "grant_expired" ? "Remote Agent grant expired. Obtain a new grant."
-          : "Remote Agent access denied. Select a newly authorized view.";
-        const tokens = [];
-        for (const other of entries.values()) {
-          if (other.view.blocked || other.route?.target_id !== route.target_id || other.route.source_id !== route.source_id) continue;
-          if (source || (other.route.scope_id === route.scope_id && (scope || sameTarget(entry.view.target, other.view.target)))) {
-            tokens.push(retire(other, message));
-          }
-        }
-        for (const item of tokens) item?.control.abort();
+        denyRemote(entry, error);
       } else if (error?.status === 403) {
         const tokens = [];
         for (const other of entries.values()) {
@@ -273,10 +345,10 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
             ? other.authorityKey === null
             : other.authorityKey === entry.authorityKey;
           if (sameAuthority && other.view.remote === entry.view.remote && sameTarget(other.view.target, entry.view.target)) {
-            tokens.push(invalidate(other, "error", "Read-only Agent access denied; refresh after permission is restored."));
+            invalidate(other, tokens, "error", "Read-only Agent access denied; refresh after permission is restored.");
           }
         }
-        for (const token of tokens) token?.control.abort();
+        for (const token of tokens) token.control.abort();
       } else {
         discard(entry, "error", entry.view.remote && (error?.status >= 500 || error?.name === "AbortError" || error instanceof TypeError)
           ? "Remote Agent read unavailable. Refresh this exact branch to retry." : String(error?.message || "Read-only Agent view unavailable.").slice(0, 1024));
@@ -318,10 +390,11 @@ export function createAgentViews({ read, onChange = () => {}, now = () => perfor
     if (entries.size >= AGENT_VIEW_LIMITS.views) throw new Error("At most 8 read-only Agent views may be open.");
     const id = `agent-view-${allocate()}`;
     const view = Object.freeze({ id, target: exact, delegated: authorityKey !== null && !remote, remote,
-      snapshot: null, remoteTargetId: null, status: "idle", error: "",
+      snapshot: null, prompts: null, remoteTargetId: null, status: "idle", error: "",
       blocked: false, pending: false, refreshAt: 0, expiresAt: null, find: emptyFind(),
       viewport: Object.freeze({ top: 0, left: 0, follow: false }), selection: null });
     entries.set(id, { view, bytes: 0, token: null, reader, authorityKey, route: binding?.route, grantExpiry: binding?.grantExpiry,
+      admitted: binding?.admitted, readPrompts: binding?.readPrompts, prompt: null,
       grantDeadline: remote ? clock() + Math.max(0, binding.grantExpiry / 1000 - wallTime()) : null });
     onChange();
     return id;

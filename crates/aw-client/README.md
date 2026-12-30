@@ -85,6 +85,39 @@ the existing answer/skip gate. Inspect original keys/call IDs after
 reconnect; do not replay a decision on a replacement owner. Neither
 capability grants tools or removes inspection requirements.
 
+For private Queue status, check `client.hello().extensions` for the exact
+`queue-status` offer. Pass `Command::QueueStatus(protocol::QueueStatusQuery)`
+to `client.call`: `op: "queue_status"`, `expected_instance` and
+`expected_revision` from the displayed snapshot, `session_id` and `branch_id`
+from its saved selection. The idle owner returns the browser Queue status
+(`budget`, `retries`, optional `recovery` and `balances`) plus
+`admission: {held, revision}`. This is Agent admission, not the view revision
+or permission to dispatch. No claim, Queue text, action or view switch.
+`budget.reset_at` and retry times are Unix milliseconds. `balances` contains
+only authorized `kind: "balance"` rows and any final `kind: "blocked"` row;
+`renews_at` there is Unix **microseconds**. Missing rows or null `remaining`
+are not evidence of available funds.
+
+For controls, require the separate `queue-control` offer. Use
+`Command::QueueControl { target, change }` with the same exact view and a
+`QueueChange`. Hold and Resume require the displayed Agent revision and
+change only future admission. StopRetry takes the original Turn. For a
+lost native follow-up delivery, inspect the original gesture first. Use
+`Delivery` with its `request_id`, `key`, current Queue `revision` and:
+- `copy`: obtain a proven unstarted draft as literal `text`. A lost reply
+  leaves the original intact. Never treat the text as a command.
+- `retire_after_copy`: only after the user confirms keeping the copy.
+- `reconcile`: close a proven missed settlement; inspect the returned
+  `turn` and `completed`. This never regenerates the answer.
+
+These controls never submit a prompt. No implicit browser Queue editing,
+replacement gesture or fallback to the current head after a conflict.
+
+The v1 Hello keeps all legacy `capabilities` in place. `extensions` is a
+separate optional list with the same bounds (32 names, 128 bytes each).
+Older readers ignore it; absence never implies support. Rust `Hello` literals
+must supply `extensions: vec![]` if there are no additional offers.
+
 `Command::Approval(ApprovalCommand)` uses `prompt-approval` on the
 same private owner. `Pending::approval` optionally identifies the
 original call and digest. Inspect the complete proposal before an
