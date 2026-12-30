@@ -733,7 +733,9 @@ async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_cor
 
 #[tokio::test]
 async fn late_chat_settlement_debits_only_the_original_windows() -> aw_agent_core::Result<()> {
-    use crate::chat_budget::ChatStep;
+    use crate::{
+        chat_budget::ChatStep, ActorQueueRequest, QueueAdmission, QueueDriverInput, QueueTarget,
+    };
     use aw_agent_core::Error;
 
     const DAY: i64 = 86_400_000_000;
@@ -741,8 +743,14 @@ async fn late_chat_settlement_debits_only_the_original_windows() -> aw_agent_cor
     let quarter_past = midnight + 900_000_000;
     let february = 31 * DAY;
     let rules = [
-        store_budget(ChatLimit::Tokens(60), Period::Daily),
-        store_budget(ChatLimit::Tokens(100), Period::Monthly),
+        ChatBudget {
+            scope: ChatScope::UserWorkspace,
+            ..store_budget(ChatLimit::Tokens(60), Period::Daily)
+        },
+        ChatBudget {
+            scope: ChatScope::Workspace,
+            ..store_budget(ChatLimit::Tokens(100), Period::Monthly)
+        },
         store_budget(
             ChatLimit::UsdMicros(1_000_000),
             Period::Interval {
@@ -750,11 +758,13 @@ async fn late_chat_settlement_debits_only_the_original_windows() -> aw_agent_cor
                 anchor_seconds: 900,
             },
         ),
+        store_budget(ChatLimit::UsdMicros(1_200_000), Period::Total),
     ];
     let maximum = spend(60, 600_000);
     let state = StateDir::new();
-    let actor = PrincipalId::new("local")?;
-    let (session, branch) = {
+    let mut agent = crate::input_history::tests::new_agent()?;
+    let actor = agent.actor().clone();
+    let session = {
         let store = SessionStore::open(&state.0)?;
         let _owner = store.install_bounded_chat_budgets(&rules, maximum)?;
         let (session, branch) = store.create(&actor, "interrupted", binding(&state.0))?;
@@ -787,19 +797,41 @@ async fn late_chat_settlement_debits_only_the_original_windows() -> aw_agent_cor
             rusqlite::params![maximum.tokens, maximum.usd_micros, session.id],
         )
         .unwrap();
-        (session, branch)
+        session
     };
     let store = SessionStore::open(&state.0)?;
     let owner = store.install_bounded_chat_budgets(&rules, maximum)?;
     let settle = |actual| owner.settle(&session.id, 1, 1, actual);
+    // A different Session draws from the same user's day and Workspace's month.
+    let (queued, branch) = store.create(&actor, "queued", binding(&state.0))?;
+    let (view, handle) = store.activate(&actor, &queued.id, &branch.id)?;
+    agent.load_history(view.history, Some(std::sync::Arc::new(handle)))?;
+    let epoch = store
+        .workspace_writer(&actor, None, &queued.workspace_id)?
+        .writer_epoch;
+    let pending = store.actor_queue_enqueue(
+        &actor,
+        ActorQueueRequest {
+            request_id: "monthly".into(),
+            session_id: queued.id.clone(),
+            branch_id: branch.id.clone(),
+            recipient_site: "local".into(),
+            sender: "r9g1a1g1".into(),
+            message_id: 1,
+            writer_epoch: epoch,
+            target: QueueTarget::Auto,
+            priority: 0,
+        },
+        "original",
+    )?;
     let block = |at| {
         let c = store.connection()?;
         store.chat_budget_block(
             &c,
             ChatStep {
-                session: &session.id,
+                session: &queued.id,
                 branch: &branch.id,
-                turn: 2,
+                turn: agent.next_turn_id(),
                 actor: &actor,
                 retry: None,
             },
@@ -832,11 +864,57 @@ async fn late_chat_settlement_debits_only_the_original_windows() -> aw_agent_cor
     }
     assert!(block(quarter_past)?.is_none());
 
+    // With 40 spent, 99 cannot fit another 60. The Workspace reset takes
+    // precedence over both the user's daily reset and the lifetime USD hold.
+    let mut tighter = rules.clone();
+    tighter[1].limit = ChatLimit::Tokens(99);
+    tighter[3].limit = ChatLimit::UsdMicros(1_000_000);
+    let revision = owner.update_limits(&owner.rules()?, &tighter)?;
+    let january = block(midnight - 1)?.unwrap();
+    assert!(!january.awaiting_settlement);
+    assert_eq!(january.renews_at, Some(february));
+    assert_eq!(block(quarter_past)?.unwrap().renews_at, Some(february));
+
+    // All timed debits have expired at February's boundary and at the live
+    // driver's clock. Neither gives the driver permission to take the Input.
+    let remaining = block(february)?.unwrap();
+    assert!(remaining.awaiting_settlement);
+    assert_eq!(remaining.renews_at, None);
+    let claim = || {
+        store.actor_queue_claim_selected_for_driver(
+            &agent,
+            &agent.journal_scope()?.unwrap(),
+            "local",
+            "r9g1a2g1",
+            epoch,
+            None,
+            &agent.default_identity()?,
+            QueueDriverInput::Next,
+        )
+    };
+    let QueueAdmission::Deferred(parked) = claim()? else {
+        panic!("the lifetime USD hold must keep the Input pending");
+    };
+    // Repeating the token receipt cannot release the missing USD charge
+    // or cause an unnecessary admission attempt.
+    settle(tokens)?;
+    assert!(parked.renewal_delay().is_some());
+    assert_eq!(
+        store.actor_queue_fact(&actor, &queued.id, "monthly")?,
+        pending
+    );
     let usd = ChatSpend {
         tokens: None,
         usd_micros: Some(400_000),
     };
     settle(usd)?;
+    assert_eq!(parked.renewal_delay(), None);
+    let QueueAdmission::Claimed((claimed, permit)) = claim()? else {
+        panic!("settlement leaves exactly one request available");
+    };
+    assert_eq!(claimed.fact.request, pending.request);
+    drop(permit);
+    owner.update_limits(&revision, &rules)?;
     settle(usd)?;
     // Exactly 60 monthly tokens and $0.60 in the original hour remain.
     // The old day is still spent; the new one can admit exactly one call.

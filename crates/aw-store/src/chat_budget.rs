@@ -191,17 +191,29 @@ impl ChatBudgetOwner {
                 settled_usd_micros=coalesce(settled_usd_micros,?5)
              WHERE run_id=(SELECT id FROM runs WHERE session_id=?1 AND turn_id=?2)
                AND ordinal=?3 AND state<>'started'
+               AND ((?4 IS NOT NULL AND settled_tokens IS NULL) OR (?5 IS NOT NULL AND settled_usd_micros IS NULL))
                AND (?4 IS NULL OR (reserved_tokens IS NOT NULL AND (settled_tokens IS NULL OR settled_tokens=?4)))
                AND (?5 IS NULL OR (reserved_usd_micros IS NOT NULL AND (settled_usd_micros IS NULL OR settled_usd_micros=?5)))",
             params![session, turn, ordinal, actual.tokens, actual.usd_micros],
         ))?;
-        if changed != 1 {
+        if changed == 1 {
+            return store.commit_and_wake(tx);
+        }
+        // Duplicate receipts must not wake parked drivers. Only the no-write
+        // path needs a second lookup, under the same writer.
+        let duplicate: bool = db(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM invocation_receipts i JOIN runs r ON r.id=i.run_id
+             WHERE r.session_id=?1 AND r.turn_id=?2 AND i.ordinal=?3 AND i.state<>'started'
+               AND (?4 IS NULL OR (i.reserved_tokens IS NOT NULL AND i.settled_tokens=?4))
+               AND (?5 IS NULL OR (i.reserved_usd_micros IS NOT NULL AND i.settled_usd_micros=?5)))",
+            params![session, turn, ordinal, actual.tokens, actual.usd_micros],
+            |row| row.get(0),
+        ))?;
+        if !duplicate {
             return Err(Error::Conflict(
                 "missing, active or conflicting chat reservation",
             ));
         }
-        db(tx.commit())?;
-        store.signal_event_wake();
         Ok(())
     }
 }
