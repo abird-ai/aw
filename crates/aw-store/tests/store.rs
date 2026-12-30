@@ -9534,6 +9534,15 @@ async fn authored_tool_recovery_retains_child_origin_and_factual_receipt() {
 #[cfg(unix)]
 #[tokio::test]
 async fn aw_p6_10g_terminal_unknown_provider_receipt_survives_real_owner_restart_without_replay() {
+    check_terminal_unknown_restart("failed_or_cancelled", RetryPolicy::default()).await;
+    for outcome in ["failed_or_cancelled", "stream_rejected"] {
+        check_terminal_unknown_restart(outcome, autonomous_retry_policy()).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_terminal_unknown_restart(outcome: &str, policy: RetryPolicy) {
+    let autonomous = policy.mode == RetryMode::Autonomous;
     let temp = Temp::new();
     let (session, branch, owner) = {
         let store = SessionStore::open(&temp.0).unwrap();
@@ -9548,6 +9557,7 @@ async fn aw_p6_10g_terminal_unknown_provider_receipt_survives_real_owner_restart
             )
             .unwrap();
         let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
+        journal.configure_next_retry(policy).unwrap();
         journal
             .begin(TurnStart {
                 turn_id: 1,
@@ -9576,7 +9586,7 @@ async fn aw_p6_10g_terminal_unknown_provider_receipt_survives_real_owner_restart
                         ordinal: 1,
                         identity,
                         meta: None,
-                        outcome: "failed_or_cancelled".into(),
+                        outcome: outcome.into(),
                         usage_verified: false,
                     },
                 },
@@ -9597,10 +9607,7 @@ async fn aw_p6_10g_terminal_unknown_provider_receipt_survives_real_owner_restart
     assert_eq!(history.turns.len(), 1);
     assert_eq!(history.turns[0].outcome, Outcome::Failed);
     assert_eq!(history.turns[0].invocations.len(), 1);
-    assert_eq!(
-        history.turns[0].invocations[0].outcome,
-        "failed_or_cancelled"
-    );
+    assert_eq!(history.turns[0].invocations[0].outcome, outcome);
     assert!(history.turns[0].invocations[0].meta.is_none());
     let hints = reopened.recovery_hints(&owner, Some(&session)).unwrap();
     assert!(
@@ -9615,6 +9622,26 @@ async fn aw_p6_10g_terminal_unknown_provider_receipt_survives_real_owner_restart
     assert_eq!(operation.unknown_attempts, 1);
     assert_eq!(operation.attempts, 1);
     assert_eq!(reopened.usage(&owner, &session).unwrap().model_calls, 1);
+    assert_eq!(operation.next_retry_at, None);
+    if autonomous {
+        assert_eq!(hints[0].kind, "llm_unknown");
+        // Simulate an older owner's hint after a shared-root hazard was cleared.
+        // The original provider receipt must still veto scheduling.
+        drop(reopened);
+        let changed = rusqlite::Connection::open(temp.0.join("sessions.sqlite3"))
+            .unwrap()
+            .execute(
+                "UPDATE recovery_hints SET kind='effects_unknown' WHERE id=?1",
+                [&hints[0].id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let reopened = SessionStore::open(&temp.0).unwrap();
+        assert!(matches!(
+            reopened.schedule_autonomous_retry(&owner, &operation.id, 0),
+            Err(Error::Conflict(_))
+        ));
+    }
 }
 
 #[tokio::test]
@@ -9823,6 +9850,124 @@ async fn journal_tool_intent(h: &SessionHandle, call: ToolCall, effect: ToolEffe
     )
     .await
     .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settled_post_tool_refusal_keeps_the_result_without_an_opening_retry() -> Result<()> {
+    for (effect, policy) in [
+        (ToolEffect::Read, RetryPolicy::default()),
+        (ToolEffect::Read, autonomous_retry_policy()),
+        (ToolEffect::Write, autonomous_retry_policy()),
+    ] {
+        let temp = Temp::new();
+        let store = SessionStore::open(&temp.0)?;
+        let identity = agent().0.default_identity()?;
+        let actor = &identity.actor;
+        let (session, branch) = store.create(actor, "post-tool refusal", binding())?;
+        let (_, journal) = store.activate(actor, &session.id, &branch.id)?;
+        journal.configure_next_retry(policy)?;
+        let mut turn = delegated_turn("use the tool", &identity, Outcome::Failed, vec![]);
+        journal
+            .begin(TurnStart {
+                turn_id: turn.id,
+                prompt: turn.prompt.clone(),
+                identity: identity.clone(),
+            })
+            .await?;
+        for (ordinal, outcome) in [(1, "response_received"), (2, "not_dispatched")] {
+            let record = InvocationRecord {
+                ordinal,
+                identity: identity.clone(),
+                tool_declarations: None,
+                meta: (ordinal == 1).then(|| CompletionMeta {
+                    finish_reason: "tool_calls".into(),
+                    ..Default::default()
+                }),
+                outcome: outcome.into(),
+                usage_verified: false,
+            };
+            for entry in [
+                JournalEntry::InvocationStarted {
+                    ordinal,
+                    identity: identity.clone(),
+                    tool_declarations: None,
+                },
+                JournalEntry::InvocationFinished {
+                    record: record.clone(),
+                },
+            ] {
+                journal.append(1, entry).await?;
+            }
+            turn.invocations.push(record);
+            if ordinal == 1 {
+                let call = ToolCall {
+                    id: "call1".into(),
+                    name: "fixture".into(),
+                    arguments: serde_json::json!({}),
+                };
+                journal_tool_intent(&journal, call.clone(), effect.clone()).await;
+                let record = ToolRecord {
+                    authored: None,
+                    call,
+                    effect: effect.clone(),
+                    execution_site: "local".into(),
+                    status: ToolStatus::Succeeded,
+                    output: Some(ToolOutput::text("original result")),
+                };
+                turn.tool_records.push(record.clone());
+                journal
+                    .append(1, JournalEntry::ToolFinished { record })
+                    .await?;
+            }
+        }
+        let failure = aw_agent_core::retry::FailureEvidence::from_error(&Error::BeforeDispatch(
+            "last request not sent",
+        ));
+        journal.finish_with_failure(turn, Some(failure)).await?;
+        drop(journal);
+        drop(store);
+
+        let store = SessionStore::open(&temp.0)?;
+        let (view, journal) = store.activate(actor, &session.id, &branch.id)?;
+        let saved = &view.history.turns[0];
+        assert_eq!(saved.outcome, Outcome::Failed);
+        assert_eq!(saved.invocations[0].outcome, "response_received");
+        assert_eq!(saved.invocations[1].outcome, "not_dispatched");
+        let output = saved.tool_records[0].output.as_ref().unwrap();
+        assert_eq!(output.content, "original result");
+        let hints = store.recovery_hints(actor, Some(&session.id))?;
+        let [hint] = hints.try_into().expect("one post-Tool hold");
+        assert_eq!(
+            journal.head_recovery_notice()?.as_ref(),
+            Some(&hint.message)
+        );
+        assert_eq!(hint.actions["provider_dispatch_unknown"], false);
+        if effect == ToolEffect::Write {
+            assert!(view.history.needs_reconciliation);
+            assert_eq!(hint.kind, "effects_unknown");
+            assert_eq!(hint.severity, "blocking");
+        } else {
+            assert_eq!(hint.kind, "llm_unknown");
+            assert!(hint
+                .message
+                .contains("last model request was not dispatched"));
+            assert!(hint.message.contains("opening prompt will not be repeated"));
+            assert_eq!(
+                hint.actions["actions"],
+                serde_json::json!(["leave_unresolved"])
+            );
+        }
+        let op = store.durable_operation(actor, &hint.operation_id)?;
+        assert_eq!(
+            (op.attempts, op.unknown_attempts, op.next_retry_at),
+            (1, 0, None)
+        );
+        assert!(journal.interactive_retry_for_turn(1).is_err());
+        assert!(journal.pending_retries(1)?.is_empty());
+        assert!(store.schedule_autonomous_retry(actor, &op.id, 0).is_err());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -11216,7 +11361,11 @@ async fn unknown_attempt_without_retry_authority_offers_no_retry() {
 #[tokio::test]
 async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
     let temp = Temp::new();
-    let (store, actor, hint) = recover_unknown_attempt(&temp, autonomous_retry_policy()).await;
+    let policy = RetryPolicy {
+        initial_backoff_ms: 0,
+        ..autonomous_retry_policy()
+    };
+    let (store, actor, hint) = recover_unknown_attempt(&temp, policy).await;
     assert_eq!(hint.kind, "retry_scheduled");
     assert_eq!(hint.actions["actions"], serde_json::json!([]));
     let opid = hint.operation_id;
@@ -11324,11 +11473,15 @@ async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
 #[tokio::test]
 async fn current_ceilings_block_due_claim_and_recheck_before_admission() -> Result<()> {
     let temp = Temp::new();
-    let policy = autonomous_retry_policy();
+    let policy = RetryPolicy {
+        initial_backoff_ms: 0,
+        ..autonomous_retry_policy()
+    };
     let (store, actor, hint) = recover_unknown_attempt(&temp, policy.clone()).await;
     let session = &hint.session_id;
     let (_, source) = store.activate(&actor, session, &hint.branch_id)?;
     let wait = source.pending_retries(1)?.remove(0);
+    assert_eq!(wait.max_attempts, policy.max_attempts);
     let due = wait.due_at;
     let disabled = RetryCeilings {
         autonomous: Some(false),
@@ -11345,19 +11498,9 @@ async fn current_ceilings_block_due_claim_and_recheck_before_admission() -> Resu
         max_attempts: Some(1),
         ..Default::default()
     })?;
+    assert_eq!(exhausted.pending_retries(1)?[0].max_attempts, 1);
     assert!(matches!(
         exhausted.claim_pending_retry(1, "exhausted", due),
-        Err(Error::Limit(_))
-    ));
-    // The original window was unbounded. Its first delay alone exceeds 1 ms.
-    let expired = source.clone().with_retry_ceilings(RetryCeilings {
-        max_elapsed_ms: Some(1),
-        ..Default::default()
-    })?;
-    let blocked = &expired.pending_retries(1)?[0];
-    assert!(blocked.policy_blocked && blocked.deadline_at.is_some_and(|end| end <= due));
-    assert!(matches!(
-        expired.claim_pending_retry(1, "late", due),
         Err(Error::Limit(_))
     ));
     assert_eq!(source.pending_retries(1)?, [wait]);
@@ -11506,8 +11649,33 @@ async fn startup_claim_requires_original_consent_request_proof_and_live_ceiling(
     );
     assert!(limited.startup_retry_at(armed.id, proof).is_err());
     assert!(source.claim_startup_retry(armed.id, proof).is_err());
+    let bounded = source.clone().with_retry_ceilings(RetryCeilings {
+        max_elapsed_ms: Some(300_000),
+        ..Default::default()
+    })?;
+    // The reset is too late, but the live owner could still raise the cap.
+    // Cancelling the observer leaves the exact retry untouched.
+    assert!(matches!(
+        bounded.startup_retry_at(armed.id, proof),
+        Err(Error::Limit(_))
+    ));
+    tokio::select! { biased;
+        result = bounded.wait_startup_retry(armed.id, proof) => panic!("early wake: {result:?}"),
+        () = std::future::ready(()) => (),
+    }
+    assert_eq!(source.pending_retries(3)?, waits);
+
+    // Zero has no reset. The original deadline still bounds the live wait.
+    rule.limit = ChatLimit::Attempts(0);
+    owner.update_limits(&owner.rules()?, std::slice::from_ref(&rule))?;
+    assert!(bounded.startup_retry_at(armed.id, proof).is_err());
     rule.limit = ChatLimit::Attempts(4);
-    owner.update_limits(&owner.rules()?, &[rule])?;
+    let (ready, raised) = tokio::join!(biased;
+        tokio::time::timeout(Duration::from_secs(3), bounded.wait_startup_retry(armed.id, proof)),
+        async { owner.update_limits(&owner.rules()?, std::slice::from_ref(&rule)) }
+    );
+    raised?;
+    ready.expect("budget change must wake startup")?;
     assert_eq!(source.startup_retry_at(armed.id, proof)?, head.due_at);
     assert_eq!(source.pending_retries(3)?, waits);
     let claim = source.claim_startup_retry(armed.id, proof)?.unwrap();
@@ -11539,7 +11707,23 @@ async fn startup_claim_requires_original_consent_request_proof_and_live_ceiling(
             .unwrap();
         assert_eq!(explicit.startup_projection(), None);
         assert_eq!(explicit.operation().attempts, 1);
+        store.abandon_retry_claim(&actor, &explicit)?;
     }
+
+    // A fixed reset cannot beat the ceiling. Stop also wakes the longer wait.
+    rule.limit = ChatLimit::Attempts(3);
+    owner.update_limits(&owner.rules()?, &[rule])?;
+    let (frozen, ()) = tokio::join!(biased;
+        tokio::time::timeout(Duration::from_secs(3), bounded.wait_startup_retry(armed.id, proof)),
+        async { drop(owner) }
+    );
+    assert!(matches!(frozen.unwrap(), Err(Error::Limit(_))));
+    let (result, stopped) = tokio::join!(biased;
+        tokio::time::timeout(Duration::from_secs(3), source.wait_startup_retry(armed.id, proof)),
+        async { source.stop_pending_retry(armed.id) }
+    );
+    stopped?;
+    assert!(matches!(result.unwrap(), Err(Error::Conflict(_))));
     Ok(())
 }
 
@@ -11573,8 +11757,22 @@ async fn due_retry_skips_a_blocked_session_without_consuming_its_wait() -> Resul
     };
     let actor = &PrincipalId::new("local")?;
     let original = first.pending_retries(1)?;
-    let due = second.pending_retries(1)?[0].due_at;
+    let delayed = second.pending_retries(1)?;
+    let due = delayed[0].due_at;
     assert!(original[0].due_at < due);
+
+    // The original window was unbounded. Its first delay alone exceeds 1 ms.
+    let expired = second.clone().with_retry_ceilings(RetryCeilings {
+        max_elapsed_ms: Some(1),
+        ..Default::default()
+    })?;
+    let blocked = &expired.pending_retries(1)?[0];
+    assert!(blocked.policy_blocked && blocked.deadline_at.is_some_and(|end| end <= due));
+    assert!(matches!(
+        expired.claim_pending_retry(1, "late", due),
+        Err(Error::Limit(_))
+    ));
+    assert_eq!(second.pending_retries(1)?, delayed);
 
     let mut rule = ChatBudget {
         scope: ChatScope::Session,
@@ -11693,6 +11891,21 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
         )?;
         assert!(receiver.claim_pending_retry(2, "owner", micros)?.is_none());
         let claim = receiver.claim_pending_retry(1, "owner", micros)?.unwrap();
+        // A synthetic claim time cannot shorten the server's wait at admission.
+        let fork = store.fork(&actor, session, "retry", &scheduled.origin_head)?;
+        let (view, handle) = store.activate(&actor, session, &fork.id)?;
+        let _binding = handle.bind_claimed_retry(&claim)?;
+        assert!(matches!(
+            handle
+                .begin(TurnStart {
+                    turn_id: view.session.next_turn,
+                    prompt: scheduled.prompt.clone(),
+                    identity: scheduled.identity.clone(),
+                })
+                .await,
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(store.durable_operation(&actor, &op)?.attempts, 1);
         assert!(store.stop_autonomous_retry(&actor, session, 2).is_err());
         let waits = receiver.pending_retries(4)?;
         assert_eq!(waits.len(), 1);

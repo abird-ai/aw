@@ -396,7 +396,66 @@ struct TurnAccess<'a> {
     capture: Option<PendingContextCapture>,
 }
 
+/// Borrow the original grants through transport setup, never across Turns.
+pub(crate) struct RetryDisclosure<'a> {
+    access: &'a TurnAccess<'a>,
+    scope: Option<&'a InvocationScope>,
+    grants: &'a [tool::CapturedToolGrant],
+}
+
+impl RetryDisclosure<'_> {
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        let access = self.access;
+        let agent = access.agent;
+        let segment = match access.gate {
+            Some(gate) => gate.authority_segment(access.turn_id)?,
+            None => None,
+        };
+        if segment.as_ref() != access.segment || agent.journal_scope()?.as_ref() != self.scope {
+            return Err(Error::Denied("post-Tool retry authority changed"));
+        }
+        let actor = &access.identity.actor;
+        for grant in self.grants {
+            access.check_tool(&grant.binding().name, None)?;
+            grant.with_revalidated_binding(&agent.binding_authority, actor, || Ok(()))?;
+        }
+        Ok(())
+    }
+}
+
 impl TurnAccess<'_> {
+    fn retry_disclosure<'a>(
+        &'a self,
+        scope: Option<&'a InvocationScope>,
+        grants: Option<&'a [tool::CapturedToolGrant]>,
+        specs: &[ToolSpec],
+        records: &[ToolRecord],
+    ) -> Result<RetryDisclosure<'a>> {
+        let grants = grants.ok_or(Error::Denied("missing original Tool grants for retry"))?;
+        // Registration pins the immutable schema. A rebuilt projection must
+        // still declare exactly those registrations in their original order.
+        if specs.len() != grants.len()
+            || specs.iter().zip(grants).any(|(spec, grant)| {
+                spec.name != grant.binding().name || spec.effect != grant.binding().effect
+            })
+        {
+            return Err(Error::Denied("post-Tool retry declarations changed"));
+        }
+        // A parent declaration does not cover an authored child's result.
+        if records.iter().any(|record| {
+            record.authored.is_some() || !specs.iter().any(|spec| spec.name == record.call.name)
+        }) {
+            return Err(Error::Denied("Tool result lacks retry disclosure evidence"));
+        }
+        let disclosure = RetryDisclosure {
+            access: self,
+            scope,
+            grants,
+        };
+        disclosure.revalidate()?;
+        Ok(disclosure)
+    }
+
     async fn check(&self, reader: &mut SelectionReader) -> Result<()> {
         if let Some(journal) = &self.agent.journal {
             reader.revalidate()?;
@@ -2354,6 +2413,26 @@ impl Agent {
         })
     }
 
+    // Missing evidence only disables post-Tool redispatch, not ordinary execution.
+    fn capture_retry_grants(
+        &self,
+        actor: &PrincipalId,
+        specs: &[ToolSpec],
+    ) -> Option<Vec<tool::CapturedToolGrant>> {
+        if self.options.retry.pre_dispatch_retries == 0 || specs.is_empty() {
+            return None;
+        }
+        let mut grants = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let grant =
+                tool::CapturedToolGrant::capture(&self.binding_authority, actor, &spec.name)
+                    .ok()?;
+            grant.require_registration(&self.tools).ok()?;
+            grants.push(grant);
+        }
+        Some(grants)
+    }
+
     async fn prompt_as_inner<C, F>(
         &mut self,
         selected: &ProviderSelection,
@@ -2464,6 +2543,7 @@ impl Agent {
                 return Err(e);
             }
         };
+        let retry_grants = self.capture_retry_grants(&identity.actor, &specs);
         let guarded = match &self.journal {
             Some(j) => j.requires_output_gate().await?,
             None => false,
@@ -2719,6 +2799,7 @@ impl Agent {
                 };
                 let mut round_text = String::new();
                 let mut extra_used = 0u8;
+                let mut opening_refusal = None;
                 let reply = loop {
                     if provider_attempt_ordinal >= crate::MAX_PROVIDER_ATTEMPTS_PER_TURN {
                         return Err(Error::Limit(
@@ -2727,6 +2808,16 @@ impl Agent {
                     }
                     provider_attempt_ordinal += 1;
                     invocation_context.ordinal = provider_attempt_ordinal;
+                    let retry_disclosure = if extra_used != 0 && !turn.tool_records.is_empty() {
+                        Some(access.retry_disclosure(
+                            invocation_context.scope.as_ref(),
+                            retry_grants.as_deref(),
+                            &specs,
+                            &turn.tool_records,
+                        )?)
+                    } else {
+                        None
+                    };
                     selection_reader.revalidate()?;
                     if let Some(j) = &self.journal {
                         if let Some(segment) = journaled_authority_segment.as_ref() {
@@ -2767,16 +2858,23 @@ impl Agent {
                         } else {
                             None
                         };
-                        j.append_invocation_start(
-                            id,
-                            JournalEntry::InvocationStarted {
-                                ordinal: invocation_context.ordinal,
-                                identity: identity.clone(),
-                                tool_declarations: Some(tool_declarations),
-                            },
-                            projection,
-                        )
-                        .await?;
+                        let start = JournalEntry::InvocationStarted {
+                            ordinal: invocation_context.ordinal,
+                            identity: identity.clone(),
+                            tool_declarations: Some(tool_declarations),
+                        };
+                        if let Some(refusal) = opening_refusal.take() {
+                            match j.append_opening_retry(id, start, projection).await? {
+                                journal::JournalAppend::Committed => {}
+                                journal::JournalAppend::DeferredByBudget(block) => {
+                                    // Settle the actual refusal; show both reasons.
+                                    turn.error = Some(format!("{refusal}; {block}"));
+                                    return Err(refusal);
+                                }
+                            }
+                        } else {
+                            j.append_invocation_start(id, start, projection).await?;
+                        }
                     }
                     let text_before = round_text.len();
                     let mut sink_fault = None;
@@ -2812,6 +2910,10 @@ impl Agent {
                         controlled(
                             async {
                                 access.check(&mut selection_reader).await?;
+                                let window = self.compaction_window(&active_selection)?;
+                                if let Some(disclosure) = &retry_disclosure {
+                                    disclosure.revalidate()?;
+                                }
                                 active_selection
                                     .provider()
                                     .invoke_admitted(
@@ -2819,7 +2921,8 @@ impl Agent {
                                             context: &invocation_context,
                                             selected: &active_selection,
                                             agent: self,
-                                            window: self.compaction_window(&active_selection)?,
+                                            window,
+                                            retry_disclosure: retry_disclosure.as_ref(),
                                         },
                                         &messages,
                                         &specs,
@@ -2898,6 +3001,13 @@ impl Agent {
                             }
                             if Instant::now() >= deadline {
                                 return Err(Error::Timeout);
+                            }
+                            if undisbursed
+                                && round == 0
+                                && turn.context_messages.len() == 1
+                                && options.is_empty()
+                            {
+                                opening_refusal = generated.err();
                             }
                             continue;
                         }
@@ -4090,7 +4200,7 @@ impl Agent {
             } else {
                 Outcome::Failed
             };
-            turn.error = Some(e.to_string());
+            turn.error.get_or_insert_with(|| e.to_string());
         }
         // Failed tool traces are retained but not silently replayed as complete
         // context. Even cancellation after a tool may have external side effects.

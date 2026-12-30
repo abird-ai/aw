@@ -76,6 +76,21 @@ struct BusyRoot {
     identity: InvocationIdentity,
 }
 
+impl crate::ChatBudgetBlock {
+    // An abandoned Queue permit can expire without a settlement wake.
+    pub(crate) fn wake_at_in(&self, c: &Connection, checked_at: i64) -> Result<Option<i64>> {
+        if !self.awaiting_settlement {
+            return Ok(self.renews_at);
+        }
+        let expiry: Option<i64> = db(c.query_row(
+            "SELECT min(expires_at) FROM temp.live_chat_queue_holds WHERE expires_at>?1",
+            [checked_at],
+            |r| r.get(0),
+        ))?;
+        Ok(self.renews_at.into_iter().chain(expiry).min())
+    }
+}
+
 impl QueueRootWait {
     pub(crate) fn new(store: &SessionStore, session: &str, identity: &InvocationIdentity) -> Self {
         Self(WaitFor::Root(Box::new(BusyRoot {
@@ -102,21 +117,9 @@ impl QueueRootWait {
         if block.renews_at.is_none() && !block.awaiting_settlement && limits.is_none() {
             return Err(block.reason);
         }
-        // An abandoned permit can expire without a settlement wake.
-        let mut renews_at = block.renews_at;
-        if block.awaiting_settlement {
-            let expiry: Option<i64> = db(c.query_row(
-                "SELECT min(expires_at) FROM temp.live_chat_queue_holds WHERE expires_at>?1",
-                [checked_at],
-                |r| r.get(0),
-            ))?;
-            if let Some(at) = expiry {
-                renews_at = Some(renews_at.map_or(at, |reset| reset.min(at)));
-            }
-        }
         // Subscribe under the claim writer, before any release can commit.
         Ok(Self(WaitFor::Budget {
-            renews_at,
+            renews_at: block.wake_at_in(c, checked_at)?,
             limits,
             settlement_wake: block
                 .awaiting_settlement

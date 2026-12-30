@@ -946,7 +946,8 @@ pub(crate) fn retry_constraint_in(
         [operation],
         |row| row.get(0),
     ))?;
-    policy.require_retry_in(connection, operation, attempts, ceilings, crate::now())?;
+    let at = crate::now();
+    policy.require_retry_in(connection, operation, attempts, ceilings, at)?;
     if let Some(projection) = claim.and_then(|f| f.startup) {
         crate::durability::require_startup_in(
             connection,
@@ -975,8 +976,8 @@ pub(crate) fn retry_constraint_in(
             db(connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1
              AND state='claimed' AND claimed_by_client=?2 AND claim_generation=?3
-             AND generation=?3 AND next_attempt_no=?4)",
-                params![operation, fence.client, fence.generation, fence.next],
+             AND generation=?3 AND next_attempt_no=?4 AND due_at<=?5)",
+                params![operation, fence.client, fence.generation, fence.next, at],
                 |row| row.get(0),
             ))?
         }

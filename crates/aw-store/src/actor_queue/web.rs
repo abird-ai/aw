@@ -14,10 +14,25 @@ pub struct WebFollowup {
     pub next: bool,
 }
 
+/// Outstanding custody at its current revision, not a pending selection or
+/// evidence that the delivery is eligible for reconciliation.
+#[derive(Serialize)]
+pub struct WebDelivery {
+    pub id: String,
+    pub revision: u64,
+    pub after: u64,
+    pub accepted: bool,
+    /// Only an admitted, visible Run; never the claim's reserved number.
+    pub turn: Option<u64>,
+    /// Proven pre-Run custody. Only explicit recovery opens and verifies the text.
+    pub draft_available: bool,
+}
+
 pub(crate) struct Registration {
     pub request: String,
     pub after: u64,
     settled: bool,
+    receipt: u64,
 }
 
 fn registration_in(
@@ -27,7 +42,7 @@ fn registration_in(
     id: &str,
 ) -> Result<Option<Registration>> {
     let mut query = db(c.prepare_cached(
-        "SELECT w.request_id,r.turn_id,w.state='settled' FROM self_followups f
+        "SELECT w.request_id,r.turn_id,w.state='settled',w.seq FROM self_followups f
          JOIN web_requests w ON w.seq=f.web_receipt
          JOIN runs r ON r.id=w.native_run_id AND r.session_id=w.session_id AND r.branch_id=w.branch_id
          JOIN agent_input_mutation_replay m ON m.actor_user_id=f.actor_user_id AND m.request_id=f.send_id
@@ -45,6 +60,7 @@ fn registration_in(
                     request: row.get(0)?,
                     after: row.get(1)?,
                     settled: row.get(2)?,
+                    receipt: row.get(3)?,
                 })
             },
         )
@@ -120,6 +136,41 @@ impl crate::SessionHandle {
     }
 }
 
+impl Registration {
+    pub(super) fn settled_binding_in(
+        &self,
+        c: &Connection,
+        process: &crate::coordination::ProcessIdentity,
+        actor: &PrincipalId,
+        agent: AgentKey<'_>,
+        epoch: u64,
+    ) -> Result<(Box<crate::WebInputBinding>, bool)> {
+        let fact = actor_admission::web_input_fact_in(c, agent.session, self.receipt)?
+            .ok_or(Error::Denied("original web Input unavailable"))?;
+        let binding = fact
+            .web
+            .ok_or(Error::Denied("original web Input binding unavailable"))?;
+        if !self.settled
+            || fact.state != crate::InputAdmissionState::Settled
+            || binding.identity.actor != *actor
+            || (fact.admission.request_id != crate::types::web_input_id(actor, &self.request)
+                && fact.admission.request_id
+                    != crate::types::web_resume_input_id(actor, &self.request))
+            || fact.admission.session_id != agent.session
+            || fact.admission.branch_id != agent.branch
+            || fact.admission.turn_id != self.after
+            || fact.admission.writer_epoch != epoch
+            || binding.run_id != self.receipt
+        {
+            return Err(Error::Denied(
+                "original web Input or provider selection changed",
+            ));
+        }
+        let same_process = original_process_in(c, process, &binding)?;
+        Ok((binding, same_process))
+    }
+}
+
 /// A generic mailbox drain must honor the same destination as explicit Run.
 /// Unreserved claims cannot bind a selection to the eventual invocation.
 pub(super) fn require_selection_in(
@@ -130,39 +181,22 @@ pub(super) fn require_selection_in(
     input: QueueDriverInput<'_>,
 ) -> Result<()> {
     let req = &selected.request;
-    let Some(receipt) = db(c
-        .query_row(
-            "SELECT web_receipt FROM self_followups WHERE queue_id=?1 AND web_receipt IS NOT NULL",
-            [&req.request_id],
-            |row| row.get::<_, u64>(0),
-        )
-        .optional())?
-    else {
+    let registered: bool = db(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM self_followups WHERE queue_id=?1 AND web_receipt IS NOT NULL)",
+        [&req.request_id],
+        |row| row.get(0),
+    ))?;
+    if !registered {
         return Ok(());
-    };
+    }
     let identity = identity.ok_or(Error::Denied(
         "browser Queue requires a bound model selection",
     ))?;
     let agent = AgentKey::new(&req.session_id, &req.branch_id);
     let registration = registered_in(c, &identity.actor, agent, &req.request_id)?;
-    let fact = crate::actor_admission::web_input_fact_in(c, agent.session, receipt)?
-        .ok_or(Error::Denied("original web Input unavailable"))?;
-    let binding = fact
-        .web
-        .ok_or(Error::Denied("original web Input binding unavailable"))?;
-    if !registration.settled
-        || fact.state != crate::InputAdmissionState::Settled
-        || fact.admission.session_id != agent.session
-        || fact.admission.branch_id != agent.branch
-        || fact.admission.turn_id != registration.after
-        || fact.admission.writer_epoch != req.writer_epoch
-        || binding.run_id != receipt
-    {
-        return Err(Error::Denied(
-            "original web Input or provider selection changed",
-        ));
-    }
-    let authorized = if original_process_in(c, process, &binding)? {
+    let (binding, same_process) =
+        registration.settled_binding_in(c, process, &identity.actor, agent, req.writer_epoch)?;
+    let authorized = if same_process {
         binding.identity == *identity
     } else {
         matches!(input, QueueDriverInput::Followup(send) if send.after() == Some(registration.after)
@@ -229,6 +263,100 @@ fn delivery_in(c: &Connection, session: &str, id: &str, selected: u64) -> Result
     Ok((current, accepted))
 }
 
+fn visible_turn_in(
+    c: &Connection,
+    actor: &PrincipalId,
+    fact: &ActorQueueFact,
+    accepted: bool,
+) -> Result<Option<u64>> {
+    if !accepted {
+        return Ok(None);
+    }
+    let Some(turn) = fact.witnessed_turn_in(c)? else {
+        return Ok(None);
+    };
+    let run =
+        crate::turn_observation::metadata_for_view_in(c, actor, fact.request.recipient(), turn)?;
+    Ok(run.map(|_| turn))
+}
+
+struct WebEditor<'a> {
+    actor: &'a PrincipalId,
+    branch: &'a BranchInfo,
+    process: &'a crate::coordination::ProcessIdentity,
+    epoch: u64,
+}
+
+impl WebEditor<'_> {
+    fn require_unstarted_in(
+        &self,
+        c: &Connection,
+        original: &Registration,
+        fact: &ActorQueueFact,
+    ) -> Result<()> {
+        original.settled_binding_in(
+            c,
+            self.process,
+            self.actor,
+            fact.request.recipient(),
+            self.epoch,
+        )?;
+        require_recovery_boundary_in(
+            c,
+            self.process,
+            self.actor,
+            self.branch,
+            fact,
+            self.epoch,
+            LostDelivery::Unstarted,
+        )?;
+        actor_admission::unstarted_queue_in(c, self.actor, fact).map(|_| ())
+    }
+
+    fn outstanding_in(
+        &self,
+        store: &SessionStore,
+        c: &Connection,
+        fact: &ActorQueueFact,
+        original: &Registration,
+    ) -> Result<Option<WebDelivery>> {
+        let req = &fact.request;
+        if fact.claim.as_ref().map(|claim| claim.writer_epoch) != Some(self.epoch) {
+            return Ok(None);
+        }
+        let id = &req.request_id;
+        let after = Some(original.after);
+        let current = match self_followup_in(c, req.recipient(), id, fact.revision, after) {
+            Ok((current, _)) => current,
+            // A separate execution owner must not hide unrelated pending items.
+            Err(Error::Denied(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let accepted = current.state == QueueState::Accepted;
+        let turn = visible_turn_in(c, self.actor, &current, accepted)?;
+        let draft_available = turn.is_none()
+            && self.require_unstarted_in(c, original, &current).is_ok()
+            && store
+                .existing_local_secret_store()
+                .and_then(|vault| vault.exists(&current.payload_ref))
+                .unwrap_or(false);
+        Ok(Some(WebDelivery {
+            id: current.request.request_id,
+            revision: current.revision,
+            after: original.after,
+            accepted,
+            turn,
+            draft_available,
+        }))
+    }
+}
+
+fn read_text(store: &SessionStore, fact: &ActorQueueFact) -> Result<String> {
+    let vault = store.existing_local_secret_store()?;
+    let bytes = vault.get(&fact.payload_ref)?;
+    Ok(editor_text(&bytes, fact)?.to_owned())
+}
+
 impl crate::SessionHandle {
     pub(crate) fn require_web_editor_in(
         &self,
@@ -258,22 +386,28 @@ impl crate::SessionHandle {
 
     fn read_web_queue<T>(
         &self,
-        read: impl FnOnce(&SessionStore, &Connection, AgentKey<'_>, u64) -> Result<T>,
+        read: impl FnOnce(&SessionStore, &Connection, AgentKey<'_>, WebEditor<'_>) -> Result<T>,
     ) -> Result<T> {
         let store = self.store();
         let branch = self.branch()?;
         let mut conn = store.connection()?;
-        crate::coordination::require_journal_owner(
-            conn.process.as_ref(),
-            self.owner_incarnation(),
-        )?;
-        let tx = db(conn.transaction())?;
-        let epoch = self.require_web_editor_in(&tx, &branch)?;
+        let process = conn
+            .process
+            .as_ref()
+            .ok_or(Error::Denied("browser Queue needs a durable owner"))?;
+        crate::coordination::require_journal_owner(Some(process), self.owner_incarnation())?;
+        let tx = db(conn.conn.transaction())?;
+        let editor = WebEditor {
+            actor: self.actor(),
+            branch: &branch,
+            process,
+            epoch: self.require_web_editor_in(&tx, &branch)?,
+        };
         read(
             &store,
             &tx,
             AgentKey::new(self.session_id(), &branch.id),
-            epoch,
+            editor,
         )
     }
 
@@ -295,9 +429,12 @@ impl crate::SessionHandle {
 
     /// List only registered private browser Sends, in mailbox order. The
     /// ordinary claim still decides eligibility across all senders and sites.
-    /// Include the Agent admission CAS pin from the same editor snapshot.
-    pub fn web_followup_queue(&self) -> Result<(Vec<WebFollowup>, AgentAdmission, u64)> {
-        self.read_web_queue(|_, c, agent, epoch| {
+    /// Return the admission CAS pin and first visible outstanding delivery
+    /// separately from pending items, all from the same editor snapshot.
+    pub fn web_followup_queue(
+        &self,
+    ) -> Result<(Vec<WebFollowup>, AgentAdmission, u64, Option<WebDelivery>)> {
+        self.read_web_queue(|store, c, agent, editor| {
             let (lifecycle, state) = crate::agent_owner::lifecycle(c, agent)?;
             let admission = AgentAdmission::parse(&state)?;
             let revision = crate::agent_owner::revision(c, agent)?;
@@ -308,19 +445,32 @@ impl crate::SessionHandle {
                 order.record_for_selection(fact, occupies_slot);
             })?;
             let mut items = Vec::new();
+            let mut delivery = None;
             for fact in order.ordered() {
-                if fact.state != QueueState::Pending || fact.request.writer_epoch != epoch {
+                // Accepted blocks the whole Session, including other Agents and sites.
+                let request = &fact.request;
+                if request.recipient() != agent
+                    || request.recipient_site != "local"
+                    || request.writer_epoch != editor.epoch
+                {
                     continue;
                 }
-                let id = &fact.request.request_id;
-                if let Some(original) = registration_in(c, self.actor(), agent, id)? {
-                    items.push(WebFollowup {
+                let id = &request.request_id;
+                let Some(original) = registration_in(c, self.actor(), agent, id)? else {
+                    continue;
+                };
+                match fact.state {
+                    QueueState::Pending => items.push(WebFollowup {
                         id: id.clone(),
                         interrupted: !original.settled,
                         next: open && original.settled && items.is_empty(),
                         revision: fact.revision,
                         after: original.after,
-                    });
+                    }),
+                    QueueState::Claimed | QueueState::Accepted if delivery.is_none() => {
+                        delivery = editor.outstanding_in(store, c, fact, &original)?;
+                    }
+                    _ => {}
                 }
             }
             // A private list can omit other senders. Use the actual claim order.
@@ -332,7 +482,7 @@ impl crate::SessionHandle {
                     Err(error) => return Err(error),
                 };
             }
-            Ok((items, admission, revision))
+            Ok((items, admission, revision, delivery))
         })
     }
 
@@ -359,37 +509,52 @@ impl crate::SessionHandle {
     /// Inspect the selected pending revision without opening or claiming it.
     /// A reserved Turn number alone is not evidence of journal admission.
     pub fn inspect_web_followup(&self, id: &str, revision: u64) -> Result<ActorQueueView> {
-        self.read_web_queue(|_, c, agent, epoch| {
+        self.read_web_queue(|_, c, agent, editor| {
             let actor = self.actor();
             let original = registered_in(c, actor, agent, id)?;
             let (current, accepted) = delivery_in(c, agent.session, id, revision)?;
             let (fact, _) = self_followup_in(c, agent, id, current, Some(original.after))?;
-            if fact.request.writer_epoch != epoch {
+            if fact.request.writer_epoch != editor.epoch {
                 return Err(Error::Conflict("follow-up writer changed"));
             }
             let mut queue = ActorQueueView::from(&fact);
             queue.note = None;
-            queue.turn_id = None;
-            if accepted {
-                if let Some(turn) = fact.witnessed_turn_in(c)? {
-                    let run = crate::turn_observation::metadata_for_view_in(c, actor, agent, turn)?;
-                    queue.turn_id = run.map(|_| turn);
-                }
-            }
+            queue.turn_id = visible_turn_in(c, actor, &fact, accepted)?;
             Ok(queue)
         })
     }
 
+    /// Close only a proven missed settlement at the current Accepted revision.
+    /// The web receipt belongs to the predecessor, not the queued Run.
+    pub fn reconcile_web_followup(&self, id: &str, revision: u64) -> Result<crate::InputExecution> {
+        self.reconcile_followup(id, revision, Editor::Web)
+    }
+
+    /// Copy a proven unstarted delivery as literal draft text. A lost reply
+    /// leaves both receipts and the encrypted original intact.
+    pub fn recover_web_followup(&self, id: &str, revision: u64) -> Result<String> {
+        self.read_web_queue(|store, c, agent, editor| {
+            let original = registered_in(c, self.actor(), agent, id)?;
+            let (fact, _) = self_followup_in(c, agent, id, revision, Some(original.after))?;
+            editor.require_unstarted_in(c, &original, &fact)?;
+            read_text(store, &fact)
+        })
+    }
+
+    /// Only after the user confirms keeping a copy. Reprove pre-Run custody
+    /// and inspect the exact delivery without admitting its successor.
+    pub fn retire_web_followup(&self, id: &str, revision: u64) -> Result<()> {
+        self.retire_unstarted_followup(id, revision, Editor::Web, |_| ())
+    }
+
     /// Explicit owner preview, not a claim or a transfer out of custody.
     pub fn web_followup_text(&self, id: &str, revision: u64) -> Result<String> {
-        self.read_web_queue(|store, c, agent, epoch| {
+        self.read_web_queue(|store, c, agent, editor| {
             let (fact, _) = pending_followup_in(c, agent, id, revision, Some(self.actor()))?;
-            if fact.request.writer_epoch != epoch {
+            if fact.request.writer_epoch != editor.epoch {
                 return Err(Error::Conflict("pending Input writer changed"));
             }
-            let vault = store.existing_local_secret_store()?;
-            let bytes = vault.get(&fact.payload_ref)?;
-            Ok(editor_text(&bytes, &fact)?.to_owned())
+            read_text(store, &fact)
         })
     }
 

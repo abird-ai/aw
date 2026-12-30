@@ -856,6 +856,14 @@ impl From<crate::input_history::Source> for AdmittedInputSource {
     }
 }
 
+/// Only a committed intent permits entering the provider.
+#[must_use]
+pub enum JournalAppend {
+    Committed,
+    /// An autonomous opening retry was refused by the owner's chat budget.
+    DeferredByBudget(Error),
+}
+
 /// Trusted host implementation. Return errors instead of silently dropping
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.
@@ -1119,6 +1127,18 @@ pub trait TurnJournal: Send + Sync {
         _retry_projection: Option<[u8; 32]>,
     ) -> JournalFuture<'a, ()> {
         self.append(turn_id, entry)
+    }
+
+    /// Same intent, immediately following a settled opening refusal. Only the
+    /// owner can distinguish a chat budget block from other admission errors.
+    fn append_opening_retry<'a>(
+        &'a self,
+        turn_id: u64,
+        entry: JournalEntry,
+        retry_projection: Option<[u8; 32]>,
+    ) -> JournalFuture<'a, JournalAppend> {
+        let start = self.append_invocation_start(turn_id, entry, retry_projection);
+        Box::pin(async move { start.await.map(|()| JournalAppend::Committed) })
     }
 
     /// Return the exact durably acknowledged authored intent record.

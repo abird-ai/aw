@@ -431,7 +431,7 @@ def exercise_retry_wait(root, aw, provider):
     config = Path(env["XDG_CONFIG_HOME"]) / "abird/aw/config.toml"
     config.parent.mkdir(mode=0o700, parents=True)
     config.write_text("[model_policy.organization.scheduled_retry]\nautonomous = true\n"
-                      "max_attempts = 2\ninitial_ms = 30000\nmax_elapsed_ms = 120000\n")
+                      "max_attempts = 3\ninitial_ms = 30000\nmax_elapsed_ms = 120000\n")
     config.chmod(0o600)
     with BrowserOwner(root, aw, provider, env) as client:
         before = client.api("session")
@@ -451,8 +451,11 @@ def exercise_retry_wait(root, aw, provider):
                   "action": "status"}
         report = client.api(path, status)
         retry, = report["retries"]
-        assert report["budget"] is None and retry["turn"] == turn["id"] and retry["next_attempt"] == 2, report
-        assert not retry["claimed"] and not retry["policy_blocked"] and retry["unknown_attempts"] == 0, report
+        assert report == {"budget": None, "retries": [{
+            "turn": turn["id"], "next_attempt": 2, "max_attempts": 3, "at_head": True, "claimed": False,
+            "due_at": retry["due_at"], "deadline_at": retry["deadline_at"],
+            "policy_blocked": False, "unknown_attempts": 0,
+        }]}, report
         assert start_ms < retry["due_at"] < retry["deadline_at"] <= time.time_ns() // 1_000_000 + 120_000, report
 
         stop = {**status, "action": "stop_retry", "turn": retry["turn"]}

@@ -2,7 +2,7 @@ mod delegated;
 
 use super::*;
 use aw_agent_core::input_history::{RestoredInputs, Source as InputSource};
-use aw_agent_core::journal::AdmittedInputSource;
+use aw_agent_core::journal::{AdmittedInputSource, JournalAppend};
 use aw_agent_core::{
     AuthorityBoundaryKind, AuthoritySegment, HarnessExecutionPin, InvocationIdentity, JournalEntry,
     JournalFuture, ToolEffect, ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart,
@@ -14,11 +14,19 @@ type InputUpdate = (usize, InputSource, Option<PrincipalId>);
 #[derive(Clone, Copy)]
 enum InvocationFunding<'a> {
     Ordinary,
+    OpeningRetry,
     Delegated(&'a str),
     Sponsored(
         &'a crate::sponsored_fork::ReservedStart<'a>,
         &'a crate::sponsored_fork::SourceProposal<'a>,
     ),
+}
+
+fn require_commit(append: JournalAppend) -> Result<()> {
+    match append {
+        JournalAppend::Committed => Ok(()),
+        JournalAppend::DeferredByBudget(reason) => Err(reason),
+    }
 }
 
 struct PendingOperation {
@@ -1816,6 +1824,7 @@ impl SessionHandle {
             InvocationFunding::Sponsored(attempt, proposal),
             None,
         )
+        .and_then(require_commit)
     }
 
     /// Commit provider intent, the original child's shared model budget, and any
@@ -1836,19 +1845,39 @@ impl SessionHandle {
         let handle = self.clone();
         let root_id = root_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            handle.append_bound_sync(
-                turn_id,
-                JournalEntry::InvocationStarted {
-                    ordinal,
-                    identity,
-                    tool_declarations,
-                },
-                InvocationFunding::Delegated(&root_id),
-                None,
-            )
+            handle
+                .append_bound_sync(
+                    turn_id,
+                    JournalEntry::InvocationStarted {
+                        ordinal,
+                        identity,
+                        tool_declarations,
+                    },
+                    InvocationFunding::Delegated(&root_id),
+                    None,
+                )
+                .and_then(require_commit)
         })
         .await
         .map_err(|_| Error::Storage("journal worker failed"))?
+    }
+
+    fn append_entry(
+        &self,
+        turn_id: u64,
+        entry: JournalEntry,
+        retry_projection: Option<[u8; 32]>,
+        funding: InvocationFunding<'static>,
+    ) -> impl std::future::Future<Output = Result<JournalAppend>> {
+        let retry_projection = retry_projection.filter(|_| self.wants_retry_projection());
+        let this = self.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                this.append_sync(turn_id, entry, retry_projection, funding)
+            })
+            .await
+            .map_err(|_| Error::Storage("journal worker failed"))?
+        }
     }
 
     fn append_sync(
@@ -1856,7 +1885,8 @@ impl SessionHandle {
         turn_id: u64,
         entry: JournalEntry,
         retry_projection: Option<[u8; 32]>,
-    ) -> Result<()> {
+        funding: InvocationFunding<'_>,
+    ) -> Result<JournalAppend> {
         if let (
             Some(sponsor),
             JournalEntry::InvocationStarted {
@@ -1866,14 +1896,10 @@ impl SessionHandle {
             },
         ) = (&self.sponsor, &entry)
         {
-            return sponsor.start(self, turn_id, *ordinal, identity, tool_declarations);
+            sponsor.start(self, turn_id, *ordinal, identity, tool_declarations)?;
+            return Ok(JournalAppend::Committed);
         }
-        self.append_bound_sync(
-            turn_id,
-            entry,
-            InvocationFunding::Ordinary,
-            retry_projection,
-        )
+        self.append_bound_sync(turn_id, entry, funding, retry_projection)
     }
 
     fn append_bound_sync(
@@ -1882,7 +1908,7 @@ impl SessionHandle {
         mut entry: JournalEntry,
         funding: InvocationFunding<'_>,
         retry_projection: Option<[u8; 32]>,
-    ) -> Result<()> {
+    ) -> Result<JournalAppend> {
         if matches!(&entry, JournalEntry::ToolStarted { source: Some(evidence), .. } if evidence.claim_route.is_some())
         {
             return Err(Error::Denied(
@@ -2388,6 +2414,20 @@ impl SessionHandle {
                     event_time,
                     &run,
                 )? {
+                    // Only the admitted operation can opt into deferral. No new
+                    // intent or lease; settlement still checks every prior receipt.
+                    if matches!(funding, InvocationFunding::OpeningRetry) && *ordinal > 1 {
+                        let policy: String = db(tx.query_row(
+                            "SELECT o.retry_policy_json FROM runs r JOIN llm_operations o
+                             ON o.id=r.operation_id WHERE r.id=?1",
+                            [&run],
+                            |row| row.get(0),
+                        ))?;
+                        let policy: crate::RetryPolicy = decode(&policy)?;
+                        if policy.mode == crate::RetryMode::Autonomous {
+                            return Ok(JournalAppend::DeferredByBudget(block.reason));
+                        }
+                    }
                     return Err(block.reason);
                 }
                 // AW-P6-10H: original paid provider invocations are SERIAL
@@ -2573,7 +2613,7 @@ impl SessionHandle {
         {
             self.store.signal_event_wake();
         }
-        Ok(())
+        Ok(JournalAppend::Committed)
     }
     fn finish_sync(
         &self,
@@ -3300,13 +3340,26 @@ impl TurnJournal for SessionHandle {
         entry: JournalEntry,
         retry_projection: Option<[u8; 32]>,
     ) -> JournalFuture<'a, ()> {
-        let retry_projection = retry_projection.filter(|_| self.wants_retry_projection());
-        let this = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.append_sync(turn_id, entry, retry_projection))
-                .await
-                .map_err(|_| Error::Storage("journal worker failed"))?
-        })
+        let append = self.append_entry(
+            turn_id,
+            entry,
+            retry_projection,
+            InvocationFunding::Ordinary,
+        );
+        Box::pin(async move { append.await.and_then(require_commit) })
+    }
+    fn append_opening_retry<'a>(
+        &'a self,
+        turn_id: u64,
+        entry: JournalEntry,
+        retry_projection: Option<[u8; 32]>,
+    ) -> JournalFuture<'a, JournalAppend> {
+        Box::pin(self.append_entry(
+            turn_id,
+            entry,
+            retry_projection,
+            InvocationFunding::OpeningRetry,
+        ))
     }
     fn append_authored_tool_start<'a>(
         &'a self,
@@ -3819,16 +3872,29 @@ fn persist_finish_in(
     ))?;
     // An explicit no-dispatch receipt is the only stock automatic retry
     // boundary. Timing and other temporary errors alone do not establish it.
-    let refused = !recovered
-        && unknown == 0
-        && turn.outcome == Outcome::Failed
+    let settled_failure = !recovered && unknown == 0 && turn.outcome == Outcome::Failed;
+    let refused = settled_failure
         && failure.is_some_and(|f| f.cause == aw_agent_core::retry::Failure::BeforeDispatch)
         && !original.invocations.is_empty()
         && original
             .invocations
             .iter()
             .all(|i| i.outcome == "not_dispatched");
-    if recovered || unknown > 0 || refused {
+    let has_tools = possible != 0
+        || !original.tool_records.is_empty()
+        || original.assistants.iter().any(|m| !m.tool_calls.is_empty());
+    // The last receipt proves nothing about replaying the opening or the Tool.
+    let post_tool_hold = settled_failure
+        && has_tools
+        && failure.is_none_or(|f| f.cause == aw_agent_core::retry::Failure::BeforeDispatch)
+        && original
+            .invocations
+            .split_last()
+            .is_some_and(|(last, prior)| {
+                last.outcome == "not_dispatched"
+                    && prior.iter().any(|i| i.outcome == "response_received")
+            });
+    if recovered || unknown > 0 || refused || post_tool_hold {
         let policy_json: String = db(c.query_row(
             "SELECT retry_policy_json FROM llm_operations WHERE id=?1",
             [&operation],
@@ -3865,9 +3931,6 @@ fn persist_finish_in(
             .bounds()
             .deadline_in(c, &operation)?
             .is_none_or(|end| due < end);
-        let has_tools = possible != 0
-            || !original.tool_records.is_empty()
-            || original.assistants.iter().any(|m| !m.tool_calls.is_empty());
         let interactive = !autonomous
             && remaining
             && in_time
@@ -3880,13 +3943,25 @@ fn persist_finish_in(
             && original.assistant_text.is_empty()
             && turn.answer.is_empty()
             && (refused || original.invocations.len() <= 1);
+        // A terminal unknown can hide cancellation, a provider hold or a server
+        // wait. Without Turn settlement only an unfinished start is retryable
+        // as unknown, not a recorded failure with missing classification.
+        let retryable = if recovered {
+            unknown == 0
+                || original
+                    .invocations
+                    .iter()
+                    .all(|i| i.outcome == "interrupted_unknown")
+        } else {
+            failure.is_some_and(|e| e.temporary())
+        };
         let auto_retry = autonomous
             && (refused || policy.retry_unknown)
             && remaining
             && !has_turn_options
             && original_step
             && turn.outcome == Outcome::Failed
-            && (recovered || failure.is_some_and(|e| e.temporary()));
+            && retryable;
         // A clean child Run can still share an interrupted parent's physical root.
         let inspect = possible != 0
             || (auto_retry && context::needs_reconciliation_in(c, &session_in(c, &session)?)?);
@@ -3906,6 +3981,8 @@ fn persist_finish_in(
             "The process stopped after an external effect may have begun. Inspect and reconcile tool effects."
         } else if inspect {
             "The execution root requires inspection before retrying this operation."
+        } else if post_tool_hold {
+            "The last model request was not dispatched. No verified continuation after the Tool step. Inspect the original Turn; the opening prompt will not be repeated."
         } else if has_tools {
             "No verified continuation after the Tool step. Inspect the original Turn; the opening prompt will not be repeated."
         } else if has_turn_options {

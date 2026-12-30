@@ -709,13 +709,12 @@ fn original_queue_input_in(
     Ok((original, count))
 }
 
-/// The Queue owner has fenced the claimant and excluded Run admission.
-pub(super) fn inspect_unstarted_queue_in(
+/// Read-only proof after the Queue owner fenced the claimant and excluded Run admission.
+pub(super) fn unstarted_queue_in(
     c: &rusqlite::Connection,
     actor: &PrincipalId,
     queue: &crate::ActorQueueFact,
-    note: &str,
-) -> Result<()> {
+) -> Result<Option<ActorInputFact>> {
     use InputAdmissionState::{Accepted, Prepared};
 
     let (original, mut count) = original_queue_input_in(c, actor, queue, true)?;
@@ -728,8 +727,19 @@ pub(super) fn inspect_unstarted_queue_in(
             ))
         }
     }
-    if let Some(fact) = original {
+    if original.is_some() {
         AUDIT.count_row(&mut count)?;
+    }
+    Ok(original)
+}
+
+pub(super) fn inspect_unstarted_queue_in(
+    c: &rusqlite::Connection,
+    actor: &PrincipalId,
+    queue: &crate::ActorQueueFact,
+    note: &str,
+) -> Result<()> {
+    if let Some(fact) = unstarted_queue_in(c, actor, queue)? {
         inspect_fact_in(c, actor, fact, note)?;
     }
     Ok(())

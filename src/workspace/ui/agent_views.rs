@@ -75,11 +75,15 @@ fn input_label(
             "Retry expired"
         } else if retry.policy_blocked {
             "Retry blocked"
+        } else if !retry.at_head {
+            "Retry · earlier Turn"
         } else if retry.claimed {
             "Retry claimed"
         } else {
             wait = format!(
-                "Retry scheduled · {}",
+                "Retry scheduled · {}/{} · {}",
+                retry.next_attempt,
+                retry.max_attempts,
                 crate::Host::relative_deadline(retry.due_at)
             );
             &wait

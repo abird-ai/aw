@@ -245,6 +245,10 @@ pub struct DurableOperation {
 pub struct PendingRetry {
     pub turn: u64,
     pub next_attempt: u32,
+    /// Total attempts including the original, after applying live ceilings.
+    pub max_attempts: u32,
+    /// Latest attached Turn on this branch. Not a claim or permission to run.
+    pub at_head: bool,
     pub claimed: bool,
     /// Absolute Unix microseconds, including a provider's lower bound.
     pub due_at: i64,
@@ -310,6 +314,29 @@ impl SessionHandle {
         self.read_pending_retries(limit, false)
     }
 
+    /// Owner-only notice for the failed head. Never expose hint action payloads
+    /// here: they can contain the original prompt and execution identifiers.
+    pub fn head_recovery_notice(&self) -> Result<Option<String>> {
+        let branch = self.branch()?;
+        let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        let actor = self.actor();
+        self.store().read_agent_snapshot(|tx| {
+            crate::agent_owner::authorize_permission(tx, actor, key, AgentPermission::View)?;
+            db(tx.query_row(
+                "SELECT h.message FROM branches b
+                 JOIN runs r ON r.session_id=b.session_id AND r.branch_id=b.id AND r.final_node=b.head
+                 JOIN llm_operations o ON o.id=r.operation_id AND o.session_id=b.session_id
+                 JOIN recovery_hints h ON h.operation_id=o.id AND h.session_id=b.session_id AND h.branch_id=b.id
+                 WHERE b.session_id=?1 AND b.id=?2 AND o.actor=?3 AND r.attach_status='attached'
+                   AND h.state='open' AND h.kind IN ('effects_unknown','llm_unknown')
+                   AND json_extract(h.action_json,'$.run_id')=r.id
+                 ORDER BY h.created_at DESC LIMIT 1",
+                params![key.session, key.branch, actor.as_str()],
+                |row| row.get(0),
+            ).optional())
+        })
+    }
+
     /// Only an attached opening at this Agent's current head may restart.
     pub fn pending_head_retry(&self) -> Result<Option<PendingRetry>> {
         Ok(self.read_pending_retries(1, true)?.pop())
@@ -350,13 +377,15 @@ impl SessionStore {
              CASE WHEN ?6 IS NULL THEN {RETRY_DEADLINE}
                   ELSE min(coalesce({RETRY_DEADLINE},9223372036854775807),
                            CAST(o.created_at + 1000 * ?6 AS INTEGER)) END AS deadline_at,
-             (?7 OR s.next_attempt_no > ?8) AS restricted
+             (?7 OR s.next_attempt_no > ?8) AS restricted,
+             min(?8, json_extract(o.retry_policy_json,'$.max_attempts')),
+             (r.attach_status='attached' AND r.final_node IS NOT NULL AND r.final_node=b.head) AS at_head
              FROM retry_schedules s JOIN llm_operations o ON o.id=s.operation_id
              JOIN runs r ON r.operation_id=o.id AND r.attempt_no=s.next_attempt_no-1
+             JOIN branches b ON b.session_id=r.session_id AND b.id=r.branch_id
              WHERE r.session_id=?1 AND r.branch_id=?2 AND o.session_id=?1 AND o.actor=?3
                AND o.state='retry_scheduled' AND s.state IN ('scheduled','claimed')
-               AND (NOT ?9 OR (r.attach_status='attached' AND r.final_node=
-                   (SELECT head FROM branches WHERE id=r.branch_id AND session_id=r.session_id)))
+               AND (NOT ?9 OR at_head)
              ORDER BY restricted OR coalesce(deadline_at<=max(?5,s.due_at),0),
                       s.due_at,s.operation_id LIMIT ?4",
         )))?;
@@ -378,6 +407,8 @@ impl SessionStore {
                 Ok(PendingRetry {
                     turn: r.get(0)?,
                     next_attempt: r.get(1)?,
+                    max_attempts: r.get(7)?,
+                    at_head: r.get(8)?,
                     claimed: r.get(2)?,
                     due_at,
                     unknown_attempts: r.get(4)?,
@@ -396,6 +427,11 @@ impl SessionStore {
         }
         Ok(pending)
     }
+}
+
+struct StartupCheck {
+    at: i64,
+    ready: bool,
 }
 
 impl SessionHandle {
@@ -434,6 +470,43 @@ impl SessionHandle {
     /// budget reset can postpone it, never shorten backoff or extend consent.
     /// Discard the wake on user activity; the eventual claim checks again.
     pub fn startup_retry_at(&self, turn: u64, projection: [u8; 32]) -> Result<i64> {
+        Ok(self.startup_check(turn, &projection, false)?.at)
+    }
+
+    /// Wait for this exact opening without acquiring a claim. A budget hold needs
+    /// a reset, permit expiry or retry deadline; otherwise return the block.
+    /// Dropping the future disarms only this wake. Rebind and claim afresh on success.
+    pub async fn wait_startup_retry(&self, turn: u64, projection: [u8; 32]) -> Result<()> {
+        let store = self.store();
+        // Subscribe before the first snapshot. Stop and settlement share a wake;
+        // limit edits and loss of the installing owner use the policy watch.
+        let mut events = store.event_wake_receiver();
+        let mut limits = store
+            .inner
+            .chat_budgets
+            .get()
+            .map(|policy| policy.changes());
+        loop {
+            let check = self.startup_check(turn, &projection, true)?;
+            if check.ready {
+                return Ok(());
+            }
+            let micros = check.at.saturating_sub(now()).max(0) as u64;
+            let changed = async {
+                match &mut limits {
+                    Some(wake) => wake.changed().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_micros(micros)) => (),
+                Ok(()) = events.changed() => (),
+                Ok(()) = changed => (),
+            }
+        }
+    }
+
+    fn startup_check(&self, turn: u64, projection: &[u8; 32], watch: bool) -> Result<StartupCheck> {
         let store = self.store();
         if store.inner.mode != StoreMode::OwnerLock {
             return Err(Error::Denied("startup retry requires the exclusive owner"));
@@ -441,22 +514,39 @@ impl SessionHandle {
         let branch = self.branch()?;
         let actor = self.actor();
         let limits = self.retry_ceilings();
-        store.read_agent_snapshot(|tx| {
-            let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
-            let ScheduledAttempt {
-                operation,
-                attempts,
-                due,
-            } = scheduled_attempt_in(tx, actor, key, turn)?;
-            let (policy, block) =
-                store.review_retry_in(tx, actor, &operation, limits, Some(&projection))?;
-            let at = match block {
-                Some(block) => due.max(block.renews_at.ok_or(block.reason)?),
-                None => due,
-            };
-            policy.require_retry_in(tx, &operation, attempts, limits, at.max(now()))?;
-            Ok(at)
-        })
+        // Exclusive owner: validate access without writing an ordinary access lease.
+        let mut conn = store.coordination_connection()?;
+        let tx = db(conn.transaction())?;
+        coordination::validate_ordinary_access(&tx)?;
+        let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        let ScheduledAttempt {
+            operation,
+            attempts,
+            due,
+        } = scheduled_attempt_in(&tx, actor, key, turn)?;
+        let checked_at = now();
+        let (policy, block) =
+            store.review_retry_in(&tx, actor, &operation, limits, Some(projection))?;
+        let ready = block.is_none() && due <= checked_at;
+        let (admit_at, at) = match block {
+            None => (due, due),
+            Some(block) if watch && (block.adjustable || block.awaiting_settlement) => {
+                // A change may beat the reset. The deadline is a final recheck,
+                // not an admission time. Never park indefinitely on a silent owner.
+                let ceilings = policy.bounds().intersect(limits);
+                let end = ceilings.deadline_in(&tx, &operation)?;
+                let reset = block.wake_at_in(&tx, checked_at)?;
+                let wake = reset.into_iter().chain(end).min().ok_or(block.reason)?;
+                (due, due.max(wake))
+            }
+            Some(block) => {
+                let at = due.max(block.renews_at.ok_or(block.reason)?);
+                (at, at)
+            }
+        };
+        policy.require_retry_in(&tx, &operation, attempts, limits, admit_at.max(now()))?;
+        db(tx.commit())?;
+        Ok(StartupCheck { at, ready })
     }
 
     /// One explicit owner startup check, not a timer or a Store-open callback.
@@ -547,6 +637,7 @@ pub(crate) fn require_startup_in(
     let (session, epoch, exact):(String,u64,bool)=db(c.query_row(
         "SELECT o.session_id,o.origin_writer_epoch,
                 o.routing_operation_id IS NULL AND (SELECT value FROM store_meta WHERE key='restore_generation')='1'
+                AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=o.session_id)
                 AND (SELECT latest.final_node=b.head AND b.active_run IS NULL
                        FROM runs latest JOIN branches b ON b.session_id=latest.session_id AND b.id=latest.branch_id
                       WHERE latest.operation_id=o.id ORDER BY latest.attempt_no DESC LIMIT 1)
@@ -2069,11 +2160,14 @@ impl SessionStore {
         // Explicit rescheduling is for the existing post-inspection path.
         // Do not turn a live credit/credential/Stop hold, an attachment
         // conflict or a cancelled schedule into a fresh autonomous retry.
+        // An older effects hint cannot restore a terminal failure's lost classification.
         let inspected: bool = db(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN recovery_hints h ON h.operation_id=r.operation_id
               AND json_extract(h.action_json,'$.run_id')=r.id
              WHERE r.operation_id=?1 AND r.attempt_no=?2 AND r.status='interrupted'
                AND r.attach_status='attached' AND h.kind='effects_unknown'
+               AND NOT EXISTS(SELECT 1 FROM run_events e WHERE e.run_id=r.id AND e.kind='invocation_finished'
+                   AND json_extract(e.payload,'$.record.outcome') IN ('failed_or_cancelled','stream_rejected'))
                AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=?1))",
             params![operation,attempts], |r| r.get(0)))?;
         if !inspected {

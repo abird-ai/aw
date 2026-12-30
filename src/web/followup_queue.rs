@@ -71,6 +71,24 @@ pub(super) enum Command {
         id: String,
         revision: u64,
     },
+    Recover {
+        #[serde(flatten)]
+        target: Target,
+        id: String,
+        revision: u64,
+    },
+    Retire {
+        #[serde(flatten)]
+        target: Target,
+        id: String,
+        revision: u64,
+    },
+    Reconcile {
+        #[serde(flatten)]
+        target: Target,
+        id: String,
+        revision: u64,
+    },
     Run {
         #[serde(flatten)]
         target: Target,
@@ -85,10 +103,18 @@ pub(super) enum Reply {
     List {
         items: Vec<aw_store::WebFollowup>,
         admission: Admission,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery: Option<aw_store::WebDelivery>,
+    },
+    Reconciled {
+        turn: u64,
+        completed: bool,
     },
     Status {
         budget: Option<Budget>,
         retries: Vec<Retry>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovery: Option<String>,
     },
     Inspect {
         queue: aw_store::ActorQueueView,
@@ -115,6 +141,8 @@ pub(super) struct Budget {
 pub(super) struct Retry {
     turn: u64,
     next_attempt: u32,
+    max_attempts: u32,
+    at_head: bool,
     claimed: bool,
     due_at: i64,
     deadline_at: Option<i64>,
@@ -125,6 +153,7 @@ pub(super) struct Retry {
 fn status(
     block: Option<aw_store::ChatBudgetBlock>,
     retries: Vec<aw_store::PendingRetry>,
+    recovery: Option<String>,
 ) -> Result<Reply> {
     let epoch_ms = |micros: i64| micros.div_euclid(1_000);
     let budget = block
@@ -141,6 +170,8 @@ fn status(
         .map(|retry| Retry {
             turn: retry.turn,
             next_attempt: retry.next_attempt,
+            max_attempts: retry.max_attempts,
+            at_head: retry.at_head,
             claimed: retry.claimed,
             due_at: epoch_ms(retry.due_at),
             deadline_at: retry.deadline_at.map(epoch_ms),
@@ -148,7 +179,11 @@ fn status(
             unknown_attempts: retry.unknown_attempts,
         })
         .collect();
-    Ok(Reply::Status { budget, retries })
+    Ok(Reply::Status {
+        budget,
+        retries,
+        recovery,
+    })
 }
 
 impl Target {
@@ -188,6 +223,9 @@ impl Command {
             | Self::Move { target, .. }
             | Self::Edit { target, .. }
             | Self::Drop { target, .. }
+            | Self::Recover { target, .. }
+            | Self::Retire { target, .. }
+            | Self::Reconcile { target, .. }
             | Self::Run { target, .. } => target,
         }
     }
@@ -224,9 +262,10 @@ impl Command {
         }
         match self {
             Self::List { .. } => {
-                let (items, state, revision) = handle.web_followup_queue()?;
+                let (items, state, revision, delivery) = handle.web_followup_queue()?;
                 return Ok(Reply::List {
                     items,
+                    delivery,
                     admission: Admission {
                         held: state == AgentAdmission::Held,
                         revision,
@@ -241,8 +280,9 @@ impl Command {
             }
             Self::Status { .. } => {
                 let (block, retries) = handle.web_queue_status()?;
+                let recovery = handle.head_recovery_notice()?;
                 target.current(app)?;
-                return status(block, retries);
+                return status(block, retries, recovery);
             }
             Self::StopRetry { turn, .. } => handle.stop_web_retry(*turn)?,
             Self::Inspect { id, revision, .. } => {
@@ -269,6 +309,19 @@ impl Command {
                 id, revision, text, ..
             } => handle.edit_web_followup(id, *revision, text)?,
             Self::Drop { id, revision, .. } => handle.discard_web_followup(id, *revision)?,
+            Self::Recover { id, revision, .. } => {
+                return Ok(Reply::Preview {
+                    text: handle.recover_web_followup(id, *revision)?,
+                });
+            }
+            Self::Retire { id, revision, .. } => handle.retire_web_followup(id, *revision)?,
+            Self::Reconcile { id, revision, .. } => {
+                let run = handle.reconcile_web_followup(id, *revision)?;
+                return Ok(Reply::Reconciled {
+                    turn: run.turn,
+                    completed: run.status == aw_store::TurnStatus::Completed,
+                });
+            }
             Self::Run { id, revision, .. } => {
                 let (receipt, publication) = handle.web_followup_revision(id, *revision)?;
                 foreground::resume_followup(
@@ -354,10 +407,15 @@ fn queue_requires_a_named_action_and_only_its_fields() {
     assert!(!valid(&body));
     body["action"] = "status".into();
     assert!(!valid(&body));
-    body["action"] = "run".into();
-    assert!(!valid(&body));
-    body["revision"] = 1.into();
-    assert!(valid(&body));
+    for action in ["run", "reconcile", "recover", "retire"] {
+        let mut selected = body.clone();
+        selected["action"] = action.into();
+        assert!(!valid(&selected));
+        selected["revision"] = 1.into();
+        assert!(valid(&selected));
+        selected["turn"] = 1.into();
+        assert!(!valid(&selected));
+    }
 }
 
 #[test]
@@ -365,19 +423,22 @@ fn status_exposes_only_retry_metadata_in_epoch_milliseconds() {
     let retry = aw_store::PendingRetry {
         turn: 7,
         next_attempt: 3,
+        max_attempts: 2,
+        at_head: false,
         claimed: true,
         due_at: 1_700_000_000_123_456,
         deadline_at: Some(1_700_000_060_123_456),
-        policy_blocked: false,
+        policy_blocked: true,
         unknown_attempts: 1,
     };
-    let reply = status(None, vec![retry]).unwrap();
+    let reply = status(None, vec![retry], None).unwrap();
     assert_eq!(
         serde_json::to_value(reply).unwrap(),
         serde_json::json!({"budget": null, "retries": [{
-            "turn": 7, "next_attempt": 3, "claimed": true,
+            "turn": 7, "next_attempt": 3, "max_attempts": 2,
+            "at_head": false, "claimed": true,
             "due_at": 1_700_000_000_123_i64, "deadline_at": 1_700_000_060_123_i64,
-            "policy_blocked": false, "unknown_attempts": 1
+            "policy_blocked": true, "unknown_attempts": 1
         }]})
     );
 }

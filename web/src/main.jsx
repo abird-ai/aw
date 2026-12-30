@@ -6073,6 +6073,7 @@ function App() {
                     </Show>
                     <Show when={idleComposer() && online() && !teamInfo() && snapshot()?.followup_queue && !switching() && !acknowledging()}>
                       <FollowupQueue snapshot={snapshot()} recall={recallPrompt} expire={expireBrowserAccess}
+                        draftMatches={text => privateComposer() && prompt() === text && !draftRetargetRequired() && !filesLocked()}
                         run={queueRun()} setRun={setQueueRun} jump={jumpToTurn} changed={() => { void followup.inspect(); }} />
                     </Show>
                     <span class="composer-hint">{steerTarget() ? "Shift+Enter newline" : "Enter send · Shift+Enter newline"}</span>

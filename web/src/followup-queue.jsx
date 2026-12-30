@@ -24,12 +24,14 @@ export function FollowupQueue(props) {
   </Show>;
 }
 
-function queueStatus({ budget, retries }) {
+function queueStatus({ budget, retries, recovery }) {
   const now = Date.now();
   const local = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
   function time(ms) {
-    if (!Number.isSafeInteger(ms)) throw new Error();
-    return local.format(ms);
+    // A valid i64 microsecond deadline can exceed Date’s range. Keep Stop available.
+    if (!Number.isInteger(ms) || Math.abs(ms) > 2 ** 63 / 1000) throw new Error();
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? "outside browser date range" : local.format(date);
   }
   let limit = "No budget hold reported.";
   if (budget !== null) {
@@ -39,23 +41,28 @@ function queueStatus({ budget, retries }) {
   }
   if (!Array.isArray(retries)) throw new Error();
   const waits = retries.slice(0, 16).map(wait => {
-    const { turn, next_attempt, claimed, due_at, deadline_at, policy_blocked, unknown_attempts } = wait;
-    if (!Number.isSafeInteger(turn) || turn < 1 || !Number.isSafeInteger(next_attempt) || next_attempt < 1
-      || typeof claimed !== "boolean" || typeof policy_blocked !== "boolean"
+    const { turn, next_attempt, max_attempts, at_head, claimed, due_at, deadline_at,
+      policy_blocked, unknown_attempts, ...extra } = wait;
+    if (Object.keys(extra).length || !Number.isSafeInteger(turn) || turn < 1
+      || !Number.isSafeInteger(next_attempt) || next_attempt < 1
+      || !Number.isSafeInteger(max_attempts) || max_attempts < 1 || max_attempts > 16
+      || typeof at_head !== "boolean" || typeof claimed !== "boolean" || typeof policy_blocked !== "boolean"
       || !Number.isSafeInteger(unknown_attempts) || unknown_attempts < 0) throw new Error();
     const state = deadline_at !== null && deadline_at <= now ? "Expired" : policy_blocked ? "Held by policy"
       : due_at > now ? "Waiting" : "Due";
+    const earlier = at_head ? "" : "This Agent has moved past this Turn and can’t retry it. ";
     const deadline = deadline_at === null ? "No deadline reported" : `Deadline ${time(deadline_at)}`;
     const dispatch = unknown_attempts ? ` · Prior attempts with unconfirmed dispatch: ${unknown_attempts}` : "";
     return {
       turn,
       label: `Turn ${turn} · Attempt ${next_attempt} · ${state}${claimed ? " · Claimed, not started" : ""}`,
-      detail: `Due ${time(due_at)} · ${deadline}${dispatch}`,
+      detail: `${earlier}Total attempt limit: ${max_attempts} · Due ${time(due_at)} · ${deadline}${dispatch}`,
     };
   });
   const summary = waits.length ? `Retry waits shown: ${waits.length}. Due times don’t guarantee availability.`
     : "No retry waits reported.";
-  return { checked: `Checked ${time(now)} local`, summary: `${limit} ${summary}`, waits };
+  if (recovery !== undefined && (typeof recovery !== "string" || recovery.length > 512)) throw new Error();
+  return { checked: `Checked ${time(now)} local`, summary: [limit, summary, recovery].filter(Boolean).join(" "), waits };
 }
 
 function QueuePanel(props) {
@@ -66,6 +73,8 @@ function QueuePanel(props) {
   });
   const [items, setItems] = createSignal([]);
   const [admission, setAdmission] = createSignal(null);
+  const [unsettled, setUnsettled] = createSignal(null);
+  const [recovered, setRecovered] = createSignal(null);
   const [preview, setPreview] = createSignal(null);
   const [draft, setDraft] = createSignal(null);
   const [changing, setChanging] = createSignal(false);
@@ -73,7 +82,7 @@ function QueuePanel(props) {
   const [delivery, setDelivery] = createSignal(null);
   const [status, setStatus] = createSignal(null);
   const [notice, setNotice] = createSignal("Loading queue…");
-  const busy = () => changing() || reading() === "inspect" || reading() === "status";
+  const busy = () => changing() || reading() === "inspect" || reading() === "status" || reading() === "recover";
   const deliveredTurn = createMemo(() => {
     const id = delivery()?.queue.turn_id;
     return id && props.snapshot.turns.find(turn => turn.id === id);
@@ -107,6 +116,8 @@ function QueuePanel(props) {
     if (!dirty()) setDraft(null);
     setItems([]);
     setAdmission(null);
+    setUnsettled(null);
+    setRecovered(null);
     setPreview(null);
     setNotice(message);
   }
@@ -125,12 +136,12 @@ function QueuePanel(props) {
       session_id: saved.session_id, branch_id: saved.branch_id, action, ...fields,
     }, 15000, options);
   }
-  function failure(error, message) {
+  function failure(error, message, copied = false) {
     if (error.status === 401) { close(); props.expire(); return; }
     if (error.status === 403) {
       setDraft(null);
       invalidate("Private queue unavailable. Refresh the conversation.");
-    } else invalidate(error.status === 409 ? "Queue busy or changed. Refresh before continuing." : message);
+    } else invalidate(error.status === 409 && !copied ? "Queue busy or changed. Refresh before continuing." : message);
   }
 
   async function read(action = "list", item, message = "") {
@@ -141,9 +152,14 @@ function QueuePanel(props) {
     } else if (action === "inspect") {
       if (reading() || !item || item !== props.selection) return;
       setDelivery(null);
+    } else if (action === "recover") {
+      if (!canCheck() || item !== unsettled() || !item?.draft_available) return;
+      setRecovered(null);
+      setPreview(null);
     } else if (action === "preview") {
       if (!current() || !items().includes(item)) return;
       setPreview(null);
+      setRecovered(null);
       setNotice("Loading preview…");
     } else invalidate("Loading queue…");
     reader?.abort();
@@ -171,12 +187,16 @@ function QueuePanel(props) {
         if (!current()) setNotice("Refresh to see what’s still queued.");
         return;
       }
-      if (action === "preview") {
+      if (action === "recover") {
+        if (typeof result?.text !== "string" || !canSteerText(result.text)) throw new Error();
+        setRecovered(result.text);
+        focus(".queue-preview");
+      } else if (action === "preview") {
         if (typeof result.text !== "string" || !result.text) throw new Error();
         setPreview({ item, text: result.text });
         if (document.activeElement === origin && origin?.matches(".queue-row")) focus(".queue-preview");
       } else {
-        const { items: rows, admission: state } = result;
+        const { items: rows, admission: state, delivery: open } = result;
         if (typeof state?.held !== "boolean" || !Number.isSafeInteger(state.revision) || state.revision < 1) throw new Error();
         if (lastAdmission && (state.revision < lastAdmission.revision
           || (state.revision === lastAdmission.revision && state.held !== lastAdmission.held))) throw new Error();
@@ -184,7 +204,13 @@ function QueuePanel(props) {
           || typeof row.interrupted !== "boolean" || typeof row.next !== "boolean" || (row.interrupted && row.next)
           || !Number.isSafeInteger(row.revision) || row.revision < 1 || !Number.isSafeInteger(row.after) || row.after < 1)
           || new Set(rows.map(row => row.id)).size !== rows.length) throw new Error();
+        if (open !== undefined && (typeof open?.id !== "string" || !open.id || rows.some(row => row.id === open.id)
+          || !Number.isSafeInteger(open.revision) || open.revision < 1 || !Number.isSafeInteger(open.after) || open.after < 1
+          || typeof open.draft_available !== "boolean" || (open.draft_available && open.turn !== null)
+          || typeof open.accepted !== "boolean"
+          || (open.turn !== null && (!open.accepted || !Number.isSafeInteger(open.turn) || open.turn < 1)))) throw new Error();
         listed = at;
+        setUnsettled(open ?? null);
         lastAdmission = state;
         setAdmission(state);
         setItems(rows);
@@ -239,6 +265,25 @@ function QueuePanel(props) {
     return sendChange(action, fields, item);
   }
 
+  function retire(open) {
+    const text = recovered();
+    const ready = () => canCheck() && unsettled() === open && open.draft_available && text && recovered() === text;
+    if (!ready() || !confirm("Copy this unstarted follow-up to your private draft and remove it from the queue? Nothing will be sent.") || !ready()) return;
+    // Keep the text before requesting retirement, even if the reply is lost.
+    if (props.recall(text) !== true) return setNotice("Queue unchanged. Recovery needs an empty private draft.");
+    onSettled(() => {
+      if (!ready()) return;
+      if (!props.draftMatches(text)) return setNotice("Draft changed. The delivery is still in the queue.");
+      void sendChange("retire", { id: open.id, revision: open.revision }, open);
+    });
+  }
+
+  function reconcile(open) {
+    const ready = () => canCheck() && unsettled() === open && open.accepted && open.turn;
+    if (!ready() || !confirm(`Check Turn ${open.turn} and close this delivery only if its result is safely recorded? This won’t resend the prompt or run the next follow-up.`) || !ready()) return;
+    return sendChange("reconcile", { id: open.id, revision: open.revision }, open);
+  }
+
   async function sendChange(action, fields, item) {
     // Consume only the affected view. A lost reply is not permission to send again.
     const at = listed;
@@ -257,12 +302,15 @@ function QueuePanel(props) {
       if (attempt) props.setRun(attempt);
       setNotice(attempt ? "Starting follow-up…" : changingAdmission ? "Updating future Agent Turns…" : "Updating queue…");
     }
-    let uncertain = false;
+    let uncertain = false, reconciled;
     const fresh = () => live() && version() === at;
     try {
       // Strict JSON: api's default fallback for a truncated body is also {}.
       const ack = await post(action, fields, { reviver: (_, value) => value });
-      if (!ack || typeof ack !== "object" || Array.isArray(ack) || Object.keys(ack).length) throw new Error();
+      if (action === "reconcile") {
+        if (ack?.turn !== item.turn || typeof ack.completed !== "boolean") throw new Error();
+        reconciled = `Delivery closed · Turn ${ack.turn} ${ack.completed ? "completed" : "did not complete"}. Nothing resent.`;
+      } else if (!ack || typeof ack !== "object" || Array.isArray(ack) || Object.keys(ack).length) throw new Error();
     } catch (error) {
       uncertain = !error.status || error.status === 408 || error.status >= 500;
       if (!fresh()) return;
@@ -270,10 +318,12 @@ function QueuePanel(props) {
         const result = uncertain ? "not confirmed" : "refused";
         return retryNotice(`Stop retry was ${result} for Turn ${fields.turn}. Check limits and retries again.`);
       }
-      failure(error, changingAdmission ? "Change not confirmed. Refresh the queue to check future Agent Turns."
+      failure(error, action === "retire" ? "Copied to draft. Removal not confirmed. Refresh the queue before sending."
+        : action === "reconcile" ? "Delivery not confirmed. Refresh the queue and inspect the original Turn. Nothing resent."
+        : changingAdmission ? "Change not confirmed. Refresh the queue to check future Agent Turns."
         : attempt && uncertain ? "Refresh to see what’s still queued."
-        : "Change not confirmed. Check the queue and conversation before trying again.");
-      if (changingAdmission) focus("header button");
+        : "Change not confirmed. Check the queue and conversation before trying again.", action === "retire");
+      if (changingAdmission || action === "reconcile" || action === "retire") focus("header button");
       else if (uncertain && attempt) focus(".queue-inspect");
       else if (uncertain) props.changed();
       return;
@@ -289,12 +339,12 @@ function QueuePanel(props) {
       lastAdmission = { revision: fields.agent_revision, held: null };
       focus("header button");
     } else props.changed();
-    if (action === "run") { close(); return; }
+    if (action === "run" || action === "retire") { close(); return; }
     setDraft(null);
     invalidate("Updating queue…");
     const message = {
       edit: "Replacement saved.", move: "Follow-up moved.", drop: "Follow-up dropped.",
-      hold: "Hold confirmed.", resume: "Resume confirmed.",
+      hold: "Hold confirmed.", resume: "Resume confirmed.", reconcile: reconciled,
     }[action];
     onSettled(() => { if (fresh()) void read("list", item, message); });
   }
@@ -331,6 +381,27 @@ function QueuePanel(props) {
               }}>Show Turn {turn().id}</button>
             }</Show>
           </div>
+        </section>
+      }</Show>
+      <Show keyed when={unsettled()}>{open =>
+        <section class="queue-actions queue-delivery">
+          <h2>Unsettled follow-up · After Turn {open.after} · Revision {open.revision}</h2>
+          <Show when={open.draft_available}>
+            <p>No Turn started. Previewing won’t remove this follow-up.</p>
+            <Show when={recovered()} fallback={
+              <button type="button" class="quiet" disabled={!canCheck()} onClick={() => read("recover", open)}>Preview unstarted text</button>
+            }>{text => <div class="queue-actions">
+              <div class="queue-preview" role="region" aria-label="Unstarted follow-up" tabindex="0">{text()}</div>
+              <button type="button" class="quiet" disabled={!canCheck()} onClick={() => retire(open)}>Move to draft</button>
+            </div>}</Show>
+          </Show>
+          <Show when={!open.draft_available && !open.turn}>
+            <p>{open.accepted ? "Accepted" : "Claimed"} · No verified Turn. Don’t resend until you’ve checked delivery.</p>
+          </Show>
+          <Show when={open.turn}>
+            <p>Turn {open.turn} · Check the recorded result without resending.</p>
+            <button type="button" class="quiet" disabled={!canCheck()} onClick={() => reconcile(open)}>Check and close delivery</button>
+          </Show>
         </section>
       }</Show>
       <div class="queue-limits">
@@ -380,7 +451,7 @@ function QueuePanel(props) {
           }</For>
         </ol>
       </Show>
-      <div role="status">{notice() || (!items().length ? "No browser follow-ups queued."
+      <div role="status">{notice() || (!items().length ? "No pending browser follow-ups."
         : !preview() ? "Select a follow-up to preview it." : "")}</div>
       <Show when={editing()} fallback={
         <Show when={preview()}>{value => <div class="queue-detail">

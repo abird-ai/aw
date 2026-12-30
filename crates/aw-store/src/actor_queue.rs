@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 #[cfg(all(test, unix))]
 mod tests;
 pub(crate) mod web;
-pub use web::WebFollowup;
+pub use web::{WebDelivery, WebFollowup};
 
 pub(super) const ACTION: &str = "actor.queue";
 const MOVE_ACTION: &str = "actor.queue.move";
@@ -1587,14 +1587,28 @@ enum LostDelivery {
     Attached,
 }
 
-fn require_recovery_boundary_in(
+fn require_recovery_boundary_in<'a>(
     c: &rusqlite::Connection,
+    process: &crate::coordination::ProcessIdentity,
     owner: &PrincipalId,
     branch: &crate::BranchInfo,
-    old: &ActorQueueFact,
-    claim: &QueueClaim,
+    old: &'a ActorQueueFact,
+    writer_epoch: u64,
     recovery: LostDelivery,
-) -> Result<()> {
+) -> Result<&'a QueueClaim> {
+    let claim = old
+        .claim
+        .as_ref()
+        .ok_or(Error::Conflict("expected a claimed Input"))?;
+    if !matches!(old.state, QueueState::Claimed | QueueState::Accepted)
+        || old.request.writer_epoch != writer_epoch
+        || claim.writer_epoch != writer_epoch
+        || !token(&claim.recipient_actor, 128)
+        || claim.message_id == 0
+    {
+        return Err(Error::Conflict("expected exact original Queue claim"));
+    }
+    require_fenced_claim_in(c, process, claim)?;
     let r = &old.request;
     let agent = r.recipient();
     let session = session_in(c, agent.session)?;
@@ -1664,7 +1678,8 @@ fn require_recovery_boundary_in(
         },
     )?)?;
 
-    require_delivery_history_in(c, old)
+    require_delivery_history_in(c, old)?;
+    Ok(claim)
 }
 
 /// One original direct, tool-free attempt. The Queue witness identifies the Run;
@@ -1859,7 +1874,9 @@ fn require_undispatched_in(
     trailing: bool,
 ) -> Result<()> {
     // An interactive offer is not authorization. Stop leaves a cancelled
-    // schedule and an interrupted operation, not an interrupted Run.
+    // schedule and an interrupted operation, not an interrupted Run. A
+    // budget-deferred fast retry can leave one admission but no start;
+    // require the exact dismissed hint if it also created a durable wait.
     let verified: bool = db(c.query_row(
         "WITH events AS (
            SELECT kind,payload,row_number() OVER (ORDER BY seq) AS pos
@@ -1869,7 +1886,13 @@ fn require_undispatched_in(
            LEFT JOIN retry_schedules w ON w.operation_id=o.id
            WHERE r.id=?1 AND w.claimed_by_client IS NULL AND w.claim_generation IS NULL
              AND (NOT ?3 OR (w.operation_id IS NULL AND NOT EXISTS(
-                 SELECT 1 FROM recovery_hints WHERE operation_id=o.id)))
+                 SELECT 1 FROM recovery_hints WHERE operation_id=o.id))
+               OR (w.state='cancelled' AND EXISTS(
+                 SELECT 1 FROM recovery_hints h WHERE h.operation_id=o.id AND h.kind='retry_scheduled'
+                   AND h.state='dismissed' AND h.session_id=r.session_id AND h.branch_id=r.branch_id
+                   AND json_extract(h.action_json,'$.run_id')=r.id
+                   AND json_extract(h.action_json,'$.effects_unknown')=0
+                   AND json_extract(h.action_json,'$.provider_dispatch_unknown')=0)))
              AND ((o.state='failed' AND w.operation_id IS NULL)
                OR (o.state='failed' AND o.kind='interactive' AND w.state='waiting_user'
                    AND w.next_attempt_no=2 AND w.due_at IS NULL)
@@ -2252,7 +2275,14 @@ impl crate::SessionHandle {
             revision,
             Editor::Native(writer_epoch),
             |store, tx, _, old| {
-                store.retire_to_draft_in(tx, self.actor(), old, QueueState::Deleted, None)
+                store.retire_to_draft_in(
+                    tx,
+                    self.actor(),
+                    old,
+                    QueueState::Deleted,
+                    None,
+                    str::to_owned,
+                )
             },
         )
     }
@@ -2265,16 +2295,33 @@ impl crate::SessionHandle {
         revision: u64,
         writer_epoch: u64,
     ) -> Result<String> {
+        self.retire_unstarted_followup(id, revision, Editor::Native(writer_epoch), str::to_owned)
+    }
+
+    fn retire_unstarted_followup<T>(
+        &self,
+        id: &str,
+        revision: u64,
+        editor: Editor,
+        capture: impl FnOnce(&str) -> T,
+    ) -> Result<T> {
         const NOTE: &str = "owner lost before dispatch; retired to unsent draft";
         self.with_fenced_input(
             id,
             revision,
-            writer_epoch,
+            editor,
             LostDelivery::Unstarted,
             |store, tx, old, _| {
                 actor_admission::inspect_unstarted_queue_in(&tx, self.actor(), old, NOTE)?;
                 crate::agent_owner::changed(&tx, old.request.recipient())?;
-                store.retire_to_draft_in(tx, self.actor(), old, QueueState::Inspected, Some(NOTE))
+                store.retire_to_draft_in(
+                    tx,
+                    self.actor(),
+                    old,
+                    QueueState::Inspected,
+                    Some(NOTE),
+                    capture,
+                )
             },
         )
     }
@@ -2288,10 +2335,19 @@ impl crate::SessionHandle {
         revision: u64,
         writer_epoch: u64,
     ) -> Result<InputExecution> {
+        self.reconcile_followup(id, revision, Editor::Native(writer_epoch))
+    }
+
+    fn reconcile_followup(
+        &self,
+        id: &str,
+        revision: u64,
+        editor: Editor,
+    ) -> Result<InputExecution> {
         self.with_fenced_input(
             id,
             revision,
-            writer_epoch,
+            editor,
             LostDelivery::Attached,
             |store, tx, old, claim| {
                 let status =
@@ -2315,7 +2371,7 @@ impl crate::SessionHandle {
         &self,
         id: &str,
         revision: u64,
-        writer_epoch: u64,
+        editor: Editor,
         recovery: LostDelivery,
         apply: impl FnOnce(
             &SessionStore,
@@ -2344,22 +2400,28 @@ impl crate::SessionHandle {
         let tx = db(conn
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
-        self.require_input_manager_in(&tx, agent, writer_epoch)?;
-        let (old, _) = self_followup_in(&tx, agent, id, revision, None)?;
-        let claim = old
-            .claim
-            .as_ref()
-            .ok_or(Error::Conflict("expected a claimed Input"))?;
-        if !matches!(old.state, QueueState::Claimed | QueueState::Accepted)
-            || old.request.writer_epoch != writer_epoch
-            || claim.writer_epoch != writer_epoch
-            || !token(&claim.recipient_actor, 128)
-            || claim.message_id == 0
-        {
-            return Err(Error::Conflict("expected exact original Queue claim"));
-        }
-        require_fenced_claim_in(&tx, process, claim)?;
-        require_recovery_boundary_in(&tx, self.actor(), &branch, &old, claim, recovery)?;
+        let (writer_epoch, after) = match editor {
+            Editor::Native(epoch) => {
+                self.require_input_manager_in(&tx, agent, epoch)?;
+                (epoch, None)
+            }
+            Editor::Web => {
+                let epoch = self.require_web_editor_in(&tx, &branch)?;
+                let original = web::registered_in(&tx, self.actor(), agent, id)?;
+                original.settled_binding_in(&tx, process, self.actor(), agent, epoch)?;
+                (epoch, Some(original.after))
+            }
+        };
+        let (old, _) = self_followup_in(&tx, agent, id, revision, after)?;
+        let claim = require_recovery_boundary_in(
+            &tx,
+            process,
+            self.actor(),
+            &branch,
+            &old,
+            writer_epoch,
+            recovery,
+        )?;
         apply(&store, tx, &old, claim)
     }
 
@@ -2382,14 +2444,15 @@ impl crate::SessionHandle {
 }
 
 impl SessionStore {
-    fn retire_to_draft_in(
+    fn retire_to_draft_in<T>(
         &self,
         tx: rusqlite::Transaction<'_>,
         owner: &PrincipalId,
         old: &ActorQueueFact,
         state: QueueState,
         note: Option<&str>,
-    ) -> Result<String> {
+        capture: impl FnOnce(&str) -> T,
+    ) -> Result<T> {
         let vault = self.existing_local_secret_store()?;
         let bytes = vault.get(&old.payload_ref)?;
         let text = editor_text(&bytes, old)?;
@@ -2398,7 +2461,7 @@ impl SessionStore {
         // An unlink error must not lose the editor's only copy after commit.
         // The retired-custody sweep can retry this exact reference.
         let _ = vault.delete(&old.payload_ref);
-        Ok(text.to_owned())
+        Ok(capture(text))
     }
 
     pub(crate) fn write_prepared_queue_custody(

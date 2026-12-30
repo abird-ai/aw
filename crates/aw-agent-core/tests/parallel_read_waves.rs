@@ -28,6 +28,7 @@ struct Proof {
     denied: AtomicBool,
     harness_revoked: AtomicBool,
     model_parallel: AtomicBool,
+    refuse_post_tool_once: AtomicBool,
     provider_calls: AtomicUsize,
     spec_calls: AtomicUsize,
     availability_calls: AtomicUsize,
@@ -244,6 +245,13 @@ impl Provider for Script {
                 .take_while(|message| message.role != Role::User)
                 .any(|message| message.role == Role::Tool)
             {
+                if self
+                    .proof
+                    .refuse_post_tool_once
+                    .swap(false, Ordering::SeqCst)
+                {
+                    return Err(Error::BeforeDispatch("post-Tool request not sent"));
+                }
                 sink("complete")?;
                 Ok(ModelReply {
                     meta: CompletionMeta {
@@ -501,6 +509,76 @@ fn verify_context(requests: &Arc<Mutex<Vec<Vec<Message>>>>, expected: &[&str]) {
         assert_eq!(msg.content, format!("out:{}", expected[index]));
     }
 }
+#[tokio::test]
+async fn post_tool_retry_requires_the_original_grant_and_never_repeats_the_effect() -> Result<()> {
+    for effect in [ToolEffect::Read, ToolEffect::Write] {
+        for regrant in [false, true] {
+            let (mut agent, proof, requests) = setup(Config {
+                names: vec![("probe", effect.clone(), Behavior::Immediate)],
+                parallel: 1,
+                timeout: Duration::from_secs(1),
+                fail_intent: None,
+                fail_receipt: None,
+            });
+            agent.set_pre_dispatch_retries(1)?;
+            proof.refuse_post_tool_once.store(true, Ordering::SeqCst);
+            let mut sibling = agent.fresh_execution_identity()?;
+            let actor = agent.actor().clone();
+            let original = agent.permitted_tool_binding(&actor, "probe")?;
+            let turn = agent
+                .prompt("retry answer", pending(), |event| {
+                    let AgentEvent::InvocationFinished { record, .. } = event else {
+                        return Ok(());
+                    };
+                    if regrant && record.ordinal == 2 {
+                        sibling.revoke_registered_source_tool(
+                            &actor,
+                            "probe",
+                            &ToolSource::trusted_host(),
+                        )?;
+                        sibling.permit_registered_host_tool(actor.clone(), "probe")?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            proof.assert_declarations(&turn);
+            assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
+            assert_eq!(turn.tool_records.len(), 1);
+            assert_eq!(turn.tool_records[0].status, ToolStatus::Succeeded);
+            assert_eq!(
+                proof
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.starts_with("receipt:"))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["receipt:probe:Succeeded"]
+            );
+            let calls = if regrant { 2 } else { 3 };
+            assert_eq!(proof.provider_calls.load(Ordering::SeqCst), calls);
+            assert_eq!(turn.invocations.len(), calls);
+            assert_eq!(turn.invocations[1].outcome, "not_dispatched");
+            if regrant {
+                let current = agent.permitted_tool_binding(&actor, "probe")?;
+                assert_ne!(current.authority_revision, original.authority_revision);
+                assert_eq!(turn.outcome, Outcome::Failed);
+            } else {
+                assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+                let requests = requests.lock().unwrap();
+                assert_eq!(
+                    Message::public_digest(&requests[1])?,
+                    Message::public_digest(&requests[2])?
+                );
+                let refused = &turn.invocations[1];
+                let retry = &turn.invocations[2];
+                assert_eq!(refused.identity, retry.identity);
+                assert_eq!(refused.tool_declarations, retry.tool_declarations);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn four_reads_run_concurrently_but_receipts_and_model_results_stay_ordered() {
     let barrier = Arc::new(Barrier::new(4));
