@@ -28,10 +28,11 @@
 
 ## Parallel delivery
 
-**First end-to-end check:** start a saved coding task, queue two follow-ups
-and kill the owner during a provider outage. After restart, AW should
-continue the original work or explain what blocked it. No lost input or
-repeated edit. Another Session must remain usable.
+**Verified offline:** a saved coding task read one file, edited another
+and lost the owner after a connection refusal. An independent Session
+progressed. Restart with explicit disclosure and Queue consent answered
+from the saved results, then ran both pinned follow-ups in order without
+Tools. No repeated edit. Ambiguous dispatch still requires inspection.
 [Session continuity](../plans/session-continuity/README.md) ·
 [Dependencies and checks](../plans/session-continuity/TODO.md).
 
@@ -44,9 +45,13 @@ distinct outcomes; neither closure sends anything.
 no in-place upgrade. Private Input labels survive authorized reloads.
 [Browser Find](BROWSER-WORKSPACE.md#find-and-reuse-a-prompt) searches an
 idle owner's saved inputs without adding labels to the transcript.
+[Remote filtering](CLI.md#protected-remote-agent-reader) needs a separate
+grant and returns positions only in the displayed opening prompts.
 [Chat budgets](STATE.md#chat-attempt-budgets) cover starts, plus tokens
 and USD with trusted executor bounds. Stock execution supports starts only.
 The installing SDK owner can change amounts without resetting usage.
+A verified funding transition can rearm a consenting credit wait without
+refunding the previous attempt or shortening a provider reset.
 Pending retries retain their due time but must fit current host limits.
 An owner-wide claim can skip a blocked Session. A targeted retry never
 switches Sessions.
@@ -57,15 +62,19 @@ queued messages survived two reopens. The affected Agent required inspection;
 another Session on an independent root continued. Store open never dispatches.
 [Open Queue](BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
 can copy a proven unstarted delivery before retiring it or close a witnessed
-result without resending. The private local socket also supports filtered
-prompt history. Native control recovery copies only a provably unused update.
+result without resending. The private local socket offers filtered prompt
+history and separately negotiated Queue status and controls. Use the
+original gesture for lost native composer deliveries. Native control
+recovery copies only a provably unused update.
 [Named recovery](CLI.md#check-named-agents-without-opening-a-terminal)
-checks up to 32 explicit Agents without a terminal. Follow releases the
-owner during waits and checks each new retry fork. Original consent, live
-ceilings, positive non-dispatch and an exact credential-free native Ollama
-or stock llama.cpp request are required. A live post-Tool retry rechecks
-the original grants. A new process cannot recover those grants or private
-continuation from a transcript. Child, task and post-Tool restart remain open.
+checks up to 32 Agents, named or discovered from private opted-in openings.
+Follow releases the owner between checks. For a named Agent only, a
+settled native Read or Read then Edit plus positive non-dispatch can
+qualify for a new answer-only attempt on the original branch. Require
+original consent, live ceilings, new disclosure authority and the exact
+credential-free native Ollama or stock llama.cpp request. Never reconstruct
+a private continuation or replay the Tools. In-flight effects, missing
+checkpoints and cold interrupted delegations remain inspection holds.
 
 Run these outcomes concurrently; the existing plans retain their checklists:
 

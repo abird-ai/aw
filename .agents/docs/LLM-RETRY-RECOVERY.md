@@ -10,8 +10,8 @@ saved result, but never claims a retry or calls a provider. The
 [armed Agent terminal](CLI.md#try-one-due-retry-at-startup) and
 [named recovery command](CLI.md#check-named-agents-without-opening-a-terminal)
 check the selected actor's wait at each requested Agent head, not the
-oldest due operation. No polling, Queue drain, delegated execution,
-restart after Tools or fallback to a fresh prompt.
+oldest due operation. No provider probing or fallback to a fresh prompt.
+The opening proof below and the separate Tool checkpoint are not interchangeable.
 
 With `--agent-recover-due=wait`, the terminal can arm one wake for that
 Turn. Check consent and request evidence before waiting. Use the later
@@ -26,7 +26,7 @@ terminal input disarms the wake. Expiry only triggers a fresh claim check.
   elapsed and autonomy ceilings still bind; a restart ceiling of `off`,
   `ask` or `resume-safe` vetoes startup, not explicit `/pending retry TURN`.
   The elapsed window starts at original admission and includes time offline.
-- **Evidence.** The latest Turn must have failed at the opening text step.
+- **Opening evidence.** The latest Turn must have failed at the opening text step.
   Each prior Run must be attached and failed with no possible effect.
   Every invocation needs a settled `not_dispatched` receipt without provider
   metadata, including any in-Turn retries. Unknown usage, an interrupted
@@ -60,12 +60,45 @@ Both paths make a **new, separately accounted attempt** on a fork, subject
 to current grants, holds, effect inspection and budget. [Bounded chat spend](SDK.md#bound-chat-spend-in-sqlite)
 requires a trusted executor maximum.
 
-A live model retry after a Tool keeps the original request in memory.
-It rechecks the original registrations, grant generations and disclosure
-before redispatch. A completed Read and a refused second call do not
-prove that a new owner can reconstruct private provider context or the
-native grant issuer. On settlement preserve that result and explain the
-hold instead of repeating the opening prompt or Tool.
+### Provider waits and funding
+
+- Treat valid `Retry-After` and supported 429 headers as independent floors.
+  Keep the latest: stock OpenAI request/token durations, Anthropic reset
+  timestamps or Azure OpenAI resource milliseconds. Recheck at admission.
+  A reset is neither a refund nor proof the request didn't reach the provider.
+- Structured credit exhaustion and throttling are different holds, even
+  when both arrive as 429. Preserve the unknown attempt and reservation.
+  A new interval never clears a parent cap or a provider hold.
+- [Trusted owners](SDK.md#bind-a-startup-retry) can attest a fresh
+  depleted-to-funded account transition for one current credit hint.
+  Only an explicit autonomous unknown-dispatch policy can rearm it.
+  Don't poll with a model request or infer a top-up from elapsed time.
+
+### Answer after settled Tools
+
+A live retry keeps its original registration and grant issuer. A new
+process can't restore either. The named command needs new, explicit
+disclosure consent plus the original autonomous restart policy. No durable
+payload or grant is added: the final invocation commits the exact encoded
+request, ordered declarations, full identity, Session, branch, Turn, local
+binding generations, receipts and execution limits. The same digest must
+be reproducible without I/O. Private continuation, Hooks, missing context,
+changes to visible output and nonserial traces cannot qualify.
+
+- Accept one native Read or Read then Edit with successful, untruncated
+  receipts. Require the exact Input segment and ordered admission/start/finish
+  events, one call per response and a final settled `not_dispatched` without
+  response bytes. The Agent and Store check a completed write independently.
+  An interrupted write, unconfirmed dispatch or missing terminal settlement
+  stays held. A result that exists is not regenerated.
+- Use the original attached branch, not an opening fork. A typed claim pins
+  the failed Turn. Recheck the head, writer, current selection and fresh
+  disclosure grants at admission and provider intent. Existing Auto follow-ups
+  stay put; never take an exact reserved Turn.
+- One separately budgeted model attempt only. Neither the original effects
+  nor their receipts are duplicated. New Tool proposals are recorded, not
+  executed. No subsequent automatic opening retry of that Attempt.
+  An explicit Queue continuation removes Tool grants before the first claim.
 
 ## 1. Requirement
 

@@ -150,33 +150,57 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   close a proven missed settlement. Native stale control recovery is a
   read-only draft. Verified local IPC supports private filtered history.
 
-## Uncommitted
+## Recovery boundaries
 
-- [ ] **A1 · Failure and policy.** Extend restart beyond opt-in opening
-  chains. Join provider-specific reset and credit evidence without
-  promoting ambiguous failures to a known rejection.
-- [ ] **A2 · Budgets.** Apply resident-owner wakes to more work than a
-  selected opening. Stock hard spend requires enforceable
-  executor bounds; estimates and output limits aren't sufficient.
-- [ ] **B · Recovery.** Retain the exact model-round checkpoint after a
-  Tool, steer or earlier output. Recover the saved result first; never
-  reconstruct a private continuation from transcript text.
-- [ ] **C1 · Queue and controls.** Extend delivery checks beyond private
-  direct follow-ups and proven unused native controls. Preserve ambiguous
-  controls for review. Never retarget or infer non-dispatch from silence.
-- [ ] **C2 · [Input origin and history filters](README.md#input-origin-and-history-filters).**
-  Extend private input filters to authorized remote clients. Join search,
-  recall and reveal across clients without changing model history.
-- [ ] **D · Clients.** Unify policy, budget, blocked work, due time and
-  permitted actions across CLI, SDK, native and browser views.
-- [ ] **E · Drive recovery.** Extend the [existing owner driver](../../../src/agent_lifecycle/driver.rs)
-  beyond selected Agents. Cover delegated work and due task occurrences.
-  Revalidate claimant, limits and authority at admission. Don't bypass backoff, Stop or the original task identity.
-  Store open stays inert.
-- [ ] **F · End-to-end.** Expand from named opening recovery to tool loops,
-  delegated work, media and questions. Surface unsupported cases explicitly.
+- [x] **A1 · Provider waits.** Bind typed credit and throttle evidence,
+  reset floors and a trusted [funding transition](../../docs/SDK.md#bind-a-startup-retry)
+  to the original selection. Unknown dispatch stays unknown. No inference
+  probe, automatic refund or inferred access to provider accounts.
+- [x] **A2 · Budgets.** Wake resident work on settlement, authorized
+  changes or renewal. Private rows show used, held, remaining and next
+  renewal without exposing shared totals. Enforce starts in stock hosts;
+  hard tokens and money require a bounded executor.
+- [x] **B · Exact checkpoint.** [Read or Read then Edit](../../docs/LLM-RETRY-RECOVERY.md#answer-after-settled-tools),
+  terminal non-dispatch and the original request proof. Recheck live
+  disclosure, remaining limits and every receipt. No repeated Tool.
+- [x] **C1 · Delivery.** A private local composer can copy proven
+  unstarted text, retire it separately or close a witnessed delivery.
+  Match the exact prompt, gesture, owner, branch and revision. Never
+  invoke the browser editor for a native publication.
+- [x] **C2 · [Private filters](README.md#input-origin-and-history-filters).**
+  Separately granted remote searches return positions in the visible
+  opening prompts. Local mixed-input recall, preview and reveal remain
+  independent of model history. No remote draft transfer.
+- [x] **D · Clients.** [Queue status and controls](../../../crates/aw-client/README.md)
+  share admission and Stop checks. A view, an action and permission to
+  dispatch are separate. Keep older private sockets read-compatible.
+- [x] **E · [Owner](../../../src/agent_lifecycle/driver.rs).**
+  Discover opted-in inactive openings, recheck resident child and
+  delegated allocations, and fence distinct scheduled pipeline occurrences
+  at preparation and intent. Bounded sweeps; Store open stays inert.
+- [x] **F · Coding restart.** Answer on the original branch, optionally
+  followed by the pinned, ordered Queue without Tool grants. See checks below.
+
+### Outside the verified recovery boundary
+
+- [ ] Additional providers or Tool sequences require their own exact
+  continuation evidence. Mixed controls, partial output, media, unanswered
+  questions and private provider state are not reconstructed from text.
+- [ ] Cold interrupted delegation needs an intact root allocation and
+  live authority. Do not adopt a new issuer, relaunch external work or
+  convert ambiguous dispatch to an eligible retry. Keep inspection holds.
 
 ## Tests and verification
+
+- [x] Final offline integration: formatting, strict all-feature Clippy
+  (core, providers, Store, surfaces, client, CLI), reduced Store and
+  Workspace checks, Full build. Selected Rust suites: core 185,
+  providers 183, Store 547, client 39, CLI/HTTP/host 700; five ignored.
+  Fixed a checkpoint iterator lint and passed the verified foreground
+  principal to receipt lookup instead of reaching through the Store.
+- [x] 251 web tests and embedded bundle comparison, 49 terminal PTYs,
+  nine offline SDK journeys, Chrome Hold/Resume/Run next at 1280×900 and
+  390×840. No live provider account, hosted or two-device qualification.
 
 - [x] Through `c41968a5`: formatting, strict all-feature Clippy (core,
   client, Store, CLI), reduced Store and Workspace checks and Full build.
@@ -239,8 +263,9 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
 - [x] A named Agent stayed blocked under a zero monthly Store ceiling.
   After an authorized increase, it waited for the Session reset and
   dispatched once. Stop from a separate open prevented dispatch.
-- [ ] Join missed renewals, a confirmed provider credit pause and ordered
-  continuation under a monthly parent ceiling in one recovery journey.
+- [x] Loopback credit and throttle waits: two missed renewals, monthly
+  parent ceiling and ordered continuation after an authorized increase.
+  The unknown post-Read call was not repeated.
 - [x] Identical human and automation prompts produced equal loopback request
   bodies. After reopening a mixed steer or interrupt, Mine retained the
   human input, User Turns excluded the mixed Turn and full history matched.
@@ -248,13 +273,15 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   human prompts. Preview, reveal, Previous/Next and multiline draft
   restoration passed. Separate disk-backed mixed control and private IPC
   tests exercised cold filters.
-- [ ] Join the long automation loop, mixed control, cold Previous/Next,
-  preview and reveal in one client journey.
+- [x] One cold Workspace journey joined 130 automated Inputs, a mixed
+  control, filtered preview and reveal, Previous/Next and draft restoration.
 - [x] `python3 tests/native_tui_pty.py -v NativeTerminal.test_owner_loss_after_edit_keeps_followups_without_repeating_work`:
   interrupted second model call after a real edit; two original pending IDs
   in order on two reopens. Explicit delivery refused before inspection.
   Independent root in the same Store progressed. No repeated edit or
   request; billing remains unknown.
-- [ ] Combine this hold with a recoverable post-Tool checkpoint and
-  provider throttle in the [follow-up journey](../../../examples/sdk-client/test_web_followup.py).
-  Verify original authority, no repeated dispatch and ordered continuation.
+- [x] The restart PTY pairs this hold with a proven post-Edit refusal:
+  delete the Read source, restart, compare the actual model body and
+  original file edit, then answer two pinned follow-ups in order. The
+  [follow-up journey](../../../examples/sdk-client/test_web_followup.py)
+  separately proves a 429 is not that non-dispatch receipt.

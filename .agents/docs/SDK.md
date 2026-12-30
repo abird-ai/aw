@@ -3970,6 +3970,33 @@ fresh projection with `claim.startup_projection()`. Use the fork journal's
 a general claim on refusal.
 `Provider::retry_projection` defaults to `None`; implementations must not
 resolve secrets, perform I/O or invoke inference to compute it.
+For [settled Tool checkpoints](LLM-RETRY-RECOVERY.md#answer-after-settled-tools)
+use `agent.tool_retry_projection(&selected, turn)?`, `handle.tool_retry_at`
+and `handle.claim_tool_retry`. A claim with `tool_turn()` stays on the same
+branch. Arm `record_opening_retry` around the original drive and around
+the claimed drive with the matching guard. Never use an opening claim
+or replay Tools when the adapter declines `round_retry_projection`.
+`store.pending_startup_retries(&actor)?` discovers only opening candidates;
+revalidate each original reader, head, access generation and live projection.
+
+- `handle.chat_budget_status()?` reports private unmixed Session and Agent
+  balances. A final blocked row can describe a shared limit, never its totals.
+  An unknown remainder is not zero. Renewal timestamps are Unix microseconds.
+- With independent authority to check a provider account, decode direct
+  read-only DeepSeek or OpenRouter replies with `Profile::funding_observation`.
+  Bind both readings to that exact account and open credit hint. Require a
+  depleted reading after the pause, then `before.replenished_by(&after, now_us)`.
+  The trusted installing owner can attest that change with
+  `owner.provider_replenished(&handle, &hint, &selection, before.observed_at_us(), after.observed_at_us())`.
+  This can schedule an opening under explicit autonomous, retry-last and
+  unknown-dispatch consent. It neither settles the previous hold nor claims
+  the next attempt. A provider reset, Stop, current authority and budgets
+  still bind. No stock balance polling or inference probe.
+- `schedule_run_due_sweep` drives distinct schedules at one cutoff. Use
+  `pipeline_next_due_prepared` with the exact occurrence, not a bare Run ID.
+  A resident child driver rechecks the original allocation, selection and
+  wake grant. An interrupted delegation cannot be recreated from its title.
+
 See [durable retry policy](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries).
 
 

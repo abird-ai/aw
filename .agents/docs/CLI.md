@@ -916,12 +916,32 @@ and `--tui-mode`. No prompt, provider override, other action or grant.
 ```sh
 aw agent recover-due --state-dir STATE --tools-mode off AGENT_REF OTHER_AGENT_REF
 aw agent recover-due --state-dir STATE --tools-mode off --agent-follow AGENT_REF
+aw agent recover-due --state-dir STATE --tools-mode off --agent-pending
+aw agent recover-due --state-dir STATE --tools-mode read-only AGENT_REF
+aw agent recover-due --state-dir STATE --tools-mode rw --agent-continue-queue AGENT_REF
 ```
 
 Use the same [startup consent and evidence](#try-one-due-retry-at-startup).
 Each attempt can incur a charge. Specify 1–32 distinct, direct local Agent
-refs. Optional `--config-file FILE`; no prompt, stdin, discovery or Queue
-drain. Ordinary startup and Store opening remain inert.
+refs, or use **`--agent-pending`** with `off` instead of refs for a single
+snapshot of up to 32 private, opted-in opening retries. Each candidate
+needs fresh live evidence. Optional `--config-file FILE`; no prompt or stdin.
+Ordinary startup and Store opening remain inert.
+
+- **`off`** is for opening retries. Those run on forks, without the Queue.
+- **`read-only`** reauthorizes disclosure of one completed native Read.
+  **`rw`** is for a completed Read followed by one completed native Edit.
+  Start the original interactive Agent with exactly `--tools-allow read`
+  or `--tools-allow read,edit` respectively and matching mode. The command
+  can only ask the same model for the answer on the original branch.
+  A new Tool request stops it. A missing or changed request, an unsettled
+  edit or uncertain provider dispatch stays held. Never substitute `/retry`.
+- **`--agent-continue-queue`** on one named Tool checkpoint also authorizes
+  up to 32 subsequent model-only starts, one pending native Auto follow-up
+  at a time. It pins unedited IDs and revisions before waiting. No successful
+  checkpoint, no drain. A hold, changed order, ineligible item, failed Turn
+  or limit stops this pass; inspect `/pending`. Without the flag nothing
+  advances the Queue.
 
 - By default, check each head once. A future wait, missing wait or completed
   operation starts nothing. A refusal on one Agent doesn't skip the rest.
@@ -931,8 +951,8 @@ drain. Ordinary startup and Store opening remain inert.
   isn't a claim: each wake rechecks the same Store, Session, access, head,
   Turn and policy. If another owner still holds the Store, inspect and
   rerun explicitly. An earlier policy change doesn't advance the timer.
-- Only a new eligible wait on the just-attempted fork continues that
-  chain. Use the printed fork ref to inspect it. Never follows a different
+- For opening retries, only a new eligible wait on the just-attempted
+  fork continues that chain. Use the printed fork ref to inspect it. Never follows a different
   prompt, delegated Agent, task occurrence or unknown dispatch.
 - Progress goes to stderr, without streaming answers. Exit 0 includes
   no work due; a refusal, failure or incomplete Turn is nonzero.
@@ -1458,10 +1478,10 @@ aw schedule show SCHEDULE
 aw schedule pause SCHEDULE --schedule-expected-generation N
 aw schedule resume SCHEDULE --schedule-expected-generation N
 aw schedule occurrences SCHEDULE
-aw schedule run-due [normal provider/tool/target options]
+aw schedule run-due [--schedule-limit N] [normal provider/tool/target options]
 ```
 
-Schedules are bounded interval triggers over an already-authorized **active caller-owned user-scoped task pipeline binding**. `run-due` drives at most one occurrence through the pipeline executor, holding SQLite's exclusive `owner.lock` from claim through settlement. Claims use durable store-process identities, survive owner restart, and reconcile an already-committed run by the reserved deterministic `sched:<schedule>:<occurrence>` request ID. Manual pipeline runs cannot use the `sched:` namespace. Pause prevents an unadmitted orphan claim from running; resume restarts cadence when its due time was missed. Long active downtime coalesces to at most one catch-up occurrence, so there is no silent burst backfill. No cron parser, arbitrary scheduled prompt, shell/webhook trigger, model-authored schedule, Session-scoped schedule or hidden scheduler/provider loop exists.
+Schedules are bounded interval triggers over an already-authorized **active caller-owned user-scoped task pipeline binding**. `run-due` drives one occurrence by default. Use `--schedule-limit 1..64` for up to one occurrence per distinct schedule at a fixed cutoff. A verified pre-intent limit yields to independent work, then returns the limit. The command prints each pipeline result separately, holding SQLite's exclusive `owner.lock` from claim through settlement. Claims use durable store-process identities, survive owner restart, and reconcile an already-committed run by the reserved deterministic `sched:<schedule>:<occurrence>` request ID. Manual pipeline runs cannot use the `sched:` namespace. Pause prevents an unadmitted orphan claim from running; resume restarts cadence when its due time was missed. Long active downtime coalesces to at most one catch-up occurrence, so there is no silent burst backfill. No cron parser, arbitrary scheduled prompt, shell/webhook trigger, model-authored schedule, Session-scoped schedule or hidden scheduler/provider loop exists.
 
 If `aw schedule occurrences SCHEDULE` shows `admitted` with reason
 `limit before first Agent intent`, address the limit and invoke
@@ -2580,7 +2600,21 @@ authenticated stable principal. The existing target API supports
 `agents` discovery and `agent` reads with exact Store/Session/branch
 IDs inside the admitted source/scope. This is a bounded committed
 history view, never execution, live transcript or a new owner.
-Native Workspace: choose Remote Agents in the palette, then an exact\nread-only Agent document. Browser: choose the admitted target in Remote\nAgents within Activity/Sessions, independently of Files/Git. Pinned\nviews retain the original exact reader; source replacement requires\nexplicit rediscovery. Remote Agent documents cannot launch a terminal\nor delegate Local Agent access.
+
+For private [remote prompt filters](BROWSER-WORKSPACE.md#find-and-reuse-a-prompt)
+add `--net-remote-view-grant agent-prompt-history` at identity authorization,
+`--net-grant agent-prompt-history-read` at the Machine service and
+`"permissions": ["agents", "agent_prompt_history"]` at the requesting
+target. The three-permission ceiling still applies. Only the original
+stable user on a private Agent may search the exact visible window.
+All grants are explicit. Neither a Unix identity nor Agent View alone suffices.
+
+Native Workspace: choose Remote Agents in the palette, then an exact
+read-only Agent document. Browser: choose the admitted target in Remote
+Agents within Activity/Sessions, independently of Files/Git. Pinned
+views retain the original exact reader; source replacement requires
+explicit rediscovery. Remote Agent documents cannot launch a terminal
+or delegate Local Agent access.
 See [§18](../plans/workspace-views/REMOTE-DEVICE-TRUST.md#18-protected-remote-agentmember-reader--2026-12-10).
 
 ## 6.1 Phase 37 first-run/native Settings onboarding

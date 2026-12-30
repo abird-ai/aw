@@ -255,14 +255,19 @@ matching inputs are available through **Previous** and **Next**.
   queued follow-up carries its source through restart. Replaying a receipt
   can't relabel a Unix submission or previously staged draft.
 - Search uses the exact displayed saved history and current permissions.
-  Results clear on a view change. Team, shared and read-only Agent views
-  don't offer private origin search. Ordinary Find still searches the
-  displayed conversation.
+  Results clear on a view change. Team and shared views don't offer
+  private origin search. Ordinary Find searches the displayed conversation.
 - A verified private local SQLite owner also advertises `prompt-history`
   on its native socket. `aw attach --attach-command` can issue
   `prompt_history` with the same instance, revision, Session, branch,
   filter and search. It returns positions and origins, not prompt text.
   This is not a grant to remote or team clients.
+- For a pinned [authorized remote Agent](CLI.md#protected-remote-agent-reader),
+  **Find → Prompts** sends the filter and search text to the remote owner.
+  Only visible opening prompts in the exact committed window qualify.
+  Previous, Next and Show Turn use returned positions, not a second
+  transcript. No hidden steers, private labels or draft transfer. Refresh
+  after a changed view; expiry or lost access clears the results.
 
 ## Recover a prompt, steer it, queue a follow-up or stop its run
 
@@ -317,10 +322,16 @@ controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound ite
   the list if the Agent changed or a reply was lost.
 - **Check limits and retries** shows any budget hold for the next ordinary
   Turn, the failed head’s recovery notice where available, and up to 16
-  retry waits with their current ceilings. Times are local. A due time is not permission
+  retry waits with their current ceilings. Private Session and Agent rows
+  show used, held and remaining amounts and renewal times when known.
+  Shared or mixed usage is not disclosed. Times are local. A due time is not permission
   to run. The check neither claims work nor reveals shared balances.
   **Stop retry** disarms that Turn’s wait, not a running Turn or the Queue.
   If the reply is lost, check again instead of resending the change.
+  A verified private socket can offer the same limits through `queue_status`
+  and separately offer `queue_control` for Hold, Resume and Stop retry.
+  [Local delivery recovery](../../crates/aw-client/README.md) uses the
+  original prompt and gesture, not a browser editor registration.
 - Select a row by original Turn and revision to preview its text. Opening
   the list alone does not fetch the text.
 - **Move up** / **Move down** change the order. **Edit → Save** replaces

@@ -253,7 +253,9 @@ confirmation and call `authorize_retry` before binding. This records
 `llm.retry_authorized` in the semantic commit log, not a provider call.
 Admission checks both the schedule and the event for this Store, operation,
 original actor and next attempt. A rejected begin can consume the in-memory
-binding without consuming the durable schedule.
+binding without consuming the durable schedule. A provider floor remains
+on the waiting row across confirmation. Both authorization and admission
+enforce it; confirmation cannot override a future reset.
 
 Autonomous admission requires an exact claim from the same open Store.
 The admission transaction checks the client, generation and next attempt;
@@ -263,7 +265,15 @@ failure evidence can delay an authorized retry until a provider's
 access, invalid requests and ambiguous 429s even with a deadline).
 Only a recognized rate-limit code and a valid deadline make a 429 eligible
 under an SDK policy permitting unknown dispatch. Stock scheduling requires
-positive non-dispatch evidence. A 429 never proves zero cost.
+positive non-dispatch evidence. A 429 never proves zero cost. Typed credit
+and quota holds remain distinct from throttling. Provider-specific reset
+hints apply only at matching destinations. Use the latest valid floor,
+including Retry-After, rounded up to Unix microseconds.
+
+The [answer-only Tool checkpoint](LLM-RETRY-RECOVERY.md#answer-after-settled-tools)
+uses the existing invocation projection and a fresh same-branch attempt.
+A positive finished Edit is distinct from an interrupted write. The original
+Run keeps its write intent and factual result. No general hazard is waived.
 
 Acknowledgement alone does not schedule a retry or remove the old
 `effects_unknown` hint. After scheduling, both hints can remain visible

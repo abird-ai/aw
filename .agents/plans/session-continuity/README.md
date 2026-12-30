@@ -5,13 +5,15 @@ Owner: @pvl
 
 [Work and checks](TODO.md) · [Recovery contract](../../docs/LLM-RETRY-RECOVERY.md) · [Current SQLite behavior](../../docs/STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
 
-**Target behavior.** See [implemented scope and open work](TODO.md#uncommitted)
+**Target behavior.** See [implemented scope and open work](TODO.md#recovery-boundaries)
 for the current boundary. [SQLite](../../docs/STATE.md) persists private
 Input evidence and can reserve bounded spend for trusted executors. The
 stock CLI caps chat starts. Ordinary reopen never dispatches.
 [Armed startup](../../docs/CLI.md#try-one-due-retry-at-startup) checks
 one exact opening. [Named recovery](../../docs/CLI.md#check-named-agents-without-opening-a-terminal)
-can follow selected retry chains without an open terminal.
+checks private opted-in openings without an open terminal. A named Agent
+can also [answer after settled Tools](../../docs/LLM-RETRY-RECOVERY.md#answer-after-settled-tools)
+and explicitly continue the original Queue without Tool grants.
 [Open Queue](../../docs/BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
 manages private pending follow-ups, missed deliveries and future admission.
 [Missed deliveries](../../docs/CLI.md#recover-an-interrupted-queue-delivery)
@@ -143,10 +145,10 @@ A plugin can identify itself in its own prompt. Keep existing explicit
    does not inherit the queue. Don't advance a different branch or reconstruct
    private continuations, media, approvals or unanswered questions from
    transcript text. If the required checkpoint is missing, preserve and hold.
-   For the first post-Tool case, require a completed Read and a positively
-   undispatched next call. Bind that exact model request, Tool declarations,
+   For native Tool recovery, require one completed Read or Read then Edit
+   and a positively undispatched next call. Bind that exact model request, Tool declarations,
    result and authority at the original boundary. Reject changed grants or
-   a missing provider continuation; never run the Read again to recover it.
+   a missing provider continuation; never repeat either Tool to recover it.
 4. **Queue** creates a distinct future Input. Confirm only after durable
    publication. Reconcile lost replies by the same key. Respect the owner's
    stable priority/order, exact targets and holds. Never claim past an
