@@ -587,22 +587,36 @@ impl HttpProvider {
     }
 }
 
-fn ollama_post_digest(endpoint: &reqwest::Url, mut body: Value) -> Option<[u8; 32]> {
+fn chat_post_digest(domain: &[u8], endpoint: &reqwest::Url, mut body: Value) -> Option<[u8; 32]> {
     // Independent of serde_json's preserve_order feature; keep message order.
     body.sort_all_objects();
     let mut hash = Sha256::new();
-    hash.update(b"aw-ollama-chat-v1\0");
+    hash.update(domain);
     serde_json::to_writer(&mut hash, &("POST", endpoint.as_str(), body)).ok()?;
     Some(hash.finalize().into())
 }
 
 impl Profile {
-    fn ollama_retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
+    fn chat_retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
         use crate::config::{Preset, RequestHeaders};
 
         let adapter = self.adapter();
-        if adapter != Preset::named("ollama")?.adapter()
-            || adapter.endpoint.headers != RequestHeaders::Standard
+        let domain: &[u8] = match adapter.protocol {
+            Protocol::Ollama if adapter == Preset::named("ollama")?.adapter() => {
+                b"aw-ollama-chat-v1\0"
+            }
+            Protocol::Chat => {
+                // Many hosted services use the same recipe. Match the actual
+                // llama.cpp destination, not the account name or dialect alone.
+                let preset = self.preset()?;
+                if !matches!(preset.name, "llama" | "llamacpp") || adapter != preset.adapter() {
+                    return None;
+                }
+                b"aw-llamacpp-chat-v1\0"
+            }
+            _ => return None,
+        };
+        if adapter.endpoint.headers != RequestHeaders::Standard
             || self.api_key_env.is_some()
             || self.api_key_id.is_some()
             || self.oauth_connector.is_some()
@@ -618,7 +632,7 @@ impl Profile {
         let contract = self.validate_generation(model, messages, &[]).ok()?;
         // With empty Turn options, no tools and no window this is the entire POST body.
         let body = chat::body(self, contract, messages, model, None, None).ok()?;
-        ollama_post_digest(&self.inference_endpoint(model).ok()?, body)
+        chat_post_digest(domain, &self.inference_endpoint(model).ok()?, body)
     }
 
     /// Check actual model restrictions before reading a credential or refreshing OAuth.
@@ -788,7 +802,7 @@ impl Provider for HttpProvider {
         if self.credential.is_some() {
             return None;
         }
-        self.profile.ollama_retry_projection(model, messages)
+        self.profile.chat_retry_projection(model, messages)
     }
 
     fn open_compaction(
@@ -941,7 +955,7 @@ impl LazyHttpProvider {
 }
 impl Provider for LazyHttpProvider {
     fn retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
-        self.profile.ollama_retry_projection(model, messages)
+        self.profile.chat_retry_projection(model, messages)
     }
 
     fn invoke_admitted<'a>(
@@ -1614,36 +1628,52 @@ overrides.max_tokens = []
     }
 
     #[test]
-    fn ollama_retry_projection_matches_the_encoded_post_not_message_ids() -> Result<()> {
-        let mut profile = crate::config::Preset::named("ollama").unwrap().profile();
-        profile.max_tokens = Some(128);
+    fn opening_retry_projection_matches_the_encoded_post_not_message_ids() -> Result<()> {
         let timeout = Duration::from_secs(1);
-        let http = HttpProvider::new(profile.clone(), timeout)?;
-        let lazy = LazyHttpProvider::new(profile.clone(), timeout)?;
-        let mut messages = [
-            Message::text(1, Role::Assistant, "earlier"),
-            Message::text(2, Role::User, "next"),
-        ];
-        let expected = ollama_post_digest(
-            &profile.inference_endpoint("m")?,
-            http.request_body(&messages, "m", &[], None, None)?,
-        )
-        .unwrap();
-        assert_eq!(http.retry_projection("m", &messages), Some(expected));
-        messages[1].id += 1024;
-        assert_eq!(lazy.retry_projection("m", &messages), Some(expected));
-        assert!(lazy.client.get().is_none());
+        for (name, domain) in [
+            ("ollama", "aw-ollama-chat-v1\0"),
+            ("llama", "aw-llamacpp-chat-v1\0"),
+            ("llamacpp", "aw-llamacpp-chat-v1\0"),
+        ] {
+            let mut profile = crate::config::Preset::named(name).unwrap().profile();
+            profile.max_tokens = Some(128);
+            let http = HttpProvider::new(profile.clone(), timeout)?;
+            let lazy = LazyHttpProvider::new(profile.clone(), timeout)?;
+            let mut messages = [
+                Message::text(1, Role::Assistant, "earlier"),
+                Message::text(2, Role::User, "next"),
+            ];
+            let expected = chat_post_digest(
+                domain.as_bytes(),
+                &profile.inference_endpoint("m")?,
+                http.request_body(&messages, "m", &[], None, None)?,
+            )
+            .unwrap();
+            assert_eq!(http.retry_projection("m", &messages), Some(expected));
+            messages[1].id += 1024;
+            assert_eq!(lazy.retry_projection("m", &messages), Some(expected));
+            assert_ne!(lazy.retry_projection("other", &messages).unwrap(), expected);
+            assert!(lazy.client.get().is_none());
 
-        profile.base_url = "http://127.0.0.1:11435".into();
-        let other = LazyHttpProvider::new(profile.clone(), timeout)?;
-        assert_ne!(other.retry_projection("m", &messages).unwrap(), expected);
-        messages[1].content.push('!');
-        assert_ne!(lazy.retry_projection("m", &messages).unwrap(), expected);
-        messages[0].provider_context = Some("private".into());
-        assert!(lazy.retry_projection("m", &messages).is_none());
-        profile.api_key_env = Some("AW_FIXTURE_KEY".into());
-        let keyed = LazyHttpProvider::new(profile, timeout)?;
-        assert!(keyed.retry_projection("m", &messages[1..]).is_none());
+            let mut other = profile.clone();
+            if name == "ollama" {
+                other.base_url = "http://127.0.0.1:11435".into();
+                assert_ne!(
+                    other.chat_retry_projection("m", &messages).unwrap(),
+                    expected
+                );
+            } else {
+                other.base_url = "https://example.invalid/v1".into();
+                assert!(other.chat_retry_projection("m", &messages).is_none());
+            }
+            messages[1].content.push('!');
+            assert_ne!(lazy.retry_projection("m", &messages).unwrap(), expected);
+            messages[0].provider_context = Some("private".into());
+            assert!(lazy.retry_projection("m", &messages).is_none());
+            profile.api_key_env = Some("AW_FIXTURE_KEY".into());
+            let keyed = LazyHttpProvider::new(profile, timeout)?;
+            assert!(keyed.retry_projection("m", &messages[1..]).is_none());
+        }
         Ok(())
     }
 

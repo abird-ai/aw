@@ -300,6 +300,11 @@ recovery, or authorize retrying an unknown outcome.
   and exact evidence of non-dispatch. It does not guarantee dispatch.
   No restart setting changes autonomy or due time, or implies automatic
   result reattachment.
+- [Armed startup](../../.agents/docs/CLI.md#try-one-due-retry-at-startup)
+  uses the credential-free native Ollama adapter or the stock llama.cpp
+  Chat Completions endpoints (`llama`, `llamacpp`). Matching an account
+  name isn't sufficient. The adapter projects the exact POST without
+  opening a connection. No old request gains evidence on upgrade.
 - Defaults: `autonomous = false` (interactive), `max_attempts = 16` (1–16),
   `initial_ms = 1000`, `maximum_ms = 60000`, no periodic interval.
 - `max_elapsed_ms` (1–9,223,372,036,854,775) bounds the wait from the

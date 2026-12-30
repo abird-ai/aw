@@ -37,9 +37,11 @@ terminal input disarms the wake. Expiry only triggers a fresh claim check.
   Agent needs its live default selection, optional system text, one public
   user/assistant pair per completed Turn and the original prompt. No Tools,
   Hooks, harness, compaction, Context blocks or program, private continuation,
-  output gate or Turn options. The stock credential-free native Ollama adapter
-  projects the POST endpoint and canonical JSON body without I/O. The Agent
-  binds the full invocation identity, including grant revision and credential
+  output gate or Turn options. Credential-free native Ollama and the two
+  stock llama.cpp Chat Completions endpoints project the POST endpoint
+  and canonical JSON body without I/O. These are separate wire formats;
+  neither supplies evidence for older Runs that lack it. The Agent binds
+  the full invocation identity, including grant revision and credential
   version. Local message IDs can change on a fork; the digest cannot.
 - **Authority.** Startup requires the exclusive owner, restore generation 1,
   owner-only Session and Agent audiences, original writer epoch and no route.
@@ -319,6 +321,12 @@ If a recovered model attempt had produced a complete durable tool proposal but *
 If `ToolStarted` exists and its external outcome is unknown, the existing hazard blocks automatic continuation. An autonomous run pauses even if its model retry policy would otherwise permit another model attempt. The operator or a verified reconciliation adapter must settle the hazard first.
 
 A new model retry must never cause a previously uncertain tool call to be silently executed again.
+
+The current SQLite retry starts at the original prompt. It checks **all**
+attempts for Tool proposals and effects before authorizing a fork or
+admitting another Run. Inspection can remove a hazard; it cannot supply
+the exact model request after a Tool. Without that checkpoint, keep the
+Turn in history and the Queue intact.
 
 ## 10. Branch/head behavior on retry
 
