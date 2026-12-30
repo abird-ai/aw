@@ -120,7 +120,9 @@ impl SurfaceHost {
                 item_id,
             } => self.git_open(inner, Some(scope), Some(&inventory_id), &item_id)?,
             ViewRequest::Review { review_id } => self.review(inner, Some(scope), &review_id)?,
-            ViewRequest::Agents | ViewRequest::Agent { .. } => {
+            ViewRequest::Agents
+            | ViewRequest::Agent { .. }
+            | ViewRequest::AgentPromptHistory { .. } => {
                 return Err(Error::Denied(
                     "Agent views require a separately authorized history reader",
                 ))

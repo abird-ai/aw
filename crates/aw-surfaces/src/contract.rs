@@ -133,6 +133,17 @@ pub enum ViewRequest {
         session_id: String,
         branch_id: String,
     },
+    /// Opt-in remote owner only. `turn_ids` is the displayed window in order.
+    AgentPromptHistory {
+        store_id: String,
+        session_id: String,
+        branch_id: String,
+        head: String,
+        revision: u64,
+        turn_ids: Vec<u64>,
+        filter: String,
+        search: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -69,9 +69,9 @@ impl RemoteWorkspaceTargetConfig {
                 "remote Workspace target config version must be 1".into(),
             ));
         }
-        if self.permissions.is_empty() || self.permissions.len() > 3 {
+        if !RemoteViewPermission::valid_set(&self.permissions) {
             return Err(Error::Config(
-                "remote Workspace target requires files, git and/or agents permission".into(),
+                "expected 1..=3 remote permissions; agent_prompt_history requires agents".into(),
             ));
         }
         if !(5..=300).contains(&self.lease_secs) {
@@ -269,6 +269,28 @@ fn map_view_request(request: ViewRequest) -> RemoteWorkspaceViewRequest {
             session_id,
             branch_id,
         },
+        ViewRequest::AgentPromptHistory {
+            store_id,
+            session_id,
+            branch_id,
+            head,
+            revision,
+            turn_ids,
+            filter,
+            search,
+        } => {
+            let query = super::AgentPromptHistoryQuery {
+                store_id,
+                session_id,
+                branch_id,
+                head,
+                revision,
+                turn_ids,
+                filter,
+                search,
+            };
+            RemoteWorkspaceViewRequest::AgentPromptHistory(Box::new(query))
+        }
     }
 }
 
@@ -426,6 +448,7 @@ impl RemoteWorkspaceTargetRegistry {
         target: &RemoteWorkspaceTargetAdmission,
         request: RemoteWorkspaceRequest,
     ) -> std::result::Result<RemoteWorkspaceResponse, RemoteWorkspaceTargetError> {
+        let private = request.permission() == RemoteViewPermission::AgentPromptHistory;
         let options = target
             .request_options(request)
             .map_err(|_| denied("remote Workspace read permission changed", None, None))?;
@@ -446,6 +469,11 @@ impl RemoteWorkspaceTargetRegistry {
             .map_err(|_| denied("remote Workspace target authority changed", None, None))?;
         let result = request_machine_service(&self.store, &self.state_dir, options)
             .map_err(request_failure)?;
+        if private {
+            target
+                .revalidate(&self.store, &self.actor, &self.state_dir)
+                .map_err(|_| denied("remote Workspace target authority changed", None, None))?;
+        }
         match result.response {
             MachineReadResponse::RemoteWorkspace { workspace } => Ok(workspace),
             _ => Err(unavailable(
@@ -613,6 +641,21 @@ mod tests {
         config.lease_secs = 60;
         config.view_ttl_secs = 3601;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn private_agent_query_round_trips_the_exact_view_without_a_caller_actor() {
+        let mut value = serde_json::json!({
+            "op":"agent_prompt_history", "store_id":"store", "session_id":"session",
+            "branch_id":"branch", "head":"head", "revision":7, "turn_ids":[5,9],
+            "filter":"mine", "search":"hello"
+        });
+        let view = map_view_request(serde_json::from_value(value.clone()).unwrap());
+        assert_eq!(serde_json::to_value(&view).unwrap(), value);
+        assert_eq!(view.permission(), RemoteViewPermission::AgentPromptHistory);
+        value["actor"] = "unix:1000".into();
+        assert!(serde_json::from_value::<ViewRequest>(value.clone()).is_err());
+        assert!(serde_json::from_value::<RemoteWorkspaceViewRequest>(value).is_err());
     }
 
     #[test]

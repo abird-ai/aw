@@ -210,8 +210,7 @@ fn validate_remote_view_request<'a>(
     capabilities: impl IntoIterator<Item = &'a MachineCapability>,
     max_ttl: u64,
 ) -> Result<()> {
-    if request.permissions.is_empty()
-        || request.permissions.len() > 3
+    if !RemoteViewPermission::valid_set(&request.permissions)
         || request.ttl_secs < 5
         || request.ttl_secs > max_ttl
         || max_ttl > 60 * 60
@@ -287,6 +286,7 @@ pub fn identity_device_auth_transcript(
                     RemoteViewPermission::Files => "files",
                     RemoteViewPermission::Git => "git",
                     RemoteViewPermission::Agents => "agents",
+                    RemoteViewPermission::AgentPromptHistory => "agent_prompt_history",
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -847,6 +847,21 @@ mod tests {
         });
         let remote = identity_device_auth_transcript(&remote_changed, &"11".repeat(32));
         assert_ne!(a, remote);
+        let grant = remote_changed.remote_view.as_mut().unwrap();
+        grant.permissions = BTreeSet::from([RemoteViewPermission::Agents]);
+        let agents = identity_device_auth_transcript(&remote_changed, &"11".repeat(32));
+        remote_changed
+            .remote_view
+            .as_mut()
+            .unwrap()
+            .permissions
+            .insert(RemoteViewPermission::AgentPromptHistory);
+        assert_ne!(
+            agents,
+            identity_device_auth_transcript(&remote_changed, &"11".repeat(32))
+        );
+        remote_changed.remote_view.as_mut().unwrap().permissions =
+            BTreeSet::from([RemoteViewPermission::Files]);
         remote_changed.remote_view.as_mut().unwrap().ttl_secs = 61;
         assert_ne!(
             remote,
@@ -904,6 +919,19 @@ mod tests {
             60,
         )
         .is_err());
+        let mut private = agent_request;
+        private
+            .permissions
+            .insert(RemoteViewPermission::AgentPromptHistory);
+        let mut caps = vec![
+            MachineCapability::IdentityAuthenticate,
+            MachineCapability::AgentViewRead,
+        ];
+        assert!(validate_remote_view_request(&private, &caps, 60).is_err());
+        caps.push(MachineCapability::AgentPromptHistoryRead);
+        assert!(validate_remote_view_request(&private, &caps, 60).is_ok());
+        private.permissions.remove(&RemoteViewPermission::Agents);
+        assert!(validate_remote_view_request(&private, &caps, 60).is_err());
         assert_eq!(identity_auth_version(None), IDENTITY_AUTH_STREAM_VERSION);
         assert_eq!(
             identity_auth_version(Some(&request)),

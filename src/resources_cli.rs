@@ -4337,6 +4337,8 @@ pub(crate) enum RemoteViewGrantArg {
     Files,
     Git,
     Agents,
+    /// Private opening-prompt filters; requires a separate agents grant.
+    AgentPromptHistory,
 }
 
 #[cfg(feature = "net")]
@@ -5986,6 +5988,9 @@ pub(crate) fn net(command: NetCommand) -> Result<u8> {
                         RemoteViewGrantArg::Git => crate::awnet::MachineCapability::GitRead,
                         RemoteViewGrantArg::Agents => {
                             crate::awnet::MachineCapability::AgentViewRead
+                        }
+                        RemoteViewGrantArg::AgentPromptHistory => {
+                            crate::awnet::MachineCapability::AgentPromptHistoryRead
                         }
                     });
                 }

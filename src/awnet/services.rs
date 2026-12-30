@@ -54,6 +54,21 @@ pub enum RemoteWorkspaceViewRequest {
         session_id: String,
         branch_id: String,
     },
+    AgentPromptHistory(Box<AgentPromptHistoryQuery>),
+}
+
+/// Exact displayed Agent snapshot, not a request for additional history.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPromptHistoryQuery {
+    pub store_id: String,
+    pub session_id: String,
+    pub branch_id: String,
+    pub head: String,
+    pub revision: u64,
+    pub turn_ids: Vec<u64>,
+    pub filter: String,
+    pub search: String,
 }
 
 impl RemoteWorkspaceViewRequest {
@@ -66,6 +81,7 @@ impl RemoteWorkspaceViewRequest {
                 RemoteViewPermission::Git
             }
             Self::Agents | Self::Agent { .. } => RemoteViewPermission::Agents,
+            Self::AgentPromptHistory(_) => RemoteViewPermission::AgentPromptHistory,
         }
     }
 }
@@ -170,6 +186,14 @@ impl MachineReadRequest {
             }
             Self::Sessions => MachineCapability::SessionRead,
         }
+    }
+
+    pub(super) fn read_capabilities(&self) -> impl Iterator<Item = MachineCapability> {
+        let required = self.required_capability();
+        std::iter::once(required).chain(
+            (required == MachineCapability::AgentPromptHistoryRead)
+                .then_some(MachineCapability::AgentViewRead),
+        )
     }
 
     fn remote_view_permission(&self) -> Option<RemoteViewPermission> {
@@ -462,7 +486,10 @@ fn remote_workspace_response(
     projection: Option<&dyn RemoteWorkspaceProjection>,
     request: &RemoteWorkspaceRequest,
 ) -> Result<MachineReadResponse> {
-    if request.permission() == RemoteViewPermission::Agents {
+    if matches!(
+        request.permission(),
+        RemoteViewPermission::Agents | RemoteViewPermission::AgentPromptHistory
+    ) {
         return Err(Error::Denied(
             "Agent views require authenticated remote disclosure",
         ));
@@ -511,8 +538,10 @@ fn execute_read_request(
     if lease.expires_at <= now_secs() {
         return Err(Error::Denied("MachineLink lease expired"));
     }
-    let needed = request.required_capability();
-    if !lease.capabilities.contains(&needed) {
+    if !request
+        .read_capabilities()
+        .all(|cap| lease.capabilities.contains(&cap))
+    {
         return Err(Error::Denied(
             "MachineLink lease does not grant this typed service",
         ));
@@ -708,17 +737,24 @@ pub fn serve_machine_service(
         let response = remote_authorization.and_then(|authorization| {
             // Every protected read must be allowed by the negotiated lease,
             // including Agent projection which never uses the service actor.
-            require_capability(
-                &lease.capabilities,
-                envelope.request.required_capability(),
-                "MachineLink lease does not grant this typed service",
-            )?;
+            for required in envelope.request.read_capabilities() {
+                require_capability(
+                    &lease.capabilities,
+                    required,
+                    "MachineLink lease does not grant this typed service",
+                )?;
+            }
             if lease.expires_at <= now_secs() {
                 return Err(Error::Denied("MachineLink lease expired"));
             }
             let response = match (&authorization, &envelope.request) {
                 (
-                    Some((authenticated, RemoteViewPermission::Agents, _, workspace_id)),
+                    Some((
+                        authenticated,
+                        RemoteViewPermission::Agents | RemoteViewPermission::AgentPromptHistory,
+                        _,
+                        workspace_id,
+                    )),
                     MachineReadRequest::RemoteWorkspace { workspace },
                 ) => super::remote_agent_view::response(
                     store,
@@ -738,6 +774,19 @@ pub fn serve_machine_service(
                 )?,
             };
             if let Some((authenticated, permission, grant_id, workspace_id)) = authorization {
+                if matches!(
+                    permission,
+                    RemoteViewPermission::Agents | RemoteViewPermission::AgentPromptHistory
+                ) {
+                    super::remote_agent_view::authorize_publication(
+                        store,
+                        &authenticated,
+                        &workspace_id,
+                        opts.remote_workspace.as_deref(),
+                        &envelope.request,
+                        &response,
+                    )?;
+                }
                 let grant = store.authorize_remote_view(
                     &grant_id,
                     &authenticated,
@@ -748,14 +797,6 @@ pub fn serve_machine_service(
                     return Err(Error::Denied(
                         "remote-view grant changed before response publication",
                     ));
-                }
-                if permission == RemoteViewPermission::Agents {
-                    super::remote_agent_view::authorize_publication(
-                        store,
-                        &authenticated,
-                        &workspace_id,
-                        &response,
-                    )?;
                 }
                 if lease.expires_at <= now_secs() {
                     return Err(Error::Denied(
@@ -814,12 +855,30 @@ pub fn request_machine_service(
 ) -> Result<MachineServiceResult> {
     validate_caps(&opts.link.requested)?;
     validate_lease(opts.link.lease)?;
-    let required = opts.request.required_capability();
-    if !opts.link.requested.contains(&required) {
+    if !opts
+        .request
+        .read_capabilities()
+        .all(|cap| opts.link.requested.contains(&cap))
+    {
         return Err(Error::Config(
             "Machine service request capability must be present in the requested lease".into(),
         ));
     }
+    let prompt_query = match &opts.request {
+        MachineReadRequest::RemoteWorkspace {
+            workspace:
+                RemoteWorkspaceRequest::View {
+                    request: RemoteWorkspaceViewRequest::AgentPromptHistory(query),
+                    ..
+                },
+        } => {
+            query
+                .prompt_filter()
+                .map_err(|e| Error::Config(e.message.into()))?;
+            Some(query.as_ref())
+        }
+        _ => None,
+    };
     let remote_permission = opts.request.remote_view_permission();
     match (remote_permission, opts.remote_view.as_ref()) {
         (Some(permission), Some(remote)) => {
@@ -827,6 +886,7 @@ pub fn request_machine_service(
                 .link
                 .requested
                 .contains(&MachineCapability::IdentityAuthenticate)
+                || !RemoteViewPermission::valid_set(&remote.grant.permissions)
                 || !remote.grant.permissions.contains(&permission)
             {
                 return Err(Error::Config(
@@ -875,10 +935,21 @@ pub fn request_machine_service(
             opts.link.lease,
         )
         .await?;
-        if !lease.capabilities.contains(&required) {
+        if !opts
+            .request
+            .read_capabilities()
+            .all(|cap| lease.capabilities.contains(&cap))
+        {
             return Err(Error::Denied(
                 "Machine service was not granted by the serving peer",
             ));
+        }
+        if prompt_query.is_some() {
+            require_capability(
+                &lease.capabilities,
+                MachineCapability::IdentityAuthenticate,
+                "remote prompt history requires device authentication",
+            )?;
         }
         let (mut send, mut recv) =
             tokio::time::timeout(Duration::from_secs(10), link.connection.open_bi())
@@ -915,6 +986,7 @@ pub fn request_machine_service(
                 || challenge.workspace_id != remote.grant.workspace_id
                 || challenge.public_key != remote.grant.device_public_key
                 || challenge.target_node_id != peer.node_id
+                || prompt_query.is_some_and(|q| q.store_id != challenge.target_store_id)
                 || challenge.peer_node_id != identity.node_id
                 || challenge.request_sha256 != request_hash
             {
@@ -958,6 +1030,10 @@ pub fn request_machine_service(
                 "Machine service response correlation failed",
             ));
         }
+        if prompt_query.is_some() && lease.expires_at <= now_secs() {
+            return Err(Error::Denied("remote prompt history lease expired"));
+        }
+        super::remote_agent_view::validate_prompt_reply(&opts.request, &response.response)?;
         Ok::<_, Error>(MachineServiceResult {
             lease,
             response: response.response,
@@ -1137,7 +1213,8 @@ mod tests {
                 "source_id":"surface_fixture",
                 "view_root":{"id":"scope_fixture","label":"remote"},
                 "files": permission == RemoteViewPermission::Files,
-                "git_read": permission == RemoteViewPermission::Git
+                "git_read": permission == RemoteViewPermission::Git,
+                "agents": permission == RemoteViewPermission::Agents
             }))
         }
 
@@ -1159,6 +1236,170 @@ mod tests {
                 "result": {"request": request}
             }))
         }
+    }
+
+    #[tokio::test]
+    async fn private_prompt_read_pins_the_visible_agent_and_rechecks_publication() -> Result<()> {
+        use super::super::remote_agent_view::{
+            authorize_publication, response, validate_prompt_reply,
+        };
+        use aw_agent_core::{
+            input_history::{Origin, Source},
+            AccountDescriptor, Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink,
+            Message, Provider,
+        };
+        use serde_json::json;
+
+        struct Echo;
+        impl Provider for Echo {
+            fn stream<'a>(
+                &'a self,
+                _: &'a [Message],
+                _: &'a str,
+                sink: &'a mut DeltaSink<'_>,
+            ) -> CompletionFuture<'a> {
+                Box::pin(async move {
+                    sink("private answer")?;
+                    Ok(CompletionMeta {
+                        finish_reason: "stop".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let store = SessionStore::in_memory()?;
+        let local = PrincipalId::new("internal:prompt-fixture")?;
+        let user = store.current_user(&local)?;
+        let owner = aw_store::stable_user_principal(&user.user_id)?;
+        let (session, branch) = store.create(
+            &owner,
+            "private",
+            aw_store::SessionBinding {
+                working_directory: "/fixture".into(),
+                tool_root: "/fixture".into(),
+                system_prompt: String::new(),
+                profile_hint: "fixture".into(),
+                model_hint: "model".into(),
+                destination_fingerprint: "0".repeat(64),
+            },
+        )?;
+        let domain = store.default_domain(&owner)?;
+        let auth = AuthenticatedStableUser {
+            user_id: user.user_id,
+            stable_principal: owner.as_str().to_owned(),
+            domain_id: domain.id,
+            domain_role: None,
+            user_security_epoch: user.security_epoch,
+            domain_security_epoch: domain.security_epoch,
+            method: "device_key".into(),
+            binding_id: "fixture".into(),
+        };
+        let (view, journal) = store.activate(&owner, &session.id, &branch.id)?;
+        let mut agent = Agent::builder(Arc::new(Echo), AgentOptions::new("fixture", "model"))
+            .account(
+                AccountDescriptor::personal("fixture", owner.clone(), "local", ["model".into()]),
+                owner.clone(),
+                "local",
+            )
+            .build()?;
+        agent.load_history(view.history, Some(Arc::new(journal.clone())))?;
+        let selected = agent.default_selection()?;
+        for source in [
+            Source::new(Origin::Human),
+            Source::new(Origin::Automation).with_tags(["plugin:private".into()])?,
+        ] {
+            agent
+                .prompt_from(
+                    &selected,
+                    "same prompt",
+                    source,
+                    &Default::default(),
+                    std::future::pending(),
+                    |_| Ok(()),
+                )
+                .await?;
+        }
+        let saved = journal.branch()?;
+        let workspace = &session.workspace_id;
+        let mut query = AgentPromptHistoryQuery {
+            store_id: store.store_id()?,
+            session_id: session.id.clone(),
+            branch_id: saved.id,
+            head: saved.head,
+            revision: saved.revision,
+            turn_ids: vec![1, 2],
+            filter: "plugin:private".into(),
+            search: "prompt".into(),
+        };
+        let request = |q: &AgentPromptHistoryQuery| RemoteWorkspaceRequest::View {
+            source_id: "surface_fixture".into(),
+            scope_id: "scope_fixture".into(),
+            request: RemoteWorkspaceViewRequest::AgentPromptHistory(Box::new(q.clone())),
+        };
+        let read = |q: &AgentPromptHistoryQuery| {
+            response(&store, &auth, workspace, Some(&Projection), &request(q))
+        };
+        let machine = MachineReadRequest::RemoteWorkspace {
+            workspace: request(&query),
+        };
+        assert!(remote_workspace_response(Some(&Projection), &request(&query)).is_err());
+        assert_eq!(
+            machine.remote_view_permission(),
+            Some(RemoteViewPermission::AgentPromptHistory)
+        );
+        assert_eq!(
+            machine.read_capabilities().collect::<Vec<_>>(),
+            [
+                MachineCapability::AgentPromptHistoryRead,
+                MachineCapability::AgentViewRead
+            ]
+        );
+        let prepared = read(&query)?;
+        let publish = || {
+            authorize_publication(
+                &store,
+                &auth,
+                workspace,
+                Some(&Projection),
+                &machine,
+                &prepared,
+            )
+        };
+        publish()?;
+        validate_prompt_reply(&machine, &prepared)?;
+        let json = |reply: &MachineReadResponse| serde_json::to_value(reply).unwrap();
+        let page = json(&prepared);
+        let indices = |value: &serde_json::Value| {
+            value["workspace"]["envelope"]["result"]["turn_indices"].clone()
+        };
+        assert_eq!(indices(&page), json!([1]));
+        for hidden in [
+            "plugin:private",
+            "same prompt",
+            "private answer",
+            owner.as_str(),
+        ] {
+            assert!(!page.to_string().contains(hidden));
+        }
+        let mut changed = page;
+        changed["workspace"]["envelope"]["result"]["turn_indices"] = json!([2]);
+        let wrong = serde_json::from_value(changed).unwrap();
+        assert!(validate_prompt_reply(&machine, &wrong).is_err());
+        query.filter = "mine".into();
+        assert_eq!(indices(&json(&read(&query)?)), json!([0]));
+        query.search = "private answer".into();
+        assert_eq!(indices(&json(&read(&query)?)), json!([]));
+        query.turn_ids.reverse();
+        assert_eq!(json(&read(&query)?)["workspace"]["code"], "conflict");
+        store.grant(
+            &owner,
+            &session.id,
+            &PrincipalId::new("guest")?,
+            Some(false),
+        )?;
+        assert!(publish().is_err(), "new audience, even with the same head");
+        Ok(())
     }
 
     #[test]

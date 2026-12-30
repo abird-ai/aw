@@ -15,6 +15,7 @@ pub enum MachineCapability {
     GitRead,
     SessionRead,
     AgentViewRead,
+    AgentPromptHistoryRead,
     Pty,
     RemoteSession,
     SemanticSyncRead,
@@ -43,6 +44,7 @@ impl MachineCapability {
             aw_store::RemoteViewPermission::Files => Self::FileRead,
             aw_store::RemoteViewPermission::Git => Self::GitRead,
             aw_store::RemoteViewPermission::Agents => Self::AgentViewRead,
+            aw_store::RemoteViewPermission::AgentPromptHistory => Self::AgentPromptHistoryRead,
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -53,6 +55,9 @@ impl MachineCapability {
             "git_read" | "git-read" => Ok(Self::GitRead),
             "session_read" | "session-read" => Ok(Self::SessionRead),
             "agent_view_read" | "agent-view-read" => Ok(Self::AgentViewRead),
+            "agent_prompt_history_read" | "agent-prompt-history-read" => {
+                Ok(Self::AgentPromptHistoryRead)
+            }
             "pty" => Ok(Self::Pty),
             "remote_session" | "remote-session" => Ok(Self::RemoteSession),
             "semantic_sync_read" | "semantic-sync-read" => Ok(Self::SemanticSyncRead),

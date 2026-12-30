@@ -90,7 +90,9 @@ fn request(
         RemoteWorkspaceViewRequest::Review { review_id } => ViewRequest::Review {
             review_id: review_id.clone(),
         },
-        RemoteWorkspaceViewRequest::Agents | RemoteWorkspaceViewRequest::Agent { .. } => {
+        RemoteWorkspaceViewRequest::Agents
+        | RemoteWorkspaceViewRequest::Agent { .. }
+        | RemoteWorkspaceViewRequest::AgentPromptHistory(_) => {
             return Err(RemoteWorkspaceProjectionError {
                 code: RemoteWorkspaceErrorCode::Denied,
                 message: "Agent views require the authenticated device principal",
@@ -104,6 +106,12 @@ impl RemoteWorkspaceProjection for SurfaceRemoteWorkspaceProjection {
         &self,
         permission: RemoteViewPermission,
     ) -> std::result::Result<Value, RemoteWorkspaceProjectionError> {
+        if permission == RemoteViewPermission::AgentPromptHistory {
+            return Err(RemoteWorkspaceProjectionError {
+                code: RemoteWorkspaceErrorCode::Denied,
+                message: "prompt filters require an exact Agent view",
+            });
+        }
         let caps = self.host.capabilities();
         let files = permission == RemoteViewPermission::Files;
         let git = permission == RemoteViewPermission::Git;

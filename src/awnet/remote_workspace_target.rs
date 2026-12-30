@@ -103,10 +103,8 @@ impl RemoteWorkspaceTargetAdmission {
                 "remote Workspace grant is revoked or expired",
             ));
         }
-        if grant.permissions.is_empty() {
-            return Err(Error::Denied(
-                "remote Workspace grant has no read permission",
-            ));
+        if !RemoteViewPermission::valid_set(&grant.permissions) {
+            return Err(Error::Denied("invalid remote Workspace read permissions"));
         }
         if route.peer_node_id != grant.target_machine_node_id {
             return Err(Error::Denied(
@@ -149,7 +147,14 @@ impl RemoteWorkspaceTargetAdmission {
             ));
         }
         let user = store.known_user(actor)?;
-        if user.user_id != grant.user_id || user.security_epoch != grant.user_security_epoch {
+        if user.user_id != grant.user_id
+            || user.security_epoch != grant.user_security_epoch
+            || (grant
+                .permissions
+                .contains(&RemoteViewPermission::AgentPromptHistory)
+                && aw_store::stable_user_principal(&user.user_id)?.as_str()
+                    != grant.stable_principal)
+        {
             return Err(Error::Denied(
                 "remote Workspace stable user changed since grant issue",
             ));
@@ -233,14 +238,16 @@ impl RemoteWorkspaceTargetAdmission {
                 "remote Workspace target does not grant this read surface",
             ));
         }
-        let required = MachineCapability::remote_view(permission);
+        let request = MachineReadRequest::RemoteWorkspace { workspace };
+        let mut requested = BTreeSet::from([MachineCapability::IdentityAuthenticate]);
+        requested.extend(request.read_capabilities());
         Ok(MachineServiceRequestOptions {
             link: MachineLinkConnectOptions {
                 route: self.route.clone(),
-                requested: BTreeSet::from([MachineCapability::IdentityAuthenticate, required]),
+                requested,
                 lease: self.lease,
             },
-            request: MachineReadRequest::RemoteWorkspace { workspace },
+            request,
             remote_view: Some(RemoteViewReadOptions {
                 grant: self.grant.clone(),
                 signing_key: self.signing_key.clone(),

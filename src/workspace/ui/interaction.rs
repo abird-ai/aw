@@ -2377,24 +2377,61 @@ impl Ui {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn human_preview_and_recall_reach_past_a_long_automation_loop() -> Result<()> {
+        use super::super::render_tests::{model, tool_record};
+        use aw::actor_owner::ForegroundReceiver;
         use aw::input_history::{Origin, Source, View};
+        use aw::sessions::PersistentSession;
         use aw_agent_core::{
-            Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message, Provider,
+            Agent, AgentEvent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message,
+            ModelFuture, ModelReply, Provider, ToolSpec, ToolStatus,
         };
+        use aw_store::{AgentInputAdd, AgentInputIntent, SessionStore};
         use ratatui::backend::TestBackend;
 
         struct Reply;
         impl Provider for Reply {
+            fn supports_tools(&self) -> bool {
+                true
+            }
+            fn stream_tools<'a>(
+                &'a self,
+                messages: &'a [Message],
+                model: &'a str,
+                _: &'a [ToolSpec],
+                sink: &'a mut DeltaSink<'_>,
+            ) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    // A denied proposal gives the steer a Step boundary without any Tool grant.
+                    if messages.last().is_some_and(|m| m.content == "loop 0") {
+                        return Ok(ModelReply {
+                            meta: CompletionMeta {
+                                finish_reason: "tool_calls".into(),
+                                ..Default::default()
+                            },
+                            tool_calls: vec![tool_record(ToolStatus::Denied, true).call],
+                            ..Default::default()
+                        });
+                    }
+                    Ok(ModelReply {
+                        meta: self.stream(messages, model, sink).await?,
+                        ..Default::default()
+                    })
+                })
+            }
             fn stream<'a>(
                 &'a self,
-                _: &'a [Message],
+                messages: &'a [Message],
                 _: &'a str,
                 sink: &'a mut DeltaSink<'_>,
             ) -> CompletionFuture<'a> {
                 Box::pin(async move {
-                    sink("done")?;
+                    sink(match messages.last() {
+                        Some(m) if m.content == "change course" => "redirected",
+                        _ => "done",
+                    })?;
                     Ok(CompletionMeta {
                         finish_reason: "stop".into(),
                         ..Default::default()
@@ -2404,13 +2441,14 @@ mod tests {
         }
 
         let build = || Agent::builder(Arc::new(Reply), AgentOptions::new("fixture", "m")).build();
+        let root = crate::test_support::temp_dir("workspace-recall");
         let mut agent = build()?;
-        let saved = aw::sessions::PersistentSession::create(
-            aw_store::SessionStore::in_memory()?,
+        let saved = PersistentSession::create(
+            SessionStore::open(&root)?,
             agent.actor().clone(),
             aw_store::SessionBinding {
-                working_directory: std::env::temp_dir(),
-                tool_root: std::env::temp_dir(),
+                working_directory: root.clone(),
+                tool_root: root.clone(),
                 system_prompt: String::new(),
                 profile_hint: "fixture".into(),
                 model_hint: "m".into(),
@@ -2419,15 +2457,69 @@ mod tests {
             "prompt recall",
         )?;
         saved.apply(&mut agent)?;
+        let branch = saved.handle.branch()?;
+        let owner = aw::actor_owner::Service::attach_for_agent(
+            saved.store.clone(),
+            &branch.session_id,
+            &branch.id,
+            &agent,
+        )?;
+        // Deduplicating before filtering would lose the first human prompt.
+        for origin in [Origin::Human, Origin::Automation] {
+            owner.submit_bound_text_from(&agent, "first", Source::new(origin))?;
+            owner.run_once(&mut agent, |_| Ok(())).await?.unwrap();
+        }
+
+        let target = saved.agent_snapshot()?;
+        let current = target.canonical_ref.as_str();
+        let context =
+            aw_host::CallContext::from_trusted_host(&saved.actor, current, &target.project_ref)?;
+        owner.submit_bound_text_from(&agent, "loop 0", Source::new(Origin::Automation))?;
+        let mixed = owner
+            .run_once(&mut agent, |event| {
+                let AgentEvent::ToolFinished { turn_id, .. } = event else {
+                    return Ok(());
+                };
+                let service = aw_host::Service::from_store(saved.store.clone());
+                let drafts = service.drafts();
+                let (added, disposition) = drafts.add_keyed_with_disposition(
+                    &context,
+                    "stage",
+                    ".",
+                    &[AgentInputAdd {
+                        text: "change course".into(),
+                        intent: AgentInputIntent::Steer { turn: *turn_id },
+                        before: None,
+                        after: None,
+                    }],
+                    drafts.plan(&context, ".")?.revision,
+                )?;
+                let receiver = ForegroundReceiver::new(
+                    current,
+                    &owner,
+                    disposition,
+                    Source::new(Origin::Human),
+                );
+                receiver.inputs(&service).send_keyed(
+                    &context,
+                    "publish",
+                    ".",
+                    Some(&added.input_ids),
+                    added.resulting_revision.unwrap(),
+                )?;
+                Ok(())
+            })
+            .await?
+            .unwrap();
+        assert_eq!(mixed.outcome, aw::conversation::Outcome::Completed);
+        assert_eq!(mixed.answer, "redirected");
+        drop(owner);
+
+        // Bury the mixed Turn beyond both the preview and recall limits.
         let selected = agent.default_selection()?;
-        // Same text from two sources, then enough distinct prompts to fill both pages.
-        let inputs = [
-            (Origin::Human, "first".into()),
-            (Origin::Automation, "first".into()),
-        ]
-        .into_iter()
-        .chain((0..129).map(|i| (Origin::Automation, format!("loop {i}"))))
-        .chain([(Origin::Human, "last".into())]);
+        let inputs = (1..=128)
+            .map(|i| (Origin::Automation, format!("loop {i}")))
+            .chain([(Origin::Human, "last".into())]);
         for (origin, text) in inputs {
             agent
                 .prompt_from(
@@ -2441,9 +2533,15 @@ mod tests {
                 .await?;
         }
 
-        drop((selected, agent));
+        drop((selected, agent, saved));
         let mut resumed = build()?;
-        saved.apply(&mut resumed)?;
+        PersistentSession::open_saved(
+            SessionStore::open(&root)?,
+            resumed.actor().clone(),
+            &branch.session_id,
+            &branch.id,
+        )?
+        .apply(&mut resumed)?;
         assert_eq!(
             resumed
                 .input_history()
@@ -2451,32 +2549,65 @@ mod tests {
                 .count(),
             130
         );
-        let mut ui = super::super::render_tests::model();
+        let mut ui = model();
         ui.snapshot.actor = resumed.actor().as_str().into();
         ui.snapshot.turns = Arc::new(resumed.turns().to_vec());
         ui.snapshot.inputs = resumed.input_history().clone();
         let draft = "unsent\ndraft";
         ui.draft.set(draft).unwrap();
+        ui.show_prompts(activity::Prompts::UserTurns);
+        let pure = ui.activity_rows(80);
+        assert_eq!(pure.links.len(), 2);
+        assert_eq!(ui.prompt_history(), ["first", "last"]);
+        let text = pure.lines.join("\n");
+        assert_eq!(text.matches("Reply · done").count(), 2);
+        assert!(!text.contains("change course") && !text.contains("redirected"));
+
         ui.show_prompts(activity::Prompts::UserMessages);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| ui.draw(f)).unwrap();
         let tab = ui.layout.active(ui.layout.focused).unwrap().id;
         let preview = &ui.rendered[&tab];
-        assert_eq!(preview.activity_links.len(), 2);
-        assert!(preview.lines.join("\n").contains("Human · first"));
-        for code in [KeyCode::Down, KeyCode::Enter] {
-            assert!(ui.activity_key(KeyEvent::new(code, KeyModifiers::NONE)));
-        }
-        terminal.draw(|f| ui.draw(f)).unwrap();
-        assert_eq!(ui.activity_return(), Some((tab, 1)));
-        let chat = ui.layout.active(ui.layout.focused).unwrap().id;
-        assert!(ui.selectable_views[&chat]
-            .lines
-            .join("\n")
-            .contains("first"));
+        assert_eq!(preview.activity_links.len(), 3);
+        let text = preview.lines.join("\n");
+        assert!(text.contains("Human · first") && text.contains("Human · change course"));
+        assert!(!text.contains("Automation ·"));
+        let reveal = |ui: &mut Ui, terminal: &mut Terminal<TestBackend>, turn| {
+            for code in [KeyCode::Down, KeyCode::Enter] {
+                assert!(ui.activity_key(KeyEvent::new(code, KeyModifiers::NONE)));
+            }
+            terminal.draw(|f| ui.draw(f)).unwrap();
+            assert_eq!(ui.activity_return(), Some((tab, turn)));
+            let chat = ui.layout.active(ui.layout.focused).unwrap().id;
+            ui.selectable_views[&chat].lines.join("\n")
+        };
+        assert!(reveal(&mut ui, &mut terminal, 1).contains("first"));
 
+        let messages = ui.prompt_history();
+        assert!(ui.back_to_activity());
+        ui.search_prompts(activity::Prompts::Mine, "course");
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let preview = &ui.rendered[&tab];
+        assert_eq!(preview.activity_links.len(), 1);
+        let text = preview.lines.join("\n");
+        assert!(text.contains("Human · change course") && !text.contains("loop 0"));
+        let linked = &ui.snapshot.turns[preview.activity_links[0].1.turn];
+        assert!(linked.same_inputs(&mixed));
+        assert_eq!(linked.answer, mixed.answer);
+        let shown = reveal(&mut ui, &mut terminal, mixed.id);
+        assert!(shown.contains("loop 0"));
+
+        // Search narrows the preview, not Previous/Next in the composer.
         let history = ui.prompt_history();
-        for (key, expected) in [('p', "last"), ('p', "first"), ('n', "last"), ('n', draft)] {
+        assert_eq!(history, messages);
+        for (key, expected) in [
+            ('p', "last"),
+            ('p', "change course"),
+            ('p', "first"),
+            ('n', "change course"),
+            ('n', "last"),
+            ('n', draft),
+        ] {
             let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL);
             assert!(matches!(
                 ui.composer.handle(&[], &mut ui.draft, key, &history)?,
@@ -2484,6 +2615,8 @@ mod tests {
             ));
             assert_eq!(ui.draft.text(), expected);
         }
+        drop(resumed);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 

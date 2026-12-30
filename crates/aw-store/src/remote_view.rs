@@ -2,7 +2,10 @@ use crate::{
     db, id, json, now, stable_user_principal, user_for_principal, AuthenticatedStableUser,
     SessionStore,
 };
-use aw_agent_core::{Error, PrincipalId, Result};
+use aw_agent_core::{
+    input_history::{InputHistory, View},
+    Error, PrincipalId, Result, Turn,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -35,6 +38,16 @@ pub enum RemoteViewPermission {
     Files,
     Git,
     Agents,
+    AgentPromptHistory,
+}
+
+impl RemoteViewPermission {
+    /// Private filtering supplements, never substitutes for, the Agent reader.
+    pub fn valid_set(permissions: &BTreeSet<Self>) -> bool {
+        (1..=3).contains(&permissions.len())
+            && (!permissions.contains(&Self::AgentPromptHistory)
+                || permissions.contains(&Self::Agents))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +112,18 @@ pub struct WorkspaceAgentTarget {
 
 const MAX_WORKSPACE_AGENT_SCAN: usize = 512;
 pub const MAX_WORKSPACE_AGENT_TARGETS: usize = 128;
+pub const MAX_WORKSPACE_AGENT_TURNS: usize = 128;
+
+fn opening_positions(turns: &[Turn], inputs: &InputHistory, filter: View<'_>) -> Vec<usize> {
+    let first = turns.len().saturating_sub(MAX_WORKSPACE_AGENT_TURNS);
+    // UserTurns needs the complete trace for purity, but only openings are visible.
+    inputs
+        .select(&turns[first..], filter)
+        .rev()
+        .filter(|input| input.index == 0)
+        .map(|input| input.turn_index)
+        .collect()
+}
 
 fn check_workspace_agent_host(c: &Connection, workspace_id: &str) -> Result<()> {
     crate::resources::active_local_hosted_workspace_exact_in(c, workspace_id)?
@@ -207,6 +232,39 @@ impl SessionStore {
             ));
         }
         crate::project_agent_view_in(&tx, session_id, branch, crate::history_in)
+    }
+
+    /// Filter the exact idle owner's Agent view. Keep private attribution in
+    /// the Store; indices are relative to the same recent window as the view.
+    pub fn read_workspace_agent_prompt_matches(
+        &self,
+        actor: &PrincipalId,
+        workspace_id: &str,
+        session_id: &str,
+        branch_id: &str,
+        expected: (&str, u64),
+        filter: View<'_>,
+    ) -> Result<(crate::SessionView, Vec<usize>)> {
+        let mut connection = self.connection()?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Deferred))?;
+        check_workspace_agent_host(&tx, workspace_id)?;
+        let branch = workspace_agent_branch(&tx, actor, workspace_id, session_id, branch_id)?;
+        if *actor != stable_user_principal(&crate::session_owner_user(&tx, session_id)?)?
+            || matches!(filter, View::Mine(id) if id != actor.as_str())
+        {
+            return Err(Error::Denied(
+                "remote prompt history requires the user owner",
+            ));
+        }
+        // None requires the original Actor (not a same-user alias), a private
+        // Session and Agent audience, and the original sources' current ACLs.
+        let (history, inputs) = crate::input_history::read_in(&tx, actor, &branch, None)?;
+        if (branch.head.as_str(), branch.revision) != expected {
+            return Err(Error::Conflict("remote Agent snapshot changed"));
+        }
+        let positions = opening_positions(&history.turns, &inputs.into_history(), filter);
+        let view = crate::project_agent_view_in(&tx, session_id, branch, |_, _, _| Ok(history))?;
+        Ok((view, positions))
     }
 
     /// Final publication check for exactly the resources in a prepared reply.
@@ -597,13 +655,6 @@ fn validate_authenticated_device(
     })
 }
 
-fn validate_permissions(permissions: &BTreeSet<RemoteViewPermission>) -> Result<()> {
-    if permissions.is_empty() || permissions.len() > 3 {
-        return Err(Error::Denied("remote-view permission set is invalid"));
-    }
-    Ok(())
-}
-
 impl SessionStore {
     /// Create a reconnectable read-only remote-view grant. The caller must pass
     /// peer_node_id from the same authenticated MachineLink on which the device
@@ -618,7 +669,9 @@ impl SessionStore {
         permissions: BTreeSet<RemoteViewPermission>,
         ttl_secs: u64,
     ) -> Result<RemoteViewGrant> {
-        validate_permissions(&permissions)?;
+        if !RemoteViewPermission::valid_set(&permissions) {
+            return Err(Error::Denied("remote-view permission set is invalid"));
+        }
         if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&ttl_secs) {
             return Err(Error::Denied(
                 "remote-view grant TTL must be between 5 seconds and 1 hour",
@@ -745,7 +798,9 @@ impl SessionStore {
         if grant.state != RemoteViewGrantState::Active || grant.expires_at <= now() {
             return Err(Error::Denied("remote-view grant is revoked or expired"));
         }
-        if !grant.permissions.contains(&permission) {
+        if !RemoteViewPermission::valid_set(&grant.permissions)
+            || !grant.permissions.contains(&permission)
+        {
             return Err(Error::Denied(
                 "remote-view grant does not permit this read surface",
             ));
@@ -1187,6 +1242,90 @@ mod tests {
                 RemoteViewPermission::Files
             )
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_prompt_positions_exclude_omitted_openings_and_hidden_updates() -> Result<()> {
+        use aw_agent_core::{
+            input_history::{Origin, RestoredInputs, Source},
+            Message, Role,
+        };
+        let mut agent = crate::input_history::tests::new_agent()?;
+        let turn = agent
+            .prompt("same", std::future::pending(), |_| Ok(()))
+            .await?;
+        let mut turns = vec![turn; MAX_WORKSPACE_AGENT_TURNS + 1];
+        for (index, turn) in turns.iter_mut().enumerate() {
+            turn.id = index as u64 + 1;
+        }
+        turns[1].context_messages = vec![
+            Message::text(2048, Role::User, "same"),
+            Message::text(2049, Role::User, "hidden"),
+        ];
+        let mut sources = RestoredInputs::default();
+        sources.record(1, 0, Source::new(Origin::Human), None);
+        sources.record(2, 0, Source::new(Origin::Human), None);
+        sources.record(2, 1, Source::new(Origin::Automation), None);
+        let inputs = sources.into_history();
+        let positions = |filter| opening_positions(&turns, &inputs, filter);
+        assert_eq!(positions(View::UserMessages), [0]);
+        assert!(positions(View::UserTurns).is_empty());
+        assert!(positions(View::Origin(Origin::Automation)).is_empty());
+        assert_eq!(positions(View::All).len(), MAX_WORKSPACE_AGENT_TURNS);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_prompt_history_needs_both_grants_and_the_original_private_user() {
+        let f = fixture();
+        let store = &f.store;
+        let history = RemoteViewPermission::AgentPromptHistory;
+        let agents = RemoteViewPermission::Agents;
+        let issue = |permissions| {
+            store.issue_remote_view_grant(
+                &f.authenticated,
+                &f.peer_node,
+                &f.workspace_id,
+                permissions,
+                60,
+            )
+        };
+        let allowed = |grant: &RemoteViewGrant| {
+            store.authorize_remote_view(&grant.grant_id, &f.authenticated, &f.peer_node, history)
+        };
+        assert!(issue(BTreeSet::from([history])).is_err());
+        assert!(allowed(&issue(BTreeSet::from([agents])).unwrap()).is_err());
+        let grant = issue(BTreeSet::from([agents, history])).unwrap();
+        assert!(allowed(&grant).is_ok());
+
+        let user = stable_user_principal(&f.authenticated.user_id).unwrap();
+        let read = |actor: &PrincipalId, branch: &crate::BranchInfo| {
+            store.read_workspace_agent_prompt_matches(
+                actor,
+                &f.workspace_id,
+                &branch.session_id,
+                &branch.id,
+                (&branch.head, branch.revision),
+                View::All,
+            )
+        };
+        let (_, alias) = store.create(&f.owner, "same user", binding()).unwrap();
+        assert!(read(&user, &alias).is_err());
+        assert!(read(&f.owner, &alias).is_err());
+        let (session, mut branch) = store.create(&user, "owner", binding()).unwrap();
+        assert!(read(&user, &branch).unwrap().1.is_empty());
+        branch.revision += 1;
+        assert!(read(&user, &branch).is_err());
+        branch.revision -= 1;
+        let member = PrincipalId::new("internal:remote-view:member").unwrap();
+        store
+            .grant(&user, &session.id, &member, Some(false))
+            .unwrap();
+        assert!(read(&user, &branch).is_err());
+        store
+            .revoke_remote_view_grant(&user, &grant.grant_id)
+            .unwrap();
+        assert!(allowed(&grant).is_err());
     }
 
     #[test]

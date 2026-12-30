@@ -1,16 +1,19 @@
 //! Protected Agent discovery/history: authenticated device principal, never service owner.
 use super::services::{
-    MachineReadResponse, RemoteWorkspaceErrorCode as Code, RemoteWorkspaceProjection,
+    AgentPromptHistoryQuery, MachineReadRequest, MachineReadResponse,
+    RemoteWorkspaceErrorCode as Code, RemoteWorkspaceProjection,
     RemoteWorkspaceProjectionError as ProjectionError, RemoteWorkspaceRequest,
     RemoteWorkspaceResponse, RemoteWorkspaceViewRequest,
 };
-use aw::{Error, PrincipalId};
-use aw_store::{AuthenticatedStableUser, RemoteViewPermission, SessionStore, WorkspaceAgentTarget};
+use aw::{prompts::Prompts, Error, PrincipalId};
+use aw_store::{
+    AuthenticatedStableUser, RemoteViewPermission, SessionStore, SessionView, WorkspaceAgentTarget,
+    MAX_WORKSPACE_AGENT_TURNS,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 
 const MAX_AGENT_VIEW_BYTES: usize = 2 * 1024 * 1024;
-const MAX_AGENT_TURNS: usize = 128;
 
 #[derive(Serialize)]
 struct VisibleTurn {
@@ -29,7 +32,7 @@ fn store_error(error: Error) -> ProjectionError {
         Error::Denied(_) => (Code::Denied, "remote Agent view denied"),
         Error::Conflict(_) => (
             Code::Conflict,
-            "remote Agent snapshot unavailable while owner is active",
+            "remote Agent snapshot changed or owner active",
         ),
         Error::Limit(_) => (
             Code::Limit,
@@ -77,29 +80,24 @@ fn project(
             let view = store
                 .read_workspace_agent_view(actor, workspace_id, session_id, branch_id)
                 .map_err(store_error)?;
-            let omitted_turns = view.history.turns.len().saturating_sub(MAX_AGENT_TURNS);
-            // Allow-list the human-visible committed prompt, answer and outcome.
-            // Never serialize a raw Turn, SessionBinding, ToolRecord, context,
-            // provider receipt or principal/credential metadata.
-            let turns = view
-                .history
-                .turns
-                .into_iter()
-                .skip(omitted_turns)
-                .map(|turn| VisibleTurn {
-                    id: turn.id,
-                    prompt: aw::presentation::safe_text(&turn.prompt),
-                    answer: aw::presentation::safe_text(&turn.answer),
-                    outcome: turn.outcome,
-                })
-                .collect::<Vec<_>>();
-            json!({
-                "kind":"agent","store_id":store_id,"session_id":session_id,"branch_id":branch_id,
-                "title":aw::presentation::safe_text(&view.session.title),
-                "branch_name":aw::presentation::safe_text(&view.branch.name),
-                "head":view.branch.head,"revision":view.branch.revision,"turns":turns,
-                "omitted_turns":omitted_turns,"needs_inspection":view.history.needs_reconciliation,"read_only":true
-            })
+            return agent_snapshot(&store_id, &view, None);
+        }
+        RemoteWorkspaceViewRequest::AgentPromptHistory(query) => {
+            if query.store_id != store_id {
+                return Err(error(Code::Denied, "remote Agent target unavailable"));
+            }
+            let filter = query.prompt_filter()?;
+            let (view, positions) = store
+                .read_workspace_agent_prompt_matches(
+                    actor,
+                    workspace_id,
+                    &query.session_id,
+                    &query.branch_id,
+                    (&query.head, query.revision),
+                    filter.view(actor.as_str()),
+                )
+                .map_err(store_error)?;
+            return agent_snapshot(&store_id, &view, Some((query, positions)));
         }
         _ => {
             return Err(error(
@@ -108,6 +106,10 @@ fn project(
             ))
         }
     };
+    bounded(value)
+}
+
+fn bounded(value: Value) -> Result<Value, ProjectionError> {
     if serde_json::to_vec(&value)
         .map_err(|_| error(Code::Unavailable, "remote Agent projection unavailable"))?
         .len()
@@ -121,11 +123,142 @@ fn project(
     Ok(value)
 }
 
+impl AgentPromptHistoryQuery {
+    pub(super) fn prompt_filter(&self) -> Result<Prompts, ProjectionError> {
+        let invalid = || error(Code::Invalid, "invalid remote prompt query");
+        if !valid_id(&self.store_id)
+            || !valid_id(&self.session_id)
+            || !valid_id(&self.branch_id)
+            || !valid_id(&self.head)
+            || self.turn_ids.len() > MAX_WORKSPACE_AGENT_TURNS
+            || self.search.chars().count() > 1024
+            || self.filter.contains(char::is_whitespace)
+        {
+            return Err(invalid());
+        }
+        Prompts::query(&self.filter)
+            .map(|(filter, _)| filter)
+            .map_err(|_| invalid())
+    }
+
+    fn result(&self, turn_indices: &[usize]) -> Value {
+        json!({
+            "kind":"agent_prompt_history", "read_only":true,
+            "store_id":self.store_id, "session_id":self.session_id, "branch_id":self.branch_id,
+            "head":self.head, "revision":self.revision, "turn_indices":turn_indices
+        })
+    }
+}
+
+/// A filter must not turn an oversized, omitted or hidden input into a search
+/// oracle. Use precisely the Agent reader's displayed text and byte limit.
+fn agent_snapshot(
+    store_id: &str,
+    view: &SessionView,
+    private: Option<(&AgentPromptHistoryQuery, Vec<usize>)>,
+) -> Result<Value, ProjectionError> {
+    let omitted_turns = view
+        .history
+        .turns
+        .len()
+        .saturating_sub(MAX_WORKSPACE_AGENT_TURNS);
+    // Never serialize a raw Turn, context, ToolRecord, receipt or principal.
+    let turns = view.history.turns[omitted_turns..]
+        .iter()
+        .map(|turn| VisibleTurn {
+            id: turn.id,
+            prompt: aw::presentation::safe_text(&turn.prompt),
+            answer: aw::presentation::safe_text(&turn.answer),
+            outcome: turn.outcome,
+        })
+        .collect::<Vec<_>>();
+    let snapshot = bounded(json!({
+        "kind":"agent","store_id":store_id,"session_id":view.session.id,"branch_id":view.branch.id,
+        "title":aw::presentation::safe_text(&view.session.title),
+        "branch_name":aw::presentation::safe_text(&view.branch.name),
+        "head":view.branch.head,"revision":view.branch.revision,"turns":turns,
+        "omitted_turns":omitted_turns,"needs_inspection":view.history.needs_reconciliation,"read_only":true
+    }))?;
+    let Some((query, mut positions)) = private else {
+        return Ok(snapshot);
+    };
+    if turns
+        .iter()
+        .map(|t| t.id)
+        .ne(query.turn_ids.iter().copied())
+    {
+        return Err(error(Code::Conflict, "remote Agent window changed"));
+    }
+    positions.retain(|&index| turns[index].prompt.contains(&query.search));
+    Ok(query.result(&positions))
+}
+
+/// Never forward a remote peer's extra fields or positions into another view.
+pub(super) fn validate_prompt_reply(
+    request: &MachineReadRequest,
+    reply: &MachineReadResponse,
+) -> aw::Result<()> {
+    let MachineReadRequest::RemoteWorkspace {
+        workspace:
+            RemoteWorkspaceRequest::View {
+                source_id,
+                scope_id,
+                request: RemoteWorkspaceViewRequest::AgentPromptHistory(query),
+            },
+    } = request
+    else {
+        return Ok(());
+    };
+    let invalid = || Error::Protocol("invalid remote Agent prompt positions");
+    let MachineReadResponse::RemoteWorkspace { workspace } = reply else {
+        return Err(invalid());
+    };
+    let envelope = match workspace {
+        RemoteWorkspaceResponse::View { envelope } => envelope,
+        RemoteWorkspaceResponse::Error {
+            source_id: None,
+            scope_id: None,
+            code: Code::Denied,
+            ..
+        } => return Ok(()),
+        RemoteWorkspaceResponse::Error {
+            source_id: Some(source),
+            scope_id: Some(scope),
+            ..
+        } if source == source_id && scope == scope_id => return Ok(()),
+        _ => return Err(invalid()),
+    };
+    let indices = envelope["result"]["turn_indices"]
+        .as_array()
+        .ok_or_else(invalid)?;
+    let mut limit = query.turn_ids.len();
+    if limit > MAX_WORKSPACE_AGENT_TURNS || indices.len() > limit {
+        return Err(invalid());
+    }
+    let mut positions = Vec::with_capacity(indices.len());
+    for index in indices {
+        let i = index
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|i| *i < limit)
+            .ok_or_else(invalid)?;
+        positions.push(i);
+        limit = i;
+    }
+    let expected = json!({
+        "source_id":source_id,"scope_id":scope_id,"result":query.result(&positions)
+    });
+    if *envelope != expected {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn actor(auth: &AuthenticatedStableUser) -> aw::Result<PrincipalId> {
     // Reconstruct from the authenticated stable user, not from the request,
     // target service's actor, or any label.
     let actor = aw_store::stable_user_principal(&auth.user_id)?;
-    if actor.as_str() != auth.stable_principal {
+    if auth.method != "device_key" || actor.as_str() != auth.stable_principal {
         return Err(Error::Denied("remote Agent identity mismatch"));
     }
     Ok(actor)
@@ -195,20 +328,34 @@ pub(super) fn response(
     Ok(MachineReadResponse::RemoteWorkspace { workspace })
 }
 
-/// After projection and grant reauthorization, verify the exact branch ACLs
-/// again before publication. A revoked result never leaves the serving owner.
+/// Recheck disclosure before the final device/grant and lease checks.
 pub(super) fn authorize_publication(
     store: &SessionStore,
     auth: &AuthenticatedStableUser,
     workspace_id: &str,
-    response: &MachineReadResponse,
+    projection: Option<&dyn RemoteWorkspaceProjection>,
+    request: &MachineReadRequest,
+    prepared: &MachineReadResponse,
 ) -> aw::Result<()> {
     let MachineReadResponse::RemoteWorkspace {
         workspace: RemoteWorkspaceResponse::View { envelope },
-    } = response
+    } = prepared
     else {
         return Ok(());
     };
+    if let MachineReadRequest::RemoteWorkspace { workspace } = request {
+        if workspace.permission() == RemoteViewPermission::AgentPromptHistory {
+            // A source ACL or private audience can change without a new head.
+            // Recheck the original query, including its source/scope and labels.
+            let current = response(store, auth, workspace_id, projection, workspace)?;
+            return match current {
+                MachineReadResponse::RemoteWorkspace {
+                    workspace: RemoteWorkspaceResponse::View { envelope: fresh },
+                } if fresh == *envelope => Ok(()),
+                _ => Err(Error::Denied("remote prompt authority or snapshot changed")),
+            };
+        }
+    }
     let result = &envelope["result"];
     if result["store_id"].as_str() != Some(store.store_id()?.as_str()) {
         return Err(Error::Denied(
