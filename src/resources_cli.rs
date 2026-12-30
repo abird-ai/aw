@@ -356,6 +356,8 @@ impl AgentMutationArgs {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum AgentCommand {
+    /// Check selected saved Agents for opted-in opening retries without a terminal. May incur charges.
+    RecoverDue(crate::queued_prompt::recovery::Args),
     /// List visible Agents in one Project. Use 'aw project list' for Project refs.
     List {
         #[command(flatten)]
@@ -441,6 +443,7 @@ pub(crate) enum AgentAccessCommand {
 
 pub(crate) fn agent(command: AgentCommand) -> Result<u8> {
     match command {
+        AgentCommand::RecoverDue(args) => return args.run(),
         AgentCommand::Inputs { command } => command.run()?,
         AgentCommand::Admission { target, state } => target.apply(AgentStateChange::Admission {
             state: crate::parse_agent_admission(Some(&state))?,

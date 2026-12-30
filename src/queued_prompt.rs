@@ -1,5 +1,7 @@
 //! Explicit foreground Inputs. Only an exact live control can affect this Turn.
 //! Publishing a follow-up never drives the mailbox.
+pub(super) mod recovery;
+
 use super::{terminal, tui, Error, Host, PersistentSession, PromptSource, Result};
 use aw::input_history::{Origin, Source};
 use aw_store::{
@@ -124,6 +126,19 @@ fn publication(
                     && r.operation == operation
                     && r.state == AgentInputMutationState::Applied
                     && r.input_ids.len() == 1 => Ok(r),
+            Some(HostOperationReceipt::Inputs(r))
+                if r.agent_ref == current
+                    && r.operation == operation
+                    && operation == AgentInputMutationOperation::Send
+                    && matches!(action, "steer" | "interrupt") =>
+            {
+                Err(Error::Conflict(match r.state {
+                    AgentInputMutationState::Rejected => {
+                        "control Send rejected; check the staged Input in /agent-inputs-list"
+                    }
+                    _ => "control publication uncertain; inspect the original Input, do not resend",
+                }))
+            }
             _ => Err(Error::Conflict(
                 "no confirmed Input publication for this key; inspect /agent-inputs-list and /pending",
             )),
@@ -178,28 +193,45 @@ fn control_status(
         "Turn {turn} · {action} {key} · {:?} · not a new Turn",
         fact.state
     );
-    if inspect {
-        if let Some(progress) = saved.handle.control_progress(&fact)? {
-            let result = progress.status;
-            status.push_str(&format!(" · {result:?}{}", answer_status(result)));
-            if let Some(kind) = progress.boundary {
-                status.push_str(&format!(
-                    " · {kind:?} boundary recorded · model: admitted {}, started {}, responses {}",
-                    progress.model_admissions, progress.model_starts, progress.responses
-                ));
-                if progress.not_dispatched != 0 {
-                    status.push_str(&format!(", {} not dispatched", progress.not_dispatched));
-                }
-            } else if result != aw_store::TurnStatus::Running
-                && matches!(
-                    fact.state,
-                    aw_store::AuthoritySteerState::Accepted
-                        | aw_store::AuthoritySteerState::Unknown
-                )
-            {
-                status.push_str(" · application unconfirmed; inspect before resending");
-            }
+    use aw_store::{AuthoritySteerState, TurnAttachment, TurnStatus};
+    if !inspect {
+        status.push_str(&format!(" · check /pending {action} {turn} {key}"));
+        return Ok(status);
+    }
+    let Some(progress) = saved.handle.control_progress(&fact)? else {
+        status.push_str(" · original Turn unavailable; do not resend");
+        return Ok(status);
+    };
+    let result = progress.status;
+    status.push_str(&format!(" · {result:?}{}", answer_status(result)));
+    if progress.provider_dispatch_unknown {
+        status.push_str(" · provider dispatch unknown");
+    }
+    if let Some(kind) = progress.boundary {
+        status.push_str(&format!(
+            " · {kind:?} boundary recorded · model: admitted {}, started {}, responses {}",
+            progress.model_admissions, progress.model_starts, progress.responses
+        ));
+        if progress.not_dispatched != 0 {
+            status.push_str(&format!(", {} not dispatched", progress.not_dispatched));
         }
+        status.push_str(if progress.responses == 0 {
+            " · no confirmed response at this boundary; do not resend"
+        } else {
+            " · a response does not prove the update was answered; check /history"
+        });
+    } else if fact.state == AuthoritySteerState::Accepted && result == TurnStatus::Running {
+        status.push_str(" · application not confirmed yet; wait for settlement");
+    } else if fact.state == AuthoritySteerState::Accepted
+        && matches!(result, TurnStatus::Completed | TurnStatus::Failed)
+        && progress.attachment == TurnAttachment::Attached
+        && !progress.provider_dispatch_unknown
+    {
+        status.push_str(&format!(
+            " · application unconfirmed; do not resend · /pending recover {action} {turn} {key} checks for a proven unused update and copies it to an unsent draft"
+        ));
+    } else {
+        status.push_str(" · inspect the original receipt; do not resend");
     }
     Ok(status)
 }
@@ -455,6 +487,22 @@ impl Host {
         agent.opening_retry_projection(&selected, &last.prompt)
     }
 
+    pub(super) fn prepare_startup_retry(&mut self, turn: u64) -> Result<(String, PromptSource)> {
+        let (prompt, source) = self.prepare_opening_retry(turn, true)?;
+        let PromptSource::DueRetry(due) = &source else {
+            return Err(Error::Protocol("startup retry requires a due claim"));
+        };
+        if due.claim.operation().routing_operation_id.is_some() || self.agent_jobs_owner.is_none() {
+            return Err(Error::Denied(
+                "startup retry requires a direct, bound Agent",
+            ));
+        }
+        if prompt.len() > crate::config::MAX_PROMPT_BYTES {
+            return Err(Error::Limit("prompt exceeds 128 KiB"));
+        }
+        Ok((prompt, source))
+    }
+
     pub(super) fn prepare_opening_retry(
         &mut self,
         turn: u64,
@@ -552,13 +600,29 @@ impl Host {
         args: &str,
         feedback: &mut tui::feedback::Feedback,
     ) -> Result<String> {
-        let mut parts = args.split_whitespace();
-        let (Some(action @ ("pull" | "recover")), Some(id), Some(revision), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(Error::Config(
-                "/pending pull ID REV or /pending recover ID REV".into(),
-            ));
+        let fields = args.split_whitespace().take(5).collect::<Vec<_>>();
+        let (action, id, revision) = match fields.as_slice() {
+            ["recover", action @ ("steer" | "interrupt"), turn, key] => {
+                let intent = control_intent(action, number(turn)?)?;
+                let (add, send) = keys(action, key)?;
+                self.verify_project()?;
+                let text = self.stored()?.handle.stale_control_draft(
+                    &add,
+                    &send,
+                    &intent,
+                    self.pending_writer_epoch()?,
+                )?;
+                feedback.line(format_args!(
+                    "Unused {action} {key} from Turn {turn} · unsent draft only · receipts and inspection holds unchanged."
+                ));
+                return Ok(text);
+            }
+            [action @ ("pull" | "recover"), id, revision] => (*action, *id, *revision),
+            _ => {
+                return Err(Error::Config(
+                    "/pending pull ID REV, /pending recover ID REV or /pending recover steer|interrupt TURN KEY".into(),
+                ))
+            }
         };
         let revision = number(revision)?;
         let handle = &self.stored()?.handle;

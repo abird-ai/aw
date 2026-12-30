@@ -5,6 +5,8 @@
 //! AuthoritySegment application; these facts only prove custody/admission and
 //! prevent replay after ambiguous delivery.
 
+mod stale;
+
 use crate::{
     audit, branch_in, context, db, principal_is_session_owner, retain_current_fact,
     workspace_writer, ActorAudit, Error, ParticipantInputAdmission, PrincipalId, Result,
@@ -202,6 +204,8 @@ impl SteeringProof {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ControlProgress {
     pub status: crate::TurnStatus,
+    pub attachment: crate::TurnAttachment,
+    pub provider_dispatch_unknown: bool,
     pub boundary: Option<AuthorityBoundaryKind>,
     pub model_admissions: usize,
     pub model_starts: usize,
@@ -245,6 +249,8 @@ impl crate::SessionHandle {
             };
             let mut progress = ControlProgress {
                 status: run.status,
+                attachment: run.attachment,
+                provider_dispatch_unknown: run.provider_dispatch_unknown,
                 boundary: None,
                 model_admissions: 0,
                 model_starts: 0,
@@ -915,19 +921,25 @@ impl SessionStore {
         {
             return Err(Error::Conflict("AuthoritySteer payload receipt changed"));
         }
+        let payload = self.read_steer_text(fact)?;
+        db(tx.commit())?;
+        Ok(ClaimedAuthoritySteer {
+            fact: fact.clone(),
+            payload,
+        })
+    }
+
+    // Call only under the writer after verifying current Accepted custody.
+    fn read_steer_text(&self, fact: &AuthoritySteerFact) -> Result<Zeroizing<String>> {
         let bytes = self.existing_local_secret_store()?.get(&fact.payload_ref)?;
         if hash_payload(&bytes) != fact.payload_sha256 {
             return Err(Error::Denied(
                 "AuthoritySteer encrypted payload hash changed",
             ));
         }
-        db(tx.commit())?;
-        let text = String::from_utf8(bytes.to_vec())
+        let text = std::str::from_utf8(&bytes)
             .map_err(|_| Error::Denied("AuthoritySteer payload is not UTF-8"))?;
-        Ok(ClaimedAuthoritySteer {
-            fact: fact.clone(),
-            payload: Zeroizing::new(text),
-        })
+        Ok(Zeroizing::new(text.to_owned()))
     }
 }
 

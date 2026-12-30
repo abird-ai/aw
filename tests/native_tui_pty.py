@@ -1192,7 +1192,12 @@ class NativeTerminal(unittest.TestCase):
             with self.subTest(action=action):
                 self.check_live_input(action)
 
-    def check_live_input(self, action):
+    def test_stale_control_recovers_only_a_literal_unsent_draft(self):
+        for action in ("steer", "interrupt"):
+            with self.subTest(action=action):
+                self.check_live_input(action, stale=True)
+
+    def check_live_input(self, action, *, stale=False):
         requests = []
         started, release = Event(), Event()
 
@@ -1201,8 +1206,8 @@ class NativeTerminal(unittest.TestCase):
                 started.set()
                 release.wait(25)
 
-        url = self.serve_ollama(requests, dict(name="read", arguments=dict(path="example.txt")),
-                                before_reply=stall_first)
+        first_call = None if stale else dict(name="read", arguments=dict(path="example.txt"))
+        url = self.serve_ollama(requests, first_call, before_reply=stall_first)
         self.launch("--tui-mode", "compat", "--tools-mode", "read-only", "--tools-allow", "read",
                     unconfigured=True, config=(
                         'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
@@ -1214,11 +1219,31 @@ class NativeTerminal(unittest.TestCase):
         try:
             self.assertTrue(started.wait(6))
             self.expect(b"/pending show later", b"/queue later ReviewLater\r")
-            self.expect(b"Accepted", f"/{action} focus ChangeFocus\r".encode())
+            update = "/pending hold" if stale else "ChangeFocus"
+            self.expect(b"Accepted", f"/{action} focus {update}\r".encode())
             self.assertEqual(len(requests), 1)
         finally:
             release.set()
         self.expect(prompt)
+        recover = f"/pending recover {action} 1 focus".encode()
+        if stale:
+            # The opening reply finished without a second boundary. Reading
+            # the separate control doesn't retire it or drive the follow-up.
+            for _ in range(2):
+                start = len(self.output)
+                self.expect(prompt, f"/pending {action} 1 focus\r".encode())
+                self.assertIn(b"Accepted", self.output[start:])
+                self.assertIn(recover, self.output[start:])
+                self.expect(prompt + b"//pending hold", recover + b"\r")
+                self.expect(prompt, b"\x15")
+            start = len(self.output)
+            self.expect(prompt, b"/pending show later\r")
+            self.assertIn(b"/pending run later ", self.output[start:])
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+            self.assertEqual(len(requests), 1)
+            self.assertNotIn(update, json.dumps(requests))
+            return
         self.assertEqual(len(requests), 2)
         self.assertIn("ChangeFocus", json.dumps(requests[1][1]))
         self.assertNotIn("ReviewLater", json.dumps(requests))
@@ -1231,7 +1256,8 @@ class NativeTerminal(unittest.TestCase):
             self.assertIn(marker, self.output[start:])
             if marker == b"Applied":
                 self.assertIn(b"model: admitted 1, started 1, responses 1", self.output[start:])
-        for line, marker in [(f"/{action} stale NoFallback".encode(), b"require a live saved Turn"),
+        for line, marker in [(recover, b"inspect, do not resend"),
+                             (f"/{action} stale NoFallback".encode(), b"require a live saved Turn"),
                              (b"/pending show stale", b"no confirmed Input publication")]:
             start = len(self.output)
             self.expect(prompt, line + b"\r")
@@ -1410,13 +1436,13 @@ class NativeTerminal(unittest.TestCase):
         command(b"StartHere", b"OfflineAnswer")
         return command, queue, reopen
 
-    def start_refused_opening(self, url, *args, retry_last=False, initial_ms=1):
+    def start_refused_opening(self, url, *args, retry_last=False, initial_ms=1, attempts=2):
         # Bound, not listening: an actual refusal at the same destination.
         self.launch(*args, unconfigured=True, config=(
             'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
             f'base_url="{url.decode()}"\nmodel="fixture"\n'
             '[model_policy.organization.scheduled_retry]\nautonomous=true\n'
-            f'initial_ms={initial_ms}\nmax_attempts=2\nmax_elapsed_ms=60000\n'
+            f'initial_ms={initial_ms}\nmax_attempts={attempts}\nmax_elapsed_ms=60000\n'
             + ('restart="retry-last"\n' if retry_last else '')
         ))
         prompt = "› ".encode()
@@ -1473,6 +1499,114 @@ class NativeTerminal(unittest.TestCase):
 
         database = home / ".local/state/abird/aw/sessions.sqlite3"
         return reopen, database.as_uri() + "?mode=ro"
+
+    def test_named_recovery_keeps_going_past_an_unavailable_agent(self):
+        requests = []
+        self.start_cold_retry(requests)
+        home = self.home.resolve()
+        reference, = re.findall(rb"Agent (/d:\S+)", self.output)
+        cmd = [AW, "agent", "recover-due", "--tools-mode", "off"]
+        missing = reference.decode().rsplit("/a:", 1)[0] + "/a:missing"
+        def run(*refs):
+            return subprocess.run([*cmd, *refs], cwd=home, env={"HOME": str(home)},
+                                  input=b"DoNotSend\n", capture_output=True, timeout=10)
+        self.assertNotEqual(run(reference, reference).returncode, 0)
+        self.assertEqual(requests, [])
+        result = run(missing, reference)
+        self.assertEqual((result.returncode, result.stdout), (1, b""), result.stderr)
+        self.assertIn(b"Completed", result.stderr)
+        self.assertEqual(run(reference).returncode, 0)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
+
+    def test_named_recovery_waits_for_renewal_under_a_monthly_ceiling(self):
+        requests = []
+        _, database = self.start_cold_retry(requests)
+        home = self.home.resolve()
+        reference, = re.findall(rb"Agent (/d:\S+)", self.output)
+        config = self.config.read_text()
+        reset = int(time.time()) + 5
+
+        def follow(monthly):
+            self.config.write_text(config + (
+                '[[chat_budget]]\nscope="session"\nattempts=1\n'
+                f'period={{interval={{seconds=3600,anchor_seconds={reset % 3600}}}}}\n'
+                f'[[chat_budget]]\nscope="store"\nattempts={monthly}\nperiod="monthly"\n'
+            ))
+            return subprocess.run([AW, "agent", "recover-due", "--tools-mode", "off", "--agent-follow", reference],
+                                  cwd=home, env={"HOME": str(home)}, input=b"", capture_output=True, timeout=12)
+
+        # Even across the Session reset, a zero parent allowance can never fit.
+        blocked = follow(0)
+        self.assertEqual(blocked.returncode, 1, blocked.stderr)
+        self.assertEqual(requests, [])
+        self.assertLess(time.time(), reset)
+        allowed = follow(2)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn(b"waiting for retry", allowed.stderr)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
+        with closing(sqlite3.connect(database, uri=True)) as db:
+            started, = db.execute("SELECT started_at FROM runs WHERE startup_retry=1").fetchone()
+            self.assertGreaterEqual(started, reset * 1_000_000)
+
+    def test_named_recovery_releases_owner_and_obeys_stop(self):
+        requests = []
+        reopen, database = self.start_cold_retry(requests, initial_ms=4000)
+        home = self.home.resolve()
+        reference, = re.findall(rb"Agent (/d:\S+)", self.output)
+        cmd = [AW, "agent", "recover-due", "--tools-mode", "off", "--agent-follow", reference.decode()]
+        with subprocess.Popen(cmd, cwd=home, env={"HOME": str(home)}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as worker:
+            self.assertTrue(select.select([worker.stderr], [], [], 6)[0])
+            self.assertIn(b"waiting for retry", worker.stderr.readline())
+            reopen()
+            prompt = "› ".encode()
+            self.expect(prompt)
+            self.expect(prompt, b"/pending stop 1\r")
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+            out, err = worker.communicate(timeout=10)
+            self.assertEqual((worker.returncode, out), (0, b""), err)
+            self.assertIn(b"no pending", err)
+        self.assertEqual(requests, [])
+        with closing(sqlite3.connect(database, uri=True)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone(), (1,))
+
+    def test_named_recovery_follows_only_the_refused_operation_without_a_terminal(self):
+        requests = []
+
+        def refused(url):
+            self.start_refused_opening(url, "--tui-mode", "compat", "--tools-mode", "off",
+                                       retry_last=True, attempts=3, initial_ms=800)
+            self.expect("› ".encode(), b"/status\r")
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+            reference, = re.findall(rb"Agent (/d:\S+)", self.output)
+            home = self.home.resolve()
+            cmd = [AW, "agent", "recover-due", "--tools-mode", "off", "--agent-follow", reference.decode()]
+            nonlocal worker
+            worker = subprocess.Popen(cmd, cwd=home, env={"HOME": str(home)}, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            self.addCleanup(worker.__exit__, None, None, None)
+            self.addCleanup(lambda: worker.kill() if worker.poll() is None else None)
+            worker.stdin.write(b"DoNotSend\n")
+            # Keep the destination closed through the second recorded refusal.
+            for marker in (b"waiting for retry", b"Failed", b"waiting for retry"):
+                self.assertTrue(select.select([worker.stderr], [], [], 6)[0])
+                self.assertIn(marker, worker.stderr.readline())
+
+        worker = None
+        self.serve_ollama(requests, before_listen=refused)
+        out, err = worker.communicate(timeout=10)
+        self.assertEqual((worker.returncode, out), (0, b""), err)
+        self.assertIn(b"Completed", err)
+        self.assertNotIn(b"RetryMe", err)
+        self.assertNotIn(b"OfflineAnswer", err)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["RetryMe"])
+        database = self.home / ".local/state/abird/aw/sessions.sqlite3"
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute(
+                "SELECT count(DISTINCT operation_id),count(*),max(attempt_no),sum(startup_retry) FROM runs"
+            ).fetchone(), (1, 3, 3, 2))
 
     def test_cold_startup_wait_disarms_on_input_and_retries_once_when_idle(self):
         requests = []

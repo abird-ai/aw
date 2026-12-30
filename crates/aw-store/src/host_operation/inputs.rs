@@ -51,6 +51,55 @@ pub(super) fn receipt_and_result_in(
 pub(crate) struct HostInputOperation(HostOperation);
 
 impl HostInputOperation {
+    /// The owner must have added, last edited and published this single
+    /// control from this Agent to itself. Never trust a caller-built receipt.
+    pub(crate) fn self_control_in(
+        c: &Connection,
+        actor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        add_key: &str,
+        send_key: &str,
+        intent: &crate::AgentInputIntent,
+    ) -> Result<(u64, String)> {
+        let reference = agent_owner::canonical_ref(c, agent)?;
+        let denied = || Error::Denied("expected the owner's original self-sent control");
+        let lookup = |key: &str, kind| {
+            let (_, locator) = super::origin_locator_in(c, actor, &reference, key)?
+                .filter(|(session, l)| {
+                    session == agent.session
+                        && l.origin_branch == agent.branch
+                        && l.target_session == agent.session
+                        && l.target_branch == agent.branch
+                        && l.kind == kind
+                })
+                .ok_or_else(denied)?;
+            let original: String = crate::db(c.query_row(
+                "SELECT actor FROM audit WHERE session_id=?1 AND action=?2
+                 AND json_extract(data_json,'$.request_id')=?3",
+                rusqlite::params![agent.session, super::ACTION, locator.request_id],
+                |row| row.get(0),
+            ))?;
+            if original != actor.as_str() {
+                return Err(denied());
+            }
+            let (receipt, result) = receipt_and_result_in(c, &reference, &locator)?;
+            Ok((receipt, result, locator.caller_user))
+        };
+        let (added, _, _) = lookup(add_key, HostOperationKind::InputsAdd)?;
+        let (sent, result, user) = lookup(send_key, HostOperationKind::InputsSend)?;
+        let request = sent.control_request(intent)?;
+        let item = &result["sent"][0];
+        if added.input_ids != sent.input_ids
+            || added.resulting_revision >= sent.resulting_revision
+            || item["creator"] != user
+            || item["last_editor"] != user
+            || item["intent"] != serde_json::json!(intent)
+        {
+            return Err(denied());
+        }
+        Ok(request)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         store: &SessionStore,

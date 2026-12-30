@@ -214,14 +214,7 @@ impl AgentInputMutationReceipt {
         self.control_fact(store, actor, session, &AgentInputIntent::Steer { turn })
     }
 
-    /// Inspect one published steer or interrupt by its original intent and Turn.
-    pub fn control_fact(
-        &self,
-        store: &SessionStore,
-        actor: &PrincipalId,
-        session: &str,
-        intent: &AgentInputIntent,
-    ) -> Result<crate::AuthoritySteerFact> {
+    pub(crate) fn control_request(&self, intent: &AgentInputIntent) -> Result<(u64, String)> {
         let [id] = self.input_ids.as_slice() else {
             return Err(Error::Conflict("expected a single staged control"));
         };
@@ -232,6 +225,18 @@ impl AgentInputMutationReceipt {
             return Err(Error::Conflict("staged Send has not been published"));
         }
         let request = runtime_request_id(&self.request_id, &self.agent_ref, id, intent.stored().0);
+        Ok((turn, request))
+    }
+
+    /// Inspect one published steer or interrupt by its original intent and Turn.
+    pub fn control_fact(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        session: &str,
+        intent: &AgentInputIntent,
+    ) -> Result<crate::AuthoritySteerFact> {
+        let (turn, request) = self.control_request(intent)?;
         let fact = store.authority_steer_fact(actor, session, &request)?;
         if fact.request.turn_id != turn
             || fact.request.canonical_target != format!("{}/t:{turn}", self.agent_ref)
@@ -670,7 +675,7 @@ fn staged_text<'a>(bytes: &'a [u8], digest: &str) -> Result<&'a str> {
         .map_err(|_| Error::Storage("staged Agent input payload is not UTF-8"))
 }
 
-fn validate_text(text: &str) -> Result<()> {
+pub(crate) fn validate_text(text: &str) -> Result<()> {
     if text.is_empty()
         || text.len() > MAX_TEXT_BYTES
         || text.contains('\0')

@@ -2655,13 +2655,14 @@ fn install_owner_budgets(
 }
 
 fn run_agent(args: RunArgs) -> Result<u8> {
-    run_agent_with_shell_containment(args, aw::context::local_shell_containment_from_env()?, None)
+    run_agent_with_shell_containment(args, aw::context::local_shell_containment_from_env()?, None, None)
 }
 
 fn run_agent_with_shell_containment(
     mut args: RunArgs,
     local_shell_containment: aw_tools_adapter::process::ContainmentRequirement,
     opening_owner: Option<(SessionStore, aw_agent_core::ExtensionRegistry)>,
+    recovery: Option<&mut queued_prompt::recovery::Target>,
 ) -> Result<u8> {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     if args.agent_recover_due.is_some() && !tty {
@@ -4642,6 +4643,9 @@ fn run_agent_with_shell_containment(
         )
         .map(|()| 0);
     }
+    if let Some(target) = recovery {
+        return target.check(&mut host);
+    }
     if let Some(mode) = args.agent_recover_due {
         host.stored()?;
         #[cfg(feature = "routing")]
@@ -4722,6 +4726,7 @@ fn run_schedule_due(args: ScheduleRunDueCliArgs) -> Result<u8> {
         args.into_run(due.run_id().to_owned()),
         local_shell_containment,
         Some((store.clone(), definitions)),
+        None,
     );
     let settle = store.schedule_finish_run_due(due, result.as_ref().err());
     match result {
@@ -8624,6 +8629,7 @@ impl Host {
         match args.split_whitespace().take(7).collect::<Vec<_>>().as_slice() {
             [] => {
                 feedback.line(format_args!("Future admission · {:?}", snapshot.admission));
+                feedback.line(format_args!("Check a live update: /pending steer TURN KEY or /pending interrupt TURN KEY · acceptance is not application."));
                 let activity = handle.input_activity()?;
                 let describe = queued_prompt::describe_execution;
                 if let Some(last) = activity.latest_run {
@@ -8631,6 +8637,9 @@ impl Host {
                 }
                 if activity.needs_reconciliation {
                     feedback.line(format_args!("Inspection required before execution · check effects; no work repeated."));
+                }
+                if let Some(notice) = handle.head_recovery_notice()? {
+                    feedback.line(format_args!("Recovery · {}", terminal::safe_text(&notice)));
                 }
                 self.describe_budget(saved, &snapshot, feedback)?;
                 let waits = saved.retry_handle(&self.file_config)?.pending_retries(33)?;
@@ -8686,7 +8695,8 @@ impl Host {
                     } else if wait.policy_blocked {
                         "blocked by current retry limits".to_owned()
                     } else {
-                        has_wait = true;
+                        has_wait |= wait.at_head && snapshot.admission == AgentAdmission::Open
+                            && !activity.needs_reconciliation;
                         let status = if wait.claimed { "claimed, not started" } else { "scheduled" };
                         let mut timing = format!("{status} · {}", Self::relative_deadline(wait.due_at));
                         if let Some(end) = wait.deadline_at {
@@ -8695,8 +8705,10 @@ impl Host {
                         timing
                     };
                     feedback.line(format_args!(
-                        "Turn {} · attempt {} {state} · unknown usage: {} · /pending stop {}",
-                        wait.turn, wait.next_attempt, wait.unknown_attempts, wait.turn,
+                        "Turn {} · attempt {} {state} · limit {}{} · unknown usage: {} · /pending stop {}",
+                        wait.turn, wait.next_attempt, wait.max_attempts,
+                        if wait.at_head { "" } else { " · not the current head" },
+                        wait.unknown_attempts, wait.turn,
                     ));
                 }
                 if has_wait {
@@ -10123,18 +10135,7 @@ fn interactive(
             }
             Some(AgentStart::Retry(turn)) => {
                 // Never command input, recall or a fallback draft. Recheck this Turn only.
-                let (prompt, source) = host.terminal_input(|host| host.prepare_opening_retry(turn, true))?;
-                let PromptSource::DueRetry(due) = &source else {
-                    return Err(Error::Protocol("startup retry requires a due claim"));
-                };
-                if due.claim.operation().routing_operation_id.is_some()
-                    || host.agent_jobs_owner.is_none()
-                {
-                    return Err(Error::Denied("startup retry requires a direct, bound Agent"));
-                }
-                if prompt.len() > config::MAX_PROMPT_BYTES {
-                    return Err(Error::Limit("prompt exceeds 128 KiB"));
-                }
+                let (prompt, source) = host.terminal_input(|host| host.prepare_startup_retry(turn))?;
                 let editor = stream(&mut host, &profiles, &mut presenter, prompt, source)?;
                 draft = editor.text().to_owned();
                 preserved_editor = Some(editor);
