@@ -384,7 +384,7 @@ enum TopCommand {
     },
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 #[command(next_help_heading = "Provider & model")]
 pub(crate) struct ProviderCliArgs {
     /// Optional explicit project trust/admission, named prompts and themes.
@@ -466,7 +466,7 @@ impl Default for ProviderCliArgs {
     }
 }
 
-#[derive(clap::Args, Debug, Default)]
+#[derive(clap::Args, Clone, Debug, Default)]
 #[command(next_help_heading = "Tools & execution")]
 pub(crate) struct LocalToolSelection {
     /// Tool grant mode: off, read-only, rw, full. History never restores grants.
@@ -492,7 +492,7 @@ pub(crate) struct LocalToolSelection {
     bash: Option<PathBuf>,
 }
 
-#[derive(clap::Args, Debug, Default)]
+#[derive(clap::Args, Clone, Debug, Default)]
 #[command(next_help_heading = "Tools & execution")]
 pub(crate) struct ToolCliArgs {
     #[command(flatten)]
@@ -568,7 +568,7 @@ struct AgentStartupArgs {
     agent_ref: Option<aw_control::wire::AgentRef>,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 #[command(next_help_heading = "Sessions & target")]
 pub(crate) struct TargetCliArgs {
     /// Durable Workspace selector for this run/owner.
@@ -1273,8 +1273,11 @@ pub(crate) struct PipelineResumeCliArgs {
 }
 
 #[cfg(feature = "pipelines")]
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Clone, Debug)]
 pub(crate) struct ScheduleRunDueCliArgs {
+    /// Drive up to this many distinct schedules at the same cutoff, once each.
+    #[arg(long = "schedule-limit", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=64))]
+    limit: u8,
     #[command(flatten)]
     pub(crate) provider: ProviderCliArgs,
     #[command(flatten)]
@@ -1284,8 +1287,9 @@ pub(crate) struct ScheduleRunDueCliArgs {
 }
 
 #[cfg(feature = "pipelines")]
-#[derive(Clone, Debug)]
-enum PipelineInvocation {
+#[derive(Debug)]
+enum PipelineInvocation<'a> {
+    Scheduled(&'a aw_store::ScheduleRunDue),
     Start {
         pipeline: String,
         revision: Option<String>,
@@ -1650,7 +1654,7 @@ pub(crate) struct RunArgs {
     #[cfg(feature = "routing")]
     route_lineage: String,
     #[cfg(feature = "pipelines")]
-    pipeline: Option<PipelineInvocation>,
+    pipeline: Option<PipelineInvocation<'static>>,
 }
 
 impl RunArgs {
@@ -2077,8 +2081,8 @@ impl PipelineResumeCliArgs {
 
 #[cfg(feature = "pipelines")]
 impl ScheduleRunDueCliArgs {
-    fn into_run(self, run_id: String) -> RunArgs {
-        let mut run = RunArgs::compose(
+    fn into_run(self) -> RunArgs {
+        RunArgs::compose(
             Vec::new(),
             true,
             false,
@@ -2091,9 +2095,7 @@ impl ScheduleRunDueCliArgs {
             None,
             false,
             false,
-        );
-        run.pipeline = Some(PipelineInvocation::Resume { run_id });
-        run
+        )
     }
 }
 
@@ -2658,10 +2660,17 @@ fn run_agent(args: RunArgs) -> Result<u8> {
     run_agent_with_shell_containment(args, aw::context::local_shell_containment_from_env()?, None, None)
 }
 
+struct ScheduleOpening<'a> {
+    store: &'a SessionStore,
+    definitions: aw_agent_core::ExtensionRegistry,
+    #[cfg(feature = "pipelines")]
+    due: &'a aw_store::ScheduleRunDue,
+}
+
 fn run_agent_with_shell_containment(
     mut args: RunArgs,
     local_shell_containment: aw_tools_adapter::process::ContainmentRequirement,
-    opening_owner: Option<(SessionStore, aw_agent_core::ExtensionRegistry)>,
+    opening_owner: Option<ScheduleOpening<'_>>,
     recovery: Option<&mut queued_prompt::recovery::Target>,
 ) -> Result<u8> {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -3273,6 +3282,8 @@ fn run_agent_with_shell_containment(
         && args.prompt.is_empty();
     #[cfg(not(feature = "workspace"))]
     let browse_workspace = false;
+    #[cfg(feature = "pipelines")]
+    let scheduled = opening_owner.as_ref().map(|opening| opening.due);
     let mut budget_owner = None;
     let mut store = if !using_jsonl
         && (opening_owner.is_some() || managing
@@ -3291,16 +3302,21 @@ fn run_agent_with_shell_containment(
         let path = directory
             .as_deref()
             .ok_or(Error::Denied("state disabled"))?;
+        let schedule_owner = opening_owner.is_some();
         let (store, definitions) = match opening_owner {
-            Some((store, definitions)) => {
-                if store.directory() != Some(path.canonicalize()?.as_path()) {
+            Some(opening) => {
+                if opening.store.directory() != Some(path.canonicalize()?.as_path()) {
                     return Err(Error::Conflict("schedule SQLite authority changed"));
                 }
-                (store, definitions)
+                (opening.store.clone(), opening.definitions)
             }
             None => sessions::open_sqlite_owner_with_definitions(path)?,
         };
-        budget_owner = install_owner_budgets(&store, &file_config)?;
+        if schedule_owner {
+            store.ensure_chat_budgets(&file_config.chat_budget)?;
+        } else {
+            budget_owner = install_owner_budgets(&store, &file_config)?;
+        }
         #[cfg(feature = "workspace")]
         {
             native_sandbox_definitions = args
@@ -4491,7 +4507,10 @@ fn run_agent_with_shell_containment(
         return Ok(0);
     }
     #[cfg(feature = "pipelines")]
-    if let Some(invocation) = args.pipeline.clone() {
+    if let Some(invocation) = scheduled
+        .map(PipelineInvocation::Scheduled)
+        .or(args.pipeline.take())
+    {
         return run_pipeline_invocation(&mut host, invocation);
     }
     #[cfg(all(feature = "net", target_os = "linux"))]
@@ -4716,33 +4735,31 @@ fn run_schedule_due(args: ScheduleRunDueCliArgs) -> Result<u8> {
         .as_micros()
         .min(i64::MAX as u128) as i64;
     let (store, definitions) = sessions::open_sqlite_owner_with_definitions(&state)?;
-    let Some(due) = store.schedule_claim_run_due(&actor, at)? else {
+    // One owner and one cutoff. Only a verified pre-intent wait yields
+    // to another schedule. Each admitted pipeline prints its own result.
+    let mut status = 0;
+    let count = store.schedule_run_due_sweep(&actor, at, args.limit.into(), |due| {
+        let code = run_agent_with_shell_containment(
+            args.clone().into_run(),
+            local_shell_containment,
+            Some(ScheduleOpening {
+                store: &store,
+                definitions: definitions.clone(),
+                due,
+            }),
+            None,
+        )?;
+        status = status.max(code);
+        Ok(())
+    })?;
+    if count == 0 {
         print_json(&serde_json::json!({"due":false}))?;
-        return Ok(0);
-    };
-    // Do not release owner.lock between the occurrence claim, dispatch and
-    // factual settlement. A reopened Store is not the claiming owner.
-    let result = run_agent_with_shell_containment(
-        args.into_run(due.run_id().to_owned()),
-        local_shell_containment,
-        Some((store.clone(), definitions)),
-        None,
-    );
-    let settle = store.schedule_finish_run_due(due, result.as_ref().err());
-    match result {
-        Ok(code) => {
-            settle?;
-            Ok(code)
-        }
-        Err(error) => {
-            let _ = settle;
-            Err(error)
-        }
     }
+    Ok(status)
 }
 
 #[cfg(feature = "pipelines")]
-fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> Result<u8> {
+fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation<'_>) -> Result<u8> {
     host.state_dir.as_deref().ok_or(Error::Denied(
         "pipeline execution requires durable SQLite state",
     ))?;
@@ -4756,7 +4773,8 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
     }
     let store = host.sqlite_store()?;
     let actor = sessions::actor(&host.context, false)?;
-    let run = match invocation {
+    let (run_id, due) = match invocation {
+        PipelineInvocation::Scheduled(due) => (due.run_id().to_owned(), Some(due)),
         PipelineInvocation::Start {
             pipeline,
             revision,
@@ -4771,7 +4789,7 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                 ),
                 None => (None, None),
             };
-            store.pipeline_admit_manual(
+            let run = store.pipeline_admit_manual(
                 &actor,
                 &pipeline,
                 revision.as_deref(),
@@ -4780,7 +4798,8 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                 &input,
                 session,
                 branch.as_deref(),
-            )?
+            )?;
+            (run.id, None)
         }
         PipelineInvocation::Resume { run_id } => {
             let run = store.pipeline_run(&actor, &run_id)?;
@@ -4798,11 +4817,11 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                     ));
                 }
             }
-            run
+            (run_id, None)
         }
     };
     loop {
-        let directive = store.pipeline_next_prepared(&actor, &run.id, |input, original| {
+        let prepare = |input: &str, original: Option<(&str, &str)>| {
             if let Some((session, branch)) = original {
                 let saved = host.stored()?;
                 if saved.handle.session_id() != session || saved.handle.branch()?.id != branch {
@@ -4816,6 +4835,9 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
             if !store.shares_owner(&saved.store) {
                 return Err(Error::Conflict("pipeline Agent changed SQLite owner"));
             }
+            if due.is_some() && saved.actor != actor {
+                return Err(Error::Denied("scheduled Agent changed Actor"));
+            }
             Ok(aw_store::PipelineAgentTarget {
                 session_id: saved.handle.session_id().to_owned(),
                 branch_id: saved.handle.branch()?.id,
@@ -4827,17 +4849,21 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                     .harness_execution_pin()
                     .cloned(),
             })
-        })?;
+        };
+        let directive = match due {
+            Some(due) => store.pipeline_next_due_prepared(&actor, due, prepare)?,
+            None => store.pipeline_next_prepared(&actor, &run_id, prepare)?,
+        };
         match directive {
             aw_store::PipelineDirective::Completed { run: completed } => {
                 print_json(
-                    &serde_json::json!({"run":completed,"steps":store.pipeline_steps(&actor,&run.id)?}),
+                    &serde_json::json!({"run":completed,"steps":store.pipeline_steps(&actor,&run_id)?}),
                 )?;
                 return Ok(0);
             }
             aw_store::PipelineDirective::Failed { run: failed } => {
                 print_json(
-                    &serde_json::json!({"run":failed,"steps":store.pipeline_steps(&actor,&run.id)?}),
+                    &serde_json::json!({"run":failed,"steps":store.pipeline_steps(&actor,&run_id)?}),
                 )?;
                 return Ok(1);
             }
@@ -4846,7 +4872,7 @@ fn run_pipeline_invocation(host: &mut Host, invocation: PipelineInvocation) -> R
                 approval,
             } => {
                 print_json(
-                    &serde_json::json!({"run":waiting,"approval":approval,"steps":store.pipeline_steps(&actor,&run.id)?}),
+                    &serde_json::json!({"run":waiting,"approval":approval,"steps":store.pipeline_steps(&actor,&run_id)?}),
                 )?;
                 return Ok(0);
             }
@@ -8107,8 +8133,11 @@ impl Host {
             let selected = self.retry_selection(saved, &op.identity, op.routing_operation_id.as_deref())?;
             if let Some(expected) = due.claim.startup_projection() {
                 let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
-                if selected.identity() != &op.identity || !options.is_empty()
-                    || agent.opening_retry_projection(&selected, &text)? != expected {
+                let actual = match due.claim.tool_turn() {
+                    Some(turn) => agent.tool_retry_projection(&selected, turn)?,
+                    None => agent.opening_retry_projection(&selected, &text)?,
+                };
+                if selected.identity() != &op.identity || !options.is_empty() || actual != expected {
                     return Err(Error::Denied("startup retry changed after selection"));
                 }
             }

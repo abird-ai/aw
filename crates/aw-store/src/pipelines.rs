@@ -1149,7 +1149,7 @@ impl SessionStore {
     }
 
     pub fn pipeline_next(&self, actor: &PrincipalId, run_id: &str) -> Result<PipelineDirective> {
-        self.pipeline_advance(actor, run_id, None)
+        self.pipeline_advance(actor, run_id, None, None)
     }
 
     /// Resolve the local Agent outside the writer lock, then commit its target,
@@ -1161,13 +1161,25 @@ impl SessionStore {
         run_id: &str,
         mut prepare: impl FnMut(&str, Option<(&str, &str)>) -> Result<PipelineAgentTarget>,
     ) -> Result<PipelineDirective> {
-        self.pipeline_advance(actor, run_id, Some(&mut prepare))
+        self.pipeline_advance(actor, run_id, None, Some(&mut prepare))
+    }
+
+    /// Drive the claimed occurrence, not an ordinary resume by public run ID.
+    /// Keep the original handoff through every step and return it at settlement.
+    pub fn pipeline_next_due_prepared(
+        &self,
+        actor: &PrincipalId,
+        due: &ScheduleRunDue,
+        mut prepare: impl FnMut(&str, Option<(&str, &str)>) -> Result<PipelineAgentTarget>,
+    ) -> Result<PipelineDirective> {
+        self.pipeline_advance(actor, due.run_id(), Some(due), Some(&mut prepare))
     }
 
     fn pipeline_advance(
         &self,
         actor: &PrincipalId,
         run_id: &str,
+        due: Option<&ScheduleRunDue>,
         prepare: Option<&mut dyn FnMut(&str, Option<(&str, &str)>) -> Result<PipelineAgentTarget>>,
     ) -> Result<PipelineDirective> {
         let mut c = self.connection()?;
@@ -1195,6 +1207,9 @@ impl SessionStore {
             let attempt = attempt_row(&tx, &attempt_id)?;
             db(tx.commit())?;
             return Ok(PipelineDirective::UnknownExternal { run, attempt });
+        }
+        if let Some(due) = due {
+            due.require_current(self, &tx, actor)?;
         }
         let at = now();
         if at > run.deadline_at {
@@ -1308,6 +1323,11 @@ impl SessionStore {
                         writer = self.connection()?;
                         let tx =
                             db(writer.transaction_with_behavior(TransactionBehavior::Immediate))?;
+                        // Local preparation ran outside SQLite. Neither pause/resume
+                        // nor a binding revision change mutates the pipeline cursor.
+                        if let Some(due) = due {
+                            due.require_current(self, &tx, actor)?;
+                        }
                         let (_, current) = authorize_run(&tx, actor, run_id)?;
                         if current != run || now() > current.deadline_at {
                             return Err(Error::Conflict(

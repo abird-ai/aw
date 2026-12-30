@@ -505,6 +505,28 @@ impl aw_host::service::InputOwner for Service {
     }
 }
 
+// A plain Queue driver cannot replace a delegation's budget journal. A
+// history-only fork is not the child lifecycle branch.
+pub(crate) fn require_ordinary_driver(
+    store: &SessionStore,
+    actor: &PrincipalId,
+    session: &str,
+    branch: &str,
+) -> Result<()> {
+    let Some(child) = store.subagent_for_child_session(actor, session)? else {
+        return Ok(());
+    };
+    if matches!(child.state.as_str(), "admitted" | "running" | "interrupted") {
+        let (binding, _) = store.agent_constructor_child(actor, &child.id)?;
+        if binding.branch_id == branch {
+            return Err(Error::Conflict(
+                "delegated Agent requires its original live worker; inspect interrupted work",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Service {
     /// Attribute only controls committed through this host's clone.
     /// The Runtime must still accept the exact original Turn and segment.
@@ -2826,6 +2848,26 @@ impl Service {
             selection.identity(),
             aw_store::QueueDriverInput::Followup(sent),
         )
+    }
+
+    pub(crate) fn require_ordinary_driver(&self) -> Result<()> {
+        require_ordinary_driver(&self.store, &self.owner, &self.session, &self.branch)
+    }
+
+    pub(crate) fn verify_queue_driver(
+        &self,
+        agent: &Agent,
+        identity: &aw_agent_core::InvocationIdentity,
+    ) -> Result<()> {
+        if identity.actor != self.owner
+            || self
+                .agent_tools
+                .as_ref()
+                .is_some_and(|tools| !tools.belongs_to(&agent.tool_binding_authority()))
+        {
+            return Err(Error::Denied("Queue driver is not the original Agent"));
+        }
+        Ok(())
     }
 
     pub(crate) fn admit_for_driver(
@@ -8234,8 +8276,8 @@ mod tests {
         let parent = setup_with_store(None, store.clone());
         let (actor, session, branch, _, _) = parent.owner.bound_peer_scope();
         let identity = parent.agent.default_identity()?;
-        let (_, journal) = store.activate(actor, session, branch)?;
-        journal
+        let (_, parent_journal) = store.activate(actor, session, branch)?;
+        parent_journal
             .begin(TurnStart {
                 turn_id: 1,
                 prompt: "delegate".into(),
@@ -8250,7 +8292,7 @@ mod tests {
             aw_store::DelegationLimits {
                 max_children_created: 1,
                 max_active_children: 1,
-                max_model_attempts: 4,
+                max_model_attempts: 5,
                 max_depth: 1,
                 deadline_seconds: 60,
             },
@@ -8352,6 +8394,28 @@ mod tests {
                 Origin::Unknown,
             ]
         );
+        let (pending, fresh) = f.owner.admit_job_event(&JobEventDelivery {
+            event_rev: 2,
+            ..wake
+        })?;
+        assert!(fresh);
+        let actor = actor.clone();
+        let branch = f.owner.branch.clone();
+        drop(f);
+        drop(parent_journal);
+        drop(parent);
+        drop(store);
+
+        let cold = SessionStore::open(&temp.0)?;
+        let child = cold.subagent(&actor, &relation.id)?;
+        assert_eq!(child.state, "interrupted");
+        assert!(matches!(
+            require_ordinary_driver(&cold, &actor, &child.child_session_id, &branch),
+            Err(Error::Conflict(_))
+        ));
+        let kept = cold.actor_queue_fact(&actor, &child.child_session_id, &pending.request_id)?;
+        assert_eq!(ActorQueueView::from(&kept), pending);
+        assert!(kept.claim.is_none());
         Ok(())
     }
 

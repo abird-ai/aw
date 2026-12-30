@@ -96,7 +96,10 @@ pub struct ScheduleRunDue {
     scope: store_scope::StoreScope,
     process_id: String,
     actor: PrincipalId,
+    schedule_id: String,
     occurrence_id: String,
+    claimed_by: String,
+    claim_generation: u64,
     run_id: String,
     binding_revision: u64,
 }
@@ -104,6 +107,30 @@ pub struct ScheduleRunDue {
 impl ScheduleRunDue {
     pub fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    // The exclusive driver may be recovering a previous claimant. Pin both;
+    // neither a replacement owner nor a linked principal inherits this handoff.
+    pub(super) fn require_current(
+        &self,
+        store: &SessionStore,
+        c: &Connection,
+        actor: &PrincipalId,
+    ) -> Result<()> {
+        if actor != &self.actor || store.trusted_local_direct() {
+            return Err(Error::Denied("schedule run-due claimant changed"));
+        }
+        let driver = store.coordinated_process()?;
+        let current = run_due_candidate(
+            c,
+            actor,
+            &driver.process_id,
+            DueCheck::Advance(&self.occurrence_id),
+        )?;
+        if current.as_ref() != Some(self) {
+            return Err(Error::Conflict("schedule run-due handoff changed"));
+        }
+        Ok(())
     }
 }
 
@@ -113,14 +140,20 @@ const PRE_INTENT_LIMIT: &str = "limit before first Agent intent";
 
 enum DueCheck<'a> {
     First(&'a str),
+    Advance(&'a str),
     Park(&'a str),
-    Resume,
+    Resume { visited: &'a str },
     Expired(&'a str),
 }
 
 enum IntervalDriver<'a> {
-    Claim { exclusive: bool },
-    RunDue(Option<&'a ScheduleRunDue>),
+    Claim {
+        exclusive: bool,
+    },
+    RunDue {
+        parked: Option<&'a ScheduleRunDue>,
+        visited: &'a str,
+    },
 }
 
 fn run_due_candidate(
@@ -134,19 +167,26 @@ fn run_due_candidate(
     };
     let scope = store_scope::StoreScope::load(c)?;
     let first = matches!(check, DueCheck::First(_));
+    let advancing = matches!(check, DueCheck::Advance(_));
+    let visited = match check {
+        DueCheck::Resume { visited } => visited,
+        _ => "[]",
+    };
     let (occurrence, reason, expired) = match check {
         DueCheck::First(id) => (Some(id), None, Some(false)),
+        // The live pipeline writer checks the deadline and owns expiry.
+        DueCheck::Advance(id) => (Some(id), None, None),
         // Preparation can run past the deadline. Retain proof of the
         // returned limit for expiry, never as permission to resume late.
         DueCheck::Park(id) => (Some(id), None, None),
-        DueCheck::Resume => (None, Some(PRE_INTENT_LIMIT), Some(false)),
+        DueCheck::Resume { .. } => (None, Some(PRE_INTENT_LIMIT), Some(false)),
         DueCheck::Expired(id) => (Some(id), Some(PRE_INTENT_LIMIT), Some(true)),
     };
     // Recheck the immutable request and current task authority by ID, not name.
-    // Preparation can commit a deterministic prefix. Never cross an approval,
-    // a selected target or any Agent intent, even one that has since settled.
+    // Only a live handoff can advance past its settled Agents. Parking and
+    // recovery require the stricter deterministic prefix, with no target.
     db(c.query_row(
-        "SELECT o.id,r.id,b.revision FROM pipeline_runs r
+        "SELECT o.id,r.id,b.revision,s.id,o.claimed_by,o.claim_generation FROM pipeline_runs r
          JOIN pipeline_schedule_occurrences o ON o.pipeline_run_id=r.id
          JOIN pipeline_schedules s ON s.id=o.schedule_id
          JOIN local_process_incarnations i ON i.process_id=o.claimed_by
@@ -155,6 +195,8 @@ fn run_due_candidate(
          JOIN pipeline_revisions v ON v.revision_id=s.revision_id AND v.pipeline_id=p.id
          WHERE r.actor_user_id=?1 AND s.actor_user_id=?1 AND p.owner_user_id=?1
            AND i.store_id=?2 AND i.store_generation=?3
+           AND (i.process_id=?9 OR i.state IN ('stopped','fenced'))
+           AND s.id NOT IN (SELECT value FROM json_each(?10))
            AND (?4 IS NULL OR o.id=?4) AND o.reason IS ?5 AND o.state='admitted'
            AND s.state='active' AND s.generation=o.claim_generation
            AND p.status='active' AND b.status='active' AND b.mode='task'
@@ -165,17 +207,19 @@ fn run_due_candidate(
            AND r.request_id=o.request_id AND o.request_id='sched:'||s.id||':'||o.occurrence_no
            AND r.state='admitted' AND r.failure_code IS NULL
            AND (?8 IS NULL OR (r.deadline_at<?6)=?8)
-           AND r.run_revision=r.next_step_index+1
            AND (r.next_step_index<>0 OR r.current_utf8=r.input_utf8)
            AND r.session_id IS NULL AND r.branch_id IS NULL AND r.output_utf8 IS NULL
-           AND NOT EXISTS (SELECT 1 FROM pipeline_harness_constraints WHERE pipeline_run_id=r.id)
            AND NOT EXISTS (SELECT 1 FROM pipeline_approvals WHERE run_id=r.id)
            AND NOT EXISTS (SELECT 1 FROM pipeline_step_attempts a WHERE a.run_id=r.id
-               AND (a.kind NOT IN ('check','transform') OR a.state<>'completed'
-                    OR a.step_index>=r.next_step_index OR a.agent_session_id IS NOT NULL))
+               AND (a.state<>'completed' OR a.step_index>=r.next_step_index
+                    OR (NOT ?11 AND (a.kind NOT IN ('check','transform') OR a.agent_session_id IS NOT NULL))))
            AND r.next_step_index=(SELECT count(*) FROM pipeline_step_attempts WHERE run_id=r.id)
-           AND CASE WHEN ?7 THEN r.next_step_index=0
-                    ELSE json_extract(v.definition_json,'$.steps['||r.next_step_index||'].kind')='agent' END
+           AND (?11 OR (
+               r.run_revision=r.next_step_index+1
+               AND NOT EXISTS (SELECT 1 FROM pipeline_harness_constraints WHERE pipeline_run_id=r.id)
+               AND CASE WHEN ?7 THEN r.next_step_index=0
+                        ELSE json_extract(v.definition_json,'$.steps['||r.next_step_index||'].kind')='agent' END
+           ))
          ORDER BY o.updated_at,o.id LIMIT 1",
         params![
             user,
@@ -185,7 +229,10 @@ fn run_due_candidate(
             reason,
             now(),
             first,
-            expired
+            expired,
+            process_id,
+            visited,
+            advancing
         ],
         |row| {
             Ok(ScheduleRunDue {
@@ -195,6 +242,9 @@ fn run_due_candidate(
                 occurrence_id: row.get(0)?,
                 run_id: row.get(1)?,
                 binding_revision: row.get(2)?,
+                schedule_id: row.get(3)?,
+                claimed_by: row.get(4)?,
+                claim_generation: row.get(5)?,
             })
         },
     )
@@ -281,7 +331,11 @@ fn schedule_row(c: &Connection, user: &str, selector: &str) -> Result<PipelineSc
         i64,
     )> = db(c
         .query_row(
-            "SELECT id,name,pipeline_id,revision_id,binding_id,input_utf8,interval_seconds,             overlap_policy,state,generation,next_due_at,next_occurrence_no              FROM pipeline_schedules WHERE actor_user_id=?1 AND (id=?2 OR name=?2)",
+            // A legal display name can shadow the exact ID selected by the driver.
+            "SELECT id,name,pipeline_id,revision_id,binding_id,input_utf8,interval_seconds,
+                    overlap_policy,state,generation,next_due_at,next_occurrence_no
+             FROM pipeline_schedules WHERE actor_user_id=?1 AND (id=?2 OR name=?2)
+             ORDER BY id=?2 DESC LIMIT 1",
             params![user, selector],
             |r| {
                 Ok((
@@ -893,27 +947,41 @@ impl SessionStore {
         driver: IntervalDriver<'_>,
     ) -> Result<(Option<PipelineScheduleClaim>, bool)> {
         let user = stable_actor_user(tx, actor)?;
-        let (exclusive, parked, owner) = match driver {
-            IntervalDriver::Claim { exclusive } => (exclusive, None, None),
-            IntervalDriver::RunDue(parked) => (true, parked, Some((actor, client_id))),
+        let (exclusive, parked, owner, visited) = match driver {
+            IntervalDriver::Claim { exclusive } => (exclusive, None, None, "[]"),
+            IntervalDriver::RunDue { parked, visited } => {
+                (true, parked, Some((actor, client_id)), visited)
+            }
         };
 
         // A claim is persisted before pipeline admission. If that process dies,
         // the next valid process must reconcile the same occurrence rather than
         // deadlocking serial schedules or manufacturing later skips forever.
         let mut claimed = db(tx.prepare(
-            "SELECT o.id FROM pipeline_schedule_occurrences o \
-             JOIN pipeline_schedules s ON s.id=o.schedule_id \
-             WHERE s.actor_user_id=?1 AND s.state='active' AND o.state='claimed' \
+            "SELECT o.id FROM pipeline_schedule_occurrences o
+             JOIN pipeline_schedules s ON s.id=o.schedule_id
+             WHERE s.actor_user_id=?1 AND s.state='active' AND o.state='claimed'
+               AND s.id NOT IN (SELECT value FROM json_each(?2))
+               AND (?3 IS NULL OR (s.generation=o.claim_generation AND EXISTS (
+                   SELECT 1 FROM local_process_incarnations i
+                   JOIN local_process_incarnations d ON d.process_id=?3
+                   WHERE i.process_id=o.claimed_by AND i.store_id=d.store_id
+                     AND i.store_generation=d.store_generation
+                     AND (i.process_id=d.process_id OR i.state IN ('stopped','fenced'))
+               )))
              ORDER BY o.due_at,o.occurrence_no LIMIT 64",
         ))?;
-        let claimed_ids = db(claimed.query_map([user.as_str()], |r| r.get::<_, String>(0)))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| Error::Storage("cannot scan claimed schedule occurrences"))?;
+        let driver = owner.map(|(_, client)| client);
+        let claimed_ids =
+            db(claimed.query_map(params![user, visited, driver], |r| r.get::<_, String>(0)))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::Storage("cannot scan claimed schedule occurrences"))?;
         drop(claimed);
         for occurrence_id in claimed_ids {
             let occurrence = occurrence_row(tx, &occurrence_id)?;
-            if claim_recoverable(tx, &occurrence.claimed_by, client_id, at, exclusive)? {
+            if owner.is_some()
+                || claim_recoverable(tx, &occurrence.claimed_by, client_id, at, exclusive)?
+            {
                 let schedule = schedule_row(tx, &user, &occurrence.schedule_id)?;
                 let claim = PipelineScheduleClaim {
                     schedule,
@@ -929,11 +997,12 @@ impl SessionStore {
             "SELECT s.id FROM pipeline_schedules s
              LEFT JOIN pipeline_schedule_occurrences o ON o.id=?3
              WHERE s.actor_user_id=?1 AND s.state='active' AND s.next_due_at<=?2
+               AND s.id NOT IN (SELECT value FROM json_each(?4))
                AND (o.id IS NULL OR (s.id<>o.schedule_id AND s.next_due_at<=o.updated_at))
              ORDER BY s.next_due_at,s.id LIMIT 64",
         ))?;
         let marker = parked.map(|due| due.occurrence_id.as_str());
-        let ids = db(q.query_map(params![user.as_str(), at, marker], |r| {
+        let ids = db(q.query_map(params![user, at, marker, visited], |r| {
             r.get::<_, String>(0)
         }))?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -1027,6 +1096,48 @@ impl SessionStore {
         actor: &PrincipalId,
         at: i64,
     ) -> Result<Option<ScheduleRunDue>> {
+        self.claim_run_due_except(actor, at, "[]")
+    }
+
+    /// Drive 1..=64 distinct schedules at a fixed interval cutoff. Use
+    /// `pipeline_next_due_prepared` in `drive`; no transaction spans it.
+    /// A verified pre-intent limit yields to independent work. Return the
+    /// first such limit after the sweep; other errors stop it immediately.
+    pub fn schedule_run_due_sweep(
+        &self,
+        actor: &PrincipalId,
+        at: i64,
+        limit: usize,
+        mut drive: impl FnMut(&ScheduleRunDue) -> Result<()>,
+    ) -> Result<usize> {
+        if !(1..=MAX_DUE_SCAN).contains(&limit) {
+            return Err(Error::Config("schedule sweep limit must be 1..=64".into()));
+        }
+        let mut visited = Vec::with_capacity(limit);
+        let mut blocked = None;
+        while visited.len() < limit {
+            let Some(due) = self.claim_run_due_except(actor, at, &json(&visited)?)? else {
+                break;
+            };
+            visited.push(due.schedule_id.clone());
+            let result = drive(&due);
+            let settled = self.schedule_finish_run_due(due, result.as_ref().err())?;
+            if let Err(error) = result {
+                if settled.reason.as_deref() != Some(PRE_INTENT_LIMIT) {
+                    return Err(error);
+                }
+                blocked.get_or_insert(error);
+            }
+        }
+        blocked.map_or(Ok(visited.len()), Err)
+    }
+
+    fn claim_run_due_except(
+        &self,
+        actor: &PrincipalId,
+        at: i64,
+        visited: &str,
+    ) -> Result<Option<ScheduleRunDue>> {
         if self.trusted_local_direct() {
             return Err(Error::Denied(
                 "schedule run-due requires the exclusive owner",
@@ -1036,8 +1147,11 @@ impl SessionStore {
         let claim = {
             let mut c = self.connection()?;
             let tx = db(c.transaction_with_behavior(TransactionBehavior::Immediate))?;
-            let parked = run_due_candidate(&tx, actor, &client, DueCheck::Resume)?;
-            let driver = IntervalDriver::RunDue(parked.as_ref());
+            let parked = run_due_candidate(&tx, actor, &client, DueCheck::Resume { visited })?;
+            let driver = IntervalDriver::RunDue {
+                parked: parked.as_ref(),
+                visited,
+            };
             let (claim, published) = Self::claim_interval_in(&tx, actor, &client, at, driver)?;
             if let (None, Some(due)) = (&claim, &parked) {
                 let changed = db(tx.execute(
@@ -1163,9 +1277,11 @@ impl SessionStore {
                 } else {
                     None
                 };
-            if existing_run_id.is_none() && schedule.state != "active" {
+            if existing_run_id.is_none()
+                && (schedule.state != "active" || schedule.generation != claim_generation)
+            {
                 return Err(Error::Conflict(
-                    "schedule paused before claimed occurrence was admitted",
+                    "schedule changed before claimed occurrence was admitted",
                 ));
             }
             (schedule, occurrence, existing_run_id)
@@ -1288,6 +1404,9 @@ impl SessionStore {
         }
         if let Some((due, _)) = driver {
             if due.scope != store_scope::StoreScope::load(&tx)?
+                || occurrence.schedule_id != due.schedule_id
+                || occurrence.claimed_by != due.claimed_by
+                || occurrence.claim_generation != due.claim_generation
                 || occurrence.pipeline_run_id.as_deref() != Some(due.run_id())
             {
                 return Err(Error::Conflict("schedule run-due handoff changed"));
@@ -1599,6 +1718,7 @@ mod tests {
         let original = define("review");
         // A legal name can shadow another schedule's ID.
         let shadow = define(&original.id);
+        assert_eq!(store.schedule(&actor, &original.id).unwrap(), original);
         let summary = |id: &str| {
             store
                 .schedule_summaries(&actor)
@@ -1764,7 +1884,7 @@ mod tests {
             }])
             .unwrap();
         let limit = store
-            .pipeline_next_prepared(&actor, due.run_id(), prepare)
+            .pipeline_next_due_prepared(&actor, &due, prepare)
             .unwrap_err();
         assert!(matches!(limit, Error::Limit(_)));
         let run = store.pipeline_run(&actor, due.run_id()).unwrap();
@@ -1796,7 +1916,7 @@ mod tests {
             )
             .unwrap();
         let blocked = store
-            .pipeline_next_prepared(&actor, retry.run_id(), prepare)
+            .pipeline_next_due_prepared(&actor, &retry, prepare)
             .unwrap_err();
         assert_eq!(
             store
@@ -1824,6 +1944,12 @@ mod tests {
         });
         let resumed = one.xor(two).expect("exactly one handoff");
         assert_eq!(resumed.run_id(), run.id);
+        let linked = stable_user_principal(&run.actor_user_id).unwrap();
+        assert_eq!(store.pipeline_run(&linked, &run.id).unwrap(), run);
+        assert!(matches!(
+            store.pipeline_next_due_prepared(&linked, &resumed, |_, _| panic!("linked Actor")),
+            Err(Error::Denied(_))
+        ));
         assert_eq!(store.pipeline_run(&actor, &run.id).unwrap(), run);
         assert_eq!(store.pipeline_steps(&actor, &run.id).unwrap(), prefix);
         assert_eq!(store.schedule(&actor, &schedule_id).unwrap(), cadence);
@@ -1836,7 +1962,7 @@ mod tests {
 
         assert!(matches!(
             store
-                .pipeline_next_prepared(&actor, resumed.run_id(), prepare)
+                .pipeline_next_due_prepared(&actor, &resumed, prepare)
                 .unwrap(),
             PipelineDirective::Agent { .. }
         ));
@@ -1849,6 +1975,89 @@ mod tests {
             store.pipeline_next(&actor, &run.id).unwrap(),
             PipelineDirective::UnknownExternal { .. }
         ));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_due_fences_changes_during_local_preparation_before_agent_intent() {
+        for change_binding in [false, true] {
+            let (root, actor, binding, schedule) = persistent_setup("preparation");
+            let store = SessionStore::open(&root).unwrap();
+            let at = store.schedule(&actor, &schedule).unwrap().next_due_at;
+            let due = store.schedule_claim_run_due(&actor, at).unwrap().unwrap();
+            let (session, branch) = store.create(&actor, "task", session_binding()).unwrap();
+            let result = store.pipeline_next_due_prepared(&actor, &due, |input, _| {
+                if change_binding {
+                    store.pipeline_binding_set(&actor, &binding, 1, false, None)?;
+                    store.pipeline_binding_set(&actor, &binding, 2, true, None)?;
+                } else {
+                    store.schedule_set_paused(&actor, &schedule, 1, true)?;
+                    store.schedule_set_paused(&actor, &schedule, 2, false)?;
+                }
+                Ok(PipelineAgentTarget {
+                    session_id: session.id.clone(),
+                    branch_id: branch.id.clone(),
+                    effective_prompt: input.into(),
+                    harness: None,
+                })
+            });
+            assert!(matches!(result, Err(Error::Conflict(_))));
+            let steps = store.pipeline_steps(&actor, due.run_id()).unwrap();
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].kind, "check");
+            let held = store
+                .schedule_finish_run_due(due, result.as_ref().err())
+                .unwrap();
+            assert!(held.reason.is_none());
+            assert!(store.schedule_claim_run_due(&actor, at).unwrap().is_none());
+            drop(store);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn run_due_sweep_yields_once_per_schedule_even_when_every_task_parks() {
+        let (root, actor, binding, first) = persistent_setup("sweep");
+        let store = SessionStore::open(&root).unwrap();
+        let client = store.local_process_info().unwrap().process_id;
+        let orphan = store
+            .schedule_claim_due(&actor, &client, now())
+            .unwrap()
+            .unwrap();
+        drop(store);
+        let store = SessionStore::open(&root).unwrap();
+        let second = store
+            .schedule_define(
+                &actor,
+                "independent",
+                &binding,
+                "other",
+                60,
+                ScheduleOverlapPolicy::Serial,
+                1,
+            )
+            .unwrap();
+        let at = second.next_due_at;
+        let mut visits = Vec::new();
+        let outcome = store.schedule_run_due_sweep(&actor, at, 3, |due| {
+            if visits.is_empty() {
+                assert_eq!(due.occurrence_id, orphan.occurrence.id);
+                assert_eq!(due.claimed_by, client);
+                assert_ne!(due.process_id, client);
+            }
+            visits.push(due.schedule_id.clone());
+            store
+                .pipeline_next_due_prepared(&actor, due, |_, _| Err(Error::Limit("fixture")))
+                .map(drop)
+        });
+        assert!(matches!(outcome, Err(Error::Limit("fixture"))));
+        assert_eq!(visits, [first, second.id]);
+        for schedule in visits {
+            let history = store.schedule_occurrences(&actor, &schedule).unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].reason.as_deref(), Some(PRE_INTENT_LIMIT));
+        }
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1869,7 +2078,7 @@ mod tests {
         let at = cadence();
         let due = claim(at).unwrap();
         let limit = store
-            .pipeline_next_prepared(&actor, due.run_id(), |_, _| Err(Error::Limit("fixture")))
+            .pipeline_next_due_prepared(&actor, &due, |_, _| Err(Error::Limit("fixture")))
             .unwrap_err();
         let run = store.pipeline_run(&actor, due.run_id()).unwrap();
         let prefix = store.pipeline_steps(&actor, &run.id).unwrap();
@@ -1900,7 +2109,7 @@ mod tests {
 
         // The same cursor without a returned handoff is not proof of parking.
         let limit = store
-            .pipeline_next_prepared(&actor, next.run_id(), |_, _| Err(Error::Limit("fixture")))
+            .pipeline_next_due_prepared(&actor, &next, |_, _| Err(Error::Limit("fixture")))
             .unwrap_err();
         expire(next.run_id());
         assert!(claim(cadence()).is_none());
@@ -1930,10 +2139,14 @@ mod tests {
         let at = store.schedule(&actor, &schedule).unwrap().next_due_at;
         let due = store.schedule_claim_run_due(&actor, at).unwrap().unwrap();
         let limit = store
-            .pipeline_next_prepared(&actor, due.run_id(), |_, _| Err(Error::Limit("fixture")))
+            .pipeline_next_due_prepared(&actor, &due, |_, _| Err(Error::Limit("fixture")))
             .unwrap_err();
         drop(store);
         let store = SessionStore::open(&root).unwrap();
+        assert!(matches!(
+            store.pipeline_next_due_prepared(&actor, &due, |_, _| panic!("replacement owner")),
+            Err(Error::Conflict(_))
+        ));
         assert!(matches!(
             store.schedule_finish_run_due(due, Some(&limit)),
             Err(Error::Conflict(_))
@@ -1952,7 +2165,7 @@ mod tests {
             let claim = || store.schedule_claim_run_due(&actor, at).unwrap();
             let due = claim().unwrap();
             let blocked = store
-                .pipeline_next_prepared(&actor, due.run_id(), |_, _| Err(Error::Limit("fixture")))
+                .pipeline_next_due_prepared(&actor, &due, |_, _| Err(Error::Limit("fixture")))
                 .unwrap_err();
             store.schedule_finish_run_due(due, Some(&blocked)).unwrap();
             store

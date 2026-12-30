@@ -676,8 +676,17 @@ pub struct HostAgentActivation {
     mcp_tools: Option<aw_mcp::PreparedTools>,
     router: Arc<agent_jobs::Router>,
     child_workers: Option<Arc<ChildAgentWorkers>>,
+    creation_origin: Option<Arc<CreationOrigin>>,
     #[cfg(feature = "workspace")]
     source_host: Option<aw_host::source_git::GitNativeSourceHost>,
+}
+
+// The activation callback is borrowed. Retain only the creator's original
+// authority coordinates for later admission, never its configuration or tools.
+struct CreationOrigin {
+    caller: PrincipalId,
+    reference: String,
+    writer_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -719,6 +728,7 @@ impl HostAgentActivation {
             mcp_tools: None,
             router,
             child_workers: None,
+            creation_origin: None,
             #[cfg(feature = "workspace")]
             source_host: None,
         })
@@ -862,6 +872,13 @@ impl HostAgentActivation {
             }
             return Ok(None);
         }
+        // Check before constructing a new runtime or opening a source Agent.
+        actor_owner::require_ordinary_driver(
+            &self.store,
+            &self.actor,
+            &binding.session_id,
+            &binding.branch_id,
+        )?;
         let execution = AgentExecutionBinding::from_trusted_host(
             canonical_ref.to_owned(),
             binding.session_id.clone(),
@@ -886,7 +903,14 @@ impl HostAgentActivation {
                 jobs,
                 self.router.clone(),
             )?);
-            driver::activate(agent, self.selection.clone(), close, wake, creation_ceiling)
+            driver::activate(
+                agent,
+                self.selection.clone(),
+                close,
+                wake,
+                creation_ceiling,
+                self.creation_origin.as_ref(),
+            )
         };
 
         // Build the exact native route before opening admission. A failure
@@ -1006,7 +1030,7 @@ impl HostAgentCreator {
         current_agent_ref: impl Into<String>,
         binding: SessionBinding,
         execution_site: impl Into<String>,
-        activation: HostAgentActivation,
+        mut activation: HostAgentActivation,
     ) -> Result<Self> {
         if !store.shares_owner(&activation.store) {
             return Err(Error::Denied(
@@ -1034,6 +1058,11 @@ impl HostAgentCreator {
             return Err(Error::Denied("invalid trusted Agent execution site"));
         }
         let writer_epoch = activation.router.live_writer_epoch(&current_agent_ref)?;
+        activation.creation_origin = Some(Arc::new(CreationOrigin {
+            caller: caller.clone(),
+            reference: current_agent_ref.clone(),
+            writer_epoch,
+        }));
         Ok(Self {
             service: aw_host::Service::from_store(store),
             writer_epoch,
@@ -4342,6 +4371,9 @@ mod tests {
 
     #[tokio::test]
     async fn task_bearing_host_create_activates_and_dispatches_committed_initial_input_once() {
+        use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
+        use aw_host::service::ChildWorkerOwner;
+
         let actor = PrincipalId::new("internal:fixture:host-activation").unwrap();
         let state_dir = crate::test_support::temp_dir("host-task-activation");
         aw_platform::ensure_private_dir(&state_dir).unwrap();
@@ -4354,6 +4386,17 @@ mod tests {
             model_hint: "model".into(),
             destination_fingerprint: "0".repeat(64),
         };
+        let limits = [ChatBudget {
+            scope: ChatScope::Store,
+            id: None,
+            workspace: None,
+            default: false,
+            limit: ChatLimit::Attempts(16),
+            period: Period::Total,
+        }];
+        let budget = store
+            .install_bounded_chat_budgets(&limits, Default::default())
+            .unwrap();
         let (root, root_branch) = store.create(&actor, "root", binding.clone()).unwrap();
         let root_binding = store
             .agent_binding(&actor, &root.id, &root_branch.id)
@@ -5402,6 +5445,105 @@ mod tests {
             .await
             .expect("created original worker must close before fixture cleanup");
         }
+
+        // Park both exact wakes. A coalesced drain must not substitute even
+        // a same-text edit for the task. A fresh proof can resume the Send.
+        let before = calls.load(Ordering::SeqCst);
+        let mut blocked = limits.clone();
+        blocked[0].limit = ChatLimit::Attempts(0);
+        let revision = budget
+            .update_limits(&budget.rules().unwrap(), &blocked)
+            .unwrap();
+        let bind = |workers| {
+            HostAgentCreator::new(
+                store.clone(),
+                actor.clone(),
+                root_ref.clone(),
+                binding.clone(),
+                "local",
+                activation.clone().with_child_workers(workers),
+            )
+            .unwrap()
+        };
+        let workers = Arc::new(ChildAgentWorkers::default());
+        let managed = bind(workers.clone());
+        let text = "perform the initial task";
+        let task = managed
+            .create_keyed(
+                "parked-task",
+                AgentCreateRequest {
+                    task: Some(text.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let task_owner = router.host_live_owner(&task.canonical_ref).unwrap();
+        let initial = task_owner.queue_list().unwrap().pop().unwrap();
+        router.wake_live_if_supported(&task.canonical_ref).unwrap();
+        let edited = store
+            .actor_queue_update(
+                &child_owner,
+                &initial.request.session_id,
+                &initial.request.request_id,
+                initial.request.writer_epoch,
+                initial.revision,
+                text,
+                0,
+            )
+            .unwrap();
+        let first = Arc::new(ChildAgentWorkers::default());
+        let child = bind(first.clone())
+            .create_keyed("parked-child", Default::default())
+            .unwrap();
+        let original = router.host_live_owner(&child.canonical_ref).unwrap();
+        let creation = "parked-child".parse().unwrap();
+        let key = "parked-send".parse().unwrap();
+        let request = aw_control::SendTextRequest {
+            agent_ref: child.canonical_ref.parse().unwrap(),
+            text: text.into(),
+            expected_revision: None,
+        };
+        let origin = aw_store::AgentStateOrigin::new(&root_ref, managed.writer_epoch);
+        let aw_store::AgentSendStart::Prepared(prepared) = store
+            .child_send_prepare(&actor, origin, &creation, &key, &request)
+            .unwrap()
+        else {
+            panic!("expected a fresh private child send")
+        };
+        // Lose the original worker after custody but before notification.
+        let accepted = original.accept_host_send(&prepared).unwrap();
+        first.retire().unwrap();
+        let replay = managed
+            .create_keyed("parked-child", Default::default())
+            .unwrap();
+        assert_eq!(replay.canonical_ref, child.canonical_ref);
+        let receiver = router.host_live_owner(&child.canonical_ref).unwrap();
+        assert!(!receiver.same_instance(&original));
+        let recover = || {
+            store
+                .pending_child_send(&actor, origin, &creation, &key, &request)
+                .unwrap()
+        };
+        workers.resume_pending_send(recover().1.unwrap()).unwrap();
+        router.wake_live_if_supported(&child.canonical_ref).unwrap();
+        workers.resume_pending_send(recover().1.unwrap()).unwrap();
+        assert_eq!(recover().0, accepted);
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        budget.update_limits(&revision, &limits).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while receiver.queue_fact(&accepted.request_id).unwrap().state != QueueState::Settled {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the original Send must wake on renewal without another submission");
+        workers.retire().unwrap();
+        assert_eq!(
+            task_owner.queue_fact(&initial.request.request_id).unwrap(),
+            edited
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        assert!(recover().1.is_none());
         let _ = std::fs::remove_dir_all(state_dir);
     }
 }

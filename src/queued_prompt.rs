@@ -414,11 +414,14 @@ impl Host {
             super::RecoveryCheck::Now => wait.due_at,
             super::RecoveryCheck::Wait => {
                 self.ensure_retry_agent()?;
-                let last = self.retry_opening(wait.turn)?;
+                let last = self.retry_candidate(wait.turn, true)?;
                 let proof = self.startup_projection(last)?;
-                self.stored()?
-                    .retry_handle(&self.file_config)?
-                    .startup_retry_at(wait.turn, proof)?
+                let handle = self.stored()?.retry_handle(&self.file_config)?;
+                if last.tool_records.is_empty() {
+                    handle.startup_retry_at(wait.turn, proof)?
+                } else {
+                    handle.tool_retry_at(wait.turn, proof)?
+                }
             }
         };
         Ok(Some((wait.turn, at)))
@@ -431,7 +434,7 @@ impl Host {
         self.ensure(false, "Resumed session")
     }
 
-    fn retry_opening(&self, turn: u64) -> Result<&aw::conversation::Turn> {
+    fn retry_candidate(&self, turn: u64, startup: bool) -> Result<&aw::conversation::Turn> {
         let saved = self.stored()?;
         let agent = self.agent.as_ref().ok_or(Error::Storage("agent missing"))?;
         let last = agent
@@ -441,6 +444,18 @@ impl Host {
             .ok_or(Error::Conflict(
                 "retry requires the latest Turn on the original Agent",
             ))?;
+        // Only the named, explicitly Tool-scoped recovery command can enter
+        // this lane. The Agent and Store independently check the exact round.
+        if startup
+            && matches!(
+                self.tools.mode,
+                aw::ToolMode::ReadOnly | aw::ToolMode::Workspace
+            )
+            && last.actor.as_ref() == Some(&saved.actor)
+            && !last.tool_records.is_empty()
+        {
+            return Ok(last);
+        }
         if agent.needs_reconciliation()
             || last.outcome != aw::conversation::Outcome::Failed
             || last.actor.as_ref() != Some(&saved.actor)
@@ -469,14 +484,23 @@ impl Host {
                 "startup retry requires the original local Actor",
             ))?
             .preflight_bound_input(agent)?;
-        if self.tools.mode != aw::ToolMode::Off
+        let mode = match last.tool_records.len() {
+            0 => aw::ToolMode::Off,
+            1 => aw::ToolMode::ReadOnly,
+            2 => aw::ToolMode::Workspace,
+            _ => return Err(Error::Denied("unsupported Tool checkpoint")),
+        };
+        if self.tools.mode != mode
+            || (mode != aw::ToolMode::Off
+                && self.tools.root.canonicalize()?
+                    != self.stored()?.binding.tool_root.canonicalize()?)
             || !self.next_turn_options.is_empty()
             || super::compaction_cli::Command::Ensure
                 .requested(&self.initial_compaction, &self.settings.profile)
             || self.account_selector.is_some()
         {
             return Err(Error::Denied(
-                "startup retry requires a direct model-only Agent",
+                "startup retry requires the original direct Agent and Tool settings",
             ));
         }
         #[cfg(feature = "routing")]
@@ -484,7 +508,11 @@ impl Host {
             return Err(Error::Denied("startup retry cannot select a route"));
         }
         let selected = agent.default_selection()?;
-        agent.opening_retry_projection(&selected, &last.prompt)
+        if mode != aw::ToolMode::Off {
+            agent.tool_retry_projection(&selected, last.id)
+        } else {
+            agent.opening_retry_projection(&selected, &last.prompt)
+        }
     }
 
     pub(super) fn prepare_startup_retry(&mut self, turn: u64) -> Result<(String, PromptSource)> {
@@ -509,11 +537,16 @@ impl Host {
         startup: bool,
     ) -> Result<(String, PromptSource)> {
         self.ensure_retry_agent()?;
-        let last = self.retry_opening(turn)?;
+        let last = self.retry_candidate(turn, startup)?;
         let saved = self.stored()?;
         let handle = saved.retry_handle(&self.file_config)?;
         let claim = if startup {
-            handle.claim_startup_retry(turn, self.startup_projection(last)?)?
+            let proof = self.startup_projection(last)?;
+            if last.tool_records.is_empty() {
+                handle.claim_startup_retry(turn, proof)?
+            } else {
+                handle.claim_tool_retry(turn, proof)?
+            }
         } else {
             handle.claim_pending_retry(turn, "native-foreground", retry_clock()?)?
         }
@@ -527,7 +560,9 @@ impl Host {
         if last.prompt != op.prompt {
             return Err(Error::Conflict("original retry Input changed"));
         }
-        self.fork_for_retry(op)?;
+        if due.claim.tool_turn() != Some(turn) {
+            self.fork_for_retry(op)?;
+        }
         Ok((op.prompt.clone(), PromptSource::DueRetry(due)))
     }
 

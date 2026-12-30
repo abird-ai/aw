@@ -2703,6 +2703,12 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         )?;
         let router = self.agent_jobs_router()?.clone();
         let (wake_handle, receiver, control) = live_agent_channel();
+        let receiver = LiveAgentSignals::for_delegation(
+            receiver,
+            router.clone(),
+            &prepared.agent,
+            &prepared.info,
+        )?;
         let wake: Arc<dyn aw::agent_jobs::LiveAgentWake> = Arc::new(wake_handle);
         let canonical_ref = binding.canonical_ref().to_owned();
         router.register_live_owner_with_jobs(
@@ -2716,7 +2722,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             router,
             canonical_ref,
             owner,
-            receiver: receiver.into(),
+            receiver,
             control,
         })
     }
@@ -2889,11 +2895,8 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         );
         let spawn = thread::Builder::new().name(name).spawn(move || {
             let _active = active;
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(4)
-                .build()
-            {
+            let owns_jobs = prepared.job_runtime.is_some();
+            let runtime = match aw::agent_lifecycle::build_agent_runtime(owns_jobs) {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     Self::fail_stable_worker_creation(
@@ -2933,11 +2936,8 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         let cleanup_branch = cleanup_branch.to_owned();
         let spawn = thread::Builder::new().name(name).spawn(move || {
             let _active = active;
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .max_blocking_threads(4)
-                .build()
-            {
+            let owns_jobs = prepared.job_runtime.is_some();
+            let runtime = match aw::agent_lifecycle::build_agent_runtime(owns_jobs) {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     let detail = format!("cannot start stable Agent runtime: {error}");
@@ -6495,6 +6495,8 @@ mod tests {
             unix_micros()
         ));
         aw_platform::ensure_private_dir(&state_dir).unwrap();
+        use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
+
         let actor = PrincipalId::new("local:stable-agent").unwrap();
         let participant = PrincipalId::new("local:child-participant").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -6521,6 +6523,17 @@ mod tests {
         let identity = selection.identity().clone();
 
         let store = SessionStore::open(&state_dir).unwrap();
+        let mut rules = [ChatBudget {
+            scope: ChatScope::Session,
+            id: None,
+            workspace: None,
+            default: false,
+            limit: ChatLimit::Attempts(16),
+            period: Period::Total,
+        }];
+        let budget = store
+            .install_bounded_chat_budgets(&rules, Default::default())
+            .unwrap();
         let (parent, branch) = store.create(&actor, "Parent", binding()).unwrap();
         let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
         handle
@@ -7118,6 +7131,9 @@ mod tests {
                 "jobs_send requires an Agent root, not a Turn"
             ))
         ));
+        let allowed = budget.rules().unwrap();
+        rules[0].limit = ChatLimit::Attempts(0);
+        let blocked = budget.update_limits(&allowed, &rules).unwrap();
         let send = aw_tools_adapter::agent_jobs::AgentJobRouter::send(
             router.as_ref(),
             &send_ctx,
@@ -7132,6 +7148,18 @@ mod tests {
         .unwrap();
         assert!(!send.is_error, "{}", send.content);
         assert_eq!(send.content, format!("{canonical} agent input=submitted"));
+        // The original allocation has one slot, but the Session has none.
+        // Restore the allowance without another parent send or constructor.
+        let pending = live
+            .queue_list()
+            .unwrap()
+            .into_iter()
+            .find(|fact| fact.state == aw_store::QueueState::Pending)
+            .unwrap();
+        assert!(pending.request.request_id.starts_with("jc_"));
+        assert!(pending.claim.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        budget.update_limits(&blocked, &allowed).unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -7141,7 +7169,11 @@ mod tests {
                     .into_iter()
                     .find(|branch| branch.id == child_binding.branch_id)
                     .is_some_and(|branch| branch.active_run.is_none());
-                if settled && calls.load(Ordering::SeqCst) == 4 {
+                if settled
+                    && calls.load(Ordering::SeqCst) == 4
+                    && live.queue_fact(&pending.request.request_id).unwrap().state
+                        == aw_store::QueueState::Settled
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

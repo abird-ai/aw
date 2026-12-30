@@ -87,13 +87,35 @@ class NativeTerminal(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(self.slave), self.original)
         self.assertNotIn(b"\x1b[3J", self.output)
 
-    def serve_fixture(self, handler, before_listen=None):
+    def serve_fixture(self, handler, before_listen=None, while_refused=None, *, initial_requests=1):
         server = HTTPServer(("127.0.0.1", 0), handler, bind_and_activate=False)
         self.addCleanup(server.server_close)
         server.server_bind()
         url = f"http://127.0.0.1:{server.server_port}".encode()
         if before_listen:
             before_listen(url)
+        if while_refused:
+            # Close the listener before replying to the last Tool request. Bind its
+            # replacement immediately but do not listen until the owner exits.
+            first = server
+            def one_request(request, address):
+                first.server_close()
+                replacement.server_bind()
+                handler(request, address, first)
+            replacement = HTTPServer(first.server_address, handler, bind_and_activate=False)
+            self.addCleanup(replacement.server_close)
+            def initial():
+                for _ in range(initial_requests - 1):
+                    first.handle_request()
+                first.finish_request = one_request
+                first.handle_request()
+            first.server_activate()
+            once = Thread(target=initial, daemon=True)
+            once.start()
+            while_refused(url)
+            once.join(5)
+            self.assertFalse(once.is_alive())
+            server = replacement
         server.server_activate()
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -195,6 +217,17 @@ class NativeTerminal(unittest.TestCase):
         rule = cli("schedule", "define", "DailyHealth", "--schedule-binding", binding["id"],
                    "--schedule-every-seconds", "3600", "--schedule-overlap", "skip", "PrivateFixture")
         return env, cli, rule
+
+    def test_schedule_sweep_runs_distinct_ready_rules_once(self):
+        env, cli, first = self.schedule_fixture([dict(kind="emit", id="out")])
+        second = cli("schedule", "define", "Second", "--schedule-binding", first["binding_id"],
+                     "--schedule-every-seconds", "3600", "--schedule-overlap", "skip", "Other")
+        cmd = [AW, "schedule", "run-due", "--tools-mode", "off", "--schedule-limit", "2"]
+        subprocess.run(cmd, cwd=env["HOME"], env=env, check=True, capture_output=True, timeout=15)
+        for rule in [first, second]:
+            item, = cli("schedule", "occurrences", rule["id"])
+            self.assertEqual((item["state"], item["occurrence_no"]), ("completed", 1))
+        self.assertEqual(json.loads(subprocess.check_output(cmd, cwd=env["HOME"], env=env)), {"due": False})
 
     def test_rules_review_pause_and_resume_without_starting_a_run(self):
         env, cli, rule = self.schedule_fixture([dict(kind="emit", id="out")])
@@ -363,7 +396,7 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse((self.home / ".local/state/abird/aw/connections").exists())
 
-    def serve_ollama(self, requests, first_call=None, *, copies=1, before_reply=None, before_listen=None):
+    def serve_ollama(self, requests, first_call=None, *, copies=1, before_reply=None, before_listen=None, while_refused=None, second_call=None):
         class Ollama(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -376,8 +409,9 @@ class NativeTerminal(unittest.TestCase):
                 self.end_headers()
                 reply = dict(model="fixture", created_at="2025-01-01T00:00:00Z",
                              message=dict(role="assistant", content="OfflineAnswer"), done=False)
-                if first_call and len(requests) == 1:
-                    reply["message"].update(content="", tool_calls=[{"function": first_call}] * copies)
+                call = {1: first_call, 2: second_call}.get(len(requests))
+                if call:
+                    reply["message"].update(content="", tool_calls=[{"function": call}] * copies)
                 if stream:
                     self.wfile.write(json.dumps(reply).encode() + b"\n")
                     reply["message"] = dict(role="assistant", content="")
@@ -387,7 +421,7 @@ class NativeTerminal(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        return self.serve_fixture(Ollama, before_listen)
+        return self.serve_fixture(Ollama, before_listen, while_refused, initial_requests=2 if second_call else 1)
 
     def test_touched_files_open_only_observed_paths_and_keep_the_draft(self):
         requests = []
@@ -1451,6 +1485,117 @@ class NativeTerminal(unittest.TestCase):
         self.expect(prompt, b"/pending\r")
         self.assertIn(b"attempt 2 scheduled", self.output)
 
+    def test_saved_read_retry_keeps_the_result_and_order_without_reopening_the_file(self):
+        self.check_tool_restart(edit=False)
+
+    def test_read_edit_outage_restarts_at_final_request_before_two_followups(self):
+        self.check_tool_restart(edit=True)
+
+    def check_tool_restart(self, edit):
+        requests = []
+        mode = "rw" if edit else "read-only"
+        started, release = Event(), Event()
+
+        def stall(index):
+            if index == 1:
+                started.set()
+                release.wait(20)
+        prompt = "› ".encode()
+        args = ("--tui-mode", "compat", "--tools-mode", mode, "--tools-allow", "read,edit" if edit else "read")
+
+        def command(line):
+            start = len(self.output)
+            self.expect(prompt, line + b"\r")
+            return bytes(self.output[start:])
+
+        def refuse_second(url):
+            self.launch(*args, unconfigured=True, config=(
+                'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
+                f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                '[model_policy.organization.scheduled_retry]\nautonomous=true\n'
+                'initial_ms=1\nmax_attempts=2\nmax_elapsed_ms=60000\nrestart="retry-last"\n'
+            ))
+            self.expect(prompt)
+            (self.home / "other.txt").write_text("Before")
+            os.write(self.master, b"ReadOnce\r")
+            try:
+                self.assertTrue(started.wait(6))
+                for key, text in [(b"checks", b"CheckFirst"), (b"review", b"ReviewSecond")]:
+                    self.expect(b"/pending show " + key, b"/queue " + key + b" " + text + b"\r")
+            finally:
+                release.set()
+            self.expect(prompt)
+            self.assertIn(b"attempt 2 scheduled", command(b"/pending"))
+            command(b"/status")
+            for key in (b"checks", b"review"):
+                prefix = b"/pending run " + key + b" "
+                receipt = command(b"/pending show " + key)
+                self.assertIn(prefix, receipt)
+                deliveries.append(prefix + receipt.split(prefix)[-1].split()[0])
+            # Kill only after the retry and both Queue receipts have committed.
+            self.child.kill()
+            self.assertEqual(self.child.wait(timeout=5), -signal.SIGKILL)
+
+        deliveries = []
+        self.serve_ollama(requests, dict(name="read", arguments=dict(path="example.txt")),
+                          second_call=dict(name="edit", arguments=dict(
+                              path="other.txt", edits=[["Before", "After"]])) if edit else None,
+                          before_reply=stall, while_refused=refuse_second)
+        count = 2 if edit else 1
+        self.assertEqual(len(requests), count)
+        changed = self.home / "other.txt"
+        self.assertEqual(changed.read_text(), "After" if edit else "Before")
+        stamp = changed.stat().st_mtime_ns
+        reference, = re.findall(rb"Agent (/d:\S+)", self.output)
+        home = self.home
+        (home / "example.txt").unlink()
+
+        def recover(mode, *options):
+            return subprocess.run([AW, "agent", "recover-due", "--tools-mode", mode, *options, reference],
+                                  cwd=home, env={"HOME": str(home)}, capture_output=True, timeout=10)
+
+        self.assertNotEqual(recover("off").returncode, 0)
+        if edit:
+            self.assertNotEqual(recover("read-only").returncode, 0)
+            # A held checkpoint is not a global provider or Store lock.
+            with tempfile.TemporaryDirectory() as other:
+                self.launch("--tui-mode", "compat", "--tools-mode", "off", unconfigured=True,
+                            cwd=other, env={"HOME": str(home)})
+                self.expect(prompt)
+                self.assertIn(b"OfflineAnswer", command(b"Independent"))
+                os.write(self.master, b"/quit\r")
+                self.finished(0)
+            self.assertEqual(requests.pop()[1]["messages"][-1]["content"], "Independent")
+        self.assertEqual(len(requests), count)
+        result = recover(mode, "--agent-continue-queue") if edit else recover(mode)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"Completed", result.stderr)
+        self.assertEqual(recover(mode).returncode, 0)
+        self.assertEqual(len(requests), count + (3 if edit else 1), result.stderr)
+        before, after = [body for _, body in requests[count - 1:count + 1]]
+        self.assertEqual(before["tools"], after["tools"])
+        self.assertEqual(after["messages"][:-2], before["messages"])
+        self.assertEqual(after["messages"][-1]["role"], "tool")
+        self.assertIn("PreviewOnly", after["messages"][-(count * 2 - 1)]["content"])
+        if edit:
+            self.assertTrue(all(not body.get("tools") for _, body in requests[count + 1:]))
+        else:
+            self.launch(*args, "--agent-ref", reference, unconfigured=True, cwd=home, env={"HOME": str(home)})
+            self.expect(prompt)
+            self.assertNotIn(b"OfflineAnswer", command(deliveries[1]))
+            self.assertEqual(len(requests), count + 1)
+            for run in deliveries:
+                self.assertIn(b"OfflineAnswer", command(run))
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests[count + 1:]],
+                         ["CheckFirst", "ReviewSecond"])
+        self.assertEqual(changed.stat().st_mtime_ns, stamp)
+        database = home / ".local/state/abird/aw/sessions.sqlite3"
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM run_events WHERE kind='tool_started'").fetchone(), (count,))
+            self.assertEqual(db.execute("SELECT max(n) FROM (SELECT count(DISTINCT branch_id) n FROM runs GROUP BY session_id)").fetchone(), (1,))
+
     def test_retry_refused_opening_after_restart_keeps_the_original_queue(self):
         requests = []
         args = ("--tui-mode", "compat", "--tools-mode", "off")
@@ -1499,6 +1644,49 @@ class NativeTerminal(unittest.TestCase):
 
         database = home / ".local/state/abird/aw/sessions.sqlite3"
         return reopen, database.as_uri() + "?mode=ro"
+
+    def test_pending_recovery_requires_original_opt_in(self):
+        requests = []
+        args = ("--tui-mode", "compat", "--tools-mode", "off")
+        prompt = "› ".encode()
+        home = excluded = None
+
+        def refused(url):
+            nonlocal home, excluded
+            # Both Agents have a scheduled refusal. Only the second opted in at admission.
+            self.start_refused_opening(url, *args)
+            self.expect(prompt, b"/status\r")
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+            home = self.home.resolve()
+            excluded, = re.findall(rb"Agent (/d:\S+)", self.output)
+            self.config.write_text(self.config.read_text() + 'restart="retry-last"\n')
+            self.launch(*args, unconfigured=True, cwd=home, env={"HOME": str(home)})
+            self.expect(prompt)
+            self.expect(prompt, b"OnlyThisOpening\r")
+            self.expect(prompt, b"/pending\r")
+            self.assertIn(b"attempt 2 scheduled", self.output)
+            os.write(self.master, b"/quit\r")
+            self.finished(0)
+
+        self.serve_ollama(requests, before_listen=refused)
+
+        def run(*targets, tools="off"):
+            return subprocess.run([AW, "agent", "recover-due", "--tools-mode", tools, *targets],
+                                  cwd=home, env={"HOME": str(home)}, input=b"DoNotSend\n",
+                                  capture_output=True, timeout=10)
+
+        self.assertNotEqual(run().returncode, 0)
+        self.assertNotEqual(run("--agent-pending", excluded).returncode, 0)
+        self.assertNotEqual(run("--agent-pending", tools="read-only").returncode, 0)
+        self.assertEqual(requests, [])
+        result = run("--agent-pending")
+        self.assertEqual((result.returncode, result.stdout), (0, b""), result.stderr)
+        self.assertIn(b"Completed", result.stderr)
+        self.assertNotIn(excluded, result.stderr)
+        self.assertNotIn(b"OnlyThisOpening", result.stderr)
+        self.assertEqual(run("--agent-pending").returncode, 0)
+        self.assertEqual([body["messages"][-1]["content"] for _, body in requests], ["OnlyThisOpening"])
 
     def test_named_recovery_keeps_going_past_an_unavailable_agent(self):
         requests = []
