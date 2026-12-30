@@ -56,11 +56,16 @@ After a forced exit during an unknown call following a file edit, two
 queued messages survived two reopens. The affected Agent required inspection;
 another Session on an independent root continued. Store open never dispatches.
 [Open Queue](BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
-manages private browser follow-ups. Hold and Resume gate future Turns;
-neither starts a Run. An [armed startup](CLI.md#try-one-due-retry-at-startup)
-can attempt one due opening under the original consent, with proof of
-non-dispatch and an exact credential-free native Ollama or stock llama.cpp
-request. General unattended resumption and post-Tool checkpoints remain open.
+can copy a proven unstarted delivery before retiring it or close a witnessed
+result without resending. The private local socket also supports filtered
+prompt history. Native control recovery copies only a provably unused update.
+[Named recovery](CLI.md#check-named-agents-without-opening-a-terminal)
+checks up to 32 explicit Agents without a terminal. Follow releases the
+owner during waits and checks each new retry fork. Original consent, live
+ceilings, positive non-dispatch and an exact credential-free native Ollama
+or stock llama.cpp request are required. A live post-Tool retry rechecks
+the original grants. A new process cannot recover those grants or private
+continuation from a transcript. Child, task and post-Tool restart remain open.
 
 Run these outcomes concurrently; the existing plans retain their checklists:
 

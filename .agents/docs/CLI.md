@@ -691,8 +691,14 @@ On a saved local SQLite Agent, queue a separate Turn **without running it**:
   **Applied** means it reached a Turn boundary. Check the model admissions,
   starts, responses and confirmed non-dispatches for that boundary, not
   the whole Turn. A response doesn't prove the model answered the update.
-  A stale control never becomes a
-  queued message. Wait for the receipt before entering another command.
+  A stale control never becomes a queued message. Wait for the receipt
+  before entering another command.
+- On the idle original Agent, `/pending recover steer TURN KEY` or
+  `/pending recover interrupt TURN KEY` can copy a provably unused local
+  update into an unsent draft. It needs the original private owner,
+  writer and latest attached Turn, with an intact opening-only journal.
+  An applied, ambiguous or superseded control doesn't qualify. This
+  doesn't change receipts, clear holds, queue text or send anything.
 - In Workspace use the visible **Conversation** composer for live commands.
   Keep Input commands on one line. Idle receipts appear in Conversation,
   outside model history. `/agent-inputs-list` is standalone only.
@@ -904,6 +910,33 @@ and `--tui-mode`. No prompt, provider override, other action or grant.
   attempt. Positional prompts, named commands, queued Inputs, Workspace,
   RPC and `/retry` don't supply it. On refusal, inspect the original Agent
   without the flag. No fresh submission, account, model or provider fallback.
+
+### Check named Agents without opening a terminal
+
+```sh
+aw agent recover-due --state-dir STATE --tools-mode off AGENT_REF OTHER_AGENT_REF
+aw agent recover-due --state-dir STATE --tools-mode off --agent-follow AGENT_REF
+```
+
+Use the same [startup consent and evidence](#try-one-due-retry-at-startup).
+Each attempt can incur a charge. Specify 1–32 distinct, direct local Agent
+refs. Optional `--config-file FILE`; no prompt, stdin, discovery or Queue
+drain. Ordinary startup and Store opening remain inert.
+
+- By default, check each head once. A future wait, missing wait or completed
+  operation starts nothing. A refusal on one Agent doesn't skip the rest.
+- **`--agent-follow`** waits for known due times, including budget resets.
+  It closes the owner between checks. Another terminal can inspect or
+  [stop a wait](#inspect-and-queue-work-on-the-current-agent). A timer
+  isn't a claim: each wake rechecks the same Store, Session, access, head,
+  Turn and policy. If another owner still holds the Store, inspect and
+  rerun explicitly. An earlier policy change doesn't advance the timer.
+- Only a new eligible wait on the just-attempted fork continues that
+  chain. Use the printed fork ref to inspect it. Never follows a different
+  prompt, delegated Agent, task occurrence or unknown dispatch.
+- Progress goes to stderr, without streaming answers. Exit 0 includes
+  no work due; a refusal, failure or incomplete Turn is nonzero.
+  Ctrl-C exits 130; leaving a timer doesn't stop the saved wait.
 
 ## Limit chat starts in a saved Session
 

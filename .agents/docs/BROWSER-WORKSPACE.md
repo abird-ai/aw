@@ -258,6 +258,11 @@ matching inputs are available through **Previous** and **Next**.
   Results clear on a view change. Team, shared and read-only Agent views
   don't offer private origin search. Ordinary Find still searches the
   displayed conversation.
+- A verified private local SQLite owner also advertises `prompt-history`
+  on its native socket. `aw attach --attach-command` can issue
+  `prompt_history` with the same instance, revision, Session, branch,
+  filter and search. It returns positions and origins, not prompt text.
+  This is not a grant to remote or team clients.
 
 ## Recover a prompt, steer it, queue a follow-up or stop its run
 
@@ -301,8 +306,8 @@ This path uses the Agent’s bound account and model. A paired HTTP-only owner w
 ### Manage pending browser follow-ups
 
 In an authenticated browser, choose **Open Queue** beside the composer
-on the current saved, idle private Agent. It lists only pending follow-ups
-registered through that Agent’s private browser composer. [Native pending
+on the current saved, idle private Agent. It lists pending follow-ups and
+any outstanding delivery registered through that Agent’s private browser composer. [Native pending
 controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound items.
 
 - **Hold** blocks future Turns for this Agent, including new prompts and
@@ -311,7 +316,8 @@ controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound ite
   anything. This is distinct from resuming a specific follow-up. Refresh
   the list if the Agent changed or a reply was lost.
 - **Check limits and retries** shows any budget hold for the next ordinary
-  Turn and up to 16 retry waits. Times are local. A due time is not permission
+  Turn, the failed head’s recovery notice where available, and up to 16
+  retry waits with their current ceilings. Times are local. A due time is not permission
   to run. The check neither claims work nor reveals shared balances.
   **Stop retry** disarms that Turn’s wait, not a running Turn or the Queue.
   If the reply is lost, check again instead of resending the change.
@@ -327,6 +333,17 @@ controls](CLI.md#manage-a-pending-follow-up) can’t change these Turn-bound ite
   choose **Run next** to request just that revision, including after a move
   or edit. Like **Resume follow-up**, it requires the original account and
   model, current permissions and no unresolved effects.
+
+**Unsettled follow-up** appears separately, even after a reload:
+
+- **Preview unstarted text** requires proof that the Run never started.
+  **Move to draft** asks for confirmation and copies to an empty private
+  composer before asking the owner to retire that revision. If the reply
+  is lost, refresh before sending. Preview alone leaves custody unchanged.
+- **Check and close delivery** checks an accepted Input against its own
+  attached Run. Closing a recorded failure isn't an answer. Neither action
+  resends the prompt or runs the next follow-up. If the evidence is
+  ambiguous, inspect the original Turn instead of resubmitting.
 
 If the original request was interrupted, the preview identifies that Turn.
 Check its outcome before reusing the text. You can still manage the item,

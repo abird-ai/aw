@@ -10,8 +10,10 @@ for the current boundary. [SQLite](../../docs/STATE.md) persists private
 Input evidence and can reserve bounded spend for trusted executors. The
 stock CLI caps chat starts. Ordinary reopen never dispatches.
 [Armed startup](../../docs/CLI.md#try-one-due-retry-at-startup) checks
-one exact opening. [Open Queue](../../docs/BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
-manages a private browser Agent’s pending follow-ups and future admission.
+one exact opening. [Named recovery](../../docs/CLI.md#check-named-agents-without-opening-a-terminal)
+can follow selected retry chains without an open terminal.
+[Open Queue](../../docs/BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
+manages private pending follow-ups, missed deliveries and future admission.
 [Missed deliveries](../../docs/CLI.md#recover-an-interrupted-queue-delivery)
 can close without another model request when the journal proves the result.
 

@@ -134,34 +134,61 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
   Extend armed startup to the two stock credential-free llama.cpp roots.
   A renamed account or a compatible dialect alone doesn't qualify.
 
+### `6ee07352` · `84510618` · `c41968a5` — recovery across owner boundaries
+
+- [Named recovery](../../docs/CLI.md#check-named-agents-without-opening-a-terminal)
+  reopens exact selected Agents without a terminal. Follow tracks eligible
+  retry forks, not new prompts. No Store lock or claim across waits.
+- Preserve a typed refusal when a fast retry hits a budget. Resident
+  [SDK waits](../../docs/SDK.md#bind-a-startup-retry) recheck on renewal,
+  settlement and owner limit changes. Enforce due time again at admission.
+  A recorded terminal failure without classification isn't a safe retry.
+- Revalidate original live grants on post-Tool retries. One Read or Write,
+  no repeated effect. A settled post-Tool refusal retains a hold, not an
+  opening retry. No cold native grant or private continuation inferred.
+- The private browser can recover unstarted text before retirement or
+  close a proven missed settlement. Native stale control recovery is a
+  read-only draft. Verified local IPC supports private filtered history.
+
 ## Uncommitted
 
-- [ ] **A1 · Failure and policy.** Extend restart and failure choices beyond
-  a single proven opening. Keep stop, quota and uncertain dispatch distinct.
-- [ ] **A2 · Budgets.** Join renewal, late settlement and authorized limit
-  changes to unattended recovery. Stock hard spend requires enforceable
+- [ ] **A1 · Failure and policy.** Extend restart beyond opt-in opening
+  chains. Join provider-specific reset and credit evidence without
+  promoting ambiguous failures to a known rejection.
+- [ ] **A2 · Budgets.** Apply resident-owner wakes to more work than a
+  selected opening. Stock hard spend requires enforceable
   executor bounds; estimates and output limits aren't sufficient.
 - [ ] **B · Recovery.** Retain the exact model-round checkpoint after a
   Tool, steer or earlier output. Recover the saved result first; never
   reconstruct a private continuation from transcript text.
-- [ ] **C1 · Queue and controls.** Reconcile remaining lost deliveries,
-  including Turn-bound browser work and applied or stale controls. Never
-  retarget a control or convert uncertain dispatch to an unsent draft.
+- [ ] **C1 · Queue and controls.** Extend delivery checks beyond private
+  direct follow-ups and proven unused native controls. Preserve ambiguous
+  controls for review. Never retarget or infer non-dispatch from silence.
 - [ ] **C2 · [Input origin and history filters](README.md#input-origin-and-history-filters).**
   Extend private input filters to authorized remote clients. Join search,
   recall and reveal across clients without changing model history.
 - [ ] **D · Clients.** Unify policy, budget, blocked work, due time and
   permitted actions across CLI, SDK, native and browser views.
 - [ ] **E · Drive recovery.** Extend the [existing owner driver](../../../src/agent_lifecycle/driver.rs)
-  beyond a foreground launch. Cover off-tab Sessions, child work and
-  due task occurrences. Revalidate claimant, limits and authority at
-  admission. Don't bypass backoff, Stop or the original task identity.
+  beyond selected Agents. Cover delegated work and due task occurrences.
+  Revalidate claimant, limits and authority at admission. Don't bypass backoff, Stop or the original task identity.
   Store open stays inert.
-- [ ] **F · End-to-end.** Join D and E. Start with saved text and a known
-  safe model boundary. Expand by demonstrated recoverability to tool loops,
+- [ ] **F · End-to-end.** Expand from named opening recovery to tool loops,
   delegated work, media and questions. Surface unsupported cases explicitly.
 
 ## Tests and verification
+
+- [x] Through `c41968a5`: formatting, strict all-feature Clippy (core,
+  client, Store, CLI), reduced Store and Workspace checks and Full build.
+  Selected Rust suites: 538 Store, 645 CLI/HTTP/host Inputs, 186 core and
+  client passed; five ignored. The stopped budget-deferral fixture initially
+  failed closure. Requiring the original dismissed wait fixed it.
+- [x] 45 terminal PTYs, seven loopback browser/native SDK journeys, 248 web
+  tests and embedded bundle comparison passed. Chrome at 1280×900 and
+  390×840: Hold, Resume and explicit Run next. Simulated missing delivery
+  replies exposed a draft timing race. After checking the settled composer,
+  closure and copy-before-retirement passed. Store tests separately used
+  real lost-owner receipts. No live inference, billing or hosted run.
 
 - [x] Through `80dca26e`: `cargo fmt --all -- --check`, strict all-feature
   Store/CLI Clippy, reduced Store and Workspace checks, Full build.
@@ -209,11 +236,18 @@ Base: `2c6dba82e6030a05964dcdd1da90bdb600055a57`
 - [x] Store/provider coverage: periodic wait, elapsed limit from original
   admission, server wait, competing roots, held unknown spend, late
   settlement in the original windows, overrun and unsupported bounds.
-- [ ] Join missed renewals, credit pause and ordered continuation under a
-  monthly parent ceiling in the recovery journey.
+- [x] A named Agent stayed blocked under a zero monthly Store ceiling.
+  After an authorized increase, it waited for the Session reset and
+  dispatched once. Stop from a separate open prevented dispatch.
+- [ ] Join missed renewals, a confirmed provider credit pause and ordered
+  continuation under a monthly parent ceiling in one recovery journey.
 - [x] Identical human and automation prompts produced equal loopback request
   bodies. After reopening a mixed steer or interrupt, Mine retained the
   human input, User Turns excluded the mixed Turn and full history matched.
+- [x] Reloaded Workspace history skipped 130 automation Inputs between
+  human prompts. Preview, reveal, Previous/Next and multiline draft
+  restoration passed. Separate disk-backed mixed control and private IPC
+  tests exercised cold filters.
 - [ ] Join the long automation loop, mixed control, cold Previous/Next,
   preview and reveal in one client journey.
 - [x] `python3 tests/native_tui_pty.py -v NativeTerminal.test_owner_loss_after_edit_keeps_followups_without_repeating_work`:

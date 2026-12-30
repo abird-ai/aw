@@ -6,11 +6,12 @@
 
 [SQLite operations and claims](STATE.md#phase-12--schema-3-amendment--first-class-durable-operations-and-retries)
 retain attempts, due times and Stop. Opening the Store can reconcile a
-saved result, but never claims a retry or calls a provider. Only an
-[explicitly armed Agent terminal](CLI.md#try-one-due-retry-at-startup)
-checks for startup dispatch. It looks only for the selected actor's wait
-at the current Agent head, not the oldest due operation. No polling,
-Queue drain, continuation after Tools or fallback to a fresh prompt.
+saved result, but never claims a retry or calls a provider. The
+[armed Agent terminal](CLI.md#try-one-due-retry-at-startup) and
+[named recovery command](CLI.md#check-named-agents-without-opening-a-terminal)
+check the selected actor's wait at each requested Agent head, not the
+oldest due operation. No polling, Queue drain, delegated execution,
+restart after Tools or fallback to a fresh prompt.
 
 With `--agent-recover-due=wait`, the terminal can arm one wake for that
 Turn. Check consent and request evidence before waiting. Use the later
@@ -20,7 +21,7 @@ terminal input disarms the wake. Expiry only triggers a fresh claim check.
 
 - **Consent.** At original admission the effective [scoped policy](CLI.md#scheduled-opening-step-retries)
   must freeze `autonomous = true` and `restart = "retry-last"`. The native
-  host sets `retry_unknown = false`. Each launch also needs `--agent-recover-due`.
+  host sets `retry_unknown = false`. Each launch needs explicit arming.
   New preferences don't rewrite consent or backoff. Current attempt,
   elapsed and autonomy ceilings still bind; a restart ceiling of `off`,
   `ask` or `resume-safe` vetoes startup, not explicit `/pending retry TURN`.
@@ -58,6 +59,13 @@ attempt cannot replace missing or different evidence from prior attempts.
 Both paths make a **new, separately accounted attempt** on a fork, subject
 to current grants, holds, effect inspection and budget. [Bounded chat spend](SDK.md#bound-chat-spend-in-sqlite)
 requires a trusted executor maximum.
+
+A live model retry after a Tool keeps the original request in memory.
+It rechecks the original registrations, grant generations and disclosure
+before redispatch. A completed Read and a refused second call do not
+prove that a new owner can reconstruct private provider context or the
+native grant issuer. On settlement preserve that result and explain the
+hold instead of repeating the opening prompt or Tool.
 
 ## 1. Requirement
 

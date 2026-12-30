@@ -319,11 +319,16 @@ open Queue ciphertext or acquire execution custody.
   the Turn status from the exact boundary's model admissions, starts,
   confirmed non-dispatches and responses. None proves a model answered
   the control. No boundary on a terminal Turn leaves an
-  accepted control unconfirmed, never a new prompt.
+  accepted control unconfirmed, never a new prompt. For self-sent local
+  updates only, `handle.stale_control_draft(add, send, intent, epoch)?`
+  checks the entire opening journal and returns literal text without
+  changing any receipt. Never treat a missing boundary alone as proof.
 - `needs_reconciliation` reports an inspection requirement; reading the
   flag doesn't acknowledge anything. Check `handle.pending_retries(32)?`
-  for due times and `handle.next_chat_budget_block()?` for a current limit.
-  Neither read reserves work.
+  for due times, current attempt ceilings and head position. Check
+  `handle.head_recovery_notice()?` for a failed-head hold without reading
+  action payloads and `handle.next_chat_budget_block()?` for a current
+  limit. None of these reads reserves work.
 
 Use `add_keyed_with_disposition` to distinguish a fresh draft from a
 replayed receipt. Only attribute a fresh submission through
@@ -348,6 +353,14 @@ including one tied to a specific Turn. Replay cannot relabel it. Only
   failure before dispatch remains unanswered.
   Close the delivery before authorizing a retry or starting a later Turn.
   Neither closure nor inspection advances the Queue.
+- For a registered [browser follow-up](BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups),
+  the fourth field of `handle.web_followup_queue()?` is a separate
+  outstanding delivery, not a pending item. When `draft_available`,
+  `recover_web_followup(id, revision)` copies the text non-destructively.
+  Confirm the copy in the same private draft **before** calling
+  `retire_web_followup(id, revision)`. For a witnessed Run use
+  `reconcile_web_followup(id, revision)` instead. All three recheck
+  the original registration, predecessor and custody.
 - `store.published_followup(&caller, origin, key)?` can show a newer Queue
   revision but cannot claim it or attribute its result to the original key.
   Use `handle.pending_followup_revision(id, revision)?` to select that exact
@@ -3943,7 +3956,13 @@ Recheck the latest Turn and live authority. Pass the result of
 `agent.opening_retry_projection(&selected, prompt)?` to
 `handle.claim_startup_retry(turn, projection)?`. For one deferred check,
 `handle.startup_retry_at(turn, projection)?` returns a Unix timestamp in
-microseconds accounting for known budget renewal. It holds no claim.
+microseconds accounting for known budget renewal. A resident owner can
+instead `handle.wait_startup_retry(turn, projection).await?` to recheck
+after timer, permit expiry, local settlement, changed limits or Stop.
+Neither API claims work. Dropping the future cancels observation only;
+without a bounded wake a hold returns immediately. A caller-provided job
+clock can select a claim, but admission checks the stored due time against
+the Store clock.
 Revalidate the same Turn and selection when due. On the fork, compare the
 fresh projection with `claim.startup_projection()`. Use the fork journal's
 `guard = fork.bind_claimed_retry(&claim)?` for
