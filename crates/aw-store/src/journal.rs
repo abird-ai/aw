@@ -3075,7 +3075,7 @@ impl TurnJournal for SessionHandle {
                 let tx = db(c.transaction())?;
                 let (run, actor, _) = active_run(&tx, &this.session, &branch.id, turn)?;
                 Ok(actor == this.actor
-                    && crate::durability::read_round::evidence(&tx, &run, None)?.is_some())
+                    && crate::durability::tool_checkpoint::evidence(&tx, &run, None)?.is_some())
             })
             .await
             .map_err(|_| Error::Storage("checkpoint worker failed"))?
@@ -3727,7 +3727,7 @@ fn validate_original_context_projection(
 
 // The segment and encrypted control already matched the final trace. Only a
 // singleton applied host Send back to the same Agent can name its editor.
-fn native_control_editor_in(
+pub(crate) fn native_control_editor_in(
     c: &Connection,
     session: &str,
     branch: &str,
@@ -3876,7 +3876,7 @@ fn persist_finish_in(
         && turn.outcome == Outcome::Failed
         && !turn.tool_records.is_empty()
         && failure.is_some_and(|f| f.cause == aw_agent_core::retry::Failure::BeforeDispatch)
-        && crate::durability::read_round::evidence(c, run, Some(&turn))?.is_some();
+        && crate::durability::tool_checkpoint::evidence(c, run, Some(&turn))?.is_some();
     turn.needs_reconciliation |=
         possible != 0 && !verified_tools && (recovered || turn.outcome != Outcome::Completed);
     let node = id("n")?;
@@ -3990,12 +3990,13 @@ fn persist_finish_in(
         // Inspection can settle effects, not restore consumed or omitted inputs.
         let empty_projections =
             crate::durability::retry_projections_are_empty_in(c, &session, &operation)?;
-        let opening_inputs = original
-            .authority_segments
-            .iter()
-            .all(|s| s.boundary == AuthorityBoundaryKind::Input)
-            && empty_projections
+        let clean_context = empty_projections
             && crate::durability::retry_history_is_local_in(c, &session, &branch)?;
+        let opening_inputs = clean_context
+            && original
+                .authority_segments
+                .iter()
+                .all(|s| s.boundary == AuthorityBoundaryKind::Input);
         let at = now();
         let due = if autonomous {
             policy.due_at(at, attempt_no)
@@ -4021,13 +4022,13 @@ fn persist_finish_in(
             && db(c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs r JOIN invocation_receipts i ON i.run_id=r.id
              WHERE r.operation_id=?1 AND r.attempt_no=1 AND r.opening_retry_projection IS NULL
-             AND i.ordinal IN (2,3) AND i.retry_projection IS NOT NULL)",
+             AND i.ordinal>=2 AND i.retry_projection IS NOT NULL)",
                 [&operation],
                 |r| r.get::<_, bool>(0),
             ))?;
         let saved_tools = post_tool_hold
             && attempt_no == 1
-            && opening_inputs
+            && clean_context
             && autonomous
             && policy.restart == aw_agent_core::retry::Restart::RetryLast
             && !policy.retry_unknown
@@ -4079,10 +4080,8 @@ fn persist_finish_in(
             "The process stopped after an external effect may have begun. Inspect and reconcile tool effects."
         } else if inspect {
             "The execution root requires inspection before retrying this operation."
-        } else if saved_tools && schedule && possible != 0 {
-            "Read and Edit settled. Reauthorize disclosure with agent recover-due --tools-mode rw on this Agent. Neither Tool will run again."
         } else if saved_tools && schedule {
-            "Read saved. Reauthorize disclosure with agent recover-due --tools-mode read-only on this Agent. Only the final model request may run."
+            "File Tools settled. Reauthorize disclosure with agent recover-due and the original --tools-mode and --tools-allow. Only the final model request may run."
         } else if post_tool_hold || after_tools {
             "The last model request was not dispatched. No verified continuation after the Tool step. Inspect the original Turn; the opening prompt will not be repeated."
         } else if has_tools {

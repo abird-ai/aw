@@ -1,4 +1,4 @@
-//! Evidence for a refused model call after Read or Read then Edit.
+//! Evidence for a refused model call after settled native file rounds.
 //! Neither the opening request nor the attached transcript is a checkpoint.
 
 use crate::{actor_admission, agent_owner::AgentKey, context, db, decode, json, Result};
@@ -6,7 +6,7 @@ use aw_agent_core::{
     journal::validate_tool_entry,
     runtime::{HostRuntime, SessionBinding},
     AccountOwner, AuthoritySegment, BillingOwner, CredentialCustody, Error, InvocationIdentity,
-    InvocationRecord, JournalEntry, Outcome, Role, ToolEffect, ToolStatus, Turn,
+    InvocationRecord, JournalEntry, Outcome, Role, ToolEffect, Turn,
 };
 use aw_agent_kernel::message::{ActorMessage, ContentType, Kind, TurnTarget};
 use rusqlite::{Connection, OptionalExtension};
@@ -33,7 +33,7 @@ pub(crate) fn evidence(
     }
 }
 
-// An ordinal map alone loses duplicates and ordering. Match both complete
+// An ordinal map alone loses duplicates and ordering. Match all complete
 // admission/start/finish triples against the same original Input and identity.
 fn invocation<'a>(
     entries: &'a [JournalEntry],
@@ -59,13 +59,181 @@ fn invocation<'a>(
         || admission.identity != *who
         || identity != who
         || record.identity != *who
-        || tool_declarations.is_none_or(|d| !(1..=2).contains(&d.count))
+        || tool_declarations.is_none_or(|d| d.count == 0)
         || admission.tool_declarations != *tool_declarations
         || record.tool_declarations != *tool_declarations
     {
         return Err(UNVERIFIED);
     }
     Ok((&admission.invocation_id, record))
+}
+
+// A control is context only when the journal, private Send and saved User
+// message agree. Settlement precedes finalization; a new claim must see Applied.
+fn verify_steers(
+    c: &Connection,
+    run: &str,
+    input: &crate::ActorInputFact,
+    identity: &InvocationIdentity,
+    updates: &[(usize, &AuthoritySegment)],
+    result: Option<&Turn>,
+    visible: &mut Vec<aw_agent_core::Message>,
+) -> Result<()> {
+    use crate::AuthoritySteerState::{Accepted, Applied};
+    use sha2::Digest;
+    let a = &input.admission;
+    let agent = AgentKey::new(&a.session_id, &a.branch_id);
+    let mut facts = crate::actor_authority_steer::current_for_turn_in(c, agent.session, a.turn_id)?;
+    if facts.len() != updates.len() {
+        return Err(UNVERIFIED);
+    }
+    let mut query = db(c.prepare_cached(
+        "SELECT message_index,actor FROM run_input_attribution WHERE run_id=?1 AND message_index<>0",
+    ))?;
+    let mut rows = db(query.query([run]))?;
+    while let Some(row) = db(rows.next())? {
+        let index: usize = db(row.get(0))?;
+        if !updates.iter().any(|(i, _)| *i == index)
+            || db(row.get::<_, Option<String>>(1))?.as_deref() != Some(identity.actor.as_str())
+        {
+            return Err(UNVERIFIED);
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let target = format!(
+        "{}/t:{}",
+        crate::agent_owner::canonical_ref(c, agent)?,
+        a.turn_id
+    );
+    for &(index, segment) in updates {
+        segment.validate()?;
+        let fact = facts.remove(&segment.boundary_id).ok_or(UNVERIFIED)?;
+        let req = &fact.request;
+        if !matches!(
+            segment.boundary,
+            aw_agent_core::AuthorityBoundaryKind::Steer
+                | aw_agent_core::AuthorityBoundaryKind::Interrupt
+        ) || req.session_id != a.session_id
+            || req.branch_id != a.branch_id
+            || req.writer_epoch != a.writer_epoch
+            || req.canonical_target != target
+            || req.participant.is_some()
+            || !fact.matches_segment(segment)?
+            || !(fact.state == Applied
+                || (fact.state == Accepted && input.state != crate::InputAdmissionState::Settled))
+            || crate::journal::native_control_editor_in(
+                c,
+                agent.session,
+                agent.branch,
+                a.turn_id,
+                segment,
+            )?
+            .as_ref()
+                != Some(&identity.actor)
+        {
+            return Err(UNVERIFIED);
+        }
+        // The pre-settlement write check has only the journal. Settlement and
+        // admission also compare the entire attached trace, including this slot.
+        if let Some(turn) = result {
+            let saved = turn.context_messages.get(index).ok_or(UNVERIFIED)?;
+            if fact.payload_sha256
+                != format!("{:x}", sha2::Sha256::digest(saved.content.as_bytes()))
+            {
+                return Err(UNVERIFIED);
+            }
+            visible.insert(
+                index,
+                aw_agent_core::Message::text(
+                    a.turn_id * 1024 + index as u64,
+                    Role::User,
+                    &saved.content,
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+// Consume exactly one proposal. Reads may have a wave of intents followed
+// by receipts in proposal order. No missing intent, partial wave, or write overlap.
+fn tool_batch<'a>(
+    journal: &'a [JournalEntry],
+    steps: &mut &'a [JournalEntry],
+    calls: &[aw_agent_core::ToolCall],
+    records: &mut Vec<&'a aw_agent_core::ToolRecord>,
+) -> Result<Option<&'a AuthoritySegment>> {
+    use JournalEntry::*;
+    if records.len() + calls.len() > aw_agent_kernel::turn::MAX_CALLS as usize {
+        return Err(UNVERIFIED);
+    }
+    let consume = |steps: &mut &'a [JournalEntry]| -> Result<&'a JournalEntry> {
+        let (event, tail) = steps.split_first().ok_or(UNVERIFIED)?;
+        validate_tool_entry(&journal[..journal.len() - steps.len()], event)?;
+        *steps = tail;
+        Ok(event)
+    };
+    // A control before the first intent cancels the entire proposal.
+    if let [AuthoritySegmentStarted { segment }, rest @ ..] = *steps {
+        *steps = rest;
+        for call in calls {
+            let ToolDenied { record } = consume(steps)? else {
+                return Err(UNVERIFIED);
+            };
+            if record.call != *call {
+                return Err(UNVERIFIED);
+            }
+            records.push(record);
+        }
+        return Ok(Some(segment));
+    }
+
+    let mut pending = calls;
+    while !pending.is_empty() {
+        let width = steps
+            .iter()
+            .take_while(|e| matches!(e, ToolStarted { .. }))
+            .count();
+        if width == 0 || width > pending.len() {
+            return Err(UNVERIFIED);
+        }
+        let (wave, rest) = pending.split_at(width);
+        for call in wave {
+            let ToolStarted {
+                record,
+                source: Some(source),
+            } = consume(steps)?
+            else {
+                return Err(UNVERIFIED);
+            };
+            if record.call != *call
+                || !source.is_trusted_host()
+                || source.claim_route.is_some()
+                || (width > 1
+                    && (record.effect != ToolEffect::Read
+                        || call.arguments.get("parallel").and_then(|v| v.as_bool()) != Some(true)))
+            {
+                return Err(UNVERIFIED);
+            }
+        }
+        for call in wave {
+            let ToolFinished { record } = consume(steps)? else {
+                return Err(UNVERIFIED);
+            };
+            if record.call != *call {
+                return Err(UNVERIFIED);
+            }
+            records.push(record);
+        }
+        pending = rest;
+    }
+    if let [AuthoritySegmentStarted { segment }, tail @ ..] = *steps {
+        *steps = tail;
+        return Ok(Some(segment));
+    }
+    Ok(None)
 }
 
 fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round> {
@@ -82,11 +250,11 @@ fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round
          JOIN run_harness h ON h.run_id=r.id AND h.revision IS NULL AND h.binding_revision=0
          JOIN nodes p ON p.id=r.prompt_node AND p.session_id=s.id AND p.kind='prompt'
          LEFT JOIN nodes t ON t.id=r.final_node AND t.session_id=s.id AND t.kind='turn'
-         WHERE j.run_id=?1 AND j.ordinal IN (2,3) AND typeof(j.retry_projection)='blob'
+         WHERE j.run_id=?1 AND j.ordinal>=2 AND typeof(j.retry_projection)='blob'
            AND j.state='received' AND j.identity_json=r.identity_json AND j.metadata_json IS NULL
            AND j.settled_tokens=0 AND j.settled_usd_micros=0 AND a.dispatch_state='provider_settled'
            AND NOT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=r.id AND ordinal>j.ordinal)
-           AND r.attempt_no=1 AND r.startup_retry=0 AND r.possible_effect=(j.ordinal=3)
+           AND r.attempt_no=1 AND r.startup_retry=0
            AND r.opening_retry_projection IS NULL
            AND r.event_input_delivery_id IS NULL AND r.event_causal_root IS NULL AND r.event_causal_parent_hop IS NULL
            AND r.owner_store_generation=1 AND l.store_generation=1 AND l.process_kind='owner_lock'
@@ -102,8 +270,8 @@ fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round
                 (r.status='failed' AND t.parent_id=p.id AND t.actor=o.actor))
            AND NOT EXISTS(SELECT 1 FROM runs WHERE operation_id=o.id AND attempt_no<>1)
            AND NOT EXISTS(SELECT 1 FROM llm_attempts WHERE operation_id=o.id AND attempt_no<>1)
-           AND ((j.ordinal=2 AND NOT EXISTS(SELECT 1 FROM hazards WHERE run_id=r.id))
-             OR (j.ordinal=3 AND EXISTS(SELECT 1 FROM hazards WHERE run_id=r.id AND session_id=s.id
+           AND ((r.possible_effect=0 AND NOT EXISTS(SELECT 1 FROM hazards WHERE run_id=r.id))
+             OR (r.possible_effect=1 AND EXISTS(SELECT 1 FROM hazards WHERE run_id=r.id AND session_id=s.id
                   AND root_key=r.root_key AND state=CASE WHEN r.status='running' THEN 'running' ELSE 'settled' END)))
            AND NOT EXISTS(SELECT 1 FROM web_requests WHERE native_run_id=r.id)
            AND NOT EXISTS(SELECT 1 FROM pipeline_step_attempts WHERE native_run_id=r.id)
@@ -111,7 +279,6 @@ fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round
            AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=s.id)
            AND NOT EXISTS(SELECT 1 FROM delegation_roots WHERE root_session_id=s.id
                           AND root_branch_id=r.branch_id AND root_turn_id=r.turn_id)
-           AND NOT EXISTS(SELECT 1 FROM run_input_attribution WHERE run_id=r.id AND message_index<>0)
            AND NOT EXISTS(SELECT 1 FROM commit_log WHERE entity_type='run' AND entity_id=r.id
                           AND kind='actor.queue.run_admitted')",
     ))?;
@@ -155,6 +322,7 @@ fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round
         || admission.sender != admission.target
         || admission.request_id.starts_with("qi_")
         || input.web.is_some()
+        || admission.participant.is_some()
         || input.sponsorship.is_some()
     {
         return Err(UNVERIFIED);
@@ -174,103 +342,134 @@ fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round
     };
     let expected =
         HostRuntime::initial_authority_segment(actor, receiver, &binding, &message, turn, None)?;
+    let attempts: u32 = db(row.get(12))?;
+    if !(2..=aw_agent_core::MAX_PROVIDER_ATTEMPTS_PER_TURN).contains(&attempts) {
+        return Err(UNVERIFIED);
+    }
+    // Initial authority, one admission/start/finish per call to the model,
+    // one Assistant and at most one steer per batch, two events per Tool.
+    let bound = 5 * attempts + 2 * aw_agent_kernel::turn::MAX_CALLS;
     let mut journal = db(c.prepare_cached(
-        "SELECT payload,seq,kind FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT 17",
+        "SELECT payload,seq,kind FROM run_events WHERE run_id=?1 ORDER BY seq LIMIT ?2",
     ))?;
-    let mut entries = db(journal.query([run]))?;
-    let mut events = Vec::with_capacity(16);
+    let mut entries = db(journal.query(rusqlite::params![run, bound + 1]))?;
+    let mut events = Vec::new();
     while let Some(entry) = db(entries.next())? {
-        if events.len() == 16 {
+        if events.len() == bound as usize {
             return Err(UNVERIFIED);
         }
         events.push(crate::journal::sequenced_journal_row(entry)?.1);
     }
     use JournalEntry::*;
-    let Some((AuthoritySegmentStarted { segment }, trace)) = events.split_first() else {
+    let [AuthoritySegmentStarted { segment }, trace @ ..] = events.as_slice() else {
         return Err(UNVERIFIED);
     };
-    let count = db(row.get::<_, usize>(12))? - 1;
-    if segment != &expected || trace.len() != 6 * count + 3 {
+    if segment != &expected || trace.len() < 3 {
         return Err(UNVERIFIED);
     }
-    let (steps, last) = trace.split_at(6 * count);
-    let (id, refusal) = invocation(last, count as u32 + 1, segment, &identity)?;
-    if refusal.outcome != "not_dispatched"
-        || refusal.meta.is_some()
-        || refusal
-            .tool_declarations
-            .is_none_or(|d| d.count as usize != count)
-    {
-        return Err(UNVERIFIED);
-    }
-
-    let mut ids = vec![id];
-    let mut paid = Vec::with_capacity(count + 1);
-    let mut records = Vec::with_capacity(count);
+    let (mut steps, last) = trace.split_at(trace.len() - 3);
+    let mut active = segment;
+    let mut updates = Vec::new();
+    let mut ids = Vec::new();
+    let mut invocations = Vec::with_capacity(attempts as usize);
+    let mut records = Vec::new();
     let mut visible = vec![aw_agent_core::Message::text(
         turn * 1024,
         Role::User,
         prompt,
     )];
-    for (index, step) in steps.as_chunks::<6>().0.iter().enumerate() {
-        let (id, response) = invocation(&step[..3], index as u32 + 1, segment, &identity)?;
-        let [Assistant { message: assistant }, ToolStarted {
-            record: start,
-            source: Some(source),
-        }, ToolFinished { record }] = &step[3..]
-        else {
+    let mut progress = String::new();
+    let mut wrote = false;
+    let mut receipt = db(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=?1 AND ordinal=?2
+         AND identity_json=?3 AND state='received' AND metadata_json IS ?4
+         AND (?4 IS NOT NULL OR (settled_tokens=0 AND settled_usd_micros=0)))",
+    ))?;
+    for ordinal in 1..attempts {
+        let (triple, tail) = steps.split_at_checked(3).ok_or(UNVERIFIED)?;
+        let (id, response) = invocation(triple, ordinal, active, &identity)?;
+        let received: bool = db(receipt.query_row(
+            rusqlite::params![
+                run,
+                ordinal,
+                text(6)?,
+                response.meta.as_ref().map(json).transpose()?
+            ],
+            |r| r.get(0),
+        ))?;
+        if ids.contains(&id) || !received {
+            return Err(UNVERIFIED);
+        }
+        ids.push(id);
+        invocations.push(response);
+        // A fast retry consumes a provider ordinal but no Assistant or Tool.
+        if response.outcome == "not_dispatched" && response.meta.is_none() {
+            steps = tail;
+            continue;
+        }
+        let [Assistant { message: assistant }, tail @ ..] = tail else {
             return Err(UNVERIFIED);
         };
-        let (name, effect) = if index == 0 {
-            ("read", ToolEffect::Read)
-        } else {
-            ("edit", ToolEffect::Write)
-        };
-        let output = record.output.as_ref().ok_or(UNVERIFIED)?;
-        let meta = db(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM invocation_receipts WHERE run_id=?1 AND ordinal=?2
-             AND identity_json=?3 AND state='received' AND metadata_json=?4 AND retry_projection IS NULL)",
-            rusqlite::params![run, index+1, text(6)?, json(&response.meta)?], |r|r.get::<_,bool>(0),
-        ))?;
-        if ids.contains(&id)
-            || !meta
-            || response.tool_declarations != refusal.tool_declarations
-            || response.outcome != "response_received"
+        if response.outcome != "response_received"
             || !response
                 .meta
                 .as_ref()
                 .is_some_and(|m| matches!(m.finish_reason.as_str(), "tool_calls" | "stop"))
             || assistant.role != Role::Assistant
-            || assistant.id != turn * 1024 + 1 + 2 * index as u64
-            || !assistant.content.is_empty()
+            || assistant.id != turn * 1024 + (visible.len() + updates.len()) as u64
             || assistant.name.is_some()
             || assistant.tool_call_id.is_some()
-            || assistant.tool_calls != std::slice::from_ref(&record.call)
-            || !source.is_trusted_host()
-            || source.claim_route.is_some()
-            || start.authored.is_some()
-            || start.execution_site != "local"
-            || start.call.name != name
-            || start.effect != effect
-            || record.status != ToolStatus::Succeeded
-            || output.is_error
-            || output.truncated
+            || assistant.tool_calls.is_empty()
         {
             return Err(UNVERIFIED);
         }
-        let pos = 5 + index * 6;
-        validate_tool_entry(&events[..pos], &events[pos])?;
-        validate_tool_entry(&events[..pos + 1], &events[pos + 1])?;
-        output.validate()?;
-        ids.push(id);
-        paid.push(response);
-        records.push(record);
         visible.push(assistant.clone());
-        let mut result =
-            aw_agent_core::Message::text(assistant.id + 1, Role::Tool, &output.content);
-        result.tool_call_id = Some(record.call.id.clone());
-        result.name = Some(name.to_owned());
-        visible.push(result);
+        progress.push_str(&assistant.content);
+        if !progress.is_empty() {
+            progress.push_str("\n\n");
+        }
+        steps = tail;
+        let prior = records.len();
+        let superseded = matches!(steps.first(), Some(AuthoritySegmentStarted { .. }));
+        let update = tool_batch(
+            &events[..events.len() - 3],
+            &mut steps,
+            &assistant.tool_calls,
+            &mut records,
+        )?;
+        for record in &records[prior..] {
+            let output = record.checkpoint_output(superseded).ok_or(UNVERIFIED)?;
+            output.validate()?;
+            wrote |= !superseded && record.effect == ToolEffect::Write;
+            let mut result = aw_agent_core::Message::text(
+                turn * 1024 + (visible.len() + updates.len()) as u64,
+                Role::Tool,
+                output.model_content(),
+            );
+            result.tool_call_id = Some(record.call.id.clone());
+            result.name = Some(record.call.name.clone());
+            visible.push(result);
+        }
+        if let Some(next) = update {
+            if next.ordinal != active.ordinal + 1 {
+                return Err(UNVERIFIED);
+            }
+            active = next;
+            updates.push((visible.len() + updates.len(), next));
+        }
+    }
+    let (id, refusal) = invocation(last, attempts, active, &identity)?;
+    if ids.contains(&id)
+        || refusal.outcome != "not_dispatched"
+        || refusal.meta.is_some()
+        || invocations
+            .iter()
+            .any(|i| i.tool_declarations != refusal.tool_declarations)
+        || records.is_empty()
+        || !steps.is_empty()
+        || wrote != db(row.get::<_, bool>(9))?
+    {
+        return Err(UNVERIFIED);
     }
     // Never substitute a Tool receipt for a redacted or absent projection.
     let attached = db(row.get_ref(11))?
@@ -278,8 +477,13 @@ fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round
         .map_err(|_| UNVERIFIED)?
         .map(decode::<Turn>)
         .transpose()?;
-    if let Some(result) = attached.as_ref().or(candidate) {
-        let meta = &paid.last().ok_or(UNVERIFIED)?.meta;
+    let result = attached.as_ref().or(candidate);
+    verify_steers(c, run, &input, &identity, &updates, result, &mut visible)?;
+    if let Some(result) = result {
+        let meta = invocations
+            .iter()
+            .rev()
+            .find_map(|record| record.meta.as_ref());
         if result.id != turn
             || result.actor.as_ref() != Some(actor)
             || result.outcome != Outcome::Failed
@@ -287,13 +491,13 @@ fn original(c: &Connection, run: &str, candidate: Option<&Turn>) -> Result<Round
             || result.model != identity.model
             || result.profile != identity.account_id
             || result.prompt != message.payload
-            || !result.answer.is_empty()
-            || &result.meta != meta
+            || result.answer != progress
+            || result.meta.as_ref() != meta
         {
             return Err(UNVERIFIED);
         }
-        paid.push(refusal);
-        if json(&result.invocations)? != json(&paid)?
+        invocations.push(refusal);
+        if json(&result.invocations)? != json(&invocations)?
             || json(&result.tool_records)? != json(&records)?
             || json(&result.context_messages)? != json(&visible)?
         {
@@ -326,7 +530,7 @@ pub(crate) fn require_in(c: &Connection, operation: &str, projection: &[u8; 32])
            AND NOT EXISTS(SELECT 1 FROM context_operations x JOIN context_plans p ON p.id=x.plan_id
                           WHERE p.target_session=s.id AND x.turn_id=r.turn_id)
            AND NOT EXISTS(SELECT 1 FROM audit WHERE session_id=s.id AND action='actor.authority_steer'
-                          AND (json_extract(data_json,'$.request.turn_id')=r.turn_id OR json_extract(data_json,'$.state')='unknown'))
+                          AND json_extract(data_json,'$.state')='unknown')
            AND NOT EXISTS(WITH RECURSIVE path(id) AS (
                SELECT r.produced_from_head UNION ALL SELECT n.parent_id FROM nodes n JOIN path ON n.id=path.id
            ) SELECT 1 FROM path JOIN nodes n USING(id) WHERE n.kind NOT IN ('root','prompt','turn'))",

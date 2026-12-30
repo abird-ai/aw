@@ -3,7 +3,7 @@ use crate::store_scope::{StoreId, StorePos};
 use aw_agent_core::retry::{Backoff, Restart};
 
 mod discovery;
-pub(crate) mod read_round;
+pub(crate) mod tool_checkpoint;
 use aw_agent_core::TurnJournal;
 use serde::{Deserialize, Serialize};
 
@@ -654,53 +654,126 @@ pub struct RetryClaim {
     pub(crate) fence: RetryFence,
 }
 
-pub(crate) struct Funding<'a> {
+pub(crate) struct CreditHold<'a> {
     pub scope: &'a crate::store_scope::StoreScope,
     pub handle: &'a SessionHandle,
-    pub hint: &'a str,
+    pub hint: &'a RecoveryHint,
     pub selection: &'a aw_agent_core::ProviderSelection,
     pub branch: BranchInfo,
-    pub depleted_at: i64,
-    pub observed_at: i64,
 }
 
-impl Funding<'_> {
-    fn require_in(&self, tx: &Connection, operation: &str, attempts: u32) -> Result<i64> {
-        crate::chat_budget::require_owner_scope(tx, self.scope)?;
-        self.selection.revalidate()?;
-        let session = self.handle.session_id();
+impl CreditHold<'_> {
+    // Use the same predicate for monitoring and scheduling. A monitor
+    // also pins the external adapter before accepting either reading.
+    pub(crate) fn require_in(
+        &self,
+        tx: &Connection,
+        destination: Option<&str>,
+    ) -> Result<(RetryPolicy, u32, i64)> {
+        let handle = self.handle;
+        let selection = self.selection;
+        let hint = self.hint;
         let branch = &self.branch;
-        let actor = self.handle.actor();
-        let checked_at = now();
-        let (epoch, floor): (u64, Option<i64>) = db(tx.query_row(
-            "SELECT o.origin_writer_epoch,json_extract(h.action_json,'$.provider_not_before')
-             FROM llm_operations o JOIN runs r ON r.operation_id=o.id
-             JOIN recovery_hints h ON h.operation_id=o.id AND h.session_id=o.session_id AND h.branch_id=r.branch_id
-             JOIN branches b ON b.session_id=r.session_id AND b.id=r.branch_id
-             WHERE o.id=?1 AND r.attempt_no=?2 AND h.id=?3 AND h.state='open' AND h.kind='llm_unknown'
-               AND h.created_at<=?9 AND ?9<?4 AND ?4<=?5 AND ?4>=?5-60000000
-               AND b.head=?10 AND b.revision=?11
-               AND json_extract(h.action_json,'$.run_id')=r.id
-               AND json_extract(h.action_json,'$.provider_failure')='credit_exhausted'
-               AND r.session_id=?6 AND r.branch_id=?7 AND r.identity_json=?8
-               AND r.identity_json=o.identity_json AND o.routing_operation_id IS NULL
-               AND r.status='failed' AND r.attach_status='attached' AND b.head=r.final_node AND b.active_run IS NULL
-               AND r.produced_from_writer_epoch=o.origin_writer_epoch AND r.owner_store_generation=1
-               AND (SELECT value FROM store_meta WHERE key='restore_generation')='1'
-               AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=o.session_id)
-               AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=o.id)",
-            params![operation, attempts, self.hint, self.observed_at, checked_at, session,
-                    branch.id, json(self.selection.identity())?, self.depleted_at, branch.head, branch.revision],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional())?.ok_or(Error::Conflict("no current credit hold for this funding observation"))?;
+        let session = handle.session_id();
+        selection.revalidate()?;
+        crate::chat_budget::require_owner_scope(tx, self.scope)?;
+        authorize(tx, session, handle.actor(), true)?;
+        if self.scope.restore_generation() != 1 || hint.branch_id != branch.id {
+            return Err(Error::Denied(
+                "funding requires the original private branch",
+            ));
+        }
+        let sql = "SELECT o.retry_policy_json,r.attempt_no,o.origin_writer_epoch,
+                         json_extract(h.action_json,'$.provider_not_before')
+                  FROM recovery_hints h
+                  JOIN llm_operations o ON o.id=h.operation_id AND o.session_id=h.session_id
+                  JOIN sessions s ON s.id=h.session_id
+                  JOIN runs r ON r.operation_id=o.id AND r.id=json_extract(h.action_json,'$.run_id')
+                  JOIN invocation_receipts i ON i.run_id=r.id AND i.state='unknown'
+                  JOIN branches b ON b.session_id=s.id AND b.id=r.branch_id
+                 WHERE h.id=?1 AND h.operation_id=?2 AND h.session_id=?3 AND h.branch_id=?4
+                   AND h.created_at=?5 AND h.state='open' AND h.kind='llm_unknown'
+                   AND json_extract(h.action_json,'$.provider_failure')='credit_exhausted'
+                   AND (?6 IS NULL OR json_extract(s.binding_json,'$.destination_fingerprint')=?6)
+                   AND o.identity_json=?7 AND r.identity_json=o.identity_json
+                   AND i.identity_json=o.identity_json AND o.routing_operation_id IS NULL
+                   AND s.owner=?10
+                   AND r.session_id=s.id AND r.branch_id=h.branch_id AND r.final_node=b.head
+                   AND b.head=?8 AND b.revision=?9 AND b.active_run IS NULL
+                   AND r.status='failed' AND r.attach_status='attached'
+                   AND r.owner_store_generation=1 AND r.produced_from_writer_epoch=o.origin_writer_epoch
+                   AND NOT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=s.id)
+                   AND NOT EXISTS(SELECT 1 FROM retry_schedules WHERE operation_id=o.id)";
+        let identity = crate::json(selection.identity())?;
+        let args = params![
+            hint.id,
+            hint.operation_id,
+            hint.session_id,
+            hint.branch_id,
+            hint.created_at,
+            destination,
+            identity,
+            branch.head,
+            branch.revision,
+            handle.actor().as_str(),
+        ];
+        let (policy, attempts, epoch, floor): (String, u32, u64, Option<i64>) = db(tx
+            .query_row(sql, args, |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional())?
+        .ok_or(Error::Conflict("no matching provider credit hold"))?;
+        let policy: crate::RetryPolicy = crate::decode(&policy)?;
+        let limits = handle.retry_ceilings();
+        if policy.mode != crate::RetryMode::Autonomous
+            || !policy.retry_unknown
+            || policy.restart != Restart::RetryLast
+            || limits.restart.is_some_and(|v| v < Restart::RetryLast)
+        {
+            return Err(Error::Denied("no autonomous funding restart consent"));
+        }
+        crate::durability::require_retry_admission_in(
+            tx,
+            handle.actor(),
+            handle.session_id(),
+            &hint.operation_id,
+        )?;
         crate::workspace_writer::verify_writer_epoch_for_session(tx, session, epoch)?;
         crate::history_owner::source::require_private_audience(
             tx,
             session,
             &crate::session_owner_user(tx, session)?,
         )?;
-        require_retry_admission_in(tx, actor, session, operation)?;
-        Ok(floor.unwrap_or_default())
+        context::authorize_tree(tx, session, handle.actor())?;
+        Ok((policy, attempts, floor.unwrap_or_default()))
+    }
+}
+
+pub(crate) struct Funding<'a> {
+    pub hold: CreditHold<'a>,
+    pub depleted_at: i64,
+    pub observed_at: i64,
+}
+
+impl Funding<'_> {
+    fn require_in(&self, tx: &Connection, operation: &str, attempts: u32) -> Result<i64> {
+        let at = now();
+        let hint = self.hold.hint;
+        if hint.operation_id != operation
+            || hint.created_at > self.depleted_at
+            || self.depleted_at >= self.observed_at
+            || self.observed_at > at
+            || self.observed_at < at.saturating_sub(60_000_000)
+        {
+            return Err(Error::Conflict("stale or mismatched funding observation"));
+        }
+        let (_, original, floor) = self.hold.require_in(tx, None)?;
+        if attempts != original {
+            return Err(Error::Conflict(
+                "credit hold is no longer the latest attempt",
+            ));
+        }
+        Ok(floor)
     }
 }
 
@@ -752,7 +825,7 @@ pub(crate) fn require_startup_in(
     }
     let projection = match proof {
         StartupProof::Tools { turn, digest } => {
-            if read_round::require_in(c, operation, &digest)? != turn {
+            if tool_checkpoint::require_in(c, operation, &digest)? != turn {
                 return Err(Error::Conflict("Tool checkpoint Turn changed"));
             }
             return Ok(());
@@ -2300,12 +2373,7 @@ impl SessionStore {
         let mut floor = 0;
         let mut limits = RetryCeilings::default();
         if let Some(observation) = &funding {
-            limits = observation.handle.retry_ceilings();
-            if p.restart != Restart::RetryLast
-                || limits.restart.is_some_and(|v| v < Restart::RetryLast)
-            {
-                return Err(Error::Denied("no autonomous funding restart consent"));
-            }
+            limits = observation.hold.handle.retry_ceilings();
             floor = observation.require_in(&tx, operation, attempts)?;
         } else {
             // Explicit rescheduling is for the existing post-inspection path.
@@ -2336,9 +2404,9 @@ impl SessionStore {
         let due = p.due_at(at, attempts).max(floor);
         p.require_retry_in(&tx, operation, attempts, limits, due)?;
         if let Some(observation) = funding {
-            observation.selection.revalidate()?;
+            observation.hold.selection.revalidate()?;
             db(tx.execute("UPDATE recovery_hints SET state='resolved',resolved_at=?2 WHERE id=?1 AND state='open'",
-                params![observation.hint, now()]))?;
+                params![observation.hold.hint.id, now()]))?;
         }
         db(tx.execute("INSERT INTO retry_schedules(operation_id,generation,state,due_at,next_attempt_no,updated_at) VALUES(?1,1,'scheduled',?2,?3,?4) ON CONFLICT(operation_id) DO UPDATE SET generation=generation+1,state='scheduled',due_at=excluded.due_at,next_attempt_no=excluded.next_attempt_no,claimed_by_client=NULL,claim_generation=NULL,updated_at=excluded.updated_at",params![operation,due,attempts+1,now()]))?;
         db(tx.execute(

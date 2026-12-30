@@ -396,11 +396,14 @@ class NativeTerminal(unittest.TestCase):
         self.assertFalse(list(self.home.rglob("sessions.sqlite3*")))
         self.assertFalse((self.home / ".local/state/abird/aw/connections").exists())
 
-    def serve_ollama(self, requests, first_call=None, *, copies=1, before_reply=None, before_listen=None, while_refused=None, second_call=None):
+    def serve_ollama(self, requests, *calls, copies=1, before_reply=None, before_listen=None, while_refused=None, progress=""):
+        replies = iter(calls)
+
         class Ollama(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append((self.path, body))
+                call = next(replies, None)
                 if before_reply and before_reply(len(requests)):
                     return  # the fixture client has disconnected
                 stream = body.get("stream", True)
@@ -409,9 +412,8 @@ class NativeTerminal(unittest.TestCase):
                 self.end_headers()
                 reply = dict(model="fixture", created_at="2025-01-01T00:00:00Z",
                              message=dict(role="assistant", content="OfflineAnswer"), done=False)
-                call = {1: first_call, 2: second_call}.get(len(requests))
                 if call:
-                    reply["message"].update(content="", tool_calls=[{"function": call}] * copies)
+                    reply["message"].update(content=progress, tool_calls=[{"function": call}] * copies)
                 if stream:
                     self.wfile.write(json.dumps(reply).encode() + b"\n")
                     reply["message"] = dict(role="assistant", content="")
@@ -421,7 +423,7 @@ class NativeTerminal(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        return self.serve_fixture(Ollama, before_listen, while_refused, initial_requests=2 if second_call else 1)
+        return self.serve_fixture(Ollama, before_listen, while_refused, initial_requests=len(calls) or 1)
 
     def test_touched_files_open_only_observed_paths_and_keep_the_draft(self):
         requests = []
@@ -1486,32 +1488,61 @@ class NativeTerminal(unittest.TestCase):
         self.assertIn(b"attempt 2 scheduled", self.output)
 
     def test_saved_read_retry_keeps_the_result_and_order_without_reopening_the_file(self):
-        self.check_tool_restart(edit=False)
+        self.check_tool_restart()
 
     def test_read_edit_outage_restarts_at_final_request_before_two_followups(self):
-        self.check_tool_restart(edit=True)
+        self.check_tool_restart("After", continue_queue=True)
 
-    def check_tool_restart(self, edit):
+    def test_serial_read_edit_restart_answers_once_after_two_edits(self):
+        self.check_tool_restart("Middle", "After", reread=True)
+
+    def test_restart_after_steer_preserves_the_denial_and_never_delivers_it_again(self):
+        for action in ("steer", "interrupt"):
+            with self.subTest(action=action):
+                self.check_tool_restart("After", steer=action)
+
+    def test_restart_uses_both_results_of_one_parallel_read_wave(self):
+        self.check_tool_restart(copies=2)
+
+    def check_tool_restart(self, *revisions, reread=False, continue_queue=False, steer=None, copies=1):
         requests = []
-        mode = "rw" if edit else "read-only"
+        mode, allow = ("rw", "read,edit") if revisions else ("read-only", "read")
+        calls = [dict(name="read", arguments=dict(path="example.txt"))]
+        if copies > 1:
+            calls[0]["arguments"]["parallel"] = True
+        current = "Before"
+        for index, revision in enumerate(revisions):
+            if index:
+                calls.append(dict(name="read", arguments=dict(path="other.txt")))
+            calls.append(dict(name="edit", arguments=dict(path="other.txt", edits=[[current, revision]])))
+            current = revision
+        if reread:
+            allow += ",ls,bread"
+            calls.append(calls[0])
+        if steer:
+            # Supersede a complete proposal after an already committed Edit.
+            calls.append(dict(name="edit", arguments=dict(path="other.txt", edits=[[current, "Never"]])))
+        progress = "Checking now." if reread else ""
+        count = len(calls)
         started, release = Event(), Event()
 
         def stall(index):
-            if index == 1:
+            if index == (count if steer else 1):
                 started.set()
                 release.wait(20)
         prompt = "› ".encode()
-        args = ("--tui-mode", "compat", "--tools-mode", mode, "--tools-allow", "read,edit" if edit else "read")
+        args = ("--tui-mode", "compat", "--tools-mode", mode, "--tools-allow", allow)
 
         def command(line):
             start = len(self.output)
             self.expect(prompt, line + b"\r")
             return bytes(self.output[start:])
 
-        def refuse_second(url):
+        def refuse_after_tools(url):
             self.launch(*args, unconfigured=True, config=(
                 'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
                 f'base_url="{url.decode()}"\nmodel="fixture"\n'
+                f'[model_policy.user]\npre_dispatch_retries={int(reread)}\n'
                 '[model_policy.organization.scheduled_retry]\nautonomous=true\n'
                 'initial_ms=1\nmax_attempts=2\nmax_elapsed_ms=60000\nrestart="retry-last"\n'
             ))
@@ -1520,11 +1551,14 @@ class NativeTerminal(unittest.TestCase):
             os.write(self.master, b"ReadOnce\r")
             try:
                 self.assertTrue(started.wait(6))
+                if steer:
+                    self.expect(b"Accepted", f"/{steer} focus StopEditing\r".encode())
                 for key, text in [(b"checks", b"CheckFirst"), (b"review", b"ReviewSecond")]:
                     self.expect(b"/pending show " + key, b"/queue " + key + b" " + text + b"\r")
             finally:
                 release.set()
             self.expect(prompt)
+            # Bound but not listening: wait for the settled not_dispatched retry.
             self.assertIn(b"attempt 2 scheduled", command(b"/pending"))
             command(b"/status")
             for key in (b"checks", b"review"):
@@ -1532,19 +1566,16 @@ class NativeTerminal(unittest.TestCase):
                 receipt = command(b"/pending show " + key)
                 self.assertIn(prefix, receipt)
                 deliveries.append(prefix + receipt.split(prefix)[-1].split()[0])
-            # Kill only after the retry and both Queue receipts have committed.
+            # Kill only after both Queue receipts have committed.
+            self.assertEqual(len(requests), count)
             self.child.kill()
             self.assertEqual(self.child.wait(timeout=5), -signal.SIGKILL)
 
         deliveries = []
-        self.serve_ollama(requests, dict(name="read", arguments=dict(path="example.txt")),
-                          second_call=dict(name="edit", arguments=dict(
-                              path="other.txt", edits=[["Before", "After"]])) if edit else None,
-                          before_reply=stall, while_refused=refuse_second)
-        count = 2 if edit else 1
-        self.assertEqual(len(requests), count)
+        self.serve_ollama(requests, *calls, copies=copies, before_reply=stall,
+                          while_refused=refuse_after_tools, progress=progress)
         changed = self.home / "other.txt"
-        self.assertEqual(changed.read_text(), "After" if edit else "Before")
+        self.assertEqual(changed.read_text(), current)
         stamp = changed.stat().st_mtime_ns
         reference, = re.findall(rb"Agent (/d:\S+)", self.output)
         home = self.home
@@ -1555,8 +1586,17 @@ class NativeTerminal(unittest.TestCase):
                                   cwd=home, env={"HOME": str(home)}, capture_output=True, timeout=10)
 
         self.assertNotEqual(recover("off").returncode, 0)
-        if edit:
+        if revisions:
             self.assertNotEqual(recover("read-only").returncode, 0)
+        grants = ["--tools-allow", allow] if reread else []
+        if reread:
+            self.assertNotEqual(recover(mode).returncode, 0)
+            # Even with fresh rw consent, a different request must not consume the retry.
+            original = self.config.read_text()
+            self.config.write_text(original.replace('model="fixture"', 'model="fixture"\nmax_tokens=83'))
+            self.assertNotEqual(recover(mode, *grants).returncode, 0)
+            self.config.write_text(original)
+        if continue_queue:
             # A held checkpoint is not a global provider or Store lock.
             with tempfile.TemporaryDirectory() as other:
                 self.launch("--tui-mode", "compat", "--tools-mode", "off", unconfigured=True,
@@ -1567,17 +1607,44 @@ class NativeTerminal(unittest.TestCase):
                 self.finished(0)
             self.assertEqual(requests.pop()[1]["messages"][-1]["content"], "Independent")
         self.assertEqual(len(requests), count)
-        result = recover(mode, "--agent-continue-queue") if edit else recover(mode)
+        result = recover(mode, "--agent-continue-queue") if continue_queue else recover(mode, *grants)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"Completed", result.stderr)
-        self.assertEqual(recover(mode).returncode, 0)
-        self.assertEqual(len(requests), count + (3 if edit else 1), result.stderr)
-        before, after = [body for _, body in requests[count - 1:count + 1]]
-        self.assertEqual(before["tools"], after["tools"])
-        self.assertEqual(after["messages"][:-2], before["messages"])
-        self.assertEqual(after["messages"][-1]["role"], "tool")
-        self.assertIn("PreviewOnly", after["messages"][-(count * 2 - 1)]["content"])
-        if edit:
+        answered = count + (3 if continue_queue else 1)
+        self.assertEqual(len(requests), answered, result.stderr)
+        self.assertEqual(recover(mode, *grants).returncode, 0)
+        self.assertEqual(len(requests), answered)
+
+        # Each POST, including the cold answer, adds exactly one ordered proposal and result.
+        path, before = requests[0]
+        self.assertEqual(path, "/api/chat")
+        self.assertCountEqual([t["function"]["name"] for t in before["tools"]], allow.split(","))
+        self.assertEqual(before["messages"][-1]["content"], "ReadOnce")
+        for call, (endpoint, after) in zip(calls, requests[1:count + 1]):
+            proposal, *tail = after["messages"][len(before["messages"]):]
+            receipts, extra = tail[:copies], tail[copies:]
+            self.assertEqual(endpoint, path)
+            self.assertEqual(after, dict(before, messages=before["messages"] + [proposal, *tail]))
+            self.assertEqual(proposal["role"], "assistant")
+            self.assertEqual([r["role"] for r in receipts], ["tool"] * copies)
+            self.assertEqual(proposal.get("content", ""), progress)
+            if steer and call is calls[-1]:
+                self.assertIn("superseded", receipts[0]["content"])
+                self.assertEqual(extra, [dict(role="user", content="StopEditing")])
+            else:
+                self.assertFalse(extra)
+            functions = [t["function"] for t in proposal["tool_calls"]]
+            self.assertEqual([dict(name=f["name"], arguments=f["arguments"]) for f in functions], [call] * copies)
+            self.assertTrue(all(r["content"] for r in receipts))
+            before = after
+        results = [m["content"] for m in before["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(results), count * copies)
+        self.assertIn("PreviewOnly", results[0])
+        for index, revision in enumerate(revisions[:-1], 1):
+            self.assertIn(revision, results[2 * index])  # Read between successive edits.
+        if reread:
+            self.assertEqual(results[-1], results[0])
+        if continue_queue:
             self.assertTrue(all(not body.get("tools") for _, body in requests[count + 1:]))
         else:
             self.launch(*args, "--agent-ref", reference, unconfigured=True, cwd=home, env={"HOME": str(home)})
@@ -1590,10 +1657,14 @@ class NativeTerminal(unittest.TestCase):
             self.finished(0)
         self.assertEqual([body["messages"][-1]["content"] for _, body in requests[count + 1:]],
                          ["CheckFirst", "ReviewSecond"])
+        self.assertEqual(changed.read_text(), current)
         self.assertEqual(changed.stat().st_mtime_ns, stamp)
         database = home / ".local/state/abird/aw/sessions.sqlite3"
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM run_events WHERE kind='tool_started'").fetchone(), (count,))
+            effects = [row[0] for row in db.execute(
+                "SELECT kind FROM run_events WHERE kind IN ('tool_started','tool_finished') ORDER BY seq")]
+            wave = ["tool_started"] * copies + ["tool_finished"] * copies
+            self.assertEqual(effects, wave * (count - int(steer is not None)))
             self.assertEqual(db.execute("SELECT max(n) FROM (SELECT count(DISTINCT branch_id) n FROM runs GROUP BY session_id)").fetchone(), (1,))
 
     def test_retry_refused_opening_after_restart_keeps_the_original_queue(self):

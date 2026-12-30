@@ -610,11 +610,58 @@ fn chat_post_digest(domain: &[u8], endpoint: &reqwest::Url, mut body: Value) -> 
     Some(hash.finalize().into())
 }
 
+// Public wire shape only. The Agent and Store bind native registrations,
+// disclosure grants, execution limits and the original settled effects.
+fn public_tool_round(messages: &[Message], tools: &[ToolSpec]) -> Option<()> {
+    use aw_agent_core::{tool::MAX_TOOL_CALLS_PER_ROUND, ToolDeclarationEvidence, ToolEffect};
+
+    for (i, tool) in tools.iter().enumerate() {
+        if ToolEffect::checkpoint_file(&tool.name).as_ref() != Some(&tool.effect)
+            || !tool.parameters.is_object()
+            || tools[..i].iter().any(|t| t.name == tool.name)
+        {
+            return None;
+        }
+    }
+    ToolDeclarationEvidence::from_specs(tools).ok()?;
+
+    let mut history = messages.iter().peekable();
+    history.next_if(|m| m.role == Role::System);
+    history.next_if(|m| m.role == Role::User)?;
+    let mut ids = std::collections::BTreeSet::new();
+    while let Some(assistant) = history.next() {
+        let calls = &assistant.tool_calls;
+        if assistant.role != Role::Assistant || calls.len() > MAX_TOOL_CALLS_PER_ROUND {
+            return None;
+        }
+        if calls.is_empty() {
+            // A completed prior Turn. The current Turn must have its own batch.
+            ids.clear();
+            history.next_if(|m| m.role == Role::User)?;
+            continue;
+        }
+        // validate_messages pairs IDs within each batch, but Ollama sends
+        // names instead of IDs. Require the original order even for repeats.
+        for call in calls {
+            let result = history.next()?;
+            if !ids.insert(&call.id)
+                || !tools.iter().any(|t| t.name == call.name)
+                || result.role != Role::Tool
+                || result.tool_call_id.as_ref() != Some(&call.id)
+                || result.name.as_ref() != Some(&call.name)
+            {
+                return None;
+            }
+        }
+        // At a complete batch boundary only. The Store proves custody.
+        history.next_if(|m| m.role == Role::User);
+    }
+    (!ids.is_empty()).then_some(())
+}
+
 impl Profile {
     fn chat_retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
-        if !ToolInputLimit::NoTools.accepts(messages, &[])
-            || messages.iter().any(|m| m.name.is_some())
-        {
+        if !ToolInputLimit::NoTools.accepts(messages, &[]) {
             return None;
         }
         self.project_chat_post(model, messages, &[])
@@ -634,30 +681,8 @@ impl Profile {
         if self.dialect.is_none() {
             stock.dialect = None;
         }
-        if self != &stock
-            || tools.is_empty()
-            || !tools.is_sorted_by(|a, b| a.name < b.name)
-            || tools
-                .iter()
-                .any(|t| t.name.is_empty() || !t.parameters.is_object())
-            || !matches!(messages.last()?.role, Role::User | Role::Tool)
-        {
+        if self != &stock || tools.is_empty() {
             return None;
-        }
-        aw_agent_core::ToolDeclarationEvidence::from_specs(tools).ok()?;
-
-        // validate_messages checks the ID pairing. Also require serial calls
-        // and the same declared name, since Ollama sends names instead of IDs.
-        let mut result_name = None;
-        for message in messages {
-            if message.name.as_deref() != result_name || message.content.contains("[attachment ") {
-                return None;
-            }
-            result_name = match message.tool_calls.as_slice() {
-                [] => None,
-                [call] if tools.iter().any(|t| t.name == call.name) => Some(call.name.as_str()),
-                _ => return None,
-            };
         }
         self.project_chat_post(model, messages, tools)
     }
@@ -668,34 +693,51 @@ impl Profile {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Option<[u8; 32]> {
-        use crate::config::{Preset, RequestHeaders};
+        use crate::config::{CredentialHeader, Preset, RequestHeaders};
 
         let adapter = self.adapter();
         let domain: &[u8] = match adapter.protocol {
             Protocol::Ollama if adapter == Preset::named("ollama")?.adapter() => {
                 b"aw-ollama-chat-v1\0"
             }
-            Protocol::Chat => {
-                // Many hosted services use the same recipe. Match the actual
-                // llama.cpp destination, not the account name or dialect alone.
+            Protocol::Chat | Protocol::Messages => {
+                // Match the exact credential-free root, not an account name or
+                // a compatible dialect on an arbitrary gateway.
                 let preset = self.preset()?;
-                if !matches!(preset.name, "llama" | "llamacpp") || adapter != preset.adapter() {
+                if adapter != preset.adapter() || preset.api_key_env.is_some() {
                     return None;
                 }
-                b"aw-llamacpp-chat-v1\0"
+                match preset.name {
+                    "llama" | "llamacpp" => b"aw-llamacpp-chat-v1\0",
+                    "ollama-chat" => b"aw-ollama-openai-chat-v1\0",
+                    "zerogravity" if tools.is_empty() => b"aw-zerogravity-chat-v1\0",
+                    // Messages keeps opaque block order on every Tool response.
+                    "ollama-anthropic" if tools.is_empty() => {
+                        b"aw-ollama-messages-v1\0anthropic-version:2023-06-01\0"
+                    }
+                    _ => return None,
+                }
             }
             _ => return None,
         };
         if adapter.endpoint.headers != RequestHeaders::Standard
+            || adapter.endpoint.credential != CredentialHeader::Bearer
             || self.api_key_env.is_some()
             || self.api_key_id.is_some()
             || self.oauth_connector.is_some()
             || self.ca_file.is_some()
-            || messages.iter().any(|m| m.provider_context.is_some())
+            || messages.iter().any(|m| {
+                m.provider_context.is_some()
+                    || (m.role != Role::Tool && m.name.is_some())
+                    || m.content.contains("[attachment ")
+            })
         {
             return None;
         }
         aw_agent_core::validate_messages(messages).ok()?;
+        if !tools.is_empty() {
+            public_tool_round(messages, tools)?;
+        }
         let contract = self.validate_generation(model, messages, tools).ok()?;
         // With no private fields, Ollama's live continuation adds nothing.
         let body = self
@@ -1721,6 +1763,12 @@ overrides.max_tokens = []
             ("ollama", "aw-ollama-chat-v1\0"),
             ("llama", "aw-llamacpp-chat-v1\0"),
             ("llamacpp", "aw-llamacpp-chat-v1\0"),
+            ("ollama-chat", "aw-ollama-openai-chat-v1\0"),
+            ("zerogravity", "aw-zerogravity-chat-v1\0"),
+            (
+                "ollama-anthropic",
+                "aw-ollama-messages-v1\0anthropic-version:2023-06-01\0",
+            ),
         ] {
             let mut profile = crate::config::Preset::named(name).unwrap().profile();
             profile.max_tokens = Some(128);
@@ -1730,12 +1778,16 @@ overrides.max_tokens = []
                 Message::text(1, Role::Assistant, "earlier"),
                 Message::text(2, Role::User, "next"),
             ];
-            let expected = chat_post_digest(
-                domain.as_bytes(),
-                &profile.inference_endpoint("m")?,
-                http.request_body(&messages, "m", &[], None, None)?,
-            )
-            .unwrap();
+            let endpoint = profile.inference_endpoint("m")?;
+            let body = http.request_body(&messages, "m", &[], None, None)?;
+            if name == "ollama-anthropic" {
+                let request = http.client.post(endpoint.clone()).json(&body);
+                let request = http.adapter.authorize_http(request, None)?.build().unwrap();
+                let version = request.headers()["anthropic-version"].to_str().unwrap();
+                let expected = format!("aw-ollama-messages-v1\0anthropic-version:{version}\0");
+                assert_eq!(domain, expected);
+            }
+            let expected = chat_post_digest(domain.as_bytes(), &endpoint, body).unwrap();
             assert_eq!(http.retry_projection("m", &messages), Some(expected));
             messages[1].id += 1024;
             assert_eq!(lazy.retry_projection("m", &messages), Some(expected));
@@ -1771,6 +1823,7 @@ overrides.max_tokens = []
             ("ollama", "aw-ollama-chat-v1\0"),
             ("llama", "aw-llamacpp-chat-v1\0"),
             ("llamacpp", "aw-llamacpp-chat-v1\0"),
+            ("ollama-chat", "aw-ollama-openai-chat-v1\0"),
         ] {
             let mut profile = crate::config::Preset::named(name).unwrap().profile();
             let http = HttpProvider::new(profile.clone(), timeout)?;
@@ -1826,6 +1879,9 @@ overrides.max_tokens = []
             result.id = 4;
             result.tool_call_id = Some("c2".into());
             batch.push(result);
+            assert_ne!(project(&batch, &tools).unwrap(), expected);
+            assert!(project(&batch[..3], &tools).is_none());
+            batch.swap(2, 3);
             assert!(project(&batch, &tools).is_none());
 
             let mut history = messages.clone();
@@ -1853,6 +1909,96 @@ overrides.max_tokens = []
             let tuned = LazyHttpProvider::new(profile, timeout)?;
             assert!(tuned
                 .round_retry_projection("m", &messages, &tools)
+                .is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn round_retry_projection_preserves_public_progress_across_batches() -> Result<()> {
+        use aw_agent_core::ToolEffect::{Read, Write};
+
+        let tools = [
+            ("edit", Write),
+            ("find", Read),
+            ("grep", Read),
+            ("ls", Read),
+            ("read", Read),
+            ("write", Write),
+        ]
+        .map(|(name, effect)| ToolSpec {
+            name: name.into(),
+            description: name.into(),
+            parameters: json!({"type":"object"}),
+            effect,
+        });
+        let call = |id: &str, name: &str, arguments| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        };
+        let result = |id, call: &ToolCall, output: &str| Message {
+            name: Some(call.name.clone()),
+            tool_call_id: Some(call.id.clone()),
+            ..Message::text(id, Role::Tool, output)
+        };
+        let mut first = Message::text(4, Role::Assistant, "Saving and checking.");
+        first.tool_calls = vec![
+            call("a", "write", json!({"path":"a","content":"ok"})),
+            call("b", "ls", json!({"path":"."})),
+        ];
+        let mut second = Message::text(7, Role::Assistant, "One more check.");
+        second.tool_calls = vec![call("c", "ls", json!({"path":"sub"}))];
+        let history = [
+            Message::text(0, Role::System, "rules"),
+            Message::text(1, Role::User, "earlier"),
+            Message::text(2, Role::Assistant, "answer"),
+            Message::text(3, Role::User, "save"),
+            first.clone(),
+            result(5, &first.tool_calls[0], "saved"),
+            result(6, &first.tool_calls[1], "a sub"),
+            second.clone(),
+            result(8, &second.tool_calls[0], "empty"),
+        ];
+        for (name, domain) in [
+            ("ollama", "aw-ollama-chat-v1\0"),
+            ("ollama-chat", "aw-ollama-openai-chat-v1\0"),
+        ] {
+            let profile = crate::config::Preset::named(name).unwrap().profile();
+            let http = HttpProvider::new(profile, Duration::from_secs(1))?;
+            let project = |messages: &[Message], specs: &[ToolSpec]| {
+                http.round_retry_projection("m", messages, specs)
+            };
+            let endpoint = http.profile.inference_endpoint("m")?;
+            let body = http.request_body(&history, "m", &tools, None, None)?;
+            let calls = &body["messages"][4]["tool_calls"];
+            assert_eq!(calls[0]["function"]["name"], "write");
+            assert_eq!(calls[1]["function"]["name"], "ls");
+            let expected = chat_post_digest(domain.as_bytes(), &endpoint, body).unwrap();
+            assert_eq!(project(&history, &tools), Some(expected));
+            assert!(project(&history, &tools[..5]).is_none());
+            let mut changed = history.clone();
+            changed[4].content.push('!');
+            assert_ne!(project(&changed, &tools).unwrap(), expected);
+            changed[7].tool_calls[0].id = "b".into();
+            changed[8].tool_call_id = Some("b".into());
+            assert!(project(&changed, &tools).is_none());
+            let mut mixed = history.to_vec();
+            mixed.push(Message::text(9, Role::User, "steer"));
+            assert_ne!(project(&mixed, &tools).unwrap(), expected);
+            mixed.swap(8, 9);
+            assert!(project(&mixed, &tools).is_none());
+            let mut specs = tools.clone();
+            specs.reverse();
+            assert_ne!(project(&history, &specs).unwrap(), expected);
+            specs[0].effect = Read;
+            assert!(project(&history, &specs).is_none());
+        }
+        for name in ["ollama-anthropic", "zerogravity", "openai"] {
+            let preset = crate::config::Preset::named(name).unwrap();
+            let profile = Profile::for_endpoint(preset.kind, preset.base_url);
+            assert!(profile
+                .round_retry_projection("m", &history, &tools)
                 .is_none());
         }
         Ok(())

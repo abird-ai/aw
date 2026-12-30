@@ -12,7 +12,7 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
 mod native_write;
-mod read_round;
+mod tool_checkpoint;
 pub use authored_read::{NativeReadPort, PreparedNativeRead};
 pub use native_write::{NativeAgentState, NativeStateOwner, NativeStateWriter, NativeToolWrite};
 use serde::{Deserialize, Serialize};
@@ -1659,10 +1659,11 @@ impl Agent {
         self.retry_projection_for_messages(selected, &messages)
     }
 
-    fn require_plain_retry(
+    fn require_retry_history(
         &self,
         selected: &ProviderSelection,
         messages: &[Message],
+        files: &[ToolSpec],
     ) -> Result<()> {
         // Never consult a live compaction menu, Hook or Context program here.
         if self.needs_reconciliation()
@@ -1678,27 +1679,48 @@ impl Agent {
             ));
         }
 
-        // Exactly one public pair per completed Turn. No checkpoint, extra
-        // Input, Tool history or private continuation, even on restored Turns.
-        let roles = (!self.options.system_prompt.is_empty())
-            .then_some(Role::System)
-            .into_iter()
-            .chain(
-                self.turns()
-                    .iter()
-                    .filter(|turn| turn.outcome == Outcome::Completed)
-                    .flat_map(|_| [Role::User, Role::Assistant]),
-            )
-            .chain([Role::User]);
-        if !roles.eq(messages.iter().map(|m| m.role))
-            || messages.iter().any(|m| {
-                !m.tool_calls.is_empty()
-                    || m.tool_call_id.is_some()
-                    || m.name.is_some()
-                    || m.provider_context.is_some()
-            })
+        // Plain openings stay tool-free. A file checkpoint may include
+        // completed traces under the same actor and live file declarations.
+        let invalid = || Error::Unavailable("retry requires public, complete local history");
+        let plain = |m: &Message, role| {
+            m.role == role
+                && m.tool_calls.is_empty()
+                && m.tool_call_id.is_none()
+                && m.name.is_none()
+                && m.provider_context.is_none()
+        };
+        let mut rest = messages;
+        if !self.options.system_prompt.is_empty() {
+            let (system, tail) = rest.split_first().ok_or_else(invalid)?;
+            if !plain(system, Role::System) {
+                return Err(invalid());
+            }
+            rest = tail;
+        }
+        for completed in self
+            .turns()
+            .iter()
+            .filter(|t| t.outcome == Outcome::Completed)
         {
-            return Err(Error::Unavailable("retry requires plain text history"));
+            let (pair, tail) = rest
+                .split_at_checked(completed.context_messages.len().max(2))
+                .ok_or_else(invalid)?;
+            let [user, trace @ .., assistant] = pair else {
+                return Err(invalid());
+            };
+            if !plain(user, Role::User)
+                || !plain(assistant, Role::Assistant)
+                || (!trace.is_empty()
+                    && (completed.actor.as_ref() != Some(self.actor())
+                        || Self::file_rounds(trace, &completed.tool_records, files, false)
+                            .is_none()))
+            {
+                return Err(invalid());
+            }
+            rest = tail;
+        }
+        if !matches!(rest, [last] if plain(last,Role::User)) {
+            return Err(invalid());
         }
         let identity = selected.identity();
         if &identity.actor != self.actor() || !selected.same_selection(&self.default_selection()?) {
@@ -1712,7 +1734,7 @@ impl Agent {
         selected: &ProviderSelection,
         messages: &[Message],
     ) -> Result<[u8; 32]> {
-        self.require_plain_retry(selected, messages)?;
+        self.require_retry_history(selected, messages, &[])?;
         if !self.tools.tools.is_empty() {
             return Err(Error::Unavailable("opening retry requires no Tools"));
         }
@@ -2584,6 +2606,12 @@ impl Agent {
             Self::append_tool_results(&mut messages, prior)?;
             tool_checks.check_input(&messages, &specs)?;
         }
+        // Progress already disclosed by the original attempt counts against
+        // the same output limit, even though it is not emitted a second time.
+        let answer_limit = self
+            .options
+            .max_output_bytes
+            .saturating_sub(prior.map_or(0, |t| t.answer.len()));
         let mut original_callback = on_event;
         let mut held = Vec::<AgentEvent>::new();
         let sender = if guarded { None } else { self.events.clone() };
@@ -2894,7 +2922,7 @@ impl Agent {
                         // attempt. Never carry an opening proof across a steer.
                         let projection = if let Some(prior) = prior {
                             Some(self.tool_projection(&active_selection, &messages, &specs, prior)?)
-                        } else if project_tools && round as usize == specs.len() && provider_attempt_ordinal == round + 1
+                        } else if project_tools && round != 0
                             && access.retry_disclosure(invocation_context.scope.as_ref(),
                                 retry_grants.as_deref(), &specs, &turn.tool_records).is_ok() {
                             self.tool_projection(&active_selection, &messages, &specs, &turn).ok()
@@ -2932,7 +2960,7 @@ impl Agent {
                             let accepted = (|| {
                                 sink_reader.revalidate()?;
                                 if turn.answer.len().saturating_add(text.len())
-                                    > self.options.max_output_bytes
+                                    > answer_limit
                                 {
                                     return Err(Error::Limit("response text limit reached"));
                                 }
@@ -3358,9 +3386,7 @@ impl Agent {
                         messages.push(assistant.clone());
                         turn.context_messages.push(assistant.clone());
                         for call in &reply.tool_calls {
-                            let output = ToolOutput::error(
-                                "ERROR: denied before execution (superseded by authenticated same-Turn authority update)",
-                            );
+                            let output = ToolOutput::error(ToolRecord::SUPERSEDED);
                             let record = ToolRecord {
                                 authored: None,
                                 call: call.clone(),
@@ -4449,29 +4475,7 @@ fn bounded_tool_output(mut output: ToolOutput, budget: usize) -> ToolOutput {
 }
 
 fn tool_result_message(id: u64, call: &ToolCall, output: &ToolOutput) -> Message {
-    // JSON results carry status inside their envelope. Appending human prose
-    // corrupts the machine result and hides failures from the model.
-    let structured = serde_json::from_str::<serde_json::Value>(&output.content)
-        .ok()
-        .filter(|value| value.is_object() || value.is_array());
-    let body = match (structured.as_ref(), output.is_error) {
-        (Some(value), true) => serde_json::json!({
-            "is_error":true,"truncated":output.truncated,"result":value
-        })
-        .to_string(),
-        (Some(_), false) => output.content.clone(),
-        (None, true) => format!("ERROR: {}", output.content),
-        (None, false) => output.content.clone(),
-    };
-    let mut message = Message::text(
-        id,
-        Role::Tool,
-        if output.truncated && structured.is_none() {
-            format!("{body}\n[output truncated]")
-        } else {
-            body
-        },
-    );
+    let mut message = Message::text(id, Role::Tool, output.model_content());
     message.tool_call_id = Some(call.id.clone());
     message.name = Some(call.name.clone());
     message

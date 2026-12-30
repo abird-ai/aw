@@ -364,9 +364,25 @@ pub(crate) fn current_for_segments_in(
         .iter()
         .map(|segment| segment.boundary_id.as_str())
         .collect();
+    matching_facts_in(c, session, |f| ids.contains(f.request.request_id.as_str()))
+}
+
+pub(crate) fn current_for_turn_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    turn: u64,
+) -> Result<BTreeMap<String, AuthoritySteerFact>> {
+    matching_facts_in(c, session, |f| f.request.turn_id == turn)
+}
+
+fn matching_facts_in(
+    c: &rusqlite::Connection,
+    session: &str,
+    matches: impl Fn(&AuthoritySteerFact) -> bool,
+) -> Result<BTreeMap<String, AuthoritySteerFact>> {
     let mut current = BTreeMap::new();
     scan_events(c, session, |_, fact| {
-        if ids.contains(fact.request.request_id.as_str()) {
+        if matches(&fact) {
             current.insert(fact.request.request_id.clone(), fact);
         }
     })?;

@@ -6,10 +6,14 @@ use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
-    /// Off: opening only. Read-only: saved Read. Rw: saved Read and Edit.
+    /// Off: opening only. Read-only or rw: settled native file Tools.
     /// Authorize disclosure to the same model for an answer, never Tool replay.
     #[arg(long = "tools-mode", value_parser = ["off", "read-only", "rw"])]
     tools: String,
+    /// Original file declarations (comma separated). Defaults: read for
+    /// read-only, read,edit for rw. Must match the original request.
+    #[arg(long = "tools-allow", value_delimiter = ',')]
+    tool_allow: Vec<String>,
     /// Private aw state directory.
     #[arg(long, env = "AW_STATE_DIR")]
     state_dir: Option<PathBuf>,
@@ -57,7 +61,35 @@ struct Wake {
 }
 
 impl Args {
+    fn selection(&self) -> Result<crate::LocalToolSelection> {
+        let tools: aw::ToolMode = self.tools.parse().map_err(Error::Config)?;
+        let tool_allow = match (tools, self.tool_allow.is_empty()) {
+            (aw::ToolMode::ReadOnly, true) => vec!["read".to_owned()],
+            (aw::ToolMode::Workspace, true) => vec!["read".to_owned(), "edit".to_owned()],
+            _ => self.tool_allow.clone(),
+        };
+        let mut seen = BTreeSet::new();
+        for name in &tool_allow {
+            let permitted = match aw_agent_core::ToolEffect::checkpoint_file(name) {
+                Some(aw_agent_core::ToolEffect::Read) => tools != aw::ToolMode::Off,
+                Some(aw_agent_core::ToolEffect::Write) => tools == aw::ToolMode::Workspace,
+                _ => false,
+            };
+            if !permitted || !seen.insert(name) {
+                return Err(Error::Config(
+                    "recovery requires distinct native file Tools in the selected mode".into(),
+                ));
+            }
+        }
+        Ok(crate::LocalToolSelection {
+            tools,
+            tool_allow,
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn run(self) -> Result<u8> {
+        let selection = self.selection()?;
         if self.continue_queue && (self.agents.len() != 1 || self.tools == "off") {
             return Err(Error::Config(
                 "--agent-continue-queue requires one named Tool checkpoint".into(),
@@ -148,21 +180,7 @@ impl Args {
                     config: self.config.clone(),
                     ..Default::default()
                 },
-                crate::ToolCliArgs::serial(if self.tools == "rw" {
-                    crate::LocalToolSelection {
-                        tools: aw::ToolMode::Workspace,
-                        tool_allow: vec!["read".to_owned(), "edit".to_owned()],
-                        ..Default::default()
-                    }
-                } else if self.tools == "read-only" {
-                    crate::LocalToolSelection {
-                        tools: aw::ToolMode::ReadOnly,
-                        tool_allow: vec!["read".to_owned()],
-                        ..Default::default()
-                    }
-                } else {
-                    crate::LocalToolSelection::default()
-                }),
+                crate::ToolCliArgs::serial(selection.clone()),
                 crate::TargetCliArgs {
                     state_dir: self.state_dir.clone(),
                     ..Default::default()
@@ -261,9 +279,10 @@ impl Target {
         let selected = agent.default_selection()?;
         // Disclosure consent on the preceding Attempt is not permission to
         // execute Tools for subsequent Inputs. Narrow before any Queue claim.
+        let declarations = agent.tool_specs();
         agent.revoke_registered_source_tools(
             &pin.actor,
-            ["read", "edit"],
+            declarations.iter().map(|spec| spec.name.as_str()),
             &aw_agent_core::ToolSource::trusted_host(),
         )?;
         for (id, revision) in pin.queue {

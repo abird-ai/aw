@@ -200,6 +200,55 @@ impl ChatBudgetOwner {
         Ok(ChatBudgetStatus { balances, block })
     }
 
+    fn credit_hold<'a>(
+        &'a self,
+        handle: &'a crate::SessionHandle,
+        hint: &'a crate::RecoveryHint,
+        selection: &'a aw_agent_core::ProviderSelection,
+    ) -> Result<(SessionStore, crate::durability::CreditHold<'a>)> {
+        let store = self.store()?;
+        if !store.shares_owner(&handle.store())
+            || hint.session_id != handle.session_id()
+            || selection.identity().actor != *handle.actor()
+        {
+            return Err(Error::Denied("provider observation is for another owner"));
+        }
+        Ok((
+            store,
+            crate::durability::CreditHold {
+                scope: &self.scope,
+                handle,
+                hint,
+                selection,
+                branch: handle.branch()?,
+            },
+        ))
+    }
+
+    /// Read-only preflight for monitoring one credit hold. Check the saved
+    /// destination and unknown invocation without projecting the prompt. Neither
+    /// account-read authority nor a retry permit; rearm checks under the writer.
+    pub fn check_provider_credit_hold(
+        &self,
+        handle: &crate::SessionHandle,
+        hint: &crate::RecoveryHint,
+        selection: &aw_agent_core::ProviderSelection,
+        destination: &str,
+    ) -> Result<()> {
+        let (store, hold) = self.credit_hold(handle, hint, selection)?;
+        store.read_agent_snapshot(|tx| {
+            let (policy, attempts, floor) = hold.require_in(tx, Some(destination))?;
+            let due = policy.due_at(crate::now(), attempts).max(floor);
+            policy.require_retry_in(
+                tx,
+                &hint.operation_id,
+                attempts,
+                handle.retry_ceilings(),
+                due,
+            )
+        })
+    }
+
     /// Trusted host attestation after an authorized read-only funding check
     /// for this exact selection. Both receipt times are Unix microseconds;
     /// the depleted baseline must not predate the hold.
@@ -212,19 +261,9 @@ impl ChatBudgetOwner {
         depleted_at: i64,
         observed_at: i64,
     ) -> Result<crate::DurableOperation> {
-        let store = self.store()?;
-        if !store.shares_owner(&handle.store())
-            || hint.session_id != handle.session_id()
-            || selection.identity().actor != *handle.actor()
-        {
-            return Err(Error::Denied("provider observation is for another owner"));
-        }
+        let (store, hold) = self.credit_hold(handle, hint, selection)?;
         let funding = crate::durability::Funding {
-            scope: &self.scope,
-            handle,
-            hint: &hint.id,
-            selection,
-            branch: handle.branch()?,
+            hold,
             depleted_at,
             observed_at,
         };

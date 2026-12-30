@@ -272,6 +272,33 @@ pub struct ToolOutput {
     pub truncated: bool,
 }
 impl ToolOutput {
+    /// Exact model-visible text. Structured results keep their JSON envelope;
+    /// the journal retains the original content and status separately.
+    pub fn model_content(&self) -> std::borrow::Cow<'_, str> {
+        if !self.is_error && !self.truncated {
+            return self.content.as_str().into();
+        }
+        if let Ok(value @ (Value::Object(_) | Value::Array(_))) =
+            serde_json::from_str(&self.content)
+        {
+            if !self.is_error {
+                return self.content.as_str().into();
+            }
+            return serde_json::json!({
+                "is_error":true, "truncated":self.truncated, "result":value
+            })
+            .to_string()
+            .into();
+        }
+        let prefix = if self.is_error { "ERROR: " } else { "" };
+        let suffix = if self.truncated {
+            "\n[output truncated]"
+        } else {
+            ""
+        };
+        format!("{prefix}{}{suffix}", self.content).into()
+    }
+
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
@@ -2448,7 +2475,43 @@ pub struct ToolRecord {
     pub authored: Option<Box<AuthoredToolOrigin>>,
 }
 
+impl ToolEffect {
+    /// Bounded native file protocol. Names alone never authorize execution
+    /// or disclosure; the owner also verifies the trusted registration.
+    pub fn checkpoint_file(name: &str) -> Option<Self> {
+        match name {
+            "read" | "ls" | "find" | "grep" | "bread" => Some(Self::Read),
+            "edit" | "write" | "patch" | "cp" | "mv" | "rm" | "bwrite" | "bedit" => {
+                Some(Self::Write)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl ToolRecord {
+    pub(crate) const SUPERSEDED: &'static str =
+        "denied before execution (superseded by authenticated same-Turn authority update)";
+
+    /// Compare a public result only in its original journal context. Supersession
+    /// requires a separate matching authority boundary and no Tool intent.
+    pub fn checkpoint_output(&self, superseded: bool) -> Option<&ToolOutput> {
+        let output = self.output.as_ref()?;
+        let settled = if superseded {
+            self.status == ToolStatus::Denied
+                && output.is_error
+                && output.content == Self::SUPERSEDED
+        } else {
+            self.status == ToolStatus::Succeeded && !output.is_error
+        };
+        (settled
+            && self.execution_site == "local"
+            && self.authored.is_none()
+            && !output.truncated
+            && self.effect == ToolEffect::checkpoint_file(&self.call.name)?)
+        .then_some(output)
+    }
+
     /// Structural evidence only. The journal proves the original parent.
     pub fn validate_authored_origin(&self) -> Result<()> {
         let Some(origin) = self.authored.as_deref() else {

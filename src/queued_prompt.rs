@@ -484,16 +484,17 @@ impl Host {
                 "startup retry requires the original local Actor",
             ))?
             .preflight_bound_input(agent)?;
-        let mode = match last.tool_records.len() {
-            0 => aw::ToolMode::Off,
-            1 => aw::ToolMode::ReadOnly,
-            2 => aw::ToolMode::Workspace,
-            _ => return Err(Error::Denied("unsupported Tool checkpoint")),
+        let files = !last.tool_records.is_empty();
+        let matches_tools = match self.tools.mode {
+            aw::ToolMode::Off => !files,
+            aw::ToolMode::ReadOnly | aw::ToolMode::Workspace => {
+                files
+                    && self.tools.root.canonicalize()?
+                        == self.stored()?.binding.tool_root.canonicalize()?
+            }
+            _ => false,
         };
-        if self.tools.mode != mode
-            || (mode != aw::ToolMode::Off
-                && self.tools.root.canonicalize()?
-                    != self.stored()?.binding.tool_root.canonicalize()?)
+        if !matches_tools
             || !self.next_turn_options.is_empty()
             || super::compaction_cli::Command::Ensure
                 .requested(&self.initial_compaction, &self.settings.profile)
@@ -508,7 +509,7 @@ impl Host {
             return Err(Error::Denied("startup retry cannot select a route"));
         }
         let selected = agent.default_selection()?;
-        if mode != aw::ToolMode::Off {
+        if files {
             agent.tool_retry_projection(&selected, last.id)
         } else {
             agent.opening_retry_projection(&selected, &last.prompt)
