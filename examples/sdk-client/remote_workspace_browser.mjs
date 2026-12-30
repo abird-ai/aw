@@ -22,6 +22,7 @@ const pending = new Map();
 let id = 0;
 const browserErrors = [];
 let loaded = false;
+let dialog;
 
 async function until(fn, label, ms = 18000) {
   const end = Date.now() + ms;
@@ -413,14 +414,18 @@ async function checkSummary() {
   }, composer);
 }
 
+async function pairCoding(code) {
+  await until(() => visible(".pair-card input"), "pairing form");
+  await evaluate(() => document.querySelector(".pair-card input").focus());
+  await call("Input.insertText", { text: code });
+  await click(".pair-card button", "Connect");
+  await until(() => visible(".doc-tab-target", "Git"), "workspace loaded");
+  await click("#workspace-tab-chat");
+}
+
 const phases = {
   async coding_start(code) {
-    await until(() => visible(".pair-card input"), "pairing form");
-    await evaluate(() => document.querySelector(".pair-card input").focus());
-    await call("Input.insertText", { text: code });
-    await click(".pair-card button", "Connect");
-    await until(() => visible(".doc-tab-target", "Git"), "workspace loaded");
-    await click("#workspace-tab-chat");
+    await pairCoding(code);
     await compose("Fix the failing addition test.", "Send ↑");
     await approveBash("python3 -B test_add.py");
     await approveBash("sh worker.sh");
@@ -646,11 +651,11 @@ const phases = {
     assert(!await visible('.file-row[data-item="binary.dat"]'), "failed Batch read is not a touch");
     await click('.file-row[data-item="calc.py"]');
     await click(".file-perspectives button", "Activity");
-    await until(() => visible(".file-events", "call_write_14"), "approved call history");
-    assert(await visible(".file-events", "call_read_13"));
+    await until(() => visible(".file-events", "call_write_15"), "approved call history");
+    assert(await visible(".file-events", "call_read_14"));
     // Two reads under one mixed parent; never project the failed sibling.
     const nodes = await evaluate(() => [...document.querySelectorAll(".file-events li")]
-      .filter(row => row.textContent.includes("call_batch_13_1"))
+      .filter(row => row.textContent.includes("call_batch_14_1"))
       .map(row => [row.querySelector("strong").textContent, !!row.querySelector("button")]));
     assert.deepEqual(nodes.sort(), [["Read · Batch node 1", true], ["Read · Batch node 3", true]]);
     await click(".file-events button", "View edit");
@@ -737,11 +742,47 @@ const phases = {
     assert(await visible(".file-group", "Other changes"));
     assert(!(await requests()).some(r => r.body?.op === "terminal_start"));
   },
-  async coding_decline_stop() {
+  async coding_stop(code) {
+    await pairCoding(code);
+    await waitText(marker);
     await compose("Ask before changing more.", "Send ↑");
     await waitText("Continue working?");
     await click(composer + " button", "Stop");
     await waitText("cancelled");
+    await waitText("restart the Actor owner");
+  },
+  async coding_reopen(code) {
+    await pairCoding(code);
+    await waitText("ask_user · interrupted");
+    await waitText("Question stopped.");
+    await click(".dashboard-toggle");
+    await until(() => visible(".agent-dashboard", "Review the diff"), "saved report under inspection");
+    assert(!await visible(".dashboard-draft", "Summarize with a model"));
+    await click('button[aria-label="Close dashboard"]');
+    return evaluate(async () => (await fetch("/api/session")).json());
+  },
+  async coding_inspect() {
+    const label = "Acknowledge inspected effects";
+    const inspect = async accept => {
+      dialog = null;
+      await click(".notice button", label);
+      await until(() => dialog, "inspection confirmation");
+      assert.equal(dialog.type, "confirm");
+      assert.match(dialog.message, /entire Session/);
+      await call("Page.handleJavaScriptDialog", { accept });
+    };
+    await inspect(false);
+    await until(() => visible(".notice button", label), "declining inspection preserves the hold");
+    await inspect(true);
+    await until(() => evaluate(async () => !(await (await fetch("/api/session")).json()).needs_reconciliation),
+      "explicit inspection clears the saved effect hold");
+  },
+  async coding_continue() {
+    await compose("Report the test result without more edits.", "Send ↑");
+    return until(() => evaluate(async () => {
+      const session = await (await fetch("/api/session")).json();
+      return session.turns.at(-1)?.answer === "The addition test passed." && session;
+    }), "new answer on the inspected Session");
   },
   async coding_center() {
     const current = () => evaluate(async () => {
@@ -797,7 +838,7 @@ const phases = {
     await until(() => evaluate(() => document.querySelector(".dashboard-picker select")?.selectedOptions[0]?.text === "Test coverage"),
       "dashboard selection follows the branch, not its old summary");
     assert(!await visible(".agent-dashboard", "Arithmetic covered."));
-    assert(!await visible(".dashboard-draft", "Summarize with a model"));
+    assert(await visible(".dashboard-draft", "Summarize with a model…"));
     await click('button[aria-label="Close dashboard"]');
     await center();
     await click(".center-modes button", "Drafts 1");
@@ -1174,6 +1215,7 @@ try {
     const message = JSON.parse(event.data);
     if (message.method === "Inspector.targetCrashed") rendererCrashed = true;
     if (message.method === "Page.loadEventFired") loaded = true;
+    if (message.method === "Page.javascriptDialogOpening") dialog = message.params;
     if (message.method === "Runtime.exceptionThrown") browserErrors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text);
     if (message.method === "Log.entryAdded" && message.params.entry.level === "error") browserErrors.push(message.params.entry.text);
     const callback = pending.get(message.id);

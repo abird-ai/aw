@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { exchangeDrafts } from '../web/src/branch-drafts.js';
-import { randomUUID, acceptSnapshot, acceptDelta, canSend, pendingCancelTarget, pendingSteerTarget, questionCallIds, canAnswerQuestion, restoreSteerIds, steerStatus, followupStatus, followupSettlement, followupResumeTarget, followupInspectionTarget, canSteerText, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from '../web/model.js';
+import { randomUUID, acceptSnapshot, acceptDelta, canSend, pendingCancelTarget, pendingSteerTarget, questionCallIds, canAnswerQuestion, restoreSteerIds, steerStatus, followupStatus, followupSettlement, followupResumeTarget, followupInspectionTarget, stoppedQuestionInspectionTarget, canSteerText, isSubmitKey, submission, utf8Bytes, MAX_PROMPT_BYTES, accountChoices, draftTargetChanged, submissionSettled, principalLabel, toolRecordLabel, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from '../web/model.js';
 const snapshot = (extra={}) => ({ instance:'i', sequence:0, revision:0, turns:[], model:'fixture', profile:'test', pending:null, ...extra });
 test('LAN HTTP request IDs work without secure-context randomUUID', () => {
   const source = { getRandomValues: bytes => bytes.fill(0xff) };
@@ -109,6 +109,18 @@ test('follow-up inspection requires a valid pending receipt on the visible idle 
   for (const invalid of [null, {...queue, state:'claimed'}, {...queue, turn_id:4}]) {
     assert.equal(followupInspectionTarget(view, {...receipt, queue:invalid}), null);
   }
+});
+test('a stopped question permits explicit inspection without granting a new Input', () => {
+  const saved = {session_id:'s', branch_id:'b'};
+  const call = {call:{name:'ask_user', id:'q1', arguments:{wait_for:'user'}}, effect:'control', status:'interrupted'};
+  const turn = {outcome:'cancelled', needs_reconciliation:true, tool_records:[call]};
+  const view = snapshot({saved, turns:[turn], followup_queue:true, needs_reconciliation:true});
+  assert.deepEqual(stoppedQuestionInspectionTarget(view), {expected_instance:'i', expected_revision:0, ...saved});
+  for (const change of [{busy:true}, {followup_queue:false}, {needs_reconciliation:false}, {saved:null},
+      {saved:{...saved, imported:true}}, {turns:[]}, {turns:[{...turn,tool_records:[]}]}]) {
+    assert.equal(stoppedQuestionInspectionTarget({...view,...change}), null);
+  }
+  assert.equal(followupResumeTarget(view, null), null);
 });
 test('explicit Resume requires an unedited pending receipt on the visible idle branch', () => {
   const original = {session_id:'s', branch_id:'b'};

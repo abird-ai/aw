@@ -100,17 +100,21 @@ export function followupSettlement(snapshot, receipt) {
     default: return missing;
   }
 }
+function idleSavedView(snapshot) {
+  const saved = snapshot?.saved;
+  if (typeof snapshot?.instance !== 'string' || !snapshot.instance
+      || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 || sessionBusy(snapshot)
+      || typeof saved?.session_id !== 'string' || !saved.session_id
+      || typeof saved.branch_id !== 'string' || !saved.branch_id) return null;
+  return { expected_instance: snapshot.instance, expected_revision: snapshot.revision };
+}
 function pendingFollowupView(snapshot, receipt) {
   const queue = receipt?.queue;
-  if (typeof snapshot?.instance !== 'string' || !snapshot.instance
-      || !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0
-      || sessionBusy(snapshot) || !snapshot.saved
-      || queue?.state !== 'pending' || queue.turn_id != null
+  const target = idleSavedView(snapshot);
+  if (!target || queue?.state !== 'pending' || queue.turn_id != null
       || !Number.isSafeInteger(queue.revision) || queue.revision < 1
-      || typeof receipt.session_id !== 'string' || !receipt.session_id
-      || typeof receipt.branch_id !== 'string' || !receipt.branch_id
       || snapshot.saved.session_id !== receipt.session_id || snapshot.saved.branch_id !== receipt.branch_id) return null;
-  return { expected_instance: snapshot.instance, expected_revision: snapshot.revision };
+  return target;
 }
 // Inspection covers the Session. An edit or move invalidates only original-key Resume.
 export function followupResumeTarget(snapshot, receipt) {
@@ -121,6 +125,18 @@ export function followupInspectionTarget(snapshot, receipt) {
   if (snapshot?.needs_reconciliation !== true) return null;
   const target = pendingFollowupView(snapshot, receipt);
   return target && {...target, session_id: receipt.session_id, branch_id: receipt.branch_id};
+}
+// Stopping a required question can leave a Session hold without a pending
+// follow-up receipt. This target authorizes neither a reply nor a restart.
+export function stoppedQuestionInspectionTarget(snapshot) {
+  const target = idleSavedView(snapshot);
+  const turn = snapshot?.turns?.at(-1);
+  if (!target || !snapshot.followup_queue || snapshot.saved.imported
+      || snapshot.needs_reconciliation !== true || turn?.needs_reconciliation !== true
+      || turn.outcome !== 'cancelled' || !turnQuestionCalls(turn.tool_records)
+        .some(call => call.status === 'interrupted')) return null;
+  const {session_id, branch_id} = snapshot.saved;
+  return {...target, session_id, branch_id};
 }
 function validTurnText(text, maxBytes) {
   return Boolean(text.trim()) && utf8Bytes(text) <= maxBytes && !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(text);

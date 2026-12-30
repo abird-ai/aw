@@ -88,17 +88,21 @@ class CodingProvider(Provider):
         elif number == 12:
             self.completion(tool=("ask_user", {"question": "Continue working?", "wait_for": "More edits"}))
         elif number == 13:
+            assert users[-1] == "Report the test result without more edits."
+            assert self.server.marker in str(messages)
+            self.completion(answer="The addition test passed.")
+        elif number == 14:
             assert users == ["Repair the arithmetic."] and "a - b" not in str(messages)
             self.completion(tools=[("read", {"path": "calc.py"}),
                                    ("batch", {"ops": [["read", {"path": "calc.py"}],
                                                       ["read", {"path": "binary.dat"}],
                                                       ["read", {"path": "calc.py"}, "2.fail"]]})])
-        elif number == 14:
+        elif number == 15:
             assert "a - b" in messages[-2]["content"]
             assert "mixed ok=2 fail=1" in messages[-1]["content"], messages[-1]
             self.completion(tool=("write", self.server.proposals[0]))
         else:
-            assert number == 15
+            assert number == 16
             self.completion(answer="Direct repair completed.")
 
 
@@ -130,7 +134,6 @@ def rendered_repair(root, aw, provider, env, options, chrome, path, fixed):
                 version = file_version(path)
                 provider.reviewed.set()
                 phase("coding_review")
-                phase("coding_decline_stop")
                 snapshot = subprocess.check_output(
                     [aw, "attach", "--server-socket", root / "owner.sock", "--attach-snapshot"],
                     env=env, cwd=root, timeout=15)
@@ -140,18 +143,33 @@ def rendered_repair(root, aw, provider, env, options, chrome, path, fixed):
                 for name in ("release-tool", "release-check"):
                     (repo / name).touch(exist_ok=True)
                 provider.reviewed.set()
-    with BrowserOwner(root, aw, provider, env, session_id=saved, **options) as restored:
-        history = restored.api("session")["turns"]
-        first, followup, declined, stopped = history
-        assert first["answer"] == provider.marker and first["outcome"] == "completed"
-        assert [r["status"] for r in first["tool_records"] if r["call"]["name"] == "write"] == ["succeeded"]
-        assert followup["id"] != first["id"] and followup["prompt"] == REPORT_REQUEST
-        assert followup["answer"] == REPORT
-        assert declined["outcome"] == "failed" and not declined["tool_records"]
-        assert stopped["outcome"] == "cancelled"
-        assert path.read_text() == fixed and file_version(path) == version and provider.calls == 12
+    # Switching Agents retires the original socket and its answer authority.
+    options["session_id"] = saved
+    with web_server(root, aw, provider, env, **options) as (_, origin, code):
+        with rendered_browser(root, env, chrome, origin, "local", provider.marker) as phase:
+            phase("coding_stop", code)
+    with web_server(root, aw, provider, env, **options) as (_, origin, code):
+        with rendered_browser(root, env, chrome, origin, "local", provider.marker) as phase:
+            snapshot = phase("coding_reopen", code)
+            assert snapshot["saved"]["session_id"] == saved and snapshot["needs_reconciliation"]
+            first, followup, declined, stopped = snapshot["turns"]
+            assert first["answer"] == provider.marker and first["outcome"] == "completed"
+            assert [r["status"] for r in first["tool_records"] if r["call"]["name"] == "write"] == ["succeeded"]
+            assert followup["id"] != first["id"] and followup["prompt"] == REPORT_REQUEST
+            assert followup["answer"] == REPORT
+            assert declined["outcome"] == "failed" and not declined["tool_records"]
+            assert stopped["outcome"] == "cancelled"
+            question, = stopped["tool_records"]
+            assert question["call"]["name"] == "ask_user" and question["status"] == "interrupted"
+            assert path.read_text() == fixed and file_version(path) == version and provider.calls == 12
+            phase("coding_inspect")
+            assert path.read_text() == fixed and file_version(path) == version and provider.calls == 12
+            continued = phase("coding_continue")
+            assert continued["saved"]["session_id"] == saved and len(continued["turns"]) == 5
+            assert continued["turns"][-1]["outcome"] == "completed"
+            assert path.read_text() == fixed and file_version(path) == version and provider.calls == 13
     print("PASS: rendered repair, steer, queue, clarification, reviewed write after reply loss, "
-          "retest, Git Review, decline, Stop, pinned report, summary receipt recovery and cold Session recovery.")
+          "retest, Git Review, decline, Stop, pinned report, summary recovery, cold inspection and explicit continuation.")
     if sys.platform == "linux":
         rendered_first_send(root / "standalone", aw, provider, chrome)
 
@@ -196,7 +214,7 @@ def rendered_first_send(root, aw, provider, chrome):
             with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
                 phase(journey, str(folder))
             view = web.api("session")
-            assert view["saved"] is None and not view["turns"] and provider.calls == 12
+            assert view["saved"] is None and not view["turns"] and provider.calls == 13
     # A standalone web owner retains SQLite even before the first Session.
     database = (root / "state" / "sessions.sqlite3").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(database, uri=True)) as db:
@@ -212,7 +230,7 @@ def rendered_first_send(root, aw, provider, chrome):
         with rendered_browser(root, env, chrome, web.origin, "local", provider.marker) as phase:
             phase("coding_setup", [str(repo), f"http://127.0.0.1:{provider.server_port}/v1"])
             view = web.api("session")
-            assert view["saved"] is None and not view["turns"] and provider.calls == 12
+            assert view["saved"] is None and not view["turns"] and provider.calls == 13
             phase("coding_launch")
             fixed = provider.proposals[0]["content"]
             assert path.read_text() == fixed
@@ -234,7 +252,7 @@ def rendered_first_send(root, aw, provider, chrome):
             assert leaf.read_text() == "NestedChange\n"
             assert (linked / "calc.py").read_text() == "# OtherCheckout\n"
         view = web.api("session")
-        assert view["saved"] and len(view["turns"]) == 1 and provider.calls == 15
+        assert view["saved"] and len(view["turns"]) == 1 and provider.calls == 16
     with closing(sqlite3.connect(database, uri=True)) as db:
         (saved, value), = db.execute("SELECT id, binding_json FROM sessions")
         assert saved == view["saved"]["session_id"]
@@ -255,7 +273,7 @@ def rendered_first_send(root, aw, provider, chrome):
         tui.contains("Enter Open turn")
         tui.action(">quit-all")
         tui.wait(lambda: tui.process.poll() is not None, "native exit")
-    assert provider.calls == 15 and not path.exists()
+    assert provider.calls == 16 and not path.exists()
     # Same path and exact bytes as the approved write, but no surviving observation.
     path.write_text(fixed)
     replacement = file_version(path)
@@ -267,7 +285,7 @@ def rendered_first_send(root, aw, provider, chrome):
         with rendered_browser(root, env, chrome, cold.origin, "local", provider.marker) as phase:
             phase("coding_cold_files")
     assert file_version(path) == replacement and (repo / ".git" / "index").read_bytes() == index
-    assert provider.calls == 15
+    assert provider.calls == 16
     print("PASS: local browse, first send, concurrent review, native Activity return and cold file history.")
 
 

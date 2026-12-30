@@ -55,7 +55,7 @@ import { TurnQuestions } from "./questions.jsx";
 import { createSideQuestion, sideCommand, SideQuestion } from "./side-question.jsx";
 import { createToolApproval, ToolApproval } from "./tool-approval.jsx";
 import { downloadAttachment, encodeAttachment, PromptAttachments, preservePromptNumbers, readAnswerSchema, StructuredAnswerReceipt } from "./prompt-attachments.jsx";
-import { randomUUID, acceptDelta, acceptSnapshot, accountChoices, canSend, MAX_INPUT_PARTS, MAX_MEDIA_BYTES, canSteerText, canAnswerQuestion, turnQuestionCalls, pendingSteerTarget, followupResumeTarget, followupInspectionTarget, pendingCancelTarget, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel, promptReceiptStorageKey, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from "../model.js";
+import { randomUUID, acceptDelta, acceptSnapshot, accountChoices, canSend, MAX_INPUT_PARTS, MAX_MEDIA_BYTES, canSteerText, canAnswerQuestion, turnQuestionCalls, pendingSteerTarget, followupResumeTarget, followupInspectionTarget, stoppedQuestionInspectionTarget, pendingCancelTarget, sessionBusy, draftTargetChanged, isSubmitKey, needsDraftPublicationConsent, submission, toolRecordLabel, promptReceiptStorageKey, restorePromptId, confirmedPromptReceipt, canRetryPrompt } from "../model.js";
 import "./styles.css";
 
 const MARK = "/abird-round-trip-mark.svg";
@@ -5198,11 +5198,14 @@ function App() {
   const followup = createTurnInput("followup", composerInput);
   // The queue can unmount before Run next gets a reply.
   const [queueRun, setQueueRun] = createSignal(null);
-  const inspection = () => idleComposer() && !acknowledging() && !followup.busy()
-    ? followupInspectionTarget(snapshot(), followup.receipt()) : null;
+  const canInspect = () => idleComposer() && online() && !switching() && !teamInfo()
+    && !acknowledging() && !followup.busy();
+  const inspection = () => canInspect() && followupInspectionTarget(snapshot(), followup.receipt());
+  const questionInspection = () => canInspect() && !inspection() && stoppedQuestionInspectionTarget(snapshot());
 
-  async function acknowledgeFollowupEffects() {
-    const target = inspection();
+  async function acknowledgeEffects(question = false) {
+    const project = question ? stoppedQuestionInspectionTarget : followupInspectionTarget;
+    const target = question ? questionInspection() : inspection();
     if (!target) return;
     const lifetime = observationLifetime;
     const receipt = followup.receipt();
@@ -5213,15 +5216,16 @@ function App() {
     try {
       const fresh = await api("/api/session");
       if (lifetime !== observationLifetime || !idleComposer() || followup.receipt() !== receipt
-          || !sameView(followupInspectionTarget(fresh, receipt))
-          || !sameView(followupInspectionTarget(snapshot(), receipt))) return;
+          || !online() || switching() || teamInfo() || followup.busy()
+          || !sameView(project(fresh, receipt))
+          || !sameView(project(snapshot(), receipt))) return;
       if (!confirm("Have you inspected all interrupted effects and any imported history in this Session? Confirm to record your inspection for the entire Session.")) return;
       const next = await api("/api/acknowledge", {...target, confirmed_inspected: true});
       const current = snapshot();
       if (lifetime !== observationLifetime || current?.instance !== target.expected_instance
           || current.saved?.session_id !== target.session_id || current.saved?.branch_id !== target.branch_id) return;
       setSnapshot(value => acceptSnapshot(value, next));
-      await followup.inspect();
+      if (receipt) await followup.inspect();
     } catch (error) {
       if (lifetime !== observationLifetime) return;
       if (error.status === 401) expireBrowserAccess();
@@ -5852,7 +5856,13 @@ function App() {
             <div class="notice" role="status">{snapshot().last_error}</div>
           </Show>
           <InputReceiptNotice action={steering} label="Steering status" />
-          <InputReceiptNotice action={followup} label="Follow-up status" inspection={inspection} acknowledge={acknowledgeFollowupEffects} />
+          <InputReceiptNotice action={followup} label="Follow-up status" inspection={inspection} acknowledge={() => acknowledgeEffects()} />
+          <Show when={questionInspection()}>
+            <div class="notice" role="status">
+              <span>Question stopped. Review the interrupted call and any earlier effects in this Session.</span>
+              <button class="quiet" type="button" onClick={() => acknowledgeEffects(true)}>Acknowledge inspected effects</button>
+            </div>
+          </Show>
 
           <Show when={promptId() && !posting()}>
             <div class="notice prompt-receipt" role="status" aria-label="Prompt recovery">
