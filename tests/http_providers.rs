@@ -1070,6 +1070,52 @@ async fn openai_stream_and_request_shape() {
     assert!(sent.get("tools").is_none());
     assert!(sent["messages"][0].get("id").is_none());
 }
+
+#[tokio::test]
+async fn private_input_origin_does_not_change_the_chat_request() -> aw::Result<()> {
+    use aw_agent_core::{
+        input_history::{Origin, Source, View},
+        Agent, AgentOptions, TurnOptions,
+    };
+    use std::sync::Arc;
+
+    let (base, requests) = script(vec![(200, "text/event-stream", sse("ok")); 2]).await;
+    let mut profile = config::builtins().remove("llama").unwrap();
+    profile.base_url = format!("{base}/v1");
+    let provider = Arc::new(HttpProvider::new(profile, Duration::from_secs(2))?);
+    for origin in [Origin::Human, Origin::Automation] {
+        let mut agent =
+            Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")).build()?;
+        let selected = agent.default_selection()?;
+        let turn = agent
+            .prompt_from(
+                &selected,
+                "continue",
+                Source::new(origin),
+                &TurnOptions::default(),
+                pending(),
+                |_| Ok(()),
+            )
+            .await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+        assert_eq!(
+            agent
+                .input_history()
+                .recall(agent.turns(), View::Origin(origin), 1),
+            ["continue"]
+        );
+    }
+
+    let [human, automation]: [Request; 2] = requests.try_into().unwrap();
+    let (_, human) = human.await.unwrap();
+    assert_eq!(human, automation.await.unwrap().1);
+    assert_eq!(
+        human["messages"],
+        serde_json::json!([{"role":"user","content":"continue"}])
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn azure_uses_deployment_path_and_only_api_key_header() {
     use aw::provider::Provider;

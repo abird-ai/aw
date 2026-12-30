@@ -8790,11 +8790,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn host_inputs_apply_same_turn_control_once_without_a_jobs_send_grant() -> Result<()> {
+        use crate::prompts::Prompts;
+        use aw_agent_core::input_history::View;
         use aw_store::{AgentInputAdd, AgentInputIntent};
 
+        const MIXED: u64 = 3;
         for intent in [
-            AgentInputIntent::Steer { turn: 1 },
-            AgentInputIntent::Interrupt { turn: 1 },
+            AgentInputIntent::Steer { turn: MIXED },
+            AgentInputIntent::Interrupt { turn: MIXED },
         ] {
             let temp = PrivateTemp::new();
             let principal = PrincipalId::new("local")?;
@@ -8811,6 +8814,17 @@ mod tests {
                     destination_fingerprint: "0".repeat(64),
                 },
             )?;
+            // Newest-first dedup before filtering would erase the human prompt.
+            let human = Source::new(Origin::Human);
+            let automation = Source::new(Origin::Automation);
+            let mut f = setup_bound(None, store.clone(), session.clone(), branch.clone(), 7);
+            for source in [human.clone(), automation.clone()] {
+                f.owner
+                    .submit_bound_text_from(&f.agent, "continue", source)?;
+                f.owner.run_once(&mut f.agent, |_| Ok(())).await?.unwrap();
+            }
+            drop(f);
+
             let calls = Arc::new(AtomicUsize::new(0));
             let mut f = setup_bound_with_tools(
                 None,
@@ -8834,7 +8848,7 @@ mod tests {
             let router = crate::agent_jobs::Router::new(f.store.clone(), principal.clone(), 8)?;
             router.register_live_owner(
                 &canonical,
-                f.owner.clone(),
+                f.owner.clone().with_control_source(human),
                 f.agent.tool_binding_authority(),
             )?;
             let service = aw_host::Service::from_store(f.store.clone());
@@ -8842,7 +8856,7 @@ mod tests {
             let context =
                 aw_host::CallContext::from_trusted_host(&principal, &canonical, &project)?;
             f.owner
-                .submit(&f.agent, "control_source", input(&f.owner, 1, 1, "start"))?;
+                .submit_bound_text_from(&f.agent, "start", automation)?;
 
             // Only a Read is granted. The host supplies control independently
             // while the original Tool intent is journaled.
@@ -8850,7 +8864,7 @@ mod tests {
             let turn = f
                 .owner
                 .run_once(&mut f.agent, |event| {
-                    if let AgentEvent::ToolStarted { turn_id: 1, .. } = event {
+                    if let AgentEvent::ToolStarted { turn_id: MIXED, .. } = event {
                         let added = inputs.add_keyed(
                             &context,
                             "stage",
@@ -8904,7 +8918,7 @@ mod tests {
                 })
                 .await?
                 .unwrap();
-            assert_eq!(turn.id, 1);
+            assert_eq!(turn.id, MIXED);
             assert_eq!(turn.outcome, aw_agent_core::Outcome::Completed);
             assert_eq!(turn.answer, "replace");
             assert_eq!(turn.invocations.len(), 2);
@@ -8934,9 +8948,44 @@ mod tests {
                 .store
                 .open(&principal, &f.owner.session, &f.owner.branch)?
                 .view()?;
-            assert_eq!(view.history.turns.len(), 1);
-            assert_eq!(view.history.turns[0].id, 1);
-            assert_eq!(view.history.turns[0].answer, "replace");
+            drop((f, router, service));
+            let store = SessionStore::open(&temp.0)?;
+            let (_, handle) = store.activate(&principal, &view.session.id, &view.branch.id)?;
+            let (history, sources) = handle.read_owned_input_history()?;
+            let turns = &history.turns;
+            assert_eq!(turns.len(), 3);
+            assert_eq!(turns[2].id, MIXED);
+            assert_eq!(turns[2].answer, "replace");
+
+            let mine = View::Mine(principal.as_str());
+            assert_eq!(sources.recall(turns, mine, 2), ["continue", "replace"]);
+            assert!(sources.recall(turns, View::Mine("other"), 2).is_empty());
+            assert_eq!(sources.recall(turns, View::UserTurns, 2), ["continue"]);
+            let (recent, more) = Prompts::Mine.recent(&sources, turns, principal.as_str(), "");
+            assert!(!more);
+            assert_eq!(
+                recent
+                    .iter()
+                    .map(|input| (input.turn.id, input.text))
+                    .collect::<Vec<_>>(),
+                [(MIXED, "replace"), (1, "continue")]
+            );
+            assert_eq!(
+                sources
+                    .select(turns, View::All)
+                    .map(|input| (input.turn.id, input.text, input.source.origin()))
+                    .collect::<Vec<_>>(),
+                [
+                    (1, "continue", Origin::Human),
+                    (2, "continue", Origin::Automation),
+                    (MIXED, "start", Origin::Automation),
+                    (MIXED, "replace", Origin::Human),
+                ]
+            );
+            assert_eq!(
+                serde_json::to_value(turns).unwrap(),
+                serde_json::to_value(&view.history.turns).unwrap()
+            );
         }
         Ok(())
     }
