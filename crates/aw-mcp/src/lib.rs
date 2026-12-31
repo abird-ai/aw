@@ -461,30 +461,29 @@ impl McpToolResult {
                 "non-text MCP tool output requires explicit media handler",
             )),
         });
-        let structured = self.structured_content.into_iter().map(|value| {
-            let bytes =
-                aw_agent_core::limits::bounded_json(&value, budget.min(MAX_TOOL_RESULT_BYTES))
-                    .map_err(|_| {
-                        Error::Limit("MCP structured output exceeds tool result budget")
-                    })?;
-            String::from_utf8(bytes).map_err(|_| Error::Protocol("invalid structured MCP result"))
-        });
-        text_projection(blocks.chain(structured), self.is_error, budget)
+        text_projection(blocks, self.structured_content, self.is_error, budget)
     }
 }
 
-/// The serialized MCP ceiling and this invocation's text budget are independent.
-/// Return all selected parts in order or refuse; never cut a structured tail.
+/// Validate every block before clipping plain text. A structured tail is atomic.
 fn text_projection(
     parts: impl Iterator<Item = Result<String>>,
+    structured: Option<Value>,
     is_error: bool,
     budget: usize,
 ) -> Result<ToolOutput> {
     let budget = budget.min(MAX_TOOL_RESULT_BYTES);
+    let whole = structured.is_some();
+    let limit = if whole { budget } else { MAX_TOOL_RESULT_BYTES };
+    let tail = structured.into_iter().map(|value| {
+        let bytes = aw_agent_core::limits::bounded_json(&value, budget)
+            .map_err(|_| Error::Limit("MCP structured output exceeds tool result budget"))?;
+        String::from_utf8(bytes).map_err(|_| Error::Protocol("invalid structured MCP result"))
+    });
     let mut content = String::new();
-    for (index, part) in parts.enumerate() {
+    for (index, part) in parts.chain(tail).enumerate() {
         let text = part?;
-        let remaining = budget.saturating_sub(content.len());
+        let remaining = limit.saturating_sub(content.len());
         if text.len() + usize::from(index != 0) > remaining {
             return Err(Error::Limit("MCP text exceeds tool result budget"));
         }
@@ -500,6 +499,9 @@ fn text_projection(
         is_error,
         truncated: false,
     };
+    if !whole {
+        return output.bounded(budget);
+    }
     if output.model_content().len() > budget {
         return Err(Error::Limit("MCP error exceeds tool result budget"));
     }
@@ -826,7 +828,7 @@ impl Tool for RemoteResource {
             let parts = rows
                 .into_iter()
                 .map(|row| row.text.ok_or(Error::Protocol("invalid resource text")));
-            text_projection(parts, false, ctx.result_budget_bytes)
+            text_projection(parts, None, false, ctx.result_budget_bytes)
         })
     }
 }
@@ -1433,6 +1435,23 @@ mod tests {
     }
 
     #[test]
+    fn plain_mcp_output_keeps_a_bounded_receipt_after_a_complete_response() {
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::text("first"),
+            ContentBlock::text("雪".repeat(200)),
+        ]);
+        result.is_error = Some(true);
+        let output = tool_output_from_response(CallToolResponse::Complete(result), 512).unwrap();
+        assert!(output.is_error && output.truncated);
+        assert!(output.content.starts_with("first\n雪"));
+        assert_eq!(
+            output.model_content(),
+            format!("ERROR: {}\n[output truncated]", output.content)
+        );
+        assert!(output.model_content().len() <= 512);
+    }
+
+    #[test]
     fn text_projection_counts_separators_and_preserves_whole_structured_tail() {
         let mut result = CallToolResult::success(vec![
             ContentBlock::text("first"),
@@ -1455,7 +1474,7 @@ mod tests {
             ContentBlock::image("aW1hZ2U=", "image/png"),
         ]);
         let typed = McpToolResult::from_complete(mixed).unwrap();
-        assert!(matches!(typed.into_text_output(7), Err(Error::Denied(_))));
+        assert!(matches!(typed.into_text_output(6), Err(Error::Denied(_))));
     }
 
     #[test]

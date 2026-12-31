@@ -1809,7 +1809,9 @@ impl Provider for Local {
 
 - Use `out.text` for deltas, `text_boundary` for adjacent distinct text
   parts and, with media enabled, `out.media` for a complete validated part.
-  Propagate writer errors. Return `Finish` via `ModelReply`, not an answer
+  Propagate writer errors. Direct callers consume the writer with
+  `out.into_result()` to recover the original failure even if the provider
+  ignored it. Return `Finish` via `ModelReply`, not an answer
   body plus a second copy in the stream. `ModelReply::calls` checks a
   nonempty batch; only Agent admission can authorise execution.
 - Return one `retry_projection` by `RetryKind` or `None`. Do not infer
@@ -1821,8 +1823,10 @@ impl Provider for Local {
   captured empty selection is not an uncaptured read. Reject unsupported
   evidence before an effect, and preserve payment even if attachment fails.
 - Use `RoundPolicy` to shrink the eligible offer and check `Proposal::Calls`
-  or `Proposal::Final`. Enroll both approval and execution through
-  `NativeToolApproval`. A reviewed tool cannot fall back to ordinary execution.
+  or `Proposal::Final`. Revalidate the call after async setup, before sending.
+  Both `Tool` and `NativeToolApproval` require `Any` (no borrowed host state).
+  Return `Some(self)` for reviewed tools: approval and execution must use the
+  same concrete instance. No fallback to ordinary execution.
 
 ### Use a restricted sender
 

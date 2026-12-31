@@ -756,30 +756,15 @@ impl Profile {
         }
     }
 
-    fn request_tool_limit(
-        &self,
-        options: &TurnOptions,
-        facts: &aw_agent_core::provider::target::ModelFacts,
-    ) -> ToolInputLimit {
-        if facts.supports_tools == Some(false) {
-            ToolInputLimit::NoTools
-        } else if options.output_schema().is_some() {
+    /// Resolve once without credentials, prompt text or media bytes.
+    pub fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        let facts = self.intent_contract(&intent)?.model_facts();
+        let limit = if intent.options().output_schema().is_some() {
             self.schema_tool_limit()
         } else {
             ToolInputLimit::Unrestricted
-        }
-    }
-
-    /// Resolve once without credentials, prompt text or media bytes.
-    pub fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
-        let contract = self.intent_contract(&intent)?;
-        Ok(self.support_for(intent.options(), contract))
-    }
-
-    fn support_for(&self, options: &TurnOptions, contract: ModelContract) -> RequestSupport {
-        let facts = contract.model_facts();
-        let limit = self.request_tool_limit(options, &facts);
-        RequestSupport::text(self.supports_tools()).with_facts(facts, limit)
+        };
+        Ok(RequestSupport::text(self.supports_tools()).with_facts(facts, limit))
     }
 
     /// Check the live call before lazy setup, credential resolution and dispatch.
@@ -808,7 +793,7 @@ impl Profile {
                 "this endpoint cannot combine tools and strict schemas",
             ));
         }
-        let contract = self.turn_contract(request.model(), options)?;
+        let contract = self.intent_contract(&ModelIntent::new(request.model(), options))?;
         if contract.capabilities.tools == Some(false)
             && !ToolInputLimit::NoTools.accepts(messages, tools)
         {
@@ -830,32 +815,26 @@ impl Profile {
         model: &str,
         options: &TurnOptions,
     ) -> Result<RequestSupport> {
-        Ok(self.support_for(options, self.turn_contract(model, options)?))
-    }
-
-    fn turn_contract(&self, model: &str, options: &TurnOptions) -> Result<ModelContract> {
-        options.validate_input_parts()?;
-        let contract = self.intent_contract(&ModelIntent::new(model, options))?;
-        #[cfg(feature = "prompt-image")]
-        if options.has_input_parts() {
-            options.check_model_input(&contract.model_facts())?;
-        }
-        Ok(contract)
+        self.preflight(ModelIntent::new(model, options))
     }
 
     fn intent_contract(&self, intent: &ModelIntent<'_>) -> Result<ModelContract> {
         let request = self.request_options(intent)?;
         let model = intent.model();
         let local = self.generation_contract(model, request.as_deref())?;
-        match AdmittedRequest::from_turn(intent.options()) {
-            Some(admitted) => admitted.revalidate(self, model, local),
-            None => Ok(local),
+        let contract = match AdmittedRequest::from_turn(intent.options()) {
+            Some(admitted) => admitted.revalidate(self, model, local)?,
+            None => local,
+        };
+        #[cfg(feature = "prompt-image")]
+        if intent.has_input_parts() {
+            intent.check_model_input(&contract.model_facts())?;
         }
+        Ok(contract)
     }
 
     /// Check adapter controls before a model has been selected.
     pub fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        options.validate_input_parts()?;
         self.request_options(&ModelIntent::new("", options))
             .map(|_| ())
     }
@@ -864,6 +843,7 @@ impl Profile {
         &self,
         intent: &'a ModelIntent<'_>,
     ) -> Result<Option<Cow<'a, RequestOptions>>> {
+        intent.validate_input_parts()?;
         let options = intent.options();
         if options.is_empty() && !intent.has_input_parts() {
             return Ok(None);
@@ -1111,6 +1091,13 @@ mod tool_body_tests {
         assert!(presets["openai"].preflight(intent()).is_ok());
         assert!(presets["ollama"].preflight(intent()).is_err());
         assert!(plan_profile().unwrap().preflight(intent()).is_err());
+        let invalid = TurnOptions {
+            parts: vec![PromptPart::Text(String::new())],
+            ..Default::default()
+        };
+        assert!(presets["openai"]
+            .preflight(ModelIntent::new("model", &invalid))
+            .is_err());
     }
 
     #[test]

@@ -103,6 +103,7 @@ impl Provider for Bridge {
             ))?;
             let input = call.request();
             self.validate_identity(context, input.model())?;
+            out.check()?;
             if !input.options().is_empty() {
                 return Err(Error::Unavailable(
                     "device inference cannot dispatch these Turn options",
@@ -324,6 +325,29 @@ mod tests {
         let call = ModelCall::bound(&r.context, &messages, &[], &options);
         let result = b.invoke(call, &mut ModelOutput::new(&mut |_| Ok(()))).await;
         assert!(matches!(result, Err(Error::Transport(_))));
+    }
+    #[tokio::test]
+    async fn rejected_writer_cannot_queue_a_paid_request() {
+        let g = grant();
+        let r = request(&g);
+        let (jobs, mut pending) = mpsc::channel(1);
+        let b = Bridge {
+            binding: g.binding,
+            online: Mutex::new(Some(Online {
+                epoch: r.epoch,
+                jobs,
+            })),
+        };
+        let messages = [Message::text(1, Role::User, "one")];
+        let options = TurnOptions::default();
+        let call = ModelCall::bound(&r.context, &messages, &[], &options);
+        let mut reject = |_: &str| Err(Error::Cancelled);
+        let mut out = ModelOutput::new(&mut reject);
+        assert!(out.text("preview").is_err());
+        tokio::select! {
+            result = b.invoke(call, &mut out) => assert!(matches!(result, Err(Error::Protocol(_)))),
+            _ = pending.recv() => panic!("queued despite rejected output"),
+        }
     }
     #[tokio::test]
     async fn direct_call_is_denied_before_device_lookup() {

@@ -9270,6 +9270,49 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
 }
 
 #[tokio::test]
+async fn rejected_output_keeps_reported_usage_without_confirming_dispatch() -> Result<()> {
+    struct IgnoresRejection;
+    impl Provider for IgnoresRejection {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+            Box::pin(async move {
+                for _ in 0..ModelOutput::MAX_PARTS {
+                    out.text("x")?;
+                    out.text_boundary()?;
+                }
+                assert!(out.text("overflow").is_err());
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(7),
+                }))
+            })
+        }
+    }
+    let mut agent = Agent::builder(
+        Arc::new(IgnoresRejection),
+        AgentOptions::new("fixture", "m"),
+    )
+    .build()?;
+    let store = SessionStore::in_memory()?;
+    let (session, branch) = store.create(agent.actor(), "rejected stream", binding())?;
+    let (view, journal) = store.activate(agent.actor(), &session.id, &branch.id)?;
+    agent.load_history(view.history, Some(Arc::new(journal)))?;
+    let turn = agent.prompt("test", pending(), |_| Ok(())).await?;
+    assert_eq!(turn.outcome, Outcome::Failed);
+    let (saved, _) = store.activate(agent.actor(), &session.id, &branch.id)?;
+    let receipt = &saved.history.turns[0].invocations[0];
+    assert_eq!(receipt.outcome, "stream_rejected");
+    assert_eq!(
+        store.usage(agent.actor(), &session.id)?.output_tokens,
+        Some(7)
+    );
+    assert!(store
+        .recovery_hints(agent.actor(), Some(&session.id))?
+        .iter()
+        .any(|hint| hint.actions["provider_dispatch_unknown"] == true));
+    Ok(())
+}
+
+#[tokio::test]
 async fn aw_p6_10g_proven_before_dispatch_original_agent_retry_is_not_unknown_billing() {
     struct SafePreDispatchOnce(Arc<AtomicUsize>);
     impl Provider for SafePreDispatchOnce {

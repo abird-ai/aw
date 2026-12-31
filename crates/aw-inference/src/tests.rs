@@ -27,9 +27,13 @@ struct Fake {
     calls: Arc<AtomicUsize>,
     kind: &'static str,
     grant_path: PathBuf,
+    stop: CancellationToken,
 }
 impl Provider for Fake {
     fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+        if self.kind == "cancel-on-support" {
+            self.stop.cancel();
+        }
         if self.kind == "revoke-on-support" {
             std::fs::remove_file(&self.grant_path).unwrap();
             return intent.text(true);
@@ -63,6 +67,7 @@ impl Provider for Fake {
     }
 
     fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        assert!(call.context().is_none());
         let messages = call.request().messages();
         let tools = call.request().tools();
         Box::pin(async move {
@@ -73,6 +78,9 @@ impl Provider for Fake {
                 }
                 "slow" => return std::future::pending().await,
                 "large" => out.text(&"x".repeat(9000))?,
+                "oversized" => {
+                    out.text(&"x".repeat(aw_agent_core::limits::MAX_OUTPUT_BYTES + 1))?
+                }
                 "tools" => {
                     assert_eq!(tools.len(), 1);
                     if step == 0 {
@@ -119,11 +127,13 @@ impl Harness {
         }
         crate::private::create(&dir.join("grant.json"), &serde_json::to_vec(&g).unwrap()).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
+        let stop = CancellationToken::new();
         let mut worker = DeviceWorker::open(
             Arc::new(Fake {
                 calls: calls.clone(),
                 kind,
                 grant_path: dir.join("grant.json"),
+                stop: stop.clone(),
             }),
             &dir.join("grant.json"),
             &dir.join("receipts.json"),
@@ -133,11 +143,7 @@ impl Harness {
         let key = Arc::new(PairingKey::from_bytes([7; 32]));
         let device_key = key.clone();
         let (mut owner, device) = tokio::io::duplex(65536);
-        let task = tokio::spawn(async move {
-            worker
-                .run_stream(device, device_key, CancellationToken::new())
-                .await
-        });
+        let task = tokio::spawn(async move { worker.run_stream(device, device_key, stop).await });
         let (hello, nonce) = protocol::owner_handshake(&mut owner, &key, g.binding.clone())
             .await
             .unwrap();
@@ -255,23 +261,25 @@ async fn cross_session_denied_before_any_local_secret_use() {
 }
 #[tokio::test]
 async fn visible_output_limit_is_not_a_success() {
-    let mut h = Harness::start("large").await;
-    h.tx.send(&h.request).await.unwrap();
-    assert!(matches!(
-        h.events().await.last(),
-        Some(Event::Failed {
-            code: Failure::Limit,
-            ..
-        })
-    ));
-    assert_eq!(
-        ReceiptBook::inspect(&h.dir.join("receipts.json"))
-            .unwrap()
-            .receipts[&h.request.id]
-            .state,
-        State::Failed
-    );
-    h.close().await;
+    for kind in ["large", "oversized"] {
+        let mut h = Harness::start(kind).await;
+        h.tx.send(&h.request).await.unwrap();
+        assert!(matches!(
+            h.events().await.last(),
+            Some(Event::Failed {
+                code: Failure::Limit,
+                ..
+            })
+        ));
+        assert_eq!(
+            ReceiptBook::inspect(&h.dir.join("receipts.json"))
+                .unwrap()
+                .receipts[&h.request.id]
+                .state,
+            State::Failed
+        );
+        h.close().await;
+    }
 }
 #[tokio::test]
 async fn owner_disconnect_records_uncertainty_and_drops_future() {
@@ -323,6 +331,7 @@ fn worker_requires_the_grant_used_to_configure_the_provider() -> Result<()> {
         calls: Arc::default(),
         kind: "text",
         grant_path: path.clone(),
+        stop: CancellationToken::new(),
     });
     let open = |expected: &str| {
         DeviceWorker::open_pinned(provider.clone(), &path, &receipts, &profile, expected)
@@ -362,6 +371,18 @@ async fn deleting_grant_stops_future_processing() {
     drop(tx);
     drop(rx);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_during_preflight_does_not_spend_a_reservation() {
+    let mut h = Harness::start("cancel-on-support").await;
+    h.tx.send(&h.request).await.unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), h.rx.next::<Event>()).await;
+    assert!(matches!(frame, Ok(Ok(None))));
+    let ledger = ReceiptBook::inspect(&h.dir.join("receipts.json")).unwrap();
+    assert!(ledger.receipts.is_empty());
+    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    h.close().await;
 }
 
 #[tokio::test]

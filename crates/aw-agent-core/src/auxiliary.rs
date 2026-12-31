@@ -40,9 +40,7 @@ pub(crate) async fn invoke_text<C: Future<Output = ()>, A>(
         .run(async { provider.invoke(call, &mut out).await })
         .await;
     *meta = reply.as_ref().ok().map(ModelReply::meta);
-    if let (_, Some(error)) = out.finish() {
-        return Err(error);
-    }
+    out.into_result()?;
     Ok(matches!(reply?.finish(), Finish::Answer).then_some(text))
 }
 
@@ -503,7 +501,11 @@ impl AuxiliaryExecutor {
             if let Some(journal) = &self.context_journal {
                 for block in delivery
                     .window
-                    .run(journal.prepare_context(crate::ContextRead::Destination(identity)))
+                    .run(async {
+                        journal
+                            .prepare_context(crate::ContextRead::Destination(identity))
+                            .await
+                    })
                     .await?
                     .blocks
                 {
@@ -701,6 +703,7 @@ impl AuxiliaryExecutor {
         };
         let mut selection_reader = selected.reader()?;
         let options = TurnOptions::default();
+        window.check().await?;
         let checks = selected.preflight_turn_options(&options)?;
         if fixed == hooks.len() {
             checks.check_input(&input.messages, &[])?;

@@ -402,7 +402,6 @@ impl SummaryExecutor {
         let messages = input.messages()?;
         let mut selection_reader = selected.reader()?;
         let options = TurnOptions::default();
-        selected.validate_turn_options(&options)?;
         selection_reader.revalidate()?;
         let context = HookContext::new(0, selected.identity());
         let timer = tokio::time::sleep(Duration::from_secs(input.timeout_seconds));
@@ -419,6 +418,8 @@ impl SummaryExecutor {
             cancel: signals,
             timer: Some(timer),
         };
+        window.check().await?;
+        selected.validate_turn_options(&options)?;
         let mut delivery = crate::hooks::ProviderDelivery {
             window: &mut window,
             authorize: || async {

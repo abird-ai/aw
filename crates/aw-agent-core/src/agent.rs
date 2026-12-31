@@ -405,16 +405,18 @@ struct TurnAccess<'a> {
     gate: Option<&'a dyn crate::control::AgentStepGate>,
     segment: Option<&'a AuthoritySegment>,
     capture: Option<PendingContextCapture>,
+    round_tools: Option<&'a round::RoundTools>,
 }
 
 /// Borrow the original grants through transport setup, never across Turns.
-pub(crate) struct RetryDisclosure<'a> {
+pub(crate) struct ToolDisclosure<'a> {
     access: &'a TurnAccess<'a>,
     scope: Option<&'a InvocationScope>,
-    grants: &'a [tool::CapturedToolGrant],
+    specs: &'a [ToolSpec],
+    retry_grants: Option<&'a [tool::CapturedToolGrant]>,
 }
 
-impl RetryDisclosure<'_> {
+impl ToolDisclosure<'_> {
     pub(crate) fn revalidate(&self) -> Result<()> {
         let access = self.access;
         let agent = access.agent;
@@ -423,12 +425,19 @@ impl RetryDisclosure<'_> {
             None => None,
         };
         if segment.as_ref() != access.segment || agent.journal_scope()?.as_ref() != self.scope {
-            return Err(Error::Denied("post-Tool retry authority changed"));
+            return Err(Error::Denied("Tool disclosure authority changed"));
         }
-        let actor = &access.identity.actor;
-        for grant in self.grants {
-            access.check_tool(&grant.binding().name, None)?;
-            grant.with_revalidated_binding(&agent.binding_authority, actor, || Ok(()))?;
+        for spec in self.specs {
+            access.check_tool(&spec.name, None)?;
+        }
+        if let Some(grants) = self.retry_grants {
+            for grant in grants {
+                grant.with_revalidated_binding(
+                    &agent.binding_authority,
+                    &access.identity.actor,
+                    || Ok(()),
+                )?;
+            }
         }
         Ok(())
     }
@@ -439,9 +448,9 @@ impl TurnAccess<'_> {
         &'a self,
         scope: Option<&'a InvocationScope>,
         grants: Option<&'a [tool::CapturedToolGrant]>,
-        specs: &[ToolSpec],
+        specs: &'a [ToolSpec],
         records: &[ToolRecord],
-    ) -> Result<RetryDisclosure<'a>> {
+    ) -> Result<ToolDisclosure<'a>> {
         let grants = grants.ok_or(Error::Denied("missing original Tool grants for retry"))?;
         // Registration pins the immutable schema. A rebuilt projection must
         // still declare exactly those registrations in their original order.
@@ -458,10 +467,11 @@ impl TurnAccess<'_> {
         }) {
             return Err(Error::Denied("Tool result lacks retry disclosure evidence"));
         }
-        let disclosure = RetryDisclosure {
+        let disclosure = ToolDisclosure {
             access: self,
             scope,
-            grants,
+            specs,
+            retry_grants: Some(grants),
         };
         disclosure.revalidate()?;
         Ok(disclosure)
@@ -526,6 +536,9 @@ impl TurnAccess<'_> {
             self.gate,
         ) {
             return Err(Error::Denied("tool grant revoked before disclosure"));
+        }
+        if let Some(tools) = self.round_tools {
+            tools.revalidate(self.agent, &self.identity.actor, name)?;
         }
         Ok(())
     }
@@ -2323,6 +2336,7 @@ impl Agent {
             gate: step_gate,
             segment: authority_segment.as_ref(),
             capture: None,
+            round_tools: None,
         };
         access.check(&mut reader).await?;
 
@@ -2466,7 +2480,7 @@ impl Agent {
             })
             .collect::<Vec<_>>();
         let round_tools = if let Some(policy) = self.round_policy.as_deref() {
-            let mut tools = round::RoundTools::new(self, &specs)?;
+            let mut tools = round::RoundTools::new(self, &identity.actor, &specs)?;
             tools.narrow(self, policy, machine, identity, &mut specs, step_gate)?;
             Some(tools)
         } else {
@@ -2489,25 +2503,20 @@ impl Agent {
         })
     }
 
-    // Missing evidence only disables post-Tool redispatch, not ordinary execution.
-    fn capture_retry_grants(
+    fn capture_tool_grants(
         &self,
         actor: &PrincipalId,
         specs: &[ToolSpec],
-        checkpoint: bool,
-    ) -> Option<Vec<tool::CapturedToolGrant>> {
-        if (!checkpoint && self.options.retry.pre_dispatch_retries == 0) || specs.is_empty() {
-            return None;
-        }
-        let mut grants = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let grant =
-                tool::CapturedToolGrant::capture(&self.binding_authority, actor, &spec.name)
-                    .ok()?;
-            grant.require_registration(&self.tools).ok()?;
-            grants.push(grant);
-        }
-        Some(grants)
+    ) -> Result<Vec<tool::CapturedToolGrant>> {
+        specs
+            .iter()
+            .map(|spec| {
+                let grant =
+                    tool::CapturedToolGrant::capture(&self.binding_authority, actor, &spec.name)?;
+                grant.require_registration(&self.tools)?;
+                Ok(grant)
+            })
+            .collect()
     }
 
     async fn generate_inner<C, F>(
@@ -2655,7 +2664,14 @@ impl Agent {
             && initial_context.is_empty()
             && context_projection.is_none();
         let project_tools = capture && Self::checkpoint_tools(&specs);
-        let retry_grants = self.capture_retry_grants(&identity.actor, &specs, project_tools);
+        // Missing retry evidence only disables post-Tool redispatch.
+        let retry_grants = if !specs.is_empty()
+            && (project_tools || self.options.retry.pre_dispatch_retries != 0)
+        {
+            self.capture_tool_grants(&identity.actor, &specs).ok()
+        } else {
+            None
+        };
         let prior = self
             .journal
             .as_ref()
@@ -2936,6 +2952,7 @@ impl Agent {
                     gate: step_gate,
                     segment: journaled_authority_segment.as_ref(),
                     capture: None,
+                    round_tools: round_tools.as_ref(),
                 };
                 let round_start = turn.answer.len();
                 let mut extra_used = 0u8;
@@ -2948,7 +2965,7 @@ impl Agent {
                     }
                     provider_attempt_ordinal += 1;
                     invocation_context.ordinal = provider_attempt_ordinal;
-                    let retry_disclosure = if let Some(prior) = prior {
+                    let tool_disclosure = if let Some(prior) = prior {
                         Some(access.retry_disclosure(
                             invocation_context.scope.as_ref(), retry_grants.as_deref(), &specs, &prior.tool_records,
                         )?)
@@ -2959,6 +2976,13 @@ impl Agent {
                             &specs,
                             &turn.tool_records,
                         )?)
+                    } else if round_tools.is_some() && !specs.is_empty() {
+                        Some(ToolDisclosure {
+                            access: &access,
+                            scope: invocation_context.scope.as_ref(),
+                            specs: &specs,
+                            retry_grants: None,
+                        })
                     } else {
                         None
                     };
@@ -3047,7 +3071,7 @@ impl Agent {
                         async {
                             access.check(&mut selection_reader).await?;
                             let window = self.compaction_window(&active_selection)?;
-                            if let Some(disclosure) = &retry_disclosure {
+                            if let Some(disclosure) = &tool_disclosure {
                                 disclosure.revalidate()?;
                             }
                             let call = crate::ModelCall::admitted(
@@ -3056,7 +3080,7 @@ impl Agent {
                                     selected: &active_selection,
                                     agent: self,
                                     window,
-                                    retry_disclosure: retry_disclosure.as_ref(),
+                                    tool_disclosure: tool_disclosure.as_ref(),
                                 },
                                 &messages,
                                 &specs,

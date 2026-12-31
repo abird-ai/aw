@@ -345,7 +345,11 @@ impl DeviceWorker {
         let call = ModelCall::direct(&self.grant.binding.model, &messages, &tools);
         // Let begin classify existing IDs without consulting new model facts.
         if self.receipts.lookup(&request.id).is_none() {
-            if let Some(code) = self.preflight(call.request())? {
+            let refusal = self.preflight(call.request())?;
+            if stop.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if let Some(code) = refusal {
                 return Self::fail(tx, &request.id, sequence, code).await;
             }
         }
@@ -358,7 +362,6 @@ impl DeviceWorker {
         let buffer = Mutex::new(TextBuffer::default());
         let notify = Notify::new();
         let max_output = self.grant.max_output_bytes;
-        let mut over_limit = false;
         let mut sink = |text: &str| -> Result<()> {
             if text.is_empty() {
                 return Ok(());
@@ -367,7 +370,6 @@ impl DeviceWorker {
                 .lock()
                 .map_err(|_| Error::Transport("device text buffer unavailable"))?;
             if state.full.len().saturating_add(text.len()) > max_output {
-                over_limit = true;
                 return Err(Error::Limit("local response budget exhausted"));
             }
             state.full.push_str(text);
@@ -398,14 +400,10 @@ impl DeviceWorker {
             }
         };
         drop(inference); // cooperative provider cancellation before settling local receipt
-        let output = out.check();
         let receipt_meta = result.as_ref().ok().map(ModelReply::meta);
-        // The writer masks callback errors. Preserve the local failure category
-        // without replacing cancellation or a broken connection with a limit.
+        // Recover writer and local limits, but never mask a lost connection or cancellation.
         let result = match result {
-            Ok(_) | Err(Error::Protocol(_)) if over_limit => {
-                Err(Error::Limit("local response budget exhausted"))
-            }
+            Ok(_) | Err(Error::Protocol(_)) => out.into_result().and(result),
             other => other,
         };
         let text = std::mem::take(
@@ -416,7 +414,6 @@ impl DeviceWorker {
         );
         let result = result.and_then(|reply| {
             self.recheck()?;
-            output?;
             protocol::validate_reply(&reply, &request.tools)?;
             let bytes = text.len().saturating_add(if reply.tool_calls().is_empty() {
                 0

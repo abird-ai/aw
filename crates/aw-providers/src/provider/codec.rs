@@ -302,6 +302,41 @@ mod tests {
     }
 
     #[test]
+    fn native_refusals_are_not_answers_or_permission_to_release_calls() {
+        let native = |kind, body: &str| {
+            let profile = Profile::for_endpoint(kind, "https://test.invalid/v1");
+            decode(
+                prepare(&profile, ResponseEvidence::Protocol)?,
+                body.as_bytes().chunks(3),
+                &mut Observation::default(),
+                &mut String::new(),
+            )
+        };
+        let refusal = TEXT.replace("content", "refusal") + DONE;
+        let responses = concat!(
+            r#"data: {"type":"response.refusal.delta","delta":"no"}"#,
+            "\n\n",
+            r#"data: {"type":"response.completed","response":{"status":"completed"}}"#,
+            "\n\n"
+        );
+        for result in [
+            native(ProviderKind::Openai, &refusal),
+            native(ProviderKind::OpenaiResponses, responses),
+        ] {
+            let DecodedResponse::Reply(reply) = result.unwrap() else {
+                panic!("expected refusal");
+            };
+            assert!(matches!(reply.finish(), Finish::Refused));
+        }
+        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}"#;
+        for delta in [json!({"refusal":"no"}), json!([]), json!({"role":"user"})] {
+            let end = json!({"choices":[{"delta":delta,"finish_reason":"tool_calls"}]});
+            let body = format!("{call}\n\ndata: {end}\n\n{DONE}");
+            assert!(native(ProviderKind::Openai, &body).is_err());
+        }
+    }
+
+    #[test]
     fn ambiguous_envelopes_and_usage_never_qualify_for_correction() {
         let valid = [TEXT, USAGE, DONE].concat();
         for body in [
@@ -314,6 +349,11 @@ mod tests {
             valid.replace(r#""stop""#, r#""unknown""#),
             valid.replace(r#""stop""#, r#""tool_calls""#),
             valid.replace(r#""content""#, r#""refusal":false,"content""#),
+            valid.replace(
+                r#""choices":[]"#,
+                r#""delta":{"refusal":"no"},"choices":[]"#,
+            ),
+            valid.replace(r#""index":0"#, r#""function_call":{},"index":0"#),
             valid.replace(r#""content""#, r#""\u0063ontent":"hidden","content""#),
             valid.replace(
                 r#""total_tokens":9"#,
@@ -326,6 +366,10 @@ mod tests {
                 r#""prompt_tokens":18446744073709551615"#,
             ),
             valid.replace(r#""cached_tokens":4"#, r#""cached_tokens":8"#),
+            valid.replace(
+                r#""total_tokens":9"#,
+                r#""total_tokens":9,"output_tokens_details":{"reasoning_tokens":42}"#,
+            ),
             valid.replace(
                 r#""reasoning_tokens":1"#,
                 r#""reasoning_tokens":1,"audio_tokens":2"#,
@@ -384,6 +428,10 @@ mod tests {
             assert!(complete(&invalid).is_err(), "{invalid}");
         }
         let duplicate = proposal(r#""\u0078":2}"#);
+        for id in ["a", "b"] {
+            let invalid = duplicate.replace(&format!(r#""id":"{id}""#), r#""id":"bad id""#);
+            assert!(complete(&invalid).is_err());
+        }
         let progress = TEXT.replace(r#""stop""#, "null");
         let mut paid = Observation::default();
         let mut private = String::new();
@@ -416,6 +464,24 @@ mod tests {
                 fault: ProposalFault::UnofferedFunction,
             })
         ));
+    }
+
+    #[test]
+    fn conflicting_report_preserves_first_counts_and_flags_the_charge() {
+        let second = USAGE
+            .replace("10001", "20002")
+            .replace(r#""total_tokens":9"#, r#""total_tokens":8"#);
+        let mut obs = Observation::default();
+        let result = decode(
+            metered(),
+            [TEXT, USAGE, &second, DONE],
+            &mut obs,
+            &mut String::new(),
+        );
+        assert!(result.is_err());
+        assert_eq!(obs.reported_total(), Some(9));
+        assert_eq!(obs.reported_charge.unwrap().pico, 10001);
+        assert!(obs.invalid_usage && obs.invalid_charge);
     }
 
     #[test]

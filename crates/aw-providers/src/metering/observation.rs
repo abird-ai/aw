@@ -432,7 +432,9 @@ impl Observation {
         };
         self.invalid_usage |= input.checked_add(output) != Some(total)
             || !usage["input_tokens"].is_null()
-            || !usage["output_tokens"].is_null();
+            || !usage["output_tokens"].is_null()
+            || !usage["input_tokens_details"].is_null()
+            || !usage["output_tokens_details"].is_null();
         for (details, bound) in [
             (&usage["prompt_tokens_details"], input),
             (&usage["completion_tokens_details"], output),
@@ -460,8 +462,30 @@ impl Observation {
         Ok(())
     }
 
-    pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {
+    // Route and charge conflicts are independent of token report acceptance.
+    pub(crate) fn openai_metadata(&mut self, root: &Value, data: &str, responses: bool) {
         self.route(root);
+        if self.router {
+            let u = &root["usage"];
+            if let Some(byok) = u["is_byok"].as_bool() {
+                self.conflicting_route |= self.byok.is_some_and(|old| old != byok);
+                self.byok = Some(byok);
+            } else if !u["is_byok"].is_null() {
+                self.conflicting_route = true;
+            }
+            if !u["cost"].is_null() {
+                match exact_cost(data, responses, &u["cost"]) {
+                    Some(charge) if self.reported_charge.is_none_or(|old| old == charge) => {
+                        self.reported_charge = Some(charge)
+                    }
+                    _ => self.invalid_charge = true,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {
+        self.openai_metadata(root, data, responses);
         let u = &root["usage"];
         if u.is_null() {
             return;
@@ -513,12 +537,6 @@ impl Observation {
         let tools = &u["server_tool_use_details"];
         b.observe_searches(tools, invalid);
         if self.router {
-            if let Some(byok) = u["is_byok"].as_bool() {
-                self.conflicting_route |= self.byok.is_some_and(|old| old != byok);
-                self.byok = Some(byok);
-            } else if !u["is_byok"].is_null() {
-                self.conflicting_route = true;
-            }
             counter(
                 &mut self.executed_tools,
                 &tools["tool_calls_executed"],
@@ -526,14 +544,6 @@ impl Observation {
             );
             self.additional_work |= !u["deferred_tools_details"].is_null()
                 || !u["cost_details"]["server_tool_cost"].is_null();
-            if !u["cost"].is_null() {
-                match exact_cost(data, responses, &u["cost"]) {
-                    Some(charge) if self.reported_charge.is_none_or(|old| old == charge) => {
-                        self.reported_charge = Some(charge)
-                    }
-                    _ => self.invalid_charge = true,
-                }
-            }
         }
     }
 

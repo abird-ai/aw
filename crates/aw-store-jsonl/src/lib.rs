@@ -5,6 +5,7 @@
 //! but does not claim multi-process coordination, ACLs, shared provider accounts,
 //! distributed resources or authority-bearing private-state custody.
 
+use aw_agent_core::journal::InvocationTerminal;
 use aw_agent_core::{
     AdmittedInputSource, CompactionPlan, ContextCheck, Error, HistoryState, InvocationContext,
     InvocationIdentity, InvocationPurpose, InvocationScope, InvocationStart, JournalAppend,
@@ -1473,22 +1474,33 @@ impl SessionCursor for JsonlCursor {
 // The same serial-attempt gate applies with or without a segmented admission.
 // This is a live writer check, not a new constraint on historical readers.
 fn next_invocation_ordinal(entries: &[JournalEntry]) -> Option<u32> {
-    let mut last = 0u32;
+    let mut next = 1u32;
+    let mut open = None;
     for entry in entries {
-        if let JournalEntry::InvocationStarted {
-            ordinal, identity, ..
-        } = entry
-        {
-            if !entries.iter().any(|finished| {
-                matches!(finished, JournalEntry::InvocationFinished { record }
-                    if record.ordinal == *ordinal && &record.identity == identity)
-            }) {
-                return None;
+        match entry {
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            } => {
+                if *ordinal != next || open.is_some() {
+                    return None;
+                }
+                open = Some((identity, tool_declarations));
             }
-            last = last.max(*ordinal);
+            JournalEntry::InvocationFinished { record } => {
+                if record.ordinal != next
+                    || open.take()? != (&record.identity, &record.tool_declarations)
+                    || InvocationTerminal::from_record(record).ok()? == InvocationTerminal::Unknown
+                {
+                    return None;
+                }
+                next = next.checked_add(1)?;
+            }
+            _ => {}
         }
     }
-    last.checked_add(1)
+    open.is_none().then_some(next)
 }
 
 impl JsonlCursor {
@@ -1650,15 +1662,19 @@ impl JsonlCursor {
                 }
             }
             JournalEntry::InvocationFinished { record } => {
-                let started = pending.entries.iter().any(|prior| {
+                InvocationTerminal::from_record(record)?;
+                let latest = pending.entries.iter().rev().find(|prior| {
                     matches!(
                         prior,
-                        JournalEntry::InvocationStarted { ordinal, identity, tool_declarations }
-                            if *ordinal == record.ordinal && identity == &record.identity
-                                && tool_declarations == &record.tool_declarations
+                        JournalEntry::InvocationStarted { .. }
+                            | JournalEntry::InvocationFinished { .. }
                     )
                 });
-                if !started {
+                if !matches!(latest,
+                    Some(JournalEntry::InvocationStarted { ordinal, identity, tool_declarations })
+                        if *ordinal == record.ordinal && identity == &record.identity
+                            && tool_declarations == &record.tool_declarations
+                ) {
                     return Err(Error::Storage(
                         "JSONL invocation result has no durable start intent",
                     ));
@@ -2138,6 +2154,56 @@ mod tests {
             drop(journal);
             drop(cursor);
             drop(fork);
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
+    fn rejected_stream_cannot_be_resettled_or_authorize_another_attempt() {
+        futures_lite::future::block_on(async {
+            let root = temp();
+            let store = JsonlStore::open(&root).unwrap();
+            let (_, _, cursor) = store.create(&owner(), "stream", binding(&root)).unwrap();
+            let journal = cursor.journal();
+            let start = TurnStart {
+                turn_id: 1,
+                prompt: "test".into(),
+                identity: identity(owner()),
+            };
+            journal.begin(start.into()).await.unwrap();
+            let attempt = |n| InvocationStart::new(n, identity(owner()), None).unwrap();
+            journal
+                .start_invocation(1, attempt(1))
+                .await
+                .unwrap()
+                .require_commit()
+                .unwrap();
+            let mut record = aw_agent_core::InvocationRecord {
+                ordinal: 1,
+                identity: identity(owner()),
+                tool_declarations: None,
+                meta: Some(Default::default()),
+                outcome: "stream_rejected".into(),
+                usage_verified: false,
+            };
+            journal
+                .append(
+                    1,
+                    JournalEntry::InvocationFinished {
+                        record: record.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            record.outcome = "response_received".into();
+            assert!(journal
+                .append(1, JournalEntry::InvocationFinished { record })
+                .await
+                .is_err());
+            assert!(journal.start_invocation(1, attempt(2)).await.is_err());
+            drop(journal);
+            drop(cursor);
             drop(store);
             fs::remove_dir_all(root).unwrap();
         });

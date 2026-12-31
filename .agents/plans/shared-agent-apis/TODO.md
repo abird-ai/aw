@@ -6,9 +6,7 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ## Committed
 
-The base predates the coordinated migration.
-
-## Uncommitted
+### `1185d1f6` — coordinated Agent and Provider migration
 
 - [x] **Agent and consumers.** One Turn loop for `prompt`, `generate` and trusted
   `generate_from`. Separate selection, provenance, observation, delivery and
@@ -31,13 +29,20 @@ The base predates the coordinated migration.
 - [x] **One Rust source change.** Replaced the old implementor methods and
   migrated in-tree callers. [Host migration](../../docs/SDK.md#port-a-rust-host).
   No lockfile, product pin, durable format, release or deployment change.
+
+## Uncommitted
+
+- [x] **Review fixes.** Recheck frozen grants at dispatch and effect entry,
+  pair approval with the concrete tool, and retain original output faults.
+  Preserve reported usage without clearing uncertain sends. Reject duplicate
+  JSONL settlements. Correct discovery continuation and bounded MCP output.
 - [ ] **Held: open exchanges and scoped erasure.** Require approved owner,
   claim, retirement and restore guarantees. No new replay or transfer.
 
 ## Tests and verification
 
 - [x] `cargo test --workspace --locked --offline --no-fail-fast`:
-  3,612 passed, 24 ignored, 0 failed.
+  3,625 passed, 24 ignored, 0 failed after review.
   Includes SDK fixtures, loopback codecs, legacy history, Store, JSONL,
   delegation, owner reopen and ordered parallel tool receipts.
 - [x] `cargo run --locked --offline -p aw-sdk-example`: local fixture
@@ -45,7 +50,8 @@ The base predates the coordinated migration.
 - [x] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
   --locked --offline -- -D warnings` and `git diff --check` (owned paths).
   [Shared gate](../../docs/BUILD-STATUS.md#validate-the-current-candidate):
-  bootstrap, release-output (8) and six Node suites (206) passed.
+  bootstrap before migration checks; release-output (8) and six Node
+  suites (206) passed again after review.
 - [x] Locked offline `cargo check --no-default-features`: kernel, embedded
   with `alloc`, CLI stateless and `minimal`. Core without default features:
   `cargo test -p aw-agent-core --no-default-features --test generation` (3).
@@ -58,6 +64,9 @@ The base predates the coordinated migration.
   without capture, refusal proof, authority segments and paid results crossing
   writer epochs. Owner reopen passes on default stacks; cancellation uses the
   exposed revision, not the internal event sequence.
+- [x] Review regressions: revoke/regrant before send and effect, substituted
+  approval, rejected streams with usage, duplicate settlement, cancelled
+  preflight, device limits, MCP text, JSON scalars and clipped ranked pages.
 - [x] Local test-profile scan probe, same in-memory 4,096 lines, limit 200,
   median of three 100-scan trials. Typed vs rendered: sparse (1/32)
   76 vs 87 allocation calls and 1.07 vs 1.12 ms/scan; dense (every line)

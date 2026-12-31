@@ -2,7 +2,7 @@
 use crate::{
     completion::CompletionMeta,
     limits::{json_size, json_size_within, MAX_ATTEMPTS, MAX_CONTEXT_BYTES, MAX_PROMPT_BYTES},
-    provider::{missing_tool_continuation, Provider, ToolInputLimit},
+    provider::{missing_tool_continuation, Provider},
     Error, Finish, ModelCall, ModelIntent, ModelOutput, ModelReply, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -650,20 +650,12 @@ impl Conversation {
     {
         crate::validate_messages(&messages)?;
         self.check_retained_budget(&prompt, max_output)?;
-        let call = ModelCall::direct(model, &messages, &[]);
-        let support = provider.preflight(ModelIntent::new(model, call.request().options()))?;
-        if !support.tool_limit().accepts(&messages, &[])
-            || support.facts().is_some_and(|facts| {
-                (facts.supports_tools == Some(false)
-                    && !ToolInputLimit::NoTools.accepts(&messages, &[]))
-                    || (facts.requires_tool_continuation == Some(true)
-                        && missing_tool_continuation(&messages, &[]))
-            })
-        {
-            return Err(Error::Unavailable(
-                "projected tool input conflicts with the selected request",
-            ));
-        }
+        let timer = tokio::time::sleep(timeout);
+        tokio::pin!(cancel, timer);
+        let mut window = crate::cancellation::ExecutionWindow {
+            cancel,
+            timer: Some(timer),
+        };
         let mut answer = String::new();
         let (result, meta) = {
             let mut sink = |text: &str| -> Result<()> {
@@ -676,15 +668,30 @@ impl Conversation {
                 on_delta(text)
             };
             let mut out = ModelOutput::new(&mut sink);
-            let result = tokio::select! {
-                biased;
-                _ = cancel => Err(Error::Cancelled),
-                _ = tokio::time::sleep(timeout) => Err(Error::Timeout),
-                result = provider.invoke(call, &mut out) => result,
-            };
+            // Provider refusals are recorded just like dispatch errors. Check the
+            // same cancellation window before preflight and before invoking.
+            let result = async {
+                window.check().await?;
+                let call = ModelCall::direct(model, &messages, &[]);
+                let intent = ModelIntent::new(model, call.request().options());
+                let support = provider.preflight(intent)?;
+                if !support.tool_limit().accepts(&messages, &[])
+                    || support.facts().is_some_and(|facts| {
+                        facts.requires_tool_continuation == Some(true)
+                            && missing_tool_continuation(&messages, &[])
+                    })
+                {
+                    return Err(Error::Unavailable(
+                        "projected tool input conflicts with the selected request",
+                    ));
+                }
+                window
+                    .run(async { provider.invoke(call, &mut out).await })
+                    .await
+            }
+            .await;
             let meta = result.as_ref().ok().map(ModelReply::meta);
-            let (_, fault) = out.finish();
-            (fault.map_or(result, Err), meta)
+            (out.into_result().and(result), meta)
         };
         let (outcome, error) = match result {
             Ok(reply) if matches!(reply.finish(), Finish::Answer) && !answer.is_empty() => {
@@ -813,6 +820,49 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(c.turns()[0].outcome, Outcome::Cancelled);
+    }
+    #[tokio::test]
+    async fn preflight_respects_cancellation_and_records_provider_errors() {
+        struct Reject;
+        impl Provider for Reject {
+            fn preflight(&self, intent: ModelIntent<'_>) -> Result<crate::RequestSupport> {
+                assert_eq!(intent.model(), "unsupported");
+                Err(Error::Unavailable("unsupported model"))
+            }
+            fn invoke<'a>(
+                &'a self,
+                _: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
+                panic!("must not dispatch")
+            }
+        }
+        let mut c = Conversation::new(String::new()).unwrap();
+        let cancelled = crate::CancellationToken::new();
+        cancelled.cancel();
+        let live = crate::CancellationToken::new();
+        for (model, token, expected) in [
+            ("cancelled", &cancelled, Outcome::Cancelled),
+            ("unsupported", &live, Outcome::Failed),
+        ] {
+            let turn = c
+                .send(
+                    &Reject,
+                    "fake",
+                    model,
+                    "one".into(),
+                    Duration::from_secs(2),
+                    100,
+                    token.cancelled(),
+                    |_| Ok(()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(turn.outcome, expected);
+            assert!(turn.meta.is_none());
+        }
+        assert_eq!(c.turns().len(), 2);
+        assert_eq!(c.messages_for("two").unwrap().len(), 1);
     }
     #[tokio::test]
     async fn timeout_is_recorded() {

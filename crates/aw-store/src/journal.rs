@@ -3,8 +3,8 @@ mod delegated;
 use super::*;
 use aw_agent_core::input_history::RestoredInputs;
 use aw_agent_core::journal::{
-    AdmittedInputSource, ContextCheck, ContextRead, InputUpdate, InvocationStart, JournalAppend,
-    TurnAdmission, TurnSettlement,
+    AdmittedInputSource, ContextCheck, ContextRead, InputUpdate, InvocationStart,
+    InvocationTerminal, JournalAppend, TurnAdmission, TurnSettlement,
 };
 use aw_agent_core::{
     AuthorityBoundaryKind, AuthoritySegment, HarnessExecutionPin, InvocationIdentity, JournalEntry,
@@ -2490,40 +2490,14 @@ impl SessionHandle {
                         "invocation result differs from original declaration intent",
                     ));
                 }
-                // The original single Agent emits only these factual terminal
-                // outcomes. An invented status or contradictory CompletionMeta
-                // must not turn a possibly charged attempt into a confirmed
-                // response or counterfeit a safe pre-dispatch retry. No new
-                // JSONL/SQLite schema or billable effect is created here.
-                match (record.outcome.as_str(), record.meta.is_some()) {
-                    ("response_received", true)
-                    | ("not_dispatched", false)
-                    | ("stream_rejected", false)
-                    | ("failed_or_cancelled", false) => {}
-                    _ => {
-                        return Err(Error::Denied(
-                            "original provider terminal outcome and metadata conflict",
-                        ))
-                    }
-                }
-                // The original trusted adapter is the sole source of a
-                // BeforeDispatch proof. Its explicit `not_dispatched` outcome
-                // with NO provider metadata is a known NO-CALL terminal, not
-                // a potentially charged provider response. `received`
-                // here means a definitively closed, non-unknown invocation
-                // (either actual response or proven no dispatch); metadata
-                // remains NULL for the no-dispatch path. Do not treat an
-                // arbitrary missing response as this trusted negative proof.
-                let terminal_state = if record.meta.is_some()
-                    || (record.meta.is_none() && record.outcome == "not_dispatched")
-                {
-                    "received"
-                } else {
-                    "unknown"
+                // Only a proven no-call releases the hold. Reported usage survives
+                // a rejected stream but cannot close an uncertain attempt.
+                let terminal = InvocationTerminal::from_record(record)?;
+                let terminal_state = match terminal {
+                    InvocationTerminal::Response | InvocationTerminal::NotDispatched => "received",
+                    InvocationTerminal::Unknown => "unknown",
                 };
-                // Unverified response usage, missing metadata and lost responses
-                // leave the original hold intact until the owner settles it.
-                let no_call = (record.outcome == "not_dispatched").then_some(0_u64);
+                let no_call = (terminal == InvocationTerminal::NotDispatched).then_some(0_u64);
                 let changed = db(tx.execute(
                     "UPDATE invocation_receipts SET metadata_json=?1,state=?2,settled_tokens=?6,settled_usd_micros=?6
                      WHERE run_id=?3 AND ordinal=?4 AND identity_json=?5 AND state='started'",

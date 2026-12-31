@@ -433,6 +433,12 @@ impl<'s> ModelOutput<'s> {
         })
     }
 
+    /// Recover the first writer or sink error after a direct invocation.
+    /// Only the owner, not the provider borrowing the writer, can take it.
+    pub fn into_result(self) -> Result<()> {
+        self.failure.map_or(Ok(()), Err)
+    }
+
     pub(crate) fn finish(self) -> (Content, Option<Error>) {
         (self.content, self.failure)
     }

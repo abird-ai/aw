@@ -41,6 +41,16 @@ impl<'a> ModelIntent<'a> {
         self.source.has_input_parts()
     }
 
+    /// Check the original input budgets without exposing the payload to the adapter.
+    pub fn validate_input_parts(&self) -> Result<()> {
+        self.source.validate_input_parts()
+    }
+
+    #[cfg(feature = "prompt-image")]
+    pub fn check_model_input(&self, facts: &ModelFacts) -> Result<()> {
+        self.source.check_model_input(facts)
+    }
+
     /// Ordinary input is one text part. An explicit sequence keeps all boundaries.
     pub fn inputs(&self) -> impl Iterator<Item = InputDescriptor> + 'a {
         let plain = (!self.has_input_parts())
@@ -106,12 +116,7 @@ impl RequestSupport {
     }
 
     pub fn supports_tools(&self) -> bool {
-        self.tools
-            && self.limit == ToolInputLimit::Unrestricted
-            && self
-                .facts
-                .as_ref()
-                .is_none_or(|f| f.supports_tools != Some(false))
+        self.tools && self.limit == ToolInputLimit::Unrestricted
     }
     pub fn tool_limit(&self) -> ToolInputLimit {
         self.limit
@@ -121,7 +126,12 @@ impl RequestSupport {
     }
 
     pub fn with_facts(mut self, facts: ModelFacts, limit: ToolInputLimit) -> Self {
-        self.limit = limit;
+        // Unlike a missing declaration protocol, a model refusal also rules out history.
+        self.limit = if facts.supports_tools == Some(false) {
+            ToolInputLimit::NoTools
+        } else {
+            limit
+        };
         self.facts = Some(facts);
         self
     }
@@ -244,5 +254,36 @@ impl<'a> ModelCall<'a> {
             a.revalidate()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Role, ToolCall};
+
+    #[test]
+    fn model_refusal_excludes_history_even_without_declarations() {
+        let mut assistant = Message::text(1, Role::Assistant, "");
+        assistant.tool_calls.push(ToolCall {
+            id: "a".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        });
+        let mut result = Message::text(2, Role::Tool, "done");
+        result.tool_call_id = Some("a".into());
+        let history = [assistant, result];
+        crate::validate_messages(&history).unwrap();
+        let support = |tools| {
+            RequestSupport::text(false).with_facts(
+                ModelFacts {
+                    supports_tools: tools,
+                    ..Default::default()
+                },
+                ToolInputLimit::HistoryOnly,
+            )
+        };
+        assert!(support(None).tool_limit().accepts(&history, &[]));
+        assert!(!support(Some(false)).tool_limit().accepts(&history, &[]));
     }
 }

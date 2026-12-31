@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    any::Any,
     collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
@@ -327,7 +328,8 @@ impl ToolOutput {
         Self::clipped(content, false, budget)
     }
 
-    pub(crate) fn bounded(self, budget: usize) -> Result<Self> {
+    /// Fit both the factual result and its model projection to the invocation budget.
+    pub fn bounded(self, budget: usize) -> Result<Self> {
         if self.fits_budget(budget) {
             return Ok(self);
         }
@@ -342,10 +344,9 @@ impl ToolOutput {
             end -= 1;
         }
         // Neither split a JSON result nor turn a text prefix into a complete result.
-        if content.trim_start().starts_with(['{', '[', '"'])
-            && (serde_json::from_str::<serde::de::IgnoredAny>(content).is_ok()
-                || serde_json::from_str::<serde::de::IgnoredAny>(&content[..end]).is_ok())
-        {
+        let json = |text: &str| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
+        let structured = content.trim_start().starts_with(['{', '[', '"']);
+        if json(content) || (structured && json(&content[..end])) {
             for marker in [
                 r#"{"truncated":true,"incomplete_reason":"output_budget","hint":"retry with smaller limit or narrower path"}"#,
                 r#"{"truncated":true}"#,
@@ -399,6 +400,20 @@ impl ToolOutput {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn clipping_a_json_number_cannot_publish_a_different_number() {
+    // The number fits exactly until the error prefix is reserved.
+    let number = format!("0.{}", "1".repeat(MIN_TOOL_RESULT_BYTES - 2));
+    let output = ToolOutput::error(number)
+        .bounded(MIN_TOOL_RESULT_BYTES)
+        .unwrap();
+    assert!(output.is_error && output.truncated);
+    let result: Value = serde_json::from_str(&output.content).unwrap();
+    assert_eq!(result["truncated"], true);
+}
+
 /// One exact portable capability predicate is shared by ToolPolicy and the
 /// Actor Envelope ceiling. An envelope can only NARROW current host grants.
 pub(crate) fn envelope_permits_tool(
@@ -769,7 +784,7 @@ impl ToolClaimRoute {
 }
 
 /// Host authorization for one validated native call before its journal intent.
-pub trait NativeToolApproval: Send + Sync {
+pub trait NativeToolApproval: Any + Send + Sync {
     fn approve<'a>(
         &'a self,
         invocation: &'a crate::InvocationContext,
@@ -786,7 +801,12 @@ pub trait NativeToolApproval: Send + Sync {
     ) -> ToolFuture<'a>;
 }
 
-pub trait Tool: Send + Sync {
+// A wrapper and its first field can share an address, but not a concrete type.
+pub(crate) fn same_tool(registered: &dyn Tool, candidate: &dyn Any) -> bool {
+    std::ptr::addr_eq(registered, candidate) && registered.type_id() == candidate.type_id()
+}
+
+pub trait Tool: Any + Send + Sync {
     /// Enroll with `Some(self)` and refuse direct execution without the original call.
     fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
         None
@@ -1242,7 +1262,7 @@ impl RegisteredTool {
 impl CapturedTool {
     fn approval(tool: &dyn Tool) -> Result<Option<&dyn NativeToolApproval>> {
         let approval = tool.native_approval();
-        if approval.is_some_and(|port| !std::ptr::addr_eq(port, tool)) {
+        if approval.is_some_and(|port| !same_tool(tool, port)) {
             return Err(Error::Denied("approval differs from registered Tool"));
         }
         Ok(approval)
@@ -3064,6 +3084,56 @@ mod binding_authority_tests {
         assert!(empty.revalidate().is_err());
         assert!(selected.revalidate().is_err());
         assert_eq!(selected.specs().len(), 2);
+    }
+
+    #[test]
+    fn approval_cannot_be_a_different_implementation_at_the_same_address() {
+        #[repr(transparent)]
+        struct Wrapper(Port);
+        struct Port {
+            name: &'static str,
+        }
+        impl NativeToolApproval for Port {
+            fn approve<'a>(
+                &'a self,
+                _: &'a crate::InvocationContext,
+                _: &'a crate::AgentExecutionBinding,
+                _: &'a ToolCall,
+                _: &'a ToolBindingSnapshot,
+            ) -> crate::JournalFuture<'a, ()> {
+                unreachable!()
+            }
+            fn execute_approved<'a>(
+                &'a self,
+                _: crate::NativeToolCall<'a>,
+                _: &'a Value,
+            ) -> ToolFuture<'a> {
+                unreachable!()
+            }
+        }
+        impl Tool for Wrapper {
+            fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
+                Some(&self.0)
+            }
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    effect: ToolEffect::Write,
+                    ..ReadTool(self.0.name).spec()
+                }
+            }
+            fn validate(&self, _: &Value) -> Result<()> {
+                unreachable!()
+            }
+            fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+                unreachable!()
+            }
+        }
+        let wrapper = Arc::new(Wrapper(Port { name: "wrapper" }));
+        assert!(std::ptr::addr_eq(wrapper.as_ref(), &wrapper.0));
+        assert!(matches!(
+            ToolRegistry::default().register(wrapper),
+            Err(Error::Denied("approval differs from registered Tool"))
+        ));
     }
 
     #[test]

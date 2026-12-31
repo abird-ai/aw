@@ -200,7 +200,7 @@ pub(super) fn user_parts(
 mod tests {
     use super::*;
     use crate::{config::builtins, HttpProvider};
-    use aw_agent_core::{PromptMedia, Role};
+    use aw_agent_core::{ModelIntent, PromptMedia, Provider, Role};
     use std::time::Duration;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
@@ -247,6 +247,11 @@ mod tests {
         };
         profile.validate_model_options("vision", &options)?;
         assert!(profile.validate_model_options("text", &options).is_err());
+        let provider = HttpProvider::new(profile.clone(), Duration::from_secs(1))?;
+        provider.preflight(ModelIntent::new("vision", &options))?;
+        assert!(provider
+            .preflight(ModelIntent::new("text", &options))
+            .is_err());
         assert!(builtins()["ollama-cloud"]
             .validate_turn_options(&options)
             .is_err());

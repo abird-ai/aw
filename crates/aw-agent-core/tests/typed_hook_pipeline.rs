@@ -845,6 +845,44 @@ async fn round_policy_freezes_empty_follow_up_and_vetoes_only_the_valid_answer()
 }
 
 #[tokio::test]
+async fn round_offer_does_not_survive_revoke_and_regrant() -> Result<()> {
+    for before_send in [true, false] {
+        let policy = Arc::new(IndependentReads::default());
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = paired_builder(false, policy.clone()).build()?;
+        agent.register_host_tool(Arc::new(RevisedTool(ran.clone())))?;
+        let mut sibling = agent.fresh_execution_identity()?;
+        let actor = agent.actor().clone();
+        let turn = agent
+            .prompt("read", pending(), |event| {
+                if matches!(
+                    (before_send, event),
+                    (true, AgentEvent::Started { .. }) | (false, AgentEvent::ToolStarted { .. })
+                ) {
+                    sibling.revoke_registered_source_tool(
+                        &actor,
+                        "read",
+                        &ToolSource::trusted_host(),
+                    )?;
+                    sibling.permit_registered_host_tool(actor.clone(), "read")?;
+                }
+                Ok(())
+            })
+            .await?;
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert!(ran.lock().unwrap().is_empty());
+        if before_send {
+            assert!(turn.tool_records.is_empty());
+            assert_eq!(policy.0.lock().unwrap().as_slice(), ["offer"]);
+        } else {
+            assert!(!turn.tool_records.is_empty());
+            assert_eq!(policy.0.lock().unwrap().as_slice(), ["offer", "original"]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn round_policy_cannot_offer_an_ungranted_tool_before_admission() -> Result<()> {
     let policy = Arc::new(IndependentReads::default());
     let mut agent = paired_builder(false, policy.clone())

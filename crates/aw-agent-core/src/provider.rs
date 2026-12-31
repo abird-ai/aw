@@ -174,7 +174,7 @@ pub struct AdmittedInvocation<'a> {
     pub(crate) selected: &'a crate::ProviderSelection,
     pub(crate) agent: &'a crate::Agent,
     pub(crate) window: Option<&'a dyn crate::compaction::live::Window>,
-    pub(crate) retry_disclosure: Option<&'a crate::agent::RetryDisclosure<'a>>,
+    pub(crate) tool_disclosure: Option<&'a crate::agent::ToolDisclosure<'a>>,
 }
 
 impl<'a> AdmittedInvocation<'a> {
@@ -189,7 +189,7 @@ impl<'a> AdmittedInvocation<'a> {
         {
             return Err(Error::Denied("private window journal scope changed"));
         }
-        if let Some(disclosure) = self.retry_disclosure {
+        if let Some(disclosure) = self.tool_disclosure {
             disclosure.revalidate()?;
         }
         Ok(())

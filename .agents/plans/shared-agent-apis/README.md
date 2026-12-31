@@ -120,8 +120,8 @@ pub enum GrepItem<'a> {
   separately from logical lines, leave mid-line continuation to `read::page`.
 - Keep work limits separate from output capacity. Report gaps between
   noncontiguous context groups explicitly. For [ranked discovery](../../../crates/aw-tools/src/filesystem/discovery.rs)
-  use `ranked` to return the bounded page, then render it. Do not
-  stream candidates before ranking or impose a collector on grep.
+  share the bounded selection. Compute continuation from accepted rows in
+  each projection. Do not stream candidates before ranking or collect all grep hits.
 - Share a private checked offset window where semantics agree. Count only
   accepted units, reserve the actual footer before writing and never promise
   a next offset that cannot be requested under the cap. At exhaustion report a
@@ -206,7 +206,8 @@ pub trait RoundPolicy: Send + Sync {
   the resulting ordered slice before per-round admission. Reuse it for request
   checks, encoding, declaration evidence, hooks and admission. Don't clone
   unchanged schemas. An empty offer can retain valid history (`HistoryOnly`).
-  A retry cannot widen the offer. Recheck live authority at dispatch.
+  A retry cannot widen the offer. Pin the original registrations and grants;
+  recheck before provider dispatch and tool entry, including after setup.
 - Check the complete original proposal after envelope/declaration checks and
   before per-call callbacks. Check the effective group again only after a
   revision, before any `ToolRevised` or `ToolStarted`. Preserve
@@ -229,7 +230,7 @@ at its source. One optional enrollment, two **required** operations:
 
 ```rust
 // Tool::native_approval(&self) -> Option<&dyn NativeToolApproval> defaults to None.
-pub trait NativeToolApproval: Send + Sync {
+pub trait NativeToolApproval: std::any::Any + Send + Sync {
     fn approve<'a>(
         &'a self, invocation: &'a InvocationContext, owner: &'a AgentExecutionBinding,
         call: &'a ToolCall, binding: &'a ToolBindingSnapshot,

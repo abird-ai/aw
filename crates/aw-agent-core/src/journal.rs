@@ -297,6 +297,28 @@ pub enum JournalEntry {
     },
 }
 
+/// Live provider receipt, not proof of verified billing or permission to retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvocationTerminal {
+    Response,
+    NotDispatched,
+    Unknown,
+}
+
+impl InvocationTerminal {
+    pub fn from_record(record: &InvocationRecord) -> Result<Self> {
+        match (record.outcome.as_str(), record.meta.is_some()) {
+            ("response_received", true) => Ok(Self::Response),
+            ("not_dispatched", false) => Ok(Self::NotDispatched),
+            // A provider can ignore a rejected write and still report usage.
+            ("stream_rejected", _) | ("failed_or_cancelled", false) => Ok(Self::Unknown),
+            _ => Err(Error::Denied(
+                "original provider terminal outcome and metadata conflict",
+            )),
+        }
+    }
+}
+
 /// Validate an immutable no-effect rejection. There must be no ToolStarted
 /// intent for this same exact call. The journal enforces the original
 /// Assistant proposal and uniqueness before committing this event.
@@ -1064,7 +1086,7 @@ impl InvocationStart {
     }
 
     pub(crate) fn after_opening_refusal(mut self, prior: &InvocationRecord) -> Result<Self> {
-        if prior.outcome != "not_dispatched"
+        if InvocationTerminal::from_record(prior)? != InvocationTerminal::NotDispatched
             || prior.ordinal.checked_add(1) != Some(self.ordinal)
             || prior.identity != self.identity
             || prior.tool_declarations != self.tool_declarations
@@ -1664,6 +1686,9 @@ mod context_capture_tests {
             .after_opening_refusal(&prior)
             .unwrap()
             .is_opening_retry());
+        prior.meta = Some(Default::default());
+        assert!(next().after_opening_refusal(&prior).is_err());
+        prior.meta = None;
         prior.ordinal = 2;
         assert!(next().after_opening_refusal(&prior).is_err());
         prior.ordinal = 1;

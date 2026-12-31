@@ -27,7 +27,6 @@ pub struct RankedPage {
     pub entries: Vec<Entry>,
     pub next_offset: Option<usize>,
     pub progress: Progress,
-    window: super::OffsetWindow,
 }
 pub struct Page {
     pub content: String,
@@ -40,13 +39,12 @@ pub enum Error<E> {
     InvalidOptions(&'static str),
     Walk(walk::WalkError<E>),
 }
-/// Select once under the work limits. `meta`, `basenames` and `output_bytes`
-/// only affect the text projection, not which entries win the ranking.
-pub fn ranked<B: MetadataBackend>(
+// Keep walk coverage independent of how many ranked rows the consumer accepts.
+fn select<B: MetadataBackend>(
     backend: &B,
     options: Options<'_>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<RankedPage, Error<B::Error>> {
+) -> Result<(Selection, Progress), Error<B::Error>> {
     if options.depth == 0 || options.depth > MAX_WALK_DEPTH {
         return Err(Error::InvalidOptions("invalid bounded discovery depth"));
     }
@@ -93,6 +91,17 @@ pub fn ranked<B: MetadataBackend>(
     progress.traversal_error |= walk_state.traversal_error;
     progress.ignore_rules |= walk_state.ignore_rules;
     progress.path_encoding |= walk_state.path_encoding;
+    Ok((selection, progress))
+}
+
+/// Select once under the work limits. `meta`, `basenames` and `output_bytes`
+/// only affect the text projection, not which entries win the ranking.
+pub fn ranked<B: MetadataBackend>(
+    backend: &B,
+    options: Options<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<RankedPage, Error<B::Error>> {
+    let (selection, mut progress) = select(backend, options, cancelled)?;
     let window = selection.window;
     let (entries, more) = selection.finish();
     let next_offset = window.continuation(entries.len(), more, &mut progress);
@@ -100,7 +109,6 @@ pub fn ranked<B: MetadataBackend>(
         entries,
         next_offset,
         progress,
-        window,
     })
 }
 
@@ -112,12 +120,15 @@ pub fn run<B: MetadataBackend>(
     if options.meta.len() > 5 {
         return Err(Error::InvalidOptions("too many metadata columns"));
     }
-    if options.output_bytes < super::status::QUERY_RESERVE + "f  a\n".len() {
+    let min_row = "f  a\n".len() + options.meta.len() * "  -".len();
+    if options.output_bytes < super::status::QUERY_RESERVE + min_row {
         return Err(Error::InvalidOptions("discovery result ceiling too small"));
     }
-    let page = ranked(backend, options, cancelled)?;
+    let (selection, progress) = select(backend, options, cancelled)?;
+    let window = selection.window;
+    let (entries, more) = selection.finish();
     let (content, next_offset, progress) = super::render_checked(
-        &page.entries,
+        &entries,
         |entry| {
             if options.basenames {
                 &entry.name
@@ -126,9 +137,9 @@ pub fn run<B: MetadataBackend>(
             }
         },
         options.meta,
-        page.window,
-        page.next_offset.is_some(),
-        page.progress,
+        window,
+        more,
+        progress,
         options.output_bytes,
     )
     .map_err(Error::InvalidOptions)?;
@@ -256,6 +267,53 @@ mod tests {
     }
 
     #[test]
+    fn clipped_page_can_resume_even_when_the_full_ranked_page_cannot() {
+        use super::super::{status::QUERY_RESERVE, RANK_CAP};
+        let mut fake = Fake {
+            dirs: BTreeMap::new(),
+            meta: BTreeMap::new(),
+        };
+        let entries = fake.dirs.entry(String::new()).or_default();
+        for i in 0..RANK_CAP {
+            let name = format!("{i:05}");
+            fake.meta.insert(
+                name.clone(),
+                EntryMeta {
+                    kind: Kind::File,
+                    ..Default::default()
+                },
+            );
+            entries.push(walk::WalkEntry {
+                path: name.clone(),
+                name,
+                kind: Kind::File,
+                hidden: false,
+            });
+        }
+        let filter = Filter::compile(None, None, Kind::File, None, None, None).unwrap();
+        let options = Options {
+            path: "",
+            backend_path: None,
+            depth: 1,
+            hidden: false,
+            gitignore: false,
+            filter: &filter,
+            sort: Sort::Path,
+            meta: &[],
+            offset: RANK_CAP - 3,
+            limit: 2,
+            basenames: false,
+            output_bytes: QUERY_RESERVE + "f  00000\n".len(),
+        };
+        let full = ranked(&fake, options, &|| false).unwrap();
+        assert!(full.next_offset.is_none() && full.progress.directory_budget);
+        let page = run(&fake, options, &|| false).unwrap();
+        assert_eq!(page.next_offset, Some(RANK_CAP - 2));
+        assert!(!page.progress.incomplete());
+        assert_eq!(page.content, "f  16381\nmore offset=16382\n");
+    }
+
+    #[test]
     fn shared_discovery_preserves_global_page_order() {
         let names = ["c.rs", "a.rs", "b.rs"];
         let fake = Fake {
@@ -327,6 +385,12 @@ mod tests {
         small.output_bytes = super::super::status::QUERY_RESERVE;
         assert!(matches!(
             run(&fake, small, &|| false),
+            Err(Error::InvalidOptions(_))
+        ));
+        small.meta = &[MetaKey::Size];
+        small.output_bytes += "f  -  a\n".len() - 1;
+        assert!(matches!(
+            run(&fake, small, &|| panic!("must reject before walking")),
             Err(Error::InvalidOptions(_))
         ));
     }

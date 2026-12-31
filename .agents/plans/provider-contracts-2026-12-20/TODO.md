@@ -13,6 +13,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - `6e7348ee` through `03460d12`: model admission, compaction, scoped HTTP
   contracts, Session controls and provider Settings.
 
+- `1185d1f6`: coordinated Provider and Agent migration. See the
+  [host port](../../docs/SDK.md#port-a-rust-host).
+
 ## Scope
 
 - [x] Local HTTP resolution: build/route ceilings, connection and exact
@@ -184,6 +187,9 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] Decoder tests: buffered and fragmented Chat, non-Chat terminal, late
   data, ambiguous usage, split duplicate arguments, non-executable rejection
   and observation retained on late failure or drop.
+- [x] Workspace review regressions: effective media and tool-history limits,
+  fragmented native refusals, malformed sibling IDs, conflicting charges,
+  original writer failures and rejected-stream usage without retry authority.
 - [ ] Before broader enablement: exercise partial binary assembly, reorder
   and cancellation, compare peak memory on large mixed and ordinary outputs,
   and verify per-send settlement with the actual restricted sender.

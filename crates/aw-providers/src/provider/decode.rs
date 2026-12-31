@@ -152,6 +152,9 @@ impl ChatEvidence {
         if root
             .get("object")
             .is_some_and(|v| v != "chat.completion.chunk")
+            || !root["delta"].is_null()
+            || !root["message"].is_null()
+            || !root["function_call"].is_null()
             || !root["tool_calls"].is_null()
             || !root["refusal"].is_null()
             || !root["finish_reason"].is_null()
@@ -165,19 +168,14 @@ impl ChatEvidence {
             [] if finished && !root["usage"].is_null() => true,
             [choice] if !finished && choice["index"].as_u64() == Some(0) => {
                 let delta = &choice["delta"];
-                if !delta.is_object()
-                    || !choice["message"].is_null()
+                if !choice["message"].is_null()
+                    || !choice["function_call"].is_null()
                     || !choice["tool_calls"].is_null()
                     || !choice["refusal"].is_null()
-                    || !choice["error"].is_null()
                     || !choice["usage"].is_null()
-                    || !delta["error"].is_null()
-                    || !delta["audio"].is_null()
-                    || !delta["images"].is_null()
                     || delta["refusal"] == ""
                     || !delta["usage"].is_null()
                     || !delta["finish_reason"].is_null()
-                    || (!delta["role"].is_null() && delta["role"] != "assistant")
                 {
                     return Err(Error::Protocol("invalid Chat choice"));
                 }
@@ -297,18 +295,21 @@ impl OpenAiDecoder {
                 }
                 match self.meta.finish_reason.as_str() {
                     "tool_calls" if !self.refused && !self.calls.is_empty() => {}
-                    "stop" | "content_filter" if self.refused && self.calls.is_empty() => {
-                        self.meta.finish_reason = "refusal".into();
-                    }
-                    "stop" if self.saw_text && self.calls.is_empty() => {}
-                    "length" | "content_filter" if !self.refused && self.calls.is_empty() => {}
+                    "stop" if (self.saw_text || self.refused) && self.calls.is_empty() => {}
+                    "content_filter" if self.calls.is_empty() => {}
+                    "length" if !self.refused && self.calls.is_empty() => {}
                     _ => return Err(Error::Protocol("inconsistent Chat finish")),
                 }
             }
+            if self.refused && !self.structured_answer && self.meta.finish_reason == "tool_calls" {
+                return Err(Error::Protocol("Chat refusal with tool finish"));
+            }
+            let filtered = self.structured_answer && self.meta.finish_reason == "content_filter";
+            if self.refused || filtered {
+                self.meta.finish_reason = "refusal".into();
+            }
             if self.structured_answer {
-                if self.refused || self.meta.finish_reason == "content_filter" {
-                    self.meta.finish_reason = "refusal".into();
-                } else if self.meta.finish_reason.is_empty() {
+                if self.meta.finish_reason.is_empty() {
                     self.meta.finish_reason = "other".into();
                 }
                 if !self.meta.complete() && self.meta.finish_reason != "tool_calls" {
@@ -342,6 +343,7 @@ impl OpenAiDecoder {
         if let Some(obs) = observation {
             if self.metered.as_ref().is_some_and(|proof| proof.reported) {
                 // Keep the first report. A second one is ambiguous even if identical.
+                obs.openai_metadata(&o, data, false);
                 obs.invalid_usage |= !o["usage"].is_null();
                 return Err(Error::Protocol("data after terminal Chat usage"));
             }
@@ -375,13 +377,20 @@ impl OpenAiDecoder {
         }
         let choice = choice.ok_or(Error::Protocol("multiple choices unsupported"))?;
         let d = delta.ok_or(Error::Protocol("missing delta"))?;
-        if self.structured_answer || self.metered.is_some() {
-            if let Some(part) = d.get("refusal").filter(|v| !v.is_null()) {
-                self.refused |= !part
-                    .as_str()
-                    .ok_or(Error::Protocol("invalid refusal delta"))?
-                    .is_empty();
-            }
+        if !d.is_object()
+            || !choice["error"].is_null()
+            || !d["error"].is_null()
+            || !d["audio"].is_null()
+            || !d["images"].is_null()
+            || (!d["role"].is_null() && d["role"] != "assistant")
+        {
+            return Err(Error::Protocol("invalid Chat delta"));
+        }
+        if let Some(part) = d.get("refusal").filter(|v| !v.is_null()) {
+            self.refused |= !part
+                .as_str()
+                .ok_or(Error::Protocol("invalid refusal delta"))?
+                .is_empty();
         }
         if let Some(part) = reasoning {
             let part = part
@@ -464,17 +473,21 @@ impl OpenAiDecoder {
         }
         let call_count = self.calls.len();
         let mut calls = Vec::with_capacity(call_count);
-        for (index, c) in self.calls {
-            if index != calls.len() as u64 {
+        for (position, (index, c)) in self.calls.into_iter().enumerate() {
+            if index != position as u64 {
                 return Err(Error::Protocol("missing Chat tool-call fragment"));
             }
             let arguments = match joined_arguments(&c.arguments) {
                 Ok(arguments) => arguments,
                 Err(_) if self.metered.is_some() => {
-                    return Ok(DecodedResponse::Rejected {
-                        call_count,
-                        fault: ProposalFault::InvalidArguments,
-                    });
+                    // Validate the original ID/name without admitting this call.
+                    ToolCall {
+                        id: c.id,
+                        name: c.name,
+                        arguments: Value::Object(Default::default()),
+                    }
+                    .validate_envelope()?;
+                    continue;
                 }
                 Err(error) => return Err(error),
             };
@@ -484,8 +497,18 @@ impl OpenAiDecoder {
                 arguments,
             });
         }
-        if self.meta.finish_reason == "tool_calls" && calls.is_empty() {
+        if self.meta.finish_reason == "tool_calls" && call_count == 0 {
             return Err(Error::Protocol("tool finish without a call"));
+        }
+        if calls.len() != call_count {
+            // A malformed sibling identity rules out a correctable rejection.
+            for call in calls {
+                call.validate_envelope()?;
+            }
+            return Ok(DecodedResponse::Rejected {
+                call_count,
+                fault: ProposalFault::InvalidArguments,
+            });
         }
         let provider_context =
             (!calls.is_empty() && !self.reasoning.is_empty()).then_some(self.reasoning);
@@ -707,7 +730,7 @@ impl ResponsesDecoder {
             }
             "response.content_part.added" | "response.content_part.done" => {
                 self.note_non_function(&event);
-                self.refused |= self.structured_answer && event["part"]["type"] == "refusal";
+                self.refused |= event["part"]["type"] == "refusal";
                 Ok(Decoded::default())
             }
             "response.output_text.done" | "response.refusal.done" => {
@@ -740,7 +763,7 @@ impl ResponsesDecoder {
                     }
                     return Err(Error::Protocol("Responses output item missing"));
                 };
-                self.refused |= self.structured_answer && message_refuses(item);
+                self.refused |= message_refuses(item);
                 if item["type"] == "function_call" {
                     self.function_item(output_index()?, item, complete)?;
                 } else {
@@ -802,22 +825,26 @@ impl ResponsesDecoder {
                         "Responses terminal status is inconsistent with completion",
                     ));
                 }
-                let refused = self.structured_answer
-                    && (self.refused
-                        || response["output"]
-                            .as_array()
-                            .is_some_and(|items| items.iter().any(message_refuses)));
+                let refused = self.refused
+                    || response["output"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(message_refuses));
                 self.meta.finish_reason = if self.structured_answer
                     && (kind == "response.incomplete" || response["status"] == "incomplete")
                 {
                     self.calls.clear();
                     "incomplete".into()
-                } else if refused {
+                } else if refused && self.structured_answer {
                     self.calls.clear();
                     "refusal".into()
                 } else {
                     self.confirm_calls(response)?;
-                    if self.calls.is_empty() {
+                    if refused && !self.calls.is_empty() {
+                        return Err(Error::Protocol("Responses refusal with function calls"));
+                    }
+                    if refused {
+                        "refusal".into()
+                    } else if self.calls.is_empty() {
                         "stop".into()
                     } else {
                         "tool_calls".into()
@@ -1204,6 +1231,7 @@ mod tests {
         let content = r#"{"type":"response.content_part.done","output_index":0,"part":{"type":"output_text","text":"hi"}}"#;
         let text_done = r#"{"type":"response.output_text.done","output_index":0,"text":"hi"}"#;
         let refusal = r#"{"type":"response.refusal.done","output_index":0,"refusal":"declined"}"#;
+        let other_refusal = refusal.replace("\"output_index\":0", "\"output_index\":1");
         let unindexed = r#"{"type":"response.output_text.delta","delta":"hi"}"#;
         let null_index = r#"{"type":"response.output_item.added","output_index":null,"item":{"type":"message"}}"#;
         let null_arguments =
@@ -1260,6 +1288,7 @@ mod tests {
             (done, content, aggregate),
             (done, text_done, complete),
             (refusal, done, complete),
+            (&other_refusal, done, aggregate),
         ] {
             assert!(
                 matches!(decode(&[first, second], terminal), Err(Error::Protocol(_))),

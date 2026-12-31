@@ -62,19 +62,30 @@ impl Agent {
 /// ceiling, not a grant; recheck live authority before every subsequent offer.
 pub(super) struct RoundTools {
     scope: ToolVisibilityScope,
+    grants: Vec<tool::CapturedToolGrant>,
     hidden: Vec<ToolSpec>,
     offered: u32,
 }
 
 impl RoundTools {
-    pub(super) fn new(agent: &Agent, specs: &[ToolSpec]) -> Result<Self> {
+    pub(super) fn new(agent: &Agent, actor: &PrincipalId, specs: &[ToolSpec]) -> Result<Self> {
         Ok(Self {
             scope: agent
                 .binding_authority
                 .authorize_tool_visibility(&names(specs))?,
+            grants: agent.capture_tool_grants(actor, specs)?,
             hidden: Vec::new(),
             offered: u32::MAX,
         })
+    }
+
+    pub(super) fn revalidate(&self, agent: &Agent, actor: &PrincipalId, name: &str) -> Result<()> {
+        let grant = self
+            .grants
+            .iter()
+            .find(|grant| grant.binding().name == name)
+            .ok_or(Error::Denied("Tool outside the original Prompt offer"))?;
+        grant.with_revalidated_binding(&agent.binding_authority, actor, || Ok(()))
     }
 
     /// True if the ordered offer changed and needs new declaration evidence.

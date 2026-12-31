@@ -243,7 +243,7 @@ impl NativeToolCall<'_> {
             .ok_or(Error::Denied("original approved native call required"))?;
         let agent = self.access.agent;
         let binding = grant.binding();
-        if !std::ptr::addr_eq(registered, tool)
+        if !crate::tool::same_tool(registered, tool)
             || !std::ptr::eq(&self.call.arguments, arguments)
             || self.call.name != binding.name
             || self.call.id != self.context.call_id
