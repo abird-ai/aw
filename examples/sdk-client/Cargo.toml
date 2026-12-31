@@ -11,5 +11,5 @@ serde_json = { workspace = true }
 tokio = { version = "=1.48.0", features = ["rt", "macros"] }
 
 [dev-dependencies]
-rusqlite = { version = "=0.37.0", features = ["bundled"] }
+rusqlite = { workspace = true }
 tokio = { version = "=1.48.0", features = ["process", "signal", "time"] }

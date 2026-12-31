@@ -51,7 +51,7 @@ required-features = ["service", "harness"]
 [dev-dependencies]
 serde_json = { workspace = true }
 aw-store-api = { path = "../aw-store-api", version = "=0.17.0" }
-rusqlite = { version = "=0.37.0", features = ["bundled"] }
+rusqlite = { workspace = true }
 tokio = { version = "=1.48.0", default-features = false, features = ["rt", "macros"] }
 
 [lints.rust]

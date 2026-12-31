@@ -483,7 +483,7 @@ fn sqlite_error_detail(error: &rusqlite::Error) -> String {
             "SQLite value conversion failed at column {index} ({ty:?}): {}; no automatic replay",
             bounded(&source.to_string())
         ),
-        rusqlite::Error::Utf8Error(_) =>
+        rusqlite::Error::Utf8Error(..) =>
             "SQLite stored text is not valid UTF-8; no automatic replay".into(),
         rusqlite::Error::NulError(_) =>
             "SQLite value contained an unexpected NUL byte; no automatic replay".into(),

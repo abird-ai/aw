@@ -28,7 +28,7 @@ aw-pipeline = { version = "=0.17.0", path = "../aw-pipeline", optional = true }
 aw-routing = { version = "=0.17.0", path = "../aw-routing", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-rusqlite = { version = "=0.37.0", features = ["bundled", "backup"] }
+rusqlite = { workspace = true, features = ["backup"] }
 getrandom = "=0.3.4"
 sha2 = "=0.10.9"
 ring = "=0.17.14"
